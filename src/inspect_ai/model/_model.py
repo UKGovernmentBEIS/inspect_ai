@@ -1810,8 +1810,12 @@ class Model:
         async def record_usage(usage: ModelUsage | None, elapsed: float) -> None:
             record_and_check_model_usage(self, usage, role=self.role)
             if usage is not None:
+                # compaction does not report its HTTP retries to this hook
                 await emit_model_usage(
-                    model_name=str(self), usage=usage, call_duration=elapsed
+                    model_name=str(self),
+                    usage=usage,
+                    call_duration=elapsed,
+                    retries=0,
                 )
                 await send_telemetry_legacy(
                     "model_usage",
@@ -2543,9 +2547,14 @@ class Model:
                 self, output.usage, role=self.role, output=output, turn=True
             )
             if output.usage:
-                # send telemetry to hooks
+                assert isinstance(event, ModelEvent)
+                # retries must come from `event`: this frame is outside
+                # track_active_model_event, so the contextvar is unset here
                 await emit_model_usage(
-                    model_name=str(self), usage=output.usage, call_duration=output.time
+                    model_name=str(self),
+                    usage=output.usage,
+                    call_duration=output.time,
+                    retries=event.retries or 0,
                 )
                 await send_telemetry_legacy(
                     "model_usage",

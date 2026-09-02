@@ -568,7 +568,7 @@ async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
     hooked: list[ModelUsage] = []
 
     async def emit_model_usage(
-        model_name: str, usage: ModelUsage, call_duration: float
+        model_name: str, usage: ModelUsage, call_duration: float, retries: int
     ) -> None:
         hooked.append(usage)
 
