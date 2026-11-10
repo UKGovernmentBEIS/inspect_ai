@@ -704,6 +704,7 @@ def run_with_completion(
     task: Callable[[], Task],
     *,
     completion: Literal["runner", "definition"] = "definition",
+    acp_transport: Literal["default", "definition"] | None = None,
     **kwargs: Any,
 ) -> tuple[bool, list[EvalLog]]:
     """Capture a one-task eval set, then run its task as a worker with `completion`, resuming the log the capture names."""
@@ -731,6 +732,7 @@ def run_with_completion(
             )
         ],
         completion=completion,
+        acp_transport=acp_transport,
     )
     selection_path = tmp_path / "selection.json"
     selection_path.write_text(selection.model_dump_json())
@@ -905,7 +907,7 @@ def _acp_probe_tasks(
             observed.append(acp_server_accepting_clients())
             if discovered is not None:
                 discovered.extend(
-                    (e.pid, str(e.target.socket_path)) for e in list_discovered_evals()
+                    (e.pid, e.target.describe()) for e in list_discovered_evals()
                 )
             return state
 
@@ -952,15 +954,20 @@ def short_acp_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 @pytest.mark.skipif(
     not hasattr(socket, "AF_UNIX"), reason="AF_UNIX sockets not available."
 )
+@pytest.mark.parametrize("acp_server", [None, 0])
 def test_eval_set_selection_binds_an_acp_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_acp_dir: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    short_acp_dir: Path,
+    acp_server: int | None,
 ) -> None:
     """A selection-mode worker is reachable over ACP without being asked.
 
     Detached, the human-input chain is ACP -> Textual panel -> console, and a
     worker has neither of the last two. Binding the server is what turns
     `approver: human` and `ask_user()` from an errored sample in a successful
-    log into a sample that parks for someone to attach to.
+    log into a sample that parks for someone to attach to. A definition cannot
+    turn it off.
     """
     observed: list[bool] = []
     discovered: list[tuple[int, str]] = []
@@ -969,6 +976,7 @@ def test_eval_set_selection_binds_an_acp_server(
         model="mockllm/model",
         log_dir=str(tmp_path / "logs"),
         display="plain",
+        acp_server=acp_server,
     )
     manifest_path = tmp_path / "manifest.json"
     monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
@@ -1048,6 +1056,43 @@ def test_eval_set_selection_fails_on_an_unbindable_acp_path(
 
     # it failed before running a sample rather than while pretending to work
     assert observed == []
+
+
+@pytest.mark.parametrize(
+    "acp_transport",
+    [
+        "definition",
+        pytest.param(
+            None,
+            marks=pytest.mark.skipif(
+                not hasattr(socket, "AF_UNIX"), reason="AF_UNIX sockets not available."
+            ),
+        ),
+    ],
+)
+def test_eval_set_selection_keeps_an_explicit_acp_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    short_acp_dir: Path,
+    acp_transport: Literal["definition"] | None,
+) -> None:
+    """A worker binds the TCP port its definition passes, which a runner can reach by port-forward, under `acp_transport="definition"`; otherwise it binds the default socket."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    discovered: list[tuple[int, str]] = []
+
+    run_with_completion(
+        monkeypatch,
+        tmp_path,
+        lambda: _acp_probe_tasks([], discovered)[0],
+        acp_transport=acp_transport,
+        acp_server=port,
+    )
+
+    default_socket = (short_acp_dir / "acp" / f"{os.getpid()}.sock").resolve()
+    expected = f"127.0.0.1:{port}" if acp_transport else str(default_socket)
+    assert discovered == [(os.getpid(), expected)]
 
 
 def _mkdir(path: Path) -> Path:
@@ -1909,6 +1954,14 @@ _EXPECTED_SELECTION_FIELDS[9] = {
     "overrides": _EXPECTED_SELECTION_FIELDS[8]["overrides"],
 }
 
+# v10 added `acp_transport`: "definition" keeps the `acp_server` transport the
+# definition passes.
+_EXPECTED_SELECTION_FIELDS[10] = {
+    "selection": _EXPECTED_SELECTION_FIELDS[9]["selection"] | {"acp_transport"},
+    "task": _EXPECTED_SELECTION_FIELDS[9]["task"],
+    "overrides": _EXPECTED_SELECTION_FIELDS[9]["overrides"],
+}
+
 
 def test_eval_set_selection_schema_stability() -> None:
     assert EVAL_SET_SELECTION_VERSION in _EXPECTED_SELECTION_FIELDS
@@ -2047,21 +2100,29 @@ def test_selection_empty_attempt_is_gated_at_version_8(
             read_eval_set_selection(str(path))
 
 
-def test_selection_completion_is_gated_at_version_9(tmp_path: Path) -> None:
-    """`completion` is refused under an older version, which an older inspect would refuse as an unknown field."""
+@pytest.mark.parametrize(
+    "field,value,version",
+    [("completion", "runner", 8), ("acp_transport", "definition", 9)],
+)
+def test_selection_field_is_gated_at_its_version(
+    tmp_path: Path, field: str, value: str, version: int
+) -> None:
+    """A field is refused under a version older than its own, which an older inspect would refuse as an unknown field."""
     path = tmp_path / "selection.json"
     path.write_text(
         json.dumps(
             {
-                "version": 8,
+                "version": version,
                 "eval_set_id": "probe",
                 "tasks": [{"identifier": "a"}],
-                "completion": "runner",
+                field: value,
             }
         )
     )
 
-    with pytest.raises(PrerequisiteError, match="schema version 8 but sets completion"):
+    with pytest.raises(
+        PrerequisiteError, match=f"schema version {version} but sets {field}"
+    ):
         read_eval_set_selection(str(path))
 
 
