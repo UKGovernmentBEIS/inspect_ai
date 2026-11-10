@@ -1,8 +1,10 @@
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 
@@ -17,7 +19,9 @@ from inspect_ai._eval.eval_set_manifest import (
 )
 from inspect_ai._eval.evalset import TASK_IDENTIFIER_VERSION
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.file import local_path
 from inspect_ai.dataset import Sample
+from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.scorer import exact
 from inspect_ai.solver import generate
 
@@ -257,6 +261,211 @@ def test_eval_set_capture_subprocess_protocol(tmp_path: Path) -> None:
     assert not (tmp_path / "logs").exists()
 
 
+def run_eval_set(log_dir: Path, tasks: list[Task], **kwargs: Any) -> list[str]:
+    """Run an eval set for real, returning its logs' locations as a log listing names them."""
+    _, logs = eval_set(
+        tasks=tasks,
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        retry_attempts=0,
+        display="plain",
+        **kwargs,
+    )
+    return [Path(log.location).as_uri() for log in logs]
+
+
+def log_dir_state(log_dir: Path) -> list[tuple[Path, int, int]] | None:
+    """Every path under a log directory with its mtime and size, or `None` if it doesn't exist."""
+    if not log_dir.exists():
+        return None
+    return sorted(
+        (path, path.stat().st_mtime_ns, path.stat().st_size)
+        for path in log_dir.rglob("*")
+    )
+
+
+def capture_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    log_dir: Path,
+    tasks: list[Task],
+    **kwargs: Any,
+) -> dict[str, EvalSetCaptureTask]:
+    """Capture an eval set over an existing log directory, by task name."""
+    manifest_path = tmp_path / "manifest.json"
+    before = log_dir_state(log_dir)
+    monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
+    with pytest.raises(SystemExit) as exc_info:
+        eval_set(
+            tasks=tasks,
+            model="mockllm/model",
+            log_dir=str(log_dir),
+            display="plain",
+            **kwargs,
+        )
+    monkeypatch.delenv(INSPECT_EVAL_SET_CAPTURE)
+    assert exc_info.value.code == 0
+    # capture reads the log directory and never writes to it
+    assert log_dir_state(log_dir) == before
+    capture = EvalSetCapture.model_validate_json(manifest_path.read_bytes())
+    return {t.name: t for t in capture.tasks}
+
+
+def eval_set_verdict(
+    log_dir: Path, tasks: list[Task], **kwargs: Any
+) -> tuple[str | None, bool | None]:
+    """What `eval_set()` does with a copy of a one-task log directory, as capture would report it.
+
+    The name of the log it keeps and `True` when it runs nothing, the name of
+    the log it resumes and `False`, or `(None, None)` when it runs the task fresh.
+    """
+    stock_dir = log_dir.with_name(f"{log_dir.name}-stock")
+    shutil.copytree(log_dir, stock_dir)
+    by_task_id = {
+        read_eval_log(str(path), header_only=True).eval.task_id: path.name
+        for path in stock_dir.glob("*.eval")
+    }
+    _, logs = eval_set(
+        tasks=tasks,
+        model="mockllm/model",
+        log_dir=str(stock_dir),
+        retry_attempts=0,
+        display="plain",
+        **kwargs,
+    )
+    ran = [log for log in logs if Path(log.location).name not in by_task_id.values()]
+    if not ran:
+        [kept] = logs
+        return Path(kept.location).name, True
+    [run] = ran
+    resumed = by_task_id.get(run.eval.task_id)
+    return (resumed, False) if resumed else (None, None)
+
+
+def test_eval_set_capture_verdict_ignores_other_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # a log of a task outside the eval set is neither refused nor matched
+    log_dir = tmp_path / "logs"
+    run_eval_set(log_dir, [capture_task_one(difficulty="easy")])
+
+    tasks = capture_logs(
+        monkeypatch, tmp_path, log_dir, [capture_task_one(difficulty="hard")]
+    )
+
+    assert tasks["capture_task_one"].log is None
+    assert tasks["capture_task_one"].complete is None
+
+
+def test_eval_set_capture_verdict_ignores_shard_logs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # a shard log is skipped where eval_set() refuses the directory, so capture
+    # reports the task as it would without the shard
+    log_dir = tmp_path / "logs"
+    [first] = run_eval_set(log_dir, [capture_task_one()])
+    without_shard = capture_logs(monkeypatch, tmp_path, log_dir, [capture_task_one()])
+    # a newer run of the task, which capture would otherwise choose
+    [other] = run_eval_set(tmp_path / "other", [capture_task_one()])
+    shard = log_dir / f"{Path(local_path(first)).stem}.shards" / "0"
+    shard.mkdir(parents=True)
+    shutil.copy(local_path(other), shard)
+    stock_dir = tmp_path / "stock"
+    shutil.copytree(log_dir, stock_dir)
+    with pytest.raises(PrerequisiteError, match="holds shards"):
+        run_eval_set(stock_dir, [capture_task_one()])
+
+    tasks = capture_logs(monkeypatch, tmp_path, log_dir, [capture_task_one()])
+
+    assert tasks == without_shard
+
+
+def test_eval_set_capture_verdict_newest_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # the second run resumes the first (same task id) and both logs are kept;
+    # capture must not clean up the older one
+    log_dir = tmp_path / "logs"
+    run_eval_set(log_dir, [capture_task_one()], limit=1, retry_cleanup=False)
+    [full] = run_eval_set(log_dir, [capture_task_one()], limit=2, retry_cleanup=False)
+    assert len(list(log_dir.glob("*.eval"))) == 2
+
+    tasks = capture_logs(monkeypatch, tmp_path, log_dir, [capture_task_one()], limit=2)
+
+    assert tasks["capture_task_one"].log == full
+    assert tasks["capture_task_one"].complete is True
+
+
+@pytest.mark.parametrize(
+    "first_run,second_run,second_status,chosen",
+    [
+        # only the older run was recorded for the requested limit
+        pytest.param(
+            {"limit": 2}, {"limit": 1}, "success", "first", id="requested-limit"
+        ),
+        pytest.param({"limit": 2}, {"limit": 2}, "error", "second", id="newest"),
+        # under a limit, a log of another shuffle holds other samples
+        pytest.param(
+            {"limit": 2, "sample_shuffle": 1},
+            {"limit": 2, "sample_shuffle": 2},
+            "error",
+            "first",
+            id="current-shuffle",
+        ),
+    ],
+)
+def test_eval_set_capture_verdict_logs_of_two_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first_run: dict[str, Any],
+    second_run: dict[str, Any],
+    second_status: Literal["success", "error"],
+    chosen: Literal["first", "second"],
+) -> None:
+    # two runs of one task that did not resume each other (two task ids); the
+    # second is newer. eval_set uses one of them, and capture reports that one
+    log_dir = tmp_path / "logs"
+    [first] = run_eval_set(log_dir, [capture_task_one()], **first_run)
+    [other] = run_eval_set(tmp_path / "other", [capture_task_one()], **second_run)
+    second_log = read_eval_log(other)
+    second_log.status = second_status
+    second = log_dir / Path(local_path(other)).name
+    write_eval_log(second_log, location=str(second))
+    location = Path(local_path(first)) if chosen == "first" else second
+    complete = chosen == "first" or second_status == "success"
+
+    assert eval_set_verdict(log_dir, [capture_task_one()], **first_run) == (
+        location.name,
+        complete,
+    )
+
+    tasks = capture_logs(
+        monkeypatch, tmp_path, log_dir, [capture_task_one()], **first_run
+    )
+
+    assert tasks["capture_task_one"].log == location.as_uri()
+    assert tasks["capture_task_one"].complete is complete
+
+
+def test_eval_set_capture_verdict_default_log_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # a definition that names no log_dir is recorded as naming none, while the
+    # verdicts come from the directory eval_set() would use
+    log_dir = tmp_path / "logs"
+    [location] = run_eval_set(log_dir, [capture_task_one()])
+    manifest_path = tmp_path / "manifest.json"
+    monkeypatch.setenv("INSPECT_LOG_DIR", str(log_dir))
+    monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
+    with pytest.raises(SystemExit):
+        eval_set(tasks=[capture_task_one()], model="mockllm/model", display="plain")
+
+    capture = EvalSetCapture.model_validate_json(manifest_path.read_bytes())
+    assert capture.options["log_dir"] is None
+    assert capture.tasks[0].log == location
+    assert capture.tasks[0].complete is True
+
+
 def test_samples_for_limit() -> None:
     cases: list[tuple[int, int | tuple[int, int] | None, int]] = [
         (10, None, 10),
@@ -322,6 +531,13 @@ _EXPECTED_CAPTURE_TASK_FIELDS: dict[int, set[str]] = {
 # selection mode. `options["scanners"]` remains the quick boolean beside it.
 _EXPECTED_CAPTURE_TASK_FIELDS[3] = _EXPECTED_CAPTURE_TASK_FIELDS[2]
 
+# v4 added the log eval_set() would reuse or resume for each task (`log`) and
+# whether it is complete (`complete`), so a runner can plan from the capture.
+_EXPECTED_CAPTURE_TASK_FIELDS[4] = _EXPECTED_CAPTURE_TASK_FIELDS[3] | {
+    "log",
+    "complete",
+}
+
 _EXPECTED_CAPTURE_FIELDS: dict[int, set[str]] = {
     1: {"version", "identifier_version", "eval_set_id", "options", "tasks"},
     2: {
@@ -342,6 +558,7 @@ _EXPECTED_CAPTURE_FIELDS: dict[int, set[str]] = {
         "tasks",
     },
 }
+_EXPECTED_CAPTURE_FIELDS[4] = _EXPECTED_CAPTURE_FIELDS[3]
 
 
 def test_eval_set_capture_schema_stability() -> None:

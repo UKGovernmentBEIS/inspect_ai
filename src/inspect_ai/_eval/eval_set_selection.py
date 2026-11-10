@@ -12,10 +12,11 @@ An external runner first enumerates an eval set with
 `INSPECT_EVAL_SET_SELECTION`, naming tasks by the `identifier` values from the
 capture manifest. Because a worker performs no eval-set bookkeeping, many
 workers can write into a single flat log directory concurrently: each writes
-one (atomically replaced) `.eval` file per selected task, and the runner is the
-sole writer of the directory's eval-set metadata. A selection must therefore
-name each task at most once — one task means one log, and two entries for it
-would have the same task id competing for the same file.
+one (atomically replaced) `.eval` file per selected task, or one per attempt
+under `completion="definition"`, and the runner is the sole writer of the
+directory's eval-set metadata. A selection must therefore name each task at
+most once — two entries for it would have the same task id competing for the
+same file.
 
 The definition still calls `eval_set()` — that is what preserves the side
 effects of executing it (registered models, `set_model_info`, dynamically
@@ -84,6 +85,10 @@ definition author's control. The values the definition asked for are recorded
 in the capture manifest's `options`, so a runner can see what it is honouring
 and what is being overridden.
 
+That is `completion="runner"`, the default. Under `completion="definition"`
+(version 9) a worker keeps the definition's own completion policy; see
+`EvalSetSelection.completion`.
+
 Scanning in selection mode is **record-only**: a worker dispatches scanners
 per settled sample and writes scout's per-transcript buffer, but never touches
 the scan directory's lifecycle — no init, no finalize, no orphan cleanup. The
@@ -112,7 +117,7 @@ Schema changes require a version bump and corresponding golden-test updates
 import json
 import os
 from collections import Counter
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -123,7 +128,7 @@ from .eval_set_overrides import EvalSetOverrides, validate_eval_set_overrides
 
 INSPECT_EVAL_SET_SELECTION = "INSPECT_EVAL_SET_SELECTION"
 
-EVAL_SET_SELECTION_VERSION = 8
+EVAL_SET_SELECTION_VERSION = 9
 
 
 def eval_set_selection_requested() -> str | None:
@@ -213,6 +218,14 @@ class EvalSetSelection(BaseModel):
     Tasks are still matched to their identifiers with the definition's solver. The logs record `inspect_ai/empty_attempt` as their solver, which is what `zero_samples()` requires of an empty-attempt log. Cannot be combined with `resume`.
     """
 
+    completion: Literal["runner", "definition"] | None = None
+    """Who decides whether a selected task is complete (`None` is `"runner"`).
+
+    `"runner"`: the worker forces `fail_on_error=False`, does no task retry and recovers a crashed `resume` log with the default disposition, then runs the task; the runner decides from the log what to rerun.
+
+    `"definition"`: the worker keeps `eval_set()`'s failure thresholds (`fail_on_error`, `continue_on_fail`), retry budget and treatment of a `resume` log. A crashed log is recovered with `incomplete_action` and `incomplete_max`; a log that is complete, on entry or once recovered, is returned without running the task; a log of another sample shuffle under a `limit` is ignored. Unlike `eval_set()`, the worker does not resume a complete log to catch up a scanner (dispatch the task under `"runner"` for that). Retries are immediate and rerun the same task object, so `retry_wait` and `retry_connections` do not apply, and with `retry_immediate=False` there are at most `retry_attempts` attempts in all (at least one); each failed attempt leaves its `error` log. Capture again before re-dispatching a task whose worker died: its `resume` log may be stale.
+    """
+
 
 # The version each optional field was introduced in. A document may not use a
 # field newer than the version it declares: the declaration is what an older
@@ -228,6 +241,7 @@ _FIELD_MIN_VERSION: dict[str, int] = {
     "overrides": 3,
     "scanners": 7,
     "empty_attempt": 8,
+    "completion": 9,
 }
 
 # the same rule for fields of a *task* entry. It needs its own dict rather than
