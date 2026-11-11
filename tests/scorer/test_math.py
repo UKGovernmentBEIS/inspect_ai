@@ -431,6 +431,32 @@ def test_grouped_thousands_are_treated_as_numbers(answer: str, target: str) -> N
 
 
 @pytest.mark.parametrize(
+    "answer,target,status",
+    [
+        (r"\boxed{11010_{2}}", "11010_2", "correct"),
+        (r"\boxed{11010_2}", "11010_{2}", "correct"),
+        (r"\boxed{-221_{3}}", "-221_3", "correct"),
+        (r"\boxed{0.0011_2}", "0.0011_{2}", "correct"),
+        (r"\boxed{141_13}", "141_{13}", "correct"),
+        # the underscore is a base subscript, not Python's digit separator
+        (r"\boxed{110102}", "11010_2", "incorrect"),
+    ],
+)
+def test_base_subscript_with_or_without_braces(
+    answer: str, target: str, status: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == status
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [("1_000", "1000"), ("1_000_000", "1000000"), ("1_2_3", "123")],
+)
+def test_underscore_digit_grouping_is_still_a_number(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
     "answer",
     ["(1,2)", "(1, 2)", "{1,2,3}", "[1,2]", "1,23", "1,2345"],
 )
