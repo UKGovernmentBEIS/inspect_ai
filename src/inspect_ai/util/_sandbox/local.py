@@ -15,12 +15,16 @@ from .environment import (
     SandboxUserUnsupportedError,
 )
 from .limits import (
+    OutputLimitExceededError,
     SandboxEnvironmentLimits,
     verify_read_file_size,
 )
 from .registry import sandboxenv
 
 logger = getLogger(__name__)
+
+# Bytes requested per read once a file turns out longer than stat() reported.
+_READ_STEP_SIZE = 1024**2
 
 
 @sandboxenv(name="local")
@@ -179,12 +183,29 @@ class LocalSandboxEnvironment(SandboxEnvironment):
             )
         file = self._resolve_file(file)
         verify_read_file_size(file)
-        if text:
-            with open(file, "r", newline="", encoding="utf-8") as f:
-                return f.read()
-        else:
-            with open(file, "rb") as f:
-                return f.read()
+        # stat() does not give the length of a device, a /proc entry or a file
+        # that grows after the check, so the read itself is bounded too.
+        limit = SandboxEnvironmentLimits.MAX_READ_FILE_SIZE
+        parts: list[bytes] = []
+        remaining = limit + 1
+        with open(file, "rb") as f:
+            # one request sized for the reported length, then fixed steps for
+            # whatever stat() did not account for
+            request = os.fstat(f.fileno()).st_size + 1
+            while remaining:
+                chunk = f.read(min(remaining, request))
+                if not chunk:
+                    break
+                parts.append(chunk)
+                remaining -= len(chunk)
+                request = _READ_STEP_SIZE
+        if not remaining:
+            raise OutputLimitExceededError(
+                limit_str=SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR,
+                truncated_output=None,
+            )
+        contents = b"".join(parts)
+        return contents.decode("utf-8") if text else contents
 
     def default_polling_interval(self) -> float:
         return 0.2

@@ -1,12 +1,17 @@
 import os
+import threading
 import warnings
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from inspect_ai.util import SandboxUserUnsupportedError
+from inspect_ai.util import OutputLimitExceededError, SandboxUserUnsupportedError
 from inspect_ai.util._sandbox._cli import SANDBOX_CLI
+from inspect_ai.util._sandbox.limits import (
+    override_max_read_file_size,
+    verify_read_file_size,
+)
 from inspect_ai.util._sandbox.local import LocalSandboxEnvironment
 from inspect_ai.util._subprocess import ExecResult
 
@@ -257,3 +262,93 @@ async def test_sample_cleanup_continues_after_server_stop_failure(
         "Failed to stop local sandbox-tools server: %s",
         failing_stop.side_effect,
     )
+
+
+async def test_local_read_file_limit_applies_to_file_grown_after_size_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = LocalSandboxEnvironment()
+
+    def verify_then_grow(file: str) -> None:
+        verify_read_file_size(file)
+        with open(file, "ab") as f:
+            f.write(b"y" * 8)
+
+    try:
+        monkeypatch.setattr(
+            "inspect_ai.util._sandbox.local.verify_read_file_size", verify_then_grow
+        )
+        with override_max_read_file_size(16):
+            await sandbox.write_file("grown", b"x" * 16)
+            with pytest.raises(OutputLimitExceededError):
+                await sandbox.read_file("grown")
+            await sandbox.write_file("grown", b"x" * 16)
+            with pytest.raises(OutputLimitExceededError):
+                await sandbox.read_file("grown", False)
+            await sandbox.write_file("grown", b"x" * 8)
+            assert await sandbox.read_file("grown", False) == b"x" * 8 + b"y" * 8
+    finally:
+        sandbox.directory.cleanup()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires named pipes")
+async def test_local_read_file_collects_data_delivered_in_pieces() -> None:
+    sandbox = LocalSandboxEnvironment()
+    pieces = [b"ab", b"cd\r\n", b"ef"]
+
+    def write_pieces(path: Path) -> None:
+        with open(path, "wb", buffering=0) as f:
+            for piece in pieces:
+                f.write(piece)
+
+    try:
+        for limit, over in [(8, False), (7, True)]:
+            pipe = Path(sandbox.directory.name) / f"pipe{limit}"
+            os.mkfifo(pipe)
+            writer = threading.Thread(target=write_pieces, args=(pipe,), daemon=True)
+            writer.start()
+            try:
+                with override_max_read_file_size(limit):
+                    if over:
+                        with pytest.raises(OutputLimitExceededError):
+                            await sandbox.read_file(pipe.name)
+                    else:
+                        assert await sandbox.read_file(pipe.name) == "abcd\r\nef"
+            finally:
+                writer.join(timeout=10)
+            assert not writer.is_alive()
+    finally:
+        sandbox.directory.cleanup()
+
+
+@pytest.mark.skipif(
+    not Path("/proc/self/status").exists(), reason="requires a /proc filesystem"
+)
+async def test_local_read_file_limit_applies_when_stat_size_is_zero() -> None:
+    sandbox = LocalSandboxEnvironment()
+    try:
+        # stat() reports 0 bytes for a /proc entry whatever its content
+        os.symlink("/proc/self/status", Path(sandbox.directory.name) / "status")
+        with override_max_read_file_size(16):
+            with pytest.raises(OutputLimitExceededError):
+                await sandbox.read_file("status")
+    finally:
+        sandbox.directory.cleanup()
+
+
+async def test_local_read_file_preserves_newlines_and_bytes() -> None:
+    sandbox = LocalSandboxEnvironment()
+    try:
+        await sandbox.write_file("crlf", b"a\r\nb\n")
+        with override_max_read_file_size(5):
+            assert await sandbox.read_file("crlf") == "a\r\nb\n"
+            assert await sandbox.read_file("crlf", False) == b"a\r\nb\n"
+        # the limit counts bytes, and a multibyte character may end exactly on it
+        await sandbox.write_file("accented", "\u00e9" * 8)
+        with override_max_read_file_size(16):
+            assert await sandbox.read_file("accented") == "\u00e9" * 8
+        await sandbox.write_file("invalid", b"\xff")
+        with pytest.raises(UnicodeDecodeError):
+            await sandbox.read_file("invalid")
+    finally:
+        sandbox.directory.cleanup()
