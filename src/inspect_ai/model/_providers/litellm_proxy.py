@@ -23,6 +23,7 @@ from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
+from inspect_ai._util.redact import is_redacted_url, redacted_names
 from inspect_ai.log._samples import sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
@@ -297,9 +298,16 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         # couldn't be read
         self._alias_target: str | None = None
         self._alias_error: str | None = None
-        if fetch_model_info and self.api_key != MODEL_INFO_LOOKUP_API_KEY:
+        headers = dict(self.model_args.get("default_headers") or {})
+        # headers and a base URL read back from an eval log are redacted, and
+        # can't authenticate the lookup either
+        if (
+            fetch_model_info
+            and self.api_key != MODEL_INFO_LOOKUP_API_KEY
+            and not redacted_names(headers)
+            and not is_redacted_url(self.base_url)
+        ):
             assert self.base_url is not None and self.api_key is not None
-            headers = dict(self.model_args.get("default_headers") or {})
             deployments = proxy_deployments(self.base_url, self.api_key, headers)
             aliases = proxy_aliases(self.base_url, self.api_key, headers)
             alias = self.service_model_name()

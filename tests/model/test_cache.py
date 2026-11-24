@@ -159,6 +159,27 @@ async def test_cache_shares_entries_across_credentials(
     assert calls == 1
 
 
+@pytest.mark.parametrize("model_arg", ["auth_token", "stop_token"])
+async def test_cache_keeps_entries_apart_for_other_model_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_arg: str
+) -> None:
+    """A model arg that logs record as redacted still tells two models apart."""
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    calls = 0
+
+    async def generate_output(*args: Any, **kwargs: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.from_content(model="mockllm", content="3")
+
+    for value in ["first", "second"]:
+        model_args: dict[str, Any] = {model_arg: value}
+        model = get_model("mockllm/model", memoize=False, **model_args)
+        monkeypatch.setattr(model.api, "generate", generate_output)
+        assert (await model.generate("Hello", cache=True)).completion == "3"
+    assert calls == 2
+
+
 _fail_after_generate = {"fail": False}
 
 

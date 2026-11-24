@@ -1,17 +1,19 @@
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
     BaseModel,
     Field,
     ValidationInfo,
+    WrapSerializer,
     field_validator,
     model_validator,
 )
 from typing_extensions import TypedDict
 
 from inspect_ai._util.constants import DEFAULT_BATCH_SIZE, DESERIALIZING
+from inspect_ai._util.redact import redact_credentials
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._json import JSONSchema
@@ -409,6 +411,27 @@ def generate_config_dict(config: GenerateConfig) -> dict[str, Any]:
     if isinstance(config.cache, CachePolicy) and config.cache.expiry is None:
         config_dict["cache"]["expiry"] = None
     return config_dict
+
+
+def generate_config_for_log(config: GenerateConfig) -> GenerateConfig:
+    """`config` as logs record it, with credentials in `extra_headers` redacted.
+
+    Types that record a config serialize it through this function. The config
+    itself keeps its headers, which are sent with requests.
+    """
+    if not config.extra_headers:
+        return config
+    return config.model_copy(
+        update={"extra_headers": redact_credentials(config.extra_headers)}
+    )
+
+
+GenerateConfigForLog = Annotated[
+    GenerateConfig,
+    # a lambda has no return annotation, which keeps the field's schema
+    WrapSerializer(lambda config, handler: handler(generate_config_for_log(config))),
+]
+"""A `GenerateConfig` field of a type that logs record (see `generate_config_for_log()`)."""
 
 
 def active_generate_config() -> GenerateConfig:
