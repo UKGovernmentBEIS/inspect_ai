@@ -12,7 +12,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import filesystem
+from inspect_ai._util.file import FileSystem, filesystem
 from inspect_ai._view._csp import CSP_FILENAME, read_content_security_policy
 from inspect_ai._view._dist import resolve_dist_directory
 from inspect_ai.dataset import Sample
@@ -22,6 +22,7 @@ from inspect_ai.log._bundle import (
     bundle_log_dir,
     copy_log_files,
     embed_log_dir,
+    move_output,
 )
 from inspect_ai.scorer import match
 
@@ -58,6 +59,28 @@ def test_s3_bundle(mock_s3) -> None:
     asset_names = [os.path.basename(a.name) for a in assets]
     assert "index.js" in asset_names
     assert "index.css" in asset_names
+
+
+@pytest.mark.slow
+@skip_if_trio
+def test_s3_bundle_overwrite(mock_s3) -> None:
+    s3_fs = filesystem("s3://test-bucket/")
+    base_dir = "s3://test-bucket/test_s3_bundle_overwrite"
+    log_dir = f"{base_dir}/logs"
+    output_dir = f"{base_dir}/view"
+    _eval_logs(log_dir)
+    bundle_log_dir(log_dir, output_dir)
+    s3_fs.touch(f"{output_dir}/stale.txt")
+
+    bundle_log_dir(log_dir, output_dir, overwrite=True)
+
+    assert not s3_fs.exists(f"{output_dir}/stale.txt")
+    assert s3_fs.exists(f"{output_dir}/index.html")
+    assert s3_fs.exists(f"{output_dir}/logs/listing.json")
+    assert sorted(os.path.basename(f.name) for f in s3_fs.ls(base_dir)) == [
+        "logs",
+        "view",
+    ]
 
 
 def test_bundle() -> None:
@@ -198,6 +221,67 @@ def test_bundle_hf_output_dir_allowed(monkeypatch) -> None:
     bundle_log_dir(log_dir=".", output_dir="hf/username/myspace")
 
 
+def _eval_logs(log_dir: Path | str) -> None:
+    eval(
+        tasks=[
+            Task(dataset=[Sample(input="Say Hello", target="Hello")], scorer=match())
+        ],
+        model="mockllm/model",
+        log_dir=str(log_dir),
+    )
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_bundle_overwrite_keeps_previous_bundle_when_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_dir = tmp_path / "logs"
+    output_dir = tmp_path / "output"
+    _eval_logs(log_dir)
+    bundle_log_dir(str(log_dir), str(output_dir))
+    previous_bundle = _files(output_dir)
+
+    put_file = FileSystem.put_file
+    calls = 0
+
+    def put_file_then_fail(self: FileSystem, lpath: str, rpath: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise OSError("simulated copy failure")
+        put_file(self, lpath, rpath)
+
+    monkeypatch.setattr(FileSystem, "put_file", put_file_then_fail)
+
+    with pytest.raises(OSError, match="simulated copy failure"):
+        bundle_log_dir(str(log_dir), str(output_dir), overwrite=True)
+
+    assert _files(output_dir) == previous_bundle
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["logs", "output"]
+
+
+def test_bundle_overwrite_replaces_previous_bundle(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    output_dir = tmp_path / "output"
+    _eval_logs(log_dir)
+    bundle_log_dir(str(log_dir), str(output_dir))
+    (output_dir / "stale.txt").write_text("left by the previous bundle")
+
+    bundle_log_dir(str(log_dir), str(output_dir), overwrite=True)
+
+    assert not (output_dir / "stale.txt").exists()
+    assert (output_dir / "index.html").exists()
+    assert (output_dir / "logs" / "listing.json").exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["logs", "output"]
+
+
 _LOG_NAME = "2024-01-01T00-00-00+00-00_task_abc.eval"
 
 
@@ -218,6 +302,80 @@ def test_bundle_copies_nested_log_names(memory_fs: Any, tmp_path: Path) -> None:
 
     assert (bundle_logs / "sub" / _LOG_NAME).read_bytes() == b"log"
     assert (bundle_logs / "sub" / "eval-set.json").read_bytes() == b"{}"
+
+
+def test_move_output_replaces_remote_directory(memory_fs: Any, tmp_path: Path) -> None:
+    memory_fs.pipe("/view/stale.txt", b"old")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_bytes(b"new")
+    (tmp_path / "assets" / "index.js").write_bytes(b"js")
+
+    move_output(str(tmp_path), "memory://view", lambda _: None)
+
+    assert memory_fs.cat("/view/index.html") == b"new"
+    assert memory_fs.cat("/view/assets/index.js") == b"js"
+    assert not memory_fs.exists("/view/stale.txt")
+    assert memory_fs.ls("/", detail=False) == ["/view"]
+
+
+def test_move_output_keeps_remote_files_when_copy_fails(
+    memory_fs: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory_fs.pipe("/view/old.txt", b"old")
+    (tmp_path / "index.html").write_bytes(b"new")
+
+    def fail(self: FileSystem, lpath: str, rpath: str) -> None:
+        raise OSError("simulated copy failure")
+
+    monkeypatch.setattr(FileSystem, "put_file", fail)
+
+    with pytest.raises(OSError, match="simulated copy failure"):
+        move_output(str(tmp_path), "memory://view", lambda _: None)
+
+    assert memory_fs.cat("/view/old.txt") == b"old"
+
+
+def test_move_output_restores_previous_directory_when_rename_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    source.mkdir()
+    output_dir.mkdir()
+    (source / "index.html").write_bytes(b"new")
+    (output_dir / "index.html").write_bytes(b"old")
+    replace = os.replace
+
+    def fail_for_staging(src: str, dst: str) -> None:
+        if src.endswith(".tmp"):
+            raise OSError("simulated rename failure")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_for_staging)
+
+    with pytest.raises(OSError, match="simulated rename failure"):
+        move_output(str(source), str(output_dir), lambda _: None)
+
+    assert _files(output_dir) == {"index.html": b"old"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "source"]
+
+
+def test_move_output_refuses_current_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    source.mkdir()
+    output_dir.mkdir()
+    (source / "index.html").write_bytes(b"new")
+    (output_dir / "index.html").write_bytes(b"old")
+    monkeypatch.chdir(output_dir)
+
+    with pytest.raises(PrerequisiteError, match="current working directory"):
+        move_output(str(source), ".", lambda _: None)
+
+    assert _files(output_dir) == {"index.html": b"old"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "source"]
 
 
 @pytest.mark.parametrize("name", [f"sub/../../escaped/{_LOG_NAME}", f"./{_LOG_NAME}"])

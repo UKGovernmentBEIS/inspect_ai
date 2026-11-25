@@ -5,12 +5,18 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
-from inspect_ai._util.file import absolute_file_path, filesystem
+from inspect_ai._util.file import (
+    FileSystem,
+    absolute_file_path,
+    filesystem,
+    local_path,
+)
 from inspect_ai._view._csp import read_content_security_policy
 
 from ._file import (
@@ -335,11 +341,46 @@ def move_output(
     p: Callable[[int], None],
     fs_options: dict[str, Any] = {},
 ) -> None:
+    """Copy the bundle in `from_dir` to `to_dir`, replacing any existing `to_dir`.
+
+    A local `to_dir` is replaced only after the bundle has been copied into a
+    sibling staging directory, so a failed or interrupted copy leaves the
+    previous bundle in place.
+
+    Object stores have no directory rename, so files are written directly into
+    `to_dir` and the previous bundle's other files are removed afterwards. A
+    failed copy removes nothing, but files already written hold new content.
+    """
     output_fs = filesystem(to_dir, fs_options)
 
-    # remove any existing target directory
-    if output_fs.exists(to_dir):
-        output_fs.rm(to_dir, recursive=True)
+    if output_fs.is_local():
+        target_dir = local_path(to_dir).rstrip("/" + os.sep)
+        _check_replaceable(target_dir)
+        staging_dir = f"{target_dir}.{uuid.uuid4().hex}.tmp"
+        try:
+            _copy_bundle(from_dir, staging_dir, p, output_fs)
+            _swap_dir(staging_dir, target_dir)
+        except BaseException:
+            _discard(staging_dir)
+            raise
+    else:
+        previous = (
+            output_fs.ls(to_dir, recursive=True) if output_fs.exists(to_dir) else []
+        )
+        copied = _copy_bundle(from_dir, to_dir, p, output_fs)
+        keep = {output_fs.fs._strip_protocol(path) for path in copied}
+        for file in previous:
+            path = output_fs.fs._strip_protocol(file.name)
+            if path not in keep:
+                # rm_file takes the path literally, rm() would expand "[...]"
+                output_fs.fs.rm_file(path)
+
+
+def _copy_bundle(
+    from_dir: str, to_dir: str, p: Callable[[int], None], output_fs: FileSystem
+) -> list[str]:
+    """Copy the files under `from_dir` into `to_dir` and return their new paths."""
+    copied: list[str] = []
 
     # Now copy the files
     dir_contents = list(os.walk(from_dir))
@@ -373,7 +414,47 @@ def move_output(
                 src = os.path.join(root, working_file)
                 dest = os.path.join(to_dir, target_path)
                 output_fs.put_file(src, dest)
+                copied.append(dest)
                 tick()
+
+    return copied
+
+
+def _check_replaceable(path: str) -> None:
+    """Refuse local output directories that cannot be swapped for a new one."""
+    if os.path.islink(path):
+        raise PrerequisiteError(
+            f"The output directory '{path}' is a symbolic link. Choose another output directory."
+        )
+    if os.path.exists(path) and os.path.samefile(path, os.getcwd()):
+        raise PrerequisiteError(
+            f"The output directory '{path}' is the current working directory. Choose another output directory."
+        )
+
+
+def _swap_dir(new_dir: str, target_dir: str) -> None:
+    """Rename `new_dir` to `target_dir`, keeping the old one if that fails."""
+    backup_dir = f"{new_dir}.old"
+    if os.path.exists(target_dir):
+        os.replace(target_dir, backup_dir)
+    try:
+        os.replace(new_dir, target_dir)
+    except BaseException:
+        if os.path.exists(backup_dir):
+            os.replace(backup_dir, target_dir)
+        raise
+    _discard(backup_dir)
+
+
+def _discard(path: str) -> None:
+    """Remove a leftover file or directory, warning if that is not possible."""
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError as ex:
+        logger.warning(f"Unable to remove '{path}': {ex}")
 
 
 @contextmanager
