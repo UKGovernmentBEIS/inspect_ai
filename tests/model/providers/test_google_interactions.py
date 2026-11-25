@@ -679,6 +679,241 @@ async def test_interactions_stream_accumulator_multihop() -> None:
     assert len(acc.terminal_interaction["steps"]) == 2
 
 
+async def test_interactions_sdk_retries_disabled_no_multiplication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interactions client suppresses SDK retries so Inspect owns retry budgets."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    api = GoogleGenAIAPI(
+        "gemini-4-hydrogen", None, None, GenerateConfig(), interactions_api=True
+    )
+    client = api.model_client(
+        api._http_options(GenerateConfig(), for_interactions=True),
+        for_interactions=True,
+    )
+    retry_cfg = client.aio.interactions.sdk_configuration.retry_config
+    assert retry_cfg is not None
+    assert getattr(retry_cfg, "max_retries", None) == 0
+
+    transport = _StubTransport(
+        [
+            _json_response(
+                {"error": {"code": "internal", "message": "transient 500"}},
+                status_code=500,
+            ),
+            _json_response(_make_interaction(interaction_id="", text="recovered")),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, transport)
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out = await model.generate(
+            "retry me",
+            config=GenerateConfig(max_retries=2, timeout=30),
+        )
+
+    assert out.completion == "recovered"
+    assert len(transport.requests) == 2
+
+
+async def test_interactions_gemini_vs_vertex_safety_settings_wire_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini Developer API filters Vertex-only harm categories and maps block_none -> off."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    gemini_transport = _StubTransport(
+        [_json_response(_make_interaction(interaction_id="", text="ok"))]
+    )
+    _patch_default_async_client(monkeypatch, gemini_transport)
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        await model.generate("hello")
+
+    assert len(gemini_transport.bodies) == 1
+    body = gemini_transport.bodies[0]
+    assert body is not None
+    safety = body.get("safety_settings")
+    assert isinstance(safety, list) and len(safety) > 0
+    categories = {item["type"] for item in safety}
+    thresholds = {item["threshold"] for item in safety}
+    assert "civic_integrity" not in categories
+    assert not any(c.startswith("image_") for c in categories)
+    assert "block_none" not in thresholds
+    assert thresholds == {"off"}
+
+
+async def test_interactions_stateless_zero_id_leakage_vs_stateful_chaining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stateless mode sends store=False and never chains; stateful mode chains IDs."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+
+    from inspect_ai.model import ChatMessageTool, ChatMessageUser
+
+    # Stateless multi-turn replay: server returns empty id ("") -> normalized to None,
+    # and even if history has a response_id, store=False never sends previous_interaction_id.
+    stateless_transport = _StubTransport(
+        [
+            _json_response(
+                _make_interaction(
+                    interaction_id="",
+                    status="requires_action",
+                    steps=[
+                        {
+                            "type": "function_call",
+                            "id": "call_stateless",
+                            "name": "ping",
+                            "arguments": {"x": 1},
+                        }
+                    ],
+                )
+            ),
+            _json_response(_make_interaction(interaction_id="", text="done")),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, stateless_transport)
+    ping_tool = ToolInfo(
+        name="ping",
+        description="Ping",
+        parameters=ToolParams(properties={"x": ToolParam(type="integer")}),
+    )
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out1 = await model.generate("run ping", tools=[ping_tool])
+        assert out1.response_id is None
+        out2 = await model.generate(
+            [
+                ChatMessageUser(content="run ping"),
+                out1.message,
+                ChatMessageTool(
+                    content="pong", tool_call_id="call_stateless", function="ping"
+                ),
+            ],
+            tools=[ping_tool],
+        )
+        assert out2.response_id is None
+        assert out2.completion == "done"
+
+    assert stateless_transport.bodies[0] is not None
+    assert stateless_transport.bodies[1] is not None
+    assert stateless_transport.bodies[0]["store"] is False
+    assert "previous_interaction_id" not in stateless_transport.bodies[0]
+    assert stateless_transport.bodies[1]["store"] is False
+    assert "previous_interaction_id" not in stateless_transport.bodies[1]
+
+    # Stateful mode: store=True, preserves response_id, chains previous_interaction_id
+    stateful_transport = _StubTransport(
+        [
+            _json_response(
+                _make_interaction(interaction_id="int_chain_1", text="turn 1")
+            ),
+            _json_response(
+                _make_interaction(interaction_id="int_chain_2", text="turn 2")
+            ),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, stateful_transport)
+
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        interactions_store=True,
+        memoize=False,
+    ) as model:
+        s1 = await model.generate("first")
+        assert s1.response_id == "int_chain_1"
+        s2 = await model.generate(
+            [
+                ChatMessageUser(content="first"),
+                s1.message,
+                ChatMessageUser(content="second"),
+            ]
+        )
+        assert s2.response_id == "int_chain_2"
+
+    assert stateful_transport.bodies[0] is not None
+    assert stateful_transport.bodies[1] is not None
+    assert stateful_transport.bodies[0]["store"] is True
+    assert stateful_transport.bodies[1]["store"] is True
+    assert stateful_transport.bodies[1]["previous_interaction_id"] == "int_chain_1"
+
+
+async def test_interactions_vertex_multimodal_inline_pdf_and_tool_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vertex AI Interactions sends inline PDF and tool-result image natively without Files API."""
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-proj")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
+    monkeypatch.setenv("VERTEX_API_KEY", "vertex-express-key")
+
+    from inspect_ai._util.content import ContentDocument, ContentImage, ContentText
+    from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ChatMessageUser
+
+    tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    tiny_pdf_b64 = "JVBERi0xLjQK"  # "%PDF-1.4\n"
+
+    transport = _StubTransport(
+        [_json_response(_make_interaction(interaction_id="", text="seen both"))]
+    )
+    _patch_default_async_client(monkeypatch, transport)
+
+    async with get_model(
+        "google/vertex/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out = await model.generate(
+            [
+                ChatMessageUser(
+                    content=[
+                        ContentText(text="Inspect PDF and screenshot"),
+                        ContentDocument(
+                            document=f"data:application/pdf;base64,{tiny_pdf_b64}",
+                            mime_type="application/pdf",
+                        ),
+                    ]
+                ),
+                ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_shot",
+                            function="screenshot",
+                            arguments={},
+                        )
+                    ],
+                ),
+                ChatMessageTool(
+                    content=[
+                        ContentText(text="Rendered view"),
+                        ContentImage(image=f"data:image/png;base64,{tiny_png_b64}"),
+                    ],
+                    tool_call_id="call_shot",
+                    function="screenshot",
+                ),
+            ]
+        )
+
+    assert out.completion == "seen both"
+    assert len(transport.requests) == 1
+    assert "aiplatform.googleapis.com/v1beta1/" in str(transport.requests[0].url)
+    assert str(transport.requests[0].url).endswith("/interactions")
+    body = transport.bodies[0]
+    assert body is not None
+    steps = body["input"]
+    user_step = steps[0]
+    assert any(c.get("type") == "document" for c in user_step["content"])
+    result_steps = [s for s in steps if s.get("type") == "function_result"]
+    assert len(result_steps) == 1
+    result_items = result_steps[0]["result"]
+    assert isinstance(result_items, list)
+    assert any(item.get("type") == "image" for item in result_items)
+
+
 # ---------------------------------------------------------------------------
 # Live Gemini Developer API & Vertex AI Parity Tests (opt-in)
 # ---------------------------------------------------------------------------
