@@ -147,6 +147,9 @@ _INTERACTIONS_AUTO_ROUTE_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
 _SAFETY_MARKERS: tuple[str, ...] = (
     "safety",
     "content_filter",
+    "content_blocked",
+    "input blocked",
+    "blocked by gemini",
     "prohibited",
     "recitation",
     "blocklist",
@@ -181,6 +184,7 @@ _NON_RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
         "unimplemented",
         "safety",
         "content_filter",
+        "content_blocked",
         "policy_violation",
         "bad_request",
         "cancelled",

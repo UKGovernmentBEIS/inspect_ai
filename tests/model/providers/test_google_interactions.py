@@ -549,6 +549,17 @@ async def test_interactions_http400_safety_and_context_overflow(
             _json_response(
                 {
                     "error": {
+                        "code": "content_blocked",
+                        "message": (
+                            "Input blocked: This request was blocked by Gemini's filters."
+                        ),
+                    }
+                },
+                status_code=400,
+            ),
+            _json_response(
+                {
+                    "error": {
                         "code": "invalid_argument",
                         "message": "Input exceeds maximum number of tokens allowed",
                     }
@@ -565,12 +576,18 @@ async def test_interactions_http400_safety_and_context_overflow(
         out_safety = await model.generate(
             "blocked", config=GenerateConfig(max_retries=2)
         )
+        out_content_blocked = await model.generate(
+            "blocked by filter", config=GenerateConfig(max_retries=2)
+        )
         out_length = await model.generate(
             "too long", config=GenerateConfig(max_retries=2)
         )
 
-    assert len(transport.requests) == 2  # zero retries on either 400
+    assert len(transport.requests) == 3  # zero retries on any 400
     assert out_safety.stop_reason == "content_filter"
+    assert out_content_blocked.stop_reason == "content_filter"
+    assert out_content_blocked.choices[0].stop_details is not None
+    assert out_content_blocked.choices[0].stop_details.type == "content_blocked"
     assert out_length.stop_reason == "model_length"
 
 

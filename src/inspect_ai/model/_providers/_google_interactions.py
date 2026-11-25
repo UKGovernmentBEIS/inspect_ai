@@ -239,6 +239,9 @@ _FOREIGN_INTERNAL_KEYS: frozenset[str] = frozenset(
 _SAFETY_ERROR_MARKERS: tuple[str, ...] = (
     "safety",
     "content_filter",
+    "content_blocked",
+    "input blocked",
+    "blocked by gemini",
     "prohibited",
     "recitation",
     "blocklist",
