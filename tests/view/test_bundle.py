@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -376,6 +377,72 @@ def test_move_output_refuses_current_directory(
 
     assert _files(output_dir) == {"index.html": b"old"}
     assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "source"]
+
+
+def test_move_output_replaces_directory_that_cannot_be_renamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    source.mkdir()
+    output_dir.mkdir()
+    (source / "index.html").write_bytes(b"new")
+    (output_dir / "index.html").write_bytes(b"old")
+
+    replace = os.replace
+
+    def fail_for_backup(src: str, dst: str) -> None:
+        # what overlayfs does for a directory that comes from an image layer
+        if dst.endswith(".old"):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_for_backup)
+
+    move_output(str(source), str(output_dir), lambda _: None)
+
+    assert _files(output_dir) == {"index.html": b"new"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "source"]
+
+
+@pytest.mark.parametrize("scheme", ["file://", "local://"])
+def test_move_output_writes_to_the_path_fsspec_resolves(
+    scheme: str, tmp_path: Path
+) -> None:
+    source = tmp_path / "source"
+    other_dir = tmp_path / "my site"
+    source.mkdir()
+    other_dir.mkdir()
+    (source / "index.html").write_bytes(b"new")
+    (other_dir / "keep.txt").write_bytes(b"keep")
+    output_dir = f"{scheme}{tmp_path.as_posix()}/my%20site"
+
+    move_output(str(source), output_dir, lambda _: None)
+
+    assert _files(other_dir) == {"keep.txt": b"keep"}
+    assert _files(tmp_path / "my%20site") == {"index.html": b"new"}
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "my site",
+        "my%20site",
+        "source",
+    ]
+
+
+def test_move_output_refuses_symbolic_link(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    linked_dir = tmp_path / "linked"
+    output_dir = tmp_path / "output"
+    source.mkdir()
+    linked_dir.mkdir()
+    (source / "index.html").write_bytes(b"new")
+    (linked_dir / "index.html").write_bytes(b"old")
+    output_dir.symlink_to(linked_dir, target_is_directory=True)
+
+    with pytest.raises(PrerequisiteError, match="symbolic link"):
+        move_output(str(source), str(output_dir), lambda _: None)
+
+    assert output_dir.is_symlink()
+    assert _files(linked_dir) == {"index.html": b"old"}
 
 
 @pytest.mark.parametrize("name", [f"sub/../../escaped/{_LOG_NAME}", f"./{_LOG_NAME}"])

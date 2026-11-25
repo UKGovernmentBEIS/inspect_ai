@@ -1,3 +1,4 @@
+import errno
 import html
 import logging
 import math
@@ -11,12 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
-from inspect_ai._util.file import (
-    FileSystem,
-    absolute_file_path,
-    filesystem,
-    local_path,
-)
+from inspect_ai._util.file import FileSystem, absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
 
 from ._file import (
@@ -354,7 +350,9 @@ def move_output(
     output_fs = filesystem(to_dir, fs_options)
 
     if output_fs.is_local():
-        target_dir = local_path(to_dir).rstrip("/" + os.sep)
+        # not local_path(): it decodes "%xx", so it can name another directory
+        # than the one fsspec checks and writes to
+        target_dir = output_fs.fs._strip_protocol(to_dir)
         _check_replaceable(target_dir)
         staging_dir = f"{target_dir}.{uuid.uuid4().hex}.tmp"
         try:
@@ -436,7 +434,13 @@ def _swap_dir(new_dir: str, target_dir: str) -> None:
     """Rename `new_dir` to `target_dir`, keeping the old one if that fails."""
     backup_dir = f"{new_dir}.old"
     if os.path.exists(target_dir):
-        os.replace(target_dir, backup_dir)
+        try:
+            os.replace(target_dir, backup_dir)
+        except OSError as ex:
+            if ex.errno != errno.EXDEV:
+                raise
+            # overlayfs cannot rename a directory that comes from an image layer
+            shutil.move(target_dir, backup_dir)
     try:
         os.replace(new_dir, target_dir)
     except BaseException:
