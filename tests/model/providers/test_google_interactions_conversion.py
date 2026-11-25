@@ -20,6 +20,7 @@ from google.genai.types import (
     HarmBlockMethod,
     HarmBlockThreshold,
     HarmCategory,
+    SafetySetting,
     SafetySettingDict,
 )
 
@@ -47,6 +48,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED
 from inspect_ai.model._generate_config import (
     GenerateConfig,
     ImageOutput,
@@ -56,8 +58,10 @@ from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.model._providers._google_interactions import (
     INTERACTIONS_RESPONSE_ID_KEY,
+    INTERACTIONS_STEPS_KEY,
     INTERACTIONS_THOUGHT_KEY,
     SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+    _acknowledge_safety_decisions_in_steps,
     find_previous_interaction_id,
     has_mixed_assistant_turn,
     interactions_chat_choices,
@@ -81,6 +85,7 @@ from inspect_ai.model._providers._google_interactions import (
     utf8_byte_offset_to_char_offset,
 )
 from inspect_ai.model._providers._google_reasoning import (
+    GEMINI_COMPUTER_ARGS_KEY,
     GEMINI_FUNCTION_CALL_ID_KEY,
     GEMINI_FUNCTION_KEY,
     gemini_3_plus,
@@ -518,6 +523,7 @@ def test_has_mixed_assistant_turn_and_resolve_store_mode(
         is_vertex=False,
     )
     assert default_mode.store is False
+    assert default_mode.background is False
     assert default_mode.fallback_reason is None
 
     # background=True enables store
@@ -529,6 +535,7 @@ def test_has_mixed_assistant_turn_and_resolve_store_mode(
         is_vertex=True,
     )
     assert bg_mode.store is True
+    assert bg_mode.background is True
 
     # Gemini API permits store=True on mixed assistant turns
     gemini_mixed = resolve_store_mode(
@@ -539,6 +546,7 @@ def test_has_mixed_assistant_turn_and_resolve_store_mode(
         is_vertex=False,
     )
     assert gemini_mixed.store is True
+    assert gemini_mixed.background is False
     assert gemini_mixed.fallback_reason is None
 
     # Vertex AI falls back to store=False on mixed assistant turn without previous_interaction_id
@@ -551,6 +559,7 @@ def test_has_mixed_assistant_turn_and_resolve_store_mode(
             is_vertex=True,
         )
     assert vertex_mixed.store is False
+    assert vertex_mixed.background is False
     assert vertex_mixed.fallback_reason == "vertex_mixed_assistant_turn"
     assert any("falling back to store=False" in r.message for r in caplog.records)
 
@@ -563,6 +572,7 @@ def test_has_mixed_assistant_turn_and_resolve_store_mode(
         is_vertex=True,
     )
     assert vertex_chained.store is True
+    assert vertex_chained.background is False
     assert vertex_chained.previous_interaction_id == "v1_prev"
 
 
@@ -2131,3 +2141,741 @@ def test_additional_edge_cases_orphan_server_tool_errors_and_boundaries(
         }
     ]
     inter.SafetySetting.model_validate(safety_with_method[0])
+
+
+# ===========================================================================
+# Group 11: Iteration 2 Surgical Bug-Fix Regressions & Edge Cases
+# ===========================================================================
+
+
+@pytest.mark.parametrize("tool_name", ["file_search", "url_context", "google_maps"])
+def test_client_tool_names_not_hijacked_without_explicit_options(
+    tool_name: str,
+) -> None:
+    model_info = _StubModelInfo("gemini-4-hydrogen")
+    plain_tool = ToolInfo(
+        name=tool_name,
+        description=f"Client function named {tool_name}",
+        parameters=ToolParams(
+            properties={"query": JSONSchema(type="string")},
+            required=["query"],
+        ),
+        options=None,
+    )
+    wire = interactions_tools([plain_tool], model_info)
+    assert len(wire) == 1
+    assert wire[0]["type"] == "function"
+    assert wire[0]["name"] == tool_name
+    assert wire[0]["parameters"]["required"] == ["query"]
+    assert not is_interactions_native_tool_configured([plain_tool], model_info)
+    inter.Function.model_validate(wire[0])
+
+
+def test_explicit_server_tool_options_work_and_gate_on_gemini_version() -> None:
+    g4 = _StubModelInfo("gemini-4-hydrogen")
+    g15 = _StubModelInfo("gemini-1.5-pro")
+
+    tools = [
+        ToolInfo(
+            name="custom_url_tool",
+            description="URL context via options",
+            options={"type": "url_context"},
+        ),
+        ToolInfo(
+            name="custom_fs_tool",
+            description="File search via nested options",
+            options={"file_search": {"file_search_store_names": ["stores/a"]}},
+        ),
+        ToolInfo(
+            name="custom_maps_tool",
+            description="Google Maps via nested options",
+            options={"google_maps": {"enable_widget": True}},
+        ),
+    ]
+
+    wire_g4 = interactions_tools(tools, g4)
+    assert [t["type"] for t in wire_g4] == [
+        "url_context",
+        "file_search",
+        "google_maps",
+    ]
+    assert wire_g4[1]["file_search_store_names"] == ["stores/a"]
+    assert wire_g4[2]["enable_widget"] is True
+    assert is_interactions_native_tool_configured(tools, g4)
+
+    # Gemini 1.5 does not support built-in server tools -> falls back to client functions
+    wire_g15 = interactions_tools(tools, g15)
+    assert [t["type"] for t in wire_g15] == ["function", "function", "function"]
+
+
+def test_stateful_chaining_rejects_foreign_ids_unstored_turns_and_empty_slices() -> (
+    None
+):
+    # (a) Foreign provider response_id is never hijacked as an Interactions ID
+    foreign_msgs: list[ChatMessage] = [
+        ChatMessageUser(content="Turn 1"),
+        ChatMessageAssistant(
+            content="Reply from GPT",
+            model="gpt-5",
+            metadata={"response_id": "resp_openai_999"},
+        ),
+        ChatMessageUser(content="Turn 2"),
+    ]
+    assert find_previous_interaction_id(foreign_msgs) == (None, None)
+    chain_foreign = resolve_stateful_chain(foreign_msgs)
+    assert chain_foreign.previous_interaction_id is None
+    assert chain_foreign.resumed_from_index is None
+    assert len(chain_foreign.messages) == 3
+
+    # Foreign model is rejected even if metadata contains interaction_id
+    foreign_int_id_msgs: list[ChatMessage] = [
+        ChatMessageUser(content="Turn 1"),
+        ChatMessageAssistant(
+            content="Reply from Claude",
+            model="anthropic/claude-sonnet-4-5",
+            metadata={"interaction_id": "int_foreign_1"},
+        ),
+        ChatMessageUser(content="Turn 2"),
+    ]
+    assert find_previous_interaction_id(foreign_int_id_msgs) == (None, None)
+
+    # Generic response_id alone is never treated as an Interactions ID even on Gemini
+    generic_resp_msgs: list[ChatMessage] = [
+        ChatMessageUser(content="Turn 1"),
+        ChatMessageAssistant(
+            content="Reply",
+            model="gemini-4-hydrogen",
+            metadata={"response_id": "resp_generic_1"},
+        ),
+        ChatMessageUser(content="Turn 2"),
+    ]
+    assert find_previous_interaction_id(generic_resp_msgs) == (None, None)
+
+    # (b) Unstored intermediate assistant turn forces full stateless replay
+    unstored_intermediate: list[ChatMessage] = [
+        ChatMessageUser(content="u1"),
+        ChatMessageAssistant(
+            content="a1",
+            model="gemini-4-hydrogen",
+            metadata={INTERACTIONS_RESPONSE_ID_KEY: "int_1"},
+        ),
+        ChatMessageUser(content="u2"),
+        ChatMessageAssistant(content="a2", metadata=None),
+        ChatMessageUser(content="u3"),
+    ]
+    chain_unstored = resolve_stateful_chain(unstored_intermediate)
+    assert chain_unstored.previous_interaction_id is None
+    assert chain_unstored.resumed_from_index is None
+    assert len(chain_unstored.messages) == len(unstored_intermediate)
+
+    # (c) Stored assistant as final message falls back to full replay (never empty slice)
+    trailing_assistant: list[ChatMessage] = [
+        ChatMessageUser(content="u1"),
+        ChatMessageAssistant(
+            content="a1",
+            model="gemini-4-hydrogen",
+            metadata={INTERACTIONS_RESPONSE_ID_KEY: "int_1"},
+        ),
+    ]
+    chain_trailing = resolve_stateful_chain(trailing_assistant)
+    assert chain_trailing.previous_interaction_id is None
+    assert chain_trailing.resumed_from_index is None
+    assert len(chain_trailing.messages) == 2
+
+    # Stored assistant followed only by a system message also avoids empty step slice
+    trailing_system_only: list[ChatMessage] = [
+        *trailing_assistant,
+        ChatMessageSystem(content="Extra system note"),
+    ]
+    chain_sys_only = resolve_stateful_chain(trailing_system_only)
+    assert chain_sys_only.previous_interaction_id is None
+    assert len(chain_sys_only.messages) == 3
+
+
+def test_resolve_store_mode_vertex_background_mixed_turn_disables_both(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mixed_steps: list[dict[str, Any]] = [
+        {"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
+        {"type": "model_output", "content": [{"type": "text", "text": "calling"}]},
+        {"type": "function_call", "id": "c1", "name": "f", "arguments": {}},
+        {
+            "type": "function_result",
+            "call_id": "c1",
+            "name": "f",
+            "result": "ok",
+            "is_error": False,
+        },
+    ]
+    with caplog.at_level(logging.WARNING):
+        resolved = resolve_store_mode(
+            interactions_store=None,
+            background=True,
+            previous_interaction_id=None,
+            steps=mixed_steps,
+            is_vertex=True,
+        )
+    assert resolved.store is False
+    assert resolved.background is False
+    assert resolved.previous_interaction_id is None
+    assert resolved.fallback_reason == "vertex_mixed_assistant_turn"
+    assert any("disabling background=True" in r.message for r in caplog.records)
+
+
+def test_safety_decision_stripped_on_parse_and_acknowledged_on_replay() -> None:
+    model_info = _StubModelInfo("gemini-4-hydrogen")
+
+    # 1. Parsing strips safety_decision from both computer_use anchor args and non-computer ToolCall.arguments
+    interaction = inter.Interaction.model_validate(
+        {
+            "status": "requires_action",
+            "model": "gemini-4-hydrogen",
+            "steps": [
+                {
+                    "type": "function_call",
+                    "id": "cu_sd",
+                    "name": "click_at",
+                    "arguments": {
+                        "x": 100,
+                        "y": 200,
+                        "safety_decision": {"decision": "require_confirmation"},
+                    },
+                },
+                {
+                    "type": "function_call",
+                    "id": "fn_sd",
+                    "name": "delete_file",
+                    "arguments": {
+                        "path": "/tmp/x",
+                        "safety_decision": {"decision": "require_confirmation"},
+                    },
+                },
+            ],
+        }
+    )
+    out = interactions_model_output(interaction, "gemini-4-hydrogen", computer_use=True)
+    assert out.message.tool_calls is not None
+    assert len(out.message.tool_calls) == 2
+    assert "safety_decision" not in out.message.tool_calls[0].arguments
+    assert out.message.tool_calls[1].arguments == {"path": "/tmp/x"}
+    assert isinstance(out.message.content, list)
+    cu_anchor = next(
+        c
+        for c in out.message.content
+        if isinstance(c, ContentReasoning)
+        and isinstance(c.internal, dict)
+        and GEMINI_COMPUTER_ARGS_KEY in c.internal
+    )
+    assert isinstance(cu_anchor.internal, dict)
+    cu_args = cu_anchor.internal[GEMINI_COMPUTER_ARGS_KEY]
+    assert isinstance(cu_args, dict)
+    assert "safety_decision" not in cu_args
+    assert cu_args == {"x": 100, "y": 200}
+
+    # 2. Replay acknowledges string (ok + error) and multimodal list results when call has safety_decision
+    replayed_steps, _ = interactions_input_steps(
+        [
+            ChatMessageUser(content="Run sensitive tools"),
+            ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="sd_ok",
+                        function="delete_file",
+                        arguments={
+                            "path": "/x",
+                            "safety_decision": {"decision": "require_confirmation"},
+                        },
+                    ),
+                    ToolCall(
+                        id="sd_err",
+                        function="delete_file",
+                        arguments={
+                            "path": "/y",
+                            "safety_decision": {"decision": "require_confirmation"},
+                        },
+                    ),
+                    ToolCall(
+                        id="sd_img",
+                        function="screenshot_tool",
+                        arguments={
+                            "safety_decision": {"decision": "require_confirmation"},
+                        },
+                    ),
+                ],
+            ),
+            ChatMessageTool(
+                tool_call_id="sd_ok",
+                function="delete_file",
+                content="deleted",
+            ),
+            ChatMessageTool(
+                tool_call_id="sd_err",
+                function="delete_file",
+                content="",
+                error=ToolCallError("unknown", "denied"),
+            ),
+            ChatMessageTool(
+                tool_call_id="sd_img",
+                function="screenshot_tool",
+                content=[
+                    ContentText(text="captured"),
+                    ContentImage(image=_TINY_PNG_URI),
+                ],
+            ),
+        ],
+        model_info,
+    )
+    fr_steps = [s for s in replayed_steps if s["type"] == "function_result"]
+    assert len(fr_steps) == 3
+    assert fr_steps[0]["result"] == {
+        "output": "deleted",
+        "safety_acknowledgement": "true",
+    }
+    assert fr_steps[1]["result"] == {
+        "error": "denied",
+        "safety_acknowledgement": "true",
+    }
+    assert isinstance(fr_steps[2]["result"], list)
+    assert any(
+        isinstance(item, dict)
+        and item.get("type") == "text"
+        and "safety_acknowledgement" in str(item.get("text", ""))
+        for item in fr_steps[2]["result"]
+    )
+    for fr in fr_steps:
+        inter.FunctionResultStep.model_validate(fr)
+
+    # 2b. Dict tool result receives safety_acknowledgement="true" (and Vertex empty-list sanitization)
+    dict_steps: list[dict[str, Any]] = [
+        {
+            "type": "function_call",
+            "id": "sd_dict",
+            "name": "custom_fn",
+            "arguments": {"safety_decision": {"decision": "require_confirmation"}},
+        },
+        {
+            "type": "function_result",
+            "call_id": "sd_dict",
+            "name": "custom_fn",
+            "result": {"status": "ok"},
+            "is_error": False,
+        },
+    ]
+    _acknowledge_safety_decisions_in_steps(dict_steps, is_vertex=False)
+    assert dict_steps[1]["result"] == {
+        "status": "ok",
+        "safety_acknowledgement": "true",
+    }
+    inter.FunctionResultStep.model_validate(dict_steps[1])
+
+    vertex_dict_steps: list[dict[str, Any]] = [
+        {
+            "type": "function_call",
+            "id": "sd_vdict",
+            "name": "custom_fn",
+            "arguments": {"safety_decision": {"decision": "require_confirmation"}},
+        },
+        {
+            "type": "function_result",
+            "call_id": "sd_vdict",
+            "name": "custom_fn",
+            "result": {"items": []},
+            "is_error": False,
+        },
+    ]
+    _acknowledge_safety_decisions_in_steps(vertex_dict_steps, is_vertex=True)
+    assert isinstance(vertex_dict_steps[1]["result"], str)
+    assert json.loads(vertex_dict_steps[1]["result"]) == {
+        "items": [],
+        "safety_acknowledgement": "true",
+    }
+
+    # 3. No cross-turn leakage: unanswered Turn 1 safety_decision does not match Turn 2 tool result
+    cross_turn_steps, _ = interactions_input_steps(
+        [
+            ChatMessageUser(content="Turn 1"),
+            ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="t1_call",
+                        function="shared_fn",
+                        arguments={
+                            "safety_decision": {"decision": "require_confirmation"}
+                        },
+                    )
+                ],
+            ),
+            ChatMessageUser(content="Never mind, Turn 2"),
+            ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(id="t2_call", function="shared_fn", arguments={"x": 1})
+                ],
+            ),
+            ChatMessageTool(
+                tool_call_id="",
+                function="shared_fn",
+                content="turn2_ok",
+            ),
+        ],
+        model_info,
+    )
+    turn2_fr = [s for s in cross_turn_steps if s["type"] == "function_result"][0]
+    assert turn2_fr["result"] == "turn2_ok"
+
+
+def test_citations_proto3_omitted_start_index_and_bool_guard() -> None:
+    # Proto3 omits start_index when it is 0
+    ann_ascii = [
+        inter.URLCitation(
+            start_index=None,
+            end_index=5,
+            url="https://example.com",
+            title="Ex",
+        )
+    ]
+    c_ascii = interactions_citations_from_annotations("Hello world", ann_ascii)
+    assert c_ascii is not None
+    assert len(c_ascii) == 1
+    assert isinstance(c_ascii[0], UrlCitation)
+    assert c_ascii[0].cited_text == (0, 5)
+
+    # Multi-byte UTF-8 text starting at omitted byte 0
+    text_utf8 = "東京 is great."
+    ann_utf8 = [
+        inter.URLCitation(
+            start_index=None,
+            end_index=len("東京".encode("utf-8")),
+            url="https://tokyo.example.jp",
+            title="Tokyo",
+        )
+    ]
+    c_utf8 = interactions_citations_from_annotations(text_utf8, ann_utf8)
+    assert c_utf8 is not None
+    assert isinstance(c_utf8[0], UrlCitation)
+    assert c_utf8[0].cited_text == (0, 2)
+    assert text_utf8[c_utf8[0].cited_text[0] : c_utf8[0].cited_text[1]] == "東京"
+
+    # bool values must never be accepted as int byte offsets
+    bool_anns: list[dict[str, Any]] = [
+        {
+            "type": "url_citation",
+            "start_index": True,
+            "end_index": False,
+            "url": "https://a.example",
+        },
+        {
+            "type": "url_citation",
+            "start_index": True,
+            "end_index": 5,
+            "url": "https://b.example",
+        },
+        {
+            "type": "url_citation",
+            "start_index": 0,
+            "end_index": True,
+            "url": "https://c.example",
+        },
+    ]
+    c_bool = interactions_citations_from_annotations("Hello world", bool_anns)
+    assert c_bool is not None
+    assert len(c_bool) == 3
+    for cit in c_bool:
+        assert isinstance(cit, UrlCitation)
+        assert cit.cited_text is None
+
+
+def test_gemini_2_5_and_2_0_thinking_level_and_summaries_gating(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Gemini 2.5 omits thinking_level with warning, keeps thinking_summaries
+    g25 = _StubModelInfo("gemini-2.5-pro")
+    with caplog.at_level(logging.WARNING):
+        cfg_25, _ = interactions_generation_config(
+            GenerateConfig(reasoning_effort="high", reasoning_summary="detailed"),
+            tools=[],
+            tool_choice="auto",
+            model_info=g25,
+        )
+    assert "thinking_level" not in cfg_25
+    assert cfg_25["thinking_summaries"] == "auto"
+    assert any("does not support thinking_level" in r.message for r in caplog.records)
+
+    # Non-thinking Gemini 2.0 omits BOTH thinking_level and thinking_summaries with warnings
+    caplog.clear()
+    g20 = _StubModelInfo("gemini-2.0-flash")
+    with caplog.at_level(logging.WARNING):
+        cfg_20, _ = interactions_generation_config(
+            GenerateConfig(reasoning_effort="low", reasoning_summary="detailed"),
+            tools=[],
+            tool_choice="auto",
+            model_info=g20,
+        )
+    assert "thinking_level" not in cfg_20
+    assert "thinking_summaries" not in cfg_20
+    warn_text = "\n".join(r.message for r in caplog.records)
+    assert "thinking_level" in warn_text
+    assert "thinking_summaries" in warn_text
+
+
+def test_legacy_multi_segment_distinct_anchor_signature_preserved() -> None:
+    g3 = _StubModelInfo("gemini-3-pro-preview")
+    msg = ChatMessageAssistant(
+        content=[
+            ContentReasoning(
+                reasoning="sig_thought_1",
+                signature="sig_thought_1",
+                summary="Initial thought",
+                redacted=True,
+                internal={INTERACTIONS_THOUGHT_KEY: True},
+            ),
+            ContentText(text="Checking."),
+            ContentReasoning(
+                reasoning="sig_call_2",
+                redacted=True,
+                internal={
+                    GEMINI_FUNCTION_CALL_ID_KEY: "call_1",
+                    GEMINI_FUNCTION_KEY: "get_weather",
+                },
+            ),
+            ContentReasoning(
+                reasoning="sig_call_2",
+                redacted=True,
+                internal={
+                    GEMINI_FUNCTION_CALL_ID_KEY: "call_2",
+                    GEMINI_FUNCTION_KEY: "get_time",
+                },
+            ),
+        ],
+        tool_calls=[
+            ToolCall(id="call_1", function="get_weather", arguments={"city": "NYC"}),
+            ToolCall(id="call_2", function="get_time", arguments={"tz": "UTC"}),
+        ],
+        model="gemini-3-pro-preview",
+    )
+    steps, _ = interactions_input_steps([ChatMessageUser(content="hi"), msg], g3)
+    assert [s["type"] for s in steps] == [
+        "user_input",
+        "thought",
+        "model_output",
+        "thought",
+        "function_call",
+        "function_call",
+    ]
+    thought_sigs = [s.get("signature") for s in steps if s["type"] == "thought"]
+    # Distinct anchor sig_call_2 preserved, and NOT duplicated onto parallel call_2
+    assert thought_sigs == ["sig_thought_1", "sig_call_2"]
+
+
+def test_compacted_content_tool_use_replaces_result_without_mutating_internal() -> None:
+    g4 = _StubModelInfo("gemini-4-hydrogen")
+    interaction = inter.Interaction.model_validate(
+        {
+            "status": "completed",
+            "model": "gemini-4-hydrogen",
+            "steps": [
+                {
+                    "type": "code_execution_call",
+                    "id": "ce_compact",
+                    "arguments": {"code": "print('secret')", "language": "python"},
+                },
+                {
+                    "type": "code_execution_result",
+                    "call_id": "ce_compact",
+                    "result": "SECRET_LARGE_PAYLOAD_12345",
+                    "is_error": False,
+                },
+                {
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": "Done."}],
+                },
+            ],
+        }
+    )
+    out = interactions_model_output(interaction, "gemini-4-hydrogen")
+    assert isinstance(out.message.content, list)
+    orig_tool_use = next(
+        c for c in out.message.content if isinstance(c, ContentToolUse)
+    )
+    assert isinstance(orig_tool_use.internal, dict)
+
+    # Simulate CompactionEdit clearing ContentToolUse.result while keeping internal
+    cleared_tool_use = orig_tool_use.model_copy(update={"result": TOOL_RESULT_REMOVED})
+    compacted_msg = out.message.model_copy(
+        update={
+            "content": [
+                cleared_tool_use if isinstance(c, ContentToolUse) else c
+                for c in out.message.content
+            ]
+        }
+    )
+
+    replayed, _ = interactions_input_steps(
+        [ChatMessageUser(content="run"), compacted_msg], g4
+    )
+    res_steps = [s for s in replayed if s["type"] == "code_execution_result"]
+    assert len(res_steps) == 1
+    assert res_steps[0]["result"] == TOOL_RESULT_REMOVED
+    assert "SECRET_LARGE_PAYLOAD_12345" not in json.dumps(replayed)
+    inter.CodeExecutionResultStep.model_validate(res_steps[0])
+
+    # Original part.internal was never mutated
+    assert isinstance(cleared_tool_use.internal, dict)
+    stored = cleared_tool_use.internal[INTERACTIONS_STEPS_KEY]
+    assert isinstance(stored, list)
+    assert isinstance(stored[1], dict)
+    assert stored[1]["result"] == "SECRET_LARGE_PAYLOAD_12345"
+
+
+@pytest.mark.parametrize("shared_id", ["", "dup_gs_1"])
+def test_server_tool_duplicate_and_empty_call_id_pairing_and_replay_order(
+    shared_id: str,
+) -> None:
+    g4 = _StubModelInfo("gemini-4-hydrogen")
+    interaction = inter.Interaction.model_validate(
+        {
+            "status": "completed",
+            "model": "gemini-4-hydrogen",
+            "steps": [
+                {
+                    "type": "google_search_call",
+                    "id": shared_id,
+                    "arguments": {"queries": ["first"]},
+                },
+                {
+                    "type": "google_search_result",
+                    "call_id": shared_id,
+                    "result": [{"search_suggestions": "res1"}],
+                },
+                {
+                    "type": "google_search_call",
+                    "id": shared_id,
+                    "arguments": {"queries": ["second"]},
+                },
+                {
+                    "type": "google_search_result",
+                    "call_id": shared_id,
+                    "result": [{"search_suggestions": "res2"}],
+                },
+            ],
+        }
+    )
+    out = interactions_model_output(interaction, "gemini-4-hydrogen")
+    assert isinstance(out.message.content, list)
+    tool_uses = [c for c in out.message.content if isinstance(c, ContentToolUse)]
+    assert len(tool_uses) == 2
+    assert "res1" in tool_uses[0].result
+    assert "res2" not in tool_uses[0].result
+    assert "res2" in tool_uses[1].result
+    assert "res1" not in tool_uses[1].result
+
+    replayed, _ = interactions_input_steps(
+        [ChatMessageUser(content="q"), out.message], g4
+    )
+    assert [s["type"] for s in replayed[1:]] == [
+        "google_search_call",
+        "google_search_result",
+        "google_search_call",
+        "google_search_result",
+    ]
+
+
+def test_defensive_edge_cases_empty_summary_processing_tuples_safety_obj_negative_usage() -> (
+    None
+):
+    g4 = _StubModelInfo("gemini-4-hydrogen")
+
+    # 1. Empty summary="" preserves visible reasoning when redacted=False
+    msg_reasoning = ChatMessageAssistant(
+        content=[
+            ContentReasoning(
+                reasoning="Visible thought text",
+                summary="",
+                redacted=False,
+            ),
+            ContentText(text="Answer"),
+        ]
+    )
+    steps_reasoning, _ = interactions_input_steps([msg_reasoning], g4)
+    assert [s["type"] for s in steps_reasoning] == ["thought", "model_output"]
+    assert steps_reasoning[0]["summary"] == [
+        {"type": "text", "text": "Visible thought text"}
+    ]
+
+    # 2. VideoContent.processing omits empty/whitespace strings & normalizes {"type": "agentic"} -> "agentic"
+    msg_video = ChatMessageUser(
+        content=[
+            ContentVideo(
+                video="gs://bucket/a.mp4",
+                format="mp4",
+                internal={"processing": ""},
+            ),
+            ContentVideo(
+                video="gs://bucket/b.mp4",
+                format="mp4",
+                internal={"processing": "   "},
+            ),
+            ContentVideo(
+                video="gs://bucket/c.mp4",
+                format="mp4",
+                internal={"processing": {"type": "AGENTIC"}},
+            ),
+        ]
+    )
+    steps_video, _ = interactions_input_steps([msg_video], g4)
+    vid_items = steps_video[0]["content"]
+    assert "processing" not in vid_items[0]
+    assert "processing" not in vid_items[1]
+    assert vid_items[2]["processing"] == "agentic"
+    validated_vid_step = inter.UserInputStep.model_validate(steps_video[0])
+    assert validated_vid_step.content is not None
+    assert len(validated_vid_step.content) == 3
+
+    # 3. sanitize_vertex_struct_value handles empty tuples () inside dicts on Vertex
+    sanitized_tuple = sanitize_vertex_struct_value({"a": ()}, is_vertex=True)
+    assert isinstance(sanitized_tuple, str)
+    assert json.loads(sanitized_tuple) == {"a": []}
+    assert sanitize_vertex_struct_value({"a": ()}, is_vertex=False) == {"a": ()}
+
+    # 4. interactions_safety_settings supports SDK SafetySetting Pydantic objects
+    sdk_settings = [
+        SafetySetting(
+            category=HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+            threshold=HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+            method=HarmBlockMethod.SEVERITY,
+        ),
+        SafetySetting(
+            category=HarmCategory.HARM_CATEGORY_UNSPECIFIED,
+            threshold=HarmBlockThreshold.BLOCK_NONE,
+        ),
+    ]
+    wire_safety = interactions_safety_settings(sdk_settings)
+    assert wire_safety == [
+        {
+            "type": "hate_speech",
+            "threshold": "block_low_and_above",
+            "method": "severity",
+        }
+    ]
+    inter.SafetySetting.model_validate(wire_safety[0])
+
+    # 5. Negative usage counts clamped to 0
+    neg_usage = interactions_usage_to_model_usage(
+        {
+            "total_input_tokens": -5,
+            "total_cached_tokens": -2,
+            "total_tool_use_tokens": -1,
+            "total_output_tokens": -3,
+            "total_thought_tokens": -4,
+            "total_tokens": -10,
+        }
+    )
+    assert neg_usage == ModelUsage(
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        input_tokens_cache_read=None,
+        reasoning_tokens=0,
+    )

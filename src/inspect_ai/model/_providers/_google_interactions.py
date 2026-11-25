@@ -27,6 +27,7 @@ from google.genai.types import (
     FunctionCall,
     HarmBlockThreshold,
     HarmCategory,
+    SafetySetting,
     SafetySettingDict,
 )
 from pydantic import BaseModel as PydanticBaseModel
@@ -62,6 +63,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED, is_result_cleared
 from inspect_ai.model._generate_config import GenerateConfig, image_output_config
 from inspect_ai.model._model_output import (
     ChatCompletionChoice,
@@ -312,9 +314,10 @@ class StatefulChainSlice(NamedTuple):
 
 
 class ResolvedStoreMode(NamedTuple):
-    """Resolved effective store flag and fallback reason for a request."""
+    """Resolved effective store/background flags and fallback reason for a request."""
 
     store: bool
+    background: bool
     previous_interaction_id: str | None
     fallback_reason: str | None
 
@@ -402,8 +405,8 @@ def serialize_interactions_obj(obj: Any) -> Any:
 
 
 def _contains_nested_empty_list(value: Any) -> bool:
-    """Return True if value is or recursively contains an empty list `[]`."""
-    if isinstance(value, list):
+    """Return True if value is or recursively contains an empty list/tuple `[]`."""
+    if isinstance(value, (list, tuple)):
         return len(value) == 0 or any(_contains_nested_empty_list(v) for v in value)
     if isinstance(value, dict):
         return any(_contains_nested_empty_list(v) for v in value.values())
@@ -476,13 +479,25 @@ def redact_interactions_mcp_tools(request: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _is_foreign_model(model: str | None) -> bool:
+    """Return True if `model` identifies a known non-Google provider/model."""
+    if not model:
+        return False
+    model_lower = model.lower()
+    if "gemini" in model_lower or "google" in model_lower:
+        return False
+    return any(marker in model_lower for marker in _FOREIGN_MODEL_MARKERS)
+
+
 def _message_interaction_id(message: ChatMessage) -> str | None:
-    """Extract a non-empty stored interaction ID from an assistant message."""
+    """Extract a non-empty stored interaction ID from a Google assistant message."""
     if not isinstance(message, ChatMessageAssistant) or not isinstance(
         message.metadata, dict
     ):
         return None
-    for key in (INTERACTIONS_RESPONSE_ID_KEY, "interaction_id", "response_id"):
+    if _is_foreign_model(message.model):
+        return None
+    for key in (INTERACTIONS_RESPONSE_ID_KEY, "interaction_id"):
         val = message.metadata.get(key)
         if isinstance(val, str) and val:
             return val
@@ -505,6 +520,15 @@ def find_previous_interaction_id(
     return None, None
 
 
+def _has_trailing_non_system_messages(
+    messages: Sequence[ChatMessage], after_index: int
+) -> bool:
+    """Return True if there is at least one non-system message after `after_index`."""
+    return after_index + 1 < len(messages) and any(
+        not isinstance(m, ChatMessageSystem) for m in messages[after_index + 1 :]
+    )
+
+
 def resolve_stateful_chain(
     messages: Sequence[ChatMessage],
     *,
@@ -514,11 +538,14 @@ def resolve_stateful_chain(
 
     When `explicit_previous_interaction_id` is supplied, locates the matching
     assistant message in `messages` and slices all messages strictly after it;
-    if the ID is not present in `messages`, falls back safely to replaying the
-    full message list with `previous_interaction_id=None`.
+    if the ID is not present in `messages` (or leaves no trailing non-system
+    messages), falls back safely to replaying the full message list with
+    `previous_interaction_id=None`.
 
-    When `explicit_previous_interaction_id` is None, backward-scans for the
-    latest assistant message storing an interaction ID.
+    When `explicit_previous_interaction_id` is None, inspects only the most
+    recent `ChatMessageAssistant`. If that assistant message lacks a stored
+    Interactions ID (e.g., an unstored/foreign/injected turn) or leaves no
+    trailing non-system messages, falls back to full stateless replay.
     """
     msg_list = list(messages)
     if explicit_previous_interaction_id is not None:
@@ -533,24 +560,29 @@ def resolve_stateful_chain(
                 _message_interaction_id(msg_list[idx])
                 == explicit_previous_interaction_id
             ):
-                return StatefulChainSlice(
-                    previous_interaction_id=explicit_previous_interaction_id,
-                    messages=msg_list[idx + 1 :],
-                    resumed_from_index=idx,
-                )
+                if _has_trailing_non_system_messages(msg_list, idx):
+                    return StatefulChainSlice(
+                        previous_interaction_id=explicit_previous_interaction_id,
+                        messages=msg_list[idx + 1 :],
+                        resumed_from_index=idx,
+                    )
+                break
         return StatefulChainSlice(
             previous_interaction_id=None,
             messages=msg_list,
             resumed_from_index=None,
         )
 
-    prev_id, found_idx = find_previous_interaction_id(msg_list)
-    if prev_id is not None and found_idx is not None:
-        return StatefulChainSlice(
-            previous_interaction_id=prev_id,
-            messages=msg_list[found_idx + 1 :],
-            resumed_from_index=found_idx,
-        )
+    for idx in range(len(msg_list) - 1, -1, -1):
+        if isinstance(msg_list[idx], ChatMessageAssistant):
+            prev_id = _message_interaction_id(msg_list[idx])
+            if prev_id is not None and _has_trailing_non_system_messages(msg_list, idx):
+                return StatefulChainSlice(
+                    previous_interaction_id=prev_id,
+                    messages=msg_list[idx + 1 :],
+                    resumed_from_index=idx,
+                )
+            break
     return StatefulChainSlice(
         previous_interaction_id=None,
         messages=msg_list,
@@ -607,9 +639,10 @@ def resolve_store_mode(
     would replay a mixed assistant turn (`model_output` text + `function_call`).
     """
     effective_prev_id = previous_interaction_id or None
+    effective_background = bool(background)
     store = bool(
         interactions_store is True
-        or background is True
+        or effective_background
         or effective_prev_id is not None
     )
     if (
@@ -618,19 +651,30 @@ def resolve_store_mode(
         and effective_prev_id is None
         and has_mixed_assistant_turn(steps)
     ):
-        warn_once(
-            logger,
-            "Vertex AI Interactions API rejects store=True when replaying a "
-            "mixed assistant turn (text + function_call) without "
-            "previous_interaction_id; falling back to store=False.",
-        )
+        if effective_background:
+            warn_once(
+                logger,
+                "Vertex AI Interactions API rejects store=True when replaying a "
+                "mixed assistant turn (text + function_call) without "
+                "previous_interaction_id; falling back to store=False and "
+                "disabling background=True.",
+            )
+        else:
+            warn_once(
+                logger,
+                "Vertex AI Interactions API rejects store=True when replaying a "
+                "mixed assistant turn (text + function_call) without "
+                "previous_interaction_id; falling back to store=False.",
+            )
         return ResolvedStoreMode(
             store=False,
+            background=False,
             previous_interaction_id=None,
             fallback_reason="vertex_mixed_assistant_turn",
         )
     return ResolvedStoreMode(
         store=store,
+        background=effective_background,
         previous_interaction_id=effective_prev_id,
         fallback_reason=None,
     )
@@ -662,11 +706,19 @@ def _normalize_video_mime_type(mime_type: str) -> str:
 def _normalize_processing(processing: Any) -> Any:
     """Normalize media `processing` option to lowercase wire format."""
     if isinstance(processing, str):
-        return processing.strip().lower()
+        norm = processing.strip().lower()
+        return norm or None
     if isinstance(processing, Mapping):
         normalized = serialize_interactions_obj(processing)
-        if isinstance(normalized, dict) and isinstance(normalized.get("type"), str):
-            normalized["type"] = normalized["type"].strip().lower()
+        if not isinstance(normalized, dict) or not normalized:
+            return None
+        raw_type = normalized.get("type")
+        if isinstance(raw_type, str):
+            norm_type = raw_type.strip().lower()
+            if norm_type == "agentic":
+                return "agentic"
+            if norm_type:
+                normalized["type"] = norm_type
         return normalized
     return None
 
@@ -813,11 +865,8 @@ def _is_foreign_reasoning(
     if part.redacted and part.reasoning.startswith("rs_"):
         return True
 
-    if message.model:
-        model_lower = message.model.lower()
-        if "gemini" not in model_lower and "google" not in model_lower:
-            if any(marker in model_lower for marker in _FOREIGN_MODEL_MARKERS):
-                return True
+    if _is_foreign_model(message.model):
+        return True
 
     return False
 
@@ -834,7 +883,7 @@ def _extract_thought_step(
     )
     summary_text = (
         part.summary
-        if part.summary is not None
+        if part.summary
         else (part.reasoning if not part.redacted and part.reasoning else None)
     )
 
@@ -958,6 +1007,7 @@ def _convert_assistant_message(
     pending_model_content: list[dict[str, Any]] = []
     emitted_tool_calls: set[int] = set()
     has_thought_signature = False
+    last_emitted_sig: str | None = None
 
     computer_calls = gemini_computer_calls(message)
     shared_ids = gemini_shared_call_ids(message)
@@ -970,7 +1020,7 @@ def _convert_assistant_message(
             pending_model_content.clear()
 
     def _ensure_call_signature() -> None:
-        nonlocal has_thought_signature
+        nonlocal has_thought_signature, last_emitted_sig
         if model_info.is_gemini_3_plus() and not has_thought_signature:
             assistant_steps.append(
                 {
@@ -979,6 +1029,7 @@ def _convert_assistant_message(
                 }
             )
             has_thought_signature = True
+            last_emitted_sig = SKIP_THOUGHT_SIGNATURE_VALIDATOR
 
     content_items: Sequence[Content]
     if isinstance(message.content, str):
@@ -1010,18 +1061,20 @@ def _convert_assistant_message(
                 if tool_call is None or not gemini_anchor_fits(part, tool_call):
                     continue
 
-                # Legacy GenerateContent anchors may hold the thought_signature
-                # directly on part.reasoning when not already emitted above.
+                # Legacy GenerateContent anchors may hold a distinct
+                # thought_signature directly on part.reasoning when not already
+                # emitted by the immediately preceding thought step.
                 anchor_sig = part.signature or (
                     part.reasoning if part.redacted and part.reasoning else None
                 )
                 if (
                     anchor_sig
-                    and not has_thought_signature
                     and tool_call.id not in shared_ids
+                    and anchor_sig != last_emitted_sig
                 ):
                     assistant_steps.append({"type": "thought", "signature": anchor_sig})
                     has_thought_signature = True
+                    last_emitted_sig = anchor_sig
                 else:
                     _ensure_call_signature()
 
@@ -1037,15 +1090,26 @@ def _convert_assistant_message(
                 assistant_steps.append(thought_step)
                 if "signature" in thought_step:
                     has_thought_signature = True
+                    last_emitted_sig = thought_step["signature"]
         elif isinstance(part, ContentToolUse):
             _flush_model_output()
             if isinstance(part.internal, dict):
                 stored_steps = part.internal.get(INTERACTIONS_STEPS_KEY)
                 if isinstance(stored_steps, list):
+                    cleared = is_result_cleared(part)
                     for raw_step in stored_steps:
                         if isinstance(raw_step, Mapping):
                             serialized_step = serialize_interactions_obj(raw_step)
                             if isinstance(serialized_step, dict):
+                                if (
+                                    cleared
+                                    and serialized_step.get("type")
+                                    in _SERVER_TOOL_RESULT_SPECS
+                                ):
+                                    serialized_step = {
+                                        **serialized_step,
+                                        "result": TOOL_RESULT_REMOVED,
+                                    }
                                 assistant_steps.append(serialized_step)
         elif isinstance(part, ContentText):
             if part.text != "":
@@ -1148,27 +1212,69 @@ def _convert_tool_message(
     return step, trailing_attachments
 
 
-def _acknowledge_safety_decisions_in_steps(steps: list[dict[str, Any]]) -> None:
+def _acknowledge_safety_decisions_in_steps(
+    steps: list[dict[str, Any]],
+    *,
+    is_vertex: bool = False,
+) -> None:
     """Ensure replayed computer/tool results acknowledge `safety_decision` calls."""
     unanswered: list[dict[str, Any]] = []
+    in_model_turn = False
     for step in steps:
         step_type = step.get("type")
-        if step_type == "function_call":
-            unanswered.append(step)
-        elif step_type == "function_result":
-            call_id = step.get("call_id")
-            name = step.get("name")
-            call = next(
-                (c for c in unanswered if call_id and c.get("id") == call_id), None
-            ) or next((c for c in unanswered if name and c.get("name") == name), None)
-            if call is None:
-                continue
-            unanswered.remove(call)
-            args = call.get("arguments")
-            if isinstance(args, dict) and "safety_decision" in args:
-                res = step.get("result")
-                if isinstance(res, dict) and "safety_acknowledgement" not in res:
-                    step["result"] = {**res, "safety_acknowledgement": "true"}
+        if step_type in ("user_input", "function_result"):
+            in_model_turn = False
+            if step_type == "function_result":
+                call_id = step.get("call_id")
+                name = step.get("name")
+                call = next(
+                    (c for c in unanswered if call_id and c.get("id") == call_id), None
+                ) or next(
+                    (c for c in unanswered if name and c.get("name") == name), None
+                )
+                if call is None:
+                    continue
+                unanswered.remove(call)
+                args = call.get("arguments")
+                if isinstance(args, dict) and "safety_decision" in args:
+                    res = step.get("result")
+                    if isinstance(res, str):
+                        payload_key = "error" if step.get("is_error") else "output"
+                        step["result"] = sanitize_vertex_struct_value(
+                            {payload_key: res, "safety_acknowledgement": "true"},
+                            is_vertex=is_vertex,
+                        )
+                    elif isinstance(res, dict):
+                        if "safety_acknowledgement" not in res:
+                            step["result"] = sanitize_vertex_struct_value(
+                                {**res, "safety_acknowledgement": "true"},
+                                is_vertex=is_vertex,
+                            )
+                    elif isinstance(res, list):
+                        has_ack = any(
+                            isinstance(item, dict)
+                            and item.get("type") == "text"
+                            and "safety_acknowledgement" in str(item.get("text", ""))
+                            for item in res
+                        )
+                        if not has_ack:
+                            step["result"] = [
+                                *res,
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(
+                                        {"safety_acknowledgement": "true"},
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    ),
+                                },
+                            ]
+        else:
+            if not in_model_turn:
+                unanswered.clear()
+                in_model_turn = True
+            if step_type == "function_call":
+                unanswered.append(step)
 
 
 def interactions_input_steps(
@@ -1233,7 +1339,7 @@ def interactions_input_steps(
             pending_tool_attachments.extend(attachments)
 
     _flush_tool_attachments()
-    _acknowledge_safety_decisions_in_steps(steps)
+    _acknowledge_safety_decisions_in_steps(steps, is_vertex=is_vertex)
 
     return InteractionsInputSteps(steps=steps, system_instruction=system_instruction)
 
@@ -1411,26 +1517,20 @@ def _convert_single_tool(
             return _mcp_server_wire_tool(tool)
 
         # 5. URL Context
-        if (
-            tool.name == "url_context"
-            or opt_type == "url_context"
-            or "url_context" in options
+        if supports_builtin_gemini and (
+            opt_type == "url_context" or "url_context" in options
         ):
             return {"type": "url_context"}
 
         # 6. File Search
-        if (
-            tool.name == "file_search"
-            or opt_type == "file_search"
-            or "file_search" in options
+        if supports_builtin_gemini and (
+            opt_type == "file_search" or "file_search" in options
         ):
             return _file_search_wire_tool(tool)
 
         # 7. Google Maps
-        if (
-            tool.name == "google_maps"
-            or opt_type == "google_maps"
-            or "google_maps" in options
+        if supports_builtin_gemini and (
+            opt_type == "google_maps" or "google_maps" in options
         ):
             return _google_maps_wire_tool(tool)
 
@@ -1554,7 +1654,7 @@ def interactions_generation_config(
         )
 
     if config.reasoning_effort is not None:
-        if model_info.is_gemini_3_plus() or model_info.is_gemini_thinking():
+        if model_info.is_gemini_3_plus():
             level = _resolve_thinking_level(config.reasoning_effort, model_info)
             if level is not None:
                 generation_config["thinking_level"] = level
@@ -1566,9 +1666,16 @@ def interactions_generation_config(
             )
 
     if config.reasoning_summary is not None:
-        generation_config["thinking_summaries"] = (
-            "none" if config.reasoning_summary == "none" else "auto"
-        )
+        if model_info.is_gemini_3_plus() or model_info.is_gemini_thinking():
+            generation_config["thinking_summaries"] = (
+                "none" if config.reasoning_summary == "none" else "auto"
+            )
+        else:
+            warn_once(
+                logger,
+                f"Model {model_info.service_model_name()} does not support "
+                "thinking_summaries; omitting reasoning_summary.",
+            )
 
     # Core generation limits & determinism
     if config.max_tokens is not None:
@@ -1734,7 +1841,7 @@ def _normalize_harm_method(raw: Any) -> str | None:
 
 
 def interactions_safety_settings(
-    safety_settings: Sequence[SafetySettingDict]
+    safety_settings: Sequence[SafetySettingDict | SafetySetting | Mapping[str, Any]]
     | Mapping[HarmCategory | str, HarmBlockThreshold | str]
     | None,
 ) -> list[dict[str, Any]]:
@@ -1757,10 +1864,8 @@ def interactions_safety_settings(
         return wire_settings
 
     for entry in safety_settings:
-        if not isinstance(entry, Mapping):
-            continue
-        raw_cat_val = entry.get("category") or entry.get("type")
-        raw_thresh_val = entry.get("threshold")
+        raw_cat_val = _attr_or_key(entry, "category") or _attr_or_key(entry, "type")
+        raw_thresh_val = _attr_or_key(entry, "threshold")
         if not isinstance(raw_cat_val, (HarmCategory, str)) or not isinstance(
             raw_thresh_val, (HarmBlockThreshold, str)
         ):
@@ -1770,7 +1875,7 @@ def interactions_safety_settings(
         if cat is None or thresh is None:
             continue
         wire: dict[str, Any] = {"type": cat, "threshold": thresh}
-        method = _normalize_harm_method(entry.get("method"))
+        method = _normalize_harm_method(_attr_or_key(entry, "method"))
         if method is not None:
             wire["method"] = method
         wire_settings.append(wire)
@@ -1818,10 +1923,16 @@ def interactions_citations_from_annotations(
         raw_start = _attr_or_key(ann, "start_index")
         raw_end = _attr_or_key(ann, "end_index")
         cited_text: tuple[int, int] | None = None
-        if isinstance(raw_start, int) and isinstance(raw_end, int):
-            char_start = utf8_byte_offset_to_char_offset(text, raw_start)
-            char_end = utf8_byte_offset_to_char_offset(text, raw_end)
-            cited_text = (char_start, max(char_end, char_start))
+        if isinstance(raw_end, int) and not isinstance(raw_end, bool):
+            start_byte: int | None = None
+            if raw_start is None:
+                start_byte = 0
+            elif isinstance(raw_start, int) and not isinstance(raw_start, bool):
+                start_byte = raw_start
+            if start_byte is not None:
+                char_start = utf8_byte_offset_to_char_offset(text, start_byte)
+                char_end = utf8_byte_offset_to_char_offset(text, raw_end)
+                cited_text = (char_start, max(char_end, char_start))
 
         if ann_type == "url_citation":
             url = _as_str(_attr_or_key(ann, "url"))
@@ -1914,10 +2025,10 @@ def interactions_citations_from_annotations(
 
 
 def _int_or_zero(obj: Any, field: str) -> int:
-    """Read an optional integer field, coalescing None/UNSET to 0."""
+    """Read an optional non-negative integer field, coalescing None/UNSET/negative to 0."""
     val = _attr_or_key(obj, field)
     if isinstance(val, int) and not isinstance(val, bool):
-        return int(val)
+        return max(int(val), 0)
     return 0
 
 
@@ -2257,11 +2368,16 @@ def interactions_chat_choices(
         else []
     )
 
-    # Pre-index server-tool *_result steps by (step_type, call_id) for arbitrary order
+    # Pre-index server-tool *_call and *_result steps by (result_type, call_id)
+    calls_by_key: dict[tuple[str, str], list[int]] = {}
     results_by_key: dict[tuple[str, str], list[tuple[int, Any]]] = {}
     for idx, step in enumerate(steps):
         step_type = _as_str(_attr_or_key(step, "type"))
-        if step_type in _SERVER_TOOL_RESULT_SPECS:
+        if step_type in _SERVER_TOOL_CALL_SPECS:
+            spec = _SERVER_TOOL_CALL_SPECS[step_type]
+            call_id = _as_str(_attr_or_key(step, "id")) or ""
+            calls_by_key.setdefault((spec.result_type, call_id), []).append(idx)
+        elif step_type in _SERVER_TOOL_RESULT_SPECS:
             call_id = _as_str(_attr_or_key(step, "call_id")) or ""
             results_by_key.setdefault((step_type, call_id), []).append((idx, step))
 
@@ -2342,20 +2458,21 @@ def interactions_chat_choices(
             args: dict[str, Any] = (
                 serialized_args if isinstance(serialized_args, dict) else {}
             )
+            cleaned_args = {k: v for k, v in args.items() if k != "safety_decision"}
 
             if computer_use and fn_name in GEMINI_COMPUTER_ACTIONS:
                 tc = tool_call_from_gemini_computer_action(
-                    FunctionCall(name=fn_name, args=args),
+                    FunctionCall(name=fn_name, args=cleaned_args),
                     call_id=call_id or None,
                 )
                 anchor_internal: dict[str, JsonValue] = {
                     GEMINI_FUNCTION_CALL_ID_KEY: tc.id,
                     GEMINI_FUNCTION_KEY: "computer",
                     GEMINI_COMPUTER_ACTION_KEY: fn_name,
-                    GEMINI_COMPUTER_ARGS_KEY: args,
+                    GEMINI_COMPUTER_ARGS_KEY: cleaned_args,
                 }
             else:
-                tc = ToolCall(id=call_id, function=fn_name, arguments=args)
+                tc = ToolCall(id=call_id, function=fn_name, arguments=cleaned_args)
                 anchor_internal = {
                     GEMINI_FUNCTION_CALL_ID_KEY: tc.id,
                     GEMINI_FUNCTION_KEY: fn_name,
@@ -2373,17 +2490,41 @@ def interactions_chat_choices(
         elif step_type in _SERVER_TOOL_CALL_SPECS:
             spec = _SERVER_TOOL_CALL_SPECS[step_type]
             call_id = _as_str(_attr_or_key(step, "id")) or ""
-            matched_pairs = results_by_key.get((spec.result_type, call_id), [])
+            key = (spec.result_type, call_id)
+            matched_pairs = results_by_key.get(key, [])
+            call_indices = calls_by_key.get(key, [])
             matched_results: list[Any] = []
-            for r_idx, r_step in matched_pairs:
-                if r_idx not in consumed_result_indices:
-                    consumed_result_indices.add(r_idx)
-                    matched_results.append(r_step)
+            if call_id and len(call_indices) <= 1:
+                for r_idx, r_step in matched_pairs:
+                    if r_idx not in consumed_result_indices:
+                        consumed_result_indices.add(r_idx)
+                        matched_results.append(r_step)
+            else:
+                call_pos = call_indices.index(idx)
+                next_call_idx = (
+                    call_indices[call_pos + 1]
+                    if call_pos + 1 < len(call_indices)
+                    else len(steps)
+                )
+                for r_idx, r_step in matched_pairs:
+                    if (
+                        r_idx not in consumed_result_indices
+                        and idx < r_idx < next_call_idx
+                    ):
+                        consumed_result_indices.add(r_idx)
+                        matched_results.append(r_step)
+                if not matched_results:
+                    for r_idx, r_step in matched_pairs:
+                        if r_idx not in consumed_result_indices and r_idx > idx:
+                            consumed_result_indices.add(r_idx)
+                            matched_results.append(r_step)
+                            break
             content_blocks.append(
                 _server_tool_use_from_steps(step, matched_results, spec)
             )
 
         elif step_type in _SERVER_TOOL_RESULT_SPECS:
+            consumed_result_indices.add(idx)
             spec = _SERVER_TOOL_RESULT_SPECS[step_type]
             content_blocks.append(_orphan_server_tool_use(step, spec))
 
