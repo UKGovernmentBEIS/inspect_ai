@@ -11,7 +11,9 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, Protocol
@@ -102,6 +104,35 @@ from ._google_reasoning import (
 
 logger = getLogger(__name__)
 
+_WARN_SCOPE: ContextVar[set[str] | None] = ContextVar(
+    "_interactions_warn_scope", default=None
+)
+
+
+@contextmanager
+def interactions_warn_scope(warned: set[str] | None) -> Iterator[None]:
+    """Scope warning deduplication to a single `GoogleGenAIAPI` instance."""
+    if warned is None:
+        yield
+        return
+    token = _WARN_SCOPE.set(warned)
+    try:
+        yield
+    finally:
+        _WARN_SCOPE.reset(token)
+
+
+def warn_interactions_once(message: str) -> None:
+    """Warn once per active `GoogleGenAIAPI` instance, or process-wide when unscoped."""
+    scope = _WARN_SCOPE.get()
+    if scope is not None:
+        if message not in scope:
+            scope.add(message)
+            logger.warning(message)
+        return
+    warn_once(logger, message)
+
+
 # ---------------------------------------------------------------------------
 # Public Constants
 # ---------------------------------------------------------------------------
@@ -117,6 +148,9 @@ INTERACTIONS_THOUGHT_KEY = "google_interactions_thought"
 
 INTERACTIONS_RESPONSE_ID_KEY = "google_interactions_id"
 """Key in `ChatMessageAssistant.metadata` storing the interaction id for chaining."""
+
+INTERACTIONS_CALL_POSITIONS_KEY = "google_interactions_call_positions"
+"""Key in `ChatMessageAssistant.metadata` storing interleaved function_call positions."""
 
 # ---------------------------------------------------------------------------
 # Internal Constants & Lookup Tables
@@ -149,6 +183,16 @@ _VALID_HARM_CATEGORIES: frozenset[str] = frozenset(
         "image_dangerous_content",
         "image_harassment",
         "image_sexually_explicit",
+        "jailbreak",
+    }
+)
+
+_GEMINI_API_HARM_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "hate_speech",
+        "dangerous_content",
+        "harassment",
+        "sexually_explicit",
         "jailbreak",
     }
 )
@@ -652,19 +696,17 @@ def resolve_store_mode(
         and has_mixed_assistant_turn(steps)
     ):
         if effective_background:
-            warn_once(
-                logger,
+            warn_interactions_once(
                 "Vertex AI Interactions API rejects store=True when replaying a "
                 "mixed assistant turn (text + function_call) without "
                 "previous_interaction_id; falling back to store=False and "
-                "disabling background=True.",
+                "disabling background=True."
             )
         else:
-            warn_once(
-                logger,
+            warn_interactions_once(
                 "Vertex AI Interactions API rejects store=True when replaying a "
                 "mixed assistant turn (text + function_call) without "
-                "previous_interaction_id; falling back to store=False.",
+                "previous_interaction_id; falling back to store=False."
             )
         return ResolvedStoreMode(
             store=False,
@@ -810,6 +852,13 @@ def _media_content_to_dict(
         proc = _normalize_processing(internal.get("processing"))
         if proc is not None:
             item["processing"] = proc
+        if "video_metadata" in internal or any(
+            k in internal for k in ("start_offset", "end_offset", "fps")
+        ):
+            warn_interactions_once(
+                "Interactions API does not support temporal video_metadata "
+                "(start_offset, end_offset, fps); omitting video_metadata."
+            )
         return item
 
     # ContentDocument
@@ -970,8 +1019,7 @@ def _convert_system_messages(messages: Sequence[ChatMessage]) -> str | None:
                     if part.text:
                         chunks.append(part.text)
                 else:
-                    warn_once(
-                        logger,
+                    warn_interactions_once(
                         f"Interactions API system_instruction only supports text; "
                         f"ignoring '{part.type}' content in system message.",
                     )
@@ -1039,7 +1087,41 @@ def _convert_assistant_message(
     else:
         content_items = gemini_anchors_with_functions(message) or message.content
 
-    for part in content_items:
+    positioned_calls: dict[int, list[str]] = {}
+    if isinstance(message.metadata, dict):
+        raw_positions = message.metadata.get(INTERACTIONS_CALL_POSITIONS_KEY)
+        if isinstance(raw_positions, list):
+            for entry in raw_positions:
+                if (
+                    isinstance(entry, (list, tuple))
+                    and len(entry) == 2
+                    and isinstance(entry[0], int)
+                    and isinstance(entry[1], str)
+                ):
+                    positioned_calls.setdefault(entry[0], []).append(entry[1])
+
+    def _emit_positioned_calls(pos_idx: int) -> None:
+        call_ids = positioned_calls.get(pos_idx)
+        if not call_ids:
+            return
+        _flush_model_output()
+        for cid in call_ids:
+            tool_call = next(
+                (
+                    tc
+                    for tc in message.tool_calls or []
+                    if tc.id == cid and id(tc) not in emitted_tool_calls
+                ),
+                None,
+            )
+            if tool_call is None:
+                continue
+            _ensure_call_signature()
+            assistant_steps.append(_function_call_step_dict(tool_call, computer_calls))
+            emitted_tool_calls.add(id(tool_call))
+
+    for content_idx, part in enumerate(content_items):
+        _emit_positioned_calls(content_idx)
         if isinstance(part, ContentReasoning):
             internal = part.internal if isinstance(part.internal, dict) else None
             function_call_id = (
@@ -1610,8 +1692,7 @@ def _resolve_thinking_level(
     """Resolve Interactions `thinking_level` respecting `model_info` capabilities."""
     if effort == "none":
         if model_info.is_gemini_thinking_only():
-            warn_once(
-                logger,
+            warn_interactions_once(
                 f"Thinking cannot be disabled for model {model_info.service_model_name()}.",
             )
         return None
@@ -1620,8 +1701,7 @@ def _resolve_thinking_level(
     if effort == "minimal":
         if model_info.supports_minimal_thinking():
             return "minimal"
-        warn_once(
-            logger,
+        warn_interactions_once(
             f"Model {model_info.service_model_name()} does not support minimal "
             "thinking; using low instead.",
         )
@@ -1647,8 +1727,7 @@ def interactions_generation_config(
 
     # Reasoning / thinking configuration
     if config.reasoning_tokens is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support reasoning_tokens / thinking_budget; "
             "omitting reasoning_tokens. Use reasoning_effort instead.",
         )
@@ -1659,8 +1738,7 @@ def interactions_generation_config(
             if level is not None:
                 generation_config["thinking_level"] = level
         else:
-            warn_once(
-                logger,
+            warn_interactions_once(
                 f"Model {model_info.service_model_name()} does not support "
                 "thinking_level; omitting reasoning_effort.",
             )
@@ -1671,8 +1749,7 @@ def interactions_generation_config(
                 "none" if config.reasoning_summary == "none" else "auto"
             )
         else:
-            warn_once(
-                logger,
+            warn_interactions_once(
                 f"Model {model_info.service_model_name()} does not support "
                 "thinking_summaries; omitting reasoning_summary.",
             )
@@ -1690,8 +1767,7 @@ def interactions_generation_config(
         if 0.0 <= config.temperature <= 2.0:
             generation_config["temperature"] = config.temperature
         else:
-            warn_once(
-                logger,
+            warn_interactions_once(
                 f"Interactions API requires temperature in [0.0, 2.0]; "
                 f"omitting out-of-range temperature={config.temperature}.",
             )
@@ -1700,51 +1776,42 @@ def interactions_generation_config(
         if 0.0 <= config.top_p <= 1.0:
             generation_config["top_p"] = config.top_p
         else:
-            warn_once(
-                logger,
+            warn_interactions_once(
                 f"Interactions API requires top_p in [0.0, 1.0]; "
                 f"omitting out-of-range top_p={config.top_p}.",
             )
 
     # Unsupported GenerateConfig parameters: warn once and omit
     if config.top_k is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support top_k; omitting top_k.",
         )
     if config.frequency_penalty is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support frequency_penalty; omitting frequency_penalty.",
         )
     if config.presence_penalty is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support presence_penalty; omitting presence_penalty.",
         )
     if config.logprobs is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support logprobs; omitting logprobs.",
         )
     if config.top_logprobs is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support top_logprobs; omitting top_logprobs.",
         )
     if config.num_choices is not None and config.num_choices > 1:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API does not support num_choices > 1; ignoring num_choices.",
         )
     if config.cache_prompt is not None:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Interactions API uses automatic implicit caching; ignoring cache_prompt.",
         )
     if isinstance(config.extra_body, Mapping) and "cached_content" in config.extra_body:
-        warn_once(
-            logger,
+        warn_interactions_once(
             "Explicit cached_content is not supported by Interactions API; ignoring cached_content.",
         )
 
@@ -1798,8 +1865,7 @@ def _normalize_harm_category(raw: HarmCategory | str) -> str | None:
     if "unspecified" in norm:
         return None
     if norm not in _VALID_HARM_CATEGORIES:
-        warn_once(
-            logger,
+        warn_interactions_once(
             f"Unsupported Interactions API safety harm category '{raw}'; skipping.",
         )
         return None
@@ -1813,8 +1879,7 @@ def _normalize_harm_threshold(raw: HarmBlockThreshold | str) -> str | None:
     if "unspecified" in norm:
         return None
     if norm not in _VALID_HARM_THRESHOLDS:
-        warn_once(
-            logger,
+        warn_interactions_once(
             f"Unsupported Interactions API safety threshold '{raw}'; skipping.",
         )
         return None
@@ -1832,23 +1897,55 @@ def _normalize_harm_method(raw: Any) -> str | None:
     if "unspecified" in norm:
         return None
     if norm not in _VALID_HARM_METHODS:
-        warn_once(
-            logger,
+        warn_interactions_once(
             f"Unsupported Interactions API safety method '{raw}'; omitting method.",
         )
         return None
     return norm
 
 
+def _adapt_safety_setting_for_backend(
+    cat: str, thresh: str, *, is_vertex: bool
+) -> tuple[str, str] | None:
+    """Adapt normalized `(cat, thresh)` for Gemini Developer API vs Vertex AI.
+
+    On Gemini Developer API (`is_vertex=False`), the Interactions endpoint only
+    accepts `hate_speech`, `dangerous_content`, `harassment`,
+    `sexually_explicit`, and `jailbreak`, and rejects `block_none` in favor of
+    `off`. Vertex AI accepts all categories and both `block_none` and `off`.
+    """
+    if is_vertex:
+        return cat, thresh
+
+    if cat not in _GEMINI_API_HARM_CATEGORIES:
+        # DEFAULT_SAFETY_SETTINGS includes civic_integrity=BLOCK_NONE; omit it
+        # silently on Gemini API unless the user explicitly requested blocking.
+        if not (cat == "civic_integrity" and thresh in ("block_none", "off")):
+            warn_interactions_once(
+                f"Interactions API on Gemini Developer API does not support "
+                f"safety harm category '{cat}'; skipping.",
+            )
+        return None
+
+    if thresh == "block_none":
+        thresh = "off"
+
+    return cat, thresh
+
+
 def interactions_safety_settings(
     safety_settings: Sequence[SafetySettingDict | SafetySetting | Mapping[str, Any]]
     | Mapping[HarmCategory | str, HarmBlockThreshold | str]
     | None,
+    *,
+    is_vertex: bool = True,
 ) -> list[dict[str, Any]]:
     """Convert Inspect/Google safety settings to Interactions wire dicts.
 
     Always emits `"type"` (never `"category"`) and lowercase threshold enums,
-    skipping `*_UNSPECIFIED` entries.
+    skipping `*_UNSPECIFIED` entries. When `is_vertex=False`, adapts categories
+    and thresholds to the Gemini Developer API Interactions contract (`off`
+    instead of `block_none`, and omitting Vertex-only categories).
     """
     if not safety_settings:
         return []
@@ -1859,8 +1956,13 @@ def interactions_safety_settings(
         for raw_cat, raw_thresh in safety_settings.items():
             cat = _normalize_harm_category(raw_cat)
             thresh = _normalize_harm_threshold(raw_thresh)
-            if cat is not None and thresh is not None:
-                wire_settings.append({"type": cat, "threshold": thresh})
+            if cat is None or thresh is None:
+                continue
+            adapted = _adapt_safety_setting_for_backend(
+                cat, thresh, is_vertex=is_vertex
+            )
+            if adapted is not None:
+                wire_settings.append({"type": adapted[0], "threshold": adapted[1]})
         return wire_settings
 
     for entry in safety_settings:
@@ -1874,7 +1976,10 @@ def interactions_safety_settings(
         thresh = _normalize_harm_threshold(raw_thresh_val)
         if cat is None or thresh is None:
             continue
-        wire: dict[str, Any] = {"type": cat, "threshold": thresh}
+        adapted = _adapt_safety_setting_for_backend(cat, thresh, is_vertex=is_vertex)
+        if adapted is None:
+            continue
+        wire: dict[str, Any] = {"type": adapted[0], "threshold": adapted[1]}
         method = _normalize_harm_method(_attr_or_key(entry, "method"))
         if method is not None:
             wire["method"] = method
@@ -2077,8 +2182,16 @@ def _error_code_and_message(error_obj: Any) -> tuple[str | None, str | None]:
 
 
 def _is_safety_error_entry(code: str | None, message: str | None) -> bool:
-    combined = f"{code or ''} {message or ''}".lower()
-    return any(marker in combined for marker in _SAFETY_ERROR_MARKERS)
+    norm_code = (code or "").strip().lower()
+    if any(marker in norm_code for marker in _SAFETY_ERROR_MARKERS):
+        return True
+    norm_msg = (
+        (message or "")
+        .lower()
+        .replace("safety_settings", "")
+        .replace("safety_setting", "")
+    )
+    return any(marker in norm_msg for marker in _SAFETY_ERROR_MARKERS)
 
 
 def _is_context_length_error_entry(code: str | None, message: str | None) -> bool:
@@ -2384,6 +2497,7 @@ def interactions_chat_choices(
     consumed_result_indices: set[int] = set()
     content_blocks: list[Content] = []
     tool_calls: list[ToolCall] = []
+    call_positions: list[tuple[int, str]] = []
 
     for idx, step in enumerate(steps):
         if idx in consumed_result_indices:
@@ -2471,21 +2585,18 @@ def interactions_chat_choices(
                     GEMINI_COMPUTER_ACTION_KEY: fn_name,
                     GEMINI_COMPUTER_ARGS_KEY: cleaned_args,
                 }
+                tool_calls.append(tc)
+                content_blocks.append(
+                    ContentReasoning(
+                        reasoning="",
+                        redacted=True,
+                        internal=anchor_internal,
+                    )
+                )
             else:
                 tc = ToolCall(id=call_id, function=fn_name, arguments=cleaned_args)
-                anchor_internal = {
-                    GEMINI_FUNCTION_CALL_ID_KEY: tc.id,
-                    GEMINI_FUNCTION_KEY: fn_name,
-                }
-
-            tool_calls.append(tc)
-            content_blocks.append(
-                ContentReasoning(
-                    reasoning="",
-                    redacted=True,
-                    internal=anchor_internal,
-                )
-            )
+                tool_calls.append(tc)
+                call_positions.append((len(content_blocks), tc.id))
 
         elif step_type in _SERVER_TOOL_CALL_SPECS:
             spec = _SERVER_TOOL_CALL_SPECS[step_type]
@@ -2530,11 +2641,14 @@ def interactions_chat_choices(
 
     resolved_model = _as_str(_attr_or_key(interaction, "model")) or model_name
     interaction_id = _as_str(_attr_or_key(interaction, "id")) or None
-    msg_metadata: dict[str, Any] | None = (
-        {INTERACTIONS_RESPONSE_ID_KEY: interaction_id}
-        if interaction_id is not None
-        else None
-    )
+    msg_meta_dict: dict[str, Any] = {}
+    if interaction_id is not None:
+        msg_meta_dict[INTERACTIONS_RESPONSE_ID_KEY] = interaction_id
+    if any(pos < len(content_blocks) for pos, _ in call_positions):
+        msg_meta_dict[INTERACTIONS_CALL_POSITIONS_KEY] = [
+            [pos, cid] for pos, cid in call_positions
+        ]
+    msg_metadata: dict[str, Any] | None = msg_meta_dict or None
 
     message = ChatMessageAssistant(
         content=content_blocks if content_blocks else "",

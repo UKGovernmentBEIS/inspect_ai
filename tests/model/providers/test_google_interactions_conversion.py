@@ -1397,6 +1397,32 @@ def test_safety_settings_all_categories_thresholds_and_sdk_validation() -> None:
     for entry in mapping_wire:
         inter.SafetySetting.model_validate(entry)
 
+    # Gemini Developer API (is_vertex=False): block_none -> off, omits civic_integrity & image_*
+    gemini_wire = interactions_safety_settings(
+        [
+            {
+                "category": HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
+                "threshold": HarmBlockThreshold.BLOCK_NONE,
+            },
+            {
+                "category": HarmCategory.HARM_CATEGORY_HARASSMENT,
+                "threshold": HarmBlockThreshold.BLOCK_NONE,
+            },
+            {
+                "category": HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                "threshold": HarmBlockThreshold.BLOCK_ONLY_HIGH,
+            },
+            {"type": "jailbreak", "threshold": "block_none"},
+            {"type": "image_hate", "threshold": "block_low_and_above"},
+        ],
+        is_vertex=False,
+    )
+    assert gemini_wire == [
+        {"type": "harassment", "threshold": "off"},
+        {"type": "hate_speech", "threshold": "block_only_high"},
+        {"type": "jailbreak", "threshold": "off"},
+    ]
+
 
 # ===========================================================================
 # Group 7: Output Parsing & Server Tool Round-Trips (Arbitrary Order)
