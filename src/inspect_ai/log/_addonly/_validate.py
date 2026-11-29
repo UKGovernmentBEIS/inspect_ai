@@ -486,9 +486,12 @@ def _covers_prefix(resource: str, location: StoreLocation) -> bool:
 
     S3 policies match ``*`` to any characters and ``?`` to one. A pattern
     covers the prefix when it ends in ``*`` and matches the prefix's ARN
-    with that ``*`` matching any text, including none.
+    with that ``*`` matching any text, including none. The prefix's ARN takes
+    its partition (``aws``, ``aws-cn``, ``aws-us-gov``, ...) from the pattern.
     """
-    arn = f"arn:aws:s3:::{location.bucket}/{location.key('')}"
+    parts = resource.split(":")
+    partition = parts[1] if len(parts) > 1 and parts[0] == "arn" else "aws"
+    arn = f"arn:{partition}:s3:::{location.bucket}/{location.key('')}"
     pattern = "".join(
         ".*" if c == "*" else "." if c == "?" else re.escape(c) for c in resource
     )
