@@ -908,8 +908,11 @@ class Transcript:
         """Wait until the loop has recorded the events that other threads queued before this call.
 
         A worker thread that has returned may still have events in the queue
-        (see `_on_loop_thread`), so call this before reading the transcript
-        for a final result. Must be called on the loop thread.
+        (see `_on_loop_thread`). The places that write a transcript into a
+        saved result call this first: the sample in the eval log, the
+        re-scored sample, and the checkpoint snapshot. Other readers see a
+        worker-thread event once the loop has run its callback. Must be
+        called on the loop thread.
         """
         if self._loop_thread is not None:
             assert self._loop_thread.ident == threading.get_ident()

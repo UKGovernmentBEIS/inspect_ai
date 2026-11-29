@@ -1205,6 +1205,37 @@ async def test_on_checkpoint_worker_thread_event_is_in_snapshot(dirs: _Dirs) -> 
     assert [e["data"] for e in events if e["event"] == "info"] == ["worker info"]
 
 
+async def test_tracked_callback_worker_thread_event_is_in_snapshot(
+    dirs: _Dirs,
+) -> None:
+    """An event a joined worker thread records in a tracked callback is in this checkpoint."""
+
+    def capture() -> int:
+        def worker() -> None:
+            active_transcript.info("tracked callback")
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(worker,))
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        return 42
+
+    # created on the loop thread, so other threads' events are queued
+    active_transcript = Transcript(bounded=False)
+    with patch(
+        "inspect_ai.util._checkpoint.checkpointer_impl.transcript",
+        return_value=active_transcript,
+    ):
+        cp = _counting(ResolvedCheckpointConfig(trigger=Manual()), dirs)
+        cp.track("captured", capture, 0)
+        await cp.checkpoint()
+
+    context = Path(dirs.context)
+    assert json.loads((context / "agent_state.json").read_text()) == {"captured": 42}
+    events = json.loads((context / "events.json").read_text())
+    assert [e["data"] for e in events if e["event"] == "info"] == ["tracked callback"]
+
+
 # === Outer-facade tests =====================================================
 
 

@@ -506,7 +506,6 @@ class _EnteredCheckpointer:
                 # raise routes through _fire's max_consecutive_failures handling.
                 if self._config.on_checkpoint is not None:
                     await self._config.on_checkpoint(state)
-                await transcript()._wait_for_queued_events()
                 await self._write_host_context(
                     self._context_dir,
                     state.store,
@@ -632,6 +631,7 @@ class _EnteredCheckpointer:
             context_path / SAMPLE_RUNTIME,
             to_json_str_safe(sample_runtime),
         )
+        await transcript()._wait_for_queued_events()
         self._transcript_store.write_transcript_files(
             events_path=context_path / EVENTS,
             events_data_path=context_path / EVENTS_DATA,
