@@ -134,6 +134,11 @@ score, and the eval fails whatever `fail_on_error` and `retry_on_error` say
 attempt writes nothing more: later boundaries raise, and `close` writes no
 closing record.
 
+The eval closing record is the exception: it is written after the `.eval`
+file is finished, so `TaskLogger.log_finish` catches its failure, logs a
+warning with the eval id and the error, and keeps the eval's status. The
+validator reports `missing_eval_closing`.
+
 An event that the sample buffer cannot insert does not reach the store. The
 transcript logs the error and the sample goes on, and the validator then
 reports `event_mismatch`.
@@ -341,7 +346,8 @@ reported as a finding.
    reports the result as `event_mismatch`.
 7. **The eval closing record comes after the `.eval` file is finished**, so
    an outage at the end still leaves a finished copy. The cost is
-   `missing_eval_closing` for an honest run whose last write fails.
+   `missing_eval_closing` for an honest run whose last write fails. That
+   failure is a warning, and the eval keeps its status.
 8. **Events are the record.** The validator compares events, scores, which
    samples exist, and the eval's status, stats and results. Messages are a
    copy of what the model events hold, so they are not compared. Eric kept

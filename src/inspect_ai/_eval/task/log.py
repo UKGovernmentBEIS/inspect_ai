@@ -1386,9 +1386,18 @@ class TaskLogger:
             # timer flush, which takes that lock.
             await self._stop_stale_flush_timer()
 
-        # after the .eval copy is finished, so a store outage still leaves it
+        # after the .eval copy is finished, so a store outage still leaves it.
+        # A failure here leaves the finished log as is (the validator reports
+        # missing_eval_closing); raising would re-finish a torn-down recorder.
         if self.addonly is not None:
-            await self.addonly.close(status, stats, results, logged)
+            try:
+                await self.addonly.close(status, stats, results, logged)
+            except AddOnlyStoreError as ex:
+                logger.warning(
+                    f"The eval closing record of eval {self.addonly.eval_id} was "
+                    f"not written to the tamper-evident store ({ex}). The log is "
+                    "finished, and the validator will report missing_eval_closing."
+                )
 
         # return log
         return log

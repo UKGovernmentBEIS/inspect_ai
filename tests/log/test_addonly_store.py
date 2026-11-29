@@ -3393,6 +3393,36 @@ def test_failed_write_stops_eval(
         assert report.stopped == [eval_id, f"{eval_id}/1.1/1"]
 
 
+def test_failed_eval_closing_write_warns(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only the eval closing put fails: the finished eval stays a success."""
+    put = AddOnlyStore.put
+
+    async def refuse_eval_closing(self: AddOnlyStore, key: str, body: bytes) -> None:
+        if key.count("/") == 1 and key.endswith(f"/{CLOSING}"):
+            raise AddOnlyStoreError(f"refused {key}")
+        await put(self, key, body)
+
+    monkeypatch.setattr(AddOnlyStore, "put", refuse_eval_closing)
+    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    assert log.status == "success", log.error
+    assert log.error is None
+    eval_id = log.eval.eval_id
+    assert any(
+        r.levelname == "WARNING"
+        and eval_id in r.getMessage()
+        and f"refused {eval_id}/{CLOSING}" in r.getMessage()
+        for r in caplog.records
+    )
+    report = validate(evalhost_env, tmp_path)
+    assert [f.kind for f in report.findings] == ["missing_eval_closing"]
+    assert report.stopped == [eval_id]
+
+
 @pytest.mark.parametrize("stored", [False, True], ids=["not_stored", "response_lost"])
 async def test_put_retries_and_412_after_retry(
     evalhost_env: MotoStore, stored: bool
