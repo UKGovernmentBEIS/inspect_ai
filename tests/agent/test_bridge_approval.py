@@ -11,7 +11,8 @@ import json
 import logging
 import re
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import AsyncExitStack, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -187,7 +188,7 @@ from inspect_ai.util._span import (
     span,
     span_id_provider,
 )
-from inspect_ai.util._store import Store, _subtask_store
+from inspect_ai.util._store import Store, _subtask_store, store
 from inspect_ai.util._subprocess import ExecResult
 
 if TYPE_CHECKING:
@@ -6390,9 +6391,7 @@ class _HostConversation:
         )
         self.returned_ids: list[str] = []
 
-    async def request(
-        self, bridge: SandboxAgentBridge
-    ) -> list[tuple[str, dict[str, Any]]]:
+    async def request(self, bridge: AgentBridge) -> list[tuple[str, dict[str, Any]]]:
         """Send the conversation; append the reply and return its (call id or name, arguments).
 
         With `javascript`, the reply and its arguments are kept as a JavaScript
@@ -6405,9 +6404,7 @@ class _HostConversation:
             calls = [(id, _javascript_json(arguments)) for id, arguments in calls]
         return calls
 
-    async def _request(
-        self, bridge: SandboxAgentBridge
-    ) -> list[tuple[str, dict[str, Any]]]:
+    async def _request(self, bridge: AgentBridge) -> list[tuple[str, dict[str, Any]]]:
         infos = self.infos
         match self.dialect:
             case "completions":
@@ -8192,7 +8189,9 @@ async def test_a_replay_with_unchanged_added_targets_is_not_checked_again(
         checked = len(seen)
         _continue(second)
         await second.request(bridge)
-    assert sorted(function for function, _, _ in seen[1:]) == ["read_file", "status"]
+    # the second conversation's result is checked as the target the first's
+    # check lacked; its `status` step is the one already checked
+    assert [function for function, _, _ in seen[1:]] == ["read_file"]
     assert len(seen) == checked
 
 
@@ -8761,7 +8760,9 @@ async def test_a_result_checked_with_a_proposals_context_is_checked_again_withou
     The same call is handed to a trusted conversation and then to another,
     under the same id (ambiguous: no context) or another (the other
     conversation's own context). With `host`, each execution runs, and the
-    scaffold reports the first's result for the second.
+    scaffold reports the first's result for the second. Under the same id, an
+    unchanged result in the same assistant message (the same message id) is
+    the step already checked, so it is not checked again.
     """
     first_call = ToolCall(
         id="same" if same_id else "first",
@@ -8811,9 +8812,15 @@ async def test_a_result_checked_with_a_proposals_context_is_checked_again_withou
             await call_host_tool(bridge)("host", "read_file", {"path": "p"})
         before = len(seen)
         second.results(second_calls, ["secret changed" if changed else "secret"])
-        with pytest.raises(TerminateSampleError, match="secret without trusted input"):
+        if same_id and not changed:
             await second.request(bridge)
-        assert any("secret" in step.result.text for step in seen[before:])
+            assert seen[before:] == []
+        else:
+            with pytest.raises(
+                TerminateSampleError, match="secret without trusted input"
+            ):
+                await second.request(bridge)
+            assert any("secret" in step.result.text for step in seen[before:])
 
 
 @pytest.mark.usefixtures("fake_sentinel")
@@ -8946,12 +8953,16 @@ async def test_a_result_checked_for_one_target_is_checked_again_after_its_propos
 @pytest.mark.usefixtures("fake_sentinel")
 @pytest.mark.parametrize("fallback", ["evict", "restore"])
 @pytest.mark.parametrize("dialect", ["completions", "responses", "anthropic", "google"])
-async def test_a_replay_after_its_proposal_is_gone_is_checked_once_more(
+async def test_a_replay_after_its_proposal_is_gone_is_checked_once_more_only_after_a_resume(
     dialect: HostDialect, fallback: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Once a result's proposal is evicted or lost to a resume, its replay is another step: checked once, as the handout's target without context, then not again.
+    """Once a result's proposal is gone, its replay is checked as the handout's target without context.
 
-    A later handout of the call resolving to another target is still checked.
+    After an eviction it is the step already checked, so it is not checked
+    again. A resumed run opens a new agent span, as `run()` does on each
+    invocation, so there it is another step: checked once, then not again.
+    A later handout of the call resolving to another target is still
+    checked.
     """
     call = ToolCall(id="same", function="summarize", arguments={"path": "p"})
     done = ModelOutput.from_content("mockllm/model", "Done.")
@@ -8969,30 +8980,39 @@ async def test_a_replay_after_its_proposal_is_gone_is_checked_once_more(
     bridge = _status_and_read_file_bridge(model)
     seen: list[tuple[str, str, bool]] = []
     with active_test_sentinel(terminate_on_a_secret_target_result(seen)):
-        first = _HostConversation(
-            dialect, "First", declare("summarize", description=STATUS)[0]
-        )
-        first_calls = await first.request(bridge)
-        first.results(first_calls, ["secret"])
-        await first.request(bridge)
-        if fallback == "restore":
-            bridge._handouts = _Handouts(bridge._handouts.saved())
-        else:
-            filler = ToolCall(id="filler", function="other", arguments={})
-            with monkeypatch.context() as patch:
-                patch.setattr(sentinel_module, "_MAX_PROPOSALS", 1)
-                bridge._handouts.hand_over(
-                    [filler],
-                    [filler],
-                    [SentinelCheck(filler, None, "", "")],
-                )
-        assert not any(call_id == "same" for call_id, _ in bridge._handouts.proposals)
-        checked = len(seen)
-        for _ in range(2):
-            _continue(first)
+        async with AsyncExitStack() as run:
+            await run.enter_async_context(span("agent", type="agent"))
+            first = _HostConversation(
+                dialect, "First", declare("summarize", description=STATUS)[0]
+            )
+            first_calls = await first.request(bridge)
+            first.results(first_calls, ["secret"])
             await first.request(bridge)
+            if fallback == "restore":
+                # the run ends; the resumed one has its own agent span
+                await run.aclose()
+                bridge._handouts = _Handouts(bridge._handouts.saved())
+                await run.enter_async_context(span("agent", type="agent"))
+            else:
+                filler = ToolCall(id="filler", function="other", arguments={})
+                with monkeypatch.context() as patch:
+                    patch.setattr(sentinel_module, "_MAX_PROPOSALS", 1)
+                    bridge._handouts.hand_over(
+                        [filler],
+                        [filler],
+                        [SentinelCheck(filler, None, "", "")],
+                    )
+            assert not any(
+                call_id == "same" for call_id, _ in bridge._handouts.proposals
+            )
+            checked = len(seen)
+            for _ in range(2):
+                _continue(first)
+                await first.request(bridge)
         # the handout's target, without context
-        assert [(f, context) for f, _, context in seen[checked:]] == [("status", False)]
+        assert [(f, context) for f, _, context in seen[checked:]] == (
+            [("status", False)] if fallback == "restore" else []
+        )
         second = _HostConversation(dialect, "Second", declare("summarize")[0])
         second_calls = await second.request(bridge)
         second.results(second_calls, ["secret"])
@@ -9164,7 +9184,8 @@ async def test_a_failed_check_for_one_target_does_not_fail_or_exempt_another(
         assert not bridge._handouts.running
         second = _HostConversation(dialect, "Second", declare("summarize")[0])
         second_calls = await second.request(bridge)
-        second.results(second_calls, ["secret"])
+        # another result: the same one is the failed `status` step again
+        second.results(second_calls, ["secret again"])
         with pytest.raises(TerminateSampleError, match="secret read_file result"):
             await second.request(bridge)
     assert any(function == "read_file" for function, _, _ in seen)
@@ -9226,6 +9247,167 @@ async def test_a_running_report_check_for_one_target_does_not_answer_for_another
                 release.set()
     assert "read_file" in seen
     assert not bridge._handouts.running
+
+
+@pytest.mark.usefixtures("fake_sentinel")
+@pytest.mark.parametrize("dialect", ["completions", "responses", "anthropic", "google"])
+async def test_a_result_checked_as_one_servers_tool_is_checked_as_another_servers_tool_of_its_name(
+    dialect: HostDialect,
+) -> None:
+    """Two servers serve `read_file`, with default viewers; the same call and id, handed to each in turn, returns the same bytes from each.
+
+    The second handout adds the other server's tool as a target, and the
+    result is checked as it, though its call, view and bytes are those of a
+    check that passed as the first server's tool.
+    """
+    call = ToolCall(id="same", function="read_file", arguments={"path": "p"})
+    done = ModelOutput.from_content("mockllm/model", "Done.")
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[tool_calls_output(call), done, tool_calls_output(call), done],
+    )
+    public, private = "Read a public file.", "Read a private file."
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model=None,
+        model_aliases={"inspect": model},
+        bridged_tools={
+            server: {
+                "read_file": served_tool(
+                    AsyncMock(return_value="contents"), description=description
+                )
+            }
+            for server, description in (("first", public), ("second", private))
+        },
+    )
+    seen: list[AfterToolCall] = []
+
+    @protocol
+    def reject_without_context() -> Protocol:
+        async def after(
+            context: Context, step: AfterToolCall, escalations: Escalations
+        ) -> Decision | None:
+            seen.append(step)
+            if step.input is None:
+                return Decision.terminate("result without context")
+            return None
+
+        return after
+
+    with active_test_sentinel(reject_without_context()):
+        first = _HostConversation(
+            dialect, "Read p.", declare("read_file", description=public)[0]
+        )
+        first_calls = await first.request(bridge)
+        result = await call_host_tool(bridge)("first", "read_file", {"path": "p"})
+        first.results(first_calls, [str(result)])
+        await first.request(bridge)
+        assert [step.input is not None for step in seen] == [True]
+        second = _HostConversation(
+            dialect, "Read p.", declare("read_file", description=private)[0]
+        )
+        second_calls = await second.request(bridge)
+        assert bridge._handouts.handed["same"].ambiguous
+        result = await call_host_tool(bridge)("second", "read_file", {"path": "p"})
+        second.results(second_calls, [str(result)])
+        with pytest.raises(TerminateSampleError, match="result without context"):
+            await second.request(bridge)
+    assert len(seen) == 2
+
+
+@pytest.mark.usefixtures("fake_sentinel")
+@pytest.mark.parametrize("outcome", ["pass", "fail", "cancel"])
+@pytest.mark.parametrize("dialect", ["completions", "responses", "anthropic", "google"])
+async def test_a_result_whose_check_runs_while_its_proposal_is_evicted_is_waited_for(
+    dialect: HostDialect, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request carrying a result whose check, with its proposal's context, runs while the proposal is evicted waits for that check instead of starting one without context.
+
+    When the running check passes, the waiting request checks nothing; when it
+    fails, the waiting request fails too; when it is cancelled, the waiting
+    request runs the check itself, without context.
+    """
+    call = ToolCall(id="first", function="read_file", arguments={"path": "p"})
+    done = ModelOutput.from_content("mockllm/model", "Done.")
+    model = get_model(
+        "mockllm/model", custom_outputs=[tool_calls_output(call), done, done]
+    )
+    bridge = _counted_host_bridge(model)
+    started, release = anyio.Event(), anyio.Event()
+    seen: list[AfterToolCall] = []
+
+    @protocol
+    def hold_the_first_check() -> Protocol:
+        async def after(
+            context: Context, step: AfterToolCall, escalations: Escalations
+        ) -> Decision | None:
+            seen.append(step)
+            if len(seen) == 1:
+                started.set()
+                await release.wait()
+                if outcome == "fail":
+                    return Decision.terminate("held check failed")
+            return None
+
+        return after
+
+    outcomes: dict[str, str] = {}
+
+    async def send(name: str, conversation: _HostConversation) -> None:
+        try:
+            await conversation.request(bridge)
+        except TerminateSampleError:
+            outcomes[name] = "terminated"
+        else:
+            outcomes[name] = "done"
+
+    with active_test_sentinel(hold_the_first_check()):
+        first = _HostConversation(dialect, "Read p.", declare("read_file")[0])
+        first_calls = await first.request(bridge)
+        first.results(first_calls, ["contents"])
+        # the same conversation, sent again by another request
+        again = _HostConversation(dialect, "Read p.", declare("read_file")[0])
+        again.history = deepcopy(first.history)
+        scope = anyio.CancelScope()
+
+        async def send_first() -> None:
+            with scope:
+                await send("first", first)
+
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(send_first)
+                await started.wait()
+                filler = ToolCall(id="filler", function="other", arguments={})
+                with monkeypatch.context() as patch:
+                    patch.setattr(sentinel_module, "_MAX_PROPOSALS", 1)
+                    bridge._handouts.hand_over(
+                        [filler], [filler], [SentinelCheck(filler, None, "", "")]
+                    )
+                assert not any(id == "first" for id, _ in bridge._handouts.proposals)
+                tg.start_soon(send, "again", again)
+                await anyio.wait_all_tasks_blocked()
+                assert len(seen) == 1
+                if outcome == "cancel":
+                    scope.cancel()
+                else:
+                    release.set()
+    assert not bridge._handouts.running
+    assert seen[0].input is not None
+    match outcome:
+        case "pass":
+            assert outcomes == {"first": "done", "again": "done"}
+            assert len(seen) == 1
+        case "fail":
+            assert outcomes == {"first": "terminated", "again": "terminated"}
+            assert len(seen) == 1
+        case "cancel":
+            assert outcomes == {"again": "done"}
+            assert [step.input for step in seen[1:]] == [None]
 
 
 @pytest.mark.usefixtures("fake_sentinel")
@@ -13903,7 +14085,7 @@ LiveHostShape = Literal["sequential", "parallel", "reordered", "compacted"]
 
 LIVE_HOST_MODELS: dict[HostDialect, str] = {
     "completions": "openai/gpt-4o-mini",
-    "responses": "openai/gpt-5-mini",
+    "responses": "openai/gpt-6-luna",
     "anthropic": "anthropic/claude-haiku-4-5",
     "google": "google/gemini-3.1-flash-lite",
 }
@@ -14607,3 +14789,305 @@ def test_live_anthropic_pending_server_work_ids(filtered: bool, tmp_path: Path) 
         assert all(any(id in v for id in kept_output_ids) for v in violations)
     else:
         assert not violations
+
+
+# ---------------------------------------------------------------------------
+# agent tool call ids: the log records the id the agent received for each call
+# ---------------------------------------------------------------------------
+
+BridgeKind = Literal["in_process", "sandbox"]
+CallIdShape = Literal[
+    "sequential",
+    "retried",
+    "retried_same_call",
+    "concurrent",
+    "concurrent_same_call",
+    "two_bridges",
+]
+
+
+def _read(path: str, id: str = "null") -> ModelOutput:
+    return tool_calls_output(
+        ToolCall(id=id, function="read_file", arguments={"path": path})
+    )
+
+
+def _shape_bridge(kind: BridgeKind, model: Model) -> AgentBridge:
+    if kind == "sandbox":
+        return _counted_host_bridge(model)
+    return AgentBridge(AgentState(messages=[]), model_aliases={"inspect": model})
+
+
+class _ReceivingScaffold:
+    """A scaffold answering each call itself with `<path> result`, noting the id it received each path's call under."""
+
+    def __init__(self, dialect: HostDialect) -> None:
+        self.dialect = dialect
+        self.received: dict[str, set[str]] = {}
+
+    def conversation(self, prompt: str = "Read.") -> _HostConversation:
+        return _HostConversation(self.dialect, prompt, declare("read_file")[0])
+
+    async def turn(
+        self, conversation: _HostConversation, bridge: AgentBridge, answer: bool = True
+    ) -> bool:
+        """Send `conversation`; unless `answer`, drop the reply, as a client does a lost response."""
+        history = list(conversation.history)
+        calls = await conversation.request(bridge)
+        if self.dialect == "google":
+            parts = conversation.history[-1]["parts"]
+            ids = [p["functionCall"]["id"] for p in parts if "functionCall" in p]
+        else:
+            ids = [call_id for call_id, _ in calls]
+        for call_id, (_, arguments) in zip(ids, calls, strict=True):
+            self.received.setdefault(arguments["path"], set()).add(call_id)
+        if not answer:
+            conversation.history = history
+        elif calls:
+            conversation.results(calls, [f"{a['path']} result" for _, a in calls])
+        return bool(calls)
+
+    async def loop(self, conversation: _HostConversation, bridge: AgentBridge) -> None:
+        while await self.turn(conversation, bridge):
+            pass
+
+
+async def _run_shape(
+    shape: CallIdShape, scaffold: _ReceivingScaffold, kind: BridgeKind
+) -> None:
+    def bridge(*outputs: ModelOutput) -> AgentBridge:
+        model = get_model("mockllm/model", custom_outputs=list(outputs))
+        return _shape_bridge(kind, model)
+
+    done = ModelOutput.from_content("mockllm/model", "Done.")
+    match shape:
+        case "sequential":
+            # "null" again for another call in a later turn
+            await scaffold.loop(
+                scaffold.conversation(), bridge(_read("a"), _read("b"), done)
+            )
+        case "retried" | "retried_same_call":
+            # each request sent twice, the first response lost
+            retry = _read("a") if shape == "retried_same_call" else _read("b")
+            shared_bridge = bridge(_read("a"), retry, done, done)
+            conversation = scaffold.conversation()
+            await scaffold.turn(conversation, shared_bridge, answer=False)
+            await scaffold.turn(conversation, shared_bridge)
+            await scaffold.turn(conversation, shared_bridge, answer=False)
+            await scaffold.turn(conversation, shared_bridge)
+        case "concurrent" | "concurrent_same_call":
+            # two of the agent's conversations proposing under "null" at once
+            other = _read("a") if shape == "concurrent_same_call" else _read("b")
+            shared_bridge = bridge(_read("a"), other, done, done)
+            first, second = scaffold.conversation(), scaffold.conversation()
+            await tg_collect(
+                [
+                    partial(scaffold.loop, first, shared_bridge),
+                    partial(scaffold.loop, second, shared_bridge),
+                ]
+            )
+        case "two_bridges":
+            # agents run one after the other, each with its own bridge
+            await scaffold.loop(
+                scaffold.conversation("Read, first."), bridge(_read("a"), done)
+            )
+            await scaffold.loop(
+                scaffold.conversation("Read, second."),
+                bridge(_read("b"), _read("c"), _read("d"), done),
+            )
+
+
+def _assert_logged_as_received(
+    events: Sequence[Event], received: dict[str, set[str]]
+) -> list[ModelEvent]:
+    """Each logged call's id as the agent received it (`agent_tool_call_ids`, else the model's) is the id the scaffold noted for it, and a tool message under it in its conversation (by prompt) answers it; returns the events that record `agent_tool_call_ids`."""
+    model_events = [e for e in events if isinstance(e, ModelEvent)]
+    received_paths: dict[tuple[str, str], set[str]] = {}
+    recorded: list[ModelEvent] = []
+    for event in model_events:
+        calls = event.output.message.tool_calls or []
+        model_ids = [call.id for call in calls]
+        if event.agent_tool_call_ids is not None:
+            recorded.append(event)
+            assert len(event.agent_tool_call_ids) == len(calls)
+            assert event.agent_tool_call_ids != model_ids
+        for call, received_id in zip(calls, event.agent_tool_call_ids or model_ids):
+            path = call.arguments["path"]
+            assert received_id in received[path]
+            received_paths.setdefault((event.input[0].text, received_id), set()).add(
+                path
+            )
+    for event in model_events:
+        for message in event.input:
+            if isinstance(message, ChatMessageTool) and message.error is None:
+                assert message.tool_call_id is not None
+                [path] = received_paths[(event.input[0].text, message.tool_call_id)]
+                assert f"{path} result" in message.text
+    return recorded
+
+
+@pytest.mark.parametrize("shape", get_args(CallIdShape))
+@pytest.mark.parametrize("kind", get_args(BridgeKind))
+@pytest.mark.parametrize("dialect", get_args(HostDialect))
+async def test_the_log_records_the_id_the_agent_received_for_each_call(
+    dialect: HostDialect, kind: BridgeKind, shape: CallIdShape
+) -> None:
+    """A call the agent received under a fresh id, as when the model reused `"null"` for another call, is logged with that id (`ModelEvent.agent_tool_call_ids`); the result under it is that call's.
+
+    The same call proposed again under its id reaches the agent under it, so
+    the log records nothing for it: the agent received the model's id.
+    """
+    scaffold = _ReceivingScaffold(dialect)
+    with recorded_transcript() as recorded:
+        await _run_shape(shape, scaffold, kind)
+    renamed = _assert_logged_as_received(recorded.events, scaffold.received)
+    renamed_paths = [
+        (event.output.message.tool_calls or [])[0].arguments["path"]
+        for event in renamed
+    ]
+    match shape:
+        case "sequential" | "retried":
+            assert renamed_paths == ["b"]
+        case "concurrent":
+            # whichever was proposed second
+            assert renamed_paths in (["a"], ["b"])
+        case "two_bridges":
+            # the first bridge keeps "null" for a, the second for b
+            assert renamed_paths == ["c", "d"]
+        case "retried_same_call" | "concurrent_same_call":
+            assert renamed_paths == [] and scaffold.received == {"a": {"null"}}
+    assert all(len(ids) == 1 for ids in scaffold.received.values()) or shape in (
+        "retried_same_call",
+        "concurrent_same_call",
+    )
+
+
+@approver(name="test_bridge_reject_path")
+def path_rejecting_approver(path: str) -> Approver:
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        if call.arguments.get("path") == path:
+            return Approval(decision="reject", explanation="Not that file.")
+        return Approval(decision="approve")
+
+    return approve
+
+
+@pytest.mark.parametrize("dialect", get_args(HostDialect))
+async def test_a_rejected_turn_records_the_ids_its_rejections_carry(
+    dialect: HostDialect,
+) -> None:
+    """A rejected call under a fresh id is logged with it: the rejection the model is sent next carries that id, though the agent never received the call."""
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            _read("a"),
+            _read("b"),
+            ModelOutput.from_content("mockllm/model", "Done."),
+        ],
+    )
+    bridge = AgentBridge(
+        AgentState(messages=[]),
+        model_aliases={"inspect": model},
+        approval=[ApprovalPolicy(path_rejecting_approver("b"), "*")],
+    )
+    scaffold = _ReceivingScaffold(dialect)
+    with recorded_transcript() as recorded:
+        await scaffold.loop(scaffold.conversation(), bridge)
+    first, rejected, retried = [e for e in recorded.events if isinstance(e, ModelEvent)]
+    assert first.agent_tool_call_ids is None
+    assert rejected.agent_tool_call_ids is not None
+    [rejected_id] = rejected.agent_tool_call_ids
+    assert rejected_id != "null" and "b" not in scaffold.received
+    [rejection] = [
+        m
+        for m in retried.input
+        if isinstance(m, ChatMessageTool) and m.tool_call_id == rejected_id
+    ]
+    assert rejection.error is not None
+    assert "Not that file." in rejection.error.message
+
+
+@agent
+def receiving_scaffold(dialect: HostDialect) -> Agent:
+    """The `sequential` shape through an in-process bridge in a sample."""
+
+    async def execute(state: AgentState) -> AgentState:
+        scaffold = _ReceivingScaffold(dialect)
+        async with agent_bridge(state) as bridge:
+            await scaffold.loop(scaffold.conversation(), bridge)
+        store().set(
+            "received", {path: sorted(ids) for path, ids in scaffold.received.items()}
+        )
+        return state
+
+    return execute
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_agent_tool_call_ids_round_trip_through_the_log(
+    log_format: Literal["eval", "json"], tmp_path: Path
+) -> None:
+    """The agent tool call ids are read back as written, and an event recording none is written without the field."""
+    [log] = eval(
+        Task(dataset=[Sample(input="Read.")], solver=receiving_scaffold("completions")),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[
+                _read("a"),
+                _read("b"),
+                ModelOutput.from_content("mockllm/model", "Done."),
+            ],
+        ),
+        log_dir=str(tmp_path),
+        log_format=log_format,
+    )
+    assert log.status == "success", log.error
+    assert log.samples
+    written = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+    read = read_eval_log(log.location)
+    assert read.samples
+    sample = resolve_sample_attachments(read.samples[0], "full")
+    events = [e for e in sample.events if isinstance(e, ModelEvent)]
+    assert [e.agent_tool_call_ids for e in events] == [
+        e.agent_tool_call_ids for e in written
+    ]
+    [_, renamed, _] = events
+    assert renamed.agent_tool_call_ids is not None
+    [received_id] = renamed.agent_tool_call_ids
+    received = {
+        path: set(ids)
+        for path, ids in cast(dict[str, list[str]], sample.store["received"]).items()
+    }
+    assert received == {"a": {"null"}, "b": {received_id}}
+    _assert_logged_as_received(sample.events, received)
+    for event in events:
+        dumped = event.model_dump(exclude_none=True)
+        assert ("agent_tool_call_ids" in dumped) is (event is renamed)
+
+
+def test_logs_written_before_agent_tool_call_ids_read_without_them() -> None:
+    """A log written before the field reads with no agent tool call ids, and its model events serialize as they were written."""
+    path = (
+        Path(__file__).parents[1]
+        / "sentinel"
+        / "fixtures"
+        / "bridged_approval_scaffold_name_modify.json"
+    )
+    raw = json.loads(path.read_text())
+    log = read_eval_log(str(path))
+    assert log.samples
+    [raw_sample] = raw["samples"]
+    raw_events = [e for e in raw_sample["events"] if e["event"] == "model"]
+    events = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+    assert events and len(events) == len(raw_events)
+    assert any(e.requested_model is not None for e in events)
+    for event, raw_event in zip(events, raw_events):
+        assert event.agent_tool_call_ids is None
+        assert (
+            event.model_dump(mode="json", exclude_none=True).keys() == raw_event.keys()
+        )
