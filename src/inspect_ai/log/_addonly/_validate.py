@@ -750,6 +750,17 @@ def _compare_eval_file(
                 key,
             )
             continue
+        # the member is found by its name; a full read returns the id and
+        # epoch inside it, compared as JSON as the summaries.json rows are
+        sample_ids = [ref.sample_id, ref.epoch]
+        if not _same_json([logged.id, logged.epoch], sample_ids):
+            finding(
+                "unstored_sample",
+                f"The sample member of sample {ref.sample_id} epoch {ref.epoch} "
+                f"has id and epoch {json.dumps([logged.id, logged.epoch])}; the "
+                f"store has {json.dumps(sample_ids)}{note}.",
+                key,
+            )
         # the viewer's sample list and samples_df read the summaries
         summary = summaries.get(sample_key_part(ref.sample_id, ref.epoch))
         if summary is None:
@@ -770,7 +781,6 @@ def _compare_eval_file(
             )
         # the viewer keys rows by their JSON id and epoch, and drops a row
         # whose epoch is not a number
-        sample_ids = [ref.sample_id, ref.epoch]
         for row_ids in (summary_rows or {}).get(
             sample_key_part(ref.sample_id, ref.epoch), []
         ):

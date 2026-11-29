@@ -269,6 +269,8 @@ id:
   name is not `_sample_filename` of the id and epoch it parses to (or does
   not parse): a full read returns every `samples/*.json` member, and the
   validator reads samples by their canonical names.
+  Also a sample member whose own `id` and `epoch` differ, as JSON, from
+  the stored attempt's (the member is found by its name).
 - `missing_sample`: a closed sample, or a sample in the eval closing
   record's `logged` list, that is not in the `.eval` file.
 - `event_mismatch` and `score_mismatch`: the sample's events and scores

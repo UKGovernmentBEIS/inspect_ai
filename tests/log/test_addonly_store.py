@@ -2104,6 +2104,39 @@ def test_sample_summary_id_type(
     )
 
 
+@pytest.mark.parametrize(
+    "field,value", [("id", "different"), ("epoch", 99)], ids=["id", "epoch"]
+)
+def test_sample_identity_edited(clean_run: CleanRun, field: str, value: Any) -> None:
+    """The sample's own id or epoch changed, with its member name and summary kept."""
+    edit_zip_entry(
+        clean_run.location,
+        "samples/s0_epoch_1.json",
+        lambda sample: {**sample, field: value},
+    )
+    findings = validate(clean_run.store, clean_run.log_dir).findings
+    assert [(f.kind, f.key) for f in findings] == [
+        ("unstored_sample", f"{clean_run.eval_id}/s0.1/1")
+    ]
+    ids = ["different", 1] if field == "id" else ["s0", 99]
+    assert f"has id and epoch {json.dumps(ids)}" in findings[0].message
+
+
+def test_sample_identity_id_type(evalhost_env: MotoStore, tmp_path: Path) -> None:
+    """Int-id sample 1 given id "1" in its member: JSON ids differ, as for summaries."""
+    log = numeric_score_run(evalhost_env, tmp_path)
+    edit_zip_entry(
+        Path(log.location),
+        "samples/1_epoch_1.json",
+        lambda sample: {**sample, "id": "1"},
+    )
+    findings = validate(evalhost_env, tmp_path).findings
+    assert [(f.kind, f.key) for f in findings] == [
+        ("unstored_sample", f"{log.eval.eval_id}/1.1/1")
+    ]
+    assert 'has id and epoch ["1", 1]' in findings[0].message
+
+
 def test_edit_score_one_to_true(
     evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
 ) -> None:
