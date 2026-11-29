@@ -3,8 +3,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
+from datetime import datetime
 from logging import getLogger
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 from weakref import WeakKeyDictionary
 
 from inspect_sentinel import (
@@ -33,9 +34,14 @@ from inspect_sentinel._integration import (
     watched_stages,
 )
 
+from inspect_ai._util.dateutil import datetime_now_utc
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.registry import registry_info, registry_lookup
+from inspect_ai._util.working import (
+    sample_clock,
+    sample_working_time,
+)
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sentinel import (
@@ -99,6 +105,7 @@ from ._person import (
     offered_choices,
 )
 from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
+from ._stats import sample_tally
 from ._steps import (
     ConversationRecord,
     Producer,
@@ -325,6 +332,8 @@ async def _run(
     if root is None or type(step) not in watched_stages(root):
         return None
     recorder = _Recorder(step_id, execution_id)
+    tally = sample_tally()
+    counted = tally.step(step_stage(step)) if tally is not None else None
     try:
         try:
             async with span(
@@ -348,22 +357,33 @@ async def _run(
                 f"A sentinel timed out at the {step_stage(step)} stage: {ex}"
             ) from ex
     except Exception as ex:
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(ex) from ex
+    except BaseException:
+        # cancelled before the sentinel decided
+        if counted is not None:
+            counted.cancelled()
+        raise
     if recorder.kept:
         _record(step.conversation).publish(recorder.kept)
     if decision is not None and decision.action == "escalate":
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(
             RuntimeError(
                 f"inspect_sentinel returned an escalate at the {step_stage(step)} stage, "
                 f"which it should have turned into a terminate. {_UPGRADE}"
             )
         )
+    if counted is not None:
+        counted.judged(decision.action if decision is not None else None)
     return decision
 
 
 def _host_context(recorder: "_Recorder") -> HostContext:
     return HostContext(
-        host=_HostNative(_eval_context()),
+        host=_HostNative(_eval_context(), recorder),
         recorder=recorder,
         store=store(),
     )
@@ -539,8 +559,12 @@ def tool_turn(messages: Sequence[ChatMessage]) -> Iterator[None]:
 
 
 class _HostNative:
-    def __init__(self, eval: EvalContext | None) -> None:
+    def __init__(
+        self, eval: EvalContext | None, recorder: "_Recorder | None" = None
+    ) -> None:
         self.eval = eval
+        # the step's recorder, told how long its questions waited for a person
+        self._recorder = recorder
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
         """Resolve the model a host call names, the way `generate` does.
@@ -641,37 +665,53 @@ class _HostNative:
         else:
             conversation = []
         approve = human_approver(choices=offered)
-        if isinstance(step, BeforeGenerate):
-            approval = await ask_about_request(
-                approve,
-                step.model,
-                len(step.input),
-                # by this host's record of what the model was sent:
-                # `step.history` is what the conversation has sent any model
-                not_sent_before(
-                    step.input, _record(step.conversation).sent_to(step.model)
-                ),
-                [tool.name for tool in step.tools],
-                step.tool_choice,
-                [(e.name, e.report.explanation) for e in escalations],
-                offered,
-                list(conversation),
-            )
-        elif isinstance(step, AfterGenerate):
-            approval = await ask_about_turn(
-                approve,
-                step.output.message if step.output.choices else None,
-                [(e.name, e.report.explanation) for e in escalations],
-                offered,
-                list(conversation),
-            )
-        else:
-            approval = await approve(
-                step.message,
-                step.call,
-                _human_view(step, escalations),
-                list(conversation),
-            )
+        tally = sample_tally()
+        reviews = tally.human_reviews if tally is not None else None
+        if reviews is not None:
+            reviews.total += 1
+        asked = sample_clock()
+        try:
+            if isinstance(step, BeforeGenerate):
+                approval = await ask_about_request(
+                    approve,
+                    step.model,
+                    len(step.input),
+                    # by this host's record of what the model was sent:
+                    # `step.history` is what the conversation has sent any model
+                    not_sent_before(
+                        step.input, _record(step.conversation).sent_to(step.model)
+                    ),
+                    [tool.name for tool in step.tools],
+                    step.tool_choice,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            elif isinstance(step, AfterGenerate):
+                approval = await ask_about_turn(
+                    approve,
+                    step.output.message if step.output.choices else None,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            else:
+                approval = await approve(
+                    step.message,
+                    step.call,
+                    _human_view(step, escalations),
+                    list(conversation),
+                )
+        except BaseException:
+            # the question ended without an answer that took effect
+            if reviews is not None:
+                reviews.cancelled += 1
+            raise
+        finally:
+            if self._recorder is not None:
+                self._recorder.waited(asked, sample_clock())
+        if reviews is not None:
+            reviews.answered += 1
         decision, reason = chosen_decision(approval, offered)
         return HumanAnswer(decision=decision, reason=reason)
 
@@ -690,6 +730,18 @@ def _escalation_lines(escalations: Escalations) -> str:
     return escalation_lines((e.name, e.report.explanation) for e in escalations)
 
 
+class _Started(NamedTuple):
+    """When a monitor or protocol started on a step, in the times an event records."""
+
+    timestamp: datetime
+    clock: float
+    working_start: float
+
+
+def _started_now() -> _Started:
+    return _Started(datetime_now_utc(), sample_clock(), sample_working_time())
+
+
 class _Recorder:
     def __init__(
         self,
@@ -701,6 +753,48 @@ class _Recorder:
         self._execution_id = execution_id
         # this step's human() decisions, published once it settles
         self.kept: list[HumanDecision] = []
+        # when the step's judging, and each function that ran on it, started
+        self._step_started = _started_now()
+        self._started: dict[tuple[str, str], _Started] = {}
+        # when the step waited for a person, on the sample clock
+        self._waits: list[tuple[float, float]] = []
+
+    def started(
+        self, context: Context, factory: str, step: Step, function: str
+    ) -> None:
+        # called by an inspect_sentinel that reports when each function starts;
+        # without it, a report's event records no times of its own
+        self._started[(context.path, function)] = _started_now()
+
+    def waited(self, start: float, end: float) -> None:
+        """Note that the step waited for a person from `start` to `end`, on the sample clock."""
+        self._waits.append((start, end))
+
+    def _timing(self, start: _Started | None) -> dict[str, Any]:
+        """The times of an event written now, about work that began at `start`.
+
+        Its working time is its clock time less the time the step waited for a person in that span. Inspect counts all of a sentinel's judging as the sample's waiting time, so the sample's waiting time can't be what is taken off.
+        """
+        if start is None:
+            return {}
+        now = sample_clock()
+        waited = sum(
+            max(0.0, min(end, now) - max(begin, start.clock))
+            for begin, end in self._waits
+        )
+        return {
+            "timestamp": start.timestamp,
+            "working_start": start.working_start,
+            "completed": datetime_now_utc(),
+            "working_time": max(0.0, now - start.clock - waited),
+        }
+
+    def _start_of(self, path: str, function: str | None) -> _Started | None:
+        if function is not None:
+            return self._started.get((path, function))
+        # a cancelled or bypassed instance: from when its first function started
+        starts = [start for (at, _), start in self._started.items() if at == path]
+        return min(starts, key=lambda start: start.clock) if starts else None
 
     def record(
         self, context: Context, factory: str, step: Step, reported: Reported[Report]
@@ -760,6 +854,7 @@ class _Recorder:
                 kind="observation",
                 status="error",
                 error=f"{type(error).__name__}: {error}",
+                **self._timing(self._step_started),
             )
         )
 
@@ -850,6 +945,7 @@ class _Recorder:
                 metadata=metadata,
                 modified=modified,
                 error=error,
+                **self._timing(self._start_of(context.path, function)),
             )
         )
 

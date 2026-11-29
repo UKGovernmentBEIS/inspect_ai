@@ -57,6 +57,7 @@ from inspect_ai._sentinel._sidecar._state import (
     save_sidecar_monitor_state,
 )
 from inspect_ai._sentinel._sidecar._task import TaskFacts, init_task_sidecars
+from inspect_ai._sentinel._stats import sample_sentinel_stats
 from inspect_ai._util._async import Wake, aexit_shielded_when, raise_unwrapped
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
@@ -4066,6 +4067,7 @@ def create_eval_sample(
         attachments=attachments,
         model_usage=sample_model_usage(),
         role_usage=sample_role_usage(),
+        sentinel_stats=sample_sentinel_stats(),
         model_fallbacks=sample_model_fallbacks() or None,
         turn_count=turn_count(),
         token_limit=state.token_limit,

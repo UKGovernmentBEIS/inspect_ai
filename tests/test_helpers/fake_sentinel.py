@@ -502,6 +502,10 @@ async def _run_instance(
     for function in _functions(instance):
         if _stage(function) is not type(step):
             continue
+        # as inspect_sentinel calls a recorder's optional `started`
+        started = getattr(host.recorder, "started", None)
+        if started is not None:
+            started(context, info.name, step, function.__name__)
         try:
             report = await (
                 function(context, step)

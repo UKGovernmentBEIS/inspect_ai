@@ -47,6 +47,10 @@ from inspect_ai.event import (
     ToolEvent,
 )
 from inspect_ai.log import EvalLog, transcript
+from inspect_ai.log._sentinel_stats import (
+    SentinelHumanReviewCounts,
+    SentinelStepCounts,
+)
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -568,6 +572,45 @@ def test_a_pending_request_is_withdrawn_when_cancelled(
     assert log.samples[0].limit.type == "time"
     assert changes == ["add", "remove"]
     assert managers[0].approval_requests() == []
+
+    # the question and its step are counted as cancelled, and the sample's
+    # counts as incomplete
+    assert log.samples[0].sentinel_stats is not None
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, cancelled=1)
+    assert stats.steps == {
+        "tool_call": SentinelStepCounts(total=1, unjudged={"cancelled": 1})
+    }
+    assert not stats.complete
+
+
+def test_a_question_is_counted_and_its_wait_is_not_working_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def acp(**kwargs: object) -> Approval | None:
+        return None
+
+    async def slow_panel(*args: object) -> Approval:
+        await anyio.sleep(0.3)
+        return Approval(decision="approve")
+
+    monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
+    monkeypatch.setattr(approver_module, "panel_approval", slow_panel)
+
+    log = run(escalated_to_human())
+
+    assert log.status == "success", log.error
+    assert log.samples
+    assert log.samples[0].sentinel_stats is not None
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, answered=1)
+    assert stats.actions == {"proceed": 1}
+    [event] = [e for e in log.samples[0].events if isinstance(e, SentinelEvent)]
+    # the wait for the person is between when human() started and reported
+    assert event.completed is not None
+    assert (event.completed - event.timestamp).total_seconds() >= 0.3
+    # but is not the protocol's working time
+    assert event.working_time is not None and event.working_time < 0.3
 
 
 ADD = ToolCall(id="c1", function="addition", arguments={"x": 1, "y": 1})
