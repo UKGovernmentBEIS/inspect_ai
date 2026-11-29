@@ -3474,6 +3474,8 @@ def test_failed_eval_closing_write_warns(
         r.levelname == "WARNING"
         and eval_id in r.getMessage()
         and f"refused {eval_id}/{CLOSING}" in r.getMessage()
+        and "could not be confirmed" in r.getMessage()
+        and "If the record is absent" in r.getMessage()
         for r in caplog.records
     )
     report = validate(evalhost_env, tmp_path)

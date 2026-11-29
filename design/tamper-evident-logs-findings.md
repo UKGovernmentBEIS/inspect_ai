@@ -135,9 +135,11 @@ attempt writes nothing more: later boundaries raise, and `close` writes no
 closing record.
 
 The eval closing record is the exception: it is written after the `.eval`
-file is finished, so `TaskLogger.log_finish` catches its failure, logs a
-warning with the eval id and the error, and keeps the eval's status. The
-validator reports `missing_eval_closing`.
+file is finished, so when its write cannot be confirmed,
+`TaskLogger.log_finish` logs a warning with the eval id and the error, and
+keeps the eval's status. The validator reports `missing_eval_closing` if the
+record is absent. After a lost response (the put reached S3 and the retry got
+a 412), the record exists and the validator reports nothing.
 
 An event that the sample buffer cannot insert does not reach the store. The
 transcript logs the error and the sample goes on, and the validator then
