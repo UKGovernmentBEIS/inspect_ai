@@ -881,11 +881,12 @@ class Transcript:
 
         Until the callback runs, the transcript does not contain the event,
         even for the worker thread that recorded it. The callback reads the
-        event when it runs, so a worker thread must not change an event after
-        recording it: the loop may overwrite the change (it writes
-        `ModelEvent.call`), or an update may carry stale state. If a worker
-        completes an event before the loop runs the add, subscribers see only
-        the completed state, and hooks may get it twice.
+        event when it runs, so after recording an event a worker thread may
+        change it only to complete it and then call `_event_updated`. It must
+        not change fields the loop writes (`ModelEvent.call`), because the
+        loop may overwrite the change. If a worker completes an event before
+        the loop runs the add, subscribers see only the completed state, and
+        hooks may get it twice.
 
         The caller creates the event, so the event keeps its time and span.
         If the loop is closed, the transcript does not get the event, and no
