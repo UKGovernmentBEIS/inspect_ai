@@ -20,6 +20,7 @@ from typing import (
     overload,
 )
 
+import anyio
 from pydantic import (
     JsonValue,
 )
@@ -605,8 +606,6 @@ class Transcript:
         resident_tail: int = 100,
         history_provider: TranscriptHistoryProvider | None = None,
     ) -> None:
-        # The transcript and its subscribers are not thread-safe, so events
-        # from other threads are recorded on this loop (see `_on_loop_thread`).
         self._loop_thread = current_loop_thread()
         self._event_logger = None
         self._event_loggers = []
@@ -875,10 +874,18 @@ class Transcript:
         thread (for example in `to_thread`, which copies the context and so
         the transcript), this function schedules `record` on the loop thread
         and returns. The callback runs in a copy of the caller's context,
-        because trio does not copy it. The loop runs the callbacks in the
-        order of the calls, so an update comes after the event that it
-        updates. The transcript does not contain the event until the callback
-        runs, and subscribers get the event as it is when the callback runs.
+        because trio does not copy it. The loop runs the callbacks from one
+        thread in the order of the calls. A call on the loop thread runs at
+        once, so an update made there can reach subscribers before the
+        queued add of the same event from a worker thread.
+
+        Until the callback runs, the transcript does not contain the event,
+        even for the worker thread that recorded it. The callback reads the
+        event when it runs, so a worker thread must not change an event after
+        recording it: the loop may overwrite the change (it writes
+        `ModelEvent.call`), or an update may carry stale state. If a worker
+        completes an event before the loop runs the add, subscribers see only
+        the completed state, and hooks may get it twice.
 
         The caller creates the event, so the event keeps its time and span.
         If the loop is closed, the transcript does not get the event, and no
@@ -895,6 +902,19 @@ class Transcript:
                 loop_thread.call_soon(
                     functools.partial(contextvars.copy_context().run, record, event)
                 )
+
+    async def _wait_for_queued_events(self) -> None:
+        """Wait until the loop has recorded the events that other threads queued before this call.
+
+        A worker thread that has returned may still have events in the queue
+        (see `_on_loop_thread`), so call this before reading the transcript
+        for a final result. Must be called on the loop thread.
+        """
+        if self._loop_thread is not None:
+            assert self._loop_thread.ident == threading.get_ident()
+            done = anyio.Event()
+            self._loop_thread.call_soon(done.set)
+            await done.wait()
 
     def _update_pending(self, event: Event) -> None:
         """Reflect ``event``'s current pending state in the sidecar."""

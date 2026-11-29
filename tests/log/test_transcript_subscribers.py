@@ -415,3 +415,39 @@ async def test_worker_thread_event_update_comes_after_the_event() -> None:
     assert seen == [(loop_thread, False), (loop_thread, True)]
     assert list(tr.events) == [event]
     assert tr.pending_events == []
+
+
+async def test_wait_for_queued_events_records_events_of_a_joined_thread() -> None:
+    """After a joined worker thread, waiting for queued events records them in the order of the calls."""
+    tr = Transcript()
+    labels = [str(i) for i in range(100)]
+
+    def worker() -> None:
+        for label in labels:
+            tr.info(label)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert list(tr.events) == []
+
+    await tr._wait_for_queued_events()
+
+    assert [_label(event) for event in tr.events] == labels
+
+
+async def test_cancelled_wait_for_queued_events_leaves_queue_working() -> None:
+    """A wait cancelled before its callback runs does not break the loop, and later queued events are still recorded."""
+    tr = Transcript()
+    with anyio.move_on_after(0) as scope:
+        await tr._wait_for_queued_events()
+    assert scope.cancelled_caught
+
+    thread = threading.Thread(target=tr.info, args=("worker",))
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    await tr._wait_for_queued_events()
+
+    assert [_label(event) for event in tr.events] == ["worker"]

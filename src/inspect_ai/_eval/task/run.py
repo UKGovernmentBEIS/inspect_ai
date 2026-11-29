@@ -3765,6 +3765,7 @@ async def _task_run_sample_attempt(
             # complete the sample if there is no error or if there is no retry_on_error in play
             with anyio.CancelScope(shield=isinstance(failure, _AttemptCancel)):
                 # drain sample events for both completion and retry paths
+                await sample_transcript._wait_for_queued_events()
                 await drain_sample_events()
 
                 outcome: _AttemptOutcome = _attempt_outcome(

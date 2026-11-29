@@ -1,7 +1,9 @@
+import contextvars
+import logging
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Generator, Type, TypeVar
+from typing import Any, Generator, Sequence, Type, TypeVar
 from unittest.mock import patch
 
 import anyio
@@ -23,7 +25,13 @@ from inspect_ai._util.environ import environ_var
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry, registry_info, registry_lookup
 from inspect_ai.dataset._dataset import Sample
-from inspect_ai.event import InfoEvent, TimelineEvent, timeline_build
+from inspect_ai.event import (
+    Event,
+    InfoEvent,
+    LoggerEvent,
+    TimelineEvent,
+    timeline_build,
+)
 from inspect_ai.hooks._hooks import (
     ApiKeyOverride,
     BeforeModelGenerate,
@@ -238,6 +246,49 @@ async def test_task_end_reaches_hook_disabled_after_task_start(
     assert not disabling_hooks.sample_end_events
     assert not disabling_hooks.model_usage_events
     assert not disabling_hooks.run_end_events
+
+
+async def test_worker_thread_events_from_task_cleanup_reach_log_and_hooks(
+    mock_hooks: MockHooks,
+) -> None:
+    """Events a joined worker thread records in task cleanup are in the sample and reach `on_sample_event`.
+
+    The worker's events are queued to the loop; the sample must not be
+    finalized before the loop records them.
+    """
+
+    async def cleanup(state: TaskState) -> None:
+        def worker() -> None:
+            transcript().info("worker info")
+            logging.getLogger(__name__).warning("worker warning")
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(worker,))
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    def worker_events(events: Sequence[Event]) -> list[str]:
+        return [
+            type(e).__name__
+            for e in events
+            if (isinstance(e, InfoEvent) and e.data == "worker info")
+            or (
+                isinstance(e, LoggerEvent)
+                and e.message.message.endswith("worker warning")
+            )
+        ]
+
+    (log,) = await eval_async(
+        Task(dataset=[Sample("sample_1")], cleanup=cleanup), model="mockllm/model"
+    )
+    assert log.samples is not None
+    persisted = await read_eval_log_async(log.location)
+    assert persisted.samples is not None
+
+    expected = ["InfoEvent", "LoggerEvent"]
+    assert worker_events(log.samples[0].events) == expected
+    assert worker_events(persisted.samples[0].events) == expected
+    assert worker_events([e.event for e in mock_hooks.sample_event_events]) == expected
 
 
 def test_can_subscribe_to_events(mock_hooks: MockHooks) -> None:
