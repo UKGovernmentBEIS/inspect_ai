@@ -10,10 +10,12 @@ active session).
 from __future__ import annotations
 
 import base64
+import contextvars
 import json
 import logging
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1169,6 +1171,38 @@ async def test_on_checkpoint_failure_is_recorded_and_counted(dirs: _Dirs) -> Non
     # Second consecutive failure trips the limit.
     with pytest.raises(CheckpointFailureLimitExceeded):
         await cp.checkpoint()
+
+
+async def test_on_checkpoint_worker_thread_event_is_in_snapshot(dirs: _Dirs) -> None:
+    """An event a joined worker thread records in `on_checkpoint` is in this checkpoint.
+
+    The worker's event is queued to the loop; the snapshot must not be
+    written before the loop records it.
+    """
+
+    async def on_checkpoint(state: object) -> None:
+        def worker() -> None:
+            active_transcript.info("worker info")
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(worker,))
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    # created on the loop thread, so other threads' events are queued
+    active_transcript = Transcript(bounded=False)
+    with patch(
+        "inspect_ai.util._checkpoint.checkpointer_impl.transcript",
+        return_value=active_transcript,
+    ):
+        cp = _counting(
+            ResolvedCheckpointConfig(trigger=Manual(), on_checkpoint=on_checkpoint),
+            dirs,
+        )
+        await cp.checkpoint()
+
+    events = json.loads((Path(dirs.context) / "events.json").read_text())
+    assert [e["data"] for e in events if e["event"] == "info"] == ["worker info"]
 
 
 # === Outer-facade tests =====================================================

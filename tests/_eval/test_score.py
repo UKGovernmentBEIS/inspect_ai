@@ -1,6 +1,9 @@
 import contextlib
+import contextvars
 import functools
+import logging
 import pathlib
+import threading
 from typing import Any, Iterator
 
 import pydantic
@@ -917,6 +920,48 @@ async def test_score_restores_sample_timelines() -> None:
         action="append",
     )
     assert seen == ["target"]
+
+
+async def test_score_keeps_events_of_a_joined_worker_thread(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Events a scorer's joined worker thread records are in the re-scored sample.
+
+    The worker's events are queued to the loop; scoring must not read the
+    transcript before the loop records them.
+    """
+    from inspect_ai import Task, eval_async
+    from inspect_ai.event import InfoEvent, LoggerEvent
+    from inspect_ai.log._transcript import transcript
+
+    @scorer(metrics=[accuracy()])
+    def threaded_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            def worker() -> None:
+                transcript().info("worker info")
+                logging.getLogger(__name__).warning("worker warning")
+
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(worker,)
+            )
+            thread.start()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            return Score(value=1.0)
+
+        return score
+
+    (log,) = await eval_async(
+        Task(dataset=[Sample("x")]), model="mockllm/model", log_dir=str(tmp_path)
+    )
+    scored = await score_async(log, [threaded_scorer()], action="append")
+    assert scored.samples is not None
+    assert [
+        type(e).__name__
+        for e in scored.samples[0].events
+        if (isinstance(e, InfoEvent) and e.data == "worker info")
+        or (isinstance(e, LoggerEvent) and e.message.message.endswith("worker warning"))
+    ] == ["InfoEvent", "LoggerEvent"]
 
 
 def test_scorer_from_spec_resolves_registered_scanner() -> None:

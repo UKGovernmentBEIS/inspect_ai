@@ -235,31 +235,6 @@ def _label(event: Event) -> str:
     return event.data
 
 
-async def test_worker_thread_log_reaches_subscribers_on_loop_thread() -> None:
-    """A warning logged in a worker thread must not make a subscriber miss an event.
-
-    `to_thread` copies the context, so the worker thread's log record goes to
-    the sample transcript. If the worker thread itself notified subscribers,
-    an event the loop records while the worker thread is inside a subscriber
-    would skip that subscriber (the re-entry guard is per transcript).
-    """
-    tr = Transcript()
-    loop_thread = threading.get_ident()
-    seen: list[tuple[int, Event]] = []
-
-    def subscriber(event: Event) -> None:
-        seen.append((threading.get_ident(), event))
-        if threading.get_ident() != loop_thread:
-            anyio.from_thread.run_sync(tr.info, "loop")
-
-    tr._subscribe(subscriber)
-    with _current_transcript(tr):
-        await anyio.to_thread.run_sync(_log_warning, "worker")
-
-    assert [event for _, event in seen] == list(tr.events)
-    assert {thread for thread, _ in seen} == {loop_thread}
-
-
 async def test_worker_thread_logs_have_one_buffer_writer_thread_and_transcript_order(
     tmp_path: Path,
 ) -> None:
