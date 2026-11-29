@@ -17,6 +17,7 @@ latest rescore's closing record.
 """
 
 import json
+import re
 import sqlite3
 import tempfile
 from collections import defaultdict
@@ -246,7 +247,7 @@ def validate_store(
     """
     location = StoreLocation.parse(store)
     s3 = client if client is not None else s3_client()
-    findings = _check_settings(s3, location.bucket)
+    findings = _check_settings(s3, location)
 
     # every version of every key; a second version means an overwrite got
     # through, and a delete marker a delete
@@ -439,7 +440,9 @@ def read_eval_nonce(store: str, eval_id: str, client: Any | None = None) -> str:
     return _parse_record(StartRecord, key, body).nonce
 
 
-def _check_settings(s3: Any, bucket: str) -> list[Finding]:
+def _check_settings(s3: Any, location: StoreLocation) -> list[Finding]:
+    bucket = location.bucket
+
     def finding(message: str) -> Finding:
         return Finding(kind="settings", message=message)
 
@@ -454,23 +457,42 @@ def _check_settings(s3: Any, bucket: str) -> list[Finding]:
         policy = json.loads(s3.get_bucket_policy(Bucket=bucket)["Policy"])
     except s3.exceptions.ClientError:
         policy = {}
-    if not any(_requires_if_none_match(st) for st in policy.get("Statement", [])):
+    if not any(
+        _requires_if_none_match(st, location) for st in policy.get("Statement", [])
+    ):
         findings.append(
             finding("No bucket policy statement denies a put without If-None-Match.")
         )
     return findings
 
 
-def _requires_if_none_match(statement: dict[str, Any]) -> bool:
+def _requires_if_none_match(statement: dict[str, Any], location: StoreLocation) -> bool:
     actions = statement.get("Action", [])
     actions = [actions] if isinstance(actions, str) else actions
+    resources = statement.get("Resource", [])
+    resources = [resources] if isinstance(resources, str) else resources
     return (
         statement.get("Effect") == "Deny"
         and statement.get("Principal") in ("*", {"AWS": "*"})
         and any(a in ("s3:PutObject", "s3:*", "*") for a in actions)
+        and any(_covers_prefix(r, location) for r in resources)
         and statement.get("Condition", {}).get("Null", {}).get("s3:if-none-match")
         == "true"
     )
+
+
+def _covers_prefix(resource: str, location: StoreLocation) -> bool:
+    """Whether a policy Resource matches every object key under the store prefix.
+
+    S3 policies match ``*`` to any characters and ``?`` to one. A pattern
+    covers the prefix when it ends in ``*`` and matches the prefix's ARN
+    with that ``*`` matching any text, including none.
+    """
+    arn = f"arn:aws:s3:::{location.bucket}/{location.key('')}"
+    pattern = "".join(
+        ".*" if c == "*" else "." if c == "?" else re.escape(c) for c in resource
+    )
+    return resource.endswith("*") and re.fullmatch(pattern, arn, re.DOTALL) is not None
 
 
 def _eval_files(log_dir: str) -> dict[str, list[str]]:

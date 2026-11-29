@@ -125,7 +125,9 @@ class MotoStore:
             **keys.env(),
         }
 
-    def require_if_none_match_policy(self) -> None:
+    def require_if_none_match_policy(
+        self, resource: str = f"arn:aws:s3:::{BUCKET}/*"
+    ) -> None:
         self.client(self.admin).put_bucket_policy(
             Bucket=BUCKET,
             Policy=json.dumps(
@@ -137,7 +139,7 @@ class MotoStore:
                             "Effect": "Deny",
                             "Principal": "*",
                             "Action": "s3:PutObject",
-                            "Resource": f"arn:aws:s3:::{BUCKET}/*",
+                            "Resource": resource,
                             "Condition": {"Null": {"s3:if-none-match": "true"}},
                         }
                     ],
@@ -146,20 +148,27 @@ class MotoStore:
         )
 
     @contextmanager
-    def _policy_in_place(self) -> Iterator[None]:
+    def _policy_in_place(
+        self, resource: str = f"arn:aws:s3:::{BUCKET}/*"
+    ) -> Iterator[None]:
         """The bucket policy, for the validator's settings check.
 
         moto refuses every put while it is in place, so it is removed after.
         """
-        self.require_if_none_match_policy()
+        self.require_if_none_match_policy(resource)
         try:
             yield
         finally:
             self.client(self.admin).delete_bucket_policy(Bucket=BUCKET)
 
-    def validate(self, log_dir: str | Path) -> ValidationReport:
-        """Validate in process, with the validator's keys."""
-        with self._policy_in_place():
+    def validate(
+        self, log_dir: str | Path, resource: str = f"arn:aws:s3:::{BUCKET}/*"
+    ) -> ValidationReport:
+        """Validate in process, with the validator's keys.
+
+        resource is the Resource of the policy that requires If-None-Match.
+        """
+        with self._policy_in_place(resource):
             return validate_store(
                 self.url, str(log_dir), client=self.client(self.validator)
             )

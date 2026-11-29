@@ -234,7 +234,8 @@ any finding. `--verbose` lists each record with its S3 arrival time.
 Store checks:
 
 - `settings`: Object Lock in COMPLIANCE mode, and a bucket policy statement
-  that denies a put without `If-None-Match`.
+  that denies a put without `If-None-Match`, with a Resource that covers
+  the store prefix (`*` and `?` wildcards, as S3 matches them).
 - `overwrite`: a key with more than one version, or a delete marker. The
   validator reads the earliest version (S3 lists versions newest first).
 - `missing_start`, `nonce`, `malformed_record` (a key the eval never writes,

@@ -3301,6 +3301,25 @@ def test_policy_removed(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "resource,covered",
+    [("unrelated/*", False), ("{prefix}*", True), ("*", True)],
+    ids=["unrelated", "prefix", "bucket"],
+)
+def test_policy_resource_covers_prefix(
+    clean_run: CleanRun, resource: str, covered: bool
+) -> None:
+    """The If-None-Match deny counts only when its Resource covers the store prefix."""
+    store = clean_run.store
+    arn = f"arn:aws:s3:::{BUCKET}/{resource.format(prefix=store.prefix)}"
+    findings = store.validate(clean_run.log_dir, resource=arn).findings
+    assert [f.message for f in findings] == (
+        []
+        if covered
+        else ["No bucket policy statement denies a put without If-None-Match."]
+    )
+
+
 # ------------------------------------------------------------------ scope
 
 
