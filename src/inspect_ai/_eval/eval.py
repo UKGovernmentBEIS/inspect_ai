@@ -108,6 +108,7 @@ from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._display import (
     DisplayType,
+    change_display_type,
     display_type,
     display_type_initialized,
     display_type_scope,
@@ -658,84 +659,86 @@ async def eval_async(
     async def run(tg: TaskGroup) -> None:
         try:
             nonlocal result
-            result = await _eval_async_inner(
-                tg=tg,
-                tasks=tasks,
-                model=model,
-                model_base_url=model_base_url,
-                model_args=model_args,
-                model_roles=model_roles,
-                task_args=task_args,
-                sandbox=sandbox,
-                sandbox_cleanup=sandbox_cleanup,
-                sandbox_prebuilt=sandbox_prebuilt,
-                checkpoint=checkpoint,
-                solver=solver,
-                scanner=scanner,
-                tags=tags,
-                metadata=metadata,
-                approval=approval,
-                review=review,
-                sentinel=sentinel,
-                sentinel_proxy=sentinel_proxy,
-                notification=notification,
-                log_level=log_level,
-                log_level_transcript=log_level_transcript,
-                log_dir=log_dir,
-                log_format=log_format,
-                limit=limit,
-                sample_id=sample_id,
-                sample_shuffle=sample_shuffle,
-                epochs=epochs,
-                fail_on_error=fail_on_error,
-                continue_on_fail=continue_on_fail,
-                retry_on_error=retry_on_error,
-                score_on_error=score_on_error,
-                debug_errors=debug_errors,
-                message_limit=message_limit,
-                token_limit=token_limit,
-                turn_limit=turn_limit,
-                time_limit=time_limit,
-                working_limit=working_limit,
-                cost_limit=cost_limit,
-                model_cost_config=model_cost_config,
-                max_samples=max_samples,
-                max_dataset_memory=max_dataset_memory,
-                max_tasks=max_tasks,
-                max_subprocesses=max_subprocesses,
-                max_sandboxes=max_sandboxes,
-                log_samples=log_samples,
-                log_realtime=log_realtime,
-                log_images=log_images,
-                log_model_api=log_model_api,
-                log_refusals=log_refusals,
-                log_buffer=log_buffer,
-                log_shared=log_shared,
-                log_header_only=log_header_only,
-                run_samples=run_samples,
-                score=score,
-                score_display=score_display,
-                acp_server=acp_server,
-                ctl_server=ctl_server,
-                eval_set_id=eval_set_id,
-                eval_set_tasks=eval_set_tasks,
-                scan_id=scan_id,
-                task_retry_attempts=task_retry_attempts,
-                **kwargs,
-            )
+            # entered as the call starts running, so a call that another running
+            # eval refuses doesn't restore the display type under it
+            with display_type_scope():
+                result = await _eval_async_inner(
+                    tg=tg,
+                    tasks=tasks,
+                    model=model,
+                    model_base_url=model_base_url,
+                    model_args=model_args,
+                    model_roles=model_roles,
+                    task_args=task_args,
+                    sandbox=sandbox,
+                    sandbox_cleanup=sandbox_cleanup,
+                    sandbox_prebuilt=sandbox_prebuilt,
+                    checkpoint=checkpoint,
+                    solver=solver,
+                    scanner=scanner,
+                    tags=tags,
+                    metadata=metadata,
+                    approval=approval,
+                    review=review,
+                    sentinel=sentinel,
+                    sentinel_proxy=sentinel_proxy,
+                    notification=notification,
+                    log_level=log_level,
+                    log_level_transcript=log_level_transcript,
+                    log_dir=log_dir,
+                    log_format=log_format,
+                    limit=limit,
+                    sample_id=sample_id,
+                    sample_shuffle=sample_shuffle,
+                    epochs=epochs,
+                    fail_on_error=fail_on_error,
+                    continue_on_fail=continue_on_fail,
+                    retry_on_error=retry_on_error,
+                    score_on_error=score_on_error,
+                    debug_errors=debug_errors,
+                    message_limit=message_limit,
+                    token_limit=token_limit,
+                    turn_limit=turn_limit,
+                    time_limit=time_limit,
+                    working_limit=working_limit,
+                    cost_limit=cost_limit,
+                    model_cost_config=model_cost_config,
+                    max_samples=max_samples,
+                    max_dataset_memory=max_dataset_memory,
+                    max_tasks=max_tasks,
+                    max_subprocesses=max_subprocesses,
+                    max_sandboxes=max_sandboxes,
+                    log_samples=log_samples,
+                    log_realtime=log_realtime,
+                    log_images=log_images,
+                    log_model_api=log_model_api,
+                    log_refusals=log_refusals,
+                    log_buffer=log_buffer,
+                    log_shared=log_shared,
+                    log_header_only=log_header_only,
+                    run_samples=run_samples,
+                    score=score,
+                    score_display=score_display,
+                    acp_server=acp_server,
+                    ctl_server=ctl_server,
+                    eval_set_id=eval_set_id,
+                    eval_set_tasks=eval_set_tasks,
+                    scan_id=scan_id,
+                    task_retry_attempts=task_retry_attempts,
+                    **kwargs,
+                )
         finally:
             tg.cancel_scope.cancel()
 
-    with display_type_scope():
-        try:
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(run, tg)
-        except Exception as ex:
-            raise_unwrapped(ex, inner_exception(ex))
-        except anyio.get_cancelled_exc_class():
-            # Cancelled exceptions are expected and handled by _eval_async_inner
-            if result is None:
-                raise
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run, tg)
+    except Exception as ex:
+        raise_unwrapped(ex, inner_exception(ex))
+    except anyio.get_cancelled_exc_class():
+        # Cancelled exceptions are expected and handled by _eval_async_inner
+        if result is None:
+            raise
 
     assert result is not None, "Eval async did not return a result."
 
@@ -818,11 +821,15 @@ async def _eval_async_inner(
     if _eval_async_running:
         raise RuntimeError("Multiple concurrent calls to eval_async are not allowed.")
 
-    _eval_async_running = True
-
-    # if we are called outside of eval() then set display type to "plain"
+    # if we are called outside of eval() then set display type to "plain",
+    # else apply a display type an earlier eval call restored (both before the
+    # running flag, which keeps the display type from changing)
     if not display_type_initialized():
         init_display_type("plain")
+    else:
+        change_display_type(display_type())
+
+    _eval_async_running = True
 
     # resolve model and task args
     model_args = resolve_args(model_args)

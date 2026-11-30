@@ -47,11 +47,30 @@ def init_display_type(display: str | None = None) -> DisplayType:
             )
             new_display_type = "full"
 
-    if _display_type is not None and new_display_type != _display_type:
-        from inspect_ai._display.core.active import (
-            active_display,
-            clear_active_display,
-        )
+    return _change_display_type(new_display_type, display_name, requested)
+
+
+def change_display_type(new_display_type: DisplayType) -> DisplayType:
+    """Change to a display type, unless the display in use keeps its own.
+
+    For a display built for another type than the current one (e.g. after an
+    eval call restored the type it found).
+    """
+    return _change_display_type(new_display_type, new_display_type, new_display_type)
+
+
+def _change_display_type(
+    new_display_type: DisplayType, display_name: str, requested: str
+) -> DisplayType:
+    global _display_type
+    from inspect_ai._display.core.active import (
+        active_display_type,
+        clear_active_display,
+    )
+
+    # the type the active display was built for, else the type only queried
+    current = active_display_type() or _display_type
+    if current is not None and new_display_type != current:
         from inspect_ai._display.core.rich import rich_console_in_use
         from inspect_ai._eval import eval as eval_module
 
@@ -59,16 +78,17 @@ def init_display_type(display: str | None = None) -> DisplayType:
         # display (e.g. progress for score() or a log conversion on another
         # thread) or the alternate screen open, keeps the display and the type
         # it is rendering with (a type that was only queried has no display)
-        in_use = active_display() is not None and rich_console_in_use()
+        in_use = active_display_type() is not None and rich_console_in_use()
         if eval_module._eval_async_running or in_use:
             # a request for the current type that only differs because of the
             # background thread throttle (e.g. score() with no display called
             # from a scorer on a worker thread) isn't a change
-            if requested != _display_type:
+            if requested != current:
                 logger.warning(
                     f"Ignoring display type '{display_name}' while the "
-                    f"'{_display_type}' display is in use."
+                    f"'{current}' display is in use."
                 )
+            _display_type = current
             return _display_type
 
         # the active display was built for the previous type (e.g. by an
@@ -87,13 +107,20 @@ def display_type_scope() -> Iterator[None]:
     sets from `display`, `trace` or (eval_async()) "plain" then applies only
     to that call, not to later calls in the process. The display built for
     the call's type is replaced when a display is next needed.
+
+    A call made while another eval is running (which it then refuses) leaves
+    the display type to the running eval.
     """
     global _display_type
+    from inspect_ai._eval import eval as eval_module
+
+    restore = not eval_module._eval_async_running
     previous = _display_type
     try:
         yield
     finally:
-        _display_type = previous
+        if restore:
+            _display_type = previous
 
 
 def display_type() -> DisplayType:

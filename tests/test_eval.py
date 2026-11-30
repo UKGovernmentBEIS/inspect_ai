@@ -1179,15 +1179,14 @@ def test_display_type_change_inside_screen_keeps_terminal_cleanup(
     import rich
 
     import inspect_ai._display.core.rich as display_rich
-    from inspect_ai.util._display import init_display_type
 
     monkeypatch.setattr(display_rich, "is_running_in_vscode", lambda: False)
     types: list[DisplayType] = []
     task = Task(
         dataset=[Sample(input="hi", target="hi")], solver=_record_display(types)
     )
-    # the process display type, so its display stays built between the evals
-    init_display_type("rich")
+    # no process display type: the eval restores none, and its rich display
+    # stays built until a display is next needed
     eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))
 
     output = io.StringIO()
@@ -1199,6 +1198,53 @@ def test_display_type_change_inside_screen_keeps_terminal_cleanup(
     assert output.getvalue().endswith("\x1b[?1049l\x1b[?25h")
     assert types == ["rich", "rich"]
     assert f"Ignoring display type '{second}'" in caplog.text
+
+
+async def test_rejected_concurrent_eval_async_keeps_running_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from inspect_ai.util._display import display_type
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    rejected = anyio.Event()
+    types: list[DisplayType] = []
+
+    @solver
+    def wait_for_rejection() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await rejected.wait()
+            types.append(display_type())
+            return state
+
+        return solve
+
+    rejections: list[str] = []
+
+    async def run_eval(name: str) -> None:
+        try:
+            await eval_async(
+                Task(dataset=[Sample(input="hi")], solver=wait_for_rejection()),
+                model="mockllm/model",
+                log_dir=str(tmp_path / name),
+            )
+        except RuntimeError as ex:
+            assert "Multiple concurrent" in str(ex)
+            rejections.append(name)
+            rejected.set()
+
+    # both calls start before either runs, as with asyncio.gather(); the
+    # backend decides which one runs
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_eval, "first")
+        tg.start_soon(run_eval, "second")
+
+    assert len(rejections) == 1
+    # the running eval keeps its "plain" display
+    assert types == ["plain"]
+    assert "Ignoring display type" not in caplog.text
 
 
 def test_display_type_change_warning_names_requested_type_on_trio(

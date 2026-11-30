@@ -3,7 +3,7 @@ from contextvars import ContextVar
 
 import rich
 
-from inspect_ai.util._display import DisplayType, display_type
+from inspect_ai.util._display import DisplayType, change_display_type, display_type
 
 from ..log.display import LogDisplay
 from ..plain.display import PlainDisplay
@@ -21,6 +21,11 @@ def active_display() -> Display | None:
     return _active_display
 
 
+def active_display_type() -> DisplayType | None:
+    """The display type the active display was built for (if any)."""
+    return _active_display_type if _active_display is not None else None
+
+
 def clear_active_display() -> None:
     """Drop the active display and the console settings it applied."""
     global _active_display
@@ -33,7 +38,7 @@ def display() -> Display:
     # an eval call restores the display type when it returns, which leaves
     # the display it built for its own type
     if _active_display is not None and _active_display_type != display_type():
-        clear_active_display()
+        change_display_type(display_type())
     if _active_display is None:
         _active_display_type = display_type()
         # for displays that don't set the console up (e.g. log, or full showing
