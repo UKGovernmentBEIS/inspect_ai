@@ -193,11 +193,14 @@ class LocalSandboxEnvironment(SandboxEnvironment):
             # whatever stat() did not account for
             request = os.fstat(f.fileno()).st_size + 1
             while remaining:
-                chunk = f.read(min(remaining, request))
-                if not chunk:
-                    break
+                size = min(remaining, request)
+                chunk = f.read(size)
                 parts.append(chunk)
                 remaining -= len(chunk)
+                # a short buffered read means end of file; reading again can
+                # block on a terminal
+                if len(chunk) < size:
+                    break
                 request = _READ_STEP_SIZE
         if not remaining:
             raise OutputLimitExceededError(

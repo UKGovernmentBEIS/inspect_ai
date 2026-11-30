@@ -1,6 +1,7 @@
 import os
 import threading
 import warnings
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -318,6 +319,45 @@ async def test_local_read_file_collects_data_delivered_in_pieces() -> None:
                 writer.join(timeout=10)
             assert not writer.is_alive()
     finally:
+        sandbox.directory.cleanup()
+
+
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="requires pseudo-terminals")
+@pytest.mark.parametrize("text", [True, False])
+async def test_local_read_file_stops_at_end_of_file_on_open_terminal(
+    text: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sandbox = LocalSandboxEnvironment()
+    master, slave = os.openpty()
+    # a session leader would adopt the terminal and be killed when it closes
+    monkeypatch.setattr(
+        "inspect_ai.util._sandbox.local.open",
+        partial(open, opener=lambda path, flags: os.open(path, flags | os.O_NOCTTY)),
+        raising=False,
+    )
+    hung = threading.Event()
+
+    def hang_up() -> None:
+        # ends a read that is still waiting, so a regression fails, not hangs
+        hung.set()
+        os.close(master)
+
+    timer = threading.Timer(10, hang_up)
+    try:
+        # one line, then the end-of-file character; the terminal stays open
+        os.write(master, b"line\n\x04")
+        timer.start()
+        if text:
+            assert await sandbox.read_file(os.ttyname(slave)) == "line\n"
+        else:
+            assert await sandbox.read_file(os.ttyname(slave), False) == b"line\n"
+        assert not hung.is_set()
+    finally:
+        timer.cancel()
+        timer.join()
+        if not hung.is_set():
+            os.close(master)
+        os.close(slave)
         sandbox.directory.cleanup()
 
 
