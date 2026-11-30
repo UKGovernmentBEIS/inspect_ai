@@ -3728,3 +3728,137 @@ def test_responses_bridge_replays_surrogate_internal_state(with_ids: bool) -> No
     assert message.content == [
         ContentText(text="same", internal={"id": value}) for value in values
     ]
+
+
+@pytest.mark.parametrize("with_type", [False, True])
+def test_responses_bridge_assistant_output_text_without_type(
+    with_type: bool,
+) -> None:
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+
+    assistant_item: dict[str, Any] = {
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "The capital of France is Paris."}],
+    }
+    if with_type:
+        assistant_item["type"] = "message"
+
+    messages = messages_from_responses_input(
+        cast(
+            list[ResponseInputItemParam],
+            [
+                {"role": "user", "content": "What is the capital of France?"},
+                assistant_item,
+            ],
+        ),
+        tools=[],
+    )
+    assert len(messages) == 2
+    assert isinstance(messages[1], ChatMessageAssistant)
+    assert messages[1].text == "The capital of France is Paris."
+
+
+def test_responses_bridge_assistant_refusal_without_type() -> None:
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+
+    messages = messages_from_responses_input(
+        cast(
+            list[ResponseInputItemParam],
+            [
+                {"role": "user", "content": "Help me with this."},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "I cannot help."}],
+                },
+            ],
+        ),
+        tools=[],
+    )
+    assert len(messages) == 2
+    assert isinstance(messages[1], ChatMessageAssistant)
+    assert messages[1].content == [ContentText(text="I cannot help.", refusal=True)]
+
+
+def test_responses_bridge_assistant_output_text_without_type_before_tool_call() -> None:
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+
+    messages = messages_from_responses_input(
+        cast(
+            list[ResponseInputItemParam],
+            [
+                {"role": "user", "content": "Check the weather."},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Checking weather."}],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": '{"city": "Paris"}',
+                },
+            ],
+        ),
+        tools=[],
+    )
+    assert len(messages) == 2
+    assistant = messages[1]
+    assert isinstance(assistant, ChatMessageAssistant)
+    assert assistant.text == "Checking weather."
+    assert assistant.tool_calls is not None
+    assert [call.function for call in assistant.tool_calls] == ["get_weather"]
+
+
+def test_responses_assistant_message_predicates_without_type() -> None:
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.model._openai_responses import (
+        is_assistant_message_param,
+        is_response_input_message,
+        is_response_output_message,
+        is_simple_assistant_message,
+    )
+
+    output_without_type = cast(
+        ResponseInputItemParam,
+        {
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Paris"}],
+        },
+    )
+    assert is_response_output_message(output_without_type)
+    assert not is_simple_assistant_message(output_without_type)
+    assert is_assistant_message_param(output_without_type)
+    assert not is_response_input_message(output_without_type)
+
+    simple_str = cast(ResponseInputItemParam, {"role": "assistant", "content": "Paris"})
+    assert is_simple_assistant_message(simple_str)
+    assert not is_response_output_message(simple_str)
+    assert is_assistant_message_param(simple_str)
+
+    simple_input_text = cast(
+        ResponseInputItemParam,
+        {
+            "role": "assistant",
+            "content": [{"type": "input_text", "text": "Paris"}],
+        },
+    )
+    assert is_simple_assistant_message(simple_input_text)
+    assert not is_response_output_message(simple_input_text)
+    assert is_assistant_message_param(simple_input_text)
+
+    non_message_type = cast(
+        ResponseInputItemParam,
+        {
+            "type": "agent_message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Paris"}],
+        },
+    )
+    assert not is_response_output_message(non_message_type)

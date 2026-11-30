@@ -2008,3 +2008,65 @@ async def test_bridged_responses_reasoning_live_openai(
     [request] = requests
     assert request["reasoning"] == expected_reasoning
     assert ("temperature" in request) is sampling_sent
+
+
+@skip_if_no_openai_package
+def test_bridged_responses_preserves_assistant_output_text_without_type() -> None:
+    calls: list[list[tuple[str, str]]] = []
+
+    def reply(
+        input: list[ChatMessage],
+        tools: object,
+        tool_choice: object,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append([(m.role, m.text) for m in input])
+        return ModelOutput.from_content(
+            "mockllm/model", "The capital of France is Paris."
+        )
+
+    @agent
+    def two_turns() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_bridge():
+                async with AsyncOpenAI(api_key="unused") as client:
+                    question: Any = {
+                        "role": "user",
+                        "content": "What is the capital of France?",
+                    }
+                    first = await client.responses.create(
+                        model="inspect", input=[question]
+                    )
+                    assistant_reply: Any = {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": first.output_text,
+                            }
+                        ],
+                    }
+                    await client.responses.create(
+                        model="inspect",
+                        input=[
+                            question,
+                            assistant_reply,
+                            {"role": "user", "content": "And its population?"},
+                        ],
+                    )
+            return state
+
+        return execute
+
+    log = eval(
+        Task(dataset=[Sample(input="x")], solver=two_turns()),
+        model=get_model("mockllm/model", custom_outputs=reply),
+        display="none",
+    )[0]
+    assert log.status == "success"
+    assert len(calls) == 2
+    assert calls[1] == [
+        ("user", "What is the capital of France?"),
+        ("assistant", "The capital of France is Paris."),
+        ("user", "And its population?"),
+    ]
