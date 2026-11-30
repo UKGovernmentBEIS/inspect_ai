@@ -63,6 +63,11 @@ def config_from_locals(locals: dict[str, Any]) -> GenerateConfigArgs:
                 f"Unexpected GenerateConfig fields in {generate_config_file}: {extra_keys}"
             )
 
+        # --cache replaces the entire policy, so validate only the policy
+        # that will be used. The override is parsed and validated below.
+        if locals.get("cache") is not None:
+            generate_config.pop("cache", None)
+
         # create base config
         base_config = adapter.validate_python(generate_config, strict=True)
     else:

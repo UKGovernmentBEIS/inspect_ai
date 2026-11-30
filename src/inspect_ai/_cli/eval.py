@@ -1106,10 +1106,17 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
         # unset. Common-options env vars (INSPECT_LOG_LEVEL, INSPECT_LOG_DIR,
         # ...) are never cleared — they describe how the run is
         # logged/displayed, not what is run.
+        run_params: dict[str, Any] = {}
         if params.get("run_config"):
             from click.core import ParameterSource
 
-            run_params = parse_run_config(params["run_config"])
+            run_params = parse_run_config(
+                params["run_config"],
+                cache_overridden=(
+                    params.get("cache") is not None
+                    and ctx.get_parameter_source("cache") == ParameterSource.COMMANDLINE
+                ),
+            )
 
             # Map Click parameter name -> the cli_params key it ultimately
             # produces in eval_exec. Most are identity; these are the
@@ -1140,7 +1147,7 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
                 value = params.get(name)
                 params[name] = () if isinstance(value, tuple) else None
 
-        _eval_command_impl(**params)
+        _eval_command_impl(run_params=run_params, **params)
 
 
 @contextlib.contextmanager
@@ -1193,6 +1200,7 @@ def _json_prerequisite_errors_to_stderr(json_output: bool) -> Iterator[None]:
 
 
 def _eval_command_impl(
+    run_params: dict[str, Any],
     tasks: tuple[str, ...] | None,
     solver: str | None,
     model: str | None,
@@ -1341,6 +1349,7 @@ def _eval_command_impl(
         model_config=model_config,
         model_spec=model_spec,
         run_config=run_config,
+        run_params=run_params,
         model_role=model_role,
         t=t,
         task_config=task_config,
@@ -1907,10 +1916,30 @@ class RunConfigInput(BaseModel):
         return params
 
 
-def parse_run_config(config: str) -> dict[str, Any]:
+def parse_run_config(config: str, *, cache_overridden: bool = False) -> dict[str, Any]:
     from jsonschema import Draft7Validator
 
     config_dict = resolve_args(config)
+    if cache_overridden:
+        # --cache replaces the entire policy for the main model. Do not
+        # validate the shadowed policy, but still validate the rest of the file.
+        # Copy mappings so a YAML alias shared with a model role is untouched.
+        generate_config = config_dict.get("generate_config")
+        if isinstance(generate_config, dict):
+            config_dict["generate_config"] = {
+                key: value for key, value in generate_config.items() if key != "cache"
+            }
+        model = config_dict.get("model")
+        if isinstance(model, dict) and isinstance(
+            model_config := model.get("config"), dict
+        ):
+            config_dict["model"] = {
+                **model,
+                "config": {
+                    key: value for key, value in model_config.items() if key != "cache"
+                },
+            }
+
     try:
         run_config = RunConfigInput.model_validate(config_dict)
     except ValidationError as ex:
@@ -2129,6 +2158,7 @@ def eval_exec(
     embed_viewer: bool = False,
     log_dir_allow_dirty: bool | None = None,
     eval_set_id: str | None = None,
+    run_params: dict[str, Any] | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> bool:
     if run_config and is_eval_set:
@@ -2138,7 +2168,7 @@ def eval_exec(
     if run_config and solver_config:
         raise PrerequisiteError("--run-config cannot be used with --solver-config.")
 
-    run_params = parse_run_config(run_config) if run_config else {}
+    run_params = run_params or {}
 
     # parse task, solver, and model args
     task_args = parse_cli_config(t, task_config)
