@@ -3136,6 +3136,59 @@ def test_a_modified_call_on_a_non_modify_decision_is_not_dropped(
         )
 
 
+def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextvars import copy_context
+
+    from inspect_ai._sentinel import _dispatch
+
+    init_transcript(Transcript())
+    clock = [0.0]
+    monkeypatch.setattr(_dispatch, "sample_clock", lambda: clock[0])
+    step = BeforeToolCall(
+        conversation="c",
+        message="",
+        message_id="m1",
+        call=addition_call(),
+        view=ToolCallView(),
+        input=[],
+        agent_messages=[],
+    )
+    recorder = _dispatch._Recorder("s")
+    top = _dispatch._host_context(recorder).context
+
+    def ends(path: str, function: str, report: Observation | Decision) -> None:
+        context = replace(top, path=path)
+        recorder.ended(context, path, step, function)
+        recorder.record(
+            context,
+            path,
+            step,
+            Reported(name=path, path=path, function=function, report=report),
+        )
+
+    # as inspect_sentinel runs a root protocol whose children, a monitor and a
+    # human(), run at once in tasks of their own
+    recorder.began(top, "", step, "run")
+    monitor_task, human_task = copy_context(), copy_context()
+    monitor_task.run(recorder.began, replace(top, path="m"), "m", step, "check")
+    human_task.run(recorder.began, replace(top, path="h"), "h", step, "decide")
+    # the person takes from 1s to 3s to answer
+    clock[0] = 3.0
+    human_task.run(recorder.waited, 1.0, 3.0)
+    clock[0] = 4.0
+    monitor_task.run(ends, "m", "check", Observation.score(0.0))
+    human_task.run(ends, "h", "decide", Decision.proceed())
+    ends("", "run", Decision.proceed())
+
+    assert {
+        e.path: e.working_time
+        for e in transcript().events
+        if isinstance(e, SentinelEvent)
+    } == {"m": 4.0, "h": 2.0, "": 2.0}
+
+
 def test_bypassed_and_superseded_layers_are_recorded() -> None:
     from inspect_ai._sentinel._dispatch import _host_context, _Recorder
 

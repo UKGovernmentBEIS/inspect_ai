@@ -9,14 +9,25 @@ A lone protocol function is the root and runs at the empty path. Any other
 lone instance, or a list or mapping of instances, runs each member at its name
 under a root named as `inspect_sentinel`'s `concurrent()`, and returns the most
 severe decision. Every report, monitor failure and cancellation goes to the
-host's `Recorder`, as `inspect_sentinel` records them. A protocol is handed no
+host's `Recorder`, as `inspect_sentinel` records them, and a recorder with
+`began` and `ended` (a `TimedRecorder`) is told when each function starts and
+ends, before any record of it. A protocol is handed no
 escalations. There are no compositions (`observe_only`, `threshold`,
 `sequential`, `concurrent`) and no final decisions: their behavior is
 `inspect_sentinel`'s, and its own tests cover it.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from importlib import metadata
@@ -493,6 +504,22 @@ async def run_sentinel(root: object, host: HostContext, step: Step) -> Decision 
     return max(decisions, key=lambda d: _PRECEDENCE[d.action], default=None)
 
 
+def _timed(host: HostContext) -> bool:
+    return hasattr(host.recorder, "began") and hasattr(host.recorder, "ended")
+
+
+def _ended(
+    host: HostContext,
+    context: Context,
+    factory: str,
+    step: Step,
+    function: Callable[..., Any],
+) -> None:
+    # before any record of the function, and outside its own failures
+    if _timed(host):
+        host.recorder.ended(context, factory, step, function.__name__)
+
+
 async def _run_instance(
     name: str, path: str, instance: object, host: HostContext, step: Step
 ) -> list[Decision]:
@@ -502,10 +529,8 @@ async def _run_instance(
     for function in _functions(instance):
         if _stage(function) is not type(step):
             continue
-        # as inspect_sentinel calls a recorder's optional `started`
-        started = getattr(host.recorder, "started", None)
-        if started is not None:
-            started(context, info.name, step, function.__name__)
+        if _timed(host):
+            host.recorder.began(context, info.name, step, function.__name__)
         try:
             report = await (
                 function(context, step)
@@ -513,15 +538,18 @@ async def _run_instance(
                 else function(context, step, ())
             )
         except get_cancelled_exc_class():
+            _ended(host, context, info.name, step, function)
             host.recorder.cancelled(context, info.name, step, name)
             raise
         except Exception as ex:
+            _ended(host, context, info.name, step, function)
             if info.type == "protocol":
                 raise
             host.recorder.failed(
                 context, info.name, step, Failed(name, path, function.__name__, ex)
             )
             continue
+        _ended(host, context, info.name, step, function)
         if report is not None:
             host.recorder.record(
                 context,
@@ -532,6 +560,33 @@ async def _run_instance(
             if isinstance(report, Decision):
                 decisions.append(report)
     return decisions
+
+
+_channel_wait: ContextVar[Callable[[], AbstractAsyncContextManager[None]] | None] = (
+    ContextVar("fake_sentinel_channel_wait", default=None)
+)
+
+
+@contextmanager
+def watching_channels(
+    wait: Callable[[], AbstractAsyncContextManager[None]],
+) -> Iterator[None]:
+    token = _channel_wait.set(wait)
+    try:
+        yield
+    finally:
+        _channel_wait.reset(token)
+
+
+@asynccontextmanager
+async def channel_wait() -> AsyncIterator[None]:
+    """As `inspect_sentinel._host.channel_wait`, which `human()` enters around each call to a channel."""
+    wait = _channel_wait.get()
+    if wait is None:
+        yield
+        return
+    async with wait():
+        yield
 
 
 # the registry name of inspect_sentinel's `human()`; a test registers the

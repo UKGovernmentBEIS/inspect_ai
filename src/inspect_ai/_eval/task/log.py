@@ -1312,9 +1312,10 @@ class TaskLogger:
                 if prune_unplanned and status == "success" and self._seeded_pending:
                     await self.recorder.log_prune(self.eval, set(self._seeded_pending))
 
-                # add up the samples' sentinel stats, over the samples the log holds
+                # add up the samples' sentinel stats, over the samples the log
+                # holds; a log that holds none has them added up by the run
                 summaries = await self.recorder.sample_summaries(self.eval)
-                if summaries is not None:
+                if summaries:
                     stats.sentinel_stats = eval_sentinel_stats(
                         summary.sentinel_stats for summary in summaries
                     )

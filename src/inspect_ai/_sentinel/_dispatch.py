@@ -1,9 +1,10 @@
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
 from datetime import datetime
+from importlib import import_module
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, cast
 from weakref import WeakKeyDictionary
@@ -103,6 +104,7 @@ from ._person import (
     escalation_lines,
     human_view,
     offered_choices,
+    person_answered,
 )
 from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
 from ._stats import sample_tally
@@ -344,6 +346,7 @@ async def _run(
                         suspend_limits(),
                         sentinel_scope("sentinel", final=True),
                         suspend_model_event_sink(),
+                        _watching_channels(recorder),
                     ):
                         decision = await run_sentinel(
                             root, _host_context(recorder), step
@@ -665,12 +668,7 @@ class _HostNative:
         else:
             conversation = []
         approve = human_approver(choices=offered)
-        tally = sample_tally()
-        reviews = tally.human_reviews if tally is not None else None
-        if reviews is not None:
-            reviews.total += 1
-        asked = sample_clock()
-        try:
+        async with _asking(self._recorder) as question:
             if isinstance(step, BeforeGenerate):
                 approval = await ask_about_request(
                     approve,
@@ -702,16 +700,7 @@ class _HostNative:
                     _human_view(step, escalations),
                     list(conversation),
                 )
-        except BaseException:
-            # the question ended without an answer that took effect
-            if reviews is not None:
-                reviews.cancelled += 1
-            raise
-        finally:
-            if self._recorder is not None:
-                self._recorder.waited(asked, sample_clock())
-        if reviews is not None:
-            reviews.answered += 1
+            question.answered = person_answered(approval, offered)
         decision, reason = chosen_decision(approval, offered)
         return HumanAnswer(decision=decision, reason=reason)
 
@@ -742,6 +731,115 @@ def _started_now() -> _Started:
     return _Started(datetime_now_utc(), sample_clock(), sample_working_time())
 
 
+class _Ended(NamedTuple):
+    """When a monitor or protocol ended on a step."""
+
+    completed: datetime
+    clock: float
+
+
+def _ended_now() -> _Ended:
+    return _Ended(datetime_now_utc(), sample_clock())
+
+
+class _Wait(NamedTuple):
+    """A wait for a person, on the sample clock."""
+
+    start: float
+    end: float
+
+
+class _FunctionRun:
+    """One monitor or protocol function's run on a step."""
+
+    def __init__(self) -> None:
+        self.started = _started_now()
+        self.ended: _Ended | None = None
+        # the waits for a person of the questions it, or a function it ran, asked
+        self.waits: list[_Wait] = []
+
+
+_Function = tuple[str, str]
+"""A function on a step: its instance's path, and its name."""
+
+# The functions running on a step in the current task, outermost first.
+# inspect_sentinel calls `began` and `ended` in the task that runs the
+# function, and a function's children run in tasks started from it, so this is
+# the function that is running and the protocols it runs inside.
+_running: ContextVar[tuple[_Function, ...]] = ContextVar(
+    "_sentinel_running", default=()
+)
+
+
+def _waited(waits: Sequence[_Wait], start: float, end: float) -> float:
+    """How much of `[start, end]` the waits cover, counting a time two of them share once."""
+    covered = 0.0
+    reached = start
+    for wait in sorted(waits):
+        begin = max(wait.start, reached)
+        finish = min(wait.end, end)
+        if finish > begin:
+            covered += finish - begin
+            reached = finish
+    return covered
+
+
+class _Question:
+    """A question `human()` asks a person."""
+
+    def __init__(self) -> None:
+        # whether the person chose; a surface can answer for one who didn't
+        self.answered = True
+
+
+@asynccontextmanager
+async def _asking(recorder: "_Recorder | None") -> AsyncIterator[_Question]:
+    """Count a question `human()` asks a person while the block runs, and note how long it waited.
+
+    The question is answered where the block returns and leaves `answered` set, and cancelled where it doesn't: the block raised, or was cancelled, or the surface answered for a person who didn't choose.
+    """
+    tally = sample_tally()
+    reviews = tally.human_reviews if tally is not None else None
+    if reviews is not None:
+        reviews.total += 1
+    question = _Question()
+    asked = sample_clock()
+    try:
+        yield question
+    except BaseException:
+        question.answered = False
+        raise
+    finally:
+        if recorder is not None:
+            recorder.waited(asked, sample_clock())
+        if reviews is not None:
+            if question.answered:
+                reviews.answered += 1
+            else:
+                reviews.cancelled += 1
+
+
+@contextmanager
+def _watching_channels(recorder: "_Recorder") -> Iterator[None]:
+    """Count the questions `human()` asks through a channel, which never reach `Host.ask_human`."""
+    # exported after inspect_sentinel 0.4.0; without it a question asked
+    # through a channel is neither counted nor left out of a working time
+    watching_channels = getattr(
+        import_module("inspect_sentinel._integration"), "watching_channels", None
+    )
+    if watching_channels is None:
+        yield
+        return
+
+    @asynccontextmanager
+    async def wait() -> AsyncIterator[None]:
+        async with _asking(recorder):
+            yield
+
+    with watching_channels(wait):
+        yield
+
+
 class _Recorder:
     def __init__(
         self,
@@ -753,48 +851,74 @@ class _Recorder:
         self._execution_id = execution_id
         # this step's human() decisions, published once it settles
         self.kept: list[HumanDecision] = []
-        # when the step's judging, and each function that ran on it, started
+        # when the step's judging started, and each function's run on it
         self._step_started = _started_now()
-        self._started: dict[tuple[str, str], _Started] = {}
-        # when the step waited for a person, on the sample clock
-        self._waits: list[tuple[float, float]] = []
+        self._runs: dict[_Function, _FunctionRun] = {}
+        # every wait for a person on the step
+        self._waits: list[_Wait] = []
 
-    def started(
-        self, context: Context, factory: str, step: Step, function: str
-    ) -> None:
-        # called by an inspect_sentinel that reports when each function starts;
-        # without it, a report's event records no times of its own
-        self._started[(context.path, function)] = _started_now()
+    def began(self, context: Context, factory: str, step: Step, function: str) -> None:
+        # called, with `ended`, by an inspect_sentinel that says when each
+        # function runs; without them a report's event records no times of its own
+        at = (context.path, function)
+        self._runs[at] = _FunctionRun()
+        _running.set((*_running.get(), at))
+
+    def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
+        at = (context.path, function)
+        run = self._runs.get(at)
+        if run is not None:
+            run.ended = _ended_now()
+        running = _running.get()
+        if running and running[-1] == at:
+            _running.set(running[:-1])
 
     def waited(self, start: float, end: float) -> None:
-        """Note that the step waited for a person from `start` to `end`, on the sample clock."""
-        self._waits.append((start, end))
+        """Note that a question waited for a person from `start` to `end`, on the sample clock.
 
-    def _timing(self, start: _Started | None) -> dict[str, Any]:
-        """The times of an event written now, about work that began at `start`.
-
-        Its working time is its clock time less the time the step waited for a person in that span. Inspect counts all of a sentinel's judging as the sample's waiting time, so the sample's waiting time can't be what is taken off.
+        The wait comes off the working time of the function that asked and of the protocols it ran inside, and not off a function that ran beside it.
         """
-        if start is None:
+        wait = _Wait(start, end)
+        self._waits.append(wait)
+        for at in _running.get():
+            run = self._runs.get(at)
+            if run is not None:
+                run.waits.append(wait)
+
+    def _timing(self, runs: Sequence[_FunctionRun]) -> dict[str, Any]:
+        """The times of an event about `runs`, the function runs it records: from the first of them to start, to when the last ended, or now where one hasn't.
+
+        Its working time is its clock time less the time it waited for a person in that span. Inspect counts all of a sentinel's judging as the sample's waiting time, so the sample's waiting time can't be what is taken off.
+        """
+        if not runs:
             return {}
-        now = sample_clock()
-        waited = sum(
-            max(0.0, min(end, now) - max(begin, start.clock))
-            for begin, end in self._waits
+        started = min((run.started for run in runs), key=lambda start: start.clock)
+        ends = [run.ended for run in runs]
+        ended = (
+            max((end for end in ends if end is not None), key=lambda end: end.clock)
+            if all(ends)
+            else _ended_now()
         )
+        waits = [wait for run in runs for wait in run.waits]
+        return self._times(started, ended, waits)
+
+    def _times(
+        self, started: _Started, ended: _Ended, waits: Sequence[_Wait]
+    ) -> dict[str, Any]:
+        waited = _waited(waits, started.clock, ended.clock)
         return {
-            "timestamp": start.timestamp,
-            "working_start": start.working_start,
-            "completed": datetime_now_utc(),
-            "working_time": max(0.0, now - start.clock - waited),
+            "timestamp": started.timestamp,
+            "working_start": started.working_start,
+            "completed": ended.completed,
+            "working_time": max(0.0, ended.clock - started.clock - waited),
         }
 
-    def _start_of(self, path: str, function: str | None) -> _Started | None:
+    def _runs_of(self, path: str, function: str | None) -> list[_FunctionRun]:
         if function is not None:
-            return self._started.get((path, function))
+            run = self._runs.get((path, function))
+            return [run] if run is not None else []
         # a cancelled or bypassed instance: from when its first function started
-        starts = [start for (at, _), start in self._started.items() if at == path]
-        return min(starts, key=lambda start: start.clock) if starts else None
+        return [run for (at, _), run in self._runs.items() if at == path]
 
     def record(
         self, context: Context, factory: str, step: Step, reported: Reported[Report]
@@ -854,7 +978,11 @@ class _Recorder:
                 kind="observation",
                 status="error",
                 error=f"{type(error).__name__}: {error}",
-                **self._timing(self._step_started),
+                # the root's own times, or the step's where the root never ran
+                **(
+                    self._timing(self._runs_of("", None))
+                    or self._times(self._step_started, _ended_now(), self._waits)
+                ),
             )
         )
 
@@ -945,7 +1073,7 @@ class _Recorder:
                 metadata=metadata,
                 modified=modified,
                 error=error,
-                **self._timing(self._start_of(context.path, function)),
+                **self._timing(self._runs_of(context.path, function)),
             )
         )
 

@@ -2007,16 +2007,21 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
     assert (record.decided.report.explanation or "").startswith(
         "The person closed the prompt without choosing; failing closed"
     )
+    # the person didn't answer, though the host answered for them
+    assert log.samples and log.samples[0].sentinel_stats
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, cancelled=1)
 
 
 @pytest.mark.parametrize(
-    ("response", "explanation"),
+    ("response", "explanation", "reviews"),
     [
         # the person cancels the prompt: the client fails closed with reject,
-        # which is offered by default, and says why
+        # which is offered by default, and says why; the person didn't answer
         (
             RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled")),
             "ACP client cancelled the permission request.",
+            SentinelHumanReviewCounts(total=1, cancelled=1),
         ),
         # the person selects reject: their own decision, with no reason typed
         (
@@ -2024,6 +2029,7 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
                 outcome=AllowedOutcome(outcome="selected", option_id="reject")
             ),
             None,
+            SentinelHumanReviewCounts(total=1, answered=1),
         ),
     ],
 )
@@ -2031,6 +2037,7 @@ def test_an_acp_cancellation_is_seen_later_by_its_explanation(
     monkeypatch: pytest.MonkeyPatch,
     response: RequestPermissionResponse,
     explanation: str | None,
+    reviews: SentinelHumanReviewCounts,
 ) -> None:
     offered: list[list[str]] = []
 
@@ -2050,6 +2057,9 @@ def test_an_acp_cancellation_is_seen_later_by_its_explanation(
     [record] = last.decisions
     assert record.decided.report.action == "reject"
     assert record.decided.report.explanation == explanation
+    assert log.samples and log.samples[0].sentinel_stats
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == reviews
 
 
 def _turn_with_a_custom_view() -> ChatMessageAssistant:

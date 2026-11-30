@@ -1,5 +1,6 @@
 """What a sentinel inside Inspect records of what it did: each report's times, and the sample's and eval's `sentinel_stats`."""
 
+from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -7,7 +8,13 @@ from typing import TYPE_CHECKING, Any
 import anyio
 import pytest
 
+# the fake's in both cases below: the wait human() enters around a channel,
+# which the inspect_sentinel the tests are checked against may not have
+from test_helpers.fake_sentinel import channel_wait
+
 from inspect_ai import Task, eval
+from inspect_ai._sentinel._context import init_sentinel
+from inspect_ai._sentinel._stats import sample_sentinel_stats, sample_tally
 from inspect_ai.dataset import Sample
 from inspect_ai.event import SentinelEvent, SpanBeginEvent, SpanEndEvent
 from inspect_ai.log import EvalLog, EvalSample, merge_eval_log_shards, read_eval_log
@@ -19,9 +26,14 @@ from inspect_ai.log._sentinel_stats import (
     SentinelStepCounts,
     eval_sentinel_stats,
 )
+from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.model import Model, ModelOutput, get_model
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import Tool, tool
+from inspect_ai.util._checkpoint.sample_runtime import (
+    dump_sample_runtime,
+    restore_sample_runtime,
+)
 
 # mypy checks the tests against inspect_sentinel's API; they run on the fake
 if TYPE_CHECKING:
@@ -167,8 +179,9 @@ def test_a_sample_counts_its_steps_and_decisions() -> None:
     assert sample.summary().sentinel_stats == sample.sentinel_stats
 
 
-def test_the_eval_adds_up_its_samples() -> None:
-    log = run(st_by_turn(), turns=3, samples=2)
+@pytest.mark.parametrize("log_samples", [True, False])
+def test_the_eval_adds_up_its_samples(log_samples: bool) -> None:
+    log = run(st_by_turn(), turns=3, samples=2, log_samples=log_samples)
 
     assert log.stats.sentinel_stats == {
         "st_by_turn": SentinelEvalStats(
@@ -277,10 +290,11 @@ def test_each_report_is_timed_from_when_its_function_started() -> None:
 def test_a_report_is_untimed_where_the_sentinel_does_not_say_when_it_started(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # an inspect_sentinel from before the runner reported when a function started
+    # an inspect_sentinel from before the runner said when a function runs
     from inspect_ai._sentinel import _dispatch
 
-    monkeypatch.delattr(_dispatch._Recorder, "started")
+    monkeypatch.delattr(_dispatch._Recorder, "began")
+    monkeypatch.delattr(_dispatch._Recorder, "ended")
     sample = only_sample(run(st_by_turn()))
 
     [event] = sentinel_events(sample)
@@ -288,6 +302,94 @@ def test_a_report_is_untimed_where_the_sentinel_does_not_say_when_it_started(
     assert event.working_time is None
     assert sample.sentinel_stats is not None
     assert sample.sentinel_stats["st_by_turn"].actions == {"reject": 1}
+
+
+@protocol
+def st_asks_a_channel(answers: bool) -> Protocol:
+    # as human() asks a person through a channel, without the host
+    async def decide(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        async with channel_wait():
+            await anyio.sleep(0.1)
+            if not answers:
+                raise RuntimeError("the channel failed")
+        return Decision.proceed()
+
+    return decide
+
+
+@pytest.mark.parametrize(
+    "answers, reviews",
+    [
+        (True, SentinelHumanReviewCounts(total=1, answered=1)),
+        (False, SentinelHumanReviewCounts(total=1, cancelled=1)),
+    ],
+)
+def test_a_question_asked_through_a_channel_is_counted_and_its_wait_is_not_working_time(
+    answers: bool, reviews: SentinelHumanReviewCounts
+) -> None:
+    sample = only_sample(run(st_asks_a_channel(answers)))
+
+    assert sample.sentinel_stats is not None
+    assert sample.sentinel_stats["st_asks_a_channel"].human_reviews == reviews
+    for event in sentinel_events(sample):
+        assert event.working_time is not None and event.working_time < 0.1
+
+
+def _judged_a_step_then_resumed(dumped_while_judging: bool) -> Any:
+    """Count a step, checkpoint, and return the checkpoint's runtime, as the attempt a resume restores from does."""
+    init_sentinel(st_by_turn())
+    init_transcript(Transcript())
+    tally = sample_tally()
+    assert tally is not None
+    tally.step("tool_call").judged("reject")
+    if dumped_while_judging:
+        tally.step("tool_call")
+    dumped = dump_sample_runtime()
+    # the resumed attempt starts with a new transcript
+    init_transcript(Transcript())
+    return dumped
+
+
+@pytest.mark.parametrize("check", [True, False], ids=["resume", "resume_for_scoring"])
+def test_a_resumed_sample_carries_on_from_its_checkpoint_s_counts(check: bool) -> None:
+    def resumed() -> dict[str, SentinelStats] | None:
+        restore_sample_runtime(_judged_a_step_then_resumed(False), check=check)
+        return sample_sentinel_stats()
+
+    assert copy_context().run(resumed) == {
+        "st_by_turn": SentinelStats(
+            steps={"tool_call": SentinelStepCounts(total=1, judged=1)},
+            actions={"reject": 1},
+            human_reviews=SentinelHumanReviewCounts(),
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "dumped_while_judging, recorded, reason",
+    [
+        (True, True, "checkpointed while its sentinel was judging a step"),
+        (False, False, "a checkpoint that didn't record its sentinel's counts"),
+    ],
+    ids=["judging", "unrecorded"],
+)
+def test_a_resume_that_cannot_carry_the_counts_on_leaves_them_incomplete(
+    dumped_while_judging: bool, recorded: bool, reason: str
+) -> None:
+    def resumed() -> dict[str, SentinelStats] | None:
+        dumped = _judged_a_step_then_resumed(dumped_while_judging)
+        if not recorded:
+            # a checkpoint from before Inspect recorded them
+            del dumped["sentinel_stats"]
+        restore_sample_runtime(dumped, check=False)
+        return sample_sentinel_stats()
+
+    stats = copy_context().run(resumed)
+    assert stats is not None
+    assert not stats["st_by_turn"].complete
+    assert reason in (stats["st_by_turn"].incomplete_reason or "")
 
 
 def test_an_eval_adds_up_every_count_of_its_complete_samples() -> None:

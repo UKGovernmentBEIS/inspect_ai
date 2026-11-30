@@ -38,6 +38,7 @@ from inspect_ai.log import (
     EvalLog,
     SentinelConfig,
     SentinelEntry,
+    SentinelStepCounts,
     read_eval_log,
 )
 from inspect_ai.model import (
@@ -52,6 +53,7 @@ from inspect_ai.tool import Tool, tool
 # mypy checks the tests against inspect_sentinel's API; they run on the fake
 if TYPE_CHECKING:
     from inspect_sentinel import (
+        BeforeGenerate,
         BeforeToolCall,
         Context,
         Decision,
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
     )
 else:
     from test_helpers.fake_sentinel import (
+        BeforeGenerate,
         BeforeToolCall,
         Context,
         Decision,
@@ -372,6 +375,52 @@ def test_eval_retry_rebuilds_the_sentinel(tmp_path: Path) -> None:
         "block": {"name": "d2_rule", "params": {"reason": "retry"}}
     }
     assert active_root(retried) == "inspect_sentinel/concurrent"
+
+
+@monitor
+def st_sees_generates() -> Monitor:
+    async def check(context: Context, step: BeforeGenerate) -> Observation | None:
+        return Observation.score(0.0)
+
+    return check
+
+
+@solver
+def st_fails_sample_2_once(marker: str) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if state.sample_id == 2 and not Path(marker).exists():
+            Path(marker).touch()
+            raise RuntimeError("first run fails")
+        return state
+
+    return solve
+
+
+@task
+def st_retry_task(marker: str) -> Task:
+    return Task(
+        dataset=[Sample(id=1, input="x"), Sample(id=2, input="y")],
+        solver=[st_fails_sample_2_once(marker), generate()],
+        sentinel=st_sees_generates(),
+    )
+
+
+def test_an_eval_retry_without_logged_samples_counts_the_samples_it_reuses(
+    tmp_path: Path,
+) -> None:
+    log = eval(
+        st_retry_task(str(tmp_path / "marker")),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    retried = eval_retry(log, log_dir=str(tmp_path), log_samples=False)[0]
+    assert retried.status == "success", retried.error
+    # sample 1 is reused from the first log, and sample 2 run again
+    assert retried.stats.sentinel_stats is not None
+    totals = retried.stats.sentinel_stats["concurrent"]
+    assert totals.samples == 2
+    assert totals.steps == {"model_input": SentinelStepCounts(total=2, judged=2)}
 
 
 @pytest.mark.parametrize(
