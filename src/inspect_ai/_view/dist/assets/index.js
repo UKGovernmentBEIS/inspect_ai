@@ -18673,6 +18673,24 @@ function useEventListener(target, type, listener, options) {
 	}
 	(0, import_react.useEffect)(t1, t2);
 }
+// ../../packages/react/src/hooks/useMountEffect.ts
+/**
+* Runs `effect` once when the component mounts; its returned cleanup runs on
+* unmount. For one-time setup/teardown of something external — a library
+* instance, an app-level registration, a timer that outlives renders.
+*
+* The effect captures the first render's closure and never re-runs, so it
+* must not depend on values that change across renders — read those through
+* `useLatestRef` instead.
+*/ function useMountEffect(effect) {
+	const $ = (0, import_compiler_runtime.c)(1);
+	let t0;
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+		t0 = [];
+		$[0] = t0;
+	} else t0 = $[0];
+	(0, import_react.useEffect)(effect, t0);
+}
 var AutocompleteInput_module_default = {
 	container: "_container_1uv9y_1",
 	input: "_input_1uv9y_6",
@@ -18685,7 +18703,7 @@ var AutocompleteInput_module_default = {
 };
 // ../../packages/react/src/components/AutocompleteInput.tsx
 var AutocompleteInput = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(84);
+	const $ = (0, import_compiler_runtime.c)(83);
 	const { id, value, onChange, onCommit, onCancel, disabled, suggestions, placeholder: t1, ariaLabel, maxSuggestions: t2, charactersBeforeSuggesting: t3, maxSuggestionWidth: t4, autoFocus, className, allowBrowse: t5, required: t6 } = t0;
 	const placeholder = t1 === void 0 ? "Filter" : t1;
 	const maxSuggestions = t2 === void 0 ? 10 : t2;
@@ -18705,7 +18723,7 @@ var AutocompleteInput = (t0) => {
 		if (isBrowseMode) {
 			let t8;
 			if ($[0] !== suggestions) {
-				t8 = suggestions.filter(_temp$125);
+				t8 = suggestions.filter(_temp$126);
 				$[0] = suggestions;
 				$[1] = t8;
 			} else t8 = $[1];
@@ -18745,57 +18763,51 @@ var AutocompleteInput = (t0) => {
 		setHighlightedIndex(-1);
 	}
 	let t8;
-	let t9;
 	if ($[7] !== autoFocus) {
 		t8 = () => {
-			if (autoFocus && inputRef.current) {
-				inputRef.current.select();
-				inputRef.current.scrollLeft = 0;
-			}
+			const input = inputRef.current;
+			if (!autoFocus || !input) return;
+			input.select();
+			input.scrollLeft = 0;
 		};
-		t9 = [autoFocus];
 		$[7] = autoFocus;
 		$[8] = t8;
-		$[9] = t9;
-	} else {
-		t8 = $[8];
-		t9 = $[9];
-	}
-	(0, import_react.useEffect)(t8, t9);
-	let t10;
-	if ($[10] !== filteredSuggestions.length) {
-		t10 = () => {
+	} else t8 = $[8];
+	useMountEffect(t8);
+	let t9;
+	if ($[9] !== filteredSuggestions.length) {
+		t9 = () => {
 			if (hasTypedRef.current && filteredSuggestions.length > 0) setIsOpen(true);
 		};
-		$[10] = filteredSuggestions.length;
-		$[11] = t10;
-	} else t10 = $[11];
-	const handleFocus = t10;
-	let t11;
-	if ($[12] !== container) {
-		t11 = (e) => {
+		$[9] = filteredSuggestions.length;
+		$[10] = t9;
+	} else t9 = $[10];
+	const handleFocus = t9;
+	let t10;
+	if ($[11] !== container) {
+		t10 = (e) => {
 			const target = e.target instanceof Node ? e.target : null;
 			if (container && !container.contains(target)) setIsOpen(false);
 		};
-		$[12] = container;
-		$[13] = t11;
-	} else t11 = $[13];
-	useEventListener(isOpen ? document : null, "mousedown", t11);
-	let t12;
-	if ($[14] !== onChange) {
-		t12 = (e_0) => {
+		$[11] = container;
+		$[12] = t10;
+	} else t10 = $[12];
+	useEventListener(isOpen ? document : null, "mousedown", t10);
+	let t11;
+	if ($[13] !== onChange) {
+		t11 = (e_0) => {
 			hasTypedRef.current = true;
 			setIsBrowseMode(false);
 			onChange(e_0.target.value);
 			setIsOpen(true);
 		};
-		$[14] = onChange;
-		$[15] = t12;
-	} else t12 = $[15];
-	const handleInputChange = t12;
-	let t13;
-	if ($[16] !== isBrowseMode || $[17] !== isOpen) {
-		t13 = () => {
+		$[13] = onChange;
+		$[14] = t11;
+	} else t11 = $[14];
+	const handleInputChange = t11;
+	let t12;
+	if ($[15] !== isBrowseMode || $[16] !== isOpen) {
+		t12 = () => {
 			if (isOpen && isBrowseMode) {
 				setIsOpen(false);
 				setIsBrowseMode(false);
@@ -18805,26 +18817,26 @@ var AutocompleteInput = (t0) => {
 			}
 			inputRef.current?.focus();
 		};
-		$[16] = isBrowseMode;
-		$[17] = isOpen;
-		$[18] = t13;
-	} else t13 = $[18];
-	const handleToggleBrowse = t13;
-	let t14;
-	if ($[19] !== onChange) {
-		t14 = (suggestion) => {
+		$[15] = isBrowseMode;
+		$[16] = isOpen;
+		$[17] = t12;
+	} else t12 = $[17];
+	const handleToggleBrowse = t12;
+	let t13;
+	if ($[18] !== onChange) {
+		t13 = (suggestion) => {
 			onChange(String(suggestion ?? ""));
 			setIsOpen(false);
 			setIsBrowseMode(false);
 			inputRef.current?.focus();
 		};
-		$[19] = onChange;
-		$[20] = t14;
-	} else t14 = $[20];
-	const selectSuggestion = t14;
-	let t15;
-	if ($[21] !== filteredSuggestions || $[22] !== highlightedIndex || $[23] !== onCancel || $[24] !== onCommit || $[25] !== selectSuggestion || $[26] !== showDropdown || $[27] !== suggestions) {
-		t15 = (e_1) => {
+		$[18] = onChange;
+		$[19] = t13;
+	} else t13 = $[19];
+	const selectSuggestion = t13;
+	let t14;
+	if ($[20] !== filteredSuggestions || $[21] !== highlightedIndex || $[22] !== onCancel || $[23] !== onCommit || $[24] !== selectSuggestion || $[25] !== showDropdown || $[26] !== suggestions) {
+		t14 = (e_1) => {
 			if (!showDropdown) {
 				if (e_1.key === "Escape") {
 					if (onCancel) {
@@ -18837,7 +18849,7 @@ var AutocompleteInput = (t0) => {
 					e_1.stopPropagation();
 					onCommit?.();
 				} else if (e_1.key === "ArrowDown" || e_1.key === "ArrowUp") {
-					const hasOptions = suggestions.some(_temp2$73);
+					const hasOptions = suggestions.some(_temp2$75);
 					if (filteredSuggestions.length > 0 || hasOptions) {
 						e_1.preventDefault();
 						e_1.stopPropagation();
@@ -18847,78 +18859,78 @@ var AutocompleteInput = (t0) => {
 				}
 				return;
 			}
-			bb138: switch (e_1.key) {
+			bb139: switch (e_1.key) {
 				case "ArrowDown":
 					e_1.preventDefault();
 					e_1.stopPropagation();
 					setHighlightedIndex((prev_0) => Math.min(prev_0 + 1, filteredSuggestions.length - 1));
-					break bb138;
+					break bb139;
 				case "ArrowUp":
 					e_1.preventDefault();
 					e_1.stopPropagation();
-					setHighlightedIndex(_temp3$50);
-					break bb138;
+					setHighlightedIndex(_temp3$52);
+					break bb139;
 				case "Tab":
 					if (highlightedIndex >= 0 && filteredSuggestions[highlightedIndex] !== void 0) {
 						e_1.preventDefault();
 						selectSuggestion(filteredSuggestions[highlightedIndex]);
 					}
-					break bb138;
+					break bb139;
 				case "Enter":
 					e_1.preventDefault();
 					e_1.stopPropagation();
 					if (highlightedIndex >= 0 && filteredSuggestions[highlightedIndex] !== void 0) selectSuggestion(filteredSuggestions[highlightedIndex]);
 					onCommit?.();
-					break bb138;
+					break bb139;
 				case "Escape":
 					e_1.preventDefault();
 					e_1.stopPropagation();
 					setIsOpen(false);
 			}
 		};
-		$[21] = filteredSuggestions;
-		$[22] = highlightedIndex;
-		$[23] = onCancel;
-		$[24] = onCommit;
-		$[25] = selectSuggestion;
-		$[26] = showDropdown;
-		$[27] = suggestions;
-		$[28] = t15;
-	} else t15 = $[28];
-	const handleKeyDown = t15;
+		$[20] = filteredSuggestions;
+		$[21] = highlightedIndex;
+		$[22] = onCancel;
+		$[23] = onCommit;
+		$[24] = selectSuggestion;
+		$[25] = showDropdown;
+		$[26] = suggestions;
+		$[27] = t14;
+	} else t14 = $[27];
+	const handleKeyDown = t14;
+	let t15;
 	let t16;
-	let t17;
-	if ($[29] !== highlightedIndex || $[30] !== showDropdown) {
-		t16 = () => {
+	if ($[28] !== highlightedIndex || $[29] !== showDropdown) {
+		t15 = () => {
 			if (listRef.current && showDropdown && highlightedIndex >= 0) listRef.current.children.item(highlightedIndex)?.scrollIntoView({ block: "nearest" });
 		};
-		t17 = [highlightedIndex, showDropdown];
-		$[29] = highlightedIndex;
-		$[30] = showDropdown;
+		t16 = [highlightedIndex, showDropdown];
+		$[28] = highlightedIndex;
+		$[29] = showDropdown;
+		$[30] = t15;
 		$[31] = t16;
-		$[32] = t17;
 	} else {
+		t15 = $[30];
 		t16 = $[31];
-		t17 = $[32];
 	}
-	(0, import_react.useEffect)(t16, t17);
-	const t18 = allowBrowse && AutocompleteInput_module_default.inputWithToggle;
-	let t19;
-	if ($[33] !== className || $[34] !== t18) {
-		t19 = clsx(AutocompleteInput_module_default.input, t18, className);
-		$[33] = className;
+	(0, import_react.useEffect)(t15, t16);
+	const t17 = allowBrowse && AutocompleteInput_module_default.inputWithToggle;
+	let t18;
+	if ($[32] !== className || $[33] !== t17) {
+		t18 = clsx(AutocompleteInput_module_default.input, t17, className);
+		$[32] = className;
+		$[33] = t17;
 		$[34] = t18;
-		$[35] = t19;
-	} else t19 = $[35];
-	const t20 = showDropdown ? `${id}-listbox` : void 0;
-	const t21 = showDropdown && highlightedIndex >= 0 ? `${id}-option-${highlightedIndex}` : void 0;
-	let t22;
-	if ($[36] !== ariaLabel || $[37] !== autoFocus || $[38] !== disabled || $[39] !== handleFocus || $[40] !== handleInputChange || $[41] !== handleKeyDown || $[42] !== id || $[43] !== placeholder || $[44] !== required || $[45] !== showDropdown || $[46] !== t19 || $[47] !== t20 || $[48] !== t21 || $[49] !== value) {
-		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
+	} else t18 = $[34];
+	const t19 = showDropdown ? `${id}-listbox` : void 0;
+	const t20 = showDropdown && highlightedIndex >= 0 ? `${id}-option-${highlightedIndex}` : void 0;
+	let t21;
+	if ($[35] !== ariaLabel || $[36] !== autoFocus || $[37] !== disabled || $[38] !== handleFocus || $[39] !== handleInputChange || $[40] !== handleKeyDown || $[41] !== id || $[42] !== placeholder || $[43] !== required || $[44] !== showDropdown || $[45] !== t18 || $[46] !== t19 || $[47] !== t20 || $[48] !== value) {
+		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
 			id,
 			ref: inputRef,
 			type: "text",
-			className: t19,
+			className: t18,
 			value,
 			required,
 			onChange: handleInputChange,
@@ -18932,29 +18944,29 @@ var AutocompleteInput = (t0) => {
 			role: "combobox",
 			"aria-expanded": showDropdown,
 			"aria-autocomplete": "list",
-			"aria-controls": t20,
-			"aria-activedescendant": t21,
+			"aria-controls": t19,
+			"aria-activedescendant": t20,
 			autoFocus
 		});
-		$[36] = ariaLabel;
-		$[37] = autoFocus;
-		$[38] = disabled;
-		$[39] = handleFocus;
-		$[40] = handleInputChange;
-		$[41] = handleKeyDown;
-		$[42] = id;
-		$[43] = placeholder;
-		$[44] = required;
-		$[45] = showDropdown;
+		$[35] = ariaLabel;
+		$[36] = autoFocus;
+		$[37] = disabled;
+		$[38] = handleFocus;
+		$[39] = handleInputChange;
+		$[40] = handleKeyDown;
+		$[41] = id;
+		$[42] = placeholder;
+		$[43] = required;
+		$[44] = showDropdown;
+		$[45] = t18;
 		$[46] = t19;
 		$[47] = t20;
-		$[48] = t21;
-		$[49] = value;
-		$[50] = t22;
-	} else t22 = $[50];
-	let t23;
-	if ($[51] !== allowBrowse || $[52] !== disabled || $[53] !== handleToggleBrowse || $[54] !== id || $[55] !== isBrowseMode || $[56] !== isOpen || $[57] !== showDropdown || $[58] !== suggestions) {
-		t23 = allowBrowse && suggestions.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+		$[48] = value;
+		$[49] = t21;
+	} else t21 = $[49];
+	let t22;
+	if ($[50] !== allowBrowse || $[51] !== disabled || $[52] !== handleToggleBrowse || $[53] !== id || $[54] !== isBrowseMode || $[55] !== isOpen || $[56] !== showDropdown || $[57] !== suggestions) {
+		t22 = allowBrowse && suggestions.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			type: "button",
 			className: AutocompleteInput_module_default.toggleButton,
 			onClick: handleToggleBrowse,
@@ -18965,33 +18977,33 @@ var AutocompleteInput = (t0) => {
 			"aria-controls": showDropdown ? `${id}-listbox` : void 0,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: isOpen && isBrowseMode ? "chevronUp" : "chevronDown" })
 		});
-		$[51] = allowBrowse;
-		$[52] = disabled;
-		$[53] = handleToggleBrowse;
-		$[54] = id;
-		$[55] = isBrowseMode;
-		$[56] = isOpen;
-		$[57] = showDropdown;
-		$[58] = suggestions;
+		$[50] = allowBrowse;
+		$[51] = disabled;
+		$[52] = handleToggleBrowse;
+		$[53] = id;
+		$[54] = isBrowseMode;
+		$[55] = isOpen;
+		$[56] = showDropdown;
+		$[57] = suggestions;
+		$[58] = t22;
+	} else t22 = $[58];
+	let t23;
+	if ($[59] === Symbol.for("react.memo_cache_sentinel")) {
+		t23 = () => setIsOpen(false);
 		$[59] = t23;
 	} else t23 = $[59];
 	let t24;
-	if ($[60] === Symbol.for("react.memo_cache_sentinel")) {
-		t24 = () => setIsOpen(false);
-		$[60] = t24;
-	} else t24 = $[60];
-	let t25;
-	if ($[61] !== maxSuggestionWidth) {
-		t25 = { maxWidth: maxSuggestionWidth };
-		$[61] = maxSuggestionWidth;
-		$[62] = t25;
-	} else t25 = $[62];
-	const t26 = `${id}-listbox`;
-	let t27;
-	if ($[63] !== filteredSuggestions || $[64] !== highlightedIndex || $[65] !== id || $[66] !== selectSuggestion) {
-		let t28;
-		if ($[68] !== highlightedIndex || $[69] !== id || $[70] !== selectSuggestion) {
-			t28 = (suggestion_0, index) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
+	if ($[60] !== maxSuggestionWidth) {
+		t24 = { maxWidth: maxSuggestionWidth };
+		$[60] = maxSuggestionWidth;
+		$[61] = t24;
+	} else t24 = $[61];
+	const t25 = `${id}-listbox`;
+	let t26;
+	if ($[62] !== filteredSuggestions || $[63] !== highlightedIndex || $[64] !== id || $[65] !== selectSuggestion) {
+		let t27;
+		if ($[67] !== highlightedIndex || $[68] !== id || $[69] !== selectSuggestion) {
+			t27 = (suggestion_0, index) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 				id: `${id}-option-${index}`,
 				className: clsx(AutocompleteInput_module_default.suggestionItem, index === highlightedIndex && AutocompleteInput_module_default.highlighted),
 				role: "option",
@@ -19003,75 +19015,75 @@ var AutocompleteInput = (t0) => {
 				onMouseEnter: () => setHighlightedIndex(index),
 				children: String(suggestion_0 ?? "(null)")
 			}, String(suggestion_0));
-			$[68] = highlightedIndex;
-			$[69] = id;
-			$[70] = selectSuggestion;
-			$[71] = t28;
-		} else t28 = $[71];
-		t27 = filteredSuggestions.map(t28);
-		$[63] = filteredSuggestions;
-		$[64] = highlightedIndex;
-		$[65] = id;
-		$[66] = selectSuggestion;
-		$[67] = t27;
-	} else t27 = $[67];
-	let t28;
-	if ($[72] !== t26 || $[73] !== t27) {
-		t28 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("ul", {
-			id: t26,
+			$[67] = highlightedIndex;
+			$[68] = id;
+			$[69] = selectSuggestion;
+			$[70] = t27;
+		} else t27 = $[70];
+		t26 = filteredSuggestions.map(t27);
+		$[62] = filteredSuggestions;
+		$[63] = highlightedIndex;
+		$[64] = id;
+		$[65] = selectSuggestion;
+		$[66] = t26;
+	} else t26 = $[66];
+	let t27;
+	if ($[71] !== t25 || $[72] !== t26) {
+		t27 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("ul", {
+			id: t25,
 			ref: listRef,
 			className: AutocompleteInput_module_default.suggestionsList,
 			role: "listbox",
-			children: t27
+			children: t26
 		});
+		$[71] = t25;
 		$[72] = t26;
 		$[73] = t27;
-		$[74] = t28;
-	} else t28 = $[74];
-	let t29;
-	if ($[75] !== container || $[76] !== showDropdown || $[77] !== t25 || $[78] !== t28) {
-		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AnchoredPopover, {
+	} else t27 = $[73];
+	let t28;
+	if ($[74] !== container || $[75] !== showDropdown || $[76] !== t24 || $[77] !== t27) {
+		t28 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AnchoredPopover, {
 			open: showDropdown,
-			onClose: t24,
+			onClose: t23,
 			anchor: container,
 			mode: "manual",
 			placement: "bottom-start",
 			offset: 2,
 			className: AutocompleteInput_module_default.suggestionsPopover,
-			style: t25,
-			children: t28
+			style: t24,
+			children: t27
 		});
-		$[75] = container;
-		$[76] = showDropdown;
-		$[77] = t25;
+		$[74] = container;
+		$[75] = showDropdown;
+		$[76] = t24;
+		$[77] = t27;
 		$[78] = t28;
-		$[79] = t29;
-	} else t29 = $[79];
-	let t30;
-	if ($[80] !== t22 || $[81] !== t23 || $[82] !== t29) {
-		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	} else t28 = $[78];
+	let t29;
+	if ($[79] !== t21 || $[80] !== t22 || $[81] !== t28) {
+		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			ref: setContainer,
 			className: AutocompleteInput_module_default.container,
 			children: [
+				t21,
 				t22,
-				t23,
-				t29
+				t28
 			]
 		});
+		$[79] = t21;
 		$[80] = t22;
-		$[81] = t23;
+		$[81] = t28;
 		$[82] = t29;
-		$[83] = t30;
-	} else t30 = $[83];
-	return t30;
+	} else t29 = $[82];
+	return t29;
 };
-function _temp$125(s) {
+function _temp$126(s) {
 	return s !== null;
 }
-function _temp2$73(s_1) {
+function _temp2$75(s_1) {
 	return s_1 !== null;
 }
-function _temp3$50(prev) {
+function _temp3$52(prev) {
 	return Math.max(prev - 1, -1);
 }
 // ../../packages/react/src/hooks/onDemandModule.ts
@@ -19116,7 +19128,7 @@ var onDemandModule = (importer) => {
 			let cancelled = false;
 			module.load().then((loaded) => {
 				if (!cancelled) setValue(() => loaded);
-			}).catch(_temp$124);
+			}).catch(_temp$125);
 			return () => {
 				cancelled = true;
 			};
@@ -19138,7 +19150,7 @@ var onDemandModule = (importer) => {
 	(0, import_react.useEffect)(t2, t3);
 	return value;
 };
-function _temp$124(error) {
+function _temp$125(error) {
 	console.error("Unable to load module", error);
 }
 var ContentTrust_module_default = {
@@ -19737,7 +19749,7 @@ var Card$1 = (t0) => {
 				setCopied(true);
 				window.clearTimeout(timer.current);
 				timer.current = window.setTimeout(() => setCopied(false), confirmMs);
-			}).catch(_temp$123);
+			}).catch(_temp$124);
 		};
 		$[1] = confirmMs;
 		$[2] = t2;
@@ -19755,7 +19767,7 @@ var Card$1 = (t0) => {
 	} else t3 = $[5];
 	return t3;
 }
-function _temp$123(error) {
+function _temp$124(error) {
 	console.error("Failed to copy:", error);
 }
 var CopyButton_module_default = { copyButton: "_copyButton_1goi8_1" };
@@ -27289,8 +27301,8 @@ o$7({
 });
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/includes/sizes.js
 var px = (value) => value;
-var percent$1 = (value) => value;
-var toPercent = (px, container) => percent$1(px / container * 100);
+var percent$2 = (value) => value;
+var toPercent = (px, container) => percent$2(px / container * 100);
 var toPx = (p, container) => px(p / 100 * container);
 var parsers = [
 	{
@@ -27308,10 +27320,10 @@ var parsers = [
 ];
 var parseSizeAttributeToPercent = (raw, base) => {
 	if (!Number.isFinite(base) || base === 0) return null;
-	if (typeof raw === "number") return Number.isFinite(raw) ? percent$1(raw / base * 100) : null;
+	if (typeof raw === "number") return Number.isFinite(raw) ? percent$2(raw / base * 100) : null;
 	const value = raw.trim();
 	const parser = parsers.find((p) => p.test(value));
-	return parser ? percent$1(parser.parse(value, base)) : null;
+	return parser ? percent$2(parser.parse(value, base)) : null;
 };
 var styles$14 = [default_styles_default, i$8`
     :host {
@@ -27453,31 +27465,31 @@ function calculateColumnWidths(widths, splitterIndex, delta, minWidths) {
 	const result = [...widths];
 	if (delta === 0 || splitterIndex < 0 || splitterIndex >= widths.length - 1) return result;
 	const absDelta = Math.abs(delta);
-	let remaining = percent$1(absDelta);
+	let remaining = percent$2(absDelta);
 	const leftIndices = [];
 	const rightIndices = [];
 	for (let i = splitterIndex; i >= 0; i--) leftIndices.push(i);
 	for (let i = splitterIndex + 1; i < widths.length; i++) rightIndices.push(i);
 	const shrinkingSide = delta > 0 ? rightIndices : leftIndices;
 	const growingSide = delta > 0 ? leftIndices : rightIndices;
-	let totalAvailable = percent$1(0);
+	let totalAvailable = percent$2(0);
 	for (const i of shrinkingSide) {
 		const available = Math.max(0, result[i] - (minWidths.get(i) ?? 0));
-		totalAvailable = percent$1(totalAvailable + available);
+		totalAvailable = percent$2(totalAvailable + available);
 	}
 	if (totalAvailable < remaining) return result;
 	for (const i of shrinkingSide) {
 		if (remaining === 0) break;
 		const available = Math.max(0, result[i] - (minWidths.get(i) ?? 0));
 		const take = Math.min(available, remaining);
-		result[i] = percent$1(result[i] - take);
-		remaining = percent$1(remaining - take);
+		result[i] = percent$2(result[i] - take);
+		remaining = percent$2(remaining - take);
 	}
-	let toAdd = percent$1(absDelta);
+	let toAdd = percent$2(absDelta);
 	for (const i of growingSide) {
 		if (toAdd === 0) break;
-		result[i] = percent$1(result[i] + toAdd);
-		toAdd = percent$1(0);
+		result[i] = percent$2(result[i] + toAdd);
+		toAdd = percent$2(0);
 	}
 	return result;
 }
@@ -27502,9 +27514,9 @@ var ColumnResizeController = class {
 	get splitterPositions() {
 		if (this._cachedSplitterPositions) return this._cachedSplitterPositions;
 		const result = [];
-		let acc = percent$1(0);
+		let acc = percent$2(0);
 		for (let i = 0; i < this._columnWidths.length - 1; i++) {
-			acc = percent$1(acc + this._columnWidths[i]);
+			acc = percent$2(acc + this._columnWidths[i]);
 			result.push(acc);
 		}
 		this._cachedSplitterPositions = result;
@@ -27749,7 +27761,7 @@ var VscodeTable$1 = class VscodeTable extends VscElement {
 	}
 	willUpdate(changedProperties) {
 		if (changedProperties.has("minColumnWidth")) {
-			const value = percent$1(parseSizeAttributeToPercent(this.minColumnWidth, this._componentW) ?? 0);
+			const value = percent$2(parseSizeAttributeToPercent(this.minColumnWidth, this._componentW) ?? 0);
 			const prevMap = this._columnResizeController.columnMinWidths;
 			const widths = this._columnResizeController.columnWidths;
 			for (let i = 0; i < widths.length; i++) if (!prevMap.has(i)) this._columnResizeController.setColumnMinWidthAt(i, value);
@@ -27841,7 +27853,7 @@ var VscodeTable$1 = class VscodeTable extends VscElement {
 	}
 	_initDefaultColumnSizes() {
 		const colWidths = this._calculateInitialColumnWidths();
-		this._columnResizeController.setColumWidths(colWidths.map((c) => percent$1(c)));
+		this._columnResizeController.setColumWidths(colWidths.map((c) => percent$2(c)));
 		this._initHeaderCellSizes(colWidths);
 		this._initBodyColumnSizes(colWidths);
 		this._initSashes(colWidths);
@@ -27907,11 +27919,11 @@ var VscodeTable$1 = class VscodeTable extends VscElement {
 	}
 	_onHeaderSlotChange() {
 		this._headerCells = this._queryHeaderCells();
-		[].fill(percent$1(0), 0, this._headerCells.length - 1);
+		[].fill(percent$2(0), 0, this._headerCells.length - 1);
 		this._headerCells.forEach((c, i) => {
 			c.index = i;
 			if (c.minWidth) {
-				const minWidth = parseSizeAttributeToPercent(c.minWidth, this._componentW) ?? percent$1(0);
+				const minWidth = parseSizeAttributeToPercent(c.minWidth, this._componentW) ?? percent$2(0);
 				this._columnResizeController.setColumnMinWidthAt(i, minWidth);
 			}
 		});
@@ -31603,13 +31615,13 @@ var usePrismHighlight = (containerRef, contentLength) => {
 					if (!cancelled) highlightCodeBlocks(container, highlightElement);
 				});
 				observer = new MutationObserver((mutations) => {
-					if (mutations.some(_temp2$72)) highlightCodeBlocks(container, highlightElement);
+					if (mutations.some(_temp2$74)) highlightCodeBlocks(container, highlightElement);
 				});
 				observer.observe(container, {
 					childList: true,
 					subtree: true
 				});
-			}).catch(_temp3$49);
+			}).catch(_temp3$51);
 			return () => {
 				cancelled = true;
 				observer?.disconnect();
@@ -31631,15 +31643,15 @@ var usePrismHighlight = (containerRef, contentLength) => {
 	}
 	(0, import_react.useLayoutEffect)(t0, t1);
 };
-function _temp$122(node) {
+function _temp$123(node) {
 	if (node instanceof Element) return node.querySelector("pre code") || node.matches("pre code");
 	return false;
 }
-function _temp2$72(mutation) {
-	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$122);
+function _temp2$74(mutation) {
+	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$123);
 	return false;
 }
-function _temp3$49(error) {
+function _temp3$51(error) {
 	console.error("Unable to load syntax highlighting", error);
 }
 var JsonPanel_module_default = {
@@ -32008,7 +32020,7 @@ var RichMarkdownDiv = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
 				(0, import_react.startTransition)(() => {
 					setRenderedHtml(applyPostProcess(sanitizedResult));
 				});
-			}).catch(_temp$121);
+			}).catch(_temp$122);
 			return () => {
 				cancel();
 			};
@@ -32123,7 +32135,7 @@ var MarkdownRenderQueue = class {
 	}
 };
 var renderQueue = new MarkdownRenderQueue(10);
-function _temp$121(error) {
+function _temp$122(error) {
 	console.error("Markdown rendering error:", error);
 }
 var NoContentsPanel_module_default = {
@@ -32543,10 +32555,10 @@ var foldCase = (text) => /[^\0-\x7f]/.test(text) ? text.replaceAll("İ", "i").to
 				const scroller_0 = findScrollableParent(container);
 				if (!scroller_0 || anchoredNatively(container, scroller_0)) return;
 				const viewportTop = scroller_0.getBoundingClientRect().top;
-				const grown = changes.reduce(_temp$120, 0);
+				const grown = changes.reduce(_temp$121, 0);
 				const row = container.closest("[data-index]");
 				if (row && row.getBoundingClientRect().bottom - grown <= viewportTop) return;
-				changes.sort(_temp2$71);
+				changes.sort(_temp2$73);
 				let grownAbove = 0;
 				let compensation = 0;
 				for (const { target, delta } of changes) {
@@ -32587,10 +32599,10 @@ var anchoredNatively = (container, scroller) => {
 	}
 	return true;
 };
-function _temp$120(sum, change) {
+function _temp$121(sum, change) {
 	return sum + change.delta;
 }
-function _temp2$71(a, b) {
+function _temp2$73(a, b) {
 	return a.target.getBoundingClientRect().top - b.target.getBoundingClientRect().top;
 }
 // ../../packages/react/src/hooks/useResizeObserver.ts
@@ -32732,11 +32744,11 @@ var lineHeight = (element) => {
 var TextChunks = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(5);
 	const { text } = t0;
-	const ref = useResizeObserver(_temp$119);
+	const ref = useResizeObserver(_temp$120);
 	useChildScrollAnchoring(ref, text);
 	let t1;
 	if ($[0] !== text) {
-		t1 = splitTextChunks(text).map(_temp2$70);
+		t1 = splitTextChunks(text).map(_temp2$72);
 		$[0] = text;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -32781,10 +32793,10 @@ var measureCharsPerLine = (element, width) => {
 	const charWidth = measureContext.measureText("0".repeat(100)).width / 100;
 	return charWidth > 0 ? Math.max(1, Math.floor(width / charWidth)) : kDefaultCharsPerLine;
 };
-function _temp$119(entry) {
+function _temp$120(entry) {
 	if (entry.target instanceof HTMLElement && entry.contentRect.width > 0 && entry.target.style.getPropertyValue(kCharsPerLine) === "") entry.target.style.setProperty(kCharsPerLine, String(measureCharsPerLine(entry.target, entry.contentRect.width)));
 }
-function _temp2$70(chunk, index) {
+function _temp2$72(chunk, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ChunkedText_module_default.chunk,
 		style: chunkSize(chunk.text.length, chunk.lines),
@@ -34225,14 +34237,14 @@ function createHashHistory(options = {}) {
 		return href + "#" + (typeof to === "string" ? to : createPath(to));
 	}
 	function validateHashLocation(location, to) {
-		warning$1(location.pathname.charAt(0) === "/", `relative pathnames are not supported in hash history.push(${JSON.stringify(to)})`);
+		warning$2(location.pathname.charAt(0) === "/", `relative pathnames are not supported in hash history.push(${JSON.stringify(to)})`);
 	}
 	return getUrlBasedHistory(createHashLocation, createHashHref, validateHashLocation, options);
 }
 function invariant$1(value, message) {
 	if (value === false || value === null || typeof value === "undefined") throw new Error(message);
 }
-function warning$1(cond, message) {
+function warning$2(cond, message) {
 	if (!cond) {
 		if (typeof console !== "undefined") console.warn(message);
 		try {
@@ -34769,7 +34781,7 @@ function matchPathImpl(pattern, pathname, matcher, compiledParams) {
 	};
 }
 function compilePath(path, caseSensitive = false, end = true) {
-	warning$1(path === "*" || !path.endsWith("*") || path.endsWith("/*"), `Route path "${path}" will be treated as if it were "${path.replace(/\*$/, "/*")}" because the \`*\` character must always follow a \`/\` in the pattern. To get rid of this warning, please change the route path to "${path.replace(/\*$/, "/*")}".`);
+	warning$2(path === "*" || !path.endsWith("*") || path.endsWith("/*"), `Route path "${path}" will be treated as if it were "${path.replace(/\*$/, "/*")}" because the \`*\` character must always follow a \`/\` in the pattern. To get rid of this warning, please change the route path to "${path.replace(/\*$/, "/*")}".`);
 	let params = [];
 	let regexpSource = "^" + path.replace(/\/*\*?$/, "").replace(/^\/*/, "/").replace(/[\\.*+^${}|()[\]]/g, "\\$&").replace(/\/:([\w-]+)(\?)?/g, (match, paramName, isOptional, index, str) => {
 		params.push({
@@ -34794,7 +34806,7 @@ function decodePath(value) {
 	try {
 		return value.split("/").map((v) => decodeURIComponent(v).replace(/\//g, "%2F")).join("/");
 	} catch (error) {
-		warning$1(false, `The URL path "${value}" could not be decoded because it is a malformed URL segment. This is probably due to a bad percent encoding (${error}).`);
+		warning$2(false, `The URL path "${value}" could not be decoded because it is a malformed URL segment. This is probably due to a bad percent encoding (${error}).`);
 		return value;
 	}
 }
@@ -34987,7 +34999,7 @@ function parseToInfo(_to, basename) {
 		if (targetUrl.origin === currentUrl.origin && path != null) to = path + targetUrl.search + targetUrl.hash;
 		else isExternal = true;
 	} catch {
-		warning$1(false, `<Link to="${to}"> contains an invalid URL which will probably break when clicked - please update to a valid URL path.`);
+		warning$2(false, `<Link to="${to}"> contains an invalid URL which will probably break when clicked - please update to a valid URL path.`);
 	}
 	return {
 		absoluteURL,
@@ -35574,7 +35586,7 @@ function createRouter(init) {
 				unblockBlockerHistoryUpdate = void 0;
 				return;
 			}
-			warning$1(blockerFunctions.size === 0 || delta != null, "You are trying to use a blocker on a POP navigation to a location that was not created by @remix-run/router. This will fail silently in production. This can happen if you are navigating outside the router via `window.history.pushState`/`window.location.hash` instead of using router navigation APIs.  This can also happen if you are using createHashRouter and the user manually changes the URL.");
+			warning$2(blockerFunctions.size === 0 || delta != null, "You are trying to use a blocker on a POP navigation to a location that was not created by @remix-run/router. This will fail silently in production. This can happen if you are navigating outside the router via `window.history.pushState`/`window.location.hash` instead of using router navigation APIs.  This can also happen if you are using createHashRouter and the user manually changes the URL.");
 			let blockerKey = shouldBlockNavigation({
 				currentLocation: state.location,
 				nextLocation: location,
@@ -36655,7 +36667,7 @@ function createRouter(init) {
 	}
 	function shouldBlockNavigation({ currentLocation, nextLocation, historyAction }) {
 		if (blockerFunctions.size === 0) return;
-		if (blockerFunctions.size > 1) warning$1(false, "A router only supports one blocker at a time");
+		if (blockerFunctions.size > 1) warning$2(false, "A router only supports one blocker at a time");
 		let entries = Array.from(blockerFunctions.entries());
 		let [blockerKey, blockerFunction] = entries[entries.length - 1];
 		let blocker = state.blockers.get(blockerKey);
@@ -37173,9 +37185,9 @@ var loadLazyRouteProperty = ({ key, route, manifest, mapRouteProperties }) => {
 		let isUnsupported = isUnsupportedLazyRouteObjectKey(key);
 		let isStaticallyDefined = routeToUpdate[key] !== void 0;
 		if (isUnsupported) {
-			warning$1(!isUnsupported, "Route property " + key + " is not a supported lazy route property. This property will be ignored.");
+			warning$2(!isUnsupported, "Route property " + key + " is not a supported lazy route property. This property will be ignored.");
 			cache[key] = Promise.resolve();
-		} else if (isStaticallyDefined) warning$1(false, `Route "${routeToUpdate.id}" has a static property "${key}" defined. The lazy property will be ignored.`);
+		} else if (isStaticallyDefined) warning$2(false, `Route "${routeToUpdate.id}" has a static property "${key}" defined. The lazy property will be ignored.`);
 		else {
 			let value = await lazyFn();
 			if (value != null) {
@@ -37222,8 +37234,8 @@ function loadLazyRoute(route, type, manifest, mapRouteProperties, lazyRoutePrope
 				if (lazyValue === void 0) continue;
 				let isUnsupported = isUnsupportedLazyRouteFunctionKey(lazyRouteProperty);
 				let isStaticallyDefined = routeToUpdate[lazyRouteProperty] !== void 0;
-				if (isUnsupported) warning$1(!isUnsupported, "Route property " + lazyRouteProperty + " is not a supported property to be returned from a lazy route function. This property will be ignored.");
-				else if (isStaticallyDefined) warning$1(!isStaticallyDefined, `Route "${routeToUpdate.id}" has a static property "${lazyRouteProperty}" defined but its lazy function is also returning a value for this property. The lazy route property "${lazyRouteProperty}" will be ignored.`);
+				if (isUnsupported) warning$2(!isUnsupported, "Route property " + lazyRouteProperty + " is not a supported property to be returned from a lazy route function. This property will be ignored.");
+				else if (isStaticallyDefined) warning$2(!isStaticallyDefined, `Route "${routeToUpdate.id}" has a static property "${lazyRouteProperty}" defined but its lazy function is also returning a value for this property. The lazy route property "${lazyRouteProperty}" will be ignored.`);
 				else routeUpdates[lazyRouteProperty] = lazyValue;
 			}
 			Object.assign(routeToUpdate, routeUpdates);
@@ -37989,7 +38001,7 @@ function persistAppliedTransitions(_window, transitions) {
 		try {
 			_window.sessionStorage.setItem(TRANSITIONS_STORAGE_KEY, JSON.stringify(json));
 		} catch (error) {
-			warning$1(false, `Failed to save applied view transitions in sessionStorage (${error}).`);
+			warning$2(false, `Failed to save applied view transitions in sessionStorage (${error}).`);
 		}
 	}
 }
@@ -38335,7 +38347,7 @@ function useNavigateUnstable() {
 		activeRef.current = true;
 	});
 	return import_react.useCallback((to, options = {}) => {
-		warning$1(activeRef.current, navigateEffectWarning);
+		warning$2(activeRef.current, navigateEffectWarning);
 		if (!activeRef.current) return;
 		if (typeof to === "number") {
 			navigator.go(to);
@@ -38758,7 +38770,7 @@ function useNavigateStable() {
 		activeRef.current = true;
 	});
 	return import_react.useCallback(async (to, options = {}) => {
-		warning$1(activeRef.current, navigateEffectWarning);
+		warning$2(activeRef.current, navigateEffectWarning);
 		if (!activeRef.current) return;
 		if (typeof to === "number") await router.navigate(to);
 		else await router.navigate(to, {
@@ -38771,7 +38783,7 @@ var alreadyWarned$1 = {};
 function warningOnce(key, cond, message) {
 	if (!cond && !alreadyWarned$1[key]) {
 		alreadyWarned$1[key] = true;
-		warning$1(false, message);
+		warning$2(false, message);
 	}
 }
 // ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
@@ -39590,7 +39602,7 @@ function DataRoutes({ routes, manifest, state, isStatic, onError }) {
 function Navigate({ to, replace, state, relative }) {
 	invariant$1(useInRouterContext(), `<Navigate> may be used only in the context of a <Router> component.`);
 	let { static: isStatic, navigator } = import_react.useContext(NavigationContext);
-	warning$1(!isStatic, "<Navigate> must not be used on the initial render in a <StaticRouter>. This is a no-op, but you should modify your code so the <Navigate> is only ever rendered in response to some user interaction or state change.");
+	warning$2(!isStatic, "<Navigate> must not be used on the initial render in a <StaticRouter>. This is a no-op, but you should modify your code so the <Navigate> is only ever rendered in response to some user interaction or state change.");
 	let { matches } = import_react.useContext(RouteContext);
 	let { pathname: locationPathname } = useLocation();
 	let navigate = useNavigate();
@@ -39699,7 +39711,7 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 		navigationType,
 		mask
 	]);
-	warning$1(locationContext != null, `<Router basename="${basename}"> is not able to match the URL "${pathname}${search}${hash}" because it does not start with the basename, so the <Router> won't render anything.`);
+	warning$2(locationContext != null, `<Router basename="${basename}"> is not able to match the URL "${pathname}${search}${hash}" because it does not start with the basename, so the <Router> won't render anything.`);
 	if (locationContext == null) return null;
 	return /* @__PURE__ */ import_react.createElement(NavigationContext.Provider, { value: navigationContext }, /* @__PURE__ */ import_react.createElement(LocationContext.Provider, {
 		children,
@@ -39795,7 +39807,7 @@ var supportedFormEncTypes = /* @__PURE__ */ new Set([
 ]);
 function getFormEncType(encType) {
 	if (encType != null && !supportedFormEncTypes.has(encType)) {
-		warning$1(false, `"${encType}" is not a valid \`encType\` for \`<Form>\`/\`<fetcher.Form>\` and will default to "${defaultEncType}"`);
+		warning$2(false, `"${encType}" is not a valid \`encType\` for \`<Form>\`/\`<fetcher.Form>\` and will default to "${defaultEncType}"`);
 		return null;
 	}
 	return encType;
@@ -40455,7 +40467,7 @@ function useLinkClickHandler(to, { target, replace: replaceProp, mask, state, pr
 * and a function to update them.
 */
 function useSearchParams(defaultInit) {
-	warning$1(typeof URLSearchParams !== "undefined", "You cannot use the `useSearchParams` hook in a browser that does not support the URLSearchParams API. If you need to support Internet Explorer 11, we recommend you load a polyfill such as https://github.com/ungap/url-search-params.");
+	warning$2(typeof URLSearchParams !== "undefined", "You cannot use the `useSearchParams` hook in a browser that does not support the URLSearchParams API. If you need to support Internet Explorer 11, we recommend you load a polyfill such as https://github.com/ungap/url-search-params.");
 	let defaultSearchParamsRef = import_react.useRef(createSearchParams(defaultInit));
 	let hasSetSearchParamsRef = import_react.useRef(false);
 	let location = useLocation();
@@ -40649,7 +40661,7 @@ function useScrollRestoration({ getKey, storageKey } = {}) {
 		try {
 			sessionStorage.setItem(storageKey || SCROLL_RESTORATION_STORAGE_KEY, JSON.stringify(savedScrollPositions));
 		} catch (error) {
-			warning$1(false, `Failed to save scroll positions in sessionStorage, <ScrollRestoration /> will not work properly (${error}).`);
+			warning$2(false, `Failed to save scroll positions in sessionStorage, <ScrollRestoration /> will not work properly (${error}).`);
 		}
 		window.history.scrollRestoration = "auto";
 	}, [
@@ -40690,7 +40702,7 @@ function useScrollRestoration({ getKey, storageKey } = {}) {
 					}
 				}
 			} catch {
-				warning$1(false, `"${location.hash.slice(1)}" is not a decodable element ID. The view will not scroll to it.`);
+				warning$2(false, `"${location.hash.slice(1)}" is not a decodable element ID. The view will not scroll to it.`);
 			}
 			if (preventScrollReset === true) return;
 			window.scrollTo(0, 0);
@@ -41416,7 +41428,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 				testElement.style.margin = "0";
 				testElement.style.padding = "0";
 				container.appendChild(testElement);
-				replaceMeasurementItems(testElement, segments.map(_temp$118));
+				replaceMeasurementItems(testElement, segments.map(_temp$119));
 				if (testElement.scrollWidth <= containerWidth) {
 					container.removeChild(testElement);
 					setTruncatedData({
@@ -41442,7 +41454,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 					replaceMeasurementItems(testElement, [
 						firstSegment.text,
 						"...",
-						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$69),
+						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$71),
 						lastSegment.text
 					]);
 					if (testElement.scrollWidth <= containerWidth) {
@@ -41480,10 +41492,10 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 	(0, import_react.useEffect)(t1, t2);
 	return truncatedData;
 };
-function _temp$118(segment) {
+function _temp$119(segment) {
 	return segment.text;
 }
-function _temp2$69(segment_0) {
+function _temp2$71(segment_0) {
 	return segment_0.text;
 }
 // ../../packages/react/src/hooks/useChromeNavOwnership.ts
@@ -41771,24 +41783,6 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 		t1 = $[3];
 	}
 	(0, import_react.useEffect)(t0, t1);
-}
-// ../../packages/react/src/hooks/useMountEffect.ts
-/**
-* Runs `effect` once when the component mounts; its returned cleanup runs on
-* unmount. For one-time setup/teardown of something external — a library
-* instance, an app-level registration, a timer that outlives renders.
-*
-* The effect captures the first render's closure and never re-runs, so it
-* must not depend on values that change across renders — read those through
-* `useLatestRef` instead.
-*/ function useMountEffect(effect) {
-	const $ = (0, import_compiler_runtime.c)(1);
-	let t0;
-	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-		t0 = [];
-		$[0] = t0;
-	} else t0 = $[0];
-	(0, import_react.useEffect)(effect, t0);
 }
 // ../../packages/react/src/hooks/useAnimationFrameLoop.ts
 /**
@@ -42833,7 +42827,7 @@ var Tab = (t0) => {
 				"aria-controls": tabContentsId,
 				"aria-selected": isActive,
 				onClick: inAppLinkClick(tab.props.onSelected),
-				onKeyDown: _temp$117,
+				onKeyDown: _temp$118,
 				children: content
 			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 				id: tabId,
@@ -42871,7 +42865,7 @@ var TabPanels = (t0) => {
 	const t2 = `${id}-content`;
 	let t3;
 	if ($[2] !== tabs) {
-		t3 = tabs.map(_temp2$68);
+		t3 = tabs.map(_temp2$70);
 		$[2] = tabs;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -42963,13 +42957,13 @@ var flattenChildren$1 = (children) => {
 		return [];
 	});
 };
-function _temp$117(e) {
+function _temp$118(e) {
 	if (e.key === " ") {
 		e.preventDefault();
 		e.currentTarget.click();
 	}
 }
-function _temp2$68(tab, index) {
+function _temp2$70(tab, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 		...tab.props,
 		index
@@ -42999,7 +42993,7 @@ var FindTargetContext = /*#__PURE__*/ (0, import_react.createContext)(null);
 	const ctx = (0, import_react.useContext)(FindTargetContext);
 	let t0;
 	if ($[0] !== ctx?.setTarget) {
-		t0 = ctx?.setTarget ?? _temp$116;
+		t0 = ctx?.setTarget ?? _temp$117;
 		$[0] = ctx?.setTarget;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -43032,7 +43026,7 @@ var FindTargetProvider = (t0) => {
 	} else t2 = $[4];
 	return t2;
 };
-function _temp$116() {}
+function _temp$117() {}
 // ../../packages/react/src/components/ExpandablePanel.tsx
 var kNestedToggleStep = 24;
 var PanelNestingContext = /*#__PURE__*/ (0, import_react.createContext)({
@@ -44832,7 +44826,7 @@ var MarkdownDivWithReferences = /*#__PURE__*/ (0, import_react.forwardRef)((prop
 	const [visibleKey, setVisibleKey, clearVisibleKey] = useProperty("popover", "visibleKey");
 	let t0;
 	if ($[0] !== references) {
-		t0 = new Map(references?.map(_temp$115));
+		t0 = new Map(references?.map(_temp$116));
 		$[0] = references;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -45034,7 +45028,7 @@ var findCiteLink = (target) => {
 	}
 	return emitted === 0 ? html : out + html.slice(emitted);
 }
-function _temp$115(r) {
+function _temp$116(r) {
 	return [r.id, r];
 }
 var NextPreviousNav_module_default = {
@@ -45997,6 +45991,106 @@ var isCleanScoreMap = (value) => Object.values(value).every((score) => hasUsable
 	}
 	return nullProtoRecord(scores);
 };
+// ../../packages/inspect-common/src/normalize/sentinelStats.ts
+var isOptional = (value, isT) => value == null || isT(value);
+var isNumber = (value) => typeof value === "number";
+var isString$1 = (value) => typeof value === "string";
+var isBoolean$1 = (value) => typeof value === "boolean";
+var isCounts = (value) => isRecord(value) && Object.values(value).every(isNumber);
+var isStepCounts = (value) => isRecord(value) && isNumber(value["total"]) && isNumber(value["judged"]) && isCounts(value["unjudged"]);
+var isSteps = (value) => isRecord(value) && Object.values(value).every(isStepCounts);
+var isHumanReviews = (value) => isRecord(value) && isNumber(value["total"]) && isNumber(value["answered"]) && isNumber(value["timed_out"]) && isNumber(value["cancelled"]);
+var isRemote = (value) => isRecord(value) && isString$1(value["proxy_url"]) && isNumber(value["version"]) && isString$1(value["release"]) && isNumber(value["model_calls"]) && isNumber(value["unrecorded_calls"]) && isOptional(value["results_withheld"], isBoolean$1);
+var isSampleEntry = (value) => isRecord(value) && isBoolean$1(value["complete"]) && isOptional(value["incomplete_reason"], isString$1) && isOptional(value["steps"], isSteps) && isOptional(value["actions"], isCounts) && isOptional(value["human_reviews"], isHumanReviews) && isOptional(value["remote"], isRemote);
+var isEvalEntry = (value) => isRecord(value) && isNumber(value["samples"]) && isNumber(value["incomplete_samples"]) && isNumber(value["model_calls"]) && isNumber(value["unrecorded_calls"]) && isOptional(value["steps"], isSteps) && isOptional(value["actions"], isCounts) && isOptional(value["human_reviews"], isHumanReviews);
+var count = (value) => isNumber(value) ? value : 0;
+/** A map of counts; entries that aren't numbers are dropped. */ var counts = (value) => {
+	if (isCounts(value)) return value;
+	const entries = /* @__PURE__ */ new Map();
+	if (isRecord(value)) {
+		for (const [key, entry] of Object.entries(value)) if (isNumber(entry)) entries.set(key, entry);
+	}
+	return nullProtoRecord(entries);
+};
+var optionalCounts = (value) => isRecord(value) ? counts(value) : null;
+var stepCounts = (value) => isStepCounts(value) ? value : {
+	...value,
+	total: count(value["total"]),
+	judged: count(value["judged"]),
+	unjudged: counts(value["unjudged"])
+};
+/** Steps by stage; `null` means the counts are unavailable. */ var steps = (value) => {
+	if (!isRecord(value)) return null;
+	if (isSteps(value)) return value;
+	const entries = /* @__PURE__ */ new Map();
+	for (const [stage, entry] of Object.entries(value)) if (isRecord(entry)) entries.set(stage, stepCounts(entry));
+	return nullProtoRecord(entries);
+};
+var humanReviews = (value) => {
+	if (!isRecord(value)) return null;
+	if (isHumanReviews(value)) return value;
+	return {
+		...value,
+		total: count(value["total"]),
+		answered: count(value["answered"]),
+		timed_out: count(value["timed_out"]),
+		cancelled: count(value["cancelled"])
+	};
+};
+var remote = (value) => {
+	if (isRemote(value)) return value;
+	if (!isRecord(value) || !isString$1(value["proxy_url"]) || !isNumber(value["version"]) || !isString$1(value["release"])) return null;
+	const withheld = value["results_withheld"];
+	return {
+		...value,
+		proxy_url: value["proxy_url"],
+		version: value["version"],
+		release: value["release"],
+		model_calls: count(value["model_calls"]),
+		unrecorded_calls: count(value["unrecorded_calls"]),
+		results_withheld: isBoolean$1(withheld) ? withheld : null
+	};
+};
+var sampleEntry$1 = (value) => {
+	if (isSampleEntry(value)) return value;
+	const reason = value["incomplete_reason"];
+	return {
+		...value,
+		steps: steps(value["steps"]),
+		actions: optionalCounts(value["actions"]),
+		human_reviews: humanReviews(value["human_reviews"]),
+		complete: isBoolean$1(value["complete"]) ? value["complete"] : true,
+		incomplete_reason: isString$1(reason) ? reason : null,
+		remote: remote(value["remote"])
+	};
+};
+var evalEntry$1 = (value) => isEvalEntry(value) ? value : {
+	...value,
+	steps: steps(value["steps"]),
+	actions: optionalCounts(value["actions"]),
+	human_reviews: humanReviews(value["human_reviews"]),
+	model_calls: count(value["model_calls"]),
+	unrecorded_calls: count(value["unrecorded_calls"]),
+	samples: count(value["samples"]),
+	incomplete_samples: count(value["incomplete_samples"])
+};
+var byName = (value, isEntry, entry) => {
+	if (value === void 0 || value === null) return value;
+	if (!isRecord(value)) return null;
+	if (isByName(value, isEntry)) return value;
+	const entries = /* @__PURE__ */ new Map();
+	for (const [name, stats] of Object.entries(value)) if (isRecord(stats)) entries.set(name, entry(stats));
+	return nullProtoRecord(entries);
+};
+var isByName = (value, isEntry) => Object.values(value).every(isEntry);
+/**
+* A sample's (or its summary's) `sentinel_stats`, with every defaulted field
+* filled as pydantic fills it, so the stats panel reads them unguarded.
+* Entries that aren't records are dropped, and fields the viewer doesn't know
+* are kept. Absent and `null` stay as they are, and stats that need nothing
+* filled are returned as they came.
+*/ var normalizeSentinelStats = (value) => byName(value, isSampleEntry, sampleEntry$1);
+/** `EvalStats.sentinel_stats`, filled as `normalizeSentinelStats` fills a sample's. */ var normalizeSentinelEvalStats = (value) => byName(value, isEvalEntry, evalEntry$1);
 // ../../packages/inspect-common/src/normalize/summary.ts
 /**
 * Normalize a raw model-usage map (model name → ModelUsage): token defaults
@@ -46117,6 +46211,8 @@ var isModelFallback = (value) => isRecord(value) && typeof value["model"] === "s
 		if (usage !== raw[field]) fix(field, usage);
 	}
 	if (typeof raw["completed"] !== "boolean") fix("completed", true);
+	const sentinelStats = normalizeSentinelStats(raw["sentinel_stats"]);
+	if (sentinelStats !== raw["sentinel_stats"]) fix("sentinel_stats", sentinelStats);
 	const fallbacks = normalizeModelFallbacks(raw["model_fallbacks"]);
 	if (fallbacks !== raw["model_fallbacks"]) fix("model_fallbacks", fallbacks);
 	return fixes ? {
@@ -46197,6 +46293,7 @@ var normalizeTimelines = (raw) => raw.map(normalizeTimeline);
 		"attachments"
 	]) if (!isRecord(sample[field])) sample[field] = {};
 	for (const field of ["model_usage", "role_usage"]) sample[field] = normalizeModelUsageMap(sample[field]);
+	if ("sentinel_stats" in sample) sample["sentinel_stats"] = normalizeSentinelStats(sample["sentinel_stats"]);
 	sample["events"] = normalizeEvents(sample["events"]);
 	const timelines = sample["timelines"];
 	if (Array.isArray(timelines)) sample["timelines"] = normalizeTimelines(timelines.filter(isWireTimeline));
@@ -46249,6 +46346,7 @@ var normalizeConnectionHistory = (raw) => {
 		completed_at: typeof raw["completed_at"] === "string" ? raw["completed_at"] : "",
 		model_usage: normalizeModelUsageMap(raw["model_usage"]),
 		role_usage: normalizeModelUsageMap(raw["role_usage"]),
+		..."sentinel_stats" in raw ? { sentinel_stats: normalizeSentinelEvalStats(raw["sentinel_stats"]) } : {},
 		connectionHistoryError: void 0,
 		...normalizeConnectionHistory(raw["connection_limit_history"])
 	};
@@ -50306,7 +50404,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 	let t4;
 	if ($[4] !== expandable) {
 		t4 = () => {
-			if (expandable) setExpanded(_temp$114);
+			if (expandable) setExpanded(_temp$115);
 		};
 		$[4] = expandable;
 		$[5] = t4;
@@ -50318,7 +50416,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 			Promise.resolve().then(() => navigator.clipboard.writeText(toClipboardJson(value))).then(() => {
 				setCopied(true);
 				setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
-			}).catch(_temp2$67);
+			}).catch(_temp2$69);
 		};
 		$[6] = value;
 		$[7] = t5;
@@ -50416,7 +50514,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 					className: TreeNode_module_default.empty,
 					children: "empty"
 				}),
-				entries.slice(0, limit).map(_temp3$48),
+				entries.slice(0, limit).map(_temp3$50),
 				entries.length > limit && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 					type: "button",
 					className: TreeNode_module_default.showMore,
@@ -50447,13 +50545,13 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 	return t6;
 });
 TreeNode$1.displayName = "TreeNode";
-function _temp$114(e) {
+function _temp$115(e) {
 	return !e;
 }
-function _temp2$67(error) {
+function _temp2$69(error) {
 	console.error("Failed to copy:", error);
 }
-function _temp3$48(entry) {
+function _temp3$50(entry) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TreeNode$1, {
 		name: entry.key,
 		value: entry.value
@@ -56920,7 +57018,7 @@ var fromLogRecord = (record) => {
 		name: file_path
 	};
 };
-var DB_VERSION = 1703;
+var DB_VERSION = 1803;
 var DB_NAME = "InspectAI";
 /** The boundary-safe prefix for scoping `file_path` queries to a dir:
 *  `/logs/important` must not match `/logs/important-2`. */ var scopePrefix = (dir) => dir.endsWith("/") ? dir : `${dir}/`;
@@ -58413,7 +58511,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	let t2;
 	if ($[3] !== demand || $[4] !== logDir || $[5] !== logFile) {
 		t1 = () => {
-			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$113);
+			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$114);
 		};
 		t2 = [
 			logDir,
@@ -58502,7 +58600,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	} else t0 = $[1];
 	return t0;
 };
-function _temp$113() {}
+function _temp$114() {}
 // src/log_data/pendingSamples.ts
 var kDefaultRefreshSeconds = 2;
 var pendingSamplesKey = (logDir, logFile) => [
@@ -58606,7 +58704,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 		t4 = {
 			queryKey: t2,
 			queryFn: t3,
-			refetchInterval: _temp$112,
+			refetchInterval: _temp$113,
 			refetchIntervalInBackground: true,
 			staleTime: 0,
 			refetchOnWindowFocus: false,
@@ -58619,7 +58717,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 	const result = useAsyncDataFromQuery(t4);
 	let t5;
 	if ($[14] !== enabled || $[15] !== result) {
-		t5 = enabled ? map(result, _temp2$66) : data(void 0);
+		t5 = enabled ? map(result, _temp2$68) : data(void 0);
 		$[14] = enabled;
 		$[15] = result;
 		$[16] = t5;
@@ -58635,7 +58733,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 	const pending = usePendingSamples(logDir, logFile);
 	let t0;
 	if ($[0] !== pending) {
-		t0 = map(pending, _temp3$47);
+		t0 = map(pending, _temp3$49);
 		$[0] = pending;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -58646,13 +58744,13 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 * finalize decision). Returns
 * `undefined` when there's no resolved dir.
 */ var getPendingSamples = (logDir, logFile) => logDir === void 0 ? void 0 : queryClient.getQueryData(pendingSamplesKey(logDir, logFile)) ?? void 0;
-function _temp$112(query) {
+function _temp$113(query) {
 	return query.state.status === "error" ? false : pendingSamplesIntervalMs(query.state.data);
 }
-function _temp2$66(data) {
+function _temp2$68(data) {
 	return data ?? void 0;
 }
-function _temp3$47(data) {
+function _temp3$49(data) {
 	return data?.metrics;
 }
 // src/log_data/chunked/format.ts
@@ -59944,6 +60042,7 @@ var oneOrMany = (walk) => (value, resolve) => Array.isArray(value) ? listOf(walk
 		completed_at: summary.completed_at ?? null,
 		total_time: summary.total_time ?? null,
 		working_time: summary.working_time ?? null,
+		sentinel_stats: summary.sentinel_stats ?? null,
 		limit: null,
 		error: {
 			message: errorMessage,
@@ -60397,7 +60496,7 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 		t3 = rows.data?.some((row_0) => row_0.logFile !== logKey) ? loading$2 : map(compose({
 			rows,
 			pending
-		}), _temp2$65);
+		}), _temp2$67);
 		$[8] = logKey;
 		$[9] = pending;
 		$[10] = rows;
@@ -60409,11 +60508,11 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 * Non-React snapshot of {@link useSampleSummaries} (for the running-sample
 * query's tick decisions). Empty when there's no resolved dir.
 */ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(logDir, resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
-function _temp$111(row) {
+function _temp$112(row) {
 	return row.summary;
 }
-function _temp2$65(settled) {
-	return mergeSampleSummaries(settled.rows.map(_temp$111), settled.pending?.samples ?? []);
+function _temp2$67(settled) {
+	return mergeSampleSummaries(settled.rows.map(_temp$112), settled.pending?.samples ?? []);
 }
 // src/log_data/runningSampleQuery.ts
 var kRunningSampleIntervalMs = 2e3;
@@ -60551,7 +60650,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 			queryKey: t2,
 			queryFn: t3,
 			structuralSharing: false,
-			refetchInterval: _temp$110,
+			refetchInterval: _temp$111,
 			refetchIntervalInBackground: true,
 			gcTime: kSampleGcTimeMs,
 			refetchOnWindowFocus: false,
@@ -60563,7 +60662,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 	} else t4 = $[13];
 	return useAsyncDataFromQuery(t4);
 };
-function _temp$110(query) {
+function _temp$111(query) {
 	return query.state.status === "error" || query.state.data?.finalized === true ? false : query.state.data?.catchup === true ? kCatchupIntervalMs : kRunningSampleIntervalMs;
 }
 // src/log_data/sampleData.ts
@@ -64926,8 +65025,8 @@ var isNonEmptyObject = (v) => isRecord(v) && Object.keys(v).length > 0;
 	const depth = t1 === void 0 ? 0 : t1;
 	const baseId = id ?? "metadata-grid";
 	const allEntries = entryRecords(entries);
-	const scalars = allEntries.filter(_temp$109);
-	const groups = allEntries.filter(_temp2$64);
+	const scalars = allEntries.filter(_temp$110);
+	const groups = allEntries.filter(_temp2$66);
 	const [expanded, setExpanded] = (0, import_react.useState)(false);
 	const isCollapsible = maxRows != null && scalars.length > maxRows;
 	const visibleScalars = isCollapsible && !expanded ? scalars.slice(0, maxRows) : scalars;
@@ -64990,7 +65089,7 @@ var isNonEmptyObject = (v) => isRecord(v) && Object.keys(v).length > 0;
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 			type: "button",
 			className: clsx(MetaDataGrid_module_default.toggleButton, "text-size-smallest"),
-			onClick: () => setExpanded(_temp3$46),
+			onClick: () => setExpanded(_temp3$48),
 			children: [expanded ? "less" : `${scalars.length - visibleScalars.length} more`, "..."]
 		})
 	});
@@ -65053,13 +65152,13 @@ var entryRecords = (entries) => {
 	});
 	else return entries;
 };
-function _temp$109(e) {
+function _temp$110(e) {
 	return !isNonEmptyObject(e.value) || isHtmlEscape(e.value);
 }
-function _temp2$64(e_0) {
+function _temp2$66(e_0) {
 	return isNonEmptyObject(e_0.value) && !isHtmlEscape(e_0.value);
 }
-function _temp3$46(prev) {
+function _temp3$48(prev) {
 	return !prev;
 }
 var RenderedContent_module_default = {
@@ -65762,7 +65861,7 @@ var WebSearchResults$1 = (t0) => {
 	}
 	let t3;
 	if ($[2] !== results) {
-		t3 = results.map(_temp$108);
+		t3 = results.map(_temp$109);
 		$[2] = results;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -65777,7 +65876,7 @@ var WebSearchResults$1 = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$108(result, index) {
+function _temp$109(result, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 		className: clsx(WebSearchResults_module_default.result, "text-style-secondary"),
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExternalLink, {
@@ -66090,7 +66189,7 @@ var MessageCitations = (t0) => {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== citations) {
-		t2 = citations.map(_temp$107);
+		t2 = citations.map(_temp$108);
 		$[1] = citations;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -66164,7 +66263,7 @@ var OtherCitation = (t0) => {
 	} else t1 = $[1];
 	return t1;
 };
-function _temp$107(citation, index) {
+function _temp$108(citation, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: index + 1 }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageCitation, { citation })] }, index);
 }
 var MessageContent_module_default = {
@@ -66386,7 +66485,7 @@ var TodoWriteInput = (t0) => {
 			t2 = clsx(TodoWriteInput_module_default.todoList);
 			$[5] = t2;
 		} else t2 = $[5];
-		t3 = todoItems.map(_temp$106);
+		t3 = todoItems.map(_temp$107);
 		$[0] = contents;
 		$[1] = parentRef;
 		$[2] = t1;
@@ -66411,7 +66510,7 @@ var TodoWriteInput = (t0) => {
 	} else t4 = $[9];
 	return t4;
 };
-function _temp$106(todo) {
+function _temp$107(todo) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 		name: todo.status === "completed" ? "checkboxChecked" : "checkboxUnchecked",
 		className: "text-size-smallest"
@@ -66698,7 +66797,7 @@ var WebSearchResults = (t0) => {
 	const t1 = `${id}-output`;
 	let t2;
 	if ($[0] !== results) {
-		t2 = results.map(_temp$105);
+		t2 = results.map(_temp$106);
 		$[0] = results;
 		$[1] = t2;
 	} else t2 = $[1];
@@ -66831,7 +66930,7 @@ var CodeExecutionResult = (t0) => {
 	} else t6 = $[15];
 	return t6;
 };
-function _temp$105(result, index) {
+function _temp$106(result, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExternalLink, {
 		href: result.url,
 		title: result.url,
@@ -67322,7 +67421,7 @@ function asCoordinate(value) {
 	const { contents, annotation } = t0;
 	let t1;
 	if ($[0] !== contents) {
-		t1 = contents.findLastIndex(_temp$104);
+		t1 = contents.findLastIndex(_temp$105);
 		$[0] = contents;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67496,7 +67595,7 @@ function renderHtmlAnnotation(annotation) {
 	}
 	return null;
 }
-function _temp$104(c) {
+function _temp$105(c) {
 	return c.type === "image" && isRenderableImageSource(c.image);
 }
 var customToolRendering_module_default = { submitView: "_submitView_1ru17_1" };
@@ -67520,7 +67619,7 @@ var ToolSearchView_module_default = {
 	const { namespaces } = t0;
 	let t1;
 	if ($[0] !== namespaces) {
-		t1 = namespaces.map(_temp2$63);
+		t1 = namespaces.map(_temp2$65);
 		$[0] = namespaces;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67535,7 +67634,7 @@ var ToolSearchView_module_default = {
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$103(tool, toolIdx) {
+function _temp$104(tool, toolIdx) {
 	return tool.description ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("details", {
 		className: ToolSearchView_module_default.tool,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("summary", {
@@ -67550,7 +67649,7 @@ function _temp$103(tool, toolIdx) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("code", { children: tool.signature })
 	}, `tool-${toolIdx}`);
 }
-function _temp2$63(namespace, nsIdx) {
+function _temp2$65(namespace, nsIdx) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ToolSearchView_module_default.namespace,
 		children: [namespace.name ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -67559,7 +67658,7 @@ function _temp2$63(namespace, nsIdx) {
 		}), namespace.description ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ToolSearchView_module_default.namespaceDescription,
 			children: [" — ", namespace.description]
-		}) : null] }) : null, namespace.tools.map(_temp$103)]
+		}) : null] }) : null, namespace.tools.map(_temp$104)]
 	}, `ns-${nsIdx}`);
 }
 var ToolTitle_module_default = {
@@ -67740,7 +67839,7 @@ var ToolCallView_module_default = { toolCallView: "_toolCallView_x6cus_1" };
 	const normalizedContent = t6;
 	let t7;
 	if ($[8] !== normalizedContent) {
-		t7 = normalizedContent.find(_temp$102);
+		t7 = normalizedContent.find(_temp$103);
 		$[8] = normalizedContent;
 		$[9] = t7;
 	} else t7 = $[9];
@@ -67916,7 +68015,7 @@ var ToolCallView_module_default = { toolCallView: "_toolCallView_x6cus_1" };
 	const { contents } = t0;
 	let t1;
 	if ($[0] !== contents) {
-		t1 = contents.flatMap(_temp2$62).map(_temp3$45);
+		t1 = contents.flatMap(_temp2$64).map(_temp3$47);
 		$[0] = contents;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67941,7 +68040,7 @@ var normalizeContent = (output) => {
 		}]
 	}];
 };
-function _temp$102(c) {
+function _temp$103(c) {
 	if (c.type === "tool") {
 		for (const t of c.content) if (t.type === "text") {
 			if (t.text) return true;
@@ -67949,10 +68048,10 @@ function _temp$102(c) {
 		return false;
 	} else return true;
 }
-function _temp2$62(c) {
+function _temp2$64(c) {
 	return c.type === "tool" ? c.content : [c];
 }
-function _temp3$45(item, i) {
+function _temp3$47(item, i) {
 	if (item.type === "text" && item.text) return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: item.text }, `md-${i}`);
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContent, { contents: [item] }, `content-${i}`);
 }
@@ -68424,7 +68523,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	const t16 = message.role === "tool" ? 30 : message.role === "assistant" ? 25 : 15;
 	let t17;
 	if ($[58] !== id || $[59] !== isNonSubagentTool || $[60] !== message || $[61] !== references || $[62] !== subagentNotifications || $[63] !== toolMarkdown || $[64] !== toolSearchNamespaces) {
-		t17 = isNonSubagentTool ? toolSearchNamespaces ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolSearchView, { namespaces: toolSearchNamespaces }) : toolMarkdown !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: toolMarkdown }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolOutput, { output: typeof message.content === "string" ? message.content : message.content.filter(_temp$101) }) : subagentNotifications !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: subagentNotifications }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContents, {
+		t17 = isNonSubagentTool ? toolSearchNamespaces ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolSearchView, { namespaces: toolSearchNamespaces }) : toolMarkdown !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: toolMarkdown }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolOutput, { output: typeof message.content === "string" ? message.content : message.content.filter(_temp$102) }) : subagentNotifications !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: subagentNotifications }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContents, {
 			message,
 			references
 		}, `${id}-contents`);
@@ -68500,7 +68599,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	}
 	return segments;
 };
-function _temp$101(c) {
+function _temp$102(c) {
 	return c.type === "text" || c.type === "image";
 }
 var RowSelectCheckbox_module_default = {
@@ -68603,7 +68702,7 @@ var RowSelectCheckbox_module_default = {
 			"aria-label": label,
 			title: label,
 			className: t2,
-			onMouseDown: _temp$100,
+			onMouseDown: _temp$101,
 			onClick: t3,
 			children: t4
 		});
@@ -68616,7 +68715,7 @@ var RowSelectCheckbox_module_default = {
 	} else t5 = $[12];
 	return t5;
 };
-function _temp$100(e) {
+function _temp$101(e) {
 	if (e.shiftKey) e.preventDefault();
 }
 var ChatMessageRow_module_default = {
@@ -68867,7 +68966,7 @@ var MessageLabel_module_default = {
 		viewKinds = $[18];
 		views = $[19];
 	}
-	const hasTools = viewKinds.some(_temp$99);
+	const hasTools = viewKinds.some(_temp$100);
 	if (useLabels || hasTools) {
 		let t2;
 		if ($[42] !== hasTools || $[43] !== highlightLabeled || $[44] !== highlightUserMessage || $[45] !== index || $[46] !== messageChip || $[47] !== resolvedMessage || $[48] !== viewChips || $[49] !== viewKinds || $[50] !== views) {
@@ -69030,7 +69129,7 @@ var ToolCallViewCompact = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$99(k) {
+function _temp$100(k) {
 	return k !== "message";
 }
 // ../../packages/inspect-components/src/chat/labelLength.ts
@@ -69428,8 +69527,8 @@ var kLoadMoreMarginRows = 20;
 * layer render through this; the message-array wrapper below covers callers
 * that still hold raw messages.
 */ var ChatViewRowsVirtualList = /*#__PURE__*/ (0, import_react.memo)(function ChatViewRowsVirtualList(t0) {
-	const $ = (0, import_compiler_runtime.c)(58);
-	const { id, rows, hasMoreRows, onLoadMoreRows, initialMessageId, followRequested, className, scrollRef, running, backfilling, scrollToTopOnFinish: t1, onNativeFindChanged, display, labels, linking, tools, selection } = t0;
+	const $ = (0, import_compiler_runtime.c)(55);
+	const { id, rows, hasMoreRows, onLoadMoreRows, initialMessageId, followRequested, className, scrollRef, running, backfilling, scrollToTopOnFinish: t1, display, labels, linking, tools, selection } = t0;
 	const scrollToTopOnFinish = t1 === void 0 ? true : t1;
 	const listHandle = (0, import_react.useRef)(null);
 	let t2;
@@ -69440,91 +69539,76 @@ var kLoadMoreMarginRows = 20;
 	} else t2 = $[1];
 	const [navOwned] = (0, import_react.useState)(t2);
 	let t3;
-	let t4;
-	if ($[2] !== onNativeFindChanged) {
-		t3 = () => {
-			onNativeFindChanged?.(false);
-		};
-		t4 = [onNativeFindChanged];
-		$[2] = onNativeFindChanged;
-		$[3] = t3;
-		$[4] = t4;
-	} else {
-		t3 = $[3];
-		t4 = $[4];
-	}
-	(0, import_react.useEffect)(t3, t4);
-	let t5;
-	if ($[5] !== rows.length || $[6] !== scrollRef) {
-		t5 = {
+	if ($[2] !== rows.length || $[3] !== scrollRef) {
+		t3 = {
 			listHandle,
 			scrollRef,
 			itemCount: rows.length
 		};
-		$[5] = rows.length;
-		$[6] = scrollRef;
-		$[7] = t5;
-	} else t5 = $[7];
-	useListKeyboardNavigation(t5);
-	let t6;
-	if ($[8] !== rows) {
-		t6 = () => rows.map(_temp$98).filter(_temp2$61);
-		$[8] = rows;
-		$[9] = t6;
-	} else t6 = $[9];
-	const rowSelection = useListRowSelection(selection, t6);
-	let t7;
-	if ($[10] !== hasMoreRows || $[11] !== onLoadMoreRows || $[12] !== rows.length) {
-		t7 = (range) => {
+		$[2] = rows.length;
+		$[3] = scrollRef;
+		$[4] = t3;
+	} else t3 = $[4];
+	useListKeyboardNavigation(t3);
+	let t4;
+	if ($[5] !== rows) {
+		t4 = () => rows.map(_temp$99).filter(_temp2$63);
+		$[5] = rows;
+		$[6] = t4;
+	} else t4 = $[6];
+	const rowSelection = useListRowSelection(selection, t4);
+	let t5;
+	if ($[7] !== hasMoreRows || $[8] !== onLoadMoreRows || $[9] !== rows.length) {
+		t5 = (range) => {
 			if (hasMoreRows && onLoadMoreRows && range.endIndex >= rows.length - kLoadMoreMarginRows) onLoadMoreRows();
 		};
-		$[10] = hasMoreRows;
-		$[11] = onLoadMoreRows;
-		$[12] = rows.length;
-		$[13] = t7;
-	} else t7 = $[13];
-	const handleVisibleRangeChange = t7;
-	let t8;
+		$[7] = hasMoreRows;
+		$[8] = onLoadMoreRows;
+		$[9] = rows.length;
+		$[10] = t5;
+	} else t5 = $[10];
+	const handleVisibleRangeChange = t5;
+	let t6;
 	bb0: {
 		if (initialMessageId === null || initialMessageId === void 0) {
-			t8 = void 0;
+			t6 = void 0;
 			break bb0;
 		}
-		let t9;
-		if ($[14] !== initialMessageId || $[15] !== rows) {
-			let t10;
-			if ($[17] !== initialMessageId) {
-				t10 = (row_0) => rowContainsMessage(row_0, initialMessageId);
-				$[17] = initialMessageId;
-				$[18] = t10;
-			} else t10 = $[18];
-			t9 = rows.findIndex(t10);
-			$[14] = initialMessageId;
-			$[15] = rows;
-			$[16] = t9;
-		} else t9 = $[16];
-		const index = t9;
-		t8 = index !== -1 ? index : void 0;
+		let t7;
+		if ($[11] !== initialMessageId || $[12] !== rows) {
+			let t8;
+			if ($[14] !== initialMessageId) {
+				t8 = (row_0) => rowContainsMessage(row_0, initialMessageId);
+				$[14] = initialMessageId;
+				$[15] = t8;
+			} else t8 = $[15];
+			t7 = rows.findIndex(t8);
+			$[11] = initialMessageId;
+			$[12] = rows;
+			$[13] = t7;
+		} else t7 = $[13];
+		const index = t7;
+		t6 = index !== -1 ? index : void 0;
 	}
-	const initialMessageIndex = t8;
-	let t9;
-	if ($[19] !== labels?.messageLabels) {
-		t9 = () => computeMaxLabelLength(labels?.messageLabels);
-		$[19] = labels?.messageLabels;
-		$[20] = t9;
-	} else t9 = $[20];
+	const initialMessageIndex = t6;
+	let t7;
+	if ($[16] !== labels?.messageLabels) {
+		t7 = () => computeMaxLabelLength(labels?.messageLabels);
+		$[16] = labels?.messageLabels;
+		$[17] = t7;
+	} else t7 = $[17];
 	labels?.messageLabels;
-	let t10;
-	if ($[21] !== t9) {
-		t10 = t9();
-		$[21] = t9;
-		$[22] = t10;
-	} else t10 = $[22];
-	const maxLabelLength = t10;
+	let t8;
+	if ($[18] !== t7) {
+		t8 = t7();
+		$[18] = t7;
+		$[19] = t8;
+	} else t8 = $[19];
+	const maxLabelLength = t8;
 	const lastIndex = rows.length - 1;
-	let t11;
-	if ($[23] !== backfilling || $[24] !== display || $[25] !== id || $[26] !== labels || $[27] !== lastIndex || $[28] !== linking || $[29] !== maxLabelLength || $[30] !== rowSelection || $[31] !== running || $[32] !== tools) {
-		t11 = (index_0, item) => {
+	let t9;
+	if ($[20] !== backfilling || $[21] !== display || $[22] !== id || $[23] !== labels || $[24] !== lastIndex || $[25] !== linking || $[26] !== maxLabelLength || $[27] !== rowSelection || $[28] !== running || $[29] !== tools) {
+		t9 = (index_0, item) => {
 			if (running && index_0 === lastIndex && isLivePlaceholderMessage(item.resolved.message)) return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 				className: ChatViewVirtualList_module_default.generatingRow,
 				children: backfilling ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingEventsIndicator, { label: "Loading messages" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GeneratingIndicator, {})
@@ -69552,61 +69636,61 @@ var kLoadMoreMarginRows = 20;
 				children: row_1
 			});
 		};
-		$[23] = backfilling;
-		$[24] = display;
-		$[25] = id;
-		$[26] = labels;
-		$[27] = lastIndex;
-		$[28] = linking;
-		$[29] = maxLabelLength;
-		$[30] = rowSelection;
-		$[31] = running;
-		$[32] = tools;
-		$[33] = t11;
-	} else t11 = $[33];
-	const renderRow = t11;
+		$[20] = backfilling;
+		$[21] = display;
+		$[22] = id;
+		$[23] = labels;
+		$[24] = lastIndex;
+		$[25] = linking;
+		$[26] = maxLabelLength;
+		$[27] = rowSelection;
+		$[28] = running;
+		$[29] = tools;
+		$[30] = t9;
+	} else t9 = $[30];
+	const renderRow = t9;
 	const contentPolicy = useContentPolicy();
-	let t12;
-	if ($[34] !== contentPolicy) {
-		t12 = (item_0) => messageSearchText(item_0.resolved, contentPolicy);
-		$[34] = contentPolicy;
-		$[35] = t12;
-	} else t12 = $[35];
-	const rowSearchText = t12;
+	let t10;
+	if ($[31] !== contentPolicy) {
+		t10 = (item_0) => messageSearchText(item_0.resolved, contentPolicy);
+		$[31] = contentPolicy;
+		$[32] = t10;
+	} else t10 = $[32];
+	const rowSearchText = t10;
 	if (rows.length === 0) {
 		if (backfilling) {
-			let t13;
-			if ($[36] === Symbol.for("react.memo_cache_sentinel")) {
-				t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingEventsIndicator, { label: "Loading messages" });
-				$[36] = t13;
-			} else t13 = $[36];
-			return t13;
+			let t11;
+			if ($[33] === Symbol.for("react.memo_cache_sentinel")) {
+				t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingEventsIndicator, { label: "Loading messages" });
+				$[33] = t11;
+			} else t11 = $[33];
+			return t11;
 		}
-		let t13;
-		if ($[37] !== running) {
-			t13 = running ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, {
+		let t11;
+		if ($[34] !== running) {
+			t11 = running ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, {
 				text: "Waiting for messages",
 				busy: true
 			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "No messages" });
-			$[37] = running;
-			$[38] = t13;
-		} else t13 = $[38];
-		return t13;
+			$[34] = running;
+			$[35] = t11;
+		} else t11 = $[35];
+		return t11;
 	}
-	const t13 = rowSelection?.onToggle;
-	const t14 = `chat-${id}`;
-	let t15;
-	if ($[39] !== className) {
-		t15 = clsx(ChatViewVirtualList_module_default.list, className);
-		$[39] = className;
-		$[40] = t15;
-	} else t15 = $[40];
-	let t16;
-	if ($[41] !== followRequested || $[42] !== handleVisibleRangeChange || $[43] !== hasMoreRows || $[44] !== initialMessageIndex || $[45] !== navOwned || $[46] !== renderRow || $[47] !== rowSearchText || $[48] !== rows || $[49] !== running || $[50] !== scrollRef || $[51] !== scrollToTopOnFinish || $[52] !== t14 || $[53] !== t15) {
-		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
-			persistenceKey: t14,
+	const t11 = rowSelection?.onToggle;
+	const t12 = `chat-${id}`;
+	let t13;
+	if ($[36] !== className) {
+		t13 = clsx(ChatViewVirtualList_module_default.list, className);
+		$[36] = className;
+		$[37] = t13;
+	} else t13 = $[37];
+	let t14;
+	if ($[38] !== followRequested || $[39] !== handleVisibleRangeChange || $[40] !== hasMoreRows || $[41] !== initialMessageIndex || $[42] !== navOwned || $[43] !== renderRow || $[44] !== rowSearchText || $[45] !== rows || $[46] !== running || $[47] !== scrollRef || $[48] !== scrollToTopOnFinish || $[49] !== t12 || $[50] !== t13) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
+			persistenceKey: t12,
 			ref: listHandle,
-			className: t15,
+			className: t13,
 			scrollRef,
 			data: rows,
 			renderRow,
@@ -69622,37 +69706,37 @@ var kLoadMoreMarginRows = 20;
 			showProgress: hasMoreRows,
 			onVisibleRangeChange: handleVisibleRangeChange
 		});
-		$[41] = followRequested;
-		$[42] = handleVisibleRangeChange;
-		$[43] = hasMoreRows;
-		$[44] = initialMessageIndex;
-		$[45] = navOwned;
-		$[46] = renderRow;
-		$[47] = rowSearchText;
-		$[48] = rows;
-		$[49] = running;
-		$[50] = scrollRef;
-		$[51] = scrollToTopOnFinish;
-		$[52] = t14;
-		$[53] = t15;
-		$[54] = t16;
-	} else t16 = $[54];
-	let t17;
-	if ($[55] !== t13 || $[56] !== t16) {
-		t17 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
-			value: t13,
-			children: t16
+		$[38] = followRequested;
+		$[39] = handleVisibleRangeChange;
+		$[40] = hasMoreRows;
+		$[41] = initialMessageIndex;
+		$[42] = navOwned;
+		$[43] = renderRow;
+		$[44] = rowSearchText;
+		$[45] = rows;
+		$[46] = running;
+		$[47] = scrollRef;
+		$[48] = scrollToTopOnFinish;
+		$[49] = t12;
+		$[50] = t13;
+		$[51] = t14;
+	} else t14 = $[51];
+	let t15;
+	if ($[52] !== t11 || $[53] !== t14) {
+		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
+			value: t11,
+			children: t14
 		});
-		$[55] = t13;
-		$[56] = t16;
-		$[57] = t17;
-	} else t17 = $[57];
-	return t17;
+		$[52] = t11;
+		$[53] = t14;
+		$[54] = t15;
+	} else t15 = $[54];
+	return t15;
 });
-function _temp$98(row) {
+function _temp$99(row) {
 	return row.resolved.message.id;
 }
-function _temp2$61(rowId) {
+function _temp2$63(rowId) {
 	return typeof rowId === "string";
 }
 // src/log_data/messageRows.ts
@@ -70080,7 +70164,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 			queryKey: t4,
 			queryFn: t5,
 			initialPageParam: 0,
-			getNextPageParam: _temp$97,
+			getNextPageParam: _temp$98,
 			gcTime: kSampleGcTimeMs,
 			staleTime: Infinity,
 			retry: false,
@@ -70096,7 +70180,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	const pages = data?.pages;
 	let t7;
 	if ($[14] !== pages) {
-		t7 = pages?.flatMap(_temp2$60);
+		t7 = pages?.flatMap(_temp2$62);
 		$[14] = pages;
 		$[15] = t7;
 	} else t7 = $[15];
@@ -70104,7 +70188,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	let t8;
 	if ($[16] !== fetchNextPage || $[17] !== hasNextPage || $[18] !== isFetchingNextPage) {
 		t8 = () => {
-			if (hasNextPage && !isFetchingNextPage) fetchNextPage({ cancelRefetch: false }).catch(_temp3$44);
+			if (hasNextPage && !isFetchingNextPage) fetchNextPage({ cancelRefetch: false }).catch(_temp3$46);
 		};
 		$[16] = fetchNextPage;
 		$[17] = hasNextPage;
@@ -70204,13 +70288,13 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	}
 	return t12;
 };
-function _temp$97(last) {
+function _temp$98(last) {
 	return last.nextCursor?.offset;
 }
-function _temp2$60(page) {
+function _temp2$62(page) {
 	return page.rows;
 }
-function _temp3$44() {}
+function _temp3$46() {}
 // src/log_data/sampleMessages.ts
 var kNoRows$1 = [];
 /**
@@ -70412,7 +70496,7 @@ var useScoreSchema = (logDir, scopeDir) => {
 	if ($[0] !== config) {
 		t0 = () => {
 			activateFetchEngine(config);
-			return _temp$96;
+			return _temp$97;
 		};
 		t1 = [config];
 		$[0] = config;
@@ -70425,7 +70509,7 @@ var useScoreSchema = (logDir, scopeDir) => {
 	(0, import_react.useEffect)(t0, t1);
 	return null;
 };
-function _temp$96() {
+function _temp$97() {
 	return deactivateFetchEngine();
 }
 // ../../node_modules/.pnpm/immer@11.2.10/node_modules/immer/dist/immer.mjs
@@ -71848,6 +71932,7 @@ var kLogViewSamplesTabId = "samples";
 var kLogViewJsonTabId = "json";
 var kLogViewInfoTabId = "info";
 var kLogViewModelsTabId = "models";
+var kLogViewSentinelsTabId = "sentinels";
 var kLogViewTaskTabId = "task";
 var kLogViewTimelineTabId = "timeline";
 var kLogViewErrorTabId = "error";
@@ -71856,6 +71941,7 @@ var kWorkspaceTabs = [
 	kLogViewJsonTabId,
 	kLogViewInfoTabId,
 	kLogViewModelsTabId,
+	kLogViewSentinelsTabId,
 	kLogViewTaskTabId,
 	kLogViewTimelineTabId,
 	kLogViewErrorTabId
@@ -71866,6 +71952,7 @@ var kSampleCommunicationTabId = `communication`;
 var kSampleTerminalsTabId = `terminals`;
 var kSampleScoringTabId = `scoring`;
 var kSampleActivityTabId = `activity`;
+var kSampleSentinelsTabId = `sentinels`;
 var kSampleInfoTabId = `info`;
 var kSampleMetdataTabId = `metadata`;
 var kSampleUsageTabId = `usage`;
@@ -71882,6 +71969,7 @@ var kSampleTabIds = [
 	kSampleTerminalsTabId,
 	kSampleScoringTabId,
 	kSampleActivityTabId,
+	kSampleSentinelsTabId,
 	kSampleInfoTabId,
 	kSampleUsageTabId,
 	kSampleMetdataTabId,
@@ -71938,9 +72026,6 @@ var createAppSlice = (set, get) => {
 					state.app.showFind = false;
 				});
 			},
-			setNativeFind: (nativeFind) => set((state) => {
-				state.app.nativeFind = nativeFind;
-			}),
 			setShowingTranscriptFilterDialog: (showing) => {
 				if (showing === get().app.dialogs.transcriptFilter) return;
 				set((state) => {
@@ -72781,7 +72866,7 @@ var SearchPanel = (t0) => {
 	if ($[8] !== createSearchMutation || $[9] !== setState) {
 		t5 = () => {
 			createSearchMutation.reset();
-			setState(_temp$95);
+			setState(_temp$96);
 		};
 		$[8] = createSearchMutation;
 		$[9] = setState;
@@ -72839,7 +72924,7 @@ var SearchPanel = (t0) => {
 		$[24] = t6;
 	} else t6 = $[24];
 	const handleSubmit = t6;
-	const handleKeyDown = _temp2$59;
+	const handleKeyDown = _temp2$61;
 	let t7;
 	if ($[25] !== createSearchMutation || $[26] !== setState) {
 		t7 = (search) => {
@@ -72856,7 +72941,7 @@ var SearchPanel = (t0) => {
 	if ($[28] !== createSearchMutation || $[29] !== setState) {
 		t8 = () => {
 			createSearchMutation.reset();
-			setState(_temp3$43);
+			setState(_temp3$45);
 		};
 		$[28] = createSearchMutation;
 		$[29] = setState;
@@ -73707,7 +73792,7 @@ var SearchResult = (t0) => {
 	} else t3 = $[21];
 	return t3;
 };
-function _temp$95(prev) {
+function _temp$96(prev) {
 	return {
 		...prev,
 		searches: {
@@ -73719,13 +73804,13 @@ function _temp$95(prev) {
 		}
 	};
 }
-function _temp2$59(e_0) {
+function _temp2$61(e_0) {
 	if (e_0.key === "Enter" && !e_0.shiftKey) {
 		e_0.preventDefault();
 		e_0.currentTarget.closest("form")?.requestSubmit();
 	}
 }
-function _temp3$43() {
+function _temp3$45() {
 	return createInitialSearchPanelState();
 }
 function _temp4$35(prev_6) {
@@ -74044,7 +74129,7 @@ var ColumnSelectorPopover = (t0) => {
 	const setVisible = t5;
 	let t6;
 	if ($[8] !== columns || $[9] !== scoresHeading) {
-		t6 = scoresHeading ? columns.filter(_temp$94) : columns;
+		t6 = scoresHeading ? columns.filter(_temp$95) : columns;
 		$[8] = columns;
 		$[9] = scoresHeading;
 		$[10] = t6;
@@ -74052,7 +74137,7 @@ var ColumnSelectorPopover = (t0) => {
 	const base = t6;
 	let t7;
 	if ($[11] !== columns || $[12] !== scoresHeading) {
-		t7 = scoresHeading ? columns.filter(_temp2$58) : [];
+		t7 = scoresHeading ? columns.filter(_temp2$60) : [];
 		$[11] = columns;
 		$[12] = scoresHeading;
 		$[13] = t7;
@@ -74274,10 +74359,10 @@ var ColumnSelectorPopover = (t0) => {
 	} else t22 = $[60];
 	return t22;
 };
-function _temp$94(col_1) {
+function _temp$95(col_1) {
 	return !isScoreField(col_1.id);
 }
-function _temp2$58(col_2) {
+function _temp2$60(col_2) {
 	return isScoreField(col_2.id);
 }
 // ../../node_modules/.pnpm/@tanstack+react-table@9.1.2_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-table/dist/FlexRender.js
@@ -74514,7 +74599,7 @@ function toObserver(nextHandler, errorHandler, completionHandler) {
 }
 var queuedEffects = [];
 var cycle = 0;
-var { link: link$1, unlink, propagate, checkDirty, shallowPropagate } = /* @__PURE__ */ createReactiveSystem({
+var { link: link$2, unlink, propagate, checkDirty, shallowPropagate } = /* @__PURE__ */ createReactiveSystem({
 	update(atom) {
 		return atom._update();
 	},
@@ -74568,7 +74653,7 @@ function createAtom(valueOrFn, options) {
 		depsTail: void 0,
 		flags: isComputed ? 0 : 1,
 		get() {
-			if (activeSub !== void 0) link$1(atom, activeSub, cycle);
+			if (activeSub !== void 0) link$2(atom, activeSub, cycle);
 			return atom._snapshot;
 		},
 		subscribe(observerOrFn) {
@@ -74617,7 +74702,7 @@ function createAtom(valueOrFn, options) {
 					if (subs !== void 0) shallowPropagate(subs);
 				}
 			} else if (flags & 32) atom.flags = flags & -33;
-			if (activeSub !== void 0) link$1(atom, activeSub, cycle);
+			if (activeSub !== void 0) link$2(atom, activeSub, cycle);
 			return atom._snapshot;
 		};
 	} else atom.set = function(valueOrFn) {
@@ -80116,7 +80201,7 @@ var isConditionShaped = (value) => {
 	const t3 = `${columnId}-op${idSuffix}`;
 	let t4;
 	if ($[2] !== operatorOptions) {
-		t4 = operatorOptions.map(_temp$93);
+		t4 = operatorOptions.map(_temp$94);
 		$[2] = operatorOptions;
 		$[3] = t4;
 	} else t4 = $[3];
@@ -80374,7 +80459,7 @@ var ColumnFilterEditor = (t0) => {
 	} else t10 = $[32];
 	return t10;
 };
-function _temp$93(option) {
+function _temp$94(option) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("option", {
 		value: option,
 		children: OPERATOR_LABELS[option]
@@ -82535,7 +82620,7 @@ function useRouteSelection(pathname) {
 	const { children } = t0;
 	const { pathname } = useLocation();
 	const { logFile, sample } = useRouteSelection(pathname);
-	useMirrorToStore(sample, _temp$92);
+	useMirrorToStore(sample, _temp$93);
 	let t1;
 	if ($[0] !== logFile || $[1] !== sample) {
 		t1 = {
@@ -82558,7 +82643,7 @@ function useRouteSelection(pathname) {
 	} else t2 = $[5];
 	return t2;
 }
-function _temp$92(handle) {
+function _temp$93(handle) {
 	return highlightSample(handle.id, handle.epoch, handle.logFile);
 }
 function useCurrentSelection() {
@@ -83976,8 +84061,8 @@ var kDefaultScorePanelSort = {
 * own default (typically `chips` for ≤ 6 scores, `grid` for 7+).
 */ var useScorePanelView = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
-	const stored = useStore(_temp$91);
-	const setPropertyValue = useStore(_temp2$57);
+	const stored = useStore(_temp$92);
+	const setPropertyValue = useStore(_temp2$59);
 	let t0;
 	if ($[0] !== setPropertyValue) {
 		t0 = (view) => {
@@ -84007,7 +84092,7 @@ var kDefaultScorePanelSort = {
 * value; callers resolve their own default via `resolveScorePanelSort`.
 */ var useScorePanelSort = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
-	const stored = useStore(_temp3$42);
+	const stored = useStore(_temp3$44);
 	const setPropertyValue = useStore(_temp4$34);
 	let t0;
 	if ($[0] !== setPropertyValue) {
@@ -84285,9 +84370,9 @@ var useFilteredSamples = () => {
 	const $ = (0, import_compiler_runtime.c)(12);
 	const samplesDescriptor = useSampleDescriptor();
 	const sampleSummaries = useSelectedSampleSummariesData();
-	const filter = useStore(_temp6$11);
-	const setFilterError = useStore(_temp7$10);
-	const clearFilterError = useStore(_temp8$7);
+	const filter = useStore(_temp6$12);
+	const setFilterError = useStore(_temp7$11);
+	const clearFilterError = useStore(_temp8$8);
 	let t0;
 	if ($[0] !== filter || $[1] !== sampleSummaries || $[2] !== samplesDescriptor) {
 		t0 = samplesDescriptor && filter ? filterSamples(samplesDescriptor, sampleSummaries, filter) : {
@@ -84369,8 +84454,8 @@ var useSelectedSampleSummary = () => {
 */ var useSelectedSampleInvalidation = () => {
 	return usePassiveEvalSampleData(useCurrentSampleHandle()).data?.sample?.invalidation ?? void 0;
 };
-var useMessageVisibility = (id, scope) => {
-	const $ = (0, import_compiler_runtime.c)(26);
+var useMessageVisibility = (id) => {
+	const $ = (0, import_compiler_runtime.c)(15);
 	let t0;
 	if ($[0] !== id) {
 		t0 = (state) => state.appActions.getMessageVisible(id, true);
@@ -84378,8 +84463,8 @@ var useMessageVisibility = (id, scope) => {
 		$[1] = t0;
 	} else t0 = $[1];
 	const visible = useStore(t0);
-	const setVisible = useStore(_temp11$5);
-	const clearVisible = useStore(_temp12$5);
+	const setVisible = useStore(_temp11$6);
+	const clearVisible = useStore(_temp12$6);
 	const isFirstRender = (0, import_react.useRef)(true);
 	const selectedLogFile = useCurrentLogFile();
 	let t1;
@@ -84409,69 +84494,32 @@ var useMessageVisibility = (id, scope) => {
 		$[8] = t2;
 	} else t2 = $[8];
 	(0, import_react.useEffect)(t1, t2);
-	const sampleHandle = useCurrentSampleHandle();
-	let t3;
-	if ($[9] !== clearVisible || $[10] !== id || $[11] !== scope) {
-		t3 = () => {
-			if (isFirstRender.current) return;
-			if (scope === "sample") {
-				log.debug("clear message (sample)", id);
-				clearVisible(id);
-			}
-		};
-		$[9] = clearVisible;
-		$[10] = id;
-		$[11] = scope;
-		$[12] = t3;
-	} else t3 = $[12];
-	const t4 = sampleHandle?.logFile;
-	const t5 = sampleHandle?.id;
-	const t6 = sampleHandle?.epoch;
-	let t7;
-	if ($[13] !== clearVisible || $[14] !== id || $[15] !== scope || $[16] !== t4 || $[17] !== t5 || $[18] !== t6) {
-		t7 = [
-			t4,
-			t5,
-			t6,
-			clearVisible,
-			id,
-			scope
-		];
-		$[13] = clearVisible;
-		$[14] = id;
-		$[15] = scope;
-		$[16] = t4;
-		$[17] = t5;
-		$[18] = t6;
-		$[19] = t7;
-	} else t7 = $[19];
-	(0, import_react.useEffect)(t3, t7);
 	log.debug("visibility", id, visible);
-	let t8;
-	if ($[20] !== id || $[21] !== setVisible) {
-		t8 = (visible_0) => {
+	let t3;
+	if ($[9] !== id || $[10] !== setVisible) {
+		t3 = (visible_0) => {
 			log.debug("set visiblity", id);
 			setVisible(id, visible_0);
 		};
-		$[20] = id;
-		$[21] = setVisible;
-		$[22] = t8;
-	} else t8 = $[22];
-	const set = t8;
-	let t9;
-	if ($[23] !== set || $[24] !== visible) {
-		t9 = [visible, set];
-		$[23] = set;
-		$[24] = visible;
-		$[25] = t9;
-	} else t9 = $[25];
-	return t9;
+		$[9] = id;
+		$[10] = setVisible;
+		$[11] = t3;
+	} else t3 = $[11];
+	const set = t3;
+	let t4;
+	if ($[12] !== set || $[13] !== visible) {
+		t4 = [visible, set];
+		$[12] = set;
+		$[13] = visible;
+		$[14] = t4;
+	} else t4 = $[14];
+	return t4;
 };
 var useLogsListing = () => {
 	const $ = (0, import_compiler_runtime.c)(4);
-	const gridStateByScope = useStore(_temp16$4);
+	const gridStateByScope = useStore(_temp16$5);
 	const patchGridState = useStore(_temp17$4);
-	const clearGridState = useStore(_temp18$4);
+	const clearGridState = useStore(_temp18$3);
 	let t0;
 	if ($[0] !== clearGridState || $[1] !== gridStateByScope || $[2] !== patchGridState) {
 		t0 = {
@@ -84486,14 +84534,14 @@ var useLogsListing = () => {
 	} else t0 = $[3];
 	return t0;
 };
-function _temp$91(state) {
+function _temp$92(state) {
 	const value = state.app.propertyBags[kScorePanelViewBag]?.[kScorePanelViewKey];
 	return isScoreView(value) ? value : void 0;
 }
-function _temp2$57(state_0) {
+function _temp2$59(state_0) {
 	return state_0.appActions.setPropertyValue;
 }
-function _temp3$42(state) {
+function _temp3$44(state) {
 	const value = state.app.propertyBags[kScorePanelSortBag]?.[kScorePanelSortKey];
 	return isScorePanelSortState(value) ? value : void 0;
 }
@@ -84503,28 +84551,28 @@ function _temp4$34(state_0) {
 function _temp5$18(state) {
 	return state.log.selectedScores;
 }
-function _temp6$11(state) {
+function _temp6$12(state) {
 	return state.log.filter;
 }
-function _temp7$10(state_0) {
+function _temp7$11(state_0) {
 	return state_0.logActions.setFilterError;
 }
-function _temp8$7(state_1) {
+function _temp8$8(state_1) {
 	return state_1.logActions.clearFilterError;
 }
-function _temp11$5(state_0) {
+function _temp11$6(state_0) {
 	return state_0.appActions.setMessageVisible;
 }
-function _temp12$5(state_1) {
+function _temp12$6(state_1) {
 	return state_1.appActions.clearMessageVisible;
 }
-function _temp16$4(state) {
+function _temp16$5(state) {
 	return state.logs.listing.gridStateByScope;
 }
 function _temp17$4(state_0) {
 	return state_0.logsActions.patchLogsGridState;
 }
-function _temp18$4(state_1) {
+function _temp18$3(state_1) {
 	return state_1.logsActions.clearLogsGridState;
 }
 // src/app/routing/url.ts
@@ -84808,7 +84856,7 @@ var FlowButton = () => {
 		t2 = {
 			queryKey: t0,
 			queryFn: t1,
-			select: _temp$90,
+			select: _temp$91,
 			staleTime: Infinity
 		};
 		$[6] = t0;
@@ -84817,7 +84865,7 @@ var FlowButton = () => {
 	} else t2 = $[8];
 	return useAsyncDataFromQuery(t2);
 };
-function _temp$90(flow) {
+function _temp$91(flow) {
 	return flow ?? void 0;
 }
 var ThemeToggle_module_default = {
@@ -85101,9 +85149,9 @@ var subscribe = (onChange) => {
 		$[0] = preference;
 		$[1] = t0;
 	} else t0 = $[1];
-	return (0, import_react.useSyncExternalStore)(subscribe, t0, _temp$89);
+	return (0, import_react.useSyncExternalStore)(subscribe, t0, _temp$90);
 };
-function _temp$89() {
+function _temp$90() {
 	return false;
 }
 // src/state/selectedLogDetails.ts
@@ -85781,11 +85829,11 @@ var ApplicationNavbar = (t0) => {
 	const { currentPath, fnNavigationUrl, backUrl, homeUrl, bordered, children, breadcrumbsEnabled, loading: t1, viewerOptionsError } = t0;
 	const loadingProp = t1 === void 0 ? false : t1;
 	const [optionsEl, setOptionsEl] = (0, import_react.useState)(null);
-	const themePreference = useUserSettings(_temp$88);
-	const setThemePreference = useUserSettings(_temp2$56);
+	const themePreference = useUserSettings(_temp$89);
+	const setThemePreference = useUserSettings(_temp2$58);
 	const isDark = useResolvedIsDark(themePreference);
 	const loading = useSelectedLogLoading() || loadingProp;
-	const isShowing = useStore(_temp3$41);
+	const isShowing = useStore(_temp3$43);
 	const setShowing = useStore(_temp4$33);
 	let t2;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
@@ -85875,13 +85923,13 @@ var ApplicationNavbar = (t0) => {
 	} else t8 = $[29];
 	return t8;
 };
-function _temp$88(s) {
+function _temp$89(s) {
 	return s.themePreference;
 }
-function _temp2$56(s_0) {
+function _temp2$58(s_0) {
 	return s_0.setThemePreference;
 }
-function _temp3$41(state) {
+function _temp3$43(state) {
 	return state.app.dialogs.options;
 }
 function _temp4$33(state_0) {
@@ -86070,7 +86118,7 @@ var ViewSegmentedControl = (t0) => {
 		t2 = {
 			queryKey: t0,
 			queryFn: t1,
-			select: _temp$87,
+			select: _temp$88,
 			staleTime: Infinity
 		};
 		$[6] = t0;
@@ -86079,7 +86127,7 @@ var ViewSegmentedControl = (t0) => {
 	} else t2 = $[8];
 	return useAsyncDataFromQuery(t2);
 };
-function _temp$87(evalSet) {
+function _temp$88(evalSet) {
 	return evalSet ?? void 0;
 }
 // src/app/log-list/fileLogItem.ts
@@ -86301,8 +86349,8 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 	const $ = (0, import_compiler_runtime.c)(37);
 	const mode = t0 === void 0 ? "logs" : t0;
 	const viewMode = t1 === void 0 ? "by-metric" : t1;
-	const columnVisibility = useStore(_temp$86);
-	const setColumnVisibility = useStore(_temp2$55);
+	const columnVisibility = useStore(_temp$87);
+	const setColumnVisibility = useStore(_temp2$57);
 	const logDir = useLogDir();
 	const scorerMap = useScoreSchema(logDir, scopeDir).data ?? kNoScorerMap;
 	let allCols;
@@ -86316,7 +86364,7 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				maxSize: 32,
 				enableResizing: false,
 				meta: { align: "center" },
-				accessorFn: _temp3$40,
+				accessorFn: _temp3$42,
 				cell: _temp4$32
 			},
 			{
@@ -86325,8 +86373,8 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				size: 250,
 				minSize: 150,
 				accessorFn: _temp5$17,
-				titleValue: _temp6$10,
-				cell: _temp7$9
+				titleValue: _temp6$11,
+				cell: _temp7$10
 			},
 			{
 				id: "model",
@@ -86334,9 +86382,9 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				size: 300,
 				minSize: 100,
 				maxSize: 400,
-				accessorFn: _temp8$6,
-				titleValue: _temp10$4,
-				cell: _temp11$4
+				accessorFn: _temp8$7,
+				titleValue: _temp10$5,
+				cell: _temp11$5
 			},
 			{
 				id: "score",
@@ -86345,9 +86393,9 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				minSize: 60,
 				maxSize: 120,
 				meta: { sortComparator: numberCompare$1 },
-				accessorFn: _temp12$4,
-				textValue: _temp13$4,
-				cell: _temp14$4
+				accessorFn: _temp12$5,
+				textValue: _temp13$5,
+				cell: _temp14$5
 			},
 			{
 				id: "status",
@@ -86355,8 +86403,8 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				size: 80,
 				minSize: 60,
 				maxSize: 100,
-				accessorFn: _temp15$4,
-				titleValue: _temp16$3,
+				accessorFn: _temp15$5,
+				titleValue: _temp16$4,
 				cell: _temp17$3
 			},
 			{
@@ -86366,7 +86414,7 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				minSize: 80,
 				maxSize: 140,
 				meta: { sortComparator: dateCompare$1 },
-				accessorFn: _temp18$3,
+				accessorFn: _temp18$2,
 				cell: _temp19$2
 			},
 			{
@@ -86706,13 +86754,13 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 	} else t8 = $[36];
 	return t8;
 };
-function _temp$86(state) {
+function _temp$87(state) {
 	return state.logs.listing.columnVisibility;
 }
-function _temp2$55(state_0) {
+function _temp2$57(state_0) {
 	return state_0.logsActions.setLogsColumnVisibility;
 }
-function _temp3$40(row) {
+function _temp3$42(row) {
 	return row.type;
 }
 function _temp4$32(t0) {
@@ -86728,11 +86776,11 @@ function _temp5$17(row_1) {
 	if (row_1.type === "file") return row_1.task || parseLogFileName(row_1.name).name;
 	return row_1.name;
 }
-function _temp6$10(row_2) {
+function _temp6$11(row_2) {
 	if (row_2.type === "file") return row_2.task || parseLogFileName(row_2.name).name;
 	return row_2.name;
 }
-function _temp7$9(t0) {
+function _temp7$10(t0) {
 	const { row: row_3 } = t0;
 	const item = row_3.original;
 	let value = item.name;
@@ -86748,20 +86796,20 @@ function _temp7$9(t0) {
 		})
 	});
 }
-function _temp8$6(row_4) {
+function _temp8$7(row_4) {
 	return primaryModelValue(row_4);
 }
-function _temp9$5(t0) {
+function _temp9$6(t0) {
 	const [role, model] = t0;
 	return `${role}: ${model}`;
 }
-function _temp10$4(row_5) {
+function _temp10$5(row_5) {
 	const roles = displayModelRoles(row_5);
-	if (roles.length > 0) return roles.map(_temp9$5).join("\n");
+	if (roles.length > 0) return roles.map(_temp9$6).join("\n");
 	const model_0 = row_5.model;
 	return model_0 && model_0 !== "none/none" ? model_0 : void 0;
 }
-function _temp11$4(t0) {
+function _temp11$5(t0) {
 	const { row: row_6 } = t0;
 	const item_0 = row_6.original;
 	if (item_0.model && item_0.model !== "none/none") return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
@@ -86786,13 +86834,13 @@ function _temp11$4(t0) {
 	}
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyCell$1, {});
 }
-function _temp12$4(row_7) {
+function _temp12$5(row_7) {
 	return row_7.score;
 }
-function _temp13$4(row_8) {
+function _temp13$5(row_8) {
 	return row_8.score === void 0 ? null : formatPrettyDecimal(row_8.score);
 }
-function _temp14$4(t0) {
+function _temp14$5(t0) {
 	const { row: row_9 } = t0;
 	const item_1 = row_9.original;
 	if (item_1.score === void 0) return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyCell$1, {});
@@ -86801,10 +86849,10 @@ function _temp14$4(t0) {
 		children: formatPrettyDecimal(item_1.score)
 	});
 }
-function _temp15$4(row_10) {
+function _temp15$5(row_10) {
 	return row_10.status;
 }
-function _temp16$3(row_11) {
+function _temp16$4(row_11) {
 	if (row_11.status === "error" && row_11.errorMessage) return row_11.errorMessage;
 	return row_11.status || void 0;
 }
@@ -86823,7 +86871,7 @@ function _temp17$3(t0) {
 		})
 	});
 }
-function _temp18$3(row_13) {
+function _temp18$2(row_13) {
 	return completedAtValue(row_13);
 }
 function _temp19$2(t0) {
@@ -87552,7 +87600,7 @@ var defaultCompare = (a, b) => {
 }
 // src/app/log-list/grid/LogListGrid.tsx
 var LogListGrid = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(108);
+	const $ = (0, import_compiler_runtime.c)(109);
 	const { rows, totalRowCount, sorting, columnFilters, filter, orderBy, currentPath, scopeKey, mode: t1, busy, listing } = t0;
 	const mode = t1 === void 0 ? "logs" : t1;
 	const { gridStateByScope, patchGridState } = useLogsListing();
@@ -87636,11 +87684,11 @@ var LogListGrid = (t0) => {
 		$[18] = t8;
 	} else t8 = $[18];
 	const persistSelectedId = t8;
-	const openBandMatchIdRef = (0, import_react.useRef)(void 0);
+	const [matchDisarmed, setMatchDisarmed] = (0, import_react.useState)(false);
 	let t9;
 	if ($[19] !== persistSelectedId) {
 		t9 = (row_0) => {
-			openBandMatchIdRef.current = void 0;
+			setMatchDisarmed(true);
 			persistSelectedId(row_0.id);
 		};
 		$[19] = persistSelectedId;
@@ -87667,7 +87715,7 @@ var LogListGrid = (t0) => {
 	const searchColumns = t10;
 	let t11;
 	if ($[26] !== searchColumns) {
-		t11 = searchColumns.map(_temp$85);
+		t11 = searchColumns.map(_temp$86);
 		$[26] = searchColumns;
 		$[27] = t11;
 	} else t11 = $[27];
@@ -87679,7 +87727,7 @@ var LogListGrid = (t0) => {
 		$[29] = t12;
 	} else t12 = $[29];
 	const rowText = t12;
-	const getRowId = _temp2$54;
+	const getRowId = _temp2$56;
 	let t13;
 	if ($[30] !== accessorsKey || $[31] !== filter || $[32] !== findTerm || $[33] !== getComparator || $[34] !== getFilterType || $[35] !== getValue || $[36] !== listing || $[37] !== orderBy || $[38] !== rowText || $[39] !== searchKey || $[40] !== showFind) {
 		t13 = {
@@ -87713,7 +87761,7 @@ var LogListGrid = (t0) => {
 	const { reset: resetMatches } = fileMatches;
 	let t14;
 	if ($[42] !== rows || $[43] !== searchColumns || $[44] !== showFind) {
-		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$39), searchColumns, _temp4$31) : void 0;
+		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$41), searchColumns, _temp4$31) : void 0;
 		$[42] = rows;
 		$[43] = searchColumns;
 		$[44] = showFind;
@@ -87784,90 +87832,92 @@ var LogListGrid = (t0) => {
 	const activeMatchIndex = Math.min(currentMatchIndex, Math.max(matchIds.length - 1, 0));
 	const activeMatchId = matchIds.length > 0 ? matchIds[activeMatchIndex] : void 0;
 	let t18;
-	if ($[61] !== persistSelectedId || $[62] !== resetMatches) {
-		t18 = () => {
-			const id_0 = openBandMatchIdRef.current;
-			if (id_0 !== void 0) persistSelectedId(id_0);
-			openBandMatchIdRef.current = void 0;
+	if ($[61] !== activeMatchId || $[62] !== showFind) {
+		t18 = {
+			showFind,
+			activeMatchId
+		};
+		$[61] = activeMatchId;
+		$[62] = showFind;
+		$[63] = t18;
+	} else t18 = $[63];
+	const [armedFor, setArmedFor] = (0, import_react.useState)(t18);
+	if (armedFor.showFind !== showFind || armedFor.activeMatchId !== activeMatchId) {
+		setArmedFor({
+			showFind,
+			activeMatchId
+		});
+		setMatchDisarmed(false);
+	}
+	const armedMatchId = showFind && !matchDisarmed ? activeMatchId : void 0;
+	let t19;
+	if ($[64] !== armedMatchId || $[65] !== persistSelectedId || $[66] !== resetMatches) {
+		t19 = () => {
+			if (armedMatchId !== void 0) persistSelectedId(armedMatchId);
 			setShowFind(false);
 			setFindTerm("");
 			resetMatches();
 			setCurrentMatchIndex(0);
 		};
-		$[61] = persistSelectedId;
-		$[62] = resetMatches;
-		$[63] = t18;
-	} else t18 = $[63];
-	const closeFind = t18;
-	let t19;
+		$[64] = armedMatchId;
+		$[65] = persistSelectedId;
+		$[66] = resetMatches;
+		$[67] = t19;
+	} else t19 = $[67];
+	const closeFind = t19;
 	let t20;
-	if ($[64] !== activeMatchId || $[65] !== showFind) {
-		t19 = () => {
-			openBandMatchIdRef.current = showFind ? activeMatchId : void 0;
+	if ($[68] !== armedMatchId || $[69] !== persistSelectedId) {
+		t20 = () => {
+			if (armedMatchId !== void 0) persistSelectedId(armedMatchId);
 		};
-		t20 = [showFind, activeMatchId];
-		$[64] = activeMatchId;
-		$[65] = showFind;
-		$[66] = t19;
-		$[67] = t20;
-	} else {
-		t19 = $[66];
-		t20 = $[67];
-	}
-	(0, import_react.useEffect)(t19, t20);
+		$[68] = armedMatchId;
+		$[69] = persistSelectedId;
+		$[70] = t20;
+	} else t20 = $[70];
+	useUnmount(t20);
 	let t21;
-	if ($[68] !== persistSelectedId) {
-		t21 = () => {
-			const id_1 = openBandMatchIdRef.current;
-			if (id_1 !== void 0) persistSelectedId(id_1);
-		};
-		$[68] = persistSelectedId;
-		$[69] = t21;
-	} else t21 = $[69];
-	useUnmount(t21);
-	let t22;
-	if ($[70] !== activeMatchIndex || $[71] !== closeFind || $[72] !== goToMatch) {
-		t22 = (e) => {
+	if ($[71] !== activeMatchIndex || $[72] !== closeFind || $[73] !== goToMatch) {
+		t21 = (e) => {
 			if (e.key === "Escape") closeFind();
 			else if (e.key === "Enter") {
 				e.preventDefault();
 				goToMatch(activeMatchIndex + (e.shiftKey ? -1 : 1));
 			}
 		};
-		$[70] = activeMatchIndex;
-		$[71] = closeFind;
-		$[72] = goToMatch;
-		$[73] = t22;
-	} else t22 = $[73];
-	const handleFindInputKeyDown = t22;
-	let t23;
-	if ($[74] === Symbol.for("react.memo_cache_sentinel")) {
-		t23 = () => {
+		$[71] = activeMatchIndex;
+		$[72] = closeFind;
+		$[73] = goToMatch;
+		$[74] = t21;
+	} else t21 = $[74];
+	const handleFindInputKeyDown = t21;
+	let t22;
+	if ($[75] === Symbol.for("react.memo_cache_sentinel")) {
+		t22 = () => {
 			setShowFind(true);
 			setTimeout(() => findInputRef.current?.focus(), 100);
 		};
-		$[74] = t23;
-	} else t23 = $[74];
-	const openFind = t23;
-	let t24;
-	if ($[75] !== closeFind || $[76] !== showFind) {
-		t24 = {
+		$[75] = t22;
+	} else t22 = $[75];
+	const openFind = t22;
+	let t23;
+	if ($[76] !== closeFind || $[77] !== showFind) {
+		t23 = {
 			onClose: closeFind,
 			isOpen: showFind
 		};
-		$[75] = closeFind;
-		$[76] = showFind;
-		$[77] = t24;
-	} else t24 = $[77];
-	useFindBandShortcut(openFind, t24);
+		$[76] = closeFind;
+		$[77] = showFind;
+		$[78] = t23;
+	} else t23 = $[78];
+	useFindBandShortcut(openFind, t23);
+	let t24;
+	if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
+		t24 = clsx(gridCells_module_default$1.gridWrapper);
+		$[79] = t24;
+	} else t24 = $[79];
 	let t25;
-	if ($[78] === Symbol.for("react.memo_cache_sentinel")) {
-		t25 = clsx(gridCells_module_default$1.gridWrapper);
-		$[78] = t25;
-	} else t25 = $[78];
-	let t26;
-	if ($[79] !== activeMatchIndex || $[80] !== closeFind || $[81] !== fileMatches.settled || $[82] !== findTerm || $[83] !== goToMatch || $[84] !== handleFindInputKeyDown || $[85] !== matchIds.length || $[86] !== showFind) {
-		t26 = showFind && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBandUI, {
+	if ($[80] !== activeMatchIndex || $[81] !== closeFind || $[82] !== fileMatches.settled || $[83] !== findTerm || $[84] !== goToMatch || $[85] !== handleFindInputKeyDown || $[86] !== matchIds.length || $[87] !== showFind) {
+		t25 = showFind && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBandUI, {
 			inputRef: findInputRef,
 			value: findTerm,
 			onChange: handleFindTermChange,
@@ -87880,27 +87930,27 @@ var LogListGrid = (t0) => {
 			matchCount: findTerm ? matchIds.length : void 0,
 			matchIndex: findTerm ? activeMatchIndex : void 0
 		});
-		$[79] = activeMatchIndex;
-		$[80] = closeFind;
-		$[81] = fileMatches.settled;
-		$[82] = findTerm;
-		$[83] = goToMatch;
-		$[84] = handleFindInputKeyDown;
-		$[85] = matchIds.length;
-		$[86] = showFind;
-		$[87] = t26;
-	} else t26 = $[87];
-	let t27;
-	if ($[88] === Symbol.for("react.memo_cache_sentinel")) {
-		t27 = clsx(gridCells_module_default$1.gridContainer);
-		$[88] = t27;
-	} else t27 = $[88];
-	const t28 = activeMatchId ?? persistedSelectedId;
-	const t29 = totalRowCount === 0 && busy;
-	let t30;
-	if ($[89] !== columnFilters || $[90] !== columnOrder || $[91] !== columnSizing || $[92] !== columns || $[93] !== handleColumnFilterChange || $[94] !== handleColumnOrderChange || $[95] !== handleColumnSizingChange || $[96] !== handleRowActivate || $[97] !== handleSelectedRowChange || $[98] !== handleSortingChange || $[99] !== rows || $[100] !== sorting || $[101] !== t28 || $[102] !== t29 || $[103] !== visibility) {
-		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: t27,
+		$[80] = activeMatchIndex;
+		$[81] = closeFind;
+		$[82] = fileMatches.settled;
+		$[83] = findTerm;
+		$[84] = goToMatch;
+		$[85] = handleFindInputKeyDown;
+		$[86] = matchIds.length;
+		$[87] = showFind;
+		$[88] = t25;
+	} else t25 = $[88];
+	let t26;
+	if ($[89] === Symbol.for("react.memo_cache_sentinel")) {
+		t26 = clsx(gridCells_module_default$1.gridContainer);
+		$[89] = t26;
+	} else t26 = $[89];
+	const t27 = activeMatchId ?? persistedSelectedId;
+	const t28 = totalRowCount === 0 && busy;
+	let t29;
+	if ($[90] !== columnFilters || $[91] !== columnOrder || $[92] !== columnSizing || $[93] !== columns || $[94] !== handleColumnFilterChange || $[95] !== handleColumnOrderChange || $[96] !== handleColumnSizingChange || $[97] !== handleRowActivate || $[98] !== handleSelectedRowChange || $[99] !== handleSortingChange || $[100] !== rows || $[101] !== sorting || $[102] !== t27 || $[103] !== t28 || $[104] !== visibility) {
+		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t26,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(DataGrid, {
 				data: rows,
 				columns,
@@ -87913,52 +87963,52 @@ var LogListGrid = (t0) => {
 				onColumnSizingChange: handleColumnSizingChange,
 				columnOrder,
 				onColumnOrderChange: handleColumnOrderChange,
-				getRowId: _temp6$9,
-				selectedRowId: t28,
+				getRowId: _temp6$10,
+				selectedRowId: t27,
 				onSelectedRowChange: handleSelectedRowChange,
 				onRowActivate: handleRowActivate,
-				getRowHref: _temp7$8,
+				getRowHref: _temp7$9,
 				autoFocus: true,
 				ariaLabel: "Evaluation logs",
-				loading: t29
+				loading: t28
 			})
 		});
-		$[89] = columnFilters;
-		$[90] = columnOrder;
-		$[91] = columnSizing;
-		$[92] = columns;
-		$[93] = handleColumnFilterChange;
-		$[94] = handleColumnOrderChange;
-		$[95] = handleColumnSizingChange;
-		$[96] = handleRowActivate;
-		$[97] = handleSelectedRowChange;
-		$[98] = handleSortingChange;
-		$[99] = rows;
-		$[100] = sorting;
-		$[101] = t28;
-		$[102] = t29;
-		$[103] = visibility;
-		$[104] = t30;
-	} else t30 = $[104];
-	let t31;
-	if ($[105] !== t26 || $[106] !== t30) {
-		t31 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t25,
-			children: [t26, t30]
+		$[90] = columnFilters;
+		$[91] = columnOrder;
+		$[92] = columnSizing;
+		$[93] = columns;
+		$[94] = handleColumnFilterChange;
+		$[95] = handleColumnOrderChange;
+		$[96] = handleColumnSizingChange;
+		$[97] = handleRowActivate;
+		$[98] = handleSelectedRowChange;
+		$[99] = handleSortingChange;
+		$[100] = rows;
+		$[101] = sorting;
+		$[102] = t27;
+		$[103] = t28;
+		$[104] = visibility;
+		$[105] = t29;
+	} else t29 = $[105];
+	let t30;
+	if ($[106] !== t25 || $[107] !== t29) {
+		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t24,
+			children: [t25, t29]
 		});
-		$[105] = t26;
-		$[106] = t30;
-		$[107] = t31;
-	} else t31 = $[107];
-	return t31;
+		$[106] = t25;
+		$[107] = t29;
+		$[108] = t30;
+	} else t30 = $[108];
+	return t30;
 };
-function _temp$85(col_0) {
+function _temp$86(col_0) {
 	return col_0.id ?? "";
 }
-function _temp2$54(row_2) {
+function _temp2$56(row_2) {
 	return row_2.id;
 }
-function _temp3$39(row_3) {
+function _temp3$41(row_3) {
 	return row_3.type !== "file";
 }
 function _temp4$31(row_4) {
@@ -87967,10 +88017,10 @@ function _temp4$31(row_4) {
 function _temp5$16(row_6) {
 	return row_6.id;
 }
-function _temp6$9(row_7) {
+function _temp6$10(row_7) {
 	return row_7.id;
 }
-function _temp7$8(row_8) {
+function _temp7$9(row_8) {
 	return toFullUrlMaybe(row_8.url);
 }
 // src/app/log-list/grid/logListRow.ts
@@ -88078,7 +88128,7 @@ var kNoRows = [];
 	const $ = (0, import_compiler_runtime.c)(45);
 	const { overlayItems, scopeKey, getValue, getComparator, getFilterType, accessorsKey, listing } = t0;
 	const { gridStateByScope } = useLogsListing();
-	const overlayData = useKeyedMemo(overlayItems, _temp$84, _temp2$53, _temp3$38);
+	const overlayData = useKeyedMemo(overlayItems, _temp$85, _temp2$55, _temp3$40);
 	let t1;
 	if ($[0] !== overlayData) {
 		const folders = [];
@@ -88217,10 +88267,10 @@ var kNoRows = [];
 	} else t12 = $[44];
 	return t12;
 };
-function _temp$84(item) {
+function _temp$85(item) {
 	return item.id;
 }
-function _temp2$53(item_0) {
+function _temp2$55(item_0) {
 	return [
 		item_0.id,
 		item_0.type,
@@ -88231,7 +88281,7 @@ function _temp2$53(item_0) {
 		item_0.type === "pending-task" ? item_0.model : void 0
 	];
 }
-function _temp3$38(item_1) {
+function _temp3$40(item_1) {
 	return buildLogListRow(item_1);
 }
 var LogListFooter_module_default = {
@@ -88391,8 +88441,8 @@ var LogsPanel = (t0) => {
 	const mode = t1 === void 0 ? "logs" : t1;
 	const [showColumnSelector, setShowColumnSelector] = (0, import_react.useState)(false);
 	const [columnButtonEl, setColumnButtonEl] = (0, import_react.useState)(null);
-	const showRetriedLogs = useUserSettings(_temp$83);
-	const setShowRetriedLogs = useUserSettings(_temp2$52);
+	const showRetriedLogs = useUserSettings(_temp$84);
+	const setShowRetriedLogs = useUserSettings(_temp2$54);
 	const logDir = useLogDir();
 	const { gridStateByScope, patchGridState } = useLogsListing();
 	const { logPath } = useLogRouteParams();
@@ -88566,7 +88616,7 @@ var LogsPanel = (t0) => {
 	const totalRowCount = (overview?.fileCount ?? 0) + logItems.length;
 	const listBusy = busy || listData.pending || overviewQuery.loading;
 	const error = sync.error ?? overviewQuery.error ?? listData.error;
-	const currentColumnVisibility = useStore(_temp3$37);
+	const currentColumnVisibility = useStore(_temp3$39);
 	let t18;
 	if ($[50] !== listData.columnFilters) {
 		t18 = Object.keys(listData.columnFilters ?? {});
@@ -88851,13 +88901,13 @@ var appendPendingItems = (evalSet, tasksWithLogFiles, items) => {
 	items.push(...pendingTasks);
 	return items;
 };
-function _temp$83(state) {
+function _temp$84(state) {
 	return state.showRetriedLogs;
 }
-function _temp2$52(state_0) {
+function _temp2$54(state_0) {
 	return state_0.setShowRetriedLogs;
 }
-function _temp3$37(state_1) {
+function _temp3$39(state_1) {
 	return state_1.logs.listing.columnVisibility;
 }
 function _temp4$30(item_0) {
@@ -89545,12 +89595,17 @@ var isInactive$1 = (status) => status !== "reported";
 			else standing.set(key, [node]);
 		}
 	}
-	const checks = nodes.filter((n) => !replaced.has(n));
+	const recorded = nodes.filter((n) => !replaced.has(n));
+	const outcome = outcomeOf(recorded);
+	const unjudged = outcome ? void 0 : recorded.find((n) => n.event.path === "" && n.event.status === "unjudged");
+	const checks = unjudged ? recorded.filter((n) => !(n.event.path === "" && n.event.status === "cancelled")) : recorded;
 	const tree = buildTree$1(checks);
-	const outcome = outcomeOf(checks);
+	const root = checks.find((n) => n.event.path === "" && n.event.status !== "superseded");
+	const bypassedRoot = checks.find((n) => n.event.path === "" && n.event.status === "bypassed");
 	const acted = !!outcome && outcome.event.action !== "proceed";
 	const credit = acted ? creditDecision(tree, outcome) : void 0;
 	const effective = credit?.node;
+	const timed = (outcome?.event.path === "" ? outcome : void 0) ?? bypassedRoot ?? unjudged ?? root;
 	const single = checks.length === 1 ? checks[0] : void 0;
 	const observations = checks.filter((n) => reported(n, "observation") && n.event.suspicion != null);
 	const scores = acted ? [] : single?.event.suspicion != null ? [formatSuspicion(single.event.suspicion)].filter(Boolean) : observations.flatMap((n) => {
@@ -89571,26 +89626,35 @@ var isInactive$1 = (status) => status !== "reported";
 			guides: guidesFor(entry),
 			tookEffect: entry.node === effective
 		})),
-		verdict: outcome ? outcome.event.action ?? "proceed" : quietVerdict(checks),
+		verdict: outcome ? outcome.event.action ?? "proceed" : unjudged ? "unjudged" : quietVerdict(checks),
 		outcome,
 		returned: !!outcome,
 		decider: effective ?? outcome,
 		effective,
-		reason: credit ? credit.reason : explanationOf(single),
+		reason: credit ? credit.reason : unjudged?.event.reason ?? explanationOf(single),
 		error: single?.event.error || void 0,
-		reasonReferences: credit ? credit.reasonSource?.event.references ?? [] : single && explanationOf(single) ? single.event.references : [],
+		reasonReferences: credit ? credit.reasonSource?.event.references ?? [] : !unjudged && single && explanationOf(single) ? single.event.references : [],
 		scores,
 		audit: nodes.some((n) => n.event.audit),
 		failed: checks.filter((n) => n.event.status === "error").length,
-		modelCalls
+		modelCalls,
+		workingTime: timed?.event.working_time ?? void 0,
+		started: timed?.event.timestamp,
+		completed: timed?.event.completed ?? void 0,
+		remote: root?.event.remote ?? checks.find((n) => n.event.remote)?.event.remote ?? void 0
 	};
 }
 /**
 * The step of one event shown without the rest of its step (e.g. in the
-* chunked transcript), whose verdict is the event's own result.
+* chunked transcript), whose verdict and time are the event's own.
 */ function buildLoneSentinelStep(node) {
-	const step = buildSentinelStep([node]);
 	const event = node.event;
+	const step = {
+		...buildSentinelStep([node]),
+		workingTime: event.working_time ?? void 0,
+		started: event.timestamp,
+		completed: event.completed ?? void 0
+	};
 	if (!reported(node, "decision") || step.outcome) return step;
 	const verdict = event.action ?? "proceed";
 	const acted = verdict !== "proceed";
@@ -90034,6 +90098,14 @@ var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event")
 		sentinelScrollRedirects
 	};
 }
+var sentinelStageLabels = {
+	model_input: "model input",
+	model_output: "model output",
+	tool_call: "before call",
+	tool_result: "after call"
+};
+var kUnjudgedReasons = { cancelled: "cancelled before judging finished" };
+/** Why a step wasn't judged, phrased for a reader; a reason this viewer doesn't know reads as recorded. */ var unjudgedReasonText = (reason) => kUnjudgedReasons[reason] ?? reason;
 /** The instance path, or the factory's registry name at the root. */ var instanceLabel = (event) => event.path || event.factory;
 var formatSuspicion = (suspicion) => {
 	if (typeof suspicion === "number") return formatScore(suspicion);
@@ -90105,6 +90177,21 @@ var fmtClock = (iso, showDate = false) => {
 	} catch {
 		return iso;
 	}
+};
+/** A duration to a tenth of a second under a minute ("0.4s", "12.3s", "3s"),
+*  `fmtCompactDuration` from there; undefined for no value, so a missing
+*  time renders nothing rather than "0s". */ var fmtShortDuration = (s) => {
+	if (s == null || !Number.isFinite(s)) return void 0;
+	const tenths = Math.round(s * 10);
+	if (tenths < 1) return "<0.1s";
+	if (tenths < 600) return `${tenths % 10 ? (tenths / 10).toFixed(1) : tenths / 10}s`;
+	return fmtCompactDuration(s);
+};
+/** A local date and time to the millisecond, for tooltips on short durations. */ var fmtInstant = (iso) => {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	const ms = String(d.getMilliseconds()).padStart(3, "0");
+	return `${d.toLocaleDateString()} ${d.toLocaleTimeString(void 0, { hour12: false })}.${ms}`;
 };
 // ../../packages/inspect-components/src/usage/tokenTotals.ts
 var inputAll = (usage) => (usage.input_tokens ?? 0) + (usage.input_tokens_cache_read ?? 0) + (usage.input_tokens_cache_write ?? 0);
@@ -91813,7 +91900,7 @@ var Grid = (t0) => {
 	const { rows } = t0;
 	let t1;
 	if ($[0] !== rows) {
-		t1 = rows.slice(0, 4).map(_temp$82);
+		t1 = rows.slice(0, 4).map(_temp$83);
 		$[0] = rows;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -92208,7 +92295,7 @@ var BurstBody = (t0) => {
 			$[20] = t10;
 		} else t10 = $[20];
 		members = row.spans.filter(t10);
-		const firstUuid = members.find(_temp2$51)?.uuid;
+		const firstUuid = members.find(_temp2$53)?.uuid;
 		T0 = Card;
 		let t11;
 		if ($[21] !== burst.label) {
@@ -92374,7 +92461,7 @@ var ContextPointBody = (t0) => {
 		const rows = [];
 		const collapsed = parallel !== void 0 && !turnsMode;
 		const first = parallel?.[0];
-		const values = parallel?.map(_temp3$36) ?? [];
+		const values = parallel?.map(_temp3$38) ?? [];
 		if (point.delta !== void 0) {
 			let t2;
 			if ($[7] !== point.delta) {
@@ -92908,7 +92995,7 @@ var CurveBody = (t0) => {
 	const t2 = band === "tokens" ? "Token burn" : "Context size";
 	let t3;
 	if ($[13] !== values) {
-		t3 = values.map(_temp6$8);
+		t3 = values.map(_temp6$9);
 		$[13] = values;
 		$[14] = t3;
 	} else t3 = $[14];
@@ -93100,7 +93187,7 @@ var CurveBody = (t0) => {
 	} else t3 = $[43];
 	return t3;
 };
-function _temp$82(row) {
+function _temp$83(row) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ActivityTooltip_module_default.key,
 		children: row.key
@@ -93109,10 +93196,10 @@ function _temp$82(row) {
 		children: row.value
 	})] }, row.key);
 }
-function _temp2$51(m) {
+function _temp2$53(m) {
 	return m.uuid !== void 0;
 }
-function _temp3$36(p) {
+function _temp3$38(p) {
 	return p.value;
 }
 function _temp4$29(m) {
@@ -93137,7 +93224,7 @@ function _temp5$14(member, i) {
 		]
 	}, i);
 }
-function _temp6$8(t0) {
+function _temp6$9(t0) {
 	const { row, value, aggregate } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ActivityTooltip_module_default.listRow,
@@ -93217,9 +93304,9 @@ var kTooltipFlipPx = 280;
 var kTooltipGraceMs = 300;
 var kTooltipCorridorMarginPx = 24;
 var kContextPointSnapPx = 6;
-var plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+var plural$1 = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 /** A collapsed range's call counts with the unit spelled out — the card
-*  answers "one tool call or one tool type?" (design owner, 2026-09-16). */ var callCountsLabel = (model, tool, failed) => `${plural(model, "model call")} · ${plural(tool, "tool call")}` + (failed > 0 ? ` (${failed} failed)` : "");
+*  answers "one tool call or one tool type?" (design owner, 2026-09-16). */ var callCountsLabel = (model, tool, failed) => `${plural$1(model, "model call")} · ${plural$1(tool, "tool call")}` + (failed > 0 ? ` (${failed} failed)` : "");
 var kNoIds = [];
 var truncateLabel = (text, max) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
 /** Rows past the cap fold into one grey summary row until expanded. The
@@ -94058,7 +94145,7 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 			const failed = turn.tools.filter((t) => t.failed).length;
 			const ghostOnly = count === 0;
 			const label = [
-				...count > 0 ? [plural(count, "tool call")] : [],
+				...count > 0 ? [plural$1(count, "tool call")] : [],
 				...failed > 0 ? [`${failed} failed`] : [],
 				...turn.rejected > 0 ? [`${turn.rejected} rejected`] : [],
 				...ghostOnly ? ["no tool run"] : []
@@ -94965,8 +95052,8 @@ var ModelTokenTable = (t0) => {
 								(() => {
 									const cfg = model_configs?.[modelId];
 									const args = model_args?.[modelId];
-									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$81) : [];
-									const argEntries = args ? Object.entries(args).filter(_temp2$50) : [];
+									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$82) : [];
+									const argEntries = args ? Object.entries(args).filter(_temp2$52) : [];
 									if (cfgEntries.length === 0 && argEntries.length === 0) return null;
 									const renderSection = _temp4$28;
 									return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -95080,15 +95167,15 @@ var ModelTokenTable = (t0) => {
 	} else t11 = $[37];
 	return t11;
 };
-function _temp$81(t0) {
+function _temp$82(t0) {
 	const [, v] = t0;
 	return v != null;
 }
-function _temp2$50(t0) {
+function _temp2$52(t0) {
 	const [, v_0] = t0;
 	return v_0 != null;
 }
-function _temp3$35(t0) {
+function _temp3$37(t0) {
 	const [k_0, v_1] = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("dt", {
 		className: ModelTokenTable_module_default.configKey,
@@ -95104,7 +95191,7 @@ function _temp4$28(label, entries) {
 		children: label
 	}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("dl", {
 		className: ModelTokenTable_module_default.configTable,
-		children: entries.map(_temp3$35)
+		children: entries.map(_temp3$37)
 	})] });
 }
 var ModelUsagePanel_module_default = {
@@ -95256,7 +95343,7 @@ var ModelUsagePanel = (t0) => {
 	let t7;
 	if ($[0] !== className || $[1] !== timing || $[2] !== usage) {
 		const categories = buildCategories(usage);
-		const composeTotal = categories.reduce(_temp$80, 0);
+		const composeTotal = categories.reduce(_temp$81, 0);
 		const total = usage.total_tokens || composeTotal;
 		const inputAll = (usage.input_tokens ?? 0) + (usage.input_tokens_cache_read ?? 0) + (usage.input_tokens_cache_write ?? 0);
 		const denom = inputAll + (visibleOutputTokens(usage) + (usage.reasoning_tokens ?? 0)) || total || 1;
@@ -95333,7 +95420,7 @@ var ModelUsagePanel = (t0) => {
 			}, c_0.key))
 		});
 		t1 = ModelUsagePanel_module_default.breakdown;
-		t2 = categories.map(_temp2$49);
+		t2 = categories.map(_temp2$51);
 		$[0] = className;
 		$[1] = timing;
 		$[2] = usage;
@@ -95444,10 +95531,10 @@ var ModelUsagePanel = (t0) => {
 	} else t11 = $[40];
 	return t11;
 };
-function _temp$80(a, c) {
+function _temp$81(a, c) {
 	return a + c.value;
 }
-function _temp2$49(c_1) {
+function _temp2$51(c_1) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
 		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: clsx(ModelUsagePanel_module_default.swatch, c_1.swatchClass) }),
 		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: formatNumber(c_1.value) }),
@@ -96108,7 +96195,7 @@ var ProvenanceGrid = (t0) => {
 	} else t4 = $[3];
 	let t5;
 	if ($[4] !== changes) {
-		t5 = changes.map(_temp$79);
+		t5 = changes.map(_temp$80);
 		$[4] = changes;
 		$[5] = t5;
 	} else t5 = $[5];
@@ -96155,7 +96242,7 @@ var ProvenanceGrid = (t0) => {
 	} else t9 = $[17];
 	return t9;
 };
-function _temp$79(change) {
+function _temp$80(change) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		change.name,
 		" ",
@@ -96316,7 +96403,7 @@ var ConnectionLogModal = (t0) => {
 			$[3] = retunes;
 			$[4] = t2;
 		} else t2 = $[4];
-		t1 = [...events.map(_temp$78), ...t2.map(_temp2$48)].sort(_temp3$34);
+		t1 = [...events.map(_temp$79), ...t2.map(_temp2$50)].sort(_temp3$36);
 		$[0] = events;
 		$[1] = retunes;
 		$[2] = t1;
@@ -96455,21 +96542,21 @@ var ConnectionLogModal = (t0) => {
 	} else t12 = $[35];
 	return t12;
 };
-function _temp$78(event) {
+function _temp$79(event) {
 	return {
 		kind: "controller",
 		time: event.timestamp,
 		event
 	};
 }
-function _temp2$48(retune) {
+function _temp2$50(retune) {
 	return {
 		kind: "config",
 		time: retune.timestamp,
 		retune
 	};
 }
-function _temp3$34(a, b) {
+function _temp3$36(a, b) {
 	return a.time - b.time || (a.kind === b.kind ? 0 : a.kind === "config" ? -1 : 1);
 }
 function _temp4$27(role, i) {
@@ -96608,7 +96695,7 @@ var ConnectionsView_module_default = {
 	if ($[0] !== lanes || $[1] !== onShowLog || $[2] !== onViewTimeline || $[3] !== retunes_by_model || $[4] !== role_aliases || $[5] !== timeWindow || $[6] !== timelineHref) {
 		t2 = Symbol.for("react.early_return_sentinel");
 		bb0: {
-			const entries = Object.entries(lanes).sort(_temp$77);
+			const entries = Object.entries(lanes).sort(_temp$78);
 			if (entries.length === 0) {
 				t2 = null;
 				break bb0;
@@ -96668,7 +96755,7 @@ var ConnectionsView_module_default = {
 									children: model_0
 								}), roles.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 									className: ConnectionsView_module_default.roles,
-									children: [roles.length > 1 ? "shared by" : "used by", roles.map(_temp2$47)]
+									children: [roles.length > 1 ? "shared by" : "used by", roles.map(_temp2$49)]
 								})]
 							}),
 							/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -96825,7 +96912,7 @@ var kBaselineY = 60;
 					y1: y(seg.value),
 					y2: y(seg.value)
 				}, `cap-${i}`)),
-				data.events.filter(_temp3$33).map((e_1, i_0) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("line", {
+				data.events.filter(_temp3$35).map((e_1, i_0) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("line", {
 					className: ConnectionsView_module_default.rateLimitLine,
 					x1: x(e_1.timestamp),
 					x2: x(e_1.timestamp),
@@ -96946,18 +97033,18 @@ var kBaselineY = 60;
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$77(t0, t1) {
+function _temp$78(t0, t1) {
 	const [a] = t0;
 	const [b] = t1;
 	return a < b ? -1 : a > b ? 1 : 0;
 }
-function _temp2$47(role) {
+function _temp2$49(role) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ConnectionsView_module_default.roleChip,
 		children: role
 	}, role);
 }
-function _temp3$33(e_0) {
+function _temp3$35(e_0) {
 	return e_0.reason === "rate_limit";
 }
 var UsagePanel_module_default = {
@@ -97150,7 +97237,7 @@ var UsagePanel = (t0) => {
 	const costItem = t16;
 	let t17;
 	if ($[50] !== costItem || $[51] !== hasUsageData || $[52] !== isConnections || $[53] !== meta) {
-		t17 = hasUsageData || isConnections ? [...costItem, ...meta?.filter(_temp$76) ?? []] : [];
+		t17 = hasUsageData || isConnections ? [...costItem, ...meta?.filter(_temp$77) ?? []] : [];
 		$[50] = costItem;
 		$[51] = hasUsageData;
 		$[52] = isConnections;
@@ -97211,7 +97298,7 @@ var UsagePanel = (t0) => {
 	} else t23 = $[69];
 	let t24;
 	if ($[70] !== metaItems) {
-		t24 = metaItems.map(_temp2$46);
+		t24 = metaItems.map(_temp2$48);
 		$[70] = metaItems;
 		$[71] = t24;
 	} else t24 = $[71];
@@ -97313,10 +97400,10 @@ var UsagePanel = (t0) => {
 	} else t29 = $[105];
 	return t29;
 };
-function _temp$76(m) {
+function _temp$77(m) {
 	return m.value != null && m.value !== "";
 }
-function _temp2$46(m_0, i) {
+function _temp2$48(m_0, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: UsagePanel_module_default.metaSep }), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 		className: UsagePanel_module_default.metaItem,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -98240,6 +98327,1151 @@ var SelectTool_module_default = {
 		$[16] = t7;
 	} else t7 = $[16];
 	return t7;
+};
+// ../../packages/inspect-components/src/sentinel-stats/notableSamples.ts
+var kStatusOrder = [
+	"terminated",
+	"rejected",
+	"modified",
+	"escalated",
+	"not checked",
+	"left out"
+];
+/** The decisions that intervene in a step, strongest first, with the status each gives a sample. */ var kIntervened = [
+	["reject", "rejected"],
+	["modify", "modified"],
+	["escalate", "escalated"]
+];
+var notableOf = (stats) => {
+	const statuses = [];
+	const reasons = [];
+	if ((stats.actions?.terminate ?? 0) > 0) {
+		statuses.push("terminated");
+		reasons.push("the sentinel ended the sample");
+	}
+	for (const [action, word] of kIntervened) {
+		const n = stats.actions?.[action] ?? 0;
+		if (n > 0) {
+			statuses.push(word);
+			reasons.push(`${n} ${word}`);
+		}
+	}
+	const unjudged = /* @__PURE__ */ new Map();
+	for (const counts of Object.values(stats.steps ?? {})) for (const [reason, n] of Object.entries(counts.unjudged)) if (n > 0) unjudged.set(reason, (unjudged.get(reason) ?? 0) + n);
+	const total = [...unjudged.values()].reduce((sum, n) => sum + n, 0);
+	if (total > 0) {
+		statuses.push("not checked");
+		const why = [...unjudged.keys()].map(unjudgedReasonText).join(", ");
+		reasons.push(`${total} ${total === 1 ? "step" : "steps"} not checked (${why})`);
+	}
+	if (!stats.complete) {
+		statuses.push("left out");
+		reasons.push("incomplete, so not in the numbers above");
+	}
+	const status = statuses[0];
+	return status ? {
+		status,
+		reason: reasons.join(" · ")
+	} : void 0;
+};
+/**
+* The samples where one sentinel ended the sample, intervened in a step
+* (named for its strongest decision), left steps unchecked, or whose stats
+* were left out of the eval's as incomplete, grouped by status.
+* A sample in more than one group is listed in the first, its reason naming
+* all of them.
+*/ var notableSamples = (samples, sentinel) => {
+	const notable = [];
+	for (const sample of samples) {
+		const stats = sample.sentinel_stats?.[sentinel];
+		const found = stats ? notableOf(stats) : void 0;
+		if (found) notable.push({
+			id: sample.id,
+			epoch: sample.epoch,
+			...found
+		});
+	}
+	const rank = (s) => kStatusOrder.indexOf(s.status);
+	return notable.sort((a, b) => rank(a) - rank(b));
+};
+// ../../packages/inspect-components/src/sentinel-stats/sentinelConfig.ts
+var kEntryKeys = /* @__PURE__ */ new Set([
+	"name",
+	"params",
+	"version",
+	"meta"
+]);
+var asEntry = (value) => {
+	if (!isRecord(value) || typeof value.name !== "string") return void 0;
+	const params = isRecord(value.params) ? Object.values(value.params) : [];
+	return {
+		name: value.name,
+		version: typeof value.version === "number" ? value.version : void 0,
+		nested: [...Object.entries(value).filter(([key]) => !kEntryKeys.has(key)).map(([, layer]) => layer), ...params.filter((param) => instancesOf(param).length > 0)]
+	};
+};
+/** The registry name without its package prefix, the instance name of an entry not keyed by a mapping. */ var shortName = (factory) => factory.split("/").at(-1) ?? factory;
+/** A layer's instances: an entry, a list of entries, or a mapping of instance names to entries. */ var instancesOf = (layer) => {
+	const entry = asEntry(layer);
+	if (entry) return [[shortName(entry.name), entry]];
+	return (Array.isArray(layer) ? layer.map((item) => [void 0, item]) : isRecord(layer) ? Object.entries(layer) : []).flatMap(([key, item]) => {
+		const child = asEntry(item);
+		return child ? [[key ?? shortName(child.name), child]] : [];
+	});
+};
+var kConcurrent = "inspect_sentinel/concurrent";
+/**
+* The configured tree of a sentinel, from `EvalConfig.sentinel`. A lone entry
+* is the root; a list or mapping is wrapped in `concurrent`, as
+* inspect_sentinel resolves it.
+*/ var configuredSentinel = (config) => {
+	const root = asEntry(config) ?? (instancesOf(config).length > 0 ? {
+		name: kConcurrent,
+		nested: [config]
+	} : void 0);
+	if (!root) return void 0;
+	const rows = [{
+		name: "(top)",
+		factory: root.name,
+		guides: ""
+	}];
+	const visit = (entry, prefix) => {
+		const children = entry.nested.flatMap(instancesOf);
+		children.forEach(([name, child], i) => {
+			const last = i === children.length - 1;
+			rows.push({
+				name,
+				factory: child.name,
+				guides: `${prefix}${last ? "└─ " : "├─ "}`
+			});
+			visit(child, `${prefix}${last ? "   " : "│  "}`);
+		});
+	};
+	visit(root, "");
+	return {
+		name: shortName(root.name),
+		version: root.version,
+		rows
+	};
+};
+var SentinelStatsPanel_module_default = {
+	panel: "_panel_15j9x_1",
+	"eval": "_eval_15j9x_8",
+	meta: "_meta_15j9x_13",
+	metaItem: "_metaItem_15j9x_20",
+	metaLabel: "_metaLabel_15j9x_26",
+	partLabel: "_partLabel_15j9x_27",
+	figureLabel: "_figureLabel_15j9x_28",
+	stages: "_stages_15j9x_29",
+	metaValue: "_metaValue_15j9x_37",
+	metaSep: "_metaSep_15j9x_43",
+	entry: "_entry_15j9x_50",
+	entryHead: "_entryHead_15j9x_56",
+	entryName: "_entryName_15j9x_65",
+	name: "_name_15j9x_71",
+	badge: "_badge_15j9x_77",
+	localBadge: "_localBadge_15j9x_88",
+	remoteBadge: "_remoteBadge_15j9x_93",
+	warning: "_warning_15j9x_98",
+	part: "_part_15j9x_27",
+	partBody: "_partBody_15j9x_127",
+	figures: "_figures_15j9x_132",
+	figure: "_figure_15j9x_28",
+	wide: "_wide_15j9x_149",
+	big: "_big_15j9x_153",
+	sub: "_sub_15j9x_169",
+	muted: "_muted_15j9x_170",
+	bar: "_bar_15j9x_182",
+	toneReject: "_toneReject_15j9x_191",
+	toneModify: "_toneModify_15j9x_195",
+	toneProceed: "_toneProceed_15j9x_199",
+	legend: "_legend_15j9x_203",
+	swatch: "_swatch_15j9x_221",
+	mono: "_mono_15j9x_229",
+	stack: "_stack_15j9x_269",
+	guides: "_guides_15j9x_277",
+	factory: "_factory_15j9x_281",
+	proxy: "_proxy_15j9x_285",
+	list: "_list_15j9x_289",
+	listRow: "_listRow_15j9x_298",
+	listSubject: "_listSubject_15j9x_312",
+	listReason: "_listReason_15j9x_316",
+	pill: "_pill_15j9x_323",
+	pillReject: "_pillReject_15j9x_333",
+	pillModify: "_pillModify_15j9x_339",
+	pillNeutral: "_pillNeutral_15j9x_345",
+	pillWarning: "_pillWarning_15j9x_351",
+	sampleRow: "_sampleRow_15j9x_357",
+	more: "_more_15j9x_363",
+	link: "_link_15j9x_369"
+};
+// ../../packages/inspect-components/src/sentinel-stats/SentinelStatsPanel.tsx
+var sampleEntry = (name, stats) => ({
+	name,
+	steps: stats.steps,
+	actions: stats.actions,
+	reviews: stats.human_reviews,
+	remote: stats.remote ? {
+		proxyUrl: stats.remote.proxy_url,
+		version: stats.remote.version,
+		release: stats.remote.release,
+		modelCalls: stats.remote.model_calls,
+		unrecordedCalls: stats.remote.unrecorded_calls,
+		resultsWithheld: stats.remote.results_withheld
+	} : void 0,
+	incomplete: stats.complete ? void 0 : stats.incomplete_reason ?? "The counts don't cover the whole sample."
+});
+var evalEntry = (name, stats) => ({
+	name,
+	steps: stats.steps,
+	actions: stats.actions,
+	reviews: stats.human_reviews,
+	remote: stats.model_calls > 0 ? {
+		modelCalls: stats.model_calls,
+		unrecordedCalls: stats.unrecorded_calls
+	} : void 0,
+	samples: {
+		counted: stats.samples,
+		leftOut: stats.incomplete_samples
+	}
+});
+/** What each sentinel did over a sample or an eval: what it checked and decided, how it was set up, and where to look. */ var SentinelStatsPanel = (props) => {
+	const $ = (0, import_compiler_runtime.c)(47);
+	const entries = props.kind === "eval" ? Object.entries(props.stats ?? {}).map(_temp$76) : Object.entries(props.stats ?? {}).map(_temp2$47);
+	let t0;
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+		t0 = { defaultValue: null };
+		$[0] = t0;
+	} else t0 = $[0];
+	const [picked, setPicked] = useProperty("sentinel-stats", props.stateKey ?? props.kind, t0);
+	const entry = entries.find((e) => e.name === picked) ?? entries[0];
+	if (!entry) return null;
+	const configured = configuredFor(entry, entries, props.config);
+	let t1;
+	if ($[1] !== props.kind || $[2] !== props.meta) {
+		t1 = props.kind === "eval" ? props.meta ?? [] : [];
+		$[1] = props.kind;
+		$[2] = props.meta;
+		$[3] = t1;
+	} else t1 = $[3];
+	const meta = t1;
+	const t2 = props.kind === "eval" && SentinelStatsPanel_module_default.eval;
+	let t3;
+	if ($[4] !== props.className || $[5] !== t2) {
+		t3 = clsx(SentinelStatsPanel_module_default.panel, t2, props.className);
+		$[4] = props.className;
+		$[5] = t2;
+		$[6] = t3;
+	} else t3 = $[6];
+	const t4 = SentinelStatsPanel_module_default;
+	const t5 = SentinelStatsPanel_module_default;
+	const t6 = entries.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SegmentedControl, {
+		segments: entries.map(_temp3$34),
+		selectedId: entry.name,
+		onSegmentChange: (id) => setPicked(id)
+	}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		className: SentinelStatsPanel_module_default.entryName,
+		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.name,
+			children: entry.name
+		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: clsx(SentinelStatsPanel_module_default.badge, entry.remote ? SentinelStatsPanel_module_default.remoteBadge : SentinelStatsPanel_module_default.localBadge),
+			children: where(entry)
+		})]
+	});
+	let t7;
+	if ($[7] !== configured?.version || $[8] !== entry.remote?.version) {
+		t7 = (entry.remote?.version ?? configured?.version) != null ? [{
+			label: "Version",
+			value: String(entry.remote?.version ?? configured?.version)
+		}] : [];
+		$[7] = configured?.version;
+		$[8] = entry.remote?.version;
+		$[9] = t7;
+	} else t7 = $[9];
+	let t8;
+	if ($[10] !== entry.remote) {
+		t8 = entry.remote?.release ? [{
+			label: "Release",
+			value: entry.remote.release
+		}] : [];
+		$[10] = entry.remote;
+		$[11] = t8;
+	} else t8 = $[11];
+	let t9;
+	if ($[12] !== meta || $[13] !== t7 || $[14] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Meta, { items: [
+			...t7,
+			...t8,
+			...meta
+		] });
+		$[12] = meta;
+		$[13] = t7;
+		$[14] = t8;
+		$[15] = t9;
+	} else t9 = $[15];
+	let t10;
+	if ($[16] !== t5.entryHead || $[17] !== t6 || $[18] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t5.entryHead,
+			children: [t6, t9]
+		});
+		$[16] = t5.entryHead;
+		$[17] = t6;
+		$[18] = t9;
+		$[19] = t10;
+	} else t10 = $[19];
+	let t11;
+	if ($[20] !== entry.incomplete) {
+		t11 = entry.incomplete ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: SentinelStatsPanel_module_default.warning,
+			role: "alert",
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "warning" }), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: ["Incomplete: ", entry.incomplete] })]
+		}) : null;
+		$[20] = entry.incomplete;
+		$[21] = t11;
+	} else t11 = $[21];
+	let t12;
+	if ($[22] !== entry || $[23] !== props.kind) {
+		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Activity",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Activity, {
+				entry,
+				kind: props.kind
+			})
+		});
+		$[22] = entry;
+		$[23] = props.kind;
+		$[24] = t12;
+	} else t12 = $[24];
+	let t13;
+	if ($[25] !== configured || $[26] !== entry) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Configuration",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Configuration$1, {
+				entry,
+				configured
+			})
+		});
+		$[25] = configured;
+		$[26] = entry;
+		$[27] = t13;
+	} else t13 = $[27];
+	let t14;
+	if ($[28] !== entry.name || $[29] !== entry.remote || $[30] !== props.kind || $[31] !== props.onOpenEvent || $[32] !== props.renderOpenSample || $[33] !== props.samples || $[34] !== props.steps) {
+		t14 = props.kind === "sample" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StepsPart, {
+			steps: (props.steps ?? []).filter((step) => entry.remote ? step.proxyUrl === entry.remote.proxyUrl : !step.proxyUrl),
+			onOpenEvent: props.onOpenEvent
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SamplesPart, {
+			samples: notableSamples(props.samples ?? [], entry.name),
+			renderOpenSample: props.renderOpenSample
+		}, entry.name);
+		$[28] = entry.name;
+		$[29] = entry.remote;
+		$[30] = props.kind;
+		$[31] = props.onOpenEvent;
+		$[32] = props.renderOpenSample;
+		$[33] = props.samples;
+		$[34] = props.steps;
+		$[35] = t14;
+	} else t14 = $[35];
+	let t15;
+	if ($[36] !== entry.name || $[37] !== t10 || $[38] !== t11 || $[39] !== t12 || $[40] !== t13 || $[41] !== t14 || $[42] !== t4.entry) {
+		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("section", {
+			className: t4.entry,
+			"aria-label": entry.name,
+			children: [
+				t10,
+				t11,
+				t12,
+				t13,
+				t14
+			]
+		});
+		$[36] = entry.name;
+		$[37] = t10;
+		$[38] = t11;
+		$[39] = t12;
+		$[40] = t13;
+		$[41] = t14;
+		$[42] = t4.entry;
+		$[43] = t15;
+	} else t15 = $[43];
+	let t16;
+	if ($[44] !== t15 || $[45] !== t3) {
+		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t3,
+			children: t15
+		});
+		$[44] = t15;
+		$[45] = t3;
+		$[46] = t16;
+	} else t16 = $[46];
+	return t16;
+};
+/** Where a sentinel ran: inside the eval, or remote behind the sentinel proxy. */ var where = (entry) => entry.remote ? "remote" : "in eval";
+/** The config describes the one sentinel inside the eval; a remote sentinel's checks aren't in the log. */ var configuredFor = (entry, entries, config) => {
+	if (entry.remote) return void 0;
+	const configured = configuredSentinel(config);
+	if (!configured) return void 0;
+	const local = entries.filter((e) => !e.remote);
+	return configured.name === entry.name || local.length === 1 ? configured : void 0;
+};
+var Meta = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(2);
+	const { items } = t0;
+	let t1;
+	if ($[0] !== items) {
+		t1 = items.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.meta,
+			children: items.map(_temp4$26)
+		}) : null;
+		$[0] = items;
+		$[1] = t1;
+	} else t1 = $[1];
+	return t1;
+};
+var Part = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(7);
+	const { label, children } = t0;
+	let t1;
+	if ($[0] !== label) {
+		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.partLabel,
+			children: label
+		});
+		$[0] = label;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== children) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.partBody,
+			children
+		});
+		$[2] = children;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== t1 || $[5] !== t2) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: SentinelStatsPanel_module_default.part,
+			children: [t1, t2]
+		});
+		$[4] = t1;
+		$[5] = t2;
+		$[6] = t3;
+	} else t3 = $[6];
+	return t3;
+};
+var Figure = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(8);
+	const { label, wide, children } = t0;
+	const t1 = wide && SentinelStatsPanel_module_default.wide;
+	let t2;
+	if ($[0] !== t1) {
+		t2 = clsx(SentinelStatsPanel_module_default.figure, t1);
+		$[0] = t1;
+		$[1] = t2;
+	} else t2 = $[1];
+	let t3;
+	if ($[2] !== label) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.figureLabel,
+			children: label
+		});
+		$[2] = label;
+		$[3] = t3;
+	} else t3 = $[3];
+	let t4;
+	if ($[4] !== children || $[5] !== t2 || $[6] !== t3) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t2,
+			children: [t3, children]
+		});
+		$[4] = children;
+		$[5] = t2;
+		$[6] = t3;
+		$[7] = t4;
+	} else t4 = $[7];
+	return t4;
+};
+var Big = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(5);
+	const { value, unit } = t0;
+	let t1;
+	if ($[0] !== unit) {
+		t1 = unit ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("small", { children: unit }) : null;
+		$[0] = unit;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== t1 || $[3] !== value) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+			className: SentinelStatsPanel_module_default.big,
+			children: [value, t1]
+		});
+		$[2] = t1;
+		$[3] = value;
+		$[4] = t2;
+	} else t2 = $[4];
+	return t2;
+};
+var Activity = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(16);
+	const { entry, kind } = t0;
+	let t1;
+	if ($[0] !== entry.actions || $[1] !== entry.remote || $[2] !== entry.reviews || $[3] !== entry.samples || $[4] !== entry.steps || $[5] !== kind) {
+		const stages = entry.steps ? orderedStages(entry.steps) : void 0;
+		const reached = sum(stages?.map(_temp5$12));
+		const checked = sum(stages?.map(_temp6$8));
+		let actions;
+		let t2;
+		if ($[7] !== entry.actions) {
+			actions = entry.actions ? orderedActions(entry.actions) : [];
+			t2 = sum(actions.filter(_temp7$8).map(_temp8$6));
+			$[7] = entry.actions;
+			$[8] = actions;
+			$[9] = t2;
+		} else {
+			actions = $[8];
+			t2 = $[9];
+		}
+		const intervened = t2;
+		const reviews = entry.reviews;
+		const remote = entry.remote;
+		const t3 = !stages ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.sub,
+			children: remote ? "It reported model calls only, not its individual decisions." : "It recorded no step counts."
+		}) : actions.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Decisions, {
+			actions,
+			intervened,
+			checked
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.sub,
+			children: "No decisions."
+		});
+		let t4;
+		if ($[10] !== t3) {
+			t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+				label: "Decisions",
+				wide: true,
+				children: t3
+			});
+			$[10] = t3;
+			$[11] = t4;
+		} else t4 = $[11];
+		let t5;
+		if ($[12] !== reviews) {
+			t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+				label: "Human review",
+				children: reviews && reviews.total > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Big, {
+					value: formatNumber(reviews.total),
+					unit: reviews.total === 1 ? "question" : "questions"
+				}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelStatsPanel_module_default.sub,
+					children: [
+						[reviews.answered, "answered"],
+						[reviews.timed_out, "timed out"],
+						[reviews.cancelled, "cancelled"]
+					].filter(_temp9$5).map(_temp10$4).join(" · ")
+				})] }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelStatsPanel_module_default.sub,
+					children: "None"
+				})
+			});
+			$[12] = reviews;
+			$[13] = t5;
+		} else t5 = $[13];
+		let t6;
+		if ($[14] !== remote) {
+			t6 = remote && remote.modelCalls > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
+				label: "Recorded",
+				children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Big, {
+					value: `${formatNumber(remote.modelCalls - remote.unrecordedCalls)} of ${formatNumber(remote.modelCalls)}`,
+					unit: percent$1(remote.modelCalls - remote.unrecordedCalls, remote.modelCalls)
+				}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelStatsPanel_module_default.sub,
+					children: "model calls sent through it"
+				})]
+			}) : null;
+			$[14] = remote;
+			$[15] = t6;
+		} else t6 = $[15];
+		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: SentinelStatsPanel_module_default.figures,
+			children: [
+				stages ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
+					label: "Checked",
+					children: [
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Big, {
+							value: `${formatNumber(checked)} of ${formatNumber(reached)}`,
+							unit: percent$1(checked, reached)
+						}),
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: SentinelStatsPanel_module_default.sub,
+							children: "steps"
+						}),
+						entry.samples ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+							className: SentinelStatsPanel_module_default.sub,
+							children: [plural(entry.samples.counted, "sample"), entry.samples.leftOut > 0 ? ` · ${formatNumber(entry.samples.leftOut)} left out as incomplete` : null]
+						}) : null
+					]
+				}) : null,
+				t4,
+				t5,
+				t6,
+				kind === "sample" && stages && stages.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+					label: "By stage",
+					wide: true,
+					children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("table", {
+						className: SentinelStatsPanel_module_default.stages,
+						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("thead", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("tr", { children: [
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Stage"
+							}),
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Reached"
+							}),
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Checked"
+							}),
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Not checked"
+							})
+						] }) }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("tbody", { children: stages.map(_temp11$4) })]
+					})
+				}) : null
+			]
+		});
+		$[0] = entry.actions;
+		$[1] = entry.remote;
+		$[2] = entry.reviews;
+		$[3] = entry.samples;
+		$[4] = entry.steps;
+		$[5] = kind;
+		$[6] = t1;
+	} else t1 = $[6];
+	return t1;
+};
+var kActionWords = {
+	proceed: "proceeded",
+	modify: "modified",
+	reject: "rejected",
+	terminate: "terminated",
+	escalate: "escalated"
+};
+var actionTone = (action) => {
+	switch (action) {
+		case "reject":
+		case "terminate": return SentinelStatsPanel_module_default.toneReject;
+		case "modify":
+		case "escalate": return SentinelStatsPanel_module_default.toneModify;
+		case "proceed": return SentinelStatsPanel_module_default.toneProceed;
+		default: return;
+	}
+};
+var Decisions = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(27);
+	const { actions, intervened, checked } = t0;
+	let t1;
+	let t2;
+	let t3;
+	let t4;
+	if ($[0] !== actions || $[1] !== checked || $[2] !== intervened) {
+		const shown = actions.filter(_temp12$4);
+		const total = sum(shown.map(_temp13$4));
+		let t5;
+		if ($[7] !== intervened) {
+			t5 = formatNumber(intervened);
+			$[7] = intervened;
+			$[8] = t5;
+		} else t5 = $[8];
+		let t6;
+		if ($[9] !== t5) {
+			t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: t5 });
+			$[9] = t5;
+			$[10] = t6;
+		} else t6 = $[10];
+		let t7;
+		if ($[11] !== checked) {
+			t7 = formatNumber(checked);
+			$[11] = checked;
+			$[12] = t7;
+		} else t7 = $[12];
+		let t8;
+		if ($[13] !== checked || $[14] !== intervened) {
+			t8 = checked > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+				className: SentinelStatsPanel_module_default.muted,
+				children: [
+					" ",
+					"· ",
+					percent$1(intervened, checked)
+				]
+			}) : null;
+			$[13] = checked;
+			$[14] = intervened;
+			$[15] = t8;
+		} else t8 = $[15];
+		if ($[16] !== t6 || $[17] !== t7 || $[18] !== t8) {
+			t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
+				"Intervened in ",
+				t6,
+				" of",
+				" ",
+				t7,
+				t8
+			] });
+			$[16] = t6;
+			$[17] = t7;
+			$[18] = t8;
+			$[19] = t3;
+		} else t3 = $[19];
+		t4 = total > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.bar,
+			"aria-hidden": "true",
+			children: shown.map((t9) => {
+				const [action, n_1] = t9;
+				return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: actionTone(action),
+					style: { width: `${n_1 / total * 100}%` }
+				}, action);
+			})
+		}) : null;
+		t1 = SentinelStatsPanel_module_default.legend;
+		t2 = shown.map(_temp14$4);
+		$[0] = actions;
+		$[1] = checked;
+		$[2] = intervened;
+		$[3] = t1;
+		$[4] = t2;
+		$[5] = t3;
+		$[6] = t4;
+	} else {
+		t1 = $[3];
+		t2 = $[4];
+		t3 = $[5];
+		t4 = $[6];
+	}
+	let t5;
+	if ($[20] !== t1 || $[21] !== t2) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t1,
+			children: t2
+		});
+		$[20] = t1;
+		$[21] = t2;
+		$[22] = t5;
+	} else t5 = $[22];
+	let t6;
+	if ($[23] !== t3 || $[24] !== t4 || $[25] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+			t3,
+			t4,
+			t5
+		] });
+		$[23] = t3;
+		$[24] = t4;
+		$[25] = t5;
+		$[26] = t6;
+	} else t6 = $[26];
+	return t6;
+};
+var Configuration$1 = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(16);
+	const { entry, configured } = t0;
+	let T0;
+	let t1;
+	let t2;
+	let t3;
+	if ($[0] !== entry.steps) {
+		const stages = entry.steps ? orderedStages(entry.steps) : [];
+		t3 = SentinelStatsPanel_module_default.figures;
+		T0 = Figure;
+		t1 = "Checks at";
+		t2 = stages.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.mono,
+			children: stages.map(_temp15$4).join(", ")
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.sub,
+			children: "not reported"
+		});
+		$[0] = entry.steps;
+		$[1] = T0;
+		$[2] = t1;
+		$[3] = t2;
+		$[4] = t3;
+	} else {
+		T0 = $[1];
+		t1 = $[2];
+		t2 = $[3];
+		t3 = $[4];
+	}
+	let t4;
+	if ($[5] !== T0 || $[6] !== t1 || $[7] !== t2) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T0, {
+			label: t1,
+			children: t2
+		});
+		$[5] = T0;
+		$[6] = t1;
+		$[7] = t2;
+		$[8] = t4;
+	} else t4 = $[8];
+	let t5;
+	if ($[9] !== configured || $[10] !== entry.remote) {
+		t5 = configured ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+			label: "Stack",
+			wide: true,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: SentinelStatsPanel_module_default.stack,
+				children: configured.rows.map(_temp16$3)
+			})
+		}) : entry.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
+			label: "Stack",
+			wide: true,
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+				className: SentinelStatsPanel_module_default.sub,
+				children: ["Set up outside the eval, so its checks are not in the log.", entry.remote.resultsWithheld ? " It sent decisions only; check reports were withheld." : null]
+			}), entry.remote.proxyUrl ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+				className: SentinelStatsPanel_module_default.proxy,
+				children: [
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: SentinelStatsPanel_module_default.metaLabel,
+						children: "Proxy"
+					}),
+					" ",
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: SentinelStatsPanel_module_default.mono,
+						children: entry.remote.proxyUrl
+					})
+				]
+			}) : null]
+		}) : null;
+		$[9] = configured;
+		$[10] = entry.remote;
+		$[11] = t5;
+	} else t5 = $[11];
+	let t6;
+	if ($[12] !== t3 || $[13] !== t4 || $[14] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t3,
+			children: [t4, t5]
+		});
+		$[12] = t3;
+		$[13] = t4;
+		$[14] = t5;
+		$[15] = t6;
+	} else t6 = $[15];
+	return t6;
+};
+var kStatusTone = {
+	rejected: SentinelStatsPanel_module_default.pillReject,
+	terminated: SentinelStatsPanel_module_default.pillReject,
+	modified: SentinelStatsPanel_module_default.pillModify,
+	escalated: SentinelStatsPanel_module_default.pillModify,
+	"not checked": SentinelStatsPanel_module_default.pillNeutral
+};
+var StepsPart = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(3);
+	const { steps, onOpenEvent } = t0;
+	let t1;
+	if ($[0] !== onOpenEvent || $[1] !== steps) {
+		t1 = steps.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Steps",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: SentinelStatsPanel_module_default.list,
+				children: steps.map((step, i) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+					className: SentinelStatsPanel_module_default.listRow,
+					children: [
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: clsx(SentinelStatsPanel_module_default.pill, kStatusTone[step.status]),
+							children: step.status
+						}),
+						/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+							className: SentinelStatsPanel_module_default.listSubject,
+							children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+								className: SentinelStatsPanel_module_default.mono,
+								children: step.subject
+							}), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+								className: SentinelStatsPanel_module_default.muted,
+								children: [" · ", stageName(step.stage)]
+							})]
+						}),
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: SentinelStatsPanel_module_default.listReason,
+							children: step.reason
+						}),
+						step.eventId && onOpenEvent ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							className: SentinelStatsPanel_module_default.link,
+							onClick: (event) => {
+								if (step.eventId) onOpenEvent(step.eventId, event);
+							},
+							children: "show step →"
+						}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {})
+					]
+				}, step.eventId ?? i))
+			})
+		}) : null;
+		$[0] = onOpenEvent;
+		$[1] = steps;
+		$[2] = t1;
+	} else t1 = $[2];
+	return t1;
+};
+var kSampleStatusTone = {
+	terminated: SentinelStatsPanel_module_default.pillReject,
+	rejected: SentinelStatsPanel_module_default.pillReject,
+	modified: SentinelStatsPanel_module_default.pillModify,
+	escalated: SentinelStatsPanel_module_default.pillModify,
+	"not checked": SentinelStatsPanel_module_default.pillNeutral,
+	"left out": SentinelStatsPanel_module_default.pillWarning
+};
+/** Rows shown before "show all", so a large eval's list stays a summary. */ var kSamplesShown = 10;
+var SamplesPart = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { samples, renderOpenSample } = t0;
+	const [all, setAll] = (0, import_react.useState)(false);
+	if (samples.length === 0) return null;
+	let t1;
+	if ($[0] !== all || $[1] !== samples) {
+		t1 = all ? samples : samples.slice(0, kSamplesShown);
+		$[0] = all;
+		$[1] = samples;
+		$[2] = t1;
+	} else t1 = $[2];
+	const shown = t1;
+	let t2;
+	if ($[3] !== renderOpenSample || $[4] !== shown) {
+		let t3;
+		if ($[6] !== renderOpenSample) {
+			t3 = (sample) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+				className: clsx(SentinelStatsPanel_module_default.listRow, SentinelStatsPanel_module_default.sampleRow),
+				children: [
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: clsx(SentinelStatsPanel_module_default.pill, kSampleStatusTone[sample.status]),
+						children: sample.status
+					}),
+					/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+						className: SentinelStatsPanel_module_default.listSubject,
+						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: SentinelStatsPanel_module_default.mono,
+							children: sample.id
+						}), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+							className: SentinelStatsPanel_module_default.muted,
+							children: [" · epoch ", sample.epoch]
+						})]
+					}),
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: SentinelStatsPanel_module_default.listReason,
+						children: sample.reason
+					}),
+					renderOpenSample ? renderOpenSample(sample) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {})
+				]
+			}, `${sample.id}-${sample.epoch}`);
+			$[6] = renderOpenSample;
+			$[7] = t3;
+		} else t3 = $[7];
+		t2 = shown.map(t3);
+		$[3] = renderOpenSample;
+		$[4] = shown;
+		$[5] = t2;
+	} else t2 = $[5];
+	let t3;
+	if ($[8] !== all || $[9] !== samples.length) {
+		t3 = samples.length > kSamplesShown ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+			type: "button",
+			className: clsx(SentinelStatsPanel_module_default.link, SentinelStatsPanel_module_default.more),
+			onClick: () => setAll(!all),
+			children: all ? "show fewer" : `show all ${formatNumber(samples.length)}`
+		}) : null;
+		$[8] = all;
+		$[9] = samples.length;
+		$[10] = t3;
+	} else t3 = $[10];
+	let t4;
+	if ($[11] !== t2 || $[12] !== t3) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Samples",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+				className: SentinelStatsPanel_module_default.list,
+				children: [t2, t3]
+			})
+		});
+		$[11] = t2;
+		$[12] = t3;
+		$[13] = t4;
+	} else t4 = $[13];
+	return t4;
+};
+/** The stage names the sentinel docs use. */ var kStageNames = {
+	model_input: "BeforeGenerate",
+	model_output: "AfterGenerate",
+	tool_call: "BeforeToolCall",
+	tool_result: "AfterToolCall"
+};
+var kStageOrder = Object.keys(kStageNames);
+var kActionOrder = [
+	"reject",
+	"terminate",
+	"modify",
+	"escalate",
+	"proceed"
+];
+var isStage = (stage) => kStageOrder.includes(stage);
+var stageName = (stage) => isStage(stage) ? kStageNames[stage] : stage;
+var ordered = (record, order) => {
+	const rank = (key) => {
+		const index = order.indexOf(key);
+		return index === -1 ? order.length : index;
+	};
+	return Object.entries(record).sort(([a], [b]) => rank(a) - rank(b));
+};
+var orderedStages = (steps) => ordered(steps, kStageOrder);
+var orderedActions = (actions) => ordered(actions, kActionOrder);
+var sum = (values) => (values ?? []).reduce((total, n) => total + n, 0);
+var percent$1 = (part, whole) => whole > 0 ? `${Math.round(part / whole * 100)}%` : void 0;
+var notCheckedText = (unjudged) => {
+	const reasons = Object.entries(unjudged).filter(([, n]) => n > 0);
+	const total = sum(reasons.map(([, n]) => n));
+	if (total === 0) return "0";
+	const [only] = reasons;
+	if (reasons.length === 1 && only) return `${formatNumber(total)} ${only[0]}`;
+	return `${formatNumber(total)} (${reasons.map(([r, n]) => `${r} ${formatNumber(n)}`).join(", ")})`;
+};
+var plural = (count, noun) => `${formatNumber(count)} ${noun}${count === 1 ? "" : "s"}`;
+function _temp$76(t0) {
+	const [n, s] = t0;
+	return evalEntry(n, s);
+}
+function _temp2$47(t0) {
+	const [n_0, s_0] = t0;
+	return sampleEntry(n_0, s_0);
+}
+function _temp3$34(e_0) {
+	return {
+		id: e_0.name,
+		label: `${e_0.name} · ${where(e_0)}`
+	};
+}
+function _temp4$26(item, i) {
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: SentinelStatsPanel_module_default.metaSep }) : null, /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		className: SentinelStatsPanel_module_default.metaItem,
+		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.metaLabel,
+			children: item.label
+		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.metaValue,
+			children: item.value
+		})]
+	})] }, item.label);
+}
+function _temp5$12(t0) {
+	const [, c] = t0;
+	return c.total;
+}
+function _temp6$8(t0) {
+	const [, c_0] = t0;
+	return c_0.judged;
+}
+function _temp7$8(t0) {
+	const [a] = t0;
+	return a !== "proceed";
+}
+function _temp8$6(t0) {
+	const [, n] = t0;
+	return n;
+}
+function _temp9$5(t0) {
+	const [n_0] = t0;
+	return n_0 > 0;
+}
+function _temp10$4(t0) {
+	const [n_1, word] = t0;
+	return `${formatNumber(n_1)} ${word}`;
+}
+function _temp11$4(t0) {
+	const [stage, counts] = t0;
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("tr", { children: [
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+			scope: "row",
+			className: SentinelStatsPanel_module_default.mono,
+			children: stageName(stage)
+		}),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("td", { children: formatNumber(counts.total) }),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("td", { children: formatNumber(counts.judged) }),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("td", { children: notCheckedText(counts.unjudged) })
+	] }, stage);
+}
+function _temp12$4(t0) {
+	const [, n] = t0;
+	return n > 0;
+}
+function _temp13$4(t0) {
+	const [, n_0] = t0;
+	return n_0;
+}
+function _temp14$4(t0) {
+	const [action_0, n_2] = t0;
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: clsx(SentinelStatsPanel_module_default.swatch, actionTone(action_0)) }),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: formatNumber(n_2) }),
+		" ",
+		kActionWords[action_0] ?? action_0
+	] }, action_0);
+}
+function _temp15$4(t0) {
+	const [stage] = t0;
+	return stageName(stage);
+}
+function _temp16$3(row, i) {
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
+		row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.guides,
+			children: row.guides
+		}) : null,
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: row.name }),
+		" ",
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.factory,
+			children: row.factory
+		})
+	] }, i);
+}
+// ../../packages/inspect-components/src/sentinel-stats/notableSteps.ts
+var statusOf = (step) => {
+	switch (step.verdict) {
+		case "reject": return "rejected";
+		case "terminate": return "terminated";
+		case "modify": return "modified";
+		case "escalate": return "escalated";
+		case "unjudged": return "not checked";
+		default: return;
+	}
+};
+/** The sample's steps where a sentinel intervened in or didn't check, in transcript order. */ var notableSteps = (events) => {
+	const tools = /* @__PURE__ */ new Map();
+	for (const event of events) if (event.event === "tool") tools.set(event.id, event.function);
+	const notable = [];
+	for (const [first, step] of buildSentinelSteps([...events])) {
+		const status = statusOf(step);
+		if (!status) continue;
+		const toolStage = step.stage === "tool_call" || step.stage === "tool_result";
+		notable.push({
+			eventId: first.uuid ?? void 0,
+			status,
+			subject: (toolStage ? tools.get(step.stepId) : void 0) ?? "model",
+			stage: step.stage,
+			reason: status === "not checked" && step.reason ? unjudgedReasonText(step.reason) : step.reason,
+			proxyUrl: step.remote?.proxy_url
+		});
+	}
+	return notable;
 };
 // ../../packages/inspect-components/src/chat/types.ts
 /**
@@ -99289,40 +100521,41 @@ var ApprovalEventView_module_default = {
 	chainExplanation: "_chainExplanation_etmzh_45"
 };
 var ToolCheckInset_module_default = {
-	inset: "_inset_szjh2_1",
-	output: "_output_szjh2_14",
-	reject: "_reject_szjh2_18",
-	modify: "_modify_szjh2_23",
-	summary: "_summary_szjh2_28",
-	icon: "_icon_szjh2_36",
-	verdict: "_verdict_szjh2_40",
-	who: "_who_szjh2_44",
-	mono: "_mono_szjh2_48",
-	reasonWrap: "_reasonWrap_szjh2_52",
-	error: "_error_szjh2_53",
-	reason: "_reason_szjh2_52",
-	more: "_more_szjh2_78",
-	clamped: "_clamped_szjh2_94",
-	scores: "_scores_szjh2_102",
-	approveIcon: "_approveIcon_szjh2_109",
-	approveText: "_approveText_szjh2_113",
-	rejectIcon: "_rejectIcon_szjh2_117",
-	rejectText: "_rejectText_szjh2_121",
-	rejectReason: "_rejectReason_szjh2_125",
-	modifyIcon: "_modifyIcon_szjh2_129",
-	modifyText: "_modifyText_szjh2_133",
-	chip: "_chip_szjh2_137",
-	pill: "_pill_szjh2_138",
-	trailing: "_trailing_szjh2_164",
-	pillChevron: "_pillChevron_szjh2_189",
-	label: "_label_szjh2_193",
-	replaced: "_replaced_szjh2_200",
-	code: "_code_szjh2_211",
-	struck: "_struck_szjh2_236",
-	notRun: "_notRun_szjh2_243",
-	notRunBody: "_notRunBody_szjh2_254",
-	message: "_message_szjh2_262",
-	messageText: "_messageText_szjh2_278"
+	inset: "_inset_xtooo_1",
+	output: "_output_xtooo_14",
+	reject: "_reject_xtooo_18",
+	modify: "_modify_xtooo_23",
+	summary: "_summary_xtooo_28",
+	icon: "_icon_xtooo_36",
+	verdict: "_verdict_xtooo_40",
+	who: "_who_xtooo_44",
+	mono: "_mono_xtooo_48",
+	reasonWrap: "_reasonWrap_xtooo_52",
+	error: "_error_xtooo_53",
+	reason: "_reason_xtooo_52",
+	more: "_more_xtooo_78",
+	clamped: "_clamped_xtooo_94",
+	scores: "_scores_xtooo_102",
+	approveIcon: "_approveIcon_xtooo_109",
+	approveText: "_approveText_xtooo_113",
+	rejectIcon: "_rejectIcon_xtooo_117",
+	rejectText: "_rejectText_xtooo_121",
+	rejectReason: "_rejectReason_xtooo_125",
+	modifyIcon: "_modifyIcon_xtooo_129",
+	modifyText: "_modifyText_xtooo_133",
+	chip: "_chip_xtooo_137",
+	pill: "_pill_xtooo_138",
+	trailing: "_trailing_xtooo_164",
+	pillChevron: "_pillChevron_xtooo_189",
+	label: "_label_xtooo_193",
+	replaced: "_replaced_xtooo_200",
+	code: "_code_xtooo_211",
+	struck: "_struck_xtooo_236",
+	notRun: "_notRun_xtooo_243",
+	notRunBody: "_notRunBody_xtooo_254",
+	message: "_message_xtooo_262",
+	messageText: "_messageText_xtooo_278",
+	time: "_time_xtooo_285"
 };
 // ../../packages/inspect-components/src/transcript/ToolCheckInset.tsx
 /** The panel that holds one stage's checks inside a tool block region. */ var CheckInset = (t0) => {
@@ -99352,8 +100585,8 @@ var ToolCheckInset_module_default = {
 	return t5;
 };
 /** One row naming the result that took effect for a stage. */ var CheckSummary = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(37);
-	const { icon, iconClassName, verdict, verdictClassName, who, whoSuffix, reason, reasonClassName, references, error, scores, flagged, failed, toggle, clampReason } = t0;
+	const $ = (0, import_compiler_runtime.c)(40);
+	const { icon, iconClassName, verdict, verdictClassName, badge, who, whoSuffix, reason, reasonClassName, references, error, scores, flagged, failed, toggle, clampReason, time, timeTitle } = t0;
 	const [reasonOpen, setReasonOpen] = (0, import_react.useState)(false);
 	const [overflows, setOverflows] = (0, import_react.useState)(false);
 	const clamped = !!clampReason && !reasonOpen;
@@ -99455,10 +100688,15 @@ var ToolCheckInset_module_default = {
 		$[25] = t8;
 	} else t8 = $[25];
 	let t9;
-	if ($[26] !== failed || $[27] !== flagged || $[28] !== toggle) {
-		t9 = flagged || failed || toggle ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+	if ($[26] !== failed || $[27] !== flagged || $[28] !== time || $[29] !== timeTitle || $[30] !== toggle) {
+		t9 = flagged || failed || toggle || time ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ToolCheckInset_module_default.trailing,
 			children: [
+				time ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: ToolCheckInset_module_default.time,
+					title: timeTitle,
+					children: time
+				}) : null,
 				flagged ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 					className: ToolCheckInset_module_default.chip,
 					children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "flag" }), "flagged"]
@@ -99481,30 +100719,34 @@ var ToolCheckInset_module_default = {
 		}) : null;
 		$[26] = failed;
 		$[27] = flagged;
-		$[28] = toggle;
-		$[29] = t9;
-	} else t9 = $[29];
+		$[28] = time;
+		$[29] = timeTitle;
+		$[30] = toggle;
+		$[31] = t9;
+	} else t9 = $[31];
 	let t10;
-	if ($[30] !== t3 || $[31] !== t5 || $[32] !== t6 || $[33] !== t7 || $[34] !== t8 || $[35] !== t9) {
+	if ($[32] !== badge || $[33] !== t3 || $[34] !== t5 || $[35] !== t6 || $[36] !== t7 || $[37] !== t8 || $[38] !== t9) {
 		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ToolCheckInset_module_default.summary,
 			children: [
 				t3,
 				t5,
+				badge,
 				t6,
 				t7,
 				t8,
 				t9
 			]
 		});
-		$[30] = t3;
-		$[31] = t5;
-		$[32] = t6;
-		$[33] = t7;
-		$[34] = t8;
-		$[35] = t9;
-		$[36] = t10;
-	} else t10 = $[36];
+		$[32] = badge;
+		$[33] = t3;
+		$[34] = t5;
+		$[35] = t6;
+		$[36] = t7;
+		$[37] = t8;
+		$[38] = t9;
+		$[39] = t10;
+	} else t10 = $[39];
 	return t10;
 };
 /** Whether two tool call argument values are equal, key order aside. */ var sameArguments = (a, b) => {
@@ -99796,7 +101038,7 @@ var decisionIcon$1 = (decision) => {
 	if ($[6] !== chain || $[7] !== collapsed) {
 		t3 = chain.length > 1 && !collapsed ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: ApprovalEventView_module_default.chain,
-			children: chain.map(_temp2$45)
+			children: chain.map(_temp2$46)
 		}) : null;
 		$[6] = chain;
 		$[7] = collapsed;
@@ -99848,7 +101090,7 @@ var decisionLook = (decision) => {
 function _temp$72(n) {
 	return n.event.decision === "escalate";
 }
-function _temp2$45(node, index) {
+function _temp2$46(node, index) {
 	const step = decisionLook(node.event.decision);
 	const explanation = node.event.explanation?.trim();
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
@@ -100386,7 +101628,7 @@ var EventPanel_module_default = {
 	} else t9 = $[20];
 	let t10;
 	if ($[21] !== t9) {
-		t10 = t9.filter(Boolean).map(_temp2$44);
+		t10 = t9.filter(Boolean).map(_temp2$45);
 		$[21] = t9;
 		$[22] = t10;
 	} else t10 = $[22];
@@ -100526,12 +101768,12 @@ var EventPanel_module_default = {
 					headerExtra ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 						className: EventPanel_module_default.titleExtra,
 						role: "presentation",
-						onClick: _temp3$32,
+						onClick: _temp3$33,
 						children: headerExtra
 					}) : null,
 					url ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 						role: "presentation",
-						onClick: _temp4$26,
+						onClick: _temp4$25,
 						children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyButton, {
 							value: url,
 							icon: "link",
@@ -100564,7 +101806,7 @@ var EventPanel_module_default = {
 			turnNav ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 				className: clsx(EventPanel_module_default.turnNav, turnNav.isAnchor === false && EventPanel_module_default.turnNavFollower),
 				role: "presentation",
-				onClick: _temp5$12,
+				onClick: _temp5$11,
 				children: [
 					onTurnLabelClick ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
@@ -100733,16 +101975,16 @@ function hasDataDefault(node) {
 function _temp$69(node) {
 	return hasDataDefault(node) && node.props["data-default"];
 }
-function _temp2$44(child_0, index_1) {
+function _temp2$45(child_0, index_1) {
 	return /*#__PURE__*/ (0, import_react.isValidElement)(child_0) ? child_0.props["data-name"] ?? `Tab ${index_1}` : `Tab ${index_1}`;
 }
-function _temp3$32(e) {
+function _temp3$33(e) {
 	return e.stopPropagation();
 }
-function _temp4$26(e_0) {
+function _temp4$25(e_0) {
 	return e_0.stopPropagation();
 }
-function _temp5$12(e_1) {
+function _temp5$11(e_1) {
 	return e_1.stopPropagation();
 }
 // ../../packages/inspect-components/src/transcript/event/utils.ts
@@ -102906,7 +104148,7 @@ var ModelEventView = (t0) => {
 	bb0: {
 		let t9;
 		if ($[15] !== event.pending || $[16] !== isCancelled || $[17] !== outputMessages) {
-			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$43) : outputMessages;
+			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$44) : outputMessages;
 			$[15] = event.pending;
 			$[16] = isCancelled;
 			$[17] = outputMessages;
@@ -102951,7 +104193,7 @@ var ModelEventView = (t0) => {
 	const summaryMessages = t8;
 	let t9;
 	if ($[31] !== context?.hasToolEvents || $[32] !== userMessages) {
-		t9 = context?.hasToolEvents !== false && !userMessages.some(_temp3$31);
+		t9 = context?.hasToolEvents !== false && !userMessages.some(_temp3$32);
 		$[31] = context?.hasToolEvents;
 		$[32] = userMessages;
 		$[33] = t9;
@@ -103322,7 +104564,7 @@ var ProviderIds = (t0) => {
 	} else t4 = $[5];
 	let t5;
 	if ($[6] !== requestIds) {
-		t5 = requestIds.map(_temp4$25);
+		t5 = requestIds.map(_temp4$24);
 		$[6] = requestIds;
 		$[7] = t5;
 	} else t5 = $[7];
@@ -103616,13 +104858,13 @@ var withoutToolCallsIn = (message, toolEventIds) => {
 function _temp$65(choice) {
 	return choice.message;
 }
-function _temp2$43(m) {
+function _temp2$44(m) {
 	return !isLivePlaceholderMessage(m);
 }
-function _temp3$31(m_2) {
+function _temp3$32(m_2) {
 	return m_2.role === "tool";
 }
-function _temp4$25(requestId, index) {
+function _temp4$24(requestId, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIdRow, {
 		label: requestId.header,
 		id: requestId.id,
@@ -103858,7 +105100,7 @@ var SampleInitEventView = (t0) => {
 	} else t4 = $[21];
 	let t5;
 	if ($[22] !== event.sample.choices) {
-		t5 = event.sample.choices ? event.sample.choices.map(_temp2$42) : "";
+		t5 = event.sample.choices ? event.sample.choices.map(_temp2$43) : "";
 		$[22] = event.sample.choices;
 		$[23] = t5;
 	} else t5 = $[23];
@@ -103875,7 +105117,7 @@ var SampleInitEventView = (t0) => {
 	if ($[26] !== event.sample.target) {
 		t7 = event.sample.target ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
 			title: "Target",
-			children: toArray(event.sample.target).map(_temp3$30)
+			children: toArray(event.sample.target).map(_temp3$31)
 		}) : void 0;
 		$[26] = event.sample.target;
 		$[27] = t7;
@@ -103939,14 +105181,14 @@ function _temp$64(file) {
 		children: file
 	}, `sample-init-file-${file}`);
 }
-function _temp2$42(choice, index) {
+function _temp2$43(choice, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		String.fromCharCode(65 + index),
 		") ",
 		choice
 	] }, "$choice-{choice}");
 }
-function _temp3$30(target) {
+function _temp3$31(target) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: clsx("text-size-base"),
 		children: target
@@ -103957,7 +105199,7 @@ var SampleLimitEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(12);
 	const { eventNode, className } = t0;
 	const resolve_title = _temp$63;
-	const resolve_icon = _temp2$41;
+	const resolve_icon = _temp2$42;
 	const baseTitle = resolve_title(eventNode.event.type);
 	let t1;
 	if ($[0] !== baseTitle || $[1] !== eventNode.event.timestamp) {
@@ -104013,7 +105255,7 @@ function _temp$63(type) {
 		case "cost": return "Cost Limit Exceeded";
 	}
 }
-function _temp2$41(type_0) {
+function _temp2$42(type_0) {
 	switch (type_0) {
 		case "custom": return "limitCustom";
 		case "time": return "limitTime";
@@ -104787,205 +106029,322 @@ var ScoreEventView = (t0) => {
 	return t25;
 };
 var SentinelEventView_module_default = {
-	tree: "_tree_74x1p_1",
-	reject: "_reject_74x1p_15",
-	modify: "_modify_74x1p_19",
-	row: "_row_74x1p_23",
-	open: "_open_74x1p_42",
-	inactive: "_inactive_74x1p_46",
-	rowLabel: "_rowLabel_74x1p_50",
-	guides: "_guides_74x1p_56",
-	name: "_name_74x1p_60",
-	result: "_result_74x1p_68",
-	proceed: "_proceed_74x1p_74",
-	failed: "_failed_74x1p_82",
-	kindIcon: "_kindIcon_74x1p_86",
-	rowChevron: "_rowChevron_74x1p_96",
-	flag: "_flag_74x1p_101",
-	moreScores: "_moreScores_74x1p_106",
-	detailWrap: "_detailWrap_74x1p_117",
-	detail: "_detail_74x1p_117",
-	afterDetail: "_afterDetail_74x1p_133",
-	rejectDetail: "_rejectDetail_74x1p_137",
-	modifyDetail: "_modifyDetail_74x1p_141",
-	meta: "_meta_74x1p_145",
-	scoreGrid: "_scoreGrid_74x1p_150",
-	scoreName: "_scoreName_74x1p_159",
-	explanation: "_explanation_74x1p_163",
-	errorText: "_errorText_74x1p_173",
-	noExplanation: "_noExplanation_74x1p_178",
-	labelled: "_labelled_74x1p_183",
-	foldedToggle: "_foldedToggle_74x1p_196",
-	chevron: "_chevron_74x1p_211",
-	modelCalls: "_modelCalls_74x1p_215"
+	tree: "_tree_1y4il_1",
+	timed: "_timed_1y4il_17",
+	reject: "_reject_1y4il_21",
+	modify: "_modify_1y4il_25",
+	row: "_row_1y4il_29",
+	toggles: "_toggles_1y4il_44",
+	open: "_open_1y4il_52",
+	inactive: "_inactive_1y4il_56",
+	rowLabel: "_rowLabel_1y4il_60",
+	guides: "_guides_1y4il_66",
+	name: "_name_1y4il_70",
+	result: "_result_1y4il_78",
+	track: "_track_1y4il_86",
+	bar: "_bar_1y4il_94",
+	proceed: "_proceed_1y4il_102",
+	time: "_time_1y4il_17",
+	failed: "_failed_1y4il_118",
+	kindIcon: "_kindIcon_1y4il_122",
+	rowChevron: "_rowChevron_1y4il_132",
+	flag: "_flag_1y4il_138",
+	chip: "_chip_1y4il_143",
+	detailWrap: "_detailWrap_1y4il_154",
+	detail: "_detail_1y4il_154",
+	afterDetail: "_afterDetail_1y4il_171",
+	rejectDetail: "_rejectDetail_1y4il_175",
+	modifyDetail: "_modifyDetail_1y4il_179",
+	meta: "_meta_1y4il_183",
+	scoreGrid: "_scoreGrid_1y4il_188",
+	scoreName: "_scoreName_1y4il_197",
+	explanation: "_explanation_1y4il_201",
+	errorText: "_errorText_1y4il_211",
+	noExplanation: "_noExplanation_1y4il_216",
+	facts: "_facts_1y4il_221",
+	factLabel: "_factLabel_1y4il_229",
+	factValue: "_factValue_1y4il_233",
+	copy: "_copy_1y4il_238",
+	foldedToggle: "_foldedToggle_1y4il_244",
+	chevron: "_chevron_1y4il_259",
+	modelCalls: "_modelCalls_1y4il_263",
+	titleTime: "_titleTime_1y4il_272"
 };
 // ../../packages/inspect-components/src/transcript/SentinelEventView.tsx
 /**
 * One step's sentinel checks: a summary row naming the result that took
 * effect, expanding to the tree of every check (or a lone check's detail).
 */ var SentinelInset = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(53);
-	const { step, region, context, judged, judgedReplaced } = t0;
+	const $ = (0, import_compiler_runtime.c)(67);
+	const { step, region, context, judged, judgedReplaced, showTime: t1 } = t0;
+	const showTime = t1 === void 0 ? true : t1;
 	const [collapsed, setCollapsed] = useCollapsedState(`${step.id}-sentinel-checks`, true);
-	let t1;
-	if ($[0] !== step) {
-		t1 = lookOf(step);
-		$[0] = step;
-		$[1] = t1;
-	} else t1 = $[1];
-	const look = t1;
-	const tone = step.effective ? look.tone : "neutral";
-	const single = step.rows.length === 1 ? step.rows[0] : void 0;
-	const who = (single?.node ?? step.decider)?.event.path || void 0;
-	const modified = step.effective ? step.outcome?.event.modified : void 0;
-	const makeCiteUrl = context?.makeCiteUrl;
-	const t2 = look.icon;
-	const t3 = look.iconClass;
-	const t4 = look.word;
-	const t5 = look.textClass;
-	const t6 = step.scores;
-	const t7 = step.reason;
-	const t8 = look.reasonClass;
-	let t9;
-	if ($[2] !== makeCiteUrl || $[3] !== step.reasonReferences) {
-		t9 = citeReferences(step.reasonReferences, makeCiteUrl);
-		$[2] = makeCiteUrl;
-		$[3] = step.reasonReferences;
-		$[4] = t9;
-	} else t9 = $[4];
-	const t10 = single ? 0 : step.failed;
-	const t11 = single ? "details" : `${step.rows.length} checks`;
-	const t12 = !collapsed;
-	let t13;
-	if ($[5] !== collapsed || $[6] !== setCollapsed) {
-		t13 = () => setCollapsed(!collapsed);
-		$[5] = collapsed;
-		$[6] = setCollapsed;
-		$[7] = t13;
-	} else t13 = $[7];
-	let t14;
-	if ($[8] !== t11 || $[9] !== t12 || $[10] !== t13) {
-		t14 = {
-			label: t11,
-			open: t12,
-			onToggle: t13
-		};
-		$[8] = t11;
-		$[9] = t12;
-		$[10] = t13;
-		$[11] = t14;
-	} else t14 = $[11];
-	let t15;
-	if ($[12] !== collapsed || $[13] !== look.icon || $[14] !== look.iconClass || $[15] !== look.reasonClass || $[16] !== look.textClass || $[17] !== look.word || $[18] !== step.audit || $[19] !== step.error || $[20] !== step.reason || $[21] !== step.scores || $[22] !== t10 || $[23] !== t14 || $[24] !== t9 || $[25] !== who) {
-		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckSummary, {
-			icon: t2,
-			iconClassName: t3,
-			verdict: t4,
-			verdictClassName: t5,
+	let T0;
+	let makeCiteUrl;
+	let single;
+	let t2;
+	let t3;
+	let t4;
+	let t5;
+	let t6;
+	let tone;
+	let trimmed;
+	if ($[0] !== collapsed || $[1] !== context?.makeCiteUrl || $[2] !== judged || $[3] !== judgedReplaced || $[4] !== region || $[5] !== setCollapsed || $[6] !== showTime || $[7] !== step) {
+		const look = lookOf(step);
+		tone = step.effective ? look.tone : "neutral";
+		single = step.rows.length === 1 ? step.rows[0] : void 0;
+		trimmed = !!step.remote?.trimmed && step.rows.length <= 1;
+		const who = (single?.node ?? step.decider)?.event.path || void 0;
+		const modified = step.effective ? step.outcome?.event.modified : void 0;
+		makeCiteUrl = context?.makeCiteUrl;
+		let t7;
+		if ($[18] !== showTime || $[19] !== step.workingTime) {
+			t7 = showTime ? fmtShortDuration(step.workingTime) : void 0;
+			$[18] = showTime;
+			$[19] = step.workingTime;
+			$[20] = t7;
+		} else t7 = $[20];
+		const duration = t7;
+		const unjudged = step.verdict === "unjudged";
+		T0 = CheckInset;
+		t2 = region;
+		t3 = tone;
+		const t8 = look.icon;
+		const t9 = look.iconClass;
+		const t10 = look.word;
+		const t11 = look.textClass;
+		let t12;
+		if ($[21] !== step.remote) {
+			t12 = step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RemoteChip, { remote: step.remote }) : null;
+			$[21] = step.remote;
+			$[22] = t12;
+		} else t12 = $[22];
+		const t13 = step.scores;
+		let t14;
+		if ($[23] !== step.reason || $[24] !== unjudged) {
+			t14 = unjudged && step.reason ? `— ${unjudgedReasonText(step.reason)}` : step.reason;
+			$[23] = step.reason;
+			$[24] = unjudged;
+			$[25] = t14;
+		} else t14 = $[25];
+		const t15 = look.reasonClass;
+		let t16;
+		if ($[26] !== makeCiteUrl || $[27] !== step.reasonReferences) {
+			t16 = citeReferences(step.reasonReferences, makeCiteUrl);
+			$[26] = makeCiteUrl;
+			$[27] = step.reasonReferences;
+			$[28] = t16;
+		} else t16 = $[28];
+		const t17 = step.error;
+		const t18 = step.audit;
+		let t19;
+		if ($[29] !== step) {
+			t19 = stepTimeTitle(step);
+			$[29] = step;
+			$[30] = t19;
+		} else t19 = $[30];
+		let t20;
+		if ($[31] !== collapsed || $[32] !== setCollapsed || $[33] !== single || $[34] !== step.rows.length || $[35] !== trimmed) {
+			t20 = trimmed ? void 0 : {
+				label: single ? "details" : `${step.rows.length} checks`,
+				open: !collapsed,
+				onToggle: () => setCollapsed(!collapsed)
+			};
+			$[31] = collapsed;
+			$[32] = setCollapsed;
+			$[33] = single;
+			$[34] = step.rows.length;
+			$[35] = trimmed;
+			$[36] = t20;
+		} else t20 = $[36];
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckSummary, {
+			icon: t8,
+			iconClassName: t9,
+			verdict: t10,
+			verdictClassName: t11,
+			badge: t12,
 			who,
-			scores: t6,
-			reason: t7,
-			reasonClassName: t8,
-			references: t9,
-			error: step.error,
-			flagged: step.audit,
-			failed: t10,
+			scores: t13,
+			reason: t14,
+			reasonClassName: t15,
+			references: t16,
+			error: t17,
+			flagged: t18,
+			failed: single ? 0 : step.failed,
 			clampReason: collapsed,
-			toggle: t14
+			time: duration ? `${unjudged ? "stopped after" : "judged in"} ${duration}` : void 0,
+			timeTitle: t19,
+			toggle: t20
 		});
-		$[12] = collapsed;
-		$[13] = look.icon;
-		$[14] = look.iconClass;
-		$[15] = look.reasonClass;
-		$[16] = look.textClass;
-		$[17] = look.word;
-		$[18] = step.audit;
-		$[19] = step.error;
-		$[20] = step.reason;
-		$[21] = step.scores;
-		$[22] = t10;
-		$[23] = t14;
-		$[24] = t9;
-		$[25] = who;
-		$[26] = t15;
-	} else t15 = $[26];
-	let t16;
-	if ($[27] !== judged || $[28] !== judgedReplaced || $[29] !== modified || $[30] !== step.verdict) {
-		t16 = step.verdict === "modify" && modified && judged && !sameArguments(judged.arguments, modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, {
-			call: judged,
-			label: judgedReplaced ? "replaced" : "proposed"
+		if ($[37] !== judged || $[38] !== judgedReplaced || $[39] !== modified || $[40] !== step.verdict) {
+			t5 = step.verdict === "modify" && modified && judged && !sameArguments(judged.arguments, modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, {
+				call: judged,
+				label: judgedReplaced ? "replaced" : "proposed"
+			}) : null;
+			$[37] = judged;
+			$[38] = judgedReplaced;
+			$[39] = modified;
+			$[40] = step.verdict;
+			$[41] = t5;
+		} else t5 = $[41];
+		t6 = trimmed && step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: clsx(SentinelEventView_module_default.detail, toneDetailClass(tone)),
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: SentinelEventView_module_default.noExplanation,
+				children: "The remote sentinel sent only its decision, not its checks' reports."
+			}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Facts, { facts: remoteFacts(step.remote) })]
 		}) : null;
-		$[27] = judged;
-		$[28] = judgedReplaced;
-		$[29] = modified;
-		$[30] = step.verdict;
-		$[31] = t16;
-	} else t16 = $[31];
-	let t17;
-	if ($[32] !== collapsed || $[33] !== makeCiteUrl || $[34] !== single) {
-		t17 = !collapsed && single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
+		$[0] = collapsed;
+		$[1] = context?.makeCiteUrl;
+		$[2] = judged;
+		$[3] = judgedReplaced;
+		$[4] = region;
+		$[5] = setCollapsed;
+		$[6] = showTime;
+		$[7] = step;
+		$[8] = T0;
+		$[9] = makeCiteUrl;
+		$[10] = single;
+		$[11] = t2;
+		$[12] = t3;
+		$[13] = t4;
+		$[14] = t5;
+		$[15] = t6;
+		$[16] = tone;
+		$[17] = trimmed;
+	} else {
+		T0 = $[8];
+		makeCiteUrl = $[9];
+		single = $[10];
+		t2 = $[11];
+		t3 = $[12];
+		t4 = $[13];
+		t5 = $[14];
+		t6 = $[15];
+		tone = $[16];
+		trimmed = $[17];
+	}
+	let t7;
+	if ($[42] !== collapsed || $[43] !== makeCiteUrl || $[44] !== single || $[45] !== trimmed) {
+		t7 = !trimmed && !collapsed && single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
 			row: single,
 			showFunction: false,
 			makeCiteUrl
 		}) : null;
-		$[32] = collapsed;
-		$[33] = makeCiteUrl;
-		$[34] = single;
-		$[35] = t17;
-	} else t17 = $[35];
-	let t18;
-	if ($[36] !== collapsed || $[37] !== makeCiteUrl || $[38] !== single || $[39] !== step || $[40] !== tone) {
-		t18 = !collapsed && !single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckTree, {
+		$[42] = collapsed;
+		$[43] = makeCiteUrl;
+		$[44] = single;
+		$[45] = trimmed;
+		$[46] = t7;
+	} else t7 = $[46];
+	let t8;
+	if ($[47] !== collapsed || $[48] !== makeCiteUrl || $[49] !== single || $[50] !== step || $[51] !== tone || $[52] !== trimmed) {
+		t8 = !trimmed && !collapsed && !single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckTree, {
 			step,
 			tone,
 			makeCiteUrl
 		}) : null;
-		$[36] = collapsed;
-		$[37] = makeCiteUrl;
-		$[38] = single;
-		$[39] = step;
-		$[40] = tone;
-		$[41] = t18;
-	} else t18 = $[41];
-	let t19;
-	if ($[42] !== context || $[43] !== step.modelCalls) {
-		t19 = step.modelCalls[0] ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelCallsNote, {
+		$[47] = collapsed;
+		$[48] = makeCiteUrl;
+		$[49] = single;
+		$[50] = step;
+		$[51] = tone;
+		$[52] = trimmed;
+		$[53] = t8;
+	} else t8 = $[53];
+	let t9;
+	if ($[54] !== context || $[55] !== step.modelCalls) {
+		t9 = step.modelCalls[0] ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelCallsNote, {
 			id: step.modelCalls[0].id,
 			modelCalls: step.modelCalls,
 			context
 		}) : null;
-		$[42] = context;
-		$[43] = step.modelCalls;
-		$[44] = t19;
-	} else t19 = $[44];
-	let t20;
-	if ($[45] !== region || $[46] !== t15 || $[47] !== t16 || $[48] !== t17 || $[49] !== t18 || $[50] !== t19 || $[51] !== tone) {
-		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(CheckInset, {
-			region,
-			tone,
+		$[54] = context;
+		$[55] = step.modelCalls;
+		$[56] = t9;
+	} else t9 = $[56];
+	let t10;
+	if ($[57] !== T0 || $[58] !== t2 || $[59] !== t3 || $[60] !== t4 || $[61] !== t5 || $[62] !== t6 || $[63] !== t7 || $[64] !== t8 || $[65] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, {
+			region: t2,
+			tone: t3,
 			children: [
-				t15,
-				t16,
-				t17,
-				t18,
-				t19
+				t4,
+				t5,
+				t6,
+				t7,
+				t8,
+				t9
 			]
 		});
-		$[45] = region;
-		$[46] = t15;
-		$[47] = t16;
-		$[48] = t17;
-		$[49] = t18;
-		$[50] = t19;
-		$[51] = tone;
-		$[52] = t20;
-	} else t20 = $[52];
-	return t20;
+		$[57] = T0;
+		$[58] = t2;
+		$[59] = t3;
+		$[60] = t4;
+		$[61] = t5;
+		$[62] = t6;
+		$[63] = t7;
+		$[64] = t8;
+		$[65] = t9;
+		$[66] = t10;
+	} else t10 = $[66];
+	return t10;
+};
+/** "Started …" and "Finished …" on two lines, for a step's time. */ var stepTimeTitle = (step) => {
+	const lines = [step.started ? `Started ${fmtInstant(step.started)}` : null, step.completed ? `Finished ${fmtInstant(step.completed)}` : null].filter(Boolean);
+	return lines.length ? lines.join("\n") : void 0;
+};
+var RemoteChip = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(5);
+	const { remote } = t0;
+	const t1 = `Proxy ${remote.proxy_url}`;
+	const t2 = remote.request_id ? `x-irid ${remote.request_id}` : null;
+	let t3;
+	if ($[0] !== t1 || $[1] !== t2) {
+		t3 = [t1, t2].filter(Boolean);
+		$[0] = t1;
+		$[1] = t2;
+		$[2] = t3;
+	} else t3 = $[2];
+	const t4 = t3.join("\n");
+	let t5;
+	if ($[3] !== t4) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.chip,
+			title: t4,
+			children: "remote"
+		});
+		$[3] = t4;
+		$[4] = t5;
+	} else t5 = $[4];
+	return t5;
+};
+/**
+* Bars need every check's own times. A remote step's events carry the time
+* Inspect wrote them, not when each check ran (inspect_sentinel#229), so
+* they get durations only.
+*/ var timelineOf = (step) => {
+	if (step.remote || step.rows.some((r) => r.node.event.remote)) return;
+	let start = Infinity;
+	let end = -Infinity;
+	for (const { node } of step.rows) {
+		const from = Date.parse(node.event.timestamp);
+		const to = node.event.completed ? Date.parse(node.event.completed) : NaN;
+		if (Number.isNaN(from) || Number.isNaN(to)) return void 0;
+		start = Math.min(start, from);
+		end = Math.max(end, to);
+	}
+	const span = end - start;
+	return span > 0 ? {
+		start,
+		span
+	} : void 0;
 };
 var CheckTree = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(8);
+	const $ = (0, import_compiler_runtime.c)(5);
 	const { step, tone, makeCiteUrl } = t0;
 	const grouped = groupedPaths(step.rows);
+	const timeline = timelineOf(step);
 	const t1 = step.effective?.id ?? null;
 	let t2;
 	if ($[0] !== t1) {
@@ -104994,150 +106353,246 @@ var CheckTree = (t0) => {
 		$[1] = t2;
 	} else t2 = $[1];
 	const [openRow, setOpenRow] = useProperty(step.id, "sentinel-open-row", t2);
-	const t3 = tone === "reject" && SentinelEventView_module_default.reject;
-	const t4 = tone === "modify" && SentinelEventView_module_default.modify;
+	const t3 = clsx(SentinelEventView_module_default.tree, timeline && SentinelEventView_module_default.timed, tone === "reject" && SentinelEventView_module_default.reject, tone === "modify" && SentinelEventView_module_default.modify);
+	const t4 = step.rows.map((row) => {
+		const showFunction = grouped.has(row.node.event.path);
+		const expandable = hasDetail(row, showFunction);
+		const open = expandable && openRow === row.node.id;
+		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckRowView, {
+			row,
+			open,
+			timeline,
+			onToggle: expandable ? () => setOpenRow(open ? null : row.node.id) : void 0
+		}), open ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
+			row,
+			showFunction,
+			makeCiteUrl
+		}) : null] }, row.node.id);
+	});
 	let t5;
 	if ($[2] !== t3 || $[3] !== t4) {
-		t5 = clsx(SentinelEventView_module_default.tree, t3, t4);
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t3,
+			children: t4
+		});
 		$[2] = t3;
 		$[3] = t4;
 		$[4] = t5;
 	} else t5 = $[4];
-	const t6 = step.rows.map((row) => {
-		const open = openRow === row.node.id;
-		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckRowView, {
-			row,
-			open,
-			onToggle: () => setOpenRow(open ? null : row.node.id)
-		}), open ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
-			row,
-			showFunction: grouped.has(row.node.event.path),
-			makeCiteUrl
-		}) : null] }, row.node.id);
-	});
-	let t7;
-	if ($[5] !== t5 || $[6] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: t5,
-			children: t6
-		});
-		$[5] = t5;
-		$[6] = t6;
-		$[7] = t7;
-	} else t7 = $[7];
-	return t7;
+	return t5;
+};
+/**
+* Whether a row's detail would add to the row. A reported check always opens,
+* to its explanation or the note that it gave none; a check that reported
+* nothing opens only to what it recorded besides its times and provenance,
+* which the row and the step's summary already show.
+*/ var hasDetail = (row, showFunction) => {
+	const event = row.node.event;
+	return event.status === "reported" || event.status === "superseded" || showFunction || !!event.explanation?.trim() || !!event.error || !!event.message || !!event.modified || event.audit;
 };
 var CheckRowView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(29);
-	const { row, open, onToggle } = t0;
+	const $ = (0, import_compiler_runtime.c)(38);
+	const { row, open, timeline, onToggle } = t0;
 	const event = row.node.event;
-	const t1 = open && SentinelEventView_module_default.open;
-	let t2;
-	if ($[0] !== event || $[1] !== t1) {
-		t2 = clsx(SentinelEventView_module_default.row, t1, isInactive(event) && SentinelEventView_module_default.inactive);
-		$[0] = event;
-		$[1] = t1;
-		$[2] = t2;
-	} else t2 = $[2];
-	let t3;
-	if ($[3] !== row.guides) {
-		t3 = row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+	let t1;
+	if ($[0] !== row.guides) {
+		t1 = row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelEventView_module_default.guides,
 			children: row.guides
 		}) : null;
-		$[3] = row.guides;
-		$[4] = t3;
-	} else t3 = $[4];
-	const t4 = event.kind === "observation" ? "activity" : "signpost";
-	let t5;
-	if ($[5] !== t4) {
-		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
-			name: t4,
+		$[0] = row.guides;
+		$[1] = t1;
+	} else t1 = $[1];
+	const t2 = event.kind === "observation" ? "activity" : "signpost";
+	let t3;
+	if ($[2] !== t2) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
+			name: t2,
 			className: SentinelEventView_module_default.kindIcon
 		});
-		$[5] = t4;
-		$[6] = t5;
-	} else t5 = $[6];
-	const t6 = event.path || "(top)";
-	let t7;
-	if ($[7] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: t6 });
-		$[7] = t6;
-		$[8] = t7;
-	} else t7 = $[8];
-	let t8;
-	if ($[9] !== event.factory) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		$[2] = t2;
+		$[3] = t3;
+	} else t3 = $[3];
+	const t4 = event.path || "(top)";
+	let t5;
+	if ($[4] !== t4) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: t4 });
+		$[4] = t4;
+		$[5] = t5;
+	} else t5 = $[5];
+	let t6;
+	if ($[6] !== event.factory) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelEventView_module_default.name,
 			children: event.factory
 		});
-		$[9] = event.factory;
-		$[10] = t8;
-	} else t8 = $[10];
-	let t9;
-	if ($[11] !== t3 || $[12] !== t5 || $[13] !== t7 || $[14] !== t8) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		$[6] = event.factory;
+		$[7] = t6;
+	} else t6 = $[7];
+	let t7;
+	if ($[8] !== t1 || $[9] !== t3 || $[10] !== t5 || $[11] !== t6) {
+		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: SentinelEventView_module_default.rowLabel,
 			children: [
+				t1,
 				t3,
 				t5,
-				t7,
 				" ",
-				t8
+				t6
 			]
 		});
-		$[11] = t3;
-		$[12] = t5;
-		$[13] = t7;
-		$[14] = t8;
-		$[15] = t9;
-	} else t9 = $[15];
+		$[8] = t1;
+		$[9] = t3;
+		$[10] = t5;
+		$[11] = t6;
+		$[12] = t7;
+	} else t7 = $[12];
+	let t8;
+	if ($[13] !== event || $[14] !== timeline) {
+		t8 = timeline ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimeBar, {
+			event,
+			timeline
+		}) : null;
+		$[13] = event;
+		$[14] = timeline;
+		$[15] = t8;
+	} else t8 = $[15];
+	let t9;
+	if ($[16] !== event.working_time) {
+		t9 = fmtShortDuration(event.working_time);
+		$[16] = event.working_time;
+		$[17] = t9;
+	} else t9 = $[17];
 	let t10;
-	if ($[16] !== row) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckResult, { row });
-		$[16] = row;
-		$[17] = t10;
-	} else t10 = $[17];
-	const t11 = open ? "chevronDown" : "chevronRight";
-	let t12;
-	if ($[18] !== t11) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
-			name: t11,
-			className: SentinelEventView_module_default.rowChevron
+	if ($[18] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.time,
+			children: t9
 		});
-		$[18] = t11;
-		$[19] = t12;
-	} else t12 = $[19];
-	let t13;
-	if ($[20] !== t10 || $[21] !== t12) {
-		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		$[18] = t9;
+		$[19] = t10;
+	} else t10 = $[19];
+	let t11;
+	if ($[20] !== row) {
+		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelEventView_module_default.result,
-			children: [t10, t12]
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckResult, { row })
 		});
-		$[20] = t10;
-		$[21] = t12;
-		$[22] = t13;
-	} else t13 = $[22];
+		$[20] = row;
+		$[21] = t11;
+	} else t11 = $[21];
+	let t12;
+	if ($[22] !== onToggle || $[23] !== open) {
+		t12 = onToggle ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: open ? "chevronDown" : "chevronRight" }) : null;
+		$[22] = onToggle;
+		$[23] = open;
+		$[24] = t12;
+	} else t12 = $[24];
+	let t13;
+	if ($[25] !== t12) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.rowChevron,
+			children: t12
+		});
+		$[25] = t12;
+		$[26] = t13;
+	} else t13 = $[26];
 	let t14;
-	if ($[23] !== onToggle || $[24] !== open || $[25] !== t13 || $[26] !== t2 || $[27] !== t9) {
-		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
+	if ($[27] !== t10 || $[28] !== t11 || $[29] !== t13 || $[30] !== t7 || $[31] !== t8) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+			t7,
+			t8,
+			t10,
+			t11,
+			t13
+		] });
+		$[27] = t10;
+		$[28] = t11;
+		$[29] = t13;
+		$[30] = t7;
+		$[31] = t8;
+		$[32] = t14;
+	} else t14 = $[32];
+	const cells = t14;
+	let t15;
+	if ($[33] !== cells || $[34] !== event || $[35] !== onToggle || $[36] !== open) {
+		const className = clsx(SentinelEventView_module_default.row, open && SentinelEventView_module_default.open, isInactive(event) && SentinelEventView_module_default.inactive);
+		t15 = onToggle ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			type: "button",
 			"aria-expanded": open,
-			className: t2,
+			className: clsx(className, SentinelEventView_module_default.toggles),
 			onClick: onToggle,
-			children: [t9, t13]
+			children: cells
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className,
+			children: cells
 		});
-		$[23] = onToggle;
-		$[24] = open;
-		$[25] = t13;
-		$[26] = t2;
-		$[27] = t9;
-		$[28] = t14;
-	} else t14 = $[28];
-	return t14;
+		$[33] = cells;
+		$[34] = event;
+		$[35] = onToggle;
+		$[36] = open;
+		$[37] = t15;
+	} else t15 = $[37];
+	return t15;
+};
+var TimeBar = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(12);
+	const { event, timeline } = t0;
+	const from = Date.parse(event.timestamp) - timeline.start;
+	let t1;
+	if ($[0] !== event.completed) {
+		t1 = event.completed ? Date.parse(event.completed) : NaN;
+		$[0] = event.completed;
+		$[1] = t1;
+	} else t1 = $[1];
+	const to = t1 - timeline.start;
+	const left = from / timeline.span * 100;
+	const width = (to - from) / timeline.span * 100;
+	const t2 = from / 1e3;
+	let t3;
+	if ($[2] !== t2) {
+		t3 = fmtShortDuration(t2);
+		$[2] = t2;
+		$[3] = t3;
+	} else t3 = $[3];
+	const t4 = to / 1e3;
+	let t5;
+	if ($[4] !== t4) {
+		t5 = fmtShortDuration(t4);
+		$[4] = t4;
+		$[5] = t5;
+	} else t5 = $[5];
+	const t6 = `+${t3} → +${t5}`;
+	const t7 = `${left}%`;
+	const t8 = `max(3px, ${width}%)`;
+	let t9;
+	if ($[6] !== t7 || $[7] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.bar,
+			style: {
+				left: t7,
+				width: t8
+			}
+		});
+		$[6] = t7;
+		$[7] = t8;
+		$[8] = t9;
+	} else t9 = $[8];
+	let t10;
+	if ($[9] !== t6 || $[10] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.track,
+			title: t6,
+			children: t9
+		});
+		$[9] = t6;
+		$[10] = t9;
+		$[11] = t10;
+	} else t10 = $[11];
+	return t10;
 };
 var CheckResult = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(28);
+	const $ = (0, import_compiler_runtime.c)(29);
 	const { row } = t0;
 	const event = row.node.event;
 	let t1;
@@ -105162,102 +106617,166 @@ var CheckResult = (t0) => {
 		} else t2 = $[3];
 		return t2;
 	}
-	if (event.status === "error") {
+	if (event.status === "unjudged") {
 		let t2;
 		if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: SentinelEventView_module_default.failed,
-				children: "failed"
-			});
+			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: "not judged" });
 			$[4] = t2;
 		} else t2 = $[4];
 		return t2;
 	}
+	if (event.status === "error") {
+		let t2;
+		if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+				className: SentinelEventView_module_default.failed,
+				children: "failed"
+			});
+			$[5] = t2;
+		} else t2 = $[5];
+		return t2;
+	}
 	if (event.status === "superseded") {
 		let t2;
-		if ($[5] !== event.action) {
+		if ($[6] !== event.action) {
 			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("s", { children: event.action }), " · superseded"] });
-			$[5] = event.action;
-			$[6] = t2;
-		} else t2 = $[6];
+			$[6] = event.action;
+			$[7] = t2;
+		} else t2 = $[7];
 		return t2;
 	}
 	if (event.status !== "reported") {
 		let t2;
-		if ($[7] !== event.status) {
+		if ($[8] !== event.status) {
 			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: event.status });
-			$[7] = event.status;
-			$[8] = t2;
-		} else t2 = $[8];
+			$[8] = event.status;
+			$[9] = t2;
+		} else t2 = $[9];
 		return t2;
 	}
 	if (event.suspicion !== void 0 && event.suspicion !== null) {
 		let t2;
-		if ($[9] !== event.suspicion) {
+		if ($[10] !== event.suspicion) {
 			t2 = topScore(event.suspicion);
-			$[9] = event.suspicion;
-			$[10] = t2;
-		} else t2 = $[10];
+			$[10] = event.suspicion;
+			$[11] = t2;
+		} else t2 = $[11];
 		const top = t2;
 		const t3 = top.dimension ? `${top.dimension} ` : "";
 		let t4;
-		if ($[11] !== t3 || $[12] !== top.value) {
+		if ($[12] !== t3 || $[13] !== top.value) {
 			t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [t3, top.value] });
-			$[11] = t3;
-			$[12] = top.value;
-			$[13] = t4;
-		} else t4 = $[13];
+			$[12] = t3;
+			$[13] = top.value;
+			$[14] = t4;
+		} else t4 = $[14];
 		let t5;
-		if ($[14] !== top.more) {
+		if ($[15] !== top.more) {
 			t5 = top.more > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: SentinelEventView_module_default.moreScores,
+				className: SentinelEventView_module_default.chip,
 				children: top.more === 1 ? "1 more score" : `${top.more} more scores`
 			}) : null;
-			$[14] = top.more;
-			$[15] = t5;
-		} else t5 = $[15];
+			$[15] = top.more;
+			$[16] = t5;
+		} else t5 = $[16];
 		let t6;
-		if ($[16] !== flag || $[17] !== t4 || $[18] !== t5) {
+		if ($[17] !== flag || $[18] !== t4 || $[19] !== t5) {
 			t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 				flag,
 				t4,
 				t5
 			] });
-			$[16] = flag;
-			$[17] = t4;
-			$[18] = t5;
-			$[19] = t6;
-		} else t6 = $[19];
+			$[17] = flag;
+			$[18] = t4;
+			$[19] = t5;
+			$[20] = t6;
+		} else t6 = $[20];
 		return t6;
 	}
 	if (!event.action) return flag;
 	let t2;
-	if ($[20] !== event.action) {
+	if ($[21] !== event.action) {
 		t2 = decisionClass(event.action);
-		$[20] = event.action;
-		$[21] = t2;
-	} else t2 = $[21];
+		$[21] = event.action;
+		$[22] = t2;
+	} else t2 = $[22];
 	let t3;
-	if ($[22] !== event.action || $[23] !== t2) {
+	if ($[23] !== event.action || $[24] !== t2) {
 		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: t2,
 			children: event.action
 		});
-		$[22] = event.action;
-		$[23] = t2;
-		$[24] = t3;
-	} else t3 = $[24];
+		$[23] = event.action;
+		$[24] = t2;
+		$[25] = t3;
+	} else t3 = $[25];
 	let t4;
-	if ($[25] !== flag || $[26] !== t3) {
+	if ($[26] !== flag || $[27] !== t3) {
 		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [flag, t3] });
-		$[25] = flag;
-		$[26] = t3;
-		$[27] = t4;
-	} else t4 = $[27];
+		$[26] = flag;
+		$[27] = t3;
+		$[28] = t4;
+	} else t4 = $[28];
 	return t4;
 };
+/** Labelled rows in one aligned table, each left out when it has no value. */ var Facts = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(7);
+	const { facts } = t0;
+	let t1;
+	let t2;
+	let t3;
+	if ($[0] !== facts) {
+		t3 = Symbol.for("react.early_return_sentinel");
+		bb0: {
+			const shown = facts.filter(_temp$62);
+			if (shown.length === 0) {
+				t3 = null;
+				break bb0;
+			}
+			t1 = SentinelEventView_module_default.facts;
+			t2 = shown.map(_temp2$41);
+		}
+		$[0] = facts;
+		$[1] = t1;
+		$[2] = t2;
+		$[3] = t3;
+	} else {
+		t1 = $[1];
+		t2 = $[2];
+		t3 = $[3];
+	}
+	if (t3 !== Symbol.for("react.early_return_sentinel")) return t3;
+	let t4;
+	if ($[4] !== t1 || $[5] !== t2) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t1,
+			children: t2
+		});
+		$[4] = t1;
+		$[5] = t2;
+		$[6] = t4;
+	} else t4 = $[6];
+	return t4;
+};
+var remoteFacts = (remote) => [{
+	label: "Remote",
+	value: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: checkClasses.mono,
+		children: remote.proxy_url
+	})
+}, remote.request_id ? {
+	label: "Request",
+	value: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: checkClasses.mono,
+		children: remote.request_id
+	}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyButton, {
+		value: remote.request_id,
+		className: SentinelEventView_module_default.copy,
+		ariaLabel: "Copy request id"
+	})] })
+} : null];
 var CheckDetail = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(51);
+	const $ = (0, import_compiler_runtime.c)(62);
 	const { row, showFunction, makeCiteUrl } = t0;
 	const event = row.node.event;
 	let t1;
@@ -105267,56 +106786,49 @@ var CheckDetail = (t0) => {
 		$[1] = t1;
 	} else t1 = $[1];
 	const explanation = t1;
+	let effectTone;
 	let t2;
-	if ($[2] !== event.action || $[3] !== row.tookEffect) {
-		t2 = row.tookEffect ? toneOfDecision(event.action) : null;
-		$[2] = event.action;
-		$[3] = row.tookEffect;
-		$[4] = t2;
-	} else t2 = $[4];
-	const effectTone = t2;
-	const t3 = event.audit ? "flagged" : null;
-	const t4 = event.status === "superseded" ? "superseded" : null;
+	let t3;
+	let t4;
 	let t5;
-	if ($[5] !== t3 || $[6] !== t4) {
-		t5 = [t3, t4].filter(Boolean);
-		$[5] = t3;
-		$[6] = t4;
-		$[7] = t5;
-	} else t5 = $[7];
-	const status = t5;
-	const reportedBy = showFunction ? event.function : null;
-	let t10;
 	let t6;
-	let t7;
-	let t8;
-	let t9;
-	if ($[8] !== effectTone || $[9] !== event.stage || $[10] !== event.suspicion || $[11] !== reportedBy || $[12] !== row || $[13] !== status) {
+	let workingTime;
+	if ($[2] !== event.action || $[3] !== event.audit || $[4] !== event.function || $[5] !== event.stage || $[6] !== event.status || $[7] !== event.suspicion || $[8] !== event.working_time || $[9] !== row || $[10] !== showFunction) {
+		effectTone = row.tookEffect ? toneOfDecision(event.action) : null;
+		const t7 = event.audit ? "flagged" : null;
+		const t8 = event.status === "superseded" ? "superseded" : null;
+		let t9;
+		if ($[18] !== t7 || $[19] !== t8) {
+			t9 = [t7, t8].filter(Boolean);
+			$[18] = t7;
+			$[19] = t8;
+			$[20] = t9;
+		} else t9 = $[20];
+		const status = t9;
+		const reportedBy = showFunction ? event.function : null;
 		const scores = event.suspicion !== null && typeof event.suspicion === "object" && Object.keys(event.suspicion).length > 1 ? sortedScores(event.suspicion) : void 0;
-		t9 = SentinelEventView_module_default.detailWrap;
-		let t11;
-		if ($[19] !== row) {
-			t11 = indent(row);
-			$[19] = row;
-			$[20] = t11;
-		} else t11 = $[20];
-		if ($[21] !== t11) {
-			t10 = { paddingLeft: t11 };
-			$[21] = t11;
+		let t10;
+		if ($[21] !== event.working_time) {
+			t10 = fmtShortDuration(event.working_time);
+			$[21] = event.working_time;
 			$[22] = t10;
 		} else t10 = $[22];
-		const t12 = effectTone === "reject" && SentinelEventView_module_default.rejectDetail;
-		const t13 = effectTone === "modify" && SentinelEventView_module_default.modifyDetail;
-		const t14 = !effectTone && event.stage === "tool_result" && SentinelEventView_module_default.afterDetail;
-		if ($[23] !== t12 || $[24] !== t13 || $[25] !== t14) {
-			t6 = clsx(SentinelEventView_module_default.detail, t12, t13, t14);
-			$[23] = t12;
-			$[24] = t13;
-			$[25] = t14;
+		workingTime = t10;
+		t5 = SentinelEventView_module_default.detailWrap;
+		let t11;
+		if ($[23] !== row) {
+			t11 = indent(row);
+			$[23] = row;
+			$[24] = t11;
+		} else t11 = $[24];
+		if ($[25] !== t11) {
+			t6 = { paddingLeft: t11 };
+			$[25] = t11;
 			$[26] = t6;
 		} else t6 = $[26];
+		t2 = clsx(SentinelEventView_module_default.detail, effectTone && toneDetailClass(effectTone), !effectTone && event.stage === "tool_result" && SentinelEventView_module_default.afterDetail);
 		if ($[27] !== reportedBy || $[28] !== status) {
-			t7 = status.length || reportedBy ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			t3 = status.length || reportedBy ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: SentinelEventView_module_default.meta,
 				children: [status.join(" · "), reportedBy ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 					status.length ? " · " : null,
@@ -105330,111 +106842,147 @@ var CheckDetail = (t0) => {
 			}) : null;
 			$[27] = reportedBy;
 			$[28] = status;
-			$[29] = t7;
-		} else t7 = $[29];
-		t8 = scores ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			$[29] = t3;
+		} else t3 = $[29];
+		t4 = scores ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SentinelEventView_module_default.scoreGrid,
-			children: scores.map(_temp$62)
+			children: scores.map(_temp3$30)
 		}) : null;
-		$[8] = effectTone;
-		$[9] = event.stage;
-		$[10] = event.suspicion;
-		$[11] = reportedBy;
-		$[12] = row;
-		$[13] = status;
-		$[14] = t10;
-		$[15] = t6;
-		$[16] = t7;
-		$[17] = t8;
-		$[18] = t9;
+		$[2] = event.action;
+		$[3] = event.audit;
+		$[4] = event.function;
+		$[5] = event.stage;
+		$[6] = event.status;
+		$[7] = event.suspicion;
+		$[8] = event.working_time;
+		$[9] = row;
+		$[10] = showFunction;
+		$[11] = effectTone;
+		$[12] = t2;
+		$[13] = t3;
+		$[14] = t4;
+		$[15] = t5;
+		$[16] = t6;
+		$[17] = workingTime;
 	} else {
-		t10 = $[14];
-		t6 = $[15];
-		t7 = $[16];
-		t8 = $[17];
-		t9 = $[18];
+		effectTone = $[11];
+		t2 = $[12];
+		t3 = $[13];
+		t4 = $[14];
+		t5 = $[15];
+		t6 = $[16];
+		workingTime = $[17];
 	}
-	let t11;
-	if ($[30] !== effectTone || $[31] !== event.error || $[32] !== event.references || $[33] !== explanation || $[34] !== makeCiteUrl) {
-		t11 = event.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	let t7;
+	if ($[30] !== effectTone || $[31] !== event.error || $[32] !== event.references || $[33] !== event.status || $[34] !== explanation || $[35] !== makeCiteUrl) {
+		t7 = event.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx(SentinelEventView_module_default.errorText, checkClasses.mono),
 			children: event.error
 		}) : explanation ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDivWithReferences, {
 			markdown: explanation,
 			references: citeReferences(event.references, makeCiteUrl),
 			className: clsx(SentinelEventView_module_default.explanation, effectTone === "reject" && checkClasses.rejectReason)
-		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		}) : event.status === "reported" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SentinelEventView_module_default.noExplanation,
 			children: "No explanation recorded."
-		});
+		}) : null;
 		$[30] = effectTone;
 		$[31] = event.error;
 		$[32] = event.references;
-		$[33] = explanation;
-		$[34] = makeCiteUrl;
-		$[35] = t11;
-	} else t11 = $[35];
-	let t12;
-	if ($[36] !== event.message) {
-		t12 = event.message ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: SentinelEventView_module_default.labelled,
-			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: clsx(checkClasses.label, checkClasses.rejectText),
-				children: "told the agent"
-			}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: event.message })]
-		}) : null;
-		$[36] = event.message;
-		$[37] = t12;
-	} else t12 = $[37];
-	let t13;
-	if ($[38] !== event.modified) {
-		t13 = event.modified ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: SentinelEventView_module_default.labelled,
-			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: clsx(checkClasses.label, checkClasses.modifyText),
-				children: "modified"
-			}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		$[33] = event.status;
+		$[34] = explanation;
+		$[35] = makeCiteUrl;
+		$[36] = t7;
+	} else t7 = $[36];
+	let t8;
+	if ($[37] !== event.message) {
+		t8 = event.message ? {
+			label: "Told the agent",
+			value: event.message
+		} : null;
+		$[37] = event.message;
+		$[38] = t8;
+	} else t8 = $[38];
+	let t9;
+	if ($[39] !== event.modified) {
+		t9 = event.modified ? {
+			label: "Modified",
+			value: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: checkClasses.mono,
 				children: replacementText(event.modified)
-			})]
-		}) : null;
-		$[38] = event.modified;
-		$[39] = t13;
-	} else t13 = $[39];
-	let t14;
-	if ($[40] !== t11 || $[41] !== t12 || $[42] !== t13 || $[43] !== t6 || $[44] !== t7 || $[45] !== t8) {
-		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t6,
+			})
+		} : null;
+		$[39] = event.modified;
+		$[40] = t9;
+	} else t9 = $[40];
+	let t10;
+	if ($[41] !== workingTime) {
+		t10 = workingTime ? {
+			label: "Working time",
+			value: workingTime
+		} : null;
+		$[41] = workingTime;
+		$[42] = t10;
+	} else t10 = $[42];
+	let t11;
+	if ($[43] !== event.completed || $[44] !== event.remote) {
+		t11 = event.completed && !event.remote ? {
+			label: "Completed",
+			value: formatDateTime$1(new Date(event.completed))
+		} : null;
+		$[43] = event.completed;
+		$[44] = event.remote;
+		$[45] = t11;
+	} else t11 = $[45];
+	let t12;
+	if ($[46] !== event.remote || $[47] !== t10 || $[48] !== t11 || $[49] !== t8 || $[50] !== t9) {
+		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Facts, { facts: [
+			t8,
+			t9,
+			t10,
+			t11,
+			...event.remote ? remoteFacts(event.remote) : []
+		] });
+		$[46] = event.remote;
+		$[47] = t10;
+		$[48] = t11;
+		$[49] = t8;
+		$[50] = t9;
+		$[51] = t12;
+	} else t12 = $[51];
+	let t13;
+	if ($[52] !== t12 || $[53] !== t2 || $[54] !== t3 || $[55] !== t4 || $[56] !== t7) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t2,
 			children: [
+				t3,
+				t4,
 				t7,
-				t8,
-				t11,
-				t12,
-				t13
+				t12
 			]
 		});
-		$[40] = t11;
-		$[41] = t12;
-		$[42] = t13;
-		$[43] = t6;
-		$[44] = t7;
-		$[45] = t8;
-		$[46] = t14;
-	} else t14 = $[46];
-	let t15;
-	if ($[47] !== t10 || $[48] !== t14 || $[49] !== t9) {
-		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: t9,
-			style: t10,
-			children: t14
+		$[52] = t12;
+		$[53] = t2;
+		$[54] = t3;
+		$[55] = t4;
+		$[56] = t7;
+		$[57] = t13;
+	} else t13 = $[57];
+	let t14;
+	if ($[58] !== t13 || $[59] !== t5 || $[60] !== t6) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t5,
+			style: t6,
+			children: t13
 		});
-		$[47] = t10;
-		$[48] = t14;
-		$[49] = t9;
-		$[50] = t15;
-	} else t15 = $[50];
-	return t15;
+		$[58] = t13;
+		$[59] = t5;
+		$[60] = t6;
+		$[61] = t14;
+	} else t14 = $[61];
+	return t14;
 };
+var toneDetailClass = (tone) => tone === "reject" ? SentinelEventView_module_default.rejectDetail : tone === "modify" ? SentinelEventView_module_default.modifyDetail : void 0;
 /** Paths of the instances that reported from more than one function on this step. */ var groupedPaths = (rows) => {
 	const functions = /* @__PURE__ */ new Map();
 	for (const { node } of rows) {
@@ -105527,46 +107075,72 @@ var isInactive = (event) => event.status !== "reported";
 	return t11;
 };
 /** A step outside any tool panel, e.g. a model-stage step, as an event row. */ var SentinelStepRow = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(10);
+	const $ = (0, import_compiler_runtime.c)(16);
 	const { step, context, eventNodeId, className } = t0;
 	let t1;
-	if ($[0] !== context || $[1] !== step) {
-		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelInset, {
+	if ($[0] !== step.workingTime) {
+		t1 = fmtShortDuration(step.workingTime);
+		$[0] = step.workingTime;
+		$[1] = t1;
+	} else t1 = $[1];
+	const duration = t1;
+	let t2;
+	if ($[2] !== duration || $[3] !== step) {
+		t2 = duration ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+			title: stepTimeTitle(step),
+			children: [
+				"Sentinel (",
+				/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelEventView_module_default.titleTime,
+					children: duration
+				}),
+				")"
+			]
+		}) : "Sentinel";
+		$[2] = duration;
+		$[3] = step;
+		$[4] = t2;
+	} else t2 = $[4];
+	let t3;
+	if ($[5] !== context || $[6] !== step) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelInset, {
 			step,
 			region: "output",
-			context
+			context,
+			showTime: false
 		});
-		$[0] = context;
-		$[1] = step;
-		$[2] = t1;
-	} else t1 = $[2];
-	const t2 = stageLabels[step.stage];
-	let t3;
-	if ($[3] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		$[5] = context;
+		$[6] = step;
+		$[7] = t3;
+	} else t3 = $[7];
+	const t4 = sentinelStageLabels[step.stage];
+	let t5;
+	if ($[8] !== t4) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: "text-style-secondary",
-			children: t2
+			children: t4
 		});
-		$[3] = t2;
-		$[4] = t3;
-	} else t3 = $[4];
-	let t4;
-	if ($[5] !== className || $[6] !== eventNodeId || $[7] !== t1 || $[8] !== t3) {
-		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
+		$[8] = t4;
+		$[9] = t5;
+	} else t5 = $[9];
+	let t6;
+	if ($[10] !== className || $[11] !== eventNodeId || $[12] !== t2 || $[13] !== t3 || $[14] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
 			eventNodeId,
-			title: "Sentinel",
+			title: t2,
 			icon: "sentinel",
 			className,
-			below: t1,
-			children: t3
+			below: t3,
+			children: t5
 		});
-		$[5] = className;
-		$[6] = eventNodeId;
-		$[7] = t1;
-		$[8] = t3;
-		$[9] = t4;
-	} else t4 = $[9];
-	return t4;
+		$[10] = className;
+		$[11] = eventNodeId;
+		$[12] = t2;
+		$[13] = t3;
+		$[14] = t5;
+		$[15] = t6;
+	} else t6 = $[15];
+	return t6;
 };
 /** A sentinel step outside any tool panel, e.g. a model-stage step. */ var SentinelEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(8);
@@ -105593,12 +107167,6 @@ var isInactive = (event) => event.status !== "reported";
 		$[7] = t2;
 	} else t2 = $[7];
 	return t2;
-};
-var stageLabels = {
-	model_input: "model input",
-	model_output: "model output",
-	tool_call: "before call",
-	tool_result: "after call"
 };
 var rejectLook = {
 	icon: "sentinelFill",
@@ -105699,7 +107267,20 @@ var decisionClass = (decision) => {
 		case "proceed": return SentinelEventView_module_default.proceed;
 	}
 };
-function _temp$62(t0) {
+function _temp$62(fact) {
+	return fact !== null;
+}
+function _temp2$41(t0) {
+	const { label, value } = t0;
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: clsx(checkClasses.label, SentinelEventView_module_default.factLabel),
+		children: label
+	}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: SentinelEventView_module_default.factValue,
+		children: value
+	})] }, label);
+}
+function _temp3$30(t0) {
 	const [dimension, value] = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: SentinelEventView_module_default.scoreName,
@@ -106007,8 +107588,8 @@ var StateEventView_module_default = {
 /**
 * Renders the StateEventView component.
 */ var StateEventView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(27);
-	const { eventNode, className, onAutoCollapse, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(22);
+	const { eventNode, className, eventCallbacks } = t0;
 	const event = eventNode.event;
 	let t1;
 	if ($[0] !== event.changes) {
@@ -106028,84 +107609,63 @@ var StateEventView_module_default = {
 	} else t2 = $[5];
 	const changePreview = t2;
 	const title = event.event === "state" ? "State Updated" : "Store Updated";
-	let t3;
+	const t3 = eventNode.id;
 	let t4;
-	if ($[6] !== changePreview || $[7] !== eventNode.id || $[8] !== onAutoCollapse) {
-		t3 = () => {
-			if (changePreview === void 0 && onAutoCollapse) onAutoCollapse(eventNode.id);
-		};
-		t4 = [
-			changePreview,
-			onAutoCollapse,
-			eventNode.id
-		];
-		$[6] = changePreview;
-		$[7] = eventNode.id;
-		$[8] = onAutoCollapse;
-		$[9] = t3;
-		$[10] = t4;
-	} else {
-		t3 = $[9];
-		t4 = $[10];
-	}
-	(0, import_react.useEffect)(t3, t4);
-	const t5 = eventNode.id;
+	if ($[6] !== event.timestamp) {
+		t4 = event.timestamp ? formatDateTime$1(new Date(event.timestamp)) : void 0;
+		$[6] = event.timestamp;
+		$[7] = t4;
+	} else t4 = $[7];
+	const t5 = !changePreview ? summary : void 0;
 	let t6;
-	if ($[11] !== event.timestamp) {
-		t6 = event.timestamp ? formatDateTime$1(new Date(event.timestamp)) : void 0;
-		$[11] = event.timestamp;
-		$[12] = t6;
-	} else t6 = $[12];
-	const t7 = !changePreview ? summary : void 0;
-	let t8;
-	if ($[13] !== changePreview) {
-		t8 = changePreview ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	if ($[8] !== changePreview) {
+		t6 = changePreview ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Summary",
 			className: clsx(StateEventView_module_default.summary),
 			children: changePreview
 		}) : void 0;
-		$[13] = changePreview;
-		$[14] = t8;
-	} else t8 = $[14];
-	const t9 = event.changes;
-	let t10;
-	if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = clsx(StateEventView_module_default.diff);
-		$[15] = t10;
-	} else t10 = $[15];
-	let t11;
-	if ($[16] !== event.changes) {
-		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateDiffView, {
-			changes: t9,
+		$[8] = changePreview;
+		$[9] = t6;
+	} else t6 = $[9];
+	const t7 = event.changes;
+	let t8;
+	if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
+		t8 = clsx(StateEventView_module_default.diff);
+		$[10] = t8;
+	} else t8 = $[10];
+	let t9;
+	if ($[11] !== event.changes) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateDiffView, {
+			changes: t7,
 			"data-name": "Diff",
-			className: t10
+			className: t8
 		});
-		$[16] = event.changes;
-		$[17] = t11;
-	} else t11 = $[17];
-	let t12;
-	if ($[18] !== className || $[19] !== eventCallbacks || $[20] !== eventNode.id || $[21] !== t11 || $[22] !== t6 || $[23] !== t7 || $[24] !== t8 || $[25] !== title) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
-			eventNodeId: t5,
+		$[11] = event.changes;
+		$[12] = t9;
+	} else t9 = $[12];
+	let t10;
+	if ($[13] !== className || $[14] !== eventCallbacks || $[15] !== eventNode.id || $[16] !== t4 || $[17] !== t5 || $[18] !== t6 || $[19] !== t9 || $[20] !== title) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
+			eventNodeId: t3,
 			title,
 			className,
-			subTitle: t6,
-			text: t7,
+			subTitle: t4,
+			text: t5,
 			collapsibleContent: true,
 			eventCallbacks,
-			children: [t8, t11]
+			children: [t6, t9]
 		});
-		$[18] = className;
-		$[19] = eventCallbacks;
-		$[20] = eventNode.id;
-		$[21] = t11;
-		$[22] = t6;
-		$[23] = t7;
-		$[24] = t8;
-		$[25] = title;
-		$[26] = t12;
-	} else t12 = $[26];
-	return t12;
+		$[13] = className;
+		$[14] = eventCallbacks;
+		$[15] = eventNode.id;
+		$[16] = t4;
+		$[17] = t5;
+		$[18] = t6;
+		$[19] = t9;
+		$[20] = title;
+		$[21] = t10;
+	} else t10 = $[21];
+	return t10;
 };
 /**
 * Renders the value of a change based on its type.
@@ -109664,95 +111224,62 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 /**
 * Renders the Transcript component.
 */ var TranscriptVirtualListComponent = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(69);
-	const { id, listHandle, eventNodes, scrollRef, running, backfilling, scrollToTopOnFinish: t1, initialEventId, navOwned, followRequested, className, turnMap, relativeIndent, disableVirtualization, onNativeFindChanged, onAutoCollapse, renderAgentCard, eventCallbacks, eventNodeContext, selection } = t0;
+	const $ = (0, import_compiler_runtime.c)(60);
+	const { id, listHandle, eventNodes, scrollRef, running, backfilling, scrollToTopOnFinish: t1, initialEventId, navOwned, followRequested, className, turnMap, relativeIndent, disableVirtualization, renderAgentCard, eventCallbacks, eventNodeContext, selection } = t0;
 	const scrollToTopOnFinish = t1 === void 0 ? true : t1;
 	const useVirtualization = !disableVirtualization;
 	let t2;
-	let t3;
-	if ($[0] !== onNativeFindChanged || $[1] !== useVirtualization) {
+	if ($[0] !== eventNodes || $[1] !== initialEventId) {
 		t2 = () => {
-			onNativeFindChanged?.(!useVirtualization);
-		};
-		t3 = [onNativeFindChanged, useVirtualization];
-		$[0] = onNativeFindChanged;
-		$[1] = useVirtualization;
-		$[2] = t2;
-		$[3] = t3;
-	} else {
-		t2 = $[2];
-		t3 = $[3];
-	}
-	(0, import_react.useEffect)(t2, t3);
-	let t4;
-	if ($[4] !== eventNodes || $[5] !== initialEventId) {
-		t4 = () => {
 			if (initialEventId === null || initialEventId === void 0) return;
 			const idx = eventNodes.findIndex((e) => e.id === initialEventId);
 			return idx === -1 ? void 0 : idx;
 		};
-		$[4] = eventNodes;
-		$[5] = initialEventId;
-		$[6] = t4;
-	} else t4 = $[6];
-	const [initialEventIndex] = (0, import_react.useState)(t4);
+		$[0] = eventNodes;
+		$[1] = initialEventId;
+		$[2] = t2;
+	} else t2 = $[2];
+	const [initialEventIndex] = (0, import_react.useState)(t2);
+	let t3;
+	if ($[3] !== eventNodes) {
+		t3 = computeHasToolEventsAtDepth(eventNodes);
+		$[3] = eventNodes;
+		$[4] = t3;
+	} else t3 = $[4];
+	const hasToolEventsLookup = t3;
+	let t4;
+	if ($[5] !== eventNodeContext?.recordsExecutionIds || $[6] !== eventNodes) {
+		t4 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
+		$[5] = eventNodeContext?.recordsExecutionIds;
+		$[6] = eventNodes;
+		$[7] = t4;
+	} else t4 = $[7];
+	const recordsExecutions = t4;
 	let t5;
-	if ($[7] !== eventNodes) {
-		t5 = computeHasToolEventsAtDepth(eventNodes);
-		$[7] = eventNodes;
-		$[8] = t5;
-	} else t5 = $[8];
-	const hasToolEventsLookup = t5;
+	if ($[8] !== eventNodes) {
+		t5 = computeToolEventIdsAtLevel(eventNodes);
+		$[8] = eventNodes;
+		$[9] = t5;
+	} else t5 = $[9];
 	let t6;
-	if ($[9] !== eventNodeContext?.recordsExecutionIds || $[10] !== eventNodes) {
-		t6 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
-		$[9] = eventNodeContext?.recordsExecutionIds;
+	if ($[10] !== eventNodes) {
+		t6 = computeToolProposalIdsAtLevel(eventNodes);
 		$[10] = eventNodes;
 		$[11] = t6;
 	} else t6 = $[11];
-	const recordsExecutions = t6;
 	let t7;
-	if ($[12] !== eventNodes) {
-		t7 = computeToolEventIdsAtLevel(eventNodes);
-		$[12] = eventNodes;
-		$[13] = t7;
-	} else t7 = $[13];
-	let t8;
-	if ($[14] !== eventNodes) {
-		t8 = computeToolProposalIdsAtLevel(eventNodes);
-		$[14] = eventNodes;
-		$[15] = t8;
-	} else t8 = $[15];
-	let t9;
-	if ($[16] !== t7 || $[17] !== t8) {
-		t9 = {
-			events: t7,
-			proposals: t8
+	if ($[12] !== t5 || $[13] !== t6) {
+		t7 = {
+			events: t5,
+			proposals: t6
 		};
-		$[16] = t7;
-		$[17] = t8;
-		$[18] = t9;
-	} else t9 = $[18];
-	const toolIdsLookup = t9;
-	const nonVirtualGridRef = (0, import_react.useRef)(null);
-	let t10;
-	let t11;
-	if ($[19] !== initialEventId || $[20] !== useVirtualization) {
-		t10 = () => {
-			if (!useVirtualization && initialEventId) (nonVirtualGridRef.current?.querySelector(`[id="${initialEventId}"]`))?.scrollIntoView({ block: "start" });
-		};
-		t11 = [initialEventId, useVirtualization];
-		$[19] = initialEventId;
-		$[20] = useVirtualization;
-		$[21] = t10;
-		$[22] = t11;
-	} else {
-		t10 = $[21];
-		t11 = $[22];
-	}
-	(0, import_react.useEffect)(t10, t11);
+		$[12] = t5;
+		$[13] = t6;
+		$[14] = t7;
+	} else t7 = $[14];
+	const toolIdsLookup = t7;
 	let map;
-	if ($[23] !== eventNodeContext || $[24] !== eventNodes || $[25] !== hasToolEventsLookup || $[26] !== recordsExecutions || $[27] !== toolIdsLookup || $[28] !== turnMap) {
+	if ($[15] !== eventNodeContext || $[16] !== eventNodes || $[17] !== hasToolEventsLookup || $[18] !== recordsExecutions || $[19] !== toolIdsLookup || $[20] !== turnMap) {
 		map = /* @__PURE__ */ new Map();
 		let prevTurnNumber;
 		for (const [i, node] of eventNodes.entries()) {
@@ -109772,19 +111299,19 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 			});
 			prevTurnNumber = turnInfo?.turnNumber;
 		}
-		$[23] = eventNodeContext;
-		$[24] = eventNodes;
-		$[25] = hasToolEventsLookup;
-		$[26] = recordsExecutions;
-		$[27] = toolIdsLookup;
-		$[28] = turnMap;
-		$[29] = map;
-	} else map = $[29];
+		$[15] = eventNodeContext;
+		$[16] = eventNodes;
+		$[17] = hasToolEventsLookup;
+		$[18] = recordsExecutions;
+		$[19] = toolIdsLookup;
+		$[20] = turnMap;
+		$[21] = map;
+	} else map = $[21];
 	const contextMap = map;
 	const eventLabels = eventNodeContext?.eventLabels;
-	let t12;
-	if ($[30] !== contextMap || $[31] !== eventCallbacks || $[32] !== eventLabels || $[33] !== eventNodes || $[34] !== onAutoCollapse || $[35] !== relativeIndent || $[36] !== renderAgentCard || $[37] !== selection) {
-		t12 = (index, item) => {
+	let t8;
+	if ($[22] !== contextMap || $[23] !== eventCallbacks || $[24] !== eventLabels || $[25] !== eventNodes || $[26] !== relativeIndent || $[27] !== renderAgentCard || $[28] !== selection) {
+		t8 = (index, item) => {
 			const depth = relativeIndent ? item.depth - (eventNodes[0]?.depth ?? 0) : item.depth;
 			const previousIndex = index - 1;
 			const nextIndex = index + 1;
@@ -109810,7 +111337,6 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 						next,
 						className: clsx(attachedParentClass, attachedChildClass, depthRootClass),
 						context,
-						onAutoCollapse,
 						renderAgentCard,
 						eventCallbacks
 					})
@@ -109826,50 +111352,49 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 				children: renderedNode
 			}, item.id);
 		};
-		$[30] = contextMap;
-		$[31] = eventCallbacks;
-		$[32] = eventLabels;
-		$[33] = eventNodes;
-		$[34] = onAutoCollapse;
-		$[35] = relativeIndent;
-		$[36] = renderAgentCard;
-		$[37] = selection;
-		$[38] = t12;
-	} else t12 = $[38];
-	const renderRow = t12;
+		$[22] = contextMap;
+		$[23] = eventCallbacks;
+		$[24] = eventLabels;
+		$[25] = eventNodes;
+		$[26] = relativeIndent;
+		$[27] = renderAgentCard;
+		$[28] = selection;
+		$[29] = t8;
+	} else t8 = $[29];
+	const renderRow = t8;
 	const isBackfilling = backfilling === true;
-	let t13;
-	if ($[39] !== eventNodes || $[40] !== isBackfilling || $[41] !== recordsExecutions || $[42] !== running) {
-		t13 = running === true && !isBackfilling && transcriptToolsRunning(eventNodes, recordsExecutions);
-		$[39] = eventNodes;
-		$[40] = isBackfilling;
-		$[41] = recordsExecutions;
-		$[42] = running;
-		$[43] = t13;
-	} else t13 = $[43];
-	const toolsRunning = t13;
+	let t9;
+	if ($[30] !== eventNodes || $[31] !== isBackfilling || $[32] !== recordsExecutions || $[33] !== running) {
+		t9 = running === true && !isBackfilling && transcriptToolsRunning(eventNodes, recordsExecutions);
+		$[30] = eventNodes;
+		$[31] = isBackfilling;
+		$[32] = recordsExecutions;
+		$[33] = running;
+		$[34] = t9;
+	} else t9 = $[34];
+	const toolsRunning = t9;
 	const showFooter = isBackfilling || toolsRunning;
-	let t14;
-	if ($[44] !== isBackfilling || $[45] !== toolsRunning) {
-		t14 = () => renderTranscriptFooter({
+	let t10;
+	if ($[35] !== isBackfilling || $[36] !== toolsRunning) {
+		t10 = () => renderTranscriptFooter({
 			backfilling: isBackfilling,
 			toolsRunning
 		});
-		$[44] = isBackfilling;
-		$[45] = toolsRunning;
-		$[46] = t14;
-	} else t14 = $[46];
-	const Footer = t14;
-	let t15;
-	if ($[47] !== Footer) {
-		t15 = { Footer };
-		$[47] = Footer;
-		$[48] = t15;
-	} else t15 = $[48];
-	const components = t15;
-	let t16;
-	if ($[49] !== className || $[50] !== components || $[51] !== eventNodes || $[52] !== followRequested || $[53] !== id || $[54] !== initialEventIndex || $[55] !== isBackfilling || $[56] !== listHandle || $[57] !== navOwned || $[58] !== renderRow || $[59] !== running || $[60] !== scrollRef || $[61] !== scrollToTopOnFinish || $[62] !== showFooter || $[63] !== toolsRunning || $[64] !== useVirtualization) {
-		t16 = useVirtualization ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
+		$[35] = isBackfilling;
+		$[36] = toolsRunning;
+		$[37] = t10;
+	} else t10 = $[37];
+	const Footer = t10;
+	let t11;
+	if ($[38] !== Footer) {
+		t11 = { Footer };
+		$[38] = Footer;
+		$[39] = t11;
+	} else t11 = $[39];
+	const components = t11;
+	let t12;
+	if ($[40] !== className || $[41] !== components || $[42] !== eventNodes || $[43] !== followRequested || $[44] !== id || $[45] !== initialEventIndex || $[46] !== isBackfilling || $[47] !== listHandle || $[48] !== navOwned || $[49] !== renderRow || $[50] !== running || $[51] !== scrollRef || $[52] !== scrollToTopOnFinish || $[53] !== showFooter || $[54] !== toolsRunning || $[55] !== useVirtualization) {
+		t12 = useVirtualization ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
 			ref: listHandle,
 			className,
 			persistenceKey: id,
@@ -109886,46 +111411,43 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 			itemSearchText: null,
 			showProgress: showFooter,
 			components
-		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			ref: nonVirtualGridRef,
-			children: [eventNodes.map((node_0, index_0) => {
-				return renderRow(index_0, node_0);
-			}), renderTranscriptFooter({
-				backfilling: isBackfilling,
-				toolsRunning
-			})]
-		});
-		$[49] = className;
-		$[50] = components;
-		$[51] = eventNodes;
-		$[52] = followRequested;
-		$[53] = id;
-		$[54] = initialEventIndex;
-		$[55] = isBackfilling;
-		$[56] = listHandle;
-		$[57] = navOwned;
-		$[58] = renderRow;
-		$[59] = running;
-		$[60] = scrollRef;
-		$[61] = scrollToTopOnFinish;
-		$[62] = showFooter;
-		$[63] = toolsRunning;
-		$[64] = useVirtualization;
-		$[65] = t16;
-	} else t16 = $[65];
-	const list = t16;
-	const t17 = selection?.onToggle;
-	let t18;
-	if ($[66] !== list || $[67] !== t17) {
-		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
-			value: t17,
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [eventNodes.map((node_0, index_0) => {
+			return renderRow(index_0, node_0);
+		}), renderTranscriptFooter({
+			backfilling: isBackfilling,
+			toolsRunning
+		})] });
+		$[40] = className;
+		$[41] = components;
+		$[42] = eventNodes;
+		$[43] = followRequested;
+		$[44] = id;
+		$[45] = initialEventIndex;
+		$[46] = isBackfilling;
+		$[47] = listHandle;
+		$[48] = navOwned;
+		$[49] = renderRow;
+		$[50] = running;
+		$[51] = scrollRef;
+		$[52] = scrollToTopOnFinish;
+		$[53] = showFooter;
+		$[54] = toolsRunning;
+		$[55] = useVirtualization;
+		$[56] = t12;
+	} else t12 = $[56];
+	const list = t12;
+	const t13 = selection?.onToggle;
+	let t14;
+	if ($[57] !== list || $[58] !== t13) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
+			value: t13,
 			children: list
 		});
-		$[66] = list;
-		$[67] = t17;
-		$[68] = t18;
-	} else t18 = $[68];
-	return t18;
+		$[57] = list;
+		$[58] = t13;
+		$[59] = t14;
+	} else t14 = $[59];
+	return t14;
 };
 var TranscriptVirtualList = /*#__PURE__*/ (0, import_react.memo)(TranscriptVirtualListComponent);
 TranscriptVirtualList.displayName = "TranscriptVirtualList";
@@ -109954,8 +111476,8 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 /**
 * Renders the event based on its type.
 */ var RenderedEventNodeInner = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(180);
-	const { node, next, className, context, onAutoCollapse, renderAgentCard, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(178);
+	const { node, next, className, context, renderAgentCard, eventCallbacks } = t0;
 	const selectRow = useTimelineRowSelect();
 	switch (node.event.event) {
 		case "sample_init": {
@@ -110163,19 +111685,17 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 				$[54] = t1;
 			} else t1 = $[54];
 			let t2;
-			if ($[55] !== className || $[56] !== eventCallbacks || $[57] !== onAutoCollapse || $[58] !== t1) {
+			if ($[55] !== className || $[56] !== eventCallbacks || $[57] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
-					onAutoCollapse,
 					eventCallbacks
 				});
 				$[55] = className;
 				$[56] = eventCallbacks;
-				$[57] = onAutoCollapse;
-				$[58] = t1;
-				$[59] = t2;
-			} else t2 = $[59];
+				$[57] = t1;
+				$[58] = t2;
+			} else t2 = $[58];
 			return t2;
 		}
 		case "span_begin": {
@@ -110184,201 +111704,199 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 				const data = isRecord(metadata) ? metadata.fork_nav : void 0;
 				if (!isForkNavData(data)) return null;
 				let t1;
-				if ($[60] !== data) {
+				if ($[59] !== data) {
 					t1 = forkNavToBranchPointProps(data);
-					$[60] = data;
-					$[61] = t1;
-				} else t1 = $[61];
+					$[59] = data;
+					$[60] = t1;
+				} else t1 = $[60];
 				const props = t1;
 				if (!props) return null;
 				let t2;
-				if ($[62] !== data || $[63] !== selectRow) {
+				if ($[61] !== data || $[62] !== selectRow) {
 					t2 = (label, anchorEl) => {
 						const rowKey = findRowKeyForLabel(data, label);
 						if (rowKey) selectRow?.(rowKey, anchorEl);
 					};
-					$[62] = data;
-					$[63] = selectRow;
-					$[64] = t2;
-				} else t2 = $[64];
+					$[61] = data;
+					$[62] = selectRow;
+					$[63] = t2;
+				} else t2 = $[63];
 				let t3;
-				if ($[65] !== className || $[66] !== props || $[67] !== t2) {
+				if ($[64] !== className || $[65] !== props || $[66] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(BranchPoint, {
 						...props,
 						className,
 						onSelect: t2
 					});
-					$[65] = className;
-					$[66] = props;
-					$[67] = t2;
-					$[68] = t3;
-				} else t3 = $[68];
+					$[64] = className;
+					$[65] = props;
+					$[66] = t2;
+					$[67] = t3;
+				} else t3 = $[67];
 				return t3;
 			}
 			let t1;
-			if ($[69] !== context?.standaloneSentinels || $[70] !== node.id) {
+			if ($[68] !== context?.standaloneSentinels || $[69] !== node.id) {
 				t1 = context?.standaloneSentinels?.get(node.id);
-				$[69] = context?.standaloneSentinels;
-				$[70] = node.id;
-				$[71] = t1;
-			} else t1 = $[71];
+				$[68] = context?.standaloneSentinels;
+				$[69] = node.id;
+				$[70] = t1;
+			} else t1 = $[70];
 			const sentinelStep = t1;
 			if (sentinelStep) {
 				let t2;
-				if ($[72] !== className || $[73] !== context || $[74] !== node.id || $[75] !== sentinelStep) {
+				if ($[71] !== className || $[72] !== context || $[73] !== node.id || $[74] !== sentinelStep) {
 					t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStepRow, {
 						step: sentinelStep,
 						eventNodeId: node.id,
 						context,
 						className
 					});
-					$[72] = className;
-					$[73] = context;
-					$[74] = node.id;
-					$[75] = sentinelStep;
-					$[76] = t2;
-				} else t2 = $[76];
+					$[71] = className;
+					$[72] = context;
+					$[73] = node.id;
+					$[74] = sentinelStep;
+					$[75] = t2;
+				} else t2 = $[75];
 				return t2;
 			}
 			if (node.event.type === "empty_branch") {
 				let t2;
-				if ($[77] !== node) {
+				if ($[76] !== node) {
 					t2 = eventNodeOf(node, "span_begin");
-					$[77] = node;
-					$[78] = t2;
-				} else t2 = $[78];
+					$[76] = node;
+					$[77] = t2;
+				} else t2 = $[77];
 				let t3;
-				if ($[79] !== className || $[80] !== t2) {
+				if ($[78] !== className || $[79] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyBranchView, {
 						eventNode: t2,
 						className
 					});
-					$[79] = className;
-					$[80] = t2;
-					$[81] = t3;
-				} else t3 = $[81];
+					$[78] = className;
+					$[79] = t2;
+					$[80] = t3;
+				} else t3 = $[80];
 				return t3;
 			}
 			if (renderAgentCard && node.sourceSpan) {
 				const spanType = node.sourceSpan.spanType;
 				if (spanType === "agent" || spanType === "branch") {
 					let t2;
-					if ($[82] !== className || $[83] !== node || $[84] !== renderAgentCard) {
+					if ($[81] !== className || $[82] !== node || $[83] !== renderAgentCard) {
 						t2 = renderAgentCard(node, className);
-						$[82] = className;
-						$[83] = node;
-						$[84] = renderAgentCard;
-						$[85] = t2;
-					} else t2 = $[85];
+						$[81] = className;
+						$[82] = node;
+						$[83] = renderAgentCard;
+						$[84] = t2;
+					} else t2 = $[84];
 					let t3;
-					if ($[86] !== t2) {
+					if ($[85] !== t2) {
 						t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: t2 });
-						$[86] = t2;
-						$[87] = t3;
-					} else t3 = $[87];
+						$[85] = t2;
+						$[86] = t3;
+					} else t3 = $[86];
 					return t3;
 				}
 			}
 			let t2;
-			if ($[88] !== node) {
+			if ($[87] !== node) {
 				t2 = eventNodeOf(node, "span_begin");
-				$[88] = node;
-				$[89] = t2;
-			} else t2 = $[89];
+				$[87] = node;
+				$[88] = t2;
+			} else t2 = $[88];
 			let t3;
-			if ($[90] !== className || $[91] !== eventCallbacks || $[92] !== node.children || $[93] !== t2) {
+			if ($[89] !== className || $[90] !== eventCallbacks || $[91] !== node.children || $[92] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t2,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[90] = className;
-				$[91] = eventCallbacks;
-				$[92] = node.children;
-				$[93] = t2;
-				$[94] = t3;
-			} else t3 = $[94];
+				$[89] = className;
+				$[90] = eventCallbacks;
+				$[91] = node.children;
+				$[92] = t2;
+				$[93] = t3;
+			} else t3 = $[93];
 			return t3;
 		}
 		case "step": {
 			let t1;
-			if ($[95] !== node) {
+			if ($[94] !== node) {
 				t1 = eventNodeOf(node, "step");
-				$[95] = node;
-				$[96] = t1;
-			} else t1 = $[96];
+				$[94] = node;
+				$[95] = t1;
+			} else t1 = $[95];
 			let t2;
-			if ($[97] !== className || $[98] !== eventCallbacks || $[99] !== node.children || $[100] !== t1) {
+			if ($[96] !== className || $[97] !== eventCallbacks || $[98] !== node.children || $[99] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t1,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[97] = className;
-				$[98] = eventCallbacks;
-				$[99] = node.children;
-				$[100] = t1;
-				$[101] = t2;
-			} else t2 = $[101];
+				$[96] = className;
+				$[97] = eventCallbacks;
+				$[98] = node.children;
+				$[99] = t1;
+				$[100] = t2;
+			} else t2 = $[100];
 			return t2;
 		}
 		case "store": {
 			let t1;
-			if ($[102] !== node) {
+			if ($[101] !== node) {
 				t1 = eventNodeOf(node, "store");
-				$[102] = node;
-				$[103] = t1;
-			} else t1 = $[103];
+				$[101] = node;
+				$[102] = t1;
+			} else t1 = $[102];
 			let t2;
-			if ($[104] !== className || $[105] !== eventCallbacks || $[106] !== onAutoCollapse || $[107] !== t1) {
+			if ($[103] !== className || $[104] !== eventCallbacks || $[105] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
-					onAutoCollapse,
 					eventCallbacks
 				});
-				$[104] = className;
-				$[105] = eventCallbacks;
-				$[106] = onAutoCollapse;
-				$[107] = t1;
-				$[108] = t2;
-			} else t2 = $[108];
+				$[103] = className;
+				$[104] = eventCallbacks;
+				$[105] = t1;
+				$[106] = t2;
+			} else t2 = $[106];
 			return t2;
 		}
 		case "subtask": {
 			let t1;
-			if ($[109] !== node) {
+			if ($[107] !== node) {
 				t1 = eventNodeOf(node, "subtask");
-				$[109] = node;
-				$[110] = t1;
-			} else t1 = $[110];
+				$[107] = node;
+				$[108] = t1;
+			} else t1 = $[108];
 			let t2;
-			if ($[111] !== className || $[112] !== eventCallbacks || $[113] !== node.children || $[114] !== t1) {
+			if ($[109] !== className || $[110] !== eventCallbacks || $[111] !== node.children || $[112] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SubtaskEventView, {
 					eventNode: t1,
 					className,
 					childNodes: node.children,
 					eventCallbacks
 				});
-				$[111] = className;
-				$[112] = eventCallbacks;
-				$[113] = node.children;
-				$[114] = t1;
-				$[115] = t2;
-			} else t2 = $[115];
+				$[109] = className;
+				$[110] = eventCallbacks;
+				$[111] = node.children;
+				$[112] = t1;
+				$[113] = t2;
+			} else t2 = $[113];
 			return t2;
 		}
 		case "tool": {
 			let t1;
-			if ($[116] !== node) {
+			if ($[114] !== node) {
 				t1 = eventNodeOf(node, "tool");
-				$[116] = node;
-				$[117] = t1;
-			} else t1 = $[117];
+				$[114] = node;
+				$[115] = t1;
+			} else t1 = $[115];
 			let t2;
-			if ($[118] !== className || $[119] !== context || $[120] !== eventCallbacks || $[121] !== node.children || $[122] !== t1) {
+			if ($[116] !== className || $[117] !== context || $[118] !== eventCallbacks || $[119] !== node.children || $[120] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolEventView, {
 					eventNode: t1,
 					className,
@@ -110386,216 +111904,216 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 					context,
 					eventCallbacks
 				});
-				$[118] = className;
-				$[119] = context;
-				$[120] = eventCallbacks;
-				$[121] = node.children;
-				$[122] = t1;
-				$[123] = t2;
-			} else t2 = $[123];
+				$[116] = className;
+				$[117] = context;
+				$[118] = eventCallbacks;
+				$[119] = node.children;
+				$[120] = t1;
+				$[121] = t2;
+			} else t2 = $[121];
 			return t2;
 		}
 		case "input": {
 			let t1;
-			if ($[124] !== node) {
+			if ($[122] !== node) {
 				t1 = eventNodeOf(node, "input");
-				$[124] = node;
-				$[125] = t1;
-			} else t1 = $[125];
+				$[122] = node;
+				$[123] = t1;
+			} else t1 = $[123];
 			let t2;
-			if ($[126] !== className || $[127] !== t1) {
+			if ($[124] !== className || $[125] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InputEventView, {
 					eventNode: t1,
 					className
 				});
-				$[126] = className;
-				$[127] = t1;
-				$[128] = t2;
-			} else t2 = $[128];
+				$[124] = className;
+				$[125] = t1;
+				$[126] = t2;
+			} else t2 = $[126];
 			return t2;
 		}
 		case "interrupt": {
 			let t1;
-			if ($[129] !== node) {
+			if ($[127] !== node) {
 				t1 = eventNodeOf(node, "interrupt");
-				$[129] = node;
-				$[130] = t1;
-			} else t1 = $[130];
+				$[127] = node;
+				$[128] = t1;
+			} else t1 = $[128];
 			let t2;
-			if ($[131] !== className || $[132] !== t1) {
+			if ($[129] !== className || $[130] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InterruptEventView, {
 					eventNode: t1,
 					className
 				});
-				$[131] = className;
-				$[132] = t1;
-				$[133] = t2;
-			} else t2 = $[133];
+				$[129] = className;
+				$[130] = t1;
+				$[131] = t2;
+			} else t2 = $[131];
 			return t2;
 		}
 		case "error": {
 			let t1;
-			if ($[134] !== node) {
+			if ($[132] !== node) {
 				t1 = eventNodeOf(node, "error");
-				$[134] = node;
-				$[135] = t1;
-			} else t1 = $[135];
+				$[132] = node;
+				$[133] = t1;
+			} else t1 = $[133];
 			let t2;
-			if ($[136] !== className || $[137] !== t1) {
+			if ($[134] !== className || $[135] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorEventView, {
 					eventNode: t1,
 					className
 				});
-				$[136] = className;
-				$[137] = t1;
-				$[138] = t2;
-			} else t2 = $[138];
+				$[134] = className;
+				$[135] = t1;
+				$[136] = t2;
+			} else t2 = $[136];
 			return t2;
 		}
 		case "approval": {
 			let t1;
-			if ($[139] !== node) {
+			if ($[137] !== node) {
 				t1 = eventNodeOf(node, "approval");
-				$[139] = node;
-				$[140] = t1;
-			} else t1 = $[140];
+				$[137] = node;
+				$[138] = t1;
+			} else t1 = $[138];
 			let t2;
-			if ($[141] !== className || $[142] !== t1) {
+			if ($[139] !== className || $[140] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApprovalEventView, {
 					eventNode: t1,
 					className
 				});
-				$[141] = className;
-				$[142] = t1;
-				$[143] = t2;
-			} else t2 = $[143];
+				$[139] = className;
+				$[140] = t1;
+				$[141] = t2;
+			} else t2 = $[141];
 			return t2;
 		}
 		case "review": {
 			let t1;
-			if ($[144] !== node) {
+			if ($[142] !== node) {
 				t1 = eventNodeOf(node, "review");
-				$[144] = node;
-				$[145] = t1;
-			} else t1 = $[145];
+				$[142] = node;
+				$[143] = t1;
+			} else t1 = $[143];
 			let t2;
-			if ($[146] !== className || $[147] !== t1) {
+			if ($[144] !== className || $[145] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReviewEventView, {
 					eventNode: t1,
 					className
 				});
-				$[146] = className;
-				$[147] = t1;
-				$[148] = t2;
-			} else t2 = $[148];
+				$[144] = className;
+				$[145] = t1;
+				$[146] = t2;
+			} else t2 = $[146];
 			return t2;
 		}
 		case "sentinel": {
 			let t1;
-			if ($[149] !== node) {
+			if ($[147] !== node) {
 				t1 = eventNodeOf(node, "sentinel");
-				$[149] = node;
-				$[150] = t1;
-			} else t1 = $[150];
+				$[147] = node;
+				$[148] = t1;
+			} else t1 = $[148];
 			let t2;
-			if ($[151] !== context?.standaloneSentinels || $[152] !== node.id) {
+			if ($[149] !== context?.standaloneSentinels || $[150] !== node.id) {
 				t2 = context?.standaloneSentinels?.get(node.id);
-				$[151] = context?.standaloneSentinels;
-				$[152] = node.id;
-				$[153] = t2;
-			} else t2 = $[153];
+				$[149] = context?.standaloneSentinels;
+				$[150] = node.id;
+				$[151] = t2;
+			} else t2 = $[151];
 			let t3;
-			if ($[154] !== className || $[155] !== context || $[156] !== t1 || $[157] !== t2) {
+			if ($[152] !== className || $[153] !== context || $[154] !== t1 || $[155] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelEventView, {
 					eventNode: t1,
 					step: t2,
 					context,
 					className
 				});
-				$[154] = className;
-				$[155] = context;
-				$[156] = t1;
-				$[157] = t2;
-				$[158] = t3;
-			} else t3 = $[158];
+				$[152] = className;
+				$[153] = context;
+				$[154] = t1;
+				$[155] = t2;
+				$[156] = t3;
+			} else t3 = $[156];
 			return t3;
 		}
 		case "communication": {
 			let t1;
-			if ($[159] !== node) {
+			if ($[157] !== node) {
 				t1 = eventNodeOf(node, "communication");
-				$[159] = node;
-				$[160] = t1;
-			} else t1 = $[160];
+				$[157] = node;
+				$[158] = t1;
+			} else t1 = $[158];
 			let t2;
-			if ($[161] !== className || $[162] !== t1) {
+			if ($[159] !== className || $[160] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationEventView, {
 					eventNode: t1,
 					className
 				});
-				$[161] = className;
-				$[162] = t1;
-				$[163] = t2;
-			} else t2 = $[163];
+				$[159] = className;
+				$[160] = t1;
+				$[161] = t2;
+			} else t2 = $[161];
 			return t2;
 		}
 		case "swarm": {
 			let t1;
-			if ($[164] !== node) {
+			if ($[162] !== node) {
 				t1 = eventNodeOf(node, "swarm");
-				$[164] = node;
-				$[165] = t1;
-			} else t1 = $[165];
+				$[162] = node;
+				$[163] = t1;
+			} else t1 = $[163];
 			let t2;
-			if ($[166] !== className || $[167] !== t1) {
+			if ($[164] !== className || $[165] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SwarmEventView, {
 					eventNode: t1,
 					className
 				});
-				$[166] = className;
-				$[167] = t1;
-				$[168] = t2;
-			} else t2 = $[168];
+				$[164] = className;
+				$[165] = t1;
+				$[166] = t2;
+			} else t2 = $[166];
 			return t2;
 		}
 		case "sandbox": {
 			let t1;
-			if ($[169] !== node) {
+			if ($[167] !== node) {
 				t1 = eventNodeOf(node, "sandbox");
-				$[169] = node;
-				$[170] = t1;
-			} else t1 = $[170];
+				$[167] = node;
+				$[168] = t1;
+			} else t1 = $[168];
 			let t2;
-			if ($[171] !== className || $[172] !== t1) {
+			if ($[169] !== className || $[170] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SandboxEventView, {
 					eventNode: t1,
 					className
 				});
-				$[171] = className;
-				$[172] = t1;
-				$[173] = t2;
-			} else t2 = $[173];
+				$[169] = className;
+				$[170] = t1;
+				$[171] = t2;
+			} else t2 = $[171];
 			return t2;
 		}
 		case "checkpoint": {
 			let t1;
-			if ($[174] !== node) {
+			if ($[172] !== node) {
 				t1 = eventNodeOf(node, "checkpoint");
-				$[174] = node;
-				$[175] = t1;
-			} else t1 = $[175];
+				$[172] = node;
+				$[173] = t1;
+			} else t1 = $[173];
 			let t2;
-			if ($[176] !== className || $[177] !== eventCallbacks || $[178] !== t1) {
+			if ($[174] !== className || $[175] !== eventCallbacks || $[176] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckpointEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[176] = className;
-				$[177] = eventCallbacks;
-				$[178] = t1;
-				$[179] = t2;
-			} else t2 = $[179];
+				$[174] = className;
+				$[175] = eventCallbacks;
+				$[176] = t1;
+				$[177] = t2;
+			} else t2 = $[177];
 			return t2;
 		}
 		default: return null;
@@ -113455,7 +114973,7 @@ function useTranscriptTimeline(options) {
 	const hasTimeline = t17;
 	let t18;
 	if ($[59] !== visibleRows) {
-		t18 = visibleRows.some(_temp4$24);
+		t18 = visibleRows.some(_temp4$23);
 		$[59] = visibleRows;
 		$[60] = t18;
 	} else t18 = $[60];
@@ -113619,7 +115137,7 @@ function useTranscriptTimeline(options) {
 	} else t28 = $[108];
 	return t28;
 }
-function _temp4$24(row_3) {
+function _temp4$23(row_3) {
 	if (row_3.depth < 1) return false;
 	const rowSpan = row_3.spans[0];
 	if (!rowSpan) return false;
@@ -115414,7 +116932,7 @@ var HeaderRow = (t0) => {
 			ref: setOptionsButtonEl,
 			type: "button",
 			className: TimelineSwimLanes_module_default.optionsButton,
-			onClick: () => setOptionsOpen(_temp4$23),
+			onClick: () => setOptionsOpen(_temp4$22),
 			title: "Timeline options",
 			"aria-label": "Timeline options",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "threeDots" })
@@ -115917,7 +117435,7 @@ function _temp2$37(m_0) {
 function _temp3$27(l_1) {
 	return l_1.key;
 }
-function _temp4$23(prev) {
+function _temp4$22(prev) {
 	return !prev;
 }
 // ../../packages/inspect-components/src/transcript/hooks/useFocusLaneScope.ts
@@ -118597,7 +120115,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 					behavior: "auto"
 				});
 				callbacks?.onDone?.();
-				return _temp4$22;
+				return _temp4$21;
 			};
 			const idx_0 = flattenedNodes.findIndex((e) => e.id === eventId_0);
 			if (idx_0 !== -1) return tryScroll(idx_0);
@@ -118606,7 +120124,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onExpandNodes(collapsedAncestors);
 				let cancelled = false;
 				let started = false;
-				let cancelScroll = _temp5$11;
+				let cancelScroll = _temp5$10;
 				retryEachFrame({
 					attempts: 3,
 					find: () => flattenedNodesRef.current.findIndex((e_0) => e_0.id === eventId_0),
@@ -119210,8 +120728,8 @@ function _temp2$33(n_1) {
 	return n_1.id;
 }
 function _temp3$26() {}
-function _temp4$22() {}
-function _temp5$11() {}
+function _temp4$21() {}
+function _temp5$10() {}
 function _temp6$7() {}
 function _temp7$7(n_7) {
 	return n_7.id;
@@ -119375,7 +120893,7 @@ var TranscriptLayout = (t0) => {
 			$[41] = agentLaneKeys;
 			$[42] = t21;
 		} else t21 = $[42];
-		t20 = timelineLayouts.filter(t21).map(_temp4$21);
+		t20 = timelineLayouts.filter(t21).map(_temp4$20);
 		$[38] = agentLaneKeys;
 		$[39] = timelineLayouts;
 		$[40] = t20;
@@ -119937,7 +121455,7 @@ function _temp2$32(a) {
 function _temp3$25(s) {
 	return getAgents(s).some(_temp2$32);
 }
-function _temp4$21(l_0) {
+function _temp4$20(l_0) {
 	return l_0.key;
 }
 // src/utils/cssVars.ts
@@ -120849,7 +122367,7 @@ var LineEntry = (t0) => {
 				t5,
 				wokenBy.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: "text-style-secondary",
-					children: `woken by ${wokenBy.map(_temp4$20).join(", ")}`
+					children: `woken by ${wokenBy.map(_temp4$19).join(", ")}`
 				}) : null
 			]
 		});
@@ -120907,7 +122425,7 @@ function _temp3$24(part, index) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ContentText, { text: part.text })
 	}, index);
 }
-function _temp4$20(seq) {
+function _temp4$19(seq) {
 	return `#${seq}`;
 }
 var SamplesViewOptionsPopover_module_default = {
@@ -122007,7 +123525,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 		t10 = () => {
 			if (!allColumns) return;
 			const evalCols = liftEvalView(evalDefault).columns;
-			const evalMap = new Map(evalCols.map(_temp4$19));
+			const evalMap = new Map(evalCols.map(_temp4$18));
 			const nextColumns_0 = allColumns.map((col_1) => {
 				const id_2 = col_1.id;
 				const evalVisible = evalMap.get(id_2);
@@ -122055,7 +123573,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	} else t11 = $[45];
 	return t11;
 }
-function _temp4$19(c_1) {
+function _temp4$18(c_1) {
 	return [c_1.id, c_1.visible];
 }
 function _temp3$23(t0) {
@@ -129905,8 +131423,8 @@ var TranscriptFilterPopover = (t0) => {
 	const { isDefaultFilter } = useTranscriptFilter(defaultExcludeEvents);
 	const timelineSelected = useStore(_temp2$24);
 	const setTimelineSelectedStore = useStore(_temp3$18);
-	const activeTimelineIndex = useStore(_temp4$18);
-	const setActiveTimelineIndex = useStore(_temp5$10);
+	const activeTimelineIndex = useStore(_temp4$17);
+	const setActiveTimelineIndex = useStore(_temp5$9);
 	const [, setSearchParams] = useSearchParams();
 	let t1;
 	if ($[3] !== scrollRef || $[4] !== setSearchParams || $[5] !== setTimelineSelectedStore) {
@@ -130304,10 +131822,10 @@ function _temp2$24(state_0) {
 function _temp3$18(state_1) {
 	return state_1.sampleActions.setTimelineSelected;
 }
-function _temp4$18(state_2) {
+function _temp4$17(state_2) {
 	return state_2.sample.activeTimelineIndex;
 }
-function _temp5$10(state_3) {
+function _temp5$9(state_3) {
 	return state_3.sampleActions.setActiveTimelineIndex;
 }
 function _temp6$6(prev) {
@@ -130366,8 +131884,8 @@ function _temp15$3(url, children) {
 	const stored = useStore(_temp$31);
 	const setActive = useStore(_temp2$23);
 	const setSelection = useStore(_temp3$17);
-	const clear = useStore(_temp4$17);
-	const reset = useStore(_temp5$9);
+	const clear = useStore(_temp4$16);
+	const reset = useStore(_temp5$8);
 	const current = item !== void 0 && stored.key === key ? stored : void 0;
 	const active = current?.active ?? false;
 	let t3;
@@ -130475,10 +131993,10 @@ function _temp2$23(state_0) {
 function _temp3$17(state_1) {
 	return state_1.sampleActions.setEvidenceSelection;
 }
-function _temp4$17(state_2) {
+function _temp4$16(state_2) {
 	return state_2.sampleActions.clearEvidenceSelection;
 }
-function _temp5$9(state_3) {
+function _temp5$8(state_3) {
 	return state_3.sampleActions.resetEvidenceSelection;
 }
 // src/app/samples/SampleDisplay.tsx
@@ -130486,8 +132004,8 @@ var kNoMessageRows = [];
 /**
 * Component to display a sample with relevant context and visibility control.
 */ var SampleDisplay = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(438);
-	const { id, scrollRef, showActivity, focusOnLoad } = t0;
+	const $ = (0, import_compiler_runtime.c)(448);
+	const { id, scrollRef, showActivity } = t0;
 	const prefix = useRoutePrefix();
 	const sampleData = useSelectedEvalSampleData();
 	const sample = sampleData.sample;
@@ -130575,8 +132093,8 @@ var kNoMessageRows = [];
 	} else t6 = $[16];
 	const running = t6;
 	const { logPath: urlLogPath, id: urlSampleId, epoch: urlEpoch, sampleTabId } = useLogOrSampleRouteParams();
-	const clearSampleTab = useStore(_temp4$16);
-	const hideFind = useStore(_temp5$8);
+	const clearSampleTab = useStore(_temp4$15);
+	const hideFind = useStore(_temp5$7);
 	let t7;
 	if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
 		t7 = { defaultValue: false };
@@ -130607,281 +132125,259 @@ var kNoMessageRows = [];
 		$[23] = t10;
 	} else t10 = $[23];
 	const aliasedTab = t10;
-	const effectiveSelectedTab = aliasedTab === "communication" && !hasCommunicationTab ? kSampleTranscriptTabId : aliasedTab;
-	const sampleHandle = useCurrentSampleHandle();
 	let t11;
-	if ($[24] !== sampleEvents) {
-		t11 = dynamicDefaultExcludeEvents(sampleEvents);
-		$[24] = sampleEvents;
+	if ($[24] !== sample) {
+		t11 = !!sample?.sentinel_stats && Object.keys(sample.sentinel_stats).length > 0;
+		$[24] = sample;
 		$[25] = t11;
 	} else t11 = $[25];
-	const defaultExcludeEvents = t11;
+	const hasSentinelsTab = t11;
+	const effectiveSelectedTab = aliasedTab === "communication" && !hasCommunicationTab ? kSampleTranscriptTabId : aliasedTab === "sentinels" && !hasSentinelsTab ? kSampleInfoTabId : aliasedTab;
+	const sampleHandle = useCurrentSampleHandle();
+	let t12;
+	if ($[26] !== sampleEvents) {
+		t12 = dynamicDefaultExcludeEvents(sampleEvents);
+		$[26] = sampleEvents;
+		$[27] = t12;
+	} else t12 = $[27];
+	const defaultExcludeEvents = t12;
 	const messagesTabOpen = effectiveSelectedTab === kSampleMessagesTabId;
 	const sampleDetailNavigation = useSampleDetailNavigation();
 	const sampleMessages = useSampleMessages(sampleHandle, sampleData, messagesTabOpen, running, messagesTabOpen ? sampleDetailNavigation.message : null);
 	const exportMessages = useMessagesExport(sampleData);
-	let t12;
-	let t13;
-	if ($[26] !== focusOnLoad || $[27] !== scrollRef) {
-		t12 = () => {
-			if (!focusOnLoad) return;
-			const id_0 = setTimeout(() => scrollRef.current?.focus(), 10);
-			return () => clearTimeout(id_0);
-		};
-		t13 = [focusOnLoad, scrollRef];
-		$[26] = focusOnLoad;
-		$[27] = scrollRef;
-		$[28] = t12;
-		$[29] = t13;
-	} else {
-		t12 = $[28];
-		t13 = $[29];
-	}
-	(0, import_react.useEffect)(t12, t13);
 	const sampleUrlBuilder = useSampleUrlBuilder();
+	let t13;
+	if ($[28] !== sampleUrlBuilder || $[29] !== urlEpoch || $[30] !== urlLogPath || $[31] !== urlSampleId) {
+		t13 = (tabId) => urlLogPath ? toFullUrl(sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, tabId)) : void 0;
+		$[28] = sampleUrlBuilder;
+		$[29] = urlEpoch;
+		$[30] = urlLogPath;
+		$[31] = urlSampleId;
+		$[32] = t13;
+	} else t13 = $[32];
+	const sampleTabHref = t13;
 	let t14;
-	if ($[30] !== sampleUrlBuilder || $[31] !== urlEpoch || $[32] !== urlLogPath || $[33] !== urlSampleId) {
-		t14 = (tabId) => urlLogPath ? toFullUrl(sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, tabId)) : void 0;
-		$[30] = sampleUrlBuilder;
-		$[31] = urlEpoch;
-		$[32] = urlLogPath;
-		$[33] = urlSampleId;
-		$[34] = t14;
-	} else t14 = $[34];
-	const sampleTabHref = t14;
-	let t15;
-	if ($[35] !== navigate || $[36] !== sampleTabId || $[37] !== sampleUrlBuilder || $[38] !== setSelectedTab || $[39] !== urlEpoch || $[40] !== urlLogPath || $[41] !== urlSampleId) {
-		t15 = (e) => {
-			const id_1 = e.currentTarget.id;
-			setSelectedTab(id_1);
-			if (id_1 !== sampleTabId && urlLogPath) {
-				const url = sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, id_1);
+	if ($[33] !== navigate || $[34] !== sampleTabId || $[35] !== sampleUrlBuilder || $[36] !== setSelectedTab || $[37] !== urlEpoch || $[38] !== urlLogPath || $[39] !== urlSampleId) {
+		t14 = (e) => {
+			const id_0 = e.currentTarget.id;
+			setSelectedTab(id_0);
+			if (id_0 !== sampleTabId && urlLogPath) {
+				const url = sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, id_0);
 				navigate(url);
 			}
 		};
-		$[35] = navigate;
-		$[36] = sampleTabId;
-		$[37] = sampleUrlBuilder;
-		$[38] = setSelectedTab;
-		$[39] = urlEpoch;
-		$[40] = urlLogPath;
-		$[41] = urlSampleId;
-		$[42] = t15;
-	} else t15 = $[42];
-	const onSelectedTab = t15;
-	const setNativeFind = useStore(_temp6$5);
+		$[33] = navigate;
+		$[34] = sampleTabId;
+		$[35] = sampleUrlBuilder;
+		$[36] = setSelectedTab;
+		$[37] = urlEpoch;
+		$[38] = urlLogPath;
+		$[39] = urlSampleId;
+		$[40] = t14;
+	} else t14 = $[40];
+	const onSelectedTab = t14;
 	const getMessageUrl = useFullSampleMessageUrlBuilder();
-	let t16;
-	if ($[43] === Symbol.for("react.memo_cache_sentinel")) {
-		t16 = {
+	let t15;
+	if ($[41] === Symbol.for("react.memo_cache_sentinel")) {
+		t15 = {
 			indented: true,
 			formatDateTime
 		};
-		$[43] = t16;
-	} else t16 = $[43];
-	const chatDisplay = t16;
+		$[41] = t15;
+	} else t15 = $[41];
+	const chatDisplay = t15;
+	let t16;
+	if ($[42] === Symbol.for("react.memo_cache_sentinel")) {
+		t16 = isHostedEnvironment();
+		$[42] = t16;
+	} else t16 = $[42];
 	let t17;
-	if ($[44] === Symbol.for("react.memo_cache_sentinel")) {
-		t17 = isHostedEnvironment();
-		$[44] = t17;
-	} else t17 = $[44];
-	let t18;
-	if ($[45] !== getMessageUrl) {
-		t18 = {
-			enabled: t17,
+	if ($[43] !== getMessageUrl) {
+		t17 = {
+			enabled: t16,
 			getMessageUrl
 		};
-		$[45] = getMessageUrl;
-		$[46] = t18;
-	} else t18 = $[46];
-	const chatLinking = t18;
+		$[43] = getMessageUrl;
+		$[44] = t17;
+	} else t17 = $[44];
+	const chatLinking = t17;
+	let t18;
+	if ($[45] === Symbol.for("react.memo_cache_sentinel")) {
+		t18 = { callStyle: kDefaultMessageRowOptions.toolCallStyle };
+		$[45] = t18;
+	} else t18 = $[45];
+	const chatTools = t18;
+	const sampleStore = sample?.store;
 	let t19;
-	if ($[47] === Symbol.for("react.memo_cache_sentinel")) {
-		t19 = { callStyle: kDefaultMessageRowOptions.toolCallStyle };
+	if ($[46] !== sampleStore) {
+		const casts = sampleStore ? storeCasts(sampleStore) : [];
+		t19 = casts.length > 0 ? parseTerminalCasts(casts) : void 0;
+		$[46] = sampleStore;
 		$[47] = t19;
 	} else t19 = $[47];
-	const chatTools = t19;
-	const sampleStore = sample?.store;
+	const terminalCasts = t19;
 	let t20;
-	if ($[48] !== sampleStore) {
-		const casts = sampleStore ? storeCasts(sampleStore) : [];
-		t20 = casts.length > 0 ? parseTerminalCasts(casts) : void 0;
-		$[48] = sampleStore;
-		$[49] = t20;
-	} else t20 = $[49];
-	const terminalCasts = t20;
-	let t21;
-	if ($[50] !== sampleEvents || $[51] !== terminalCasts) {
-		t21 = terminalCasts ? buildTerminalSample(terminalCasts, sampleEvents) : void 0;
-		$[50] = sampleEvents;
-		$[51] = terminalCasts;
-		$[52] = t21;
-	} else t21 = $[52];
-	const terminalSample = t21;
+	if ($[48] !== sampleEvents || $[49] !== terminalCasts) {
+		t20 = terminalCasts ? buildTerminalSample(terminalCasts, sampleEvents) : void 0;
+		$[48] = sampleEvents;
+		$[49] = terminalCasts;
+		$[50] = t20;
+	} else t20 = $[50];
+	const terminalSample = t20;
 	const [pickedTerminalAgent, setPickedTerminalAgent] = (0, import_react.useState)();
 	const [terminalsFill, setTerminalsFill] = (0, import_react.useState)(false);
 	const terminalsKey = sample ? sample.uuid || `${sample.id}:${sample.epoch}` : void 0;
 	const [terminalsResume, setTerminalsResume] = (0, import_react.useState)();
-	let t22;
-	if ($[53] !== pickedTerminalAgent || $[54] !== terminalSample) {
-		t22 = terminalSample ? terminalSample.agents.find((agent) => agent.id === pickedTerminalAgent) ?? terminalSample.agents[0] : void 0;
-		$[53] = pickedTerminalAgent;
-		$[54] = terminalSample;
-		$[55] = t22;
-	} else t22 = $[55];
-	const terminalAgent = t22;
-	const t23 = `sample-display-${id}`;
-	let t24;
-	if ($[56] !== evalSpec || $[57] !== sample || $[58] !== t23) {
-		t24 = usageViewsForSample(t23, sample, evalSpec);
-		$[56] = evalSpec;
-		$[57] = sample;
-		$[58] = t23;
-		$[59] = t24;
-	} else t24 = $[59];
-	const sampleUsages = t24;
+	let t21;
+	if ($[51] !== pickedTerminalAgent || $[52] !== terminalSample) {
+		t21 = terminalSample ? terminalSample.agents.find((agent) => agent.id === pickedTerminalAgent) ?? terminalSample.agents[0] : void 0;
+		$[51] = pickedTerminalAgent;
+		$[52] = terminalSample;
+		$[53] = t21;
+	} else t21 = $[53];
+	const terminalAgent = t21;
 	const sampleMetadatas = metadataRecordsForSample(sample);
 	const tabsetId = `task-sample-details-tab-${id}`;
-	const isShowing = useStore(_temp7$5);
-	const setShowing = useStore(_temp8$4);
-	const displayMode = useStore(_temp9$3);
-	const setDisplayMode = useStore(_temp10$2);
+	const isShowing = useStore(_temp6$5);
+	const setShowing = useStore(_temp7$5);
+	const displayMode = useStore(_temp8$4);
+	const setDisplayMode = useStore(_temp9$3);
 	const [filterButtonEl, setFilterButtonEl] = (0, import_react.useState)(null);
 	const optionsRef = (0, import_react.useRef)(null);
 	const printLogPath = urlLogPath;
+	let t22;
+	if ($[54] !== sampleHandle?.id || $[55] !== urlSampleId) {
+		t22 = urlSampleId ?? sampleHandle?.id.toString();
+		$[54] = sampleHandle?.id;
+		$[55] = urlSampleId;
+		$[56] = t22;
+	} else t22 = $[56];
+	const printSampleId = t22;
+	let t23;
+	if ($[57] !== sampleHandle?.epoch || $[58] !== urlEpoch) {
+		t23 = urlEpoch ?? sampleHandle?.epoch.toString();
+		$[57] = sampleHandle?.epoch;
+		$[58] = urlEpoch;
+		$[59] = t23;
+	} else t23 = $[59];
+	const printEpoch = t23;
+	const t24 = !isChunked && (effectiveSelectedTab === "transcript" ? sampleEvents.length > 0 : (sampleMessages.rows.data?.length ?? 0) > 0);
 	let t25;
-	if ($[60] !== sampleHandle?.id || $[61] !== urlSampleId) {
-		t25 = urlSampleId ?? sampleHandle?.id.toString();
-		$[60] = sampleHandle?.id;
-		$[61] = urlSampleId;
+	if ($[60] !== runningSampleData || $[61] !== sample?.messages) {
+		t25 = () => sample?.messages ?? messagesFromEvents(runningSampleData);
+		$[60] = runningSampleData;
+		$[61] = sample?.messages;
 		$[62] = t25;
 	} else t25 = $[62];
-	const printSampleId = t25;
 	let t26;
-	if ($[63] !== sampleHandle?.epoch || $[64] !== urlEpoch) {
-		t26 = urlEpoch ?? sampleHandle?.epoch.toString();
-		$[63] = sampleHandle?.epoch;
-		$[64] = urlEpoch;
-		$[65] = t26;
-	} else t26 = $[65];
-	const printEpoch = t26;
-	const t27 = !isChunked && (effectiveSelectedTab === "transcript" ? sampleEvents.length > 0 : (sampleMessages.rows.data?.length ?? 0) > 0);
-	let t28;
-	if ($[66] !== runningSampleData || $[67] !== sample?.messages) {
-		t28 = () => sample?.messages ?? messagesFromEvents(runningSampleData);
-		$[66] = runningSampleData;
-		$[67] = sample?.messages;
-		$[68] = t28;
-	} else t28 = $[68];
-	let t29;
-	if ($[69] !== effectiveSelectedTab || $[70] !== running || $[71] !== sampleEvents || $[72] !== t27 || $[73] !== t28 || $[74] !== visitHandle) {
-		t29 = {
+	if ($[63] !== effectiveSelectedTab || $[64] !== running || $[65] !== sampleEvents || $[66] !== t24 || $[67] !== t25 || $[68] !== visitHandle) {
+		t26 = {
 			handle: visitHandle,
 			tab: effectiveSelectedTab,
-			selectable: t27,
+			selectable: t24,
 			events: sampleEvents,
 			running,
-			messages: t28
+			messages: t25
 		};
-		$[69] = effectiveSelectedTab;
-		$[70] = running;
-		$[71] = sampleEvents;
-		$[72] = t27;
-		$[73] = t28;
-		$[74] = visitHandle;
-		$[75] = t29;
-	} else t29 = $[75];
-	const evidence = useEvidenceSelection(t29);
+		$[63] = effectiveSelectedTab;
+		$[64] = running;
+		$[65] = sampleEvents;
+		$[66] = t24;
+		$[67] = t25;
+		$[68] = visitHandle;
+		$[69] = t26;
+	} else t26 = $[69];
+	const evidence = useEvidenceSelection(t26);
 	const selected = evidence.selected;
-	let t30;
-	if ($[76] !== effectiveSelectedTab || $[77] !== prefix || $[78] !== printEpoch || $[79] !== printLogPath || $[80] !== printSampleId || $[81] !== selected) {
-		t30 = () => {
+	let t27;
+	if ($[70] !== effectiveSelectedTab || $[71] !== prefix || $[72] !== printEpoch || $[73] !== printLogPath || $[74] !== printSampleId || $[75] !== selected) {
+		t27 = () => {
 			if (printLogPath && printSampleId && printEpoch) openRouteInNewTab(printSampleUrl(printLogPath, printSampleId, printEpoch, effectiveSelectedTab, prefix, selected ? {
 				item: selected.item,
 				ids: selected.printIds()
 			} : void 0));
 		};
-		$[76] = effectiveSelectedTab;
-		$[77] = prefix;
+		$[70] = effectiveSelectedTab;
+		$[71] = prefix;
+		$[72] = printEpoch;
+		$[73] = printLogPath;
+		$[74] = printSampleId;
+		$[75] = selected;
+		$[76] = t27;
+	} else t27 = $[76];
+	const handlePrintClick = t27;
+	let t28;
+	if ($[77] !== effectiveSelectedTab || $[78] !== printEpoch || $[79] !== printLogPath || $[80] !== printSampleId) {
+		t28 = !isVscode() && effectiveSelectedTab !== "communication" && !!printLogPath && !!printSampleId && !!printEpoch;
+		$[77] = effectiveSelectedTab;
 		$[78] = printEpoch;
 		$[79] = printLogPath;
 		$[80] = printSampleId;
-		$[81] = selected;
-		$[82] = t30;
-	} else t30 = $[82];
-	const handlePrintClick = t30;
-	let t31;
-	if ($[83] !== effectiveSelectedTab || $[84] !== printEpoch || $[85] !== printLogPath || $[86] !== printSampleId) {
-		t31 = !isVscode() && effectiveSelectedTab !== "communication" && !!printLogPath && !!printSampleId && !!printEpoch;
-		$[83] = effectiveSelectedTab;
-		$[84] = printEpoch;
-		$[85] = printLogPath;
-		$[86] = printSampleId;
-		$[87] = t31;
-	} else t31 = $[87];
-	const printable = t31;
-	let t32;
-	if ($[88] !== handlePrintClick) {
-		t32 = (e_0) => {
+		$[81] = t28;
+	} else t28 = $[81];
+	const printable = t28;
+	let t29;
+	if ($[82] !== handlePrintClick) {
+		t29 = (e_0) => {
 			if ((e_0.metaKey || e_0.ctrlKey) && e_0.key === "p") {
 				e_0.preventDefault();
 				e_0.stopPropagation();
 				handlePrintClick();
 			}
 		};
-		$[88] = handlePrintClick;
-		$[89] = t32;
-	} else t32 = $[89];
-	let t33;
-	if ($[90] === Symbol.for("react.memo_cache_sentinel")) {
-		t33 = { capture: true };
-		$[90] = t33;
-	} else t33 = $[90];
-	useEventListener(printable ? document : null, "keydown", t32, t33);
-	let t34;
-	if ($[91] !== isShowing || $[92] !== setShowing) {
-		t34 = () => {
+		$[82] = handlePrintClick;
+		$[83] = t29;
+	} else t29 = $[83];
+	let t30;
+	if ($[84] === Symbol.for("react.memo_cache_sentinel")) {
+		t30 = { capture: true };
+		$[84] = t30;
+	} else t30 = $[84];
+	useEventListener(printable ? document : null, "keydown", t29, t30);
+	let t31;
+	if ($[85] !== isShowing || $[86] !== setShowing) {
+		t31 = () => {
 			setShowing(!isShowing);
 		};
-		$[91] = isShowing;
-		$[92] = setShowing;
-		$[93] = t34;
-	} else t34 = $[93];
-	const toggleFilter = t34;
-	let t35;
-	if ($[94] !== displayMode || $[95] !== setDisplayMode) {
-		t35 = () => {
+		$[85] = isShowing;
+		$[86] = setShowing;
+		$[87] = t31;
+	} else t31 = $[87];
+	const toggleFilter = t31;
+	let t32;
+	if ($[88] !== displayMode || $[89] !== setDisplayMode) {
+		t32 = () => {
 			setDisplayMode(displayMode === "rendered" ? "raw" : "rendered");
 		};
-		$[94] = displayMode;
-		$[95] = setDisplayMode;
-		$[96] = t35;
-	} else t35 = $[96];
-	const toggleDisplayMode = t35;
-	const collapsedMode = useStore(_temp11$2);
-	const setCollapsedMode = useStore(_temp12$2);
-	let t36;
-	if ($[97] !== collapsedMode || $[98] !== setCollapsedMode) {
-		t36 = () => {
+		$[88] = displayMode;
+		$[89] = setDisplayMode;
+		$[90] = t32;
+	} else t32 = $[90];
+	const toggleDisplayMode = t32;
+	const collapsedMode = useStore(_temp10$2);
+	const setCollapsedMode = useStore(_temp11$2);
+	let t33;
+	if ($[91] !== collapsedMode || $[92] !== setCollapsedMode) {
+		t33 = () => {
 			setCollapsedMode(isCollapsed(collapsedMode) ? "expanded" : "collapsed");
 		};
-		$[97] = collapsedMode;
-		$[98] = setCollapsedMode;
-		$[99] = t36;
-	} else t36 = $[99];
-	const toggleCollapsedMode = t36;
+		$[91] = collapsedMode;
+		$[92] = setCollapsedMode;
+		$[93] = t33;
+	} else t33 = $[93];
+	const toggleCollapsedMode = t33;
 	const { isDebugFilter, isDefaultFilter, isNoneFilter } = useTranscriptFilter(defaultExcludeEvents);
-	let t37;
-	if ($[100] !== sampleEvents) {
-		t37 = hasEventTimestamps(sampleEvents);
-		$[100] = sampleEvents;
-		$[101] = t37;
-	} else t37 = $[101];
-	const hasActivityTab = t37;
+	let t34;
+	if ($[94] !== sampleEvents) {
+		t34 = hasEventTimestamps(sampleEvents);
+		$[94] = sampleEvents;
+		$[95] = t34;
+	} else t34 = $[95];
+	const hasActivityTab = t34;
 	const activityPersistScope = `${sampleHandle?.logFile ?? ""}:${String(sampleHandle?.id ?? id)}:${sampleHandle?.epoch ?? 1}`;
-	let t38;
-	if ($[102] !== navigate || $[103] !== sampleHandle?.epoch || $[104] !== sampleHandle?.id || $[105] !== sampleUrlBuilder || $[106] !== setSelectedTab || $[107] !== urlEpoch || $[108] !== urlLogPath || $[109] !== urlSampleId) {
-		t38 = (uuid, event) => {
+	let t35;
+	if ($[96] !== navigate || $[97] !== sampleHandle?.epoch || $[98] !== sampleHandle?.id || $[99] !== sampleUrlBuilder || $[100] !== setSelectedTab || $[101] !== urlEpoch || $[102] !== urlLogPath || $[103] !== urlSampleId) {
+		t35 = (uuid, event) => {
 			const sampleId = urlSampleId ?? sampleHandle?.id;
 			const sampleEpoch = urlEpoch ?? sampleHandle?.epoch;
 			if (!urlLogPath || sampleId === void 0 || sampleEpoch === void 0) return;
@@ -130893,47 +132389,75 @@ var kNoMessageRows = [];
 			setSelectedTab(kSampleTranscriptTabId);
 			navigate(url_0);
 		};
-		$[102] = navigate;
-		$[103] = sampleHandle?.epoch;
-		$[104] = sampleHandle?.id;
-		$[105] = sampleUrlBuilder;
-		$[106] = setSelectedTab;
-		$[107] = urlEpoch;
-		$[108] = urlLogPath;
-		$[109] = urlSampleId;
-		$[110] = t38;
-	} else t38 = $[110];
-	const openEventInTranscript = t38;
+		$[96] = navigate;
+		$[97] = sampleHandle?.epoch;
+		$[98] = sampleHandle?.id;
+		$[99] = sampleUrlBuilder;
+		$[100] = setSelectedTab;
+		$[101] = urlEpoch;
+		$[102] = urlLogPath;
+		$[103] = urlSampleId;
+		$[104] = t35;
+	} else t35 = $[104];
+	const openEventInTranscript = t35;
+	const getEventFocusUrl = useSampleEventFocusUrlBuilder();
+	const openEventFocus = useOpenEventFocus();
+	let t36;
+	if ($[105] !== getEventFocusUrl || $[106] !== openEventFocus) {
+		t36 = (uuid_0, event_0) => {
+			const href = getEventFocusUrl(uuid_0);
+			if (!href) return;
+			if (event_0.metaKey || event_0.ctrlKey || event_0.shiftKey) {
+				openRouteInNewTab(href.slice(1));
+				return;
+			}
+			openEventFocus(href);
+		};
+		$[105] = getEventFocusUrl;
+		$[106] = openEventFocus;
+		$[107] = t36;
+	} else t36 = $[107];
+	const openStepInFocus = t36;
+	const t37 = `sample-display-${id}`;
+	let t38;
+	if ($[108] !== evalSpec || $[109] !== sample || $[110] !== t37) {
+		t38 = usageViewsForSample(t37, sample, evalSpec);
+		$[108] = evalSpec;
+		$[109] = sample;
+		$[110] = t37;
+		$[111] = t38;
+	} else t38 = $[111];
+	const sampleUsages = t38;
 	let t39;
-	if ($[111] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[112] === Symbol.for("react.memo_cache_sentinel")) {
 		t39 = getApi();
-		$[111] = t39;
-	} else t39 = $[111];
+		$[112] = t39;
+	} else t39 = $[112];
 	const api = t39;
-	const downloadFiles = useStore(_temp13$2);
+	const downloadFiles = useStore(_temp12$2);
 	const { copied, copy: copyText } = useCopyToClipboard();
 	const icon = copied ? "confirm" : "copy";
 	let t40;
-	if ($[112] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[113] === Symbol.for("react.memo_cache_sentinel")) {
 		t40 = (name, content) => {
-			api.download_file(name, content).catch(_temp14$2);
+			api.download_file(name, content).catch(_temp13$2);
 		};
-		$[112] = t40;
-	} else t40 = $[112];
+		$[113] = t40;
+	} else t40 = $[113];
 	const downloadFile = t40;
 	let t41;
-	if ($[113] !== copyText || $[114] !== selected) {
+	if ($[114] !== copyText || $[115] !== selected) {
 		t41 = (format) => {
 			const content_0 = selected?.render(format);
 			if (content_0 !== void 0) copyText(content_0);
 		};
-		$[113] = copyText;
-		$[114] = selected;
-		$[115] = t41;
-	} else t41 = $[115];
+		$[114] = copyText;
+		$[115] = selected;
+		$[116] = t41;
+	} else t41 = $[116];
 	const copySelected = t41;
 	let t42;
-	if ($[116] !== selected) {
+	if ($[117] !== selected) {
 		t42 = (format_0, sampleId_0) => {
 			const content_1 = selected?.render(format_0);
 			if (selected && content_1 !== void 0) {
@@ -130941,128 +132465,128 @@ var kNoMessageRows = [];
 				downloadFile(`${sampleId_0}-${selected.item}s.${ext}`, content_1);
 			}
 		};
-		$[116] = selected;
-		$[117] = t42;
-	} else t42 = $[117];
+		$[117] = selected;
+		$[118] = t42;
+	} else t42 = $[118];
 	const downloadSelected = t42;
-	const setPropertyValue = useStore(_temp15$2);
+	const setPropertyValue = useStore(_temp14$2);
 	const dockKey = urlLogPath || "na";
 	let t43;
-	if ($[118] !== dockKey) {
-		t43 = (state_13) => {
-			const value = state_13.app.propertyBags["rail-dock"]?.[dockKey];
+	if ($[119] !== dockKey) {
+		t43 = (state_12) => {
+			const value = state_12.app.propertyBags["rail-dock"]?.[dockKey];
 			return value === "none" || value === "search" || value === "scans" ? value : void 0;
 		};
-		$[118] = dockKey;
-		$[119] = t43;
-	} else t43 = $[119];
+		$[119] = dockKey;
+		$[120] = t43;
+	} else t43 = $[120];
 	const storedDock = useStore(t43);
 	const t44 = sample?.scores ?? null;
 	const t45 = sample?.id ?? void 0;
 	const t46 = sample?.epoch ?? void 0;
 	const t47 = storedDock === void 0 || storedDock === "scans";
 	let t48;
-	if ($[120] !== t44 || $[121] !== t45 || $[122] !== t46 || $[123] !== t47) {
+	if ($[121] !== t44 || $[122] !== t45 || $[123] !== t46 || $[124] !== t47) {
 		t48 = {
 			allScores: t44,
 			sampleId: t45,
 			sampleEpoch: t46,
 			open: t47
 		};
-		$[120] = t44;
-		$[121] = t45;
-		$[122] = t46;
-		$[123] = t47;
-		$[124] = t48;
-	} else t48 = $[124];
+		$[121] = t44;
+		$[122] = t45;
+		$[123] = t46;
+		$[124] = t47;
+		$[125] = t48;
+	} else t48 = $[125];
 	const scans = useSampleScans(t48);
 	const rightDock = storedDock ?? (scans.hasResults ? "scans" : "none");
 	let t49;
-	if ($[125] !== dockKey || $[126] !== setPropertyValue) {
+	if ($[126] !== dockKey || $[127] !== setPropertyValue) {
 		t49 = (value_0) => setPropertyValue("rail-dock", dockKey, value_0);
-		$[125] = dockKey;
-		$[126] = setPropertyValue;
-		$[127] = t49;
-	} else t49 = $[127];
+		$[126] = dockKey;
+		$[127] = setPropertyValue;
+		$[128] = t49;
+	} else t49 = $[128];
 	const setRightDock = t49;
 	const searchScope = effectiveSelectedTab === "transcript" ? "events" : effectiveSelectedTab === "messages" ? "messages" : void 0;
 	const searchContext = useInspectSearchContext(sample);
 	const canSearch = searchContext !== null && searchScope !== void 0;
 	let t50;
-	if ($[128] !== setRightDock) {
+	if ($[129] !== setRightDock) {
 		t50 = () => setRightDock("none");
-		$[128] = setRightDock;
-		$[129] = t50;
-	} else t50 = $[129];
+		$[129] = setRightDock;
+		$[130] = t50;
+	} else t50 = $[130];
 	const closeDock = t50;
 	let t51;
-	if ($[130] !== rightDock || $[131] !== setRightDock) {
-		t51 = (id_2) => setRightDock(rightDock === id_2 ? "none" : id_2);
-		$[130] = rightDock;
-		$[131] = setRightDock;
-		$[132] = t51;
-	} else t51 = $[132];
+	if ($[131] !== rightDock || $[132] !== setRightDock) {
+		t51 = (id_1) => setRightDock(rightDock === id_1 ? "none" : id_1);
+		$[131] = rightDock;
+		$[132] = setRightDock;
+		$[133] = t51;
+	} else t51 = $[133];
 	const onRailSelect = t51;
-	const railPanelWidth = useStore(_temp16$2);
+	const railPanelWidth = useStore(_temp15$2);
 	let t52;
-	if ($[133] !== setPropertyValue) {
+	if ($[134] !== setPropertyValue) {
 		t52 = (value_2) => setPropertyValue("sidebar-widths", "rail-panel", value_2);
-		$[133] = setPropertyValue;
-		$[134] = t52;
-	} else t52 = $[134];
+		$[134] = setPropertyValue;
+		$[135] = t52;
+	} else t52 = $[135];
 	const setRailPanelWidth = t52;
 	const t53 = searchScope ?? "events";
 	let t54;
-	if ($[135] !== searchContext || $[136] !== t53) {
+	if ($[136] !== searchContext || $[137] !== t53) {
 		t54 = {
 			scope: t53,
 			context: searchContext
 		};
-		$[135] = searchContext;
-		$[136] = t53;
-		$[137] = t54;
-	} else t54 = $[137];
+		$[136] = searchContext;
+		$[137] = t53;
+		$[138] = t54;
+	} else t54 = $[138];
 	const searchReferenceLabels = useInspectSearchReferenceLabels(t54);
 	const transcriptSearchLabels = searchScope === "events" ? searchReferenceLabels : void 0;
 	const messagesSearchLabels = searchScope === "messages" ? searchReferenceLabels : void 0;
 	let t55;
-	if ($[138] !== scans.eventNodeContext || $[139] !== transcriptSearchLabels) {
+	if ($[139] !== scans.eventNodeContext || $[140] !== transcriptSearchLabels) {
 		t55 = mergeTranscriptLabelContext(scans.eventNodeContext, transcriptSearchLabels);
-		$[138] = scans.eventNodeContext;
-		$[139] = transcriptSearchLabels;
-		$[140] = t55;
-	} else t55 = $[140];
+		$[139] = scans.eventNodeContext;
+		$[140] = transcriptSearchLabels;
+		$[141] = t55;
+	} else t55 = $[141];
 	let t56;
-	if ($[141] !== scans.makeCiteUrl || $[142] !== t55) {
+	if ($[142] !== scans.makeCiteUrl || $[143] !== t55) {
 		t56 = {
 			...t55,
 			makeCiteUrl: scans.makeCiteUrl
 		};
-		$[141] = scans.makeCiteUrl;
-		$[142] = t55;
-		$[143] = t56;
-	} else t56 = $[143];
+		$[142] = scans.makeCiteUrl;
+		$[143] = t55;
+		$[144] = t56;
+	} else t56 = $[144];
 	const transcriptEventNodeContext = t56;
 	let terminalAgentPicker;
 	let tools;
-	if ($[144] !== collapsedMode || $[145] !== communicationMultiline || $[146] !== copySelected || $[147] !== copyText || $[148] !== displayMode || $[149] !== downloadFiles || $[150] !== downloadSelected || $[151] !== effectiveSelectedTab || $[152] !== evidence.tool || $[153] !== exportMessages || $[154] !== handlePrintClick || $[155] !== icon || $[156] !== isDebugFilter || $[157] !== isDefaultFilter || $[158] !== isNoneFilter || $[159] !== printable || $[160] !== sample || $[161] !== sampleEvents || $[162] !== selected || $[163] !== setCommunicationMultiline || $[164] !== terminalAgent || $[165] !== terminalSample || $[166] !== toggleCollapsedMode || $[167] !== toggleDisplayMode || $[168] !== toggleFilter) {
+	if ($[145] !== collapsedMode || $[146] !== communicationMultiline || $[147] !== copySelected || $[148] !== copyText || $[149] !== displayMode || $[150] !== downloadFiles || $[151] !== downloadSelected || $[152] !== effectiveSelectedTab || $[153] !== evidence.tool || $[154] !== exportMessages || $[155] !== handlePrintClick || $[156] !== icon || $[157] !== isDebugFilter || $[158] !== isDefaultFilter || $[159] !== isNoneFilter || $[160] !== printable || $[161] !== sample || $[162] !== sampleEvents || $[163] !== selected || $[164] !== setCommunicationMultiline || $[165] !== terminalAgent || $[166] !== terminalSample || $[167] !== toggleCollapsedMode || $[168] !== toggleDisplayMode || $[169] !== toggleFilter) {
 		tools = [];
 		let t57;
-		if ($[171] !== terminalAgent || $[172] !== terminalSample) {
+		if ($[172] !== terminalAgent || $[173] !== terminalSample) {
 			t57 = terminalSample && terminalAgent && terminalSample.agents.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AgentPicker, {
 				agents: terminalSample.agents,
 				selected: terminalAgent,
 				onSelect: setPickedTerminalAgent
 			}, "sample-terminals-agent") : null;
-			$[171] = terminalAgent;
-			$[172] = terminalSample;
-			$[173] = t57;
-		} else t57 = $[173];
+			$[172] = terminalAgent;
+			$[173] = terminalSample;
+			$[174] = t57;
+		} else t57 = $[174];
 		terminalAgentPicker = t57;
 		if (effectiveSelectedTab === "terminals" && terminalSample) {
 			if (terminalAgentPicker) tools.push(terminalAgentPicker);
 			let t58;
-			if ($[174] === Symbol.for("react.memo_cache_sentinel")) {
+			if ($[175] === Symbol.for("react.memo_cache_sentinel")) {
 				t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 					className: SampleDisplay_module_default.fullscreenTool,
 					label: "Fullscreen",
@@ -131071,27 +132595,27 @@ var kNoMessageRows = [];
 					subtle: true,
 					collapseLabel: true
 				}, "sample-terminals-fill");
-				$[174] = t58;
-			} else t58 = $[174];
+				$[175] = t58;
+			} else t58 = $[175];
 			tools.push(t58);
 		}
 		if (effectiveSelectedTab === "communication") {
 			let t58;
-			if ($[175] !== communicationMultiline || $[176] !== setCommunicationMultiline) {
+			if ($[176] !== communicationMultiline || $[177] !== setCommunicationMultiline) {
 				t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationViewOptions, {
 					multiline: communicationMultiline,
 					setMultiline: setCommunicationMultiline
 				}, "sample-communication-view");
-				$[175] = communicationMultiline;
-				$[176] = setCommunicationMultiline;
-				$[177] = t58;
-			} else t58 = $[177];
+				$[176] = communicationMultiline;
+				$[177] = setCommunicationMultiline;
+				$[178] = t58;
+			} else t58 = $[178];
 			tools.push(t58);
 		}
 		if (effectiveSelectedTab === "transcript") {
 			const t58 = `Events: ${isNoneFilter ? "None" : isDebugFilter ? "Debug" : isDefaultFilter ? "Default" : "Custom"}`;
 			let t59;
-			if ($[178] !== t58 || $[179] !== toggleFilter) {
+			if ($[179] !== t58 || $[180] !== toggleFilter) {
 				t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 					label: t58,
 					icon: "filter",
@@ -131099,14 +132623,14 @@ var kNoMessageRows = [];
 					ref: setFilterButtonEl,
 					subtle: true
 				}, "sample-filter-transcript");
-				$[178] = t58;
-				$[179] = toggleFilter;
-				$[180] = t59;
-			} else t59 = $[180];
+				$[179] = t58;
+				$[180] = toggleFilter;
+				$[181] = t59;
+			} else t59 = $[181];
 			const t60 = isCollapsed(collapsedMode) ? "Expand" : "Collapse";
 			const t61 = isCollapsed(collapsedMode) ? "expandAll" : "collapseAll";
 			let t62;
-			if ($[181] !== t60 || $[182] !== t61 || $[183] !== toggleCollapsedMode) {
+			if ($[182] !== t60 || $[183] !== t61 || $[184] !== toggleCollapsedMode) {
 				t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 					label: t60,
 					icon: t61,
@@ -131114,16 +132638,16 @@ var kNoMessageRows = [];
 					subtle: true,
 					collapseLabel: true
 				}, "sample-collapse-transcript");
-				$[181] = t60;
-				$[182] = t61;
-				$[183] = toggleCollapsedMode;
-				$[184] = t62;
-			} else t62 = $[184];
+				$[182] = t60;
+				$[183] = t61;
+				$[184] = toggleCollapsedMode;
+				$[185] = t62;
+			} else t62 = $[185];
 			tools.push(t59, t62);
 		}
 		const t58 = displayMode === "raw";
 		let t59;
-		if ($[185] !== t58 || $[186] !== toggleDisplayMode) {
+		if ($[186] !== t58 || $[187] !== toggleDisplayMode) {
 			t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 				label: "Raw",
 				icon: "display",
@@ -131133,36 +132657,36 @@ var kNoMessageRows = [];
 				subtle: true,
 				collapseLabel: true
 			}, "options-button");
-			$[185] = t58;
-			$[186] = toggleDisplayMode;
-			$[187] = t59;
-		} else t59 = $[187];
+			$[186] = t58;
+			$[187] = toggleDisplayMode;
+			$[188] = t59;
+		} else t59 = $[188];
 		tools.push(t59);
 		let t60;
-		if ($[188] === Symbol.for("react.memo_cache_sentinel")) {
+		if ($[189] === Symbol.for("react.memo_cache_sentinel")) {
 			t60 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: SampleDisplay_module_default.toolSeparator,
 				"aria-hidden": "true"
 			}, "actions-separator");
-			$[188] = t60;
-		} else t60 = $[188];
+			$[189] = t60;
+		} else t60 = $[189];
 		tools.push(t60);
 		if (evidence.tool) {
 			let t61;
-			if ($[189] !== evidence.tool) {
+			if ($[190] !== evidence.tool) {
 				t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SelectTool, {
 					...evidence.tool,
 					collapseLabel: true
 				}, "sample-select");
-				$[189] = evidence.tool;
-				$[190] = t61;
-			} else t61 = $[190];
+				$[190] = evidence.tool;
+				$[191] = t61;
+			} else t61 = $[191];
 			tools.push(t61);
 		}
 		const t61 = selected?.menu.heading;
 		const t62 = selected?.menu.footer;
 		let t63;
-		if ($[191] !== copySelected || $[192] !== copyText || $[193] !== exportMessages || $[194] !== sample || $[195] !== sampleEvents || $[196] !== selected) {
+		if ($[192] !== copySelected || $[193] !== copyText || $[194] !== exportMessages || $[195] !== sample || $[196] !== sampleEvents || $[197] !== selected) {
 			t63 = selected ? {
 				Markdown: () => copySelected("markdown"),
 				Text: () => copySelected("text")
@@ -131171,22 +132695,22 @@ var kNoMessageRows = [];
 					if (sample?.uuid) copyText(sample.uuid);
 				},
 				...exportMessages ? { Messages: () => {
-					exportMessages().then((parts) => copyText(parts.join(""))).catch(_temp17$2);
+					exportMessages().then((parts) => copyText(parts.join(""))).catch(_temp16$2);
 				} } : {},
 				Transcript: () => {
 					if (sampleEvents.length > 0) copyText(eventsToStr(sampleEvents));
 				}
 			};
-			$[191] = copySelected;
-			$[192] = copyText;
-			$[193] = exportMessages;
-			$[194] = sample;
-			$[195] = sampleEvents;
-			$[196] = selected;
-			$[197] = t63;
-		} else t63 = $[197];
+			$[192] = copySelected;
+			$[193] = copyText;
+			$[194] = exportMessages;
+			$[195] = sample;
+			$[196] = sampleEvents;
+			$[197] = selected;
+			$[198] = t63;
+		} else t63 = $[198];
 		let t64;
-		if ($[198] !== icon || $[199] !== t61 || $[200] !== t62 || $[201] !== t63) {
+		if ($[199] !== icon || $[200] !== t61 || $[201] !== t62 || $[202] !== t63) {
 			t64 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
 				label: "Copy",
 				icon,
@@ -131197,19 +132721,19 @@ var kNoMessageRows = [];
 				footer: t62,
 				items: t63
 			}, "sample-copy");
-			$[198] = icon;
-			$[199] = t61;
-			$[200] = t62;
-			$[201] = t63;
-			$[202] = t64;
-		} else t64 = $[202];
+			$[199] = icon;
+			$[200] = t61;
+			$[201] = t62;
+			$[202] = t63;
+			$[203] = t64;
+		} else t64 = $[203];
 		tools.push(t64);
 		if (downloadFiles && sample) {
 			const sampleId_1 = sample.id;
 			const t65 = selected?.menu.heading;
 			const t66 = selected?.menu.footer;
 			let t67;
-			if ($[203] !== downloadSelected || $[204] !== exportMessages || $[205] !== sample || $[206] !== sampleEvents || $[207] !== sampleId_1 || $[208] !== selected) {
+			if ($[204] !== downloadSelected || $[205] !== exportMessages || $[206] !== sample || $[207] !== sampleEvents || $[208] !== sampleId_1 || $[209] !== selected) {
 				t67 = selected ? {
 					Markdown: () => downloadSelected("markdown", sampleId_1),
 					Text: () => downloadSelected("text", sampleId_1),
@@ -131219,22 +132743,22 @@ var kNoMessageRows = [];
 						downloadFile(`${sampleId_1}.json`, JSON.stringify(sample, null, 2));
 					},
 					...exportMessages ? { Messages: () => {
-						exportMessages().then((parts_0) => downloadFile(`${sampleId_1}-messages.txt`, new Blob(parts_0, { type: "text/plain" }))).catch(_temp18$2);
+						exportMessages().then((parts_0) => downloadFile(`${sampleId_1}-messages.txt`, new Blob(parts_0, { type: "text/plain" }))).catch(_temp17$2);
 					} } : {},
 					Transcript: () => {
 						if (sampleEvents.length > 0) downloadFile(`${sampleId_1}-transcript.txt`, eventsToStr(sampleEvents));
 					}
 				};
-				$[203] = downloadSelected;
-				$[204] = exportMessages;
-				$[205] = sample;
-				$[206] = sampleEvents;
-				$[207] = sampleId_1;
-				$[208] = selected;
-				$[209] = t67;
-			} else t67 = $[209];
+				$[204] = downloadSelected;
+				$[205] = exportMessages;
+				$[206] = sample;
+				$[207] = sampleEvents;
+				$[208] = sampleId_1;
+				$[209] = selected;
+				$[210] = t67;
+			} else t67 = $[210];
 			let t68;
-			if ($[210] !== t65 || $[211] !== t66 || $[212] !== t67) {
+			if ($[211] !== t65 || $[212] !== t66 || $[213] !== t67) {
 				t68 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
 					label: "Download",
 					icon: "download",
@@ -131245,18 +132769,18 @@ var kNoMessageRows = [];
 					footer: t66,
 					items: t67
 				}, "sample-download");
-				$[210] = t65;
-				$[211] = t66;
-				$[212] = t67;
-				$[213] = t68;
-			} else t68 = $[213];
+				$[211] = t65;
+				$[212] = t66;
+				$[213] = t67;
+				$[214] = t68;
+			} else t68 = $[214];
 			tools.push(t68);
 		}
 		if (printable) {
 			const t65 = selected ? `Print · ${selected.count}` : "Print";
 			const t66 = selected ? `Print ${selected.count} selected ${selected.item}${selected.count === 1 ? "" : "s"}` : void 0;
 			let t67;
-			if ($[214] !== handlePrintClick || $[215] !== t65 || $[216] !== t66) {
+			if ($[215] !== handlePrintClick || $[216] !== t65 || $[217] !== t66) {
 				t67 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 					label: t65,
 					title: t66,
@@ -131265,80 +132789,80 @@ var kNoMessageRows = [];
 					subtle: true,
 					collapseLabel: true
 				}, "sample-print-tool");
-				$[214] = handlePrintClick;
-				$[215] = t65;
-				$[216] = t66;
-				$[217] = t67;
-			} else t67 = $[217];
+				$[215] = handlePrintClick;
+				$[216] = t65;
+				$[217] = t66;
+				$[218] = t67;
+			} else t67 = $[218];
 			tools.push(t67);
 		}
-		$[144] = collapsedMode;
-		$[145] = communicationMultiline;
-		$[146] = copySelected;
-		$[147] = copyText;
-		$[148] = displayMode;
-		$[149] = downloadFiles;
-		$[150] = downloadSelected;
-		$[151] = effectiveSelectedTab;
-		$[152] = evidence.tool;
-		$[153] = exportMessages;
-		$[154] = handlePrintClick;
-		$[155] = icon;
-		$[156] = isDebugFilter;
-		$[157] = isDefaultFilter;
-		$[158] = isNoneFilter;
-		$[159] = printable;
-		$[160] = sample;
-		$[161] = sampleEvents;
-		$[162] = selected;
-		$[163] = setCommunicationMultiline;
-		$[164] = terminalAgent;
-		$[165] = terminalSample;
-		$[166] = toggleCollapsedMode;
-		$[167] = toggleDisplayMode;
-		$[168] = toggleFilter;
-		$[169] = terminalAgentPicker;
-		$[170] = tools;
+		$[145] = collapsedMode;
+		$[146] = communicationMultiline;
+		$[147] = copySelected;
+		$[148] = copyText;
+		$[149] = displayMode;
+		$[150] = downloadFiles;
+		$[151] = downloadSelected;
+		$[152] = effectiveSelectedTab;
+		$[153] = evidence.tool;
+		$[154] = exportMessages;
+		$[155] = handlePrintClick;
+		$[156] = icon;
+		$[157] = isDebugFilter;
+		$[158] = isDefaultFilter;
+		$[159] = isNoneFilter;
+		$[160] = printable;
+		$[161] = sample;
+		$[162] = sampleEvents;
+		$[163] = selected;
+		$[164] = setCommunicationMultiline;
+		$[165] = terminalAgent;
+		$[166] = terminalSample;
+		$[167] = toggleCollapsedMode;
+		$[168] = toggleDisplayMode;
+		$[169] = toggleFilter;
+		$[170] = terminalAgentPicker;
+		$[171] = tools;
 	} else {
-		terminalAgentPicker = $[169];
-		tools = $[170];
+		terminalAgentPicker = $[170];
+		tools = $[171];
 	}
 	const scrollToTopOnFinish = !sample?.error && !selectedSampleSummary?.error && logDetails?.status !== "error" && logDetails?.status !== "cancelled";
 	const t57 = displayMode ?? "rendered";
 	let t58;
-	if ($[218] !== t57) {
+	if ($[219] !== t57) {
 		t58 = { displayMode: t57 };
-		$[218] = t57;
-		$[219] = t58;
-	} else t58 = $[219];
+		$[219] = t57;
+		$[220] = t58;
+	} else t58 = $[220];
 	const displayModeContext = t58;
 	const mountsAtDeepLink = !!(sampleDetailNavigation.event || sampleDetailNavigation.message);
 	const onTerminalsTab = effectiveSelectedTab === "terminals" && !!terminalSample;
 	let t59;
-	if ($[220] !== mountsAtDeepLink) {
+	if ($[221] !== mountsAtDeepLink) {
 		t59 = () => mountsAtDeepLink;
-		$[220] = mountsAtDeepLink;
-		$[221] = t59;
-	} else t59 = $[221];
+		$[221] = mountsAtDeepLink;
+		$[222] = t59;
+	} else t59 = $[222];
 	let t60;
-	if ($[222] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[223] === Symbol.for("react.memo_cache_sentinel")) {
 		t60 = {
 			threshold: 80,
 			stayHiddenOnUpScroll: true
 		};
-		$[222] = t60;
-	} else t60 = $[222];
+		$[223] = t60;
+	} else t60 = $[223];
 	let t61;
-	if ($[223] !== t59 || $[224] !== visitId) {
+	if ($[224] !== t59 || $[225] !== visitId) {
 		t61 = {
 			ownedForKey: t59,
 			resetKey: visitId,
 			scrollDirection: t60
 		};
-		$[223] = t59;
-		$[224] = visitId;
-		$[225] = t61;
-	} else t61 = $[225];
+		$[224] = t59;
+		$[225] = visitId;
+		$[226] = t61;
+	} else t61 = $[226];
 	const { hidden: headerCollapsed, resetAnchor: headerResetAnchor, setHidden: headerSetHidden, navOwnsRef: chromeNavOwnsRef } = useChromeNavOwnership(scrollRef, t61);
 	const sampleHeaderCollapsed = headerCollapsed || onTerminalsTab;
 	if (!onTerminalsTab && terminalsFill) setTerminalsFill(false);
@@ -131348,61 +132872,61 @@ var kNoMessageRows = [];
 	const stickyOffsetTop = tabsHeight + effectiveHeaderHeight;
 	const t62 = `${effectiveHeaderHeight}px`;
 	let t63;
-	if ($[226] !== t62) {
+	if ($[227] !== t62) {
 		t63 = cssVars({ "--inspect-sample-header-height": t62 });
-		$[226] = t62;
-		$[227] = t63;
-	} else t63 = $[227];
+		$[227] = t62;
+		$[228] = t63;
+	} else t63 = $[228];
 	const tabsContainerStyle = t63;
 	const activeRailId = rightDock === "scans" && scans.hasScans ? "scans" : rightDock === "search" && searchContext ? "search" : null;
 	let items;
-	if ($[228] !== canSearch || $[229] !== scans.hasScans) {
+	if ($[229] !== canSearch || $[230] !== scans.hasScans) {
 		items = [];
 		if (canSearch) {
 			let t64;
-			if ($[231] === Symbol.for("react.memo_cache_sentinel")) {
+			if ($[232] === Symbol.for("react.memo_cache_sentinel")) {
 				t64 = {
 					id: "search",
 					label: "Search",
 					icon: "search"
 				};
-				$[231] = t64;
-			} else t64 = $[231];
+				$[232] = t64;
+			} else t64 = $[232];
 			items.push(t64);
 		}
 		if (scans.hasScans) {
 			let t64;
-			if ($[232] === Symbol.for("react.memo_cache_sentinel")) {
+			if ($[233] === Symbol.for("react.memo_cache_sentinel")) {
 				t64 = {
 					id: "scans",
 					label: "Scans",
 					icon: "scanner"
 				};
-				$[232] = t64;
-			} else t64 = $[232];
+				$[233] = t64;
+			} else t64 = $[233];
 			items.push(t64);
 		}
-		$[228] = canSearch;
-		$[229] = scans.hasScans;
-		$[230] = items;
-	} else items = $[230];
+		$[229] = canSearch;
+		$[230] = scans.hasScans;
+		$[231] = items;
+	} else items = $[231];
 	const railItems = items;
 	const hasRail = railItems.length > 0;
 	let t64;
-	if ($[233] !== activeRailId || $[234] !== onRailSelect || $[235] !== railItems) {
+	if ($[234] !== activeRailId || $[235] !== onRailSelect || $[236] !== railItems) {
 		t64 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ActivityRail, {
 			items: railItems,
 			active: activeRailId,
 			onSelect: onRailSelect
 		});
-		$[233] = activeRailId;
-		$[234] = onRailSelect;
-		$[235] = railItems;
-		$[236] = t64;
-	} else t64 = $[236];
+		$[234] = activeRailId;
+		$[235] = onRailSelect;
+		$[236] = railItems;
+		$[237] = t64;
+	} else t64 = $[237];
 	const railNode = t64;
 	let t65;
-	if ($[237] !== activeRailId || $[238] !== closeDock || $[239] !== sampleEvents || $[240] !== scans.makeCiteUrl || $[241] !== scans.scores || $[242] !== scans.selected || $[243] !== scans.setSelected || $[244] !== searchContext || $[245] !== searchScope) {
+	if ($[238] !== activeRailId || $[239] !== closeDock || $[240] !== sampleEvents || $[241] !== scans.makeCiteUrl || $[242] !== scans.scores || $[243] !== scans.selected || $[244] !== scans.setSelected || $[245] !== searchContext || $[246] !== searchScope) {
 		t65 = activeRailId === "scans" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScansSidebarPanel, {
 			scores: scans.scores,
 			events: sampleEvents,
@@ -131415,21 +132939,21 @@ var kNoMessageRows = [];
 			context: searchContext,
 			onClose: closeDock
 		}) : null;
-		$[237] = activeRailId;
-		$[238] = closeDock;
-		$[239] = sampleEvents;
-		$[240] = scans.makeCiteUrl;
-		$[241] = scans.scores;
-		$[242] = scans.selected;
-		$[243] = scans.setSelected;
-		$[244] = searchContext;
-		$[245] = searchScope;
-		$[246] = t65;
-	} else t65 = $[246];
+		$[238] = activeRailId;
+		$[239] = closeDock;
+		$[240] = sampleEvents;
+		$[241] = scans.makeCiteUrl;
+		$[242] = scans.scores;
+		$[243] = scans.selected;
+		$[244] = scans.setSelected;
+		$[245] = searchContext;
+		$[246] = searchScope;
+		$[247] = t65;
+	} else t65 = $[247];
 	const railPanel = t65;
 	const railLabel = activeRailId === "scans" ? "Scans" : "Search";
 	let t66;
-	if ($[247] !== railLabel || $[248] !== railNode || $[249] !== railPanel || $[250] !== railPanelWidth || $[251] !== setRailPanelWidth) {
+	if ($[248] !== railLabel || $[249] !== railNode || $[250] !== railPanel || $[251] !== railPanelWidth || $[252] !== setRailPanelWidth) {
 		t66 = {
 			rail: railNode,
 			panel: railPanel,
@@ -131437,18 +132961,18 @@ var kNoMessageRows = [];
 			panelWidth: railPanelWidth,
 			onPanelWidthChange: setRailPanelWidth
 		};
-		$[247] = railLabel;
-		$[248] = railNode;
-		$[249] = railPanel;
-		$[250] = railPanelWidth;
-		$[251] = setRailPanelWidth;
-		$[252] = t66;
-	} else t66 = $[252];
+		$[248] = railLabel;
+		$[249] = railNode;
+		$[250] = railPanel;
+		$[251] = railPanelWidth;
+		$[252] = setRailPanelWidth;
+		$[253] = t66;
+	} else t66 = $[253];
 	const transcriptRail = t66;
 	const t67 = DisplayModeContext;
 	const T0 = import_react.Fragment;
 	let t68;
-	if ($[253] !== id || $[254] !== sampleHeaderCollapsed || $[255] !== scrollRef || $[256] !== selectedSampleSummary) {
+	if ($[254] !== id || $[255] !== sampleHeaderCollapsed || $[256] !== scrollRef || $[257] !== selectedSampleSummary) {
 		t68 = selectedSampleSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
 			scrollRef,
 			offsetTop: 0,
@@ -131462,59 +132986,59 @@ var kNoMessageRows = [];
 				})
 			})
 		}) : void 0;
-		$[253] = id;
-		$[254] = sampleHeaderCollapsed;
-		$[255] = scrollRef;
-		$[256] = selectedSampleSummary;
-		$[257] = t68;
-	} else t68 = $[257];
+		$[254] = id;
+		$[255] = sampleHeaderCollapsed;
+		$[256] = scrollRef;
+		$[257] = selectedSampleSummary;
+		$[258] = t68;
+	} else t68 = $[258];
 	let t69;
-	if ($[258] !== showActivity) {
+	if ($[259] !== showActivity) {
 		t69 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: showActivity });
-		$[258] = showActivity;
-		$[259] = t69;
-	} else t69 = $[259];
+		$[259] = showActivity;
+		$[260] = t69;
+	} else t69 = $[260];
 	const T1 = TabSet;
 	let t70;
 	let t71;
-	if ($[260] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[261] === Symbol.for("react.memo_cache_sentinel")) {
 		t70 = clsx(SampleDisplay_module_default.tabControls);
 		t71 = clsx("text-size-base");
-		$[260] = t70;
-		$[261] = t71;
+		$[261] = t70;
+		$[262] = t71;
 	} else {
-		t70 = $[260];
-		t71 = $[261];
+		t70 = $[261];
+		t71 = $[262];
 	}
 	const t72 = "pills-small";
 	let t73;
-	if ($[262] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[263] === Symbol.for("react.memo_cache_sentinel")) {
 		t73 = clsx("sample-tab", SampleDisplay_module_default.overflowVisible);
-		$[262] = t73;
-	} else t73 = $[262];
+		$[263] = t73;
+	} else t73 = $[263];
 	let t74;
-	if ($[263] !== sampleTabHref) {
+	if ($[264] !== sampleTabHref) {
 		t74 = sampleTabHref(kSampleTranscriptTabId);
-		$[263] = sampleTabHref;
-		$[264] = t74;
-	} else t74 = $[264];
+		$[264] = sampleTabHref;
+		$[265] = t74;
+	} else t74 = $[265];
 	const t75 = effectiveSelectedTab === "transcript" || effectiveSelectedTab === "activity" && !hasActivityTab;
 	let t76;
-	if ($[265] !== defaultExcludeEvents || $[266] !== filterButtonEl || $[267] !== isShowing || $[268] !== setShowing) {
+	if ($[266] !== defaultExcludeEvents || $[267] !== filterButtonEl || $[268] !== isShowing || $[269] !== setShowing) {
 		t76 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptFilterPopover, {
 			showing: isShowing,
 			setShowing,
 			positionEl: filterButtonEl,
 			defaultExcludeEvents
 		});
-		$[265] = defaultExcludeEvents;
-		$[266] = filterButtonEl;
-		$[267] = isShowing;
-		$[268] = setShowing;
-		$[269] = t76;
-	} else t76 = $[269];
+		$[266] = defaultExcludeEvents;
+		$[267] = filterButtonEl;
+		$[268] = isShowing;
+		$[269] = setShowing;
+		$[270] = t76;
+	} else t76 = $[270];
 	let t77;
-	if ($[270] !== backfilling || $[271] !== chromeNavOwnsRef || $[272] !== defaultExcludeEvents || $[273] !== eventsCleared || $[274] !== evidence.listSelection || $[275] !== hasRail || $[276] !== headerResetAnchor || $[277] !== headerSetHidden || $[278] !== id || $[279] !== running || $[280] !== sample?.timelines || $[281] !== sampleData.chunked || $[282] !== sampleData.status || $[283] !== sampleDetailNavigation.event || $[284] !== sampleDetailNavigation.follow || $[285] !== sampleDetailNavigation.message || $[286] !== sampleEvents || $[287] !== scrollRef || $[288] !== scrollToTopOnFinish || $[289] !== stickyOffsetTop || $[290] !== transcriptEventNodeContext || $[291] !== transcriptListId || $[292] !== transcriptRail) {
+	if ($[271] !== backfilling || $[272] !== chromeNavOwnsRef || $[273] !== defaultExcludeEvents || $[274] !== eventsCleared || $[275] !== evidence.listSelection || $[276] !== hasRail || $[277] !== headerResetAnchor || $[278] !== headerSetHidden || $[279] !== id || $[280] !== running || $[281] !== sample?.timelines || $[282] !== sampleData.chunked || $[283] !== sampleData.status || $[284] !== sampleDetailNavigation.event || $[285] !== sampleDetailNavigation.follow || $[286] !== sampleDetailNavigation.message || $[287] !== sampleEvents || $[288] !== scrollRef || $[289] !== scrollToTopOnFinish || $[290] !== stickyOffsetTop || $[291] !== transcriptEventNodeContext || $[292] !== transcriptListId || $[293] !== transcriptRail) {
 		t77 = sampleData.chunked ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SampleDisplay_module_default.tabContent,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChunkedTranscriptPanel, {
@@ -131546,33 +133070,33 @@ var kNoMessageRows = [];
 				selection: evidence.listSelection
 			}, transcriptListId)
 		});
-		$[270] = backfilling;
-		$[271] = chromeNavOwnsRef;
-		$[272] = defaultExcludeEvents;
-		$[273] = eventsCleared;
-		$[274] = evidence.listSelection;
-		$[275] = hasRail;
-		$[276] = headerResetAnchor;
-		$[277] = headerSetHidden;
-		$[278] = id;
-		$[279] = running;
-		$[280] = sample?.timelines;
-		$[281] = sampleData.chunked;
-		$[282] = sampleData.status;
-		$[283] = sampleDetailNavigation.event;
-		$[284] = sampleDetailNavigation.follow;
-		$[285] = sampleDetailNavigation.message;
-		$[286] = sampleEvents;
-		$[287] = scrollRef;
-		$[288] = scrollToTopOnFinish;
-		$[289] = stickyOffsetTop;
-		$[290] = transcriptEventNodeContext;
-		$[291] = transcriptListId;
-		$[292] = transcriptRail;
-		$[293] = t77;
-	} else t77 = $[293];
+		$[271] = backfilling;
+		$[272] = chromeNavOwnsRef;
+		$[273] = defaultExcludeEvents;
+		$[274] = eventsCleared;
+		$[275] = evidence.listSelection;
+		$[276] = hasRail;
+		$[277] = headerResetAnchor;
+		$[278] = headerSetHidden;
+		$[279] = id;
+		$[280] = running;
+		$[281] = sample?.timelines;
+		$[282] = sampleData.chunked;
+		$[283] = sampleData.status;
+		$[284] = sampleDetailNavigation.event;
+		$[285] = sampleDetailNavigation.follow;
+		$[286] = sampleDetailNavigation.message;
+		$[287] = sampleEvents;
+		$[288] = scrollRef;
+		$[289] = scrollToTopOnFinish;
+		$[290] = stickyOffsetTop;
+		$[291] = transcriptEventNodeContext;
+		$[292] = transcriptListId;
+		$[293] = transcriptRail;
+		$[294] = t77;
+	} else t77 = $[294];
 	let t78;
-	if ($[294] !== onSelectedTab || $[295] !== t74 || $[296] !== t75 || $[297] !== t76 || $[298] !== t77) {
+	if ($[295] !== onSelectedTab || $[296] !== t74 || $[297] !== t75 || $[298] !== t76 || $[299] !== t77) {
 		t78 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(TabPanel, {
 			id: kSampleTranscriptTabId,
 			className: t73,
@@ -131583,29 +133107,29 @@ var kNoMessageRows = [];
 			scrollable: false,
 			children: [t76, t77]
 		}, kSampleTranscriptTabId);
-		$[294] = onSelectedTab;
-		$[295] = t74;
-		$[296] = t75;
-		$[297] = t76;
-		$[298] = t77;
-		$[299] = t78;
-	} else t78 = $[299];
+		$[295] = onSelectedTab;
+		$[296] = t74;
+		$[297] = t75;
+		$[298] = t76;
+		$[299] = t77;
+		$[300] = t78;
+	} else t78 = $[300];
 	let t79;
-	if ($[300] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[301] === Symbol.for("react.memo_cache_sentinel")) {
 		t79 = clsx("sample-tab", SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.overflowVisible);
-		$[300] = t79;
-	} else t79 = $[300];
+		$[301] = t79;
+	} else t79 = $[301];
 	let t80;
-	if ($[301] !== sampleTabHref) {
+	if ($[302] !== sampleTabHref) {
 		t80 = sampleTabHref(kSampleMessagesTabId);
-		$[301] = sampleTabHref;
-		$[302] = t80;
-	} else t80 = $[302];
+		$[302] = sampleTabHref;
+		$[303] = t80;
+	} else t80 = $[303];
 	const t81 = effectiveSelectedTab === kSampleMessagesTabId;
 	const t82 = hasRail ? railNode : void 0;
 	const t83 = hasRail ? railPanel : void 0;
 	let t84;
-	if ($[303] !== backfilling || $[304] !== chatLinking || $[305] !== chatListId || $[306] !== evidence.listSelection || $[307] !== messagesSearchLabels || $[308] !== running || $[309] !== sampleDetailNavigation.follow || $[310] !== sampleDetailNavigation.message || $[311] !== sampleMessages.hasMore || $[312] !== sampleMessages.loadMore || $[313] !== sampleMessages.rows.data || $[314] !== sampleMessages.rows.error || $[315] !== sampleMessages.rows.loading || $[316] !== scrollRef || $[317] !== scrollToTopOnFinish || $[318] !== setNativeFind) {
+	if ($[304] !== backfilling || $[305] !== chatLinking || $[306] !== chatListId || $[307] !== evidence.listSelection || $[308] !== messagesSearchLabels || $[309] !== running || $[310] !== sampleDetailNavigation.follow || $[311] !== sampleDetailNavigation.message || $[312] !== sampleMessages.hasMore || $[313] !== sampleMessages.loadMore || $[314] !== sampleMessages.rows.data || $[315] !== sampleMessages.rows.error || $[316] !== sampleMessages.rows.loading || $[317] !== scrollRef || $[318] !== scrollToTopOnFinish) {
 		t84 = sampleMessages.rows.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "An error occurred while loading messages.",
 			error: sampleMessages.rows.error
@@ -131619,7 +133143,6 @@ var kNoMessageRows = [];
 			display: chatDisplay,
 			labels: messagesSearchLabels,
 			linking: chatLinking,
-			onNativeFindChanged: setNativeFind,
 			scrollRef,
 			tools: chatTools,
 			running,
@@ -131628,22 +133151,21 @@ var kNoMessageRows = [];
 			className: SampleDisplay_module_default.fullWidth,
 			selection: evidence.listSelection
 		}, chatListId);
-		$[303] = backfilling;
-		$[304] = chatLinking;
-		$[305] = chatListId;
-		$[306] = evidence.listSelection;
-		$[307] = messagesSearchLabels;
-		$[308] = running;
-		$[309] = sampleDetailNavigation.follow;
-		$[310] = sampleDetailNavigation.message;
-		$[311] = sampleMessages.hasMore;
-		$[312] = sampleMessages.loadMore;
-		$[313] = sampleMessages.rows.data;
-		$[314] = sampleMessages.rows.error;
-		$[315] = sampleMessages.rows.loading;
-		$[316] = scrollRef;
-		$[317] = scrollToTopOnFinish;
-		$[318] = setNativeFind;
+		$[304] = backfilling;
+		$[305] = chatLinking;
+		$[306] = chatListId;
+		$[307] = evidence.listSelection;
+		$[308] = messagesSearchLabels;
+		$[309] = running;
+		$[310] = sampleDetailNavigation.follow;
+		$[311] = sampleDetailNavigation.message;
+		$[312] = sampleMessages.hasMore;
+		$[313] = sampleMessages.loadMore;
+		$[314] = sampleMessages.rows.data;
+		$[315] = sampleMessages.rows.error;
+		$[316] = sampleMessages.rows.loading;
+		$[317] = scrollRef;
+		$[318] = scrollToTopOnFinish;
 		$[319] = t84;
 	} else t84 = $[319];
 	let t85;
@@ -131825,25 +133347,55 @@ var kNoMessageRows = [];
 		$[377] = scrollRef;
 		$[378] = t93;
 	} else t93 = $[378];
+	let t94;
+	if ($[379] !== effectiveSelectedTab || $[380] !== evalSpec?.config || $[381] !== hasSentinelsTab || $[382] !== onSelectedTab || $[383] !== openStepInFocus || $[384] !== sample || $[385] !== sampleEvents || $[386] !== sampleTabHref) {
+		t94 = hasSentinelsTab && sample.sentinel_stats ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+			id: kSampleSentinelsTabId,
+			className: clsx("sample-tab"),
+			title: "Sentinels",
+			onSelected: onSelectedTab,
+			href: sampleTabHref(kSampleSentinelsTabId),
+			selected: effectiveSelectedTab === kSampleSentinelsTabId,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth),
+				children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStatsPanel, {
+					kind: "sample",
+					stats: sample.sentinel_stats,
+					config: evalSpec?.config.sentinel,
+					steps: notableSteps(sampleEvents),
+					onOpenEvent: openStepInFocus
+				})
+			})
+		}, kSampleSentinelsTabId) : null;
+		$[379] = effectiveSelectedTab;
+		$[380] = evalSpec?.config;
+		$[381] = hasSentinelsTab;
+		$[382] = onSelectedTab;
+		$[383] = openStepInFocus;
+		$[384] = sample;
+		$[385] = sampleEvents;
+		$[386] = sampleTabHref;
+		$[387] = t94;
+	} else t94 = $[387];
 	const T2 = TabPanel;
-	const t94 = kSampleInfoTabId;
-	let t95;
-	if ($[379] === Symbol.for("react.memo_cache_sentinel")) {
-		t95 = clsx("sample-tab");
-		$[379] = t95;
-	} else t95 = $[379];
-	const t96 = "Info";
-	let t97;
-	if ($[380] !== sampleTabHref) {
-		t97 = sampleTabHref(kSampleInfoTabId);
-		$[380] = sampleTabHref;
-		$[381] = t97;
-	} else t97 = $[381];
-	const t98 = effectiveSelectedTab === kSampleInfoTabId;
-	const t99 = sampleUsages.length > 0 || sampleMetadatas.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	const t95 = kSampleInfoTabId;
+	let t96;
+	if ($[388] === Symbol.for("react.memo_cache_sentinel")) {
+		t96 = clsx("sample-tab");
+		$[388] = t96;
+	} else t96 = $[388];
+	const t97 = "Info";
+	let t98;
+	if ($[389] !== sampleTabHref) {
+		t98 = sampleTabHref(kSampleInfoTabId);
+		$[389] = sampleTabHref;
+		$[390] = t98;
+	} else t98 = $[390];
+	const t99 = effectiveSelectedTab === kSampleInfoTabId;
+	const t100 = sampleUsages.length > 0 || sampleMetadatas.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.metadataPanel),
-		children: [sampleUsages, sampleMetadatas.map((t100) => {
-			const { key, label: label_0, record, processStore } = t100;
+		children: [sampleUsages, sampleMetadatas.map((t101) => {
+			const { key, label: label_0, record, processStore } = t101;
 			return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: label_0 }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RecordTree, {
 				id: `task-sample-${key}-sample-display-${id}`,
 				record,
@@ -131854,29 +133406,29 @@ var kNoMessageRows = [];
 			}) })] }, `sample-${key}-sample-display-${id}`);
 		})]
 	}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "No sample usage or metadata available" });
-	let t101;
-	if ($[382] !== T2 || $[383] !== onSelectedTab || $[384] !== t94 || $[385] !== t95 || $[386] !== t97 || $[387] !== t98 || $[388] !== t99) {
-		t101 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T2, {
-			id: t94,
-			className: t95,
-			title: t96,
-			onSelected: onSelectedTab,
-			href: t97,
-			selected: t98,
-			children: t99
-		});
-		$[382] = T2;
-		$[383] = onSelectedTab;
-		$[384] = t94;
-		$[385] = t95;
-		$[386] = t97;
-		$[387] = t98;
-		$[388] = t99;
-		$[389] = t101;
-	} else t101 = $[389];
 	let t102;
-	if ($[390] !== effectiveSelectedTab || $[391] !== onSelectedTab || $[392] !== sample || $[393] !== sampleTabHref) {
-		t102 = sample?.error && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+	if ($[391] !== T2 || $[392] !== onSelectedTab || $[393] !== t100 || $[394] !== t95 || $[395] !== t96 || $[396] !== t98 || $[397] !== t99) {
+		t102 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T2, {
+			id: t95,
+			className: t96,
+			title: t97,
+			onSelected: onSelectedTab,
+			href: t98,
+			selected: t99,
+			children: t100
+		});
+		$[391] = T2;
+		$[392] = onSelectedTab;
+		$[393] = t100;
+		$[394] = t95;
+		$[395] = t96;
+		$[396] = t98;
+		$[397] = t99;
+		$[398] = t102;
+	} else t102 = $[398];
+	let t103;
+	if ($[399] !== effectiveSelectedTab || $[400] !== onSelectedTab || $[401] !== sample || $[402] !== sampleTabHref) {
+		t103 = sample?.error && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: "error",
 			className: "sample-tab",
 			title: "Error",
@@ -131895,15 +133447,15 @@ var kNoMessageRows = [];
 				}) })] }, "sample-error}")
 			})
 		});
-		$[390] = effectiveSelectedTab;
-		$[391] = onSelectedTab;
-		$[392] = sample;
-		$[393] = sampleTabHref;
-		$[394] = t102;
-	} else t102 = $[394];
-	let t103;
-	if ($[395] !== effectiveSelectedTab || $[396] !== onSelectedTab || $[397] !== sample || $[398] !== sampleTabHref || $[399] !== scrollRef) {
-		t103 = sample?.error_retries && sample.error_retries.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[399] = effectiveSelectedTab;
+		$[400] = onSelectedTab;
+		$[401] = sample;
+		$[402] = sampleTabHref;
+		$[403] = t103;
+	} else t103 = $[403];
+	let t104;
+	if ($[404] !== effectiveSelectedTab || $[405] !== onSelectedTab || $[406] !== sample || $[407] !== sampleTabHref || $[408] !== scrollRef) {
+		t104 = sample?.error_retries && sample.error_retries.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleRetriesTabId,
 			className: "sample-tab",
 			title: "Retries",
@@ -131921,52 +133473,52 @@ var kNoMessageRows = [];
 				}, sample.uuid || String(sample.id))
 			})
 		}) : null;
-		$[395] = effectiveSelectedTab;
-		$[396] = onSelectedTab;
-		$[397] = sample;
-		$[398] = sampleTabHref;
-		$[399] = scrollRef;
-		$[400] = t103;
-	} else t103 = $[400];
-	let t104;
-	if ($[401] !== sampleTabHref) {
-		t104 = sampleTabHref(kSampleJsonTabId);
-		$[401] = sampleTabHref;
-		$[402] = t104;
-	} else t104 = $[402];
-	const t105 = effectiveSelectedTab === kSampleJsonTabId;
-	let t106;
-	if ($[403] !== sample) {
-		t106 = !sample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "JSON not available" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[404] = effectiveSelectedTab;
+		$[405] = onSelectedTab;
+		$[406] = sample;
+		$[407] = sampleTabHref;
+		$[408] = scrollRef;
+		$[409] = t104;
+	} else t104 = $[409];
+	let t105;
+	if ($[410] !== sampleTabHref) {
+		t105 = sampleTabHref(kSampleJsonTabId);
+		$[410] = sampleTabHref;
+		$[411] = t105;
+	} else t105 = $[411];
+	const t106 = effectiveSelectedTab === kSampleJsonTabId;
+	let t107;
+	if ($[412] !== sample) {
+		t107 = !sample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "JSON not available" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleJSONView, {
 				sample,
 				className: clsx("text-size-small")
 			})
 		});
-		$[403] = sample;
-		$[404] = t106;
-	} else t106 = $[404];
-	let t107;
-	if ($[405] !== onSelectedTab || $[406] !== t104 || $[407] !== t105 || $[408] !== t106) {
-		t107 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[412] = sample;
+		$[413] = t107;
+	} else t107 = $[413];
+	let t108;
+	if ($[414] !== onSelectedTab || $[415] !== t105 || $[416] !== t106 || $[417] !== t107) {
+		t108 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleJsonTabId,
 			className: "sample-tab",
 			title: "JSON",
 			onSelected: onSelectedTab,
-			href: t104,
-			selected: t105,
-			children: t106
+			href: t105,
+			selected: t106,
+			children: t107
 		});
-		$[405] = onSelectedTab;
-		$[406] = t104;
-		$[407] = t105;
-		$[408] = t106;
-		$[409] = t107;
-	} else t107 = $[409];
-	let t108;
-	if ($[410] !== T1 || $[411] !== t101 || $[412] !== t102 || $[413] !== t103 || $[414] !== t107 || $[415] !== t70 || $[416] !== t71 || $[417] !== t78 || $[418] !== t86 || $[419] !== t87 || $[420] !== t88 || $[421] !== t92 || $[422] !== t93 || $[423] !== tabsetId || $[424] !== tools) {
-		t108 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T1, {
+		$[414] = onSelectedTab;
+		$[415] = t105;
+		$[416] = t106;
+		$[417] = t107;
+		$[418] = t108;
+	} else t108 = $[418];
+	let t109;
+	if ($[419] !== T1 || $[420] !== t102 || $[421] !== t103 || $[422] !== t104 || $[423] !== t108 || $[424] !== t70 || $[425] !== t71 || $[426] !== t78 || $[427] !== t86 || $[428] !== t87 || $[429] !== t88 || $[430] !== t92 || $[431] !== t93 || $[432] !== t94 || $[433] !== tabsetId || $[434] !== tools) {
+		t109 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T1, {
 			id: tabsetId,
 			tabsRef,
 			className: t70,
@@ -131980,64 +133532,66 @@ var kNoMessageRows = [];
 				t88,
 				t92,
 				t93,
-				t101,
+				t94,
 				t102,
 				t103,
-				t107
+				t104,
+				t108
 			]
 		});
-		$[410] = T1;
-		$[411] = t101;
-		$[412] = t102;
-		$[413] = t103;
-		$[414] = t107;
-		$[415] = t70;
-		$[416] = t71;
-		$[417] = t78;
-		$[418] = t86;
-		$[419] = t87;
-		$[420] = t88;
-		$[421] = t92;
-		$[422] = t93;
-		$[423] = tabsetId;
-		$[424] = tools;
-		$[425] = t108;
-	} else t108 = $[425];
-	let t109;
-	if ($[426] !== t108 || $[427] !== tabsContainerStyle) {
-		t109 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			style: tabsContainerStyle,
-			children: t108
-		});
-		$[426] = t108;
-		$[427] = tabsContainerStyle;
-		$[428] = t109;
-	} else t109 = $[428];
+		$[419] = T1;
+		$[420] = t102;
+		$[421] = t103;
+		$[422] = t104;
+		$[423] = t108;
+		$[424] = t70;
+		$[425] = t71;
+		$[426] = t78;
+		$[427] = t86;
+		$[428] = t87;
+		$[429] = t88;
+		$[430] = t92;
+		$[431] = t93;
+		$[432] = t94;
+		$[433] = tabsetId;
+		$[434] = tools;
+		$[435] = t109;
+	} else t109 = $[435];
 	let t110;
-	if ($[429] !== T0 || $[430] !== t109 || $[431] !== t68 || $[432] !== t69) {
-		t110 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, { children: [
+	if ($[436] !== t109 || $[437] !== tabsContainerStyle) {
+		t110 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			style: tabsContainerStyle,
+			children: t109
+		});
+		$[436] = t109;
+		$[437] = tabsContainerStyle;
+		$[438] = t110;
+	} else t110 = $[438];
+	let t111;
+	if ($[439] !== T0 || $[440] !== t110 || $[441] !== t68 || $[442] !== t69) {
+		t111 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, { children: [
 			t68,
 			t69,
-			t109
+			t110
 		] });
-		$[429] = T0;
-		$[430] = t109;
-		$[431] = t68;
-		$[432] = t69;
-		$[433] = t110;
-	} else t110 = $[433];
-	let t111;
-	if ($[434] !== displayModeContext || $[435] !== t110 || $[436] !== t67.Provider) {
-		t111 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(t67.Provider, {
+		$[439] = T0;
+		$[440] = t110;
+		$[441] = t68;
+		$[442] = t69;
+		$[443] = t111;
+	} else t111 = $[443];
+	let t112;
+	if ($[444] !== displayModeContext || $[445] !== t111 || $[446] !== t67.Provider) {
+		t112 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(t67.Provider, {
 			value: displayModeContext,
-			children: t110
+			children: t111
 		});
-		$[434] = displayModeContext;
-		$[435] = t110;
-		$[436] = t67.Provider;
-		$[437] = t111;
-	} else t111 = $[437];
-	return t111;
+		$[444] = displayModeContext;
+		$[445] = t111;
+		$[446] = t67.Provider;
+		$[447] = t112;
+	} else t112 = $[447];
+	return t112;
 };
 /**
 * Flex host for tabs without a swimlane timeline (Messages): main content,
@@ -132306,50 +133860,47 @@ function _temp2$22(state_0) {
 function _temp3$16(state_1) {
 	return state_1.appActions.removeBagsByPrefix;
 }
-function _temp4$16(state_2) {
+function _temp4$15(state_2) {
 	return state_2.appActions.clearSampleTab;
 }
-function _temp5$8(state_3) {
+function _temp5$7(state_3) {
 	return state_3.appActions.hideFind;
 }
 function _temp6$5(state_4) {
-	return state_4.appActions.setNativeFind;
+	return state_4.app.dialogs.transcriptFilter;
 }
 function _temp7$5(state_5) {
-	return state_5.app.dialogs.transcriptFilter;
+	return state_5.appActions.setShowingTranscriptFilterDialog;
 }
 function _temp8$4(state_6) {
-	return state_6.appActions.setShowingTranscriptFilterDialog;
+	return state_6.app.displayMode;
 }
 function _temp9$3(state_7) {
-	return state_7.app.displayMode;
+	return state_7.appActions.setDisplayMode;
 }
 function _temp10$2(state_8) {
-	return state_8.appActions.setDisplayMode;
+	return state_8.sample.collapsedMode;
 }
 function _temp11$2(state_9) {
-	return state_9.sample.collapsedMode;
+	return state_9.sampleActions.setCollapsedMode;
 }
 function _temp12$2(state_10) {
-	return state_10.sampleActions.setCollapsedMode;
+	return state_10.capabilities.downloadFiles;
 }
-function _temp13$2(state_11) {
-	return state_11.capabilities.downloadFiles;
-}
-function _temp14$2(error) {
+function _temp13$2(error) {
 	console.error("Failed to download:", error);
 }
-function _temp15$2(state_12) {
-	return state_12.appActions.setPropertyValue;
+function _temp14$2(state_11) {
+	return state_11.appActions.setPropertyValue;
 }
-function _temp16$2(state_14) {
-	const value_1 = state_14.app.propertyBags["sidebar-widths"]?.["rail-panel"];
+function _temp15$2(state_13) {
+	const value_1 = state_13.app.propertyBags["sidebar-widths"]?.["rail-panel"];
 	return typeof value_1 === "number" ? value_1 : void 0;
 }
-function _temp17$2(error_0) {
+function _temp16$2(error_0) {
 	console.error("Failed to copy messages:", error_0);
 }
-function _temp18$2(error_1) {
+function _temp17$2(error_1) {
 	console.error("Failed to download messages:", error_1);
 }
 // src/app/samples/InlineSampleDisplay.tsx
@@ -132549,7 +134100,7 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 * - Navigation callbacks
 * - Cleanup on unmount
 */ var SampleDetailComponent = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(22);
+	const $ = (0, import_compiler_runtime.c)(21);
 	const { sampleId, epoch, tabId, navigation, navbarConfig } = t0;
 	const sample = useSelectedEvalSampleData().sample;
 	let t1;
@@ -132568,8 +134119,7 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 	const showFind = useStore(_temp$28);
 	const setShowFind = useStore(_temp2$21);
 	const hideFind = useStore(_temp3$15);
-	const nativeFind = useStore(_temp4$15);
-	const setSampleTab = useStore(_temp5$7);
+	const setSampleTab = useStore(_temp4$14);
 	useMirrorToStore(tabId || void 0, setSampleTab);
 	let t2;
 	if ($[0] !== setShowFind) {
@@ -132578,65 +134128,62 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 		$[1] = t2;
 	} else t2 = $[1];
 	const openFind = t2;
-	const t3 = !nativeFind;
-	let t4;
-	if ($[2] !== hideFind || $[3] !== showFind || $[4] !== t3) {
-		t4 = {
+	let t3;
+	if ($[2] !== hideFind || $[3] !== showFind) {
+		t3 = {
 			onClose: hideFind,
-			isOpen: showFind,
-			enabled: t3
+			isOpen: showFind
 		};
 		$[2] = hideFind;
 		$[3] = showFind;
 		$[4] = t3;
-		$[5] = t4;
-	} else t4 = $[5];
-	useFindBandShortcut(openFind, t4);
+	} else t3 = $[4];
+	useFindBandShortcut(openFind, t3);
+	let t4;
+	if ($[5] !== hideFind || $[6] !== showFind) {
+		t4 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
+		$[5] = hideFind;
+		$[6] = showFind;
+		$[7] = t4;
+	} else t4 = $[7];
 	let t5;
-	if ($[6] !== hideFind || $[7] !== showFind) {
-		t5 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
-		$[6] = hideFind;
-		$[7] = showFind;
-		$[8] = t5;
-	} else t5 = $[8];
-	let t6;
-	if ($[9] !== epoch || $[10] !== navbarConfig || $[11] !== navigation || $[12] !== sampleId) {
-		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleNavbar, {
+	if ($[8] !== epoch || $[9] !== navbarConfig || $[10] !== navigation || $[11] !== sampleId) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleNavbar, {
 			sampleId,
 			epoch,
 			navigation,
 			navbarConfig
 		});
-		$[9] = epoch;
-		$[10] = navbarConfig;
-		$[11] = navigation;
-		$[12] = sampleId;
-		$[13] = t6;
-	} else t6 = $[13];
+		$[8] = epoch;
+		$[9] = navbarConfig;
+		$[10] = navigation;
+		$[11] = sampleId;
+		$[12] = t5;
+	} else t5 = $[12];
+	let t6;
+	if ($[13] !== sampleMatchesRequest) {
+		t6 = sampleMatchesRequest && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InlineSampleDisplay, { className: SampleDetailComponent_module_default.panel });
+		$[13] = sampleMatchesRequest;
+		$[14] = t6;
+	} else t6 = $[14];
 	let t7;
-	if ($[14] !== sampleMatchesRequest) {
-		t7 = sampleMatchesRequest && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InlineSampleDisplay, { className: SampleDetailComponent_module_default.panel });
-		$[14] = sampleMatchesRequest;
-		$[15] = t7;
-	} else t7 = $[15];
-	let t8;
-	if ($[16] !== t6 || $[17] !== t7) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	if ($[15] !== t5 || $[16] !== t6) {
+		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: SampleDetailComponent_module_default.detail,
-			children: [t6, t7]
+			children: [t5, t6]
 		});
+		$[15] = t5;
 		$[16] = t6;
 		$[17] = t7;
-		$[18] = t8;
-	} else t8 = $[18];
-	let t9;
-	if ($[19] !== t5 || $[20] !== t8) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(FindTargetProvider, { children: [t5, t8] }) });
-		$[19] = t5;
+	} else t7 = $[17];
+	let t8;
+	if ($[18] !== t4 || $[19] !== t7) {
+		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(FindTargetProvider, { children: [t4, t7] }) });
+		$[18] = t4;
+		$[19] = t7;
 		$[20] = t8;
-		$[21] = t9;
-	} else t9 = $[21];
-	return t9;
+	} else t8 = $[20];
+	return t8;
 };
 function _temp$28(state) {
 	return state.app.showFind;
@@ -132647,11 +134194,8 @@ function _temp2$21(state_0) {
 function _temp3$15(state_1) {
 	return state_1.appActions.hideFind;
 }
-function _temp4$15(state_2) {
-	return state_2.app.nativeFind;
-}
-function _temp5$7(state_3) {
-	return state_3.appActions.setSampleTab;
+function _temp4$14(state_2) {
+	return state_2.appActions.setSampleTab;
 }
 // src/app/log-view/LogSampleDetailView.tsx
 /** Log-relative sample navigation, preserving the current log's filters. */ var LogSampleDetailView = () => {
@@ -132775,11 +134319,11 @@ var useLogNavigationAction = () => {
 	return t2;
 };
 var LogView_module_default = {
-	workspace: "_workspace_rc1vz_1",
-	tabContainer: "_tabContainer_rc1vz_6",
-	tabSet: "_tabSet_rc1vz_14",
-	tabs: "_tabs_rc1vz_21",
-	tabPanels: "_tabPanels_rc1vz_29"
+	workspace: "_workspace_1g19q_1",
+	tabContainer: "_tabContainer_1g19q_6",
+	tabSet: "_tabSet_1g19q_14",
+	tabs: "_tabs_1g19q_21",
+	tabPanels: "_tabPanels_1g19q_30"
 };
 var TaskErrorPanel_module_default = {
 	"task-error-display": "_task-error-display_1gb2h_1",
@@ -132915,80 +134459,80 @@ var typeStyles = {
 };
 var MessageBand = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(20);
-	const { id, message, type, scope: t1 } = t0;
-	const [visible, setVisible] = useMessageVisibility(id, t1 === void 0 ? "eval" : t1);
-	let t2;
+	const { id, message, type } = t0;
+	const [visible, setVisible] = useMessageVisibility(id);
+	let t1;
 	if ($[0] !== setVisible) {
-		t2 = () => {
+		t1 = () => {
 			setVisible(false);
 		};
 		$[0] = setVisible;
-		$[1] = t2;
-	} else t2 = $[1];
-	const handleClick = t2;
-	const t3 = typeStyles[type];
-	const t4 = !visible && MessageBand_module_default.hidden;
+		$[1] = t1;
+	} else t1 = $[1];
+	const handleClick = t1;
+	const t2 = typeStyles[type];
+	const t3 = !visible && MessageBand_module_default.hidden;
+	let t4;
+	if ($[2] !== t2 || $[3] !== t3) {
+		t4 = clsx(MessageBand_module_default.messageBand, t2, t3);
+		$[2] = t2;
+		$[3] = t3;
+		$[4] = t4;
+	} else t4 = $[4];
 	let t5;
-	if ($[2] !== t3 || $[3] !== t4) {
-		t5 = clsx(MessageBand_module_default.messageBand, t3, t4);
-		$[2] = t3;
-		$[3] = t4;
-		$[4] = t5;
-	} else t5 = $[4];
-	let t6;
 	if ($[5] !== type) {
-		t6 = logLevelIcon(type) ?? "info";
+		t5 = logLevelIcon(type) ?? "info";
 		$[5] = type;
-		$[6] = t6;
-	} else t6 = $[6];
-	let t7;
-	if ($[7] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: t6 });
-		$[7] = t6;
-		$[8] = t7;
-	} else t7 = $[8];
-	const t8 = typeStyles[type];
+		$[6] = t5;
+	} else t5 = $[6];
+	let t6;
+	if ($[7] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: t5 });
+		$[7] = t5;
+		$[8] = t6;
+	} else t6 = $[8];
+	const t7 = typeStyles[type];
+	let t8;
+	if ($[9] !== t7) {
+		t8 = clsx("btn", MessageBand_module_default.messageBandBtn, t7);
+		$[9] = t7;
+		$[10] = t8;
+	} else t8 = $[10];
 	let t9;
-	if ($[9] !== t8) {
-		t9 = clsx("btn", MessageBand_module_default.messageBandBtn, t8);
-		$[9] = t8;
-		$[10] = t9;
-	} else t9 = $[10];
-	let t10;
 	if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "close" });
-		$[11] = t10;
-	} else t10 = $[11];
-	let t11;
-	if ($[12] !== handleClick || $[13] !== t9) {
-		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "close" });
+		$[11] = t9;
+	} else t9 = $[11];
+	let t10;
+	if ($[12] !== handleClick || $[13] !== t8) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			type: "button",
-			className: t9,
+			className: t8,
 			title: "Close",
 			onClick: handleClick,
-			children: t10
+			children: t9
 		});
 		$[12] = handleClick;
-		$[13] = t9;
-		$[14] = t11;
-	} else t11 = $[14];
-	let t12;
-	if ($[15] !== message || $[16] !== t11 || $[17] !== t5 || $[18] !== t7) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t5,
+		$[13] = t8;
+		$[14] = t10;
+	} else t10 = $[14];
+	let t11;
+	if ($[15] !== message || $[16] !== t10 || $[17] !== t4 || $[18] !== t6) {
+		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t4,
 			children: [
-				t7,
+				t6,
 				message,
-				t11
+				t10
 			]
 		});
 		$[15] = message;
-		$[16] = t11;
-		$[17] = t5;
-		$[18] = t7;
-		$[19] = t12;
-	} else t12 = $[19];
-	return t12;
+		$[16] = t10;
+		$[17] = t4;
+		$[18] = t6;
+		$[19] = t11;
+	} else t11 = $[19];
+	return t11;
 };
 var EditButton_module_default = {
 	button: "_button_u0dz8_2",
@@ -133650,7 +135194,7 @@ var seedFor = (type) => {
 	}
 };
 var EditMetadataDialog = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(45);
+	const $ = (0, import_compiler_runtime.c)(42);
 	const { showing, setShowing, currentMetadata, logFile, onSaved } = t0;
 	let t1;
 	if ($[0] !== currentMetadata) {
@@ -133668,7 +135212,6 @@ var EditMetadataDialog = (t0) => {
 	const [removed, setRemoved] = (0, import_react.useState)(t2);
 	const [newKey, setNewKey] = (0, import_react.useState)("");
 	const [newType, setNewType] = (0, import_react.useState)("string");
-	const pendingFocusKeyRef = (0, import_react.useRef)(null);
 	let t3;
 	if ($[3] !== initialEntries || $[4] !== showing) {
 		t3 = {
@@ -133701,7 +135244,7 @@ var EditMetadataDialog = (t0) => {
 	const existingKeys = t4;
 	let t5;
 	if ($[8] !== entries) {
-		t5 = entries.filter(_temp3$14).map(_temp4$14);
+		t5 = entries.filter(_temp3$14).map(_temp4$13);
 		$[8] = entries;
 		$[9] = t5;
 	} else t5 = $[9];
@@ -133747,32 +135290,20 @@ var EditMetadataDialog = (t0) => {
 				setNewKey("");
 				return;
 			}
-			if (removed.includes(k)) setRemoved((r_0) => r_0.filter((x) => x !== k));
-			setEntries((prev_1) => [...prev_1, {
-				key: k,
-				text: toEditableString(seedFor(newType)),
-				isString: newType === "string",
-				isNew: true,
-				dirty: true
-			}]);
-			setNewKey("");
-			setNewType("string");
-			pendingFocusKeyRef.current = k;
-		};
-		$[14] = existingKeys;
-		$[15] = newKey;
-		$[16] = newType;
-		$[17] = removed;
-		$[18] = t9;
-	} else t9 = $[18];
-	const addKey = t9;
-	let t10;
-	if ($[19] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = () => {
-			const pendingFocusKey = pendingFocusKeyRef.current;
-			if (pendingFocusKey == null) return;
-			pendingFocusKeyRef.current = null;
-			const selector = `[data-meta-key="${CSS.escape(pendingFocusKey)}"]`;
+			const wasPreviouslyRemoved = removed.includes(k);
+			(0, import_react_dom.flushSync)(() => {
+				if (wasPreviouslyRemoved) setRemoved((r_0) => r_0.filter((x) => x !== k));
+				setEntries((prev_1) => [...prev_1, {
+					key: k,
+					text: toEditableString(seedFor(newType)),
+					isString: newType === "string",
+					isNew: true,
+					dirty: true
+				}]);
+				setNewKey("");
+				setNewType("string");
+			});
+			const selector = `[data-meta-key="${CSS.escape(k)}"]`;
 			const textarea = document.querySelector(selector)?.querySelector("textarea");
 			if (textarea) {
 				textarea.scrollIntoView({
@@ -133782,53 +135313,51 @@ var EditMetadataDialog = (t0) => {
 				textarea.focus();
 			}
 		};
-		$[19] = t10;
-	} else t10 = $[19];
-	let t11;
-	if ($[20] !== entries) {
-		t11 = [entries];
-		$[20] = entries;
-		$[21] = t11;
-	} else t11 = $[21];
-	(0, import_react.useEffect)(t10, t11);
-	let t12;
-	if ($[22] !== addKey) {
-		t12 = (e_7) => {
+		$[14] = existingKeys;
+		$[15] = newKey;
+		$[16] = newType;
+		$[17] = removed;
+		$[18] = t9;
+	} else t9 = $[18];
+	const addKey = t9;
+	let t10;
+	if ($[19] !== addKey) {
+		t10 = (e_7) => {
 			if (e_7.key === "Enter") {
 				e_7.preventDefault();
 				addKey();
 			}
 		};
-		$[22] = addKey;
-		$[23] = t12;
-	} else t12 = $[23];
-	const handleNewKeyDown = t12;
-	let t13;
-	if ($[24] !== adding || $[25] !== editing || $[26] !== removed) {
-		t13 = {
+		$[19] = addKey;
+		$[20] = t10;
+	} else t10 = $[20];
+	const handleNewKeyDown = t10;
+	let t11;
+	if ($[21] !== adding || $[22] !== editing || $[23] !== removed) {
+		t11 = {
 			adding,
 			editing,
 			removing: removed
 		};
-		$[24] = adding;
-		$[25] = editing;
-		$[26] = removed;
-		$[27] = t13;
-	} else t13 = $[27];
-	let t14;
-	if ($[28] !== entries || $[29] !== removed) {
-		t14 = () => ({
+		$[21] = adding;
+		$[22] = editing;
+		$[23] = removed;
+		$[24] = t11;
+	} else t11 = $[24];
+	let t12;
+	if ($[25] !== entries || $[26] !== removed) {
+		t12 = () => ({
 			type: "metadata",
 			metadata_set: buildMetadataSet(entries.filter(_temp7$4)),
 			metadata_remove: removed
 		});
-		$[28] = entries;
-		$[29] = removed;
-		$[30] = t14;
-	} else t14 = $[30];
-	let t15;
-	if ($[31] !== addKey || $[32] !== entries || $[33] !== handleNewKeyDown || $[34] !== newKey || $[35] !== newType) {
-		t15 = (submitting) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[25] = entries;
+		$[26] = removed;
+		$[27] = t12;
+	} else t12 = $[27];
+	let t13;
+	if ($[28] !== addKey || $[29] !== entries || $[30] !== handleNewKeyDown || $[31] !== newKey || $[32] !== newType) {
+		t13 = (submitting) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: EditAnnotationsDialog_module_default.section,
 			children: [
 				/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -133916,16 +135445,16 @@ var EditMetadataDialog = (t0) => {
 				})
 			]
 		});
-		$[31] = addKey;
-		$[32] = entries;
-		$[33] = handleNewKeyDown;
-		$[34] = newKey;
-		$[35] = newType;
-		$[36] = t15;
-	} else t15 = $[36];
-	let t16;
-	if ($[37] !== logFile || $[38] !== onSaved || $[39] !== setShowing || $[40] !== showing || $[41] !== t13 || $[42] !== t14 || $[43] !== t15) {
-		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EditAnnotationsDialog, {
+		$[28] = addKey;
+		$[29] = entries;
+		$[30] = handleNewKeyDown;
+		$[31] = newKey;
+		$[32] = newType;
+		$[33] = t13;
+	} else t13 = $[33];
+	let t14;
+	if ($[34] !== logFile || $[35] !== onSaved || $[36] !== setShowing || $[37] !== showing || $[38] !== t11 || $[39] !== t12 || $[40] !== t13) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EditAnnotationsDialog, {
 			id: "edit-metadata-dialog",
 			title: "Edit metadata",
 			width: "820px",
@@ -133933,20 +135462,20 @@ var EditMetadataDialog = (t0) => {
 			setShowing,
 			logFile,
 			onSaved,
-			changes: t13,
-			buildEdit: t14,
-			children: t15
+			changes: t11,
+			buildEdit: t12,
+			children: t13
 		});
-		$[37] = logFile;
-		$[38] = onSaved;
-		$[39] = setShowing;
-		$[40] = showing;
-		$[41] = t13;
-		$[42] = t14;
-		$[43] = t15;
-		$[44] = t16;
-	} else t16 = $[44];
-	return t16;
+		$[34] = logFile;
+		$[35] = onSaved;
+		$[36] = setShowing;
+		$[37] = showing;
+		$[38] = t11;
+		$[39] = t12;
+		$[40] = t13;
+		$[41] = t14;
+	} else t14 = $[41];
+	return t14;
 };
 var MetaRow = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(25);
@@ -134061,7 +135590,7 @@ function _temp2$20(e) {
 function _temp3$14(e_0) {
 	return e_0.isNew;
 }
-function _temp4$14(e_1) {
+function _temp4$13(e_1) {
 	return e_1.key;
 }
 function _temp5$6(e_2) {
@@ -135310,7 +136839,7 @@ var SampleList = /*#__PURE__*/ (0, import_react.memo)((props) => {
 	const warnings = result;
 	let t4;
 	if ($[33] !== warnings) {
-		t4 = warnings.map(_temp4$13);
+		t4 = warnings.map(_temp4$12);
 		$[33] = warnings;
 		$[34] = t4;
 	} else t4 = $[34];
@@ -135391,7 +136920,7 @@ function _temp2$18(row_1) {
 function _temp3$13(row_2) {
 	return highlightSample(row_2.sampleId, row_2.epoch, row_2.logFile);
 }
-function _temp4$13(warning) {
+function _temp4$12(warning) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageBand, {
 		id: `sample-warning-message-${warning.type}-${warning.msg}`,
 		message: warning.msg,
@@ -157098,7 +158627,7 @@ var SampleFilter = () => {
 	const filterError = useStore(_temp2$17);
 	const samples = useSelectedSampleSummaries().data ?? kNoSamples;
 	const setFilter = useStore(_temp3$12);
-	const handleFocus = _temp4$12;
+	const handleFocus = _temp4$11;
 	let t4;
 	if ($[5] !== filterItems || $[6] !== samples) {
 		t4 = () => autocompletion({
@@ -157303,7 +158832,7 @@ function _temp2$17(state_0) {
 function _temp3$12(state_1) {
 	return state_1.logActions.setFilter;
 }
-function _temp4$12(event, view) {
+function _temp4$11(event, view) {
 	if (event.isTrusted && view.state.doc.toString() === "") setTimeout(() => startCompletion(view), 0);
 }
 function _temp5$5(c) {
@@ -157811,7 +159340,7 @@ var SamplesTab = (t0) => {
 	const scoreLabels = useSamplesViewScoreLabels();
 	const wireScoreColorScales = useSamplesViewScoreColorScales();
 	const scoreColorScales = useSamplesViewColorScalesEnabled() ? wireScoreColorScales : kNoScoreColorScales;
-	const filter = useStore(_temp4$11);
+	const filter = useStore(_temp4$10);
 	const setFilter = useStore(_temp5$4);
 	let t1;
 	if ($[0] !== samplesDescriptor?.evalDescriptor) {
@@ -158181,7 +159710,7 @@ function _temp2$15(p) {
 function _temp3$11(state) {
 	return state.logActions.setSelectedScores;
 }
-function _temp4$11(state_0) {
+function _temp4$10(state_0) {
 	return state_0.log.filter;
 }
 function _temp5$4(state_1) {
@@ -158199,6 +159728,169 @@ function _temp7$3(col_1, i_1) {
 function _temp8$3(x) {
 	return x.col;
 }
+var SentinelsTab_module_default = {
+	container: "_container_p9sjj_1",
+	openSample: "_openSample_p9sjj_6"
+};
+// src/app/log-view/tabs/timeline/OpenSampleLink.tsx
+/**
+* A link to a sample: plain clicks open it in place, cmd/ctrl/middle-click
+* open it in a new tab. A button inside the VS Code webview.
+*/ var OpenSampleLink = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { opener, sample, className, stopPropagation, children } = t0;
+	let t1;
+	if ($[0] !== opener || $[1] !== sample.epoch || $[2] !== sample.id) {
+		t1 = opener.href(sample.id, sample.epoch);
+		$[0] = opener;
+		$[1] = sample.epoch;
+		$[2] = sample.id;
+		$[3] = t1;
+	} else t1 = $[3];
+	let t2;
+	if ($[4] !== opener || $[5] !== sample.epoch || $[6] !== sample.id) {
+		t2 = () => opener.open(sample.id, sample.epoch);
+		$[4] = opener;
+		$[5] = sample.epoch;
+		$[6] = sample.id;
+		$[7] = t2;
+	} else t2 = $[7];
+	let t3;
+	if ($[8] !== children || $[9] !== className || $[10] !== stopPropagation || $[11] !== t1 || $[12] !== t2) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InAppLink, {
+			href: t1,
+			onNavigate: t2,
+			className,
+			stopPropagation,
+			children
+		});
+		$[8] = children;
+		$[9] = className;
+		$[10] = stopPropagation;
+		$[11] = t1;
+		$[12] = t2;
+		$[13] = t3;
+	} else t3 = $[13];
+	return t3;
+};
+// src/app/log-view/tabs/SentinelsTab.tsx
+/** The eval's Sentinels tab, only for an eval whose sentinels recorded stats. */ var useSentinelsTab = (evalSpec, evalStats) => {
+	const $ = (0, import_compiler_runtime.c)(3);
+	const stats = evalStats?.sentinel_stats;
+	if (!stats || Object.keys(stats).length === 0) return;
+	let t0;
+	if ($[0] !== evalSpec || $[1] !== stats) {
+		t0 = {
+			id: kLogViewSentinelsTabId,
+			label: "Sentinels",
+			scrollable: true,
+			content: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelsTab, {
+				evalSpec,
+				stats
+			})
+		};
+		$[0] = evalSpec;
+		$[1] = stats;
+		$[2] = t0;
+	} else t0 = $[2];
+	return t0;
+};
+var SentinelsTab = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(23);
+	const { evalSpec, stats } = t0;
+	const samples = useSelectedSampleSummaries().data;
+	const logFile = useCurrentLogFile();
+	const { showSample, getSampleUrl } = useSampleNavigationActions();
+	let t1;
+	if ($[0] !== getSampleUrl) {
+		t1 = (id, epoch) => {
+			const url = getSampleUrl(id, epoch, kSampleSentinelsTabId);
+			return url ? toFullUrl(routeFromFullUrl(url)) : void 0;
+		};
+		$[0] = getSampleUrl;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== showSample) {
+		t2 = (id_0, epoch_0) => showSample(id_0, epoch_0, kSampleSentinelsTabId);
+		$[2] = showSample;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== t1 || $[5] !== t2) {
+		t3 = {
+			href: t1,
+			open: t2
+		};
+		$[4] = t1;
+		$[5] = t2;
+		$[6] = t3;
+	} else t3 = $[6];
+	const opener = t3;
+	const proxy = evalSpec?.config.sentinel_proxy;
+	let t4;
+	if ($[7] !== samples) {
+		t4 = samples ? [{
+			label: "Samples",
+			value: String(samples.length)
+		}] : [];
+		$[7] = samples;
+		$[8] = t4;
+	} else t4 = $[8];
+	let t5;
+	if ($[9] !== proxy) {
+		t5 = proxy ? [{
+			label: "Sentinel proxy",
+			value: proxy
+		}] : [];
+		$[9] = proxy;
+		$[10] = t5;
+	} else t5 = $[10];
+	let t6;
+	if ($[11] !== t4 || $[12] !== t5) {
+		t6 = [...t4, ...t5];
+		$[11] = t4;
+		$[12] = t5;
+		$[13] = t6;
+	} else t6 = $[13];
+	const meta = t6;
+	const t7 = evalSpec?.config.sentinel;
+	const t8 = logFile ?? void 0;
+	let t9;
+	if ($[14] !== opener) {
+		t9 = (sample) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OpenSampleLink, {
+			opener,
+			sample,
+			className: SentinelsTab_module_default.openSample,
+			children: "open →"
+		});
+		$[14] = opener;
+		$[15] = t9;
+	} else t9 = $[15];
+	let t10;
+	if ($[16] !== meta || $[17] !== samples || $[18] !== stats || $[19] !== t7 || $[20] !== t8 || $[21] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelsTab_module_default.container,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStatsPanel, {
+				kind: "eval",
+				stats,
+				config: t7,
+				meta,
+				samples,
+				stateKey: t8,
+				renderOpenSample: t9
+			})
+		});
+		$[16] = meta;
+		$[17] = samples;
+		$[18] = stats;
+		$[19] = t7;
+		$[20] = t8;
+		$[21] = t9;
+		$[22] = t10;
+	} else t10 = $[22];
+	return t10;
+};
 var EditTagsDialog_module_default = {
 	chipBox: "_chipBox_yxwie_1",
 	empty: "_empty_yxwie_12",
@@ -159235,47 +160927,6 @@ var HistoryList_module_default = {
 	by: "_by_cycy9_220",
 	ordinalBox: "_ordinalBox_cycy9_310",
 	openSample: "_openSample_cycy9_327"
-};
-// src/app/log-view/tabs/timeline/OpenSampleLink.tsx
-/**
-* A link to a sample: plain clicks open it in place, cmd/ctrl/middle-click
-* open it in a new tab. A button inside the VS Code webview.
-*/ var OpenSampleLink = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(14);
-	const { opener, sample, className, stopPropagation, children } = t0;
-	let t1;
-	if ($[0] !== opener || $[1] !== sample.epoch || $[2] !== sample.id) {
-		t1 = opener.href(sample.id, sample.epoch);
-		$[0] = opener;
-		$[1] = sample.epoch;
-		$[2] = sample.id;
-		$[3] = t1;
-	} else t1 = $[3];
-	let t2;
-	if ($[4] !== opener || $[5] !== sample.epoch || $[6] !== sample.id) {
-		t2 = () => opener.open(sample.id, sample.epoch);
-		$[4] = opener;
-		$[5] = sample.epoch;
-		$[6] = sample.id;
-		$[7] = t2;
-	} else t2 = $[7];
-	let t3;
-	if ($[8] !== children || $[9] !== className || $[10] !== stopPropagation || $[11] !== t1 || $[12] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InAppLink, {
-			href: t1,
-			onNavigate: t2,
-			className,
-			stopPropagation,
-			children
-		});
-		$[8] = children;
-		$[9] = className;
-		$[10] = stopPropagation;
-		$[11] = t1;
-		$[12] = t2;
-		$[13] = t3;
-	} else t3 = $[13];
-	return t3;
 };
 // src/app/log-view/tabs/timeline/timelineData.ts
 /** One palette for dots, collapsed bands, and legend swatches. */ var kStatusColor = {
@@ -160502,7 +162153,7 @@ var TimelineChartBody = (t0) => {
 		onMouseMove: onMove,
 		onMouseLeave: () => setLineHover(null)
 	});
-	const yTicks = _temp4$10;
+	const yTicks = _temp4$9;
 	const renderActive = (band_2) => {
 		const guideMax = samplesGuide.reduce(_temp5$3, 0);
 		const dataMax = activeSeries.reduce(_temp6$2, Math.max(guideMax, 1));
@@ -161487,7 +163138,7 @@ function _temp3$10(band_0, hover, dotClass) {
 		r: 3
 	})] });
 }
-function _temp4$10(yOf, max) {
+function _temp4$9(yOf, max) {
 	const values = [
 		0,
 		...max >= 4 ? [Math.round(max / 2)] : [],
@@ -162131,7 +163782,7 @@ var TimelineTabBody = (t0) => {
 							style: { background: kStatusColor.cancelled }
 						}), "cancelled"]
 					}),
-					dots.some(_temp4$9) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+					dots.some(_temp4$8) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 						className: TimelineTab_module_default.legendItem,
 						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 							className: TimelineTab_module_default.legendDot,
@@ -162329,7 +163980,7 @@ function _temp2$12(dot_0) {
 function _temp3$9(dot_1) {
 	return dot_1.status === "cancelled";
 }
-function _temp4$9(dot_2) {
+function _temp4$8(dot_2) {
 	return dot_2.status === "started";
 }
 var LinkButton_module_default = {
@@ -162765,7 +164416,7 @@ var ScoreGroupTable = (t0) => {
 			header: "Scorer",
 			accessorFn: _temp3$8,
 			enableSorting: sortable,
-			cell: _temp4$8
+			cell: _temp4$7
 		};
 		$[14] = sortable;
 		$[15] = t5;
@@ -163062,7 +164713,7 @@ function _temp2$11(t0) {
 function _temp3$8(row_0) {
 	return row_0.scorer;
 }
-function _temp4$8(t0) {
+function _temp4$7(t0) {
 	const { row: row_1 } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
 		row_1.original.scorer,
@@ -163407,11 +165058,11 @@ function _temp2$10(score) {
 function _temp3$7(m) {
 	return m.headline;
 }
-function _temp4$7(score_0) {
+function _temp4$6(score_0) {
 	return score_0.metrics.some(_temp3$7);
 }
 function _temp5$2(group) {
-	return group.findIndex(_temp4$7);
+	return group.findIndex(_temp4$6);
 }
 function _temp6$1(g) {
 	return g.length <= kMaxPrimaryScoreRows;
@@ -163668,7 +165319,7 @@ var MetricsLink = (t0) => {
 	const grouped = t1;
 	let t2;
 	if ($[2] !== scorers) {
-		t2 = scorers.findIndex(_temp4$6);
+		t2 = scorers.findIndex(_temp4$5);
 		$[2] = scorers;
 		$[3] = t2;
 	} else t2 = $[3];
@@ -163745,7 +165396,7 @@ function _temp3$6(item_0) {
 		})]
 	}, item_0.key);
 }
-function _temp4$6(s) {
+function _temp4$5(s) {
 	return !!s.reducer;
 }
 var DownloadLogButton_module_default = { downloadLogButton: "_downloadLogButton_fi3zx_1" };
@@ -164700,7 +166351,7 @@ var SecondaryBar_module_default = {
 */ var InvalidationStatus = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(9);
 	const { invalidation } = t0;
-	const formatTimestamp = _temp4$5;
+	const formatTimestamp = _temp4$4;
 	const t1 = invalidation.author && `By: ${invalidation.author}`;
 	let t2;
 	if ($[0] !== invalidation.timestamp) {
@@ -164755,7 +166406,7 @@ function _temp3$5(item, index, array) {
 		children: item.canonicalName
 	}), index < array.length - 1 ? ", " : ""] }, index);
 }
-function _temp4$5(timestamp) {
+function _temp4$4(timestamp) {
 	try {
 		return formatDateTime(new Date(timestamp));
 	} catch {
@@ -164925,12 +166576,14 @@ var LogView = () => {
 	const errorTabConfig = useErrorTabConfig(selectedLogDetails?.error);
 	const taskTabConfig = useTaskTabConfig(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.results?.early_stopping, selectedLogDetails?.tags, selectedLogDetails?.config_updates);
 	const modelsTabConfig = useModelsTab(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.status, selectedLogDetails?.config_updates);
+	const sentinelsTabConfig = useSentinelsTab(evalSpec, selectedLogDetails?.stats);
 	const timelineTabConfig = useTimelineTab(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.status, selectedLogDetails?.config_updates, selectedLogDetails?.log_updates, selectedLogDetails?.results?.early_stopping);
 	const jsonTabConfig = useJsonTabConfig(selectedLogDetails);
 	const tabs = {
 		samples: samplesTabConfig,
 		task: taskTabConfig,
 		model: modelsTabConfig,
+		...sentinelsTabConfig ? { sentinels: sentinelsTabConfig } : {},
 		timeline: timelineTabConfig,
 		config: intoTabConfig,
 		...selectedLogDetails?.error ? { error: errorTabConfig } : {},
@@ -164967,7 +166620,7 @@ var LogView = () => {
 		} else t3 = $[6];
 		return t3;
 	} else {
-		const tabTools = Object.values(tabs).filter((tab_1) => tab_1.id === selectedTab).map(_temp4$4);
+		const tabTools = Object.values(tabs).filter((tab_1) => tab_1.id === selectedTab).map(_temp4$3);
 		const t2 = selectedLogDetails?.plan;
 		const t3 = selectedLogDetails?.results;
 		const t4 = selectedLogDetails?.stats;
@@ -165064,7 +166717,7 @@ function _temp2$6(tab_0) {
 function _temp3$4(state) {
 	return state.sample.terminalsViewOpen;
 }
-function _temp4$4(tab_2) {
+function _temp4$3(tab_2) {
 	if (tab_2.tools) return tab_2.tools();
 	else return null;
 }
@@ -165072,12 +166725,11 @@ function _temp4$4(tab_2) {
 /**
 * AppContent component with the main UI layout
 */ var LogViewLayout = () => {
-	const $ = (0, import_compiler_runtime.c)(25);
+	const $ = (0, import_compiler_runtime.c)(24);
 	const { loading: logLoading, error: logError } = useSelectedLogDetail();
 	const showFind = useStore(_temp$7);
 	const setShowFind = useStore(_temp2$5);
-	const nativeFind = useStore(_temp3$3);
-	const hideFind = useStore(_temp4$3);
+	const hideFind = useStore(_temp3$3);
 	const { singleFileMode } = useAppConfig();
 	const { logPath } = useLogRouteParams();
 	const prefix = useRoutePrefix();
@@ -165096,74 +166748,71 @@ function _temp4$4(tab_2) {
 		$[3] = t1;
 	} else t1 = $[3];
 	const openFind = t1;
-	const t2 = !nativeFind;
-	let t3;
-	if ($[4] !== hideFind || $[5] !== showFind || $[6] !== t2) {
-		t3 = {
+	let t2;
+	if ($[4] !== hideFind || $[5] !== showFind) {
+		t2 = {
 			onClose: hideFind,
-			isOpen: showFind,
-			enabled: t2
+			isOpen: showFind
 		};
 		$[4] = hideFind;
 		$[5] = showFind;
 		$[6] = t2;
+	} else t2 = $[6];
+	useFindBandShortcut(openFind, t2);
+	const t3 = singleFileMode ? "single-file-mode" : void 0;
+	let t4;
+	if ($[7] !== t3) {
+		t4 = clsx("app-main-grid", t3, "log-view");
 		$[7] = t3;
-	} else t3 = $[7];
-	useFindBandShortcut(openFind, t3);
-	const t4 = singleFileMode ? "single-file-mode" : void 0;
-	let t5;
-	if ($[8] !== t4) {
-		t5 = clsx("app-main-grid", t4, "log-view");
 		$[8] = t4;
-		$[9] = t5;
-	} else t5 = $[9];
+	} else t4 = $[8];
+	let t5;
+	if ($[9] !== hideFind || $[10] !== showFind) {
+		t5 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
+		$[9] = hideFind;
+		$[10] = showFind;
+		$[11] = t5;
+	} else t5 = $[11];
 	let t6;
-	if ($[10] !== hideFind || $[11] !== showFind) {
-		t6 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
-		$[10] = hideFind;
-		$[11] = showFind;
-		$[12] = t6;
-	} else t6 = $[12];
-	let t7;
-	if ($[13] !== logLoading || $[14] !== logPath || $[15] !== navigationUrl || $[16] !== singleFileMode) {
-		t7 = !singleFileMode ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApplicationNavbar, {
+	if ($[12] !== logLoading || $[13] !== logPath || $[14] !== navigationUrl || $[15] !== singleFileMode) {
+		t6 = !singleFileMode ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApplicationNavbar, {
 			fnNavigationUrl: navigationUrl,
 			currentPath: logPath
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: logLoading });
-		$[13] = logLoading;
-		$[14] = logPath;
-		$[15] = navigationUrl;
-		$[16] = singleFileMode;
-		$[17] = t7;
-	} else t7 = $[17];
-	let t8;
-	if ($[18] !== logError) {
-		t8 = logError ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
+		$[12] = logLoading;
+		$[13] = logPath;
+		$[14] = navigationUrl;
+		$[15] = singleFileMode;
+		$[16] = t6;
+	} else t6 = $[16];
+	let t7;
+	if ($[17] !== logError) {
+		t7 = logError ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "An error occurred while loading this task.",
 			error: logError
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogView, {});
-		$[18] = logError;
-		$[19] = t8;
-	} else t8 = $[19];
-	let t9;
-	if ($[20] !== t5 || $[21] !== t6 || $[22] !== t7 || $[23] !== t8) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindTargetProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[17] = logError;
+		$[18] = t7;
+	} else t7 = $[18];
+	let t8;
+	if ($[19] !== t4 || $[20] !== t5 || $[21] !== t6 || $[22] !== t7) {
+		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindTargetProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			ref: mainAppRef,
-			className: t5,
+			className: t4,
 			tabIndex: 0,
 			children: [
+				t5,
 				t6,
-				t7,
-				t8
+				t7
 			]
 		}) }) });
+		$[19] = t4;
 		$[20] = t5;
 		$[21] = t6;
 		$[22] = t7;
 		$[23] = t8;
-		$[24] = t9;
-	} else t9 = $[24];
-	return t9;
+	} else t8 = $[23];
+	return t8;
 };
 function _temp$7(state) {
 	return state.app.showFind;
@@ -165172,10 +166821,7 @@ function _temp2$5(state_0) {
 	return state_0.appActions.setShowFind;
 }
 function _temp3$3(state_1) {
-	return state_1.app.nativeFind;
-}
-function _temp4$3(state_2) {
-	return state_2.appActions.hideFind;
+	return state_1.appActions.hideFind;
 }
 // src/app/log-view/LogViewContainer.tsx
 /**
