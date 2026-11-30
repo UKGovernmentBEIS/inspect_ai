@@ -334,7 +334,6 @@ async def test_local_read_file_stops_at_end_of_file_on_open_terminal(
         partial(open, opener=lambda path, flags: os.open(path, flags | os.O_NOCTTY)),
         raising=False,
     )
-    master, slave = os.openpty()
     hung = threading.Event()
 
     def hang_up() -> None:
@@ -343,10 +342,11 @@ async def test_local_read_file_stops_at_end_of_file_on_open_terminal(
         os.close(master)
 
     timer = threading.Timer(10, hang_up)
-    timer.start()
+    master, slave = os.openpty()
     try:
         # one line, then the end-of-file character; the terminal stays open
         os.write(master, b"line\n\x04")
+        timer.start()
         if text:
             assert await sandbox.read_file(os.ttyname(slave)) == "line\n"
         else:
@@ -354,7 +354,8 @@ async def test_local_read_file_stops_at_end_of_file_on_open_terminal(
         assert not hung.is_set()
     finally:
         timer.cancel()
-        timer.join()
+        if timer.ident is not None:  # it was started
+            timer.join()
         if not hung.is_set():
             os.close(master)
         os.close(slave)
