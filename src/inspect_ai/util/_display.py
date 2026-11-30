@@ -1,7 +1,8 @@
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from logging import getLogger
-from typing import Iterator, Literal
+from typing import Iterator, Literal, NamedTuple
 
 from inspect_ai._util._async import configured_async_backend
 from inspect_ai._util.constants import DEFAULT_DISPLAY
@@ -15,9 +16,33 @@ DisplayType = Literal["full", "conversation", "rich", "plain", "log", "none"]
 
 _display_type: DisplayType | None = None
 
+# inside an eval(), eval_async(), eval_retry() or eval_set() call
+_display_type_scope_active: ContextVar[bool] = ContextVar(
+    "display_type_scope_active", default=False
+)
+
 
 def init_display_type(display: str | None = None) -> DisplayType:
-    global _display_type
+    resolved = _resolve_display_type(display)
+    return _change_display_type(
+        resolved.display_type, resolved.name, resolved.requested
+    )
+
+
+class _ResolvedDisplay(NamedTuple):
+    name: str
+    """The display type asked for, or the configured default."""
+
+    requested: str
+    """The display type asked for, after the trio throttle."""
+
+    display_type: DisplayType
+    """The display type to use."""
+
+
+def _resolve_display_type(
+    display: str | None, background_throttle: bool = True
+) -> _ResolvedDisplay:
     display = (
         display or os.environ.get("INSPECT_DISPLAY", DEFAULT_DISPLAY).lower().strip()
     )
@@ -34,7 +59,7 @@ def init_display_type(display: str | None = None) -> DisplayType:
     # ("full" requires textual which cannot run in a background thread
     # b/c it calls the Python signal function; "rich" assumes exclusive
     # display access which may not be the case for threads)
-    if display in ["full", "rich"] and not is_main_thread():
+    if display in ["full", "rich"] and not is_main_thread() and background_throttle:
         display = "plain"
 
     new_display_type: DisplayType
@@ -47,7 +72,7 @@ def init_display_type(display: str | None = None) -> DisplayType:
             )
             new_display_type = "full"
 
-    return _change_display_type(new_display_type, display_name, requested)
+    return _ResolvedDisplay(display_name, requested, new_display_type)
 
 
 def change_display_type(new_display_type: DisplayType) -> DisplayType:
@@ -101,12 +126,15 @@ def _change_display_type(
 
 @contextmanager
 def display_type_scope() -> Iterator[None]:
-    """Restore the display type (or its absence) when an eval call returns.
+    """Restore the display type when an eval call returns.
 
     The display type that eval(), eval_async(), eval_retry() or eval_set()
     sets from `display`, `trace` or (eval_async()) "plain" then applies only
-    to that call, not to later calls in the process. The display built for
-    the call's type is replaced when a display is next needed.
+    to that call, not to later calls in the process. If no display type was
+    set, the configured default (`INSPECT_DISPLAY`) is set, so a later
+    implicit choice (e.g. score_async()'s "plain") doesn't replace it. The
+    display built for the call's type is replaced when a display is next
+    needed.
 
     A call made while another eval is running (which it then refuses) leaves
     the display type to the running eval.
@@ -116,11 +144,23 @@ def display_type_scope() -> Iterator[None]:
 
     restore = not eval_module._eval_async_running
     previous = _display_type
+    token = _display_type_scope_active.set(True)
     try:
         yield
     finally:
+        _display_type_scope_active.reset(token)
         if restore:
-            _display_type = previous
+            _display_type = (
+                previous
+                if previous is not None
+                # the process default, also when the call ran on a worker thread
+                else _resolve_display_type(None, background_throttle=False).display_type
+            )
+
+
+def display_type_scope_active() -> bool:
+    """Is this inside an eval(), eval_async(), eval_retry() or eval_set() call?"""
+    return _display_type_scope_active.get()
 
 
 def display_type() -> DisplayType:
