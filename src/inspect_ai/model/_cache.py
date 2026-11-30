@@ -329,6 +329,7 @@ def _cache_key_config(config: BaseModel) -> dict[str, Any]:
 
 def _cache_key(entry: CacheEntry) -> str:
     components = [
+        entry.model,
         _cache_key_config(entry.config),
         ",".join(
             [
