@@ -433,6 +433,27 @@ with `retry_on_error` is retried, as for any sample error), and a sample
 failure when a bridged generation raises it. It is not a
 `LimitExceededError`, so no limit owner catches it.
 
+Unlike the unpriced-model refusal, which is raised before the request is
+sent and so is never shown to a sentinel sidecar, this error is raised
+after the request was sent. A generation through a sidecar therefore meets
+it the way it meets any provider error that ends a sent call
+(`refusal_after_error()`, called from `Model._generate_prepared()`), and
+the sidecar's outcome stands, as for those errors:
+
+- If the sidecar cannot say what it decided, its `SidecarNotJudgedError`
+  replaces the error (with `UnmeteredCallError` as its cause) and fails the
+  sample.
+- If the sidecar refused a native call and withheld a turn, the refusal
+  output it produces replaces the error and the agent continues. That
+  output is a sidecar output, not a provider reply, so it is not checked
+  ("Where the check runs"): the usage the sidecar reports as billed is
+  recorded as today, and without it nothing is charged.
+- For a bridged call, a sidecar rejection leaves the error standing, so
+  `UnmeteredCallError` fails the sample as above.
+
+Native compaction does not pass through the sidecar's recovery, so its
+`UnmeteredCallError` always stands.
+
 Handlers that catch every exception between a model call and its owner
 (listed in [limit-handling.md](limit-handling.md#not-this-design):
 ReAct's overflow recovery, `CompactionAuto`'s native-to-summary fallback,
