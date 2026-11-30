@@ -3197,6 +3197,54 @@ def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
     assert _working_times() == {"m": 4.0, "h": 2.0, "": 2.0}
 
 
+def test_a_function_run_twice_at_once_on_a_step_has_each_run_s_own_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextvars import copy_context
+
+    from inspect_ai._sentinel import _dispatch
+
+    init_transcript(Transcript())
+    clock = [0.0]
+    monkeypatch.setattr(_dispatch, "sample_clock", lambda: clock[0])
+    step = tool_call_step()
+    recorder = _dispatch._Recorder("s")
+    child = replace(_dispatch._host_context(recorder).context, path="c")
+
+    def begins(at: float) -> None:
+        clock[0] = at
+        recorder.began(child, "c", step, "check")
+
+    def reports(at: float, suspicion: float) -> None:
+        clock[0] = at
+        recorder.ended(child, "c", step, "check")
+        recorder.record(
+            child,
+            "c",
+            step,
+            Reported(
+                name="c",
+                path="c",
+                function="check",
+                report=Observation.score(suspicion),
+            ),
+        )
+
+    # as a protocol that runs one child twice at once, each in a task of its
+    # own: the second run starts and reports while the first is still running
+    first, second = copy_context(), copy_context()
+    first.run(begins, 0.0)
+    second.run(begins, 1.0)
+    second.run(reports, 2.0, 0.2)
+    first.run(reports, 5.0, 0.1)
+
+    assert [
+        (e.suspicion, e.working_time)
+        for e in transcript().events
+        if isinstance(e, SentinelEvent)
+    ] == [(0.2, 1.0), (0.1, 5.0)]
+
+
 def test_an_instance_run_again_on_a_step_is_timed_over_its_latest_invocation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
