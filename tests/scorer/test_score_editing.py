@@ -12,6 +12,7 @@ from inspect_ai import Epochs, Task, eval_async, task
 from inspect_ai._eval.score import score_async
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai.dataset import MemoryDataset, Sample
+from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._score import ScoreEvent
 from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.log import (
@@ -796,6 +797,34 @@ async def test_recomputed_metrics_without_events_warn_once(
     assert _metric_values(log) == FINAL_CATEGORY_METRICS
     warnings = [
         r.getMessage() for r in caplog.records if "without events" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.anyio
+async def test_recomputed_metrics_without_sample_init_warn(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """Run scores of a sample whose events lack a sample init fall back to final metadata, with a warning."""
+    import inspect_ai._util.logger as util_logger
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    task = _category_task(
+        solver=solver_relabels_category(), scorer=correct_for_sample_one()
+    )
+    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert log.samples is not None
+    for sample in log.samples:
+        sample.events = [e for e in sample.events if not isinstance(e, SampleInitEvent)]
+
+    with caplog.at_level(logging.WARNING):
+        recompute_metrics(log)
+
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if "no sample init event" in r.getMessage()
     ]
     assert len(warnings) == 1
 

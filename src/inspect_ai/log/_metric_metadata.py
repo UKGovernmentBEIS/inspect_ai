@@ -94,6 +94,13 @@ def metric_sample_metadata(
             "(such as a grouped() or cluster key).",
         )
         return final_metadata
-    if record.sample_init is not None and score_name in record.run_scorers:
-        return record.sample_init.sample.metadata
+    if score_name in record.run_scorers:
+        if record.sample_init is not None:
+            return record.sample_init.sample.metadata
+        warn_once(
+            logger,
+            "A sample's events have no sample init event, so its metrics use "
+            "the final sample metadata. Results differ from the run's if a "
+            "solver changed metadata that a metric reads.",
+        )
     return final_metadata
