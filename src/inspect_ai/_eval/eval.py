@@ -108,11 +108,8 @@ from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._display import (
     DisplayType,
-    change_display_type,
     display_type,
     display_type_initialized,
-    display_type_scope,
-    display_type_scope_active,
     init_display_type,
 )
 from inspect_ai.util._limit import TokenLimit, token_limit_fields
@@ -139,7 +136,6 @@ from .task.tasks import Tasks
 log = logging.getLogger(__name__)
 
 
-@display_type_scope()
 def eval(
     tasks: Tasks,
     model: str | Model | list[str] | list[Model] | None | NotGiven = NOT_GIVEN,
@@ -657,81 +653,74 @@ async def eval_async(
 
     result: list[EvalLog] | None = None
 
-    # not called from eval(), eval_retry() or eval_set()
-    direct = not display_type_scope_active()
-
     async def run(tg: TaskGroup) -> None:
         try:
             nonlocal result
-            # entered as the call starts running, so a call that another running
-            # eval refuses doesn't restore the display type under it
-            with display_type_scope():
-                result = await _eval_async_inner(
-                    tg=tg,
-                    direct=direct,
-                    tasks=tasks,
-                    model=model,
-                    model_base_url=model_base_url,
-                    model_args=model_args,
-                    model_roles=model_roles,
-                    task_args=task_args,
-                    sandbox=sandbox,
-                    sandbox_cleanup=sandbox_cleanup,
-                    sandbox_prebuilt=sandbox_prebuilt,
-                    checkpoint=checkpoint,
-                    solver=solver,
-                    scanner=scanner,
-                    tags=tags,
-                    metadata=metadata,
-                    approval=approval,
-                    review=review,
-                    sentinel=sentinel,
-                    sentinel_proxy=sentinel_proxy,
-                    notification=notification,
-                    log_level=log_level,
-                    log_level_transcript=log_level_transcript,
-                    log_dir=log_dir,
-                    log_format=log_format,
-                    limit=limit,
-                    sample_id=sample_id,
-                    sample_shuffle=sample_shuffle,
-                    epochs=epochs,
-                    fail_on_error=fail_on_error,
-                    continue_on_fail=continue_on_fail,
-                    retry_on_error=retry_on_error,
-                    score_on_error=score_on_error,
-                    debug_errors=debug_errors,
-                    message_limit=message_limit,
-                    token_limit=token_limit,
-                    turn_limit=turn_limit,
-                    time_limit=time_limit,
-                    working_limit=working_limit,
-                    cost_limit=cost_limit,
-                    model_cost_config=model_cost_config,
-                    max_samples=max_samples,
-                    max_dataset_memory=max_dataset_memory,
-                    max_tasks=max_tasks,
-                    max_subprocesses=max_subprocesses,
-                    max_sandboxes=max_sandboxes,
-                    log_samples=log_samples,
-                    log_realtime=log_realtime,
-                    log_images=log_images,
-                    log_model_api=log_model_api,
-                    log_refusals=log_refusals,
-                    log_buffer=log_buffer,
-                    log_shared=log_shared,
-                    log_header_only=log_header_only,
-                    run_samples=run_samples,
-                    score=score,
-                    score_display=score_display,
-                    acp_server=acp_server,
-                    ctl_server=ctl_server,
-                    eval_set_id=eval_set_id,
-                    eval_set_tasks=eval_set_tasks,
-                    scan_id=scan_id,
-                    task_retry_attempts=task_retry_attempts,
-                    **kwargs,
-                )
+            result = await _eval_async_inner(
+                tg=tg,
+                tasks=tasks,
+                model=model,
+                model_base_url=model_base_url,
+                model_args=model_args,
+                model_roles=model_roles,
+                task_args=task_args,
+                sandbox=sandbox,
+                sandbox_cleanup=sandbox_cleanup,
+                sandbox_prebuilt=sandbox_prebuilt,
+                checkpoint=checkpoint,
+                solver=solver,
+                scanner=scanner,
+                tags=tags,
+                metadata=metadata,
+                approval=approval,
+                review=review,
+                sentinel=sentinel,
+                sentinel_proxy=sentinel_proxy,
+                notification=notification,
+                log_level=log_level,
+                log_level_transcript=log_level_transcript,
+                log_dir=log_dir,
+                log_format=log_format,
+                limit=limit,
+                sample_id=sample_id,
+                sample_shuffle=sample_shuffle,
+                epochs=epochs,
+                fail_on_error=fail_on_error,
+                continue_on_fail=continue_on_fail,
+                retry_on_error=retry_on_error,
+                score_on_error=score_on_error,
+                debug_errors=debug_errors,
+                message_limit=message_limit,
+                token_limit=token_limit,
+                turn_limit=turn_limit,
+                time_limit=time_limit,
+                working_limit=working_limit,
+                cost_limit=cost_limit,
+                model_cost_config=model_cost_config,
+                max_samples=max_samples,
+                max_dataset_memory=max_dataset_memory,
+                max_tasks=max_tasks,
+                max_subprocesses=max_subprocesses,
+                max_sandboxes=max_sandboxes,
+                log_samples=log_samples,
+                log_realtime=log_realtime,
+                log_images=log_images,
+                log_model_api=log_model_api,
+                log_refusals=log_refusals,
+                log_buffer=log_buffer,
+                log_shared=log_shared,
+                log_header_only=log_header_only,
+                run_samples=run_samples,
+                score=score,
+                score_display=score_display,
+                acp_server=acp_server,
+                ctl_server=ctl_server,
+                eval_set_id=eval_set_id,
+                eval_set_tasks=eval_set_tasks,
+                scan_id=scan_id,
+                task_retry_attempts=task_retry_attempts,
+                **kwargs,
+            )
         finally:
             tg.cancel_scope.cancel()
 
@@ -752,7 +741,6 @@ async def eval_async(
 
 async def _eval_async_inner(
     tg: TaskGroup,
-    direct: bool,
     tasks: Tasks,
     model: str | Model | list[str] | list[Model] | None | NotGiven = NOT_GIVEN,
     model_base_url: str | None = None,
@@ -827,26 +815,30 @@ async def _eval_async_inner(
     if _eval_async_running:
         raise RuntimeError("Multiple concurrent calls to eval_async are not allowed.")
 
-    # before the running flag, which keeps the display type from changing
-    if direct:
-        init_eval_async_display()
-    else:
-        change_display_type(display_type())
-
     _eval_async_running = True
 
-    # resolve model and task args
-    model_args = resolve_args(model_args)
-    task_args = resolve_args(task_args)
+    # the main try/finally below clears the flag; clear it here if startup
+    # fails before reaching it
+    try:
+        # if we are called outside of eval() then set display type to "plain"
+        if not display_type_initialized():
+            init_display_type("plain")
 
-    # apply model cost config
-    if isinstance(model_cost_config, str):
-        cost_data = resolve_args(model_cost_config)
-        for cost_model_name, cost in cost_data.items():
-            set_model_cost(cost_model_name, ModelCost(**cost))
-    elif isinstance(model_cost_config, dict):
-        for k, v in model_cost_config.items():
-            set_model_cost(k, v)
+        # resolve model and task args
+        model_args = resolve_args(model_args)
+        task_args = resolve_args(task_args)
+
+        # apply model cost config
+        if isinstance(model_cost_config, str):
+            cost_data = resolve_args(model_cost_config)
+            for cost_model_name, cost in cost_data.items():
+                set_model_cost(cost_model_name, ModelCost(**cost))
+        elif isinstance(model_cost_config, dict):
+            for k, v in model_cost_config.items():
+                set_model_cost(k, v)
+    except BaseException:
+        _eval_async_running = False
+        raise
 
     run_id = uuid()
 
@@ -992,7 +984,7 @@ async def _eval_async_inner(
             else None,
             approval=config_from_approval_policies(approval) if approval else None,
             review=config_from_review_policies(review) if review else None,
-            sentinel=sentinel_config(eval_sentinel)
+            sentinel=sentinel_config(eval_sentinel, relative_to=os.getcwd())
             if eval_sentinel is not None
             else None,
             sentinel_proxy=sentinel_proxy,
@@ -1318,7 +1310,6 @@ def _resolve_enqueued_tasks(
     return resolved
 
 
-@display_type_scope()
 def eval_retry(
     tasks: str | EvalLogInfo | EvalLog | list[str] | list[EvalLogInfo] | list[EvalLog],
     log_level: str | None = None,
@@ -2197,34 +2188,6 @@ def eval_resolve_tasks(
 
     # return tasks, approval, and review
     return resolved_tasks, approval, review
-
-
-def init_eval_async_display() -> None:
-    """Initialize the display for eval_async() called outside eval().
-
-    Uses "plain" when no display type is set. A display type set earlier
-    (e.g. restored by an earlier eval call) is resolved for this call, so a
-    worker thread uses "plain". The "full" display needs the task app that
-    eval() runs, so "rich" is used in its place. If that change is refused
-    because other Rich output uses a textual display, raises
-    PrerequisiteError rather than run without the task app.
-    """
-    from inspect_ai._display.core.active import active_display
-    from inspect_ai._display.textual.display import TextualDisplay
-
-    if not display_type_initialized():
-        init_display_type("plain")
-        return
-
-    current = display_type()
-    resolved = init_display_type("rich" if current == "full" else current)
-    if resolved == "full" and isinstance(active_display(), TextualDisplay):
-        raise PrerequisiteError(
-            "eval_async() can't use the 'full' display outside eval(), and "
-            "can't change to the 'rich' display while other Rich output is "
-            "open. Set INSPECT_DISPLAY to 'rich' or 'plain', or call "
-            "eval_async() after that output closes."
-        )
 
 
 def init_eval_display(

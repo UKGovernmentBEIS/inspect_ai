@@ -125,7 +125,6 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._display import (
     display_type_initialized,
     display_type_plain,
-    display_type_scope,
     init_display_type,
 )
 from inspect_ai.util._limit import (
@@ -334,7 +333,6 @@ def _in_copied_context(fn: Callable[_P, _T]) -> Callable[_P, _T]:
 
 
 @_in_copied_context
-@display_type_scope()
 def eval_set(
     tasks: Tasks,
     log_dir: str | None = None,

@@ -1,6 +1,5 @@
 import functools
 import importlib.util
-import io
 import linecache
 import logging
 import os
@@ -881,17 +880,6 @@ def test_eval_display_change_keeps_console_options_set_between_evals(
     assert str(console.get_style("note")) == "bold"
 
 
-@solver
-def _record_display(types: list[DisplayType]) -> Solver:
-    from inspect_ai.util._display import display_type
-
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        types.append(display_type())
-        return state
-
-    return solve
-
-
 def _display_state() -> dict[str, Any]:
     import rich
 
@@ -945,304 +933,14 @@ def test_eval_display_change_matches_fresh_display(
     assert _display_state() == fresh
 
 
-@pytest.mark.parametrize("first", ["trace", "none", "eval_async"])
-def test_eval_display_does_not_carry_to_later_evals(
-    fresh_display: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    first: str,
-) -> None:
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    types: list[DisplayType] = []
-    task = Task(
-        dataset=[Sample(input="hi", target="hi")], solver=_record_display(types)
-    )
-    log_dir = str(tmp_path)
-
-    if first == "trace":
-        [log] = eval(task, model="mockllm/model", trace=True, log_dir=log_dir)
-        assert log.eval.config.max_samples == 1
-    elif first == "none":
-        eval(task, model="mockllm/model", display="none", log_dir=log_dir)
-    else:
-        anyio.run(
-            functools.partial(eval_async, task, model="mockllm/model", log_dir=log_dir)
-        )
-
-    capsys.readouterr()
-    [log] = eval(task, model="mockllm/model", log_dir=log_dir)
-    assert types[1] == "rich"
-    assert log.eval.config.max_samples is None
-    # shown by the rich display, not the display built for the first call
-    assert "Log:" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("first", ["trace", "process_type"])
-@pytest.mark.parametrize("backend", ["asyncio", "trio"])
-def test_eval_display_does_not_carry_to_later_eval_async(
-    fresh_display: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    backend: str,
-    first: str,
-) -> None:
-    from inspect_ai.util._display import init_display_type
-
-    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-    log_dir = str(tmp_path)
-
-    if first == "trace":
-        eval(task, model="mockllm/model", trace=True, log_dir=log_dir)
-        # the configured default is set after the eval
-        expected: DisplayType = "rich"
-    else:
-        # as `inspect --display none` sets it
-        init_display_type("none")
-        eval(task, model="mockllm/model", display="rich", log_dir=log_dir)
-        expected = "none"
-
-    [log] = anyio.run(
-        functools.partial(eval_async, task, model="mockllm/model", log_dir=log_dir),
-        backend=backend,
-    )
-    assert types[1] == expected
-    assert log.eval.config.max_samples is None
-
-
-def test_eval_retry_display_does_not_carry_to_later_evals(
-    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    log_dir = str(tmp_path / "logs")
-    [log] = eval(
-        max_samples_retry_task(
-            failed_marker=str(tmp_path / "failed"), max_samples=None
-        ),
-        model="mockllm/model",
-        log_dir=log_dir,
-    )
-    assert log.status == "error"
-    [retried] = eval_retry(log, trace=True, log_dir=log_dir)
-    assert retried.eval.config.max_samples == 1
-
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-    [log] = eval(task, model="mockllm/model", log_dir=log_dir)
-    assert types == ["rich"]
-    assert log.eval.config.max_samples is None
-
-
-def test_eval_restores_process_display_type(
-    fresh_display: None, tmp_path: Path
-) -> None:
-    from inspect_ai._display.core.active import display
-    from inspect_ai._display.plain.display import PlainDisplay
-    from inspect_ai.util._display import init_display_type
-
-    # as `inspect --display plain` sets it
-    init_display_type("plain")
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-    eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))
-    eval(task, model="mockllm/model", log_dir=str(tmp_path))
-
-    assert types == ["rich", "plain"]
-    # the display built for the eval's type is replaced
-    eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))
-    assert isinstance(display(), PlainDisplay)
-
-
-def test_eval_display_on_worker_thread_does_not_carry_to_later_evals(
-    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-
-    def run_on_worker() -> None:
-        for _ in range(2):
-            anyio.run(
-                functools.partial(
-                    eval_async, task, model="mockllm/model", log_dir=str(tmp_path)
-                )
-            )
-
-    with ThreadPoolExecutor() as executor:
-        executor.submit(run_on_worker).result()
-
-    eval(task, model="mockllm/model", log_dir=str(tmp_path))
-    assert types == ["plain", "plain", "rich"]
-
-
-@pytest.mark.parametrize("between", ["score_async", "worker_thread_generate"])
-def test_eval_keeps_configured_display_after_implicit_display_choice(
-    fresh_display: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    between: str,
-) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
-    from inspect_ai import score_async
-    from inspect_ai.model import get_model
-
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    types: list[DisplayType] = []
-    task = Task(
-        dataset=[Sample(input="hi", target="hi")], solver=_record_display(types)
-    )
-    [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
-
-    # each chooses "plain" when no display type is set
-    if between == "score_async":
-        anyio.run(score_async, log, [match()])
-    else:
-        model = get_model("mockllm/model")
-
-        def generate() -> None:
-            anyio.run(model.generate, "hi")
-
-        with ThreadPoolExecutor() as executor:
-            executor.submit(generate).result()
-
-    eval(task, model="mockllm/model", log_dir=str(tmp_path))
-    assert types == ["rich", "rich"]
-
-
-def test_eval_inside_status_after_trace_keeps_conversation(
-    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    import rich
-
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-    eval(task, model="mockllm/model", trace=True, log_dir=str(tmp_path))
-
-    # a caller's status keeps the conversation display in use, so the next
-    # eval keeps its type (and one sample at a time), as on main
-    with rich.get_console().status("working"):
-        [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
-
-    assert types == ["conversation", "conversation"]
-    assert log.eval.config.max_samples == 1
-
-
-class _TerminalOutput(io.StringIO):
-    def isatty(self) -> bool:
-        return True
-
-
-@pytest.mark.parametrize("first", ["eval", "eval_set", "eval_retry"])
-@pytest.mark.parametrize("second", ["eval_async", "eval_retry_async"])
-def test_direct_async_eval_after_restored_full_display_in_terminal(
-    fresh_display: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    first: str,
-    second: str,
-) -> None:
-    from inspect_ai import eval_retry_async
-    from inspect_ai.util._display import display_type
-
-    # a terminal, where "full" selects the textual display
-    monkeypatch.setenv("INSPECT_DISPLAY", "full")
-    monkeypatch.setattr(sys, "stdout", _TerminalOutput())
-    # as a model call outside an eval does
-    display_type()
-
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-    log_dir = str(tmp_path / "logs")
-    [failed] = eval(
-        max_samples_retry_task(
-            failed_marker=str(tmp_path / "failed"), max_samples=None
-        ),
-        model="mockllm/model",
-        display="none",
-        log_dir=log_dir,
-    )
-    assert failed.status == "error"
-    if first == "eval":
-        eval(task, model="mockllm/model", display="none", log_dir=log_dir)
-    elif first == "eval_set":
-        eval_set(
-            task, model="mockllm/model", display="none", log_dir=str(tmp_path / "set")
-        )
-    else:
-        eval_retry(failed, display="none", log_dir=str(tmp_path / "retry"))
-
-    # the restored "full" display needs the task app that only eval() runs
-    if second == "eval_async":
-        [log] = anyio.run(
-            functools.partial(eval_async, task, model="mockllm/model", log_dir=log_dir)
-        )
-        assert types[-1] == "rich"
-    else:
-        [log] = anyio.run(
-            functools.partial(
-                eval_retry_async, failed, log_dir=str(tmp_path / "retry_async")
-            )
-        )
-    assert log.status == "success"
-    assert display_type() == "full"
-
-
-def test_direct_async_eval_refuses_full_display_it_cannot_change(
-    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    import rich
-
-    from inspect_ai._display.core.active import display
-    from inspect_ai._display.textual.display import TextualDisplay
-
-    monkeypatch.setenv("INSPECT_DISPLAY", "full")
-    monkeypatch.setattr(sys, "stdout", _TerminalOutput())
-
-    # as a log utility's progress does on a terminal: a textual display
-    # without the task app that eval() runs
-    assert isinstance(display(), TextualDisplay)
-
-    task = Task(dataset=[Sample(input="hi")])
-    with rich.get_console().status("working"):
-        with pytest.raises(PrerequisiteError, match="INSPECT_DISPLAY"):
-            anyio.run(
-                functools.partial(
-                    eval_async, task, model="mockllm/model", log_dir=str(tmp_path)
-                )
-            )
-
-
-def test_eval_set_display_does_not_carry_to_later_evals(
-    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    types: list[DisplayType] = []
-    task = Task(dataset=[Sample(input="hi")], solver=_record_display(types))
-    success, _ = eval_set(
-        task, model="mockllm/model", display="none", log_dir=str(tmp_path / "set")
-    )
-    assert success
-    eval(task, model="mockllm/model", log_dir=str(tmp_path / "eval"))
-    assert types == ["none", "rich"]
-
-
 def test_score_without_display_keeps_display_type(
     fresh_display: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from inspect_ai import score
-    from inspect_ai.util._display import display_type, init_display_type
+    from inspect_ai.util._display import display_type
 
-    # the process display type, as `inspect --display none` sets it
-    init_display_type("none")
     task = Task(dataset=[Sample(input="hi", target="hi")], scorer=match())
-    [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    [log] = eval(task, model="mockllm/model", display="none", log_dir=str(tmp_path))
     capsys.readouterr()
 
     score(log, match(), action="append")
@@ -1263,14 +961,11 @@ def test_display_type_change_during_eval_keeps_running_display(
     # console state
     monkeypatch.setattr(display_rich, "is_running_in_vscode", lambda: False)
 
-    types: list[DisplayType] = []
-
     @solver
     def change_display() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             # as eval(display="log") does when called from another thread
             init_display_type("log")
-            types.append(display_type())
             return state
 
         return solve
@@ -1278,7 +973,7 @@ def test_display_type_change_during_eval_keeps_running_display(
     task = Task(dataset=[Sample(input="hi")], solver=change_display())
     log = eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))[0]
     assert log.status == "success"
-    assert types == ["rich"]
+    assert display_type() == "rich"
     assert "Ignoring display type 'log'" in caplog.text
 
 
@@ -1296,14 +991,11 @@ def test_display_type_change_after_display_type_query_inside_status(
 
     # as get_model().generate() does outside an eval, without building a display
     display_type()
-    types: list[DisplayType] = []
-    task = Task(
-        dataset=[Sample(input="hi", target="hi")], solver=_record_display(types)
-    )
+    task = Task(dataset=[Sample(input="hi", target="hi")])
     with rich.get_console().status("working"):
         log = eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))
     assert log[0].status == "success"
-    assert types == ["rich"]
+    assert display_type() == "rich"
 
 
 @pytest.mark.parametrize("second", ["plain", "none"])
@@ -1319,14 +1011,10 @@ def test_display_type_change_inside_screen_keeps_terminal_cleanup(
     import rich
 
     import inspect_ai._display.core.rich as display_rich
+    from inspect_ai.util._display import display_type
 
     monkeypatch.setattr(display_rich, "is_running_in_vscode", lambda: False)
-    types: list[DisplayType] = []
-    task = Task(
-        dataset=[Sample(input="hi", target="hi")], solver=_record_display(types)
-    )
-    # no process display type: the eval restores none, and its rich display
-    # stays built until a display is next needed
+    task = Task(dataset=[Sample(input="hi", target="hi")])
     eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))
 
     output = io.StringIO()
@@ -1336,55 +1024,8 @@ def test_display_type_change_inside_screen_keeps_terminal_cleanup(
 
     # the screen leaves the alternate screen and shows the cursor on exit
     assert output.getvalue().endswith("\x1b[?1049l\x1b[?25h")
-    assert types == ["rich", "rich"]
+    assert display_type() == "rich"
     assert f"Ignoring display type '{second}'" in caplog.text
-
-
-async def test_rejected_concurrent_eval_async_keeps_running_display(
-    fresh_display: None,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    from inspect_ai.util._display import display_type
-
-    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
-    rejected = anyio.Event()
-    types: list[DisplayType] = []
-
-    @solver
-    def wait_for_rejection() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            await rejected.wait()
-            types.append(display_type())
-            return state
-
-        return solve
-
-    rejections: list[str] = []
-
-    async def run_eval(name: str) -> None:
-        try:
-            await eval_async(
-                Task(dataset=[Sample(input="hi")], solver=wait_for_rejection()),
-                model="mockllm/model",
-                log_dir=str(tmp_path / name),
-            )
-        except RuntimeError as ex:
-            assert "Multiple concurrent" in str(ex)
-            rejections.append(name)
-            rejected.set()
-
-    # both calls start before either runs, as with asyncio.gather(); the
-    # backend decides which one runs
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(run_eval, "first")
-        tg.start_soon(run_eval, "second")
-
-    assert len(rejections) == 1
-    # the running eval keeps its "plain" display
-    assert types == ["plain"]
-    assert "Ignoring display type" not in caplog.text
 
 
 def test_display_type_change_warning_names_requested_type_on_trio(
@@ -1398,9 +1039,7 @@ def test_display_type_change_warning_names_requested_type_on_trio(
     from inspect_ai.util import _display
 
     task = Task(dataset=[Sample(input="hi", target="hi")])
-    # the process display type, as `inspect --display plain` sets it
-    _display.init_display_type("plain")
-    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    eval(task, model="mockllm/model", display="plain", log_dir=str(tmp_path))
 
     # trio runs "full" as "rich", which the warning shouldn't name instead
     monkeypatch.setattr(_display, "configured_async_backend", lambda: "trio")
@@ -1471,9 +1110,7 @@ def test_display_type_change_during_log_utility_progress(
 
     log_dir = tmp_path / "logs"
     task = Task(dataset=[Sample(input="hi", target="hi")])
-    # the process display type, as `inspect --display` sets it
-    init_display_type(first)
-    eval(task, model="mockllm/model", log_dir=str(log_dir))
+    eval(task, model="mockllm/model", display=first, log_dir=str(log_dir))
 
     def change_display(module: Any, name: str) -> None:
         original = getattr(module, name)
