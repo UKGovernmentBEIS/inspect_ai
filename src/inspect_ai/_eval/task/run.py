@@ -3767,6 +3767,8 @@ async def _task_run_sample_attempt(
                 # drain sample events for both completion and retry paths
                 await sample_transcript._wait_for_queued_events()
                 await drain_sample_events()
+                # an `on_sample_event` hook may have queued worker events
+                await sample_transcript._wait_for_queued_events()
 
                 outcome: _AttemptOutcome = _attempt_outcome(
                     failure=failure,

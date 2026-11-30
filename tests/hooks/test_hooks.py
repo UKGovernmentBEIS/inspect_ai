@@ -291,6 +291,53 @@ async def test_worker_thread_events_from_task_cleanup_reach_log_and_hooks(
     assert worker_events([e.event for e in mock_hooks.sample_event_events]) == expected
 
 
+class JoiningWorkerHooks(Hooks):
+    """On the cleanup event, joins a worker thread that records an event, with no await after."""
+
+    async def on_sample_event(self, data: SampleEvent) -> None:
+        if isinstance(data.event, InfoEvent) and data.event.data == "cleanup":
+            thread = threading.Thread(
+                target=contextvars.copy_context().run,
+                args=(transcript().info, "hook worker info"),
+            )
+            thread.start()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+
+@pytest.fixture
+def joining_worker_hooks() -> Generator[JoiningWorkerHooks, None, None]:
+    yield from _create_mock_hooks("test_joining_worker_hooks", JoiningWorkerHooks)
+
+
+async def test_worker_thread_event_from_sample_event_hook_is_in_sample(
+    joining_worker_hooks: JoiningWorkerHooks,
+) -> None:
+    """An event a worker thread records in an `on_sample_event` hook for the last events is in the sample."""
+
+    async def cleanup(state: TaskState) -> None:
+        transcript().info("cleanup")
+
+    (log,) = await eval_async(
+        Task(dataset=[Sample("sample_1")], cleanup=cleanup),
+        model="mockllm/model",
+        log_realtime=False,
+    )
+    assert log.samples is not None
+    persisted = await read_eval_log_async(log.location)
+    assert persisted.samples is not None
+
+    def hook_worker_events(sample: EvalSample) -> list[str]:
+        return [
+            e.data
+            for e in sample.events
+            if isinstance(e, InfoEvent) and e.data == "hook worker info"
+        ]
+
+    assert hook_worker_events(log.samples[0]) == ["hook worker info"]
+    assert hook_worker_events(persisted.samples[0]) == ["hook worker info"]
+
+
 def test_can_subscribe_to_events(mock_hooks: MockHooks) -> None:
     mock_hooks.assert_no_events()
 
