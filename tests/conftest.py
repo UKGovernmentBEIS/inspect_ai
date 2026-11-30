@@ -465,6 +465,7 @@ def fresh_display(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(active, "_active_display", None)
     monkeypatch.setattr(_display, "_display_type", None)
+    monkeypatch.setattr(_display, "_process_display_type", None)
     monkeypatch.setattr(display_rich, "_console_settings", None)
     monkeypatch.setattr(display_rich, "_reconfigure_in_place", False)
     monkeypatch.setenv("COLUMNS", "1000")

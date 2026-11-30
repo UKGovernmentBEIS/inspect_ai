@@ -110,6 +110,7 @@ from inspect_ai.util._display import (
     DisplayType,
     display_type,
     display_type_initialized,
+    init_call_display_type,
     init_display_type,
 )
 from inspect_ai.util._limit import TokenLimit, token_limit_fields
@@ -2209,9 +2210,12 @@ def init_eval_display(
     # apply default and init
     if not run_samples:
         display = "none"
-    else:
-        display = display or display_type()
-    init_display_type(display)
+    if display is None:
+        # the project .env can set INSPECT_DISPLAY
+        from inspect_ai._util.dotenv import init_dotenv
+
+        init_dotenv()
+    init_call_display_type(display)
 
     # adapt task/samples as required if we are in conversation mode
     if display_type() == "conversation":

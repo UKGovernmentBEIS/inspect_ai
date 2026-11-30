@@ -14,6 +14,26 @@ DisplayType = Literal["full", "conversation", "rich", "plain", "log", "none"]
 
 _display_type: DisplayType | None = None
 
+# the display type the process was started with (the CLI's --display). An eval
+# call that names no display uses it, else INSPECT_DISPLAY.
+_process_display_type: str | None = None
+
+
+def init_process_display_type(display: str) -> DisplayType:
+    """Set the display type for the process (e.g. from the CLI's --display)."""
+    global _process_display_type
+    _process_display_type = display
+    return init_display_type(display)
+
+
+def init_call_display_type(display: str | None) -> DisplayType:
+    """Set the display type for one eval call.
+
+    Uses `display`, else the process's display type (the CLI's --display, else
+    INSPECT_DISPLAY), not the type an earlier call chose.
+    """
+    return init_display_type(display or _process_display_type)
+
 
 def init_display_type(display: str | None = None) -> DisplayType:
     global _display_type
