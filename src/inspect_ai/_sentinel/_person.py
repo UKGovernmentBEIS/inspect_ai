@@ -23,7 +23,11 @@ from inspect_ai._util.format import (
     markdown_escaped,
     safe_code_fence,
 )
-from inspect_ai.approval._approval import Approval, ApprovalDecision
+from inspect_ai.approval._approval import (
+    Approval,
+    ApprovalDecision,
+    approval_cancelled,
+)
 from inspect_ai.approval._approver import Approver
 from inspect_ai.approval._human.util import arguments_view
 from inspect_ai.model._chat_message import (
@@ -191,6 +195,14 @@ def chosen_decision(
         "The person closed the prompt without choosing; failing closed "
         f"(the surface answered {approval.decision}: {approval.explanation}).",
     )
+
+
+def person_answered(approval: Approval, offered: list[ApprovalDecision]) -> bool:
+    """Whether the person chose one of the choices they were offered.
+
+    A surface answers for a person who didn't choose, so that the step fails closed: with a decision that wasn't offered (see `chosen_decision`), or with an approval it marks as cancelled.
+    """
+    return approval.decision in offered and not approval_cancelled(approval)
 
 
 async def ask_about_turn(

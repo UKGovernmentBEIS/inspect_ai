@@ -1,4 +1,5 @@
-from typing import Literal
+from collections.abc import Iterable, Mapping
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -121,3 +122,82 @@ class SentinelEvalStats(BaseModel):
 
     incomplete_samples: int = Field(default=0)
     """Samples left out because their stats were incomplete."""
+
+
+def eval_sentinel_stats(
+    samples: Iterable[Mapping[str, SentinelStats] | None],
+) -> dict[str, SentinelEvalStats] | None:
+    """Add up samples' `sentinel_stats` into an eval's, by sentinel name.
+
+    A sample whose stats for a sentinel aren't `complete` is counted in `incomplete_samples` and its counts are left out.
+
+    Returns:
+        The eval's `sentinel_stats`, or `None` where no sample has any.
+    """
+    total: dict[str, SentinelEvalStats] = {}
+    for sample in samples:
+        add_sample_sentinel_stats(total, sample)
+    return total or None
+
+
+def add_sample_sentinel_stats(
+    total: dict[str, SentinelEvalStats], sample: Mapping[str, SentinelStats] | None
+) -> None:
+    """Add one sample's `sentinel_stats` into an eval's, in place."""
+    for name, stats in (sample or {}).items():
+        entry = total.setdefault(name, SentinelEvalStats())
+        if not stats.complete:
+            entry.incomplete_samples += 1
+            continue
+        entry.samples += 1
+        entry.steps = _add_steps(entry.steps, stats.steps)
+        entry.actions = _add_counts(entry.actions, stats.actions)
+        entry.human_reviews = _add_reviews(entry.human_reviews, stats.human_reviews)
+        if stats.remote is not None:
+            entry.model_calls += stats.remote.model_calls
+            entry.unrecorded_calls += stats.remote.unrecorded_calls
+
+
+_K = TypeVar("_K", bound=str)
+
+
+def _add_counts(
+    total: dict[_K, int] | None, counts: Mapping[_K, int] | None
+) -> dict[_K, int] | None:
+    if counts is None:
+        return total
+    added = dict(total or {})
+    for key, count in counts.items():
+        added[key] = added.get(key, 0) + count
+    return added
+
+
+def _add_steps(
+    total: dict[SentinelStage, SentinelStepCounts] | None,
+    steps: Mapping[SentinelStage, SentinelStepCounts] | None,
+) -> dict[SentinelStage, SentinelStepCounts] | None:
+    if steps is None:
+        return total
+    added = dict(total or {})
+    for stage, counts in steps.items():
+        before = added.get(stage, SentinelStepCounts())
+        added[stage] = SentinelStepCounts(
+            total=before.total + counts.total,
+            judged=before.judged + counts.judged,
+            unjudged=_add_counts(before.unjudged, counts.unjudged) or {},
+        )
+    return added
+
+
+def _add_reviews(
+    total: SentinelHumanReviewCounts | None, reviews: SentinelHumanReviewCounts | None
+) -> SentinelHumanReviewCounts | None:
+    if reviews is None:
+        return total
+    before = total or SentinelHumanReviewCounts()
+    return SentinelHumanReviewCounts(
+        total=before.total + reviews.total,
+        answered=before.answered + reviews.answered,
+        timed_out=before.timed_out + reviews.timed_out,
+        cancelled=before.cancelled + reviews.cancelled,
+    )

@@ -44,6 +44,11 @@ from inspect_ai.log._recover import (
     recover_eval_log,
     recover_eval_log_async,
 )
+from inspect_ai.log._sentinel_stats import (
+    SentinelEvalStats,
+    SentinelStats,
+    SentinelStepCounts,
+)
 from inspect_ai.log._transcript import Transcript, _transcript, init_transcript
 from inspect_ai.model._chat_message import (
     ChatMessage,
@@ -268,6 +273,86 @@ async def test_e2e_recovery_with_recorder_created_eval() -> None:
                 assert in_progress_s2.scores is None
                 assert len(in_progress_s2.messages) > 0  # partial messages preserved
 
+            finally:
+                buffer.cleanup()
+
+
+def _sentinel_stats(rejected: int) -> dict[str, SentinelStats]:
+    return {
+        "guard": SentinelStats(
+            steps={"tool_call": SentinelStepCounts(total=2, judged=2)},
+            actions={"reject": rejected, "proceed": 2 - rejected},
+        )
+    }
+
+
+async def test_e2e_recovery_adds_up_the_samples_sentinel_stats() -> None:
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            eval_path = os.path.join(temp_dir, "sentinel.eval")
+            output_path = os.path.join(temp_dir, "sentinel-recovered.eval")
+            eval_spec = _make_eval_spec(num_samples=3)
+            log_start = LogStart(
+                version=LOG_SCHEMA_VERSION, eval=eval_spec, plan=EvalPlan()
+            )
+
+            zip_log = ZipLogFile(eval_path)
+            await zip_log.init(log_start=None, summary_counter=0, summaries=[])
+            await zip_log.start(log_start)
+            for id, rejected in ((1, 1), (2, 0)):
+                sample = _make_realistic_sample(id, epoch=1)
+                sample.sentinel_stats = _sentinel_stats(rejected)
+                await zip_log.buffer_sample(sample)
+            await zip_log.write_buffered_samples()
+            await zip_log.flush()
+
+            db_dir = os.path.join(temp_dir, "bufferdb")
+            buffer = SampleBufferDatabase(eval_path, create=True, db_dir=Path(db_dir))
+            try:
+                summary = EvalSampleSummary(
+                    id=3,
+                    epoch=1,
+                    input="Question 3",
+                    target="6",
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                )
+                buffer.start_sample(summary)
+                buffer.log_events(
+                    [
+                        SampleEvent(
+                            id=3,
+                            epoch=1,
+                            event=_make_model_event(
+                                [ChatMessageUser(content="Question 3")], "6"
+                            ),
+                        )
+                    ]
+                )
+                buffer.complete_sample(
+                    summary.model_copy(
+                        update={
+                            "completed_at": datetime.now(timezone.utc).isoformat(),
+                            "sentinel_stats": _sentinel_stats(2),
+                        }
+                    ),
+                    sample_metadata=None,
+                )
+                _simulate_crashed_buffer(buffer)
+
+                log = await recover_eval_log_async(
+                    eval_path, output=output_path, cleanup=False, _db_dir=db_dir
+                )
+
+                expected = {
+                    "guard": SentinelEvalStats(
+                        steps={"tool_call": SentinelStepCounts(total=6, judged=6)},
+                        actions={"reject": 3, "proceed": 3},
+                        samples=3,
+                    )
+                }
+                assert log.stats.sentinel_stats == expected
+                read_log = await read_eval_log_async(output_path, header_only=True)
+                assert read_log.stats.sentinel_stats == expected
             finally:
                 buffer.cleanup()
 
