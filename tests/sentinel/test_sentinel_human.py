@@ -584,18 +584,17 @@ def test_a_pending_request_is_withdrawn_when_cancelled(
     assert not stats.complete
 
 
-def test_a_question_is_counted_and_its_wait_is_not_working_time(
+def test_a_question_a_person_answers_is_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def acp(**kwargs: object) -> Approval | None:
         return None
 
-    async def slow_panel(*args: object) -> Approval:
-        await anyio.sleep(0.3)
+    async def panel(*args: object) -> Approval:
         return Approval(decision="approve")
 
     monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
-    monkeypatch.setattr(approver_module, "panel_approval", slow_panel)
+    monkeypatch.setattr(approver_module, "panel_approval", panel)
 
     log = run(escalated_to_human())
 
@@ -605,12 +604,6 @@ def test_a_question_is_counted_and_its_wait_is_not_working_time(
     [stats] = log.samples[0].sentinel_stats.values()
     assert stats.human_reviews == SentinelHumanReviewCounts(total=1, answered=1)
     assert stats.actions == {"proceed": 1}
-    [event] = [e for e in log.samples[0].events if isinstance(e, SentinelEvent)]
-    # the wait for the person is between when human() started and reported
-    assert event.completed is not None
-    assert (event.completed - event.timestamp).total_seconds() >= 0.3
-    # but is not the protocol's working time
-    assert event.working_time is not None and event.working_time < 0.3
 
 
 ADD = ToolCall(id="c1", function="addition", arguments={"x": 1, "y": 1})

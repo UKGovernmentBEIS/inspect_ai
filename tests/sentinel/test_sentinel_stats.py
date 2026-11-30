@@ -1,4 +1,4 @@
-"""What a sentinel inside Inspect records of what it did: each report's times, and the sample's and eval's `sentinel_stats`."""
+"""What a sentinel inside Inspect counts of what it did: the sample's and eval's `sentinel_stats`."""
 
 from contextvars import copy_context
 from dataclasses import replace
@@ -16,7 +16,6 @@ from inspect_ai import Task, eval
 from inspect_ai._sentinel._context import init_sentinel
 from inspect_ai._sentinel._stats import sample_sentinel_stats, sample_tally
 from inspect_ai.dataset import Sample
-from inspect_ai.event import SentinelEvent, SpanBeginEvent, SpanEndEvent
 from inspect_ai.log import EvalLog, EvalSample, merge_eval_log_shards, read_eval_log
 from inspect_ai.log._sentinel_stats import (
     SentinelEvalStats,
@@ -161,10 +160,6 @@ def only_sample(log: EvalLog) -> EvalSample:
     return sample
 
 
-def sentinel_events(sample: EvalSample) -> list[SentinelEvent]:
-    return [e for e in sample.events if isinstance(e, SentinelEvent)]
-
-
 def test_a_sample_counts_its_steps_and_decisions() -> None:
     log = run(st_by_turn(), turns=3)
     sample = only_sample(log)
@@ -215,13 +210,6 @@ def test_a_sentinel_that_raises_counts_its_step_as_unjudged() -> None:
     assert stats.actions == {}
     assert stats.complete
 
-    # the root's error event is timed from when the step's judging started
-    [error] = [e for e in sentinel_events(sample) if e.status == "error"]
-    assert error.path == ""
-    assert error.completed is not None
-    assert error.working_time is not None
-    assert error.timestamp <= error.completed
-
 
 def test_a_step_cancelled_by_a_time_limit_leaves_the_sample_incomplete() -> None:
     log = run(st_hangs(), time_limit=1)
@@ -250,60 +238,6 @@ def test_no_sentinel_records_no_stats() -> None:
     assert log.stats.sentinel_stats is None
 
 
-def test_each_report_is_timed_from_when_its_function_started() -> None:
-    sample = only_sample(
-        run({"slow": st_slow(0.2), "fast": st_slow(0.01), "decide": st_by_turn()})
-    )
-
-    reports = {
-        (e.path, e.function): e
-        for e in sentinel_events(sample)
-        if e.status == "reported"
-    }
-    slow = reports[("slow", "check")]
-    fast = reports[("fast", "check")]
-    for event in reports.values():
-        assert event.completed is not None
-        assert event.working_time is not None
-        assert event.timestamp <= event.completed
-    assert slow.working_time is not None and slow.working_time >= 0.2
-    assert slow.completed is not None
-    assert (slow.completed - slow.timestamp).total_seconds() >= 0.2
-    # each is timed on its own, not from the gaps between reports
-    assert fast.working_time is not None and fast.working_time < 0.2
-
-    # each report lies inside its step's span
-    [begin] = [
-        e
-        for e in sample.events
-        if isinstance(e, SpanBeginEvent) and e.type == "sentinel"
-    ]
-    [end] = [
-        e for e in sample.events if isinstance(e, SpanEndEvent) and e.id == begin.id
-    ]
-    for event in reports.values():
-        assert event.completed is not None
-        assert begin.timestamp <= event.timestamp
-        assert event.completed <= end.timestamp
-
-
-def test_a_report_is_untimed_where_the_sentinel_does_not_say_when_it_started(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # an inspect_sentinel from before the runner said when a function runs
-    from inspect_ai._sentinel import _dispatch
-
-    monkeypatch.delattr(_dispatch._Recorder, "began")
-    monkeypatch.delattr(_dispatch._Recorder, "ended")
-    sample = only_sample(run(st_by_turn()))
-
-    [event] = sentinel_events(sample)
-    assert event.completed is None
-    assert event.working_time is None
-    assert sample.sentinel_stats is not None
-    assert sample.sentinel_stats["st_by_turn"].actions == {"reject": 1}
-
-
 @protocol
 def st_asks_a_channel(answers: bool) -> Protocol:
     # as human() asks a person through a channel, without the host
@@ -311,7 +245,6 @@ def st_asks_a_channel(answers: bool) -> Protocol:
         context: Context, step: BeforeToolCall, escalations: Escalations
     ) -> Decision | None:
         async with channel_wait():
-            await anyio.sleep(0.1)
             if not answers:
                 raise RuntimeError("the channel failed")
         return Decision.proceed()
@@ -326,15 +259,13 @@ def st_asks_a_channel(answers: bool) -> Protocol:
         (False, SentinelHumanReviewCounts(total=1, cancelled=1)),
     ],
 )
-def test_a_question_asked_through_a_channel_is_counted_and_its_wait_is_not_working_time(
+def test_a_question_asked_through_a_channel_is_counted(
     answers: bool, reviews: SentinelHumanReviewCounts
 ) -> None:
     sample = only_sample(run(st_asks_a_channel(answers)))
 
     assert sample.sentinel_stats is not None
     assert sample.sentinel_stats["st_asks_a_channel"].human_reviews == reviews
-    for event in sentinel_events(sample):
-        assert event.working_time is not None and event.working_time < 0.1
 
 
 def _judged_a_step_then_resumed(dumped_while_judging: bool) -> Any:
