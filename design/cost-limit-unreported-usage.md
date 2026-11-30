@@ -1,0 +1,678 @@
+# Calls that report no usage under a cost limit
+
+## Overview
+
+A cost limit can only count what a provider reports. Today a model call
+whose response carries no usage, or usage of zero, is charged nothing, so
+calls of that kind can run on without bound under a cost limit. This design
+makes such a call fail under a cost limit: the response is not returned,
+and the sample fails with `UnmeteredCallError`, the error the
+[limit-handling design](limit-handling.md#unpriced-models) already uses to
+refuse unpriced models. Outside a cost limit, and for calls whose cost is
+suspended (approval, review, sentinel monitors), nothing changes.
+
+One kind of response is exempt: a *rejection*, an error the provider
+returned before producing anything (an HTTP status such as "context too
+long" or a content-policy 400), which providers already turn into a
+`model_length` or `content_filter` output so that agents can recover from
+it. Each provider marks a rejection where it receives the error. When a
+provider sums several requests into one call (continuations, retries of a
+malformed function call), each request is checked before it is added. The
+providers whose streams lose or overwrite usage that was reported (Grok,
+Anthropic and Google errors that arrive mid-stream) are fixed so the
+reported usage reaches the output, and Azure AI, whose streams cannot ask
+for usage, stops streaming automatically under a cost limit.
+
+## Why
+
+`cost_limit()` is the bound users and runtimes such as inspect_swarm rely
+on to cap spend per sample or per agent. It is computed from the usage on
+each model output (`record_and_check_model_usage()` in
+`src/inspect_ai/model/_model.py`). A response without usage records
+nothing, and a response whose usage is all zeros records a charge of zero.
+Either way the call leaves the limit where it was, and the next call is
+dispatched.
+
+This happens on ordinary paths, not only on broken servers:
+
+- Some streams cannot or do not carry usage: Azure AI's streams (the
+  `azure-ai-inference` API has no way to request it), Mistral streams that
+  end without a usage chunk, SageMaker endpoints that ignore
+  `stream_options.include_usage`, and OpenAI-compatible servers that do the
+  same.
+- Grok's stream accumulator replaces the response's usage with each
+  chunk's, so a final chunk without usage turns a reported total into
+  zeros.
+- Providers turn errors into outputs. Some of those errors are rejections
+  that cost nothing; others arrive mid-stream, after the model has produced
+  output the provider bills, and the converted output carries no usage.
+- Providers that sum several requests into one call (Anthropic and Google
+  continuations, Google's and the LiteLLM proxy's malformed-function-call
+  retries) add a request without usage as nothing, so one unmetered request
+  is hidden in a total that looks metered.
+
+The limit-handling design left this out of its scope and carried four
+decisions into this one (decision: Ransom, 2026-11-17): a response whose
+usage is missing or totals zero (cache fields included) fails its call with
+a non-retryable `UnmeteredCallError`, with no mark; when one call sums
+several requests, each successful request is checked before it is summed;
+only labelled rejections are exempt, classified where the error originates
+(a status response before any output, not a failure delivered mid-stream),
+so ReAct's overflow recovery keeps working; and Google's converted-error
+output carries the usage of every continuation leg that completed.
+
+## Goals and non-goals
+
+### Goals
+
+- Under a cost limit, every model call that returns output (a generation
+  or native compaction) is either metered by usage its provider reported or
+  is a labelled rejection; otherwise it fails with `UnmeteredCallError`.
+- One definition of *reported usage*, of *rejection*, and of where each
+  request of a multi-request call is checked.
+- Each provider path the task names is settled: Azure AI streams, OpenAI
+  and Anthropic safety blocks (streamed or terminal), Groq's mid-stream
+  context overflow, converted errors that attach earlier requests' usage
+  (Anthropic, Google), the LiteLLM proxy's malformed-function-call loop and
+  its two converter entries, Grok streams, and Mistral and SageMaker
+  streams.
+- ReAct's overflow recovery and refusal handling keep working under a cost
+  limit for rejections.
+- Usage a provider did report is not lost on the way to the output, with or
+  without a cost limit.
+
+### Non-goals
+
+- Validating prices, converted usage and token formulas (see "Not this
+  design").
+- Charging failed attempts or calls cancelled in flight. They stay
+  uncharged, as the limit-handling design states.
+- Estimating usage that a provider did not report.
+- Token limits. A call without usage is also invisible to a token limit;
+  this design changes only what a cost limit requires.
+- A marker on the limit that would refuse later calls (decision: Ransom,
+  2026-11-17: no mark).
+- A public API for extension providers to label rejections.
+
+## Current behaviour
+
+### How a call reaches a cost limit
+
+- After a provider returns an output, the retried inner generation in
+  `Model._generate()` records usage only when `output.usage` is set: it
+  prices the usage (`model_usage_cost()`), adds it to the sample's and the
+  eval's usage, records it into the token and cost trees and checks them
+  (`record_and_check_model_usage()`). `ModelUsage` has no `__bool__`, so a
+  `ModelUsage()` of zeros is recorded as a call that cost nothing.
+- Native compaction (`Model.compact()`) does the same with the usage the
+  provider's `compact()` returns.
+- *Spike* (a script in the scratch directory, against this branch's base):
+  a `mockllm/model` priced at \$10 per million input and output tokens,
+  three outputs each with `ModelUsage()`, under `cost_limit(0.001)`: all
+  three calls return, and the limit's usage stays `0.0`.
+- Before each provider attempt, `_check_limits_before_dispatch()` refuses a
+  reached token or cost limit. The limit-handling design adds to it the
+  unpriced-model refusal: under an active, unsuspended cost limit (a cost
+  node with a limit that is not `None`), a model without cost data of its
+  own is refused with `UnmeteredCallError` before dispatch. That design
+  also routes `UnmeteredCallError`: `Model.should_retry()` never retries
+  it, it fails the sample as a sample error, and a bridged generation fails
+  the sample through the bridge ("Unpriced models" and "The sandbox
+  bridge" in [limit-handling.md](limit-handling.md)).
+- A cache hit is never dispatched and records no usage.
+- A sentinel sidecar can replace a provider error with a refusal output
+  (`refused_output()` in `src/inspect_ai/_sentinel/_sidecar/_act.py`). That
+  output's usage is what the sidecar reports the provider billed, or
+  `None`.
+
+### Errors that become outputs
+
+Providers turn recognised errors into outputs so that agents can act on
+them: a context overflow becomes `stop_reason="model_length"` (ReAct's
+overflow recovery reads it) and a policy block becomes
+`stop_reason="content_filter"` (refusal handling and `fail_on_refusal`
+read it). These outputs have no usage. The provider returns the output
+with its `ModelCall`, whose error records the provider's error body.
+
+Where each provider receives such errors:
+
+| Provider | Status response (before any output) | Error delivered in the stream or a finished response |
+|---|---|---|
+| OpenAI Chat Completions (`openai_completions.py`), OpenAI-compatible (`openai_compatible.py` and its subclasses) | `BadRequestError`, `UnprocessableEntityError`, `PermissionDeniedError`, a 413 `APIStatusError`, converted by `handle_bad_request()` | A plain `APIError` (the OpenAI SDK raises stream error events without a status), converted by `handle_stream_error()` / `openai_handle_stream_error()` |
+| OpenAI Responses (`generate_responses()` in `openai_responses.py`, used by OpenAI and OpenAI-compatible providers) | `BadRequestError` to `handle_bad_request()`; every other `APIStatusError` (a 403, for example) to `handle_stream_error()` | A stream `error` event (`OpenAIResponseError`), and a *terminal* response whose `error` is set (streamed `response.failed`, non-streamed, background or batch), both to `handle_stream_error()` |
+| LiteLLM proxy (`litellm_proxy.py`) | `handle_bad_request()` (context window and policy markers); `handle_stream_error()` for a 403 on the Responses path (an xAI refusal) | `handle_stream_error()` for a stream-body `APIError` or `OpenAIResponseError` |
+| Anthropic (`anthropic.py`) | `BadRequestError` and a 413, to `handle_bad_request()` | The Anthropic SDK raises a stream `error` event as an `APIStatusError` with the stream's status 200; `_normalize_stream_error()` rewrites its status from the event's type (a 400, a 413), after which it is indistinguishable from a status response, and `handle_bad_request()` converts "content filtering" and prompt-length errors |
+| Google (`google.py`) | `ClientError` from the request, to `handle_client_error()` (context overflow) | A `ClientError` raised while reading a stream takes the same branch |
+| Groq (`groq.py`) | `APIStatusError` 400, to `handle_bad_request()` | A plain `APIError` mid-stream; context overflow is converted by the same `handle_bad_request()` |
+| Grok (`grok.py`) | gRPC `PERMISSION_DENIED` (safety check) and `INVALID_ARGUMENT` (prompt length) | The same gRPC errors raised while iterating `chat.stream()` |
+| Bedrock (`bedrock.py`) | `ClientError` `ValidationException` (too many input tokens) | The same exception delivered as a ConverseStream exception frame (botocore's `EventStreamError`, a `ClientError`) |
+| Azure AI (`azureai.py`) | `HttpResponseError` with "maximum context length" | Stream failures raise `AzureAIStreamError` and are not converted |
+| Mistral (`mistral.py`, `mistral_conversation.py`) | `SDKError` | Stream errors raise `MistralStreamError` and are not converted |
+
+So whether a converted error arrived before any output is known where the
+error is caught, except in Anthropic after `_normalize_stream_error()` has
+rewritten its status. Nothing records it today.
+
+Usage reported before an error is dropped:
+
+- Anthropic streams report the request's input usage in `message_start`,
+  which the SDK's stream snapshot keeps (`AsyncMessageStream`'s snapshot,
+  read by `_capture_compaction_from_stream()`); a later `error` event
+  raises and the converted output has no usage.
+- A terminal OpenAI Responses error carries the `Response`, whose `usage`
+  can be set; the converted output does not read it.
+- Google stream chunks carry cumulative `usage_metadata`; a leg that fails
+  mid-stream is not added to the chain.
+
+### Requests summed into one call
+
+- **Anthropic.** `_ContinuationChain` sums each request's output usage with
+  `sum_usage()`, which skips a `None`. `chain.report()` gives the returned
+  output the chain's sum, both for a successful chain and for an error
+  converted in any of `generate()`'s three conversion branches, so a
+  converted error after a `pause_turn` continuation carries the earlier
+  requests' usage.
+- **Google.** `_ContinuationChain.add()` sums each response's usage,
+  including streamed legs cut off at a checkpoint (`_StreamedLeg`,
+  `_cut_off_usage()`). The malformed-function-call loop resends up to
+  `MAX_TOOL_CALLING_ATTEMPTS` times. When a `ClientError` is converted,
+  the output gets `attempts_usage`, the usage of the loop's completed
+  attempts, which leaves out the legs of the attempt that failed.
+- **LiteLLM proxy.** For Gemini deployments with tools, a malformed
+  function call is retried; the discarded attempts' usage is summed with
+  `sum_usage()` into the final output, whatever that output is (a reply or
+  an error converted by `super().generate()`).
+
+### Streams that lose usage
+
+- **Azure AI.** Streams only when `streaming=true` or when the call asks
+  for chunks (`model_stream_requested()`: an `on_stream` consumer or a
+  `stream_idle_timeout`). The API cannot request usage for a stream; a
+  stream without it warns once and returns `usage=None`.
+- **Mistral.** `mistral_completion_from_stream()` fabricates a zero
+  `UsageInfo` when no usage chunk arrives, with a warning.
+- **SageMaker.** `_invoke_endpoint_streaming()` requests
+  `stream_options.include_usage` and fabricates zeros when no usage chunk
+  arrives.
+- **Grok.** xai_sdk's stream accumulator copies each chunk's usage over the
+  response's (`self._proto.usage.CopyFrom(chunk.usage)` in xai_sdk's
+  `chat.py`), so a final chunk without usage leaves proto3 zeros, which
+  `_model_usage_from_sampling_usage()` converts to a zero `ModelUsage`.
+- **OpenAI and OpenAI-compatible.** Streamed Chat Completions request
+  `include_usage`; a server that ignores it returns `usage=None`.
+- **Bedrock.** A ConverseStream that ends without usage raises a
+  `RuntimeError` (a failed attempt), so it never returns unmetered.
+- **Groq.** Usage arrives on the final chunk; a stream without it warns
+  once and returns `usage=None`.
+
+The LiteLLM proxy streams by default (`should_stream()`); Anthropic
+streams by default when thinking is on or `max_tokens` is large
+(`auto_streaming()`). Every other provider listed streams only when asked
+for chunks or configured to.
+
+### Who relies on this
+
+- inspect_swarm's cost caps are cost nodes with limits; its meters have
+  none. Its ledger counts calls that completed with output but no usage
+  (`no_usage` in `inspect_swarm/_ledger.py`) as making its reported cost a
+  lower bound.
+- Among the satellite repositories, only an inspect_sentinel benchmark
+  defines a `ModelAPI` of its own, outside any cost limit.
+- `mockllm` fills in usage for an output that has none
+  (`_ensure_default_usage()`), so tests see usage unless they set it.
+- Local providers without usage (`transformer_lens`) are unpriced, so the
+  limit-handling design already refuses them under a cost limit unless the
+  user gives them a price.
+
+## Design
+
+### The rules
+
+1. **A call under a cost limit must be metered.** A call is *under a cost
+   limit* when cost is not suspended and an active cost node has a limit
+   (the test limit-handling's unpriced-model refusal uses). Under a cost
+   limit, a generation or native compaction whose output has no reported
+   usage fails with `UnmeteredCallError`, unless the output is a
+   rejection. Nothing else changes outside a cost limit or while cost is
+   suspended.
+2. **Reported usage.** Usage is *reported* when it is present and at least
+   one of its input, output, total, cache-read or cache-write counts is
+   above zero. `None` and all-zero usage are unreported (decision: Ransom,
+   2026-11-17).
+3. **Rejections are exempt.** A *rejection* is an output a provider
+   converts from an error the provider delivered before producing any
+   output or usage. The provider that converts the error labels it, where it
+   receives the error. Every other converted error is checked like a reply.
+   A rejection's usage, if it has any, is still charged.
+4. **Each request is checked on its own.** A provider that sums several
+   requests into one call checks each request's own usage before adding it,
+   including the request whose converted error ends the call. A request
+   that fails the check fails the call at once; later requests are not
+   sent.
+5. **Reported usage reaches the output.** A converted error carries the
+   usage its own request reported before the error, and, in a provider that
+   sums requests, the usage of every request that completed before it.
+6. **No mark.** A failed check marks nothing. The next call is dispatched
+   and checked like any other.
+
+### Reported usage
+
+Rule 2 counts the cache fields, so a response served entirely from a
+provider's prompt cache is reported. `reasoning_tokens` is part of output
+and `total_cost` is computed by Inspect, so neither is read. A model whose
+cost data is zero is still required to report usage: no provider in this
+repository returns usage-less output for a model that is likely to be
+priced at zero under a cost limit, and the error says what is missing.
+
+### Rejections
+
+The label means "nothing was produced": the provider delivered the error
+before any output or usage. Each converting provider sets it at the point
+where it catches the error, from how the error reached it:
+
+- An error raised by the SDK call that sends the request, from an HTTP or
+  gRPC status response, is a rejection: the OpenAI and Groq SDKs'
+  `APIStatusError` subclasses, Anthropic's `BadRequestError` and 413 when
+  they did not come from a stream, Google's `ClientError` raised before the
+  first chunk, Grok's gRPC errors raised before the first chunk or from a
+  non-streamed call, Bedrock's `ClientError` from `converse()` or before the
+  first stream event, Azure AI's `HttpResponseError`, Mistral's `SDKError`.
+  A request inside an OpenAI batch whose result is a status error is a
+  status response too (the batcher raises it as one).
+- An error delivered in a stream before any chunk that carries output
+  (text, reasoning, a tool call) or usage is a rejection. The stream's
+  bookkeeping events (OpenAI Responses' `response.created` and
+  `response.in_progress`) are not output. This covers Groq's mid-stream
+  context overflow, OpenAI's streamed policy blocks and the LiteLLM proxy's
+  stream-body errors when they come first, and an Anthropic error event
+  before `message_start`. ("Open questions" asks whether to keep this
+  clause.)
+- A terminal OpenAI Responses error whose response has neither output
+  items nor usage is a rejection under the same clause; one with usage is
+  metered by it (rule 5).
+- Anything else is not a rejection: an error event after output or usage,
+  an Anthropic stream error that `_normalize_stream_error()` later gives a
+  400 or 413 status (classified before the rewrite), a Google `ClientError`
+  after chunks.
+
+The label is held on the `ModelOutput` in memory only. It is not a field of
+the log schema, is not shown in the viewer, and is not part of the cache
+key; nothing outside Inspect's own providers sets it. An extension
+provider's converted errors are therefore checked like replies: under a
+cost limit, one without usage fails loudly with `UnmeteredCallError`, which
+names the model, rather than passing unmetered.
+
+Labelling is independent of the cost limit: providers label every
+rejection they convert, and only the check reads the label.
+
+### Requests summed into one call
+
+Each multi-request provider checks every request at the point where it
+adds the request to its total, with the same check the call uses (rules 1
+to 3), so under a cost limit an unreported request raises
+`UnmeteredCallError` from inside the provider and no further request is
+sent. A raised `UnmeteredCallError` is a failed attempt: it is not retried,
+and nothing of the call is charged, including the requests that were
+metered before it, as for any failed attempt.
+
+- **Anthropic.** Each request of the head-and-continuation chain is checked
+  as it is added. A converted error is checked as its own request before
+  `chain.report()` gives it the chain's total: a rejection passes and
+  carries the earlier requests' usage; a stream error carries its own
+  `message_start` usage (rule 5) and is checked with it. So a streamed
+  "content filtering" block is charged the input usage Anthropic reported
+  for it.
+- **Google.** Each leg is checked as `_ContinuationChain.add()` adds it.
+  The converted-error branch gives the output the usage of every leg that
+  completed, in every attempt of the malformed-function-call loop (the
+  chain's total, not the completed attempts' total) (decision: Ransom,
+  2026-11-17). A leg that fails mid-stream after reporting usage is added
+  with the usage it reported before the error (rule 5), as a cut-off leg
+  already is.
+- **LiteLLM proxy.** Each attempt of the malformed-function-call loop is
+  checked before its usage joins the discarded total, and so is the final
+  attempt's output, with its own label, before it is summed with the
+  discarded attempts. A final rejection after metered attempts passes and
+  carries their usage; a final stream-body error without usage after
+  output fails the call even though the total would be metered.
+
+A provider that sends one request per call needs no check of its own:
+`Model._generate()` checks the output.
+
+### Where the check runs
+
+- **Generation.** In the retried inner generation of `Model._generate()`,
+  after the provider returns an output and before it is completed into the
+  `ModelEvent` as a success. A call that fails the check completes its
+  attempt's `ModelEvent` with the error and the provider's `ModelCall`, so
+  the log shows the response that came back without usage. It records no
+  usage and no turn, reaches no usage hook or telemetry, is not cached, and
+  is not returned. This holds for every caller of `Model.generate()`:
+  agents, scorers, bridged requests (in-process and sandbox), and calls
+  made inside tools.
+- **Native compaction.** In `Model.compact()`, after the provider returns:
+  compaction under a cost limit that returns no reported usage fails with
+  `UnmeteredCallError` and records nothing. Compaction has no rejections:
+  a provider that cannot compact raises, as today.
+- **Not checked.** A cache hit (nothing was dispatched). An output a
+  sentinel sidecar produces in place of a provider reply: its billed usage
+  is charged when the sidecar reports it, as today, and a sidecar refusal
+  of an unsent request has nothing to meter. The reply a provider returns
+  to a paused call that the sidecar resends is a provider reply and is
+  checked. Calls with cost suspended.
+- **Order.** The check runs before usage is recorded, so a call that would
+  also have crossed a token limit fails with `UnmeteredCallError`, not the
+  limit: an unreported call has nothing to record into the token tree
+  anyway.
+
+### The error
+
+`UnmeteredCallError` is the private `PrerequisiteError` subclass the
+limit-handling design defines in `src/inspect_ai/util/_limit.py`, with a
+second message:
+
+> cost_limit requires usage for every model call made under it. The
+> provider returned a response from '<model>' without usage, so its cost is
+> unknown.
+
+When the response was streamed and the provider has a model arg that turns
+streaming off, the message adds it, for example: "Streamed responses from
+this provider may not report usage; pass -M streaming=false." (OpenAI-
+compatible providers and SageMaker name `stream=false`.) The message never
+quotes the provider's response.
+
+Its routes are the limit-handling design's: never retried as a model
+attempt, a sample error when it reaches the runner (a sample configured
+with `retry_on_error` is retried, as for any sample error), and a sample
+failure when a bridged generation raises it. It is not a
+`LimitExceededError`, so no limit owner catches it.
+
+Handlers that catch every exception between a model call and its owner
+(listed in [limit-handling.md](limit-handling.md#not-this-design):
+ReAct's overflow recovery, `CompactionAuto`'s native-to-summary fallback,
+hooks, `tg_collect()`) swallow it as they swallow other errors. Unlike an
+unpriced-model refusal, the call was made and billed, so each swallowed
+failure is one more unmetered call. `CompactionAuto` falls back to summary
+compaction, which is metered, so an unmetered native compaction costs at
+most one native call each time compaction triggers.
+
+### Provider settlements
+
+- **Azure AI streams.** In auto mode (no `streaming` model arg), Azure AI
+  does not stream a call under a cost limit, even when the call asks for
+  chunks: the stream could not report usage, and a display-only request
+  for chunks must not fail the sample. `stream_idle_timeout` has no chunks
+  to watch for such a call; `attempt_timeout` still applies. With
+  `streaming=true`, the call streams, and a response without usage fails
+  under the cost limit with the streaming hint. Its `HttpResponseError`
+  context overflow is a rejection.
+- **OpenAI safety blocks.** A non-streamed block (`cyber_policy`,
+  `invalid_prompt`, `content_policy_violation` in a 400) is a rejection. A
+  streamed block (a Chat Completions stream `APIError`, a Responses `error`
+  event) is a rejection when it comes before any output or usage, and
+  otherwise fails the call: the model produced output that OpenAI did not
+  report. A terminal block (a Responses response whose `error` is set,
+  after streaming, background polling or a batch) carries that response's
+  usage when reported and is metered by it; without usage or output it is
+  a rejection. OpenAI streams only when asked for chunks or configured to,
+  and uses background mode by default only for deep-research and
+  `gpt-5-pro` models.
+- **Anthropic safety blocks.** A refusal Anthropic returns as a message
+  (`stop_reason` `refusal`) has usage and is metered as today. A
+  non-streamed "content filtering" 400 is a rejection. A streamed one,
+  which Anthropic sends whenever thinking is on or `max_tokens` is large,
+  arrives after `message_start` and carries that event's input usage
+  (rule 5), so it is metered and does not fail the call.
+- **Groq's mid-stream context overflow** arrives before any output and is
+  a rejection, so ReAct's overflow recovery works for streamed Groq calls.
+- **Converted errors after earlier requests** (Anthropic's
+  `chain.report()`, Google's converted-error branch) follow "Requests
+  summed into one call": the converted request is checked on its own, then
+  carries every completed request's usage.
+- **The LiteLLM proxy.** Its malformed-function-call loop checks each
+  attempt and the final output before summing. Its two converter entries
+  label by origin, not by entry: `handle_bad_request()` receives only status
+  responses; `handle_stream_error()` receives both the Responses path's
+  status errors (a 403 xAI refusal is a rejection) and stream-body errors
+  (a rejection only before any output).
+- **Grok streams.** The Grok provider keeps the most recent chunk usage
+  that is reported (rule 2) and uses it for the response, instead of the
+  accumulator's last chunk. A stream with no reported usage, or a
+  non-streamed response whose usage is all zeros, fails under a cost limit
+  with the streaming hint where it streamed.
+- **Mistral and SageMaker streams without a usage chunk** keep their
+  fabricated zeros, which are unreported (rule 2): under a cost limit the
+  call fails with the streaming hint. Both stream only when asked for
+  chunks or configured to; SageMaker already requests usage.
+- **OpenAI-compatible servers that ignore `include_usage`** fail the same
+  way, naming `stream=false`. This includes the LiteLLM proxy, which
+  streams by default and requests `include_usage` like any
+  OpenAI-compatible provider.
+
+### What a cost limit still does not see
+
+Unchanged from the limit-handling design: failed attempts, calls cancelled
+in flight, and requests a provider's SDK retried inside one call. New
+here, and stated so users can judge them:
+
+- A rejection is trusted as unbilled. A provider may bill some: Anthropic's
+  non-streamed 400 says "Output blocked by content filtering policy",
+  which suggests output was produced before it was blocked.
+- Usage a provider reports before a stream error is the provider's count
+  at that point; output produced after it is not counted.
+- A call that fails the check is not charged, including the metered
+  requests of a multi-request call before the one that failed.
+- Each `UnmeteredCallError` that a catch-all handler swallows is one
+  unmetered call.
+
+## Alternatives considered
+
+**Estimate unreported usage.** Inspect can count input tokens locally
+(`count_tokens()`) and could charge an estimate instead of failing. It
+would keep samples running, but the estimate misses output, which is
+usually the expensive part for reasoning models, and the decision is to
+fail (decision: Ransom, 2026-11-17).
+
+**Mark the cost limit after an unmetered call.** A durable mark would
+refuse every later call under the limit, so a handler that swallows the
+error gains nothing. It needs a mark every check honours, as the
+limit-handling design found for unpriced models; the decision is no mark
+(decision: Ransom, 2026-11-17).
+
+**Check only the summed output.** One check in `Model._generate()` would
+need nothing from providers, but a request without usage disappears into a
+total that other requests made non-zero (decision: Ransom, 2026-11-17).
+
+**Providers record, `Model._generate()` raises.** Providers could note an
+unreported request on the output and leave the decision to one place,
+keeping the cost-limit test out of providers. Later requests of the chain
+would still be sent and billed before the call fails. Checking where the
+request is added stops the chain at the request that failed.
+
+**A serialized field for the label.** A public `ModelOutput` field would
+let extension providers label rejections and put the label in the log. It
+changes the log schema and the viewer's generated types, and no reader
+needs it after the call: the `ModelCall`'s error already records what the
+provider returned.
+
+**Exempt every converted `model_length` or `content_filter` output.** One
+rule, no classification. A block delivered after output would then be
+unmetered, without bound for an agent that keeps calling; that is the case
+the carried-over decision excludes.
+
+**Classify only status responses as rejections.** The literal reading of
+the carried-over decision. Simpler, with no stream bookkeeping, but a
+streamed Groq context overflow and an OpenAI policy block that arrives
+first in a stream would fail the sample, so ReAct's overflow recovery would
+not work for streamed Groq calls, and cyber evals that stream (for a live
+view or `stream_idle_timeout`) would fail on blocks that a non-streamed
+call survives. See "Open questions".
+
+**Refuse streamed calls before dispatch.** A provider cannot tell before
+sending whether a server will report usage for a stream, except Azure AI,
+which is handled by declining auto-streaming.
+
+**Stop auto-streaming for every provider under a cost limit.** It would
+avoid streams that lose usage, but it also disables stall detection and
+live views for providers whose streams report usage. Only Azure AI cannot
+request it.
+
+## Compatibility and migration
+
+No migration is required for calls outside a cost limit, for suspended
+calls, or for providers and servers that report usage.
+
+Users who run under a cost limit:
+
+- A call whose response has no reported usage now fails the sample with
+  `UnmeteredCallError`, where it was charged nothing. Configurations that
+  meet it: Azure AI with `streaming=true`; Mistral, SageMaker or
+  OpenAI-compatible streams whose server sends no usage; Grok or any
+  provider returning all-zero usage; a streamed OpenAI policy block after
+  output; an extension provider that returns usage-less output, its
+  converted errors included. The message says how to avoid it where
+  streaming is the cause.
+- Azure AI no longer streams in auto mode under a cost limit, so `on_stream`
+  consumers receive no chunks from it and `stream_idle_timeout` does not
+  apply to its calls.
+- Native compaction that returns no usage fails instead of being uncharged.
+- Tests that give `mockllm` outputs explicit zero usage under a cost limit
+  now fail; outputs without usage still get `mockllm`'s default usage.
+
+Everyone (with or without a cost limit):
+
+- Grok streams report the last usage the stream reported instead of zeros.
+- Google's converted context-overflow output carries the usage of every
+  completed leg, Anthropic's streamed converted errors carry the input usage
+  of `message_start`, and OpenAI's terminal response errors carry the
+  response's usage. Sample and eval usage, token limits and cost increase
+  by usage that was billed but dropped.
+
+Stored data, public API and downstream consumers:
+
+- No log, schema, viewer-type or cache-format change. The rejection label
+  is not serialized. `ModelEvent`s of failed checks look like other failed
+  attempts: an error and the `ModelCall`.
+- `UnmeteredCallError` stays private, a `PrerequisiteError`.
+- inspect_swarm: a swarm cap is a cost limit, so a member's unmetered call
+  now fails the sample. The ledger's `no_usage` count keeps counting
+  completed calls without usage: rejections, and calls outside a cost
+  limit.
+
+## Security
+
+Untrusted input reaches the check from provider responses: usage counts,
+stream events, error bodies and their status codes. A user-configured
+server (an OpenAI-compatible endpoint, a LiteLLM proxy) is the user's own
+choice of provider; the check does not defend against a server that lies
+about usage, and validating usage is out of scope (see "Not this design").
+
+- A server cannot make Inspect treat a reply as a rejection by its content:
+  the label comes from where Inspect's own code caught the error (a status
+  response, or a stream error before any output it observed), not from
+  response text. A rejection carries no model output an agent could act on
+  beyond the converted error text, as today.
+- The error message names the model and the provider's model arg; it never
+  quotes the provider's response, so response text does not reach the
+  sample error or the console through it.
+- The only new state is the in-memory label on an output; nothing new is
+  written to the log or the cache.
+
+## Test environment
+
+None. Every path can be exercised with the providers' mocked HTTP and
+stream transports and `mockllm`, which the existing provider tests already
+use; no network, Docker or provider credentials are needed, and no CI job
+changes.
+
+## Implementation plan
+
+The limit-handling design's step 2 ("Unpriced models", which defines
+`UnmeteredCallError`, its routes and the pre-dispatch cost-limit test)
+comes first. Each step below is one PR and keeps the suite green.
+
+1. **The check.** `src/inspect_ai/util/_limit.py`: the under-a-cost-limit
+   test shared with the unpriced-model refusal, the reported-usage test
+   (rule 2) and the check that raises `UnmeteredCallError` with the second
+   message and its streaming hint. `src/inspect_ai/model/_model_output.py`:
+   the in-memory rejection label on `ModelOutput`. `src/inspect_ai/model/_model.py`:
+   the check in `Model._generate()` (provider outputs only; sidecar-produced
+   outputs and cache hits exempt) and in `Model.compact()`.
+2. **OpenAI family.** `src/inspect_ai/model/_providers/openai_completions.py`,
+   `openai_responses.py`, `openai_compatible.py`, `src/inspect_ai/model/_openai.py`:
+   labels by origin at each conversion site, stream bookkeeping for "before
+   any output or usage", terminal response usage on the converted output.
+   `litellm_proxy.py`: per-attempt checks in the malformed-function-call
+   loop and the labels of `handle_stream_error()`.
+3. **Anthropic.** `src/inspect_ai/model/_providers/anthropic.py`: classify
+   stream errors before `_normalize_stream_error()`, carry `message_start`
+   usage onto converted stream errors, check each request in
+   `_ContinuationChain` and the converted request before `chain.report()`.
+4. **Google.** `src/inspect_ai/model/_providers/google.py`: the
+   converted-error branch uses the chain's total, each leg checked in
+   `_ContinuationChain.add()`, a failed streamed leg's reported usage, and
+   `ClientError` labels by origin.
+5. **Other providers.** `grok.py`: the last reported stream usage and gRPC
+   labels by origin. `groq.py`, `bedrock.py`, `mistral.py`,
+   `mistral_conversation.py`, `sagemaker.py`: labels by origin and streaming
+   hints. `azureai.py`: auto mode declines streaming under a cost limit,
+   label on `handle_azure_error()`.
+6. **Docs.** `docs/setting-limits.qmd` and `docs/_cost_limits.md`: a cost
+   limit requires reported usage, which responses are exempt, and how to
+   turn off streaming for providers whose streams do not report it.
+
+## Open questions
+
+- Should an error a provider delivers inside a stream (or as a terminal
+  response) before any output or usage count as a rejection, as a status
+  response does?
+
+  What I found:
+  - The carried-over decision exempts "a status response before any
+    output", to keep ReAct's overflow recovery working.
+  - Groq delivers context overflow as a stream error with no output before
+    it (`groq.py`'s `handle_bad_request()` for a plain `APIError`), and
+    OpenAI delivers streamed policy blocks as stream error events
+    (`openai_handle_stream_error()`); the LiteLLM proxy and OpenAI
+    background responses do the same for errors after HTTP 200.
+  - Streaming is turned on by `on_stream` consumers and by
+    `stream_idle_timeout`, and the LiteLLM proxy streams by default.
+  - The google-genai SDK draws the same line: its stream continuation
+    (`StreamContinuation.end_hop()`) treats "a request the server rejected
+    before streaming anything (an HTTP error status, or an error as the
+    first event)" as one case.
+
+  Options:
+  - (a) Yes, as this design proposes: providers track whether a stream
+    delivered output or usage before its error. Overflow recovery and
+    refusal handling work the same streamed or not. A block the provider
+    bills without output or usage is unmetered.
+  - (b) No, status responses only: simpler, no stream bookkeeping. Streamed
+    Groq overflow and streamed OpenAI or LiteLLM blocks fail the sample
+    under a cost limit; users turn streaming off to avoid it.
+
+  Recommendation: (a). It applies the decision's own test, "before any
+  output", to the way these providers deliver the same rejections once a
+  stream has started.
+
+  Confidence: low. It widens a decision that said "only labelled HTTP
+  rejections"; Ransom may prefer (b) for simplicity.
+
+## Not this design
+
+- Validating prices, converted usage and token formulas
+  (UKGovernmentBEIS/inspect_ai#6846). Rule 2 only tells reported usage from
+  unreported; a negative or NaN count is that change's concern.
+- Calls without usage under a token limit. They are equally invisible to a
+  token limit; requiring usage there would be a separate decision.
+- Charging the metered requests of a call that fails the check, or of a
+  failed attempt. Both stay uncharged with every other failed attempt.
+- A public way for extension providers to label rejections. Until one
+  exists, an extension provider's converted errors are checked like
+  replies.
+- Mistral's and SageMaker's fabricated zero usage for streams without a
+  usage chunk could be `None`. Rule 2 treats both alike, so only the logged
+  usage differs.
+- Recording the requests of a multi-request call separately in the log
+  (each Anthropic or Google request's usage), which the check does not
+  need.
