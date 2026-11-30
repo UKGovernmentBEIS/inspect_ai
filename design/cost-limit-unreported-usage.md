@@ -160,14 +160,9 @@ usage arrived before the error. Nothing records it today.
 
 Usage reported before an error is dropped:
 
-- Anthropic streams report usage in `message_start` and update it in each
-  `message_delta`; the SDK's accumulator (`accumulate_event()`) replaces
-  the snapshot's input, output and cache counts with each update, and the
-  snapshot survives an `error` event (`_capture_compaction_from_stream()`
-  reads it on success). The accumulator drops `message_delta`'s
-  `usage.iterations` (the per-iteration usage of compaction and refusal
-  fallback), so `_capture_compaction_from_stream()` captures them from the
-  raw events and attaches them to the snapshot only after the stream is
+- Anthropic streams report usage as they go (`message_start`, then
+  `message_delta` updates), and `_capture_compaction_from_stream()`
+  assembles the usage a successful stream reports once the stream is
   exhausted. After an `error` event the converted output has no usage.
 - A terminal OpenAI Responses error carries the `Response`, whose `usage`
   can be set; the converted output does not read it.
@@ -181,8 +176,9 @@ Usage reported before an error is dropped:
   converted error after a `pause_turn` continuation carries the earlier
   requests' usage.
 - **Google.** `_ContinuationChain.add()` sums each response's usage,
-  including streamed legs cut off at a checkpoint (`_StreamedLeg`,
-  `_cut_off_usage()`). The malformed-function-call loop resends up to
+  including streamed legs cut off at a checkpoint, which the SDK's stream
+  continuation resumes (`_StreamedLeg`; `_cut_off_usage()` gives `None`
+  when the leg reported no usage before it was cut off). The malformed-function-call loop resends up to
   `MAX_TOOL_CALLING_ATTEMPTS` times. When a `ClientError` is converted,
   the output gets `attempts_usage`, the usage of the loop's completed
   attempts, which leaves out the legs of the attempt that failed.
@@ -262,12 +258,13 @@ for chunks or configured to.
 4. **Each request is checked on its own.** A provider that sums several
    requests into one call checks each request's own usage before adding it,
    including the request whose converted error ends the call. A request
-   that fails the check fails the call at once; later requests are not
-   sent.
+   that was interrupted and resumed (a Google leg cut off mid-stream) is a
+   failed request, not a completed one: its usage is added when it was
+   reported, and not required. A request that fails the check fails the
+   call at once; later requests are not sent.
 5. **Reported usage reaches the output.** A converted error carries the
    usage its own request reported before the error, where the provider's
-   code holds it (everything Anthropic's stream consumer retained, an
-   OpenAI terminal response), and, in a provider that sums requests, the usage of every
+   code holds it (an Anthropic stream, an OpenAI terminal response), and, in a provider that sums requests, the usage of every
    request that completed before it. A request whose reported usage is not
    carried is checked as unreported, so under a cost limit it fails the
    call: the safe direction.
@@ -288,20 +285,28 @@ priced at zero under a cost limit, and the error says what is missing.
 A converted error is a rejection when Inspect received no output and no
 usage from that request before the error. That is the whole test; how the
 error arrived does not matter. Each converting provider applies it where it
-catches the error, from what its own request or stream code has seen:
+catches the error, from what its own request or stream code has seen.
+
+*Received output* means any output the request delivered: a delta or
+chunk of text, reasoning or tool-call arguments, or an output item or
+content block announced in the stream, even one with no text yet, such as
+a bare reasoning item. Events that only describe the request (OpenAI
+Responses' `response.created` and `response.in_progress`) are not output.
+Usage is any usage the request reported (rule 2's counts above zero).
+
 
 - An error raised from an HTTP or gRPC status response, before any body, is
   a rejection: nothing came before it. A request inside an OpenAI batch
   whose result is a status error is one too.
-- An error delivered in a stream before any chunk that carries output
-  (text, reasoning, a tool call) or usage is a rejection. A stream's
-  bookkeeping events (OpenAI Responses' `response.created` and
-  `response.in_progress`) carry neither. This covers Groq's mid-stream
+- An error delivered in a stream before any output or usage is a
+  rejection. This covers Groq's mid-stream
   context overflow, OpenAI's and the LiteLLM proxy's stream-body errors
   when they come first, and an Anthropic error event before
   `message_start`.
-- A terminal OpenAI Responses error whose response has neither output
-  items nor usage is a rejection; one with usage is metered by it (rule 5).
+- The test covers the whole request, so a terminal OpenAI Responses error
+  is a rejection only when neither its response nor anything earlier in the
+  request's stream carried output or usage; a terminal response with usage
+  is metered by it (rule 5).
 - An error after output or usage is not a rejection. Under a cost limit it
   passes only if it carries reported usage (rule 5).
 
@@ -343,15 +348,16 @@ metered before it, as for any failed attempt.
 - **Anthropic.** Each request of the head-and-continuation chain is checked
   as it is added. A converted error is checked as its own request before
   `chain.report()` gives it the chain's total: a rejection passes and
-  carries the earlier requests' usage; a stream error carries all the usage
-  the stream consumer retained before the error (rule 5): the snapshot's
-  latest counts from `message_start` and later `message_delta` updates, and
-  the `iterations` captured beside the snapshot, attached as a successful
-  stream attaches them. It is checked with that usage. So a streamed
+  carries the earlier requests' usage; a stream error reports the usage a
+  successful stream would report from the events received so far (rule 5)
+  and is checked with it. So a streamed
   "content filtering" block is charged the usage Anthropic reported for
   it.
-- **Google.** Each leg is checked as `_ContinuationChain.add()` adds it.
-  The converted-error branch gives the output the usage of every leg that
+- **Google.** Each leg that completes is checked as it is added. A leg cut
+  off mid-stream that the SDK resumes from a checkpoint is a failed request
+  (rule 4): its usage is added when it reported some (`_cut_off_usage()`),
+  and a leg that reported none does not fail the call (decision: Ransom,
+  2026-11-30). The converted-error branch gives the output the usage of every leg that
   completed, in every attempt of the malformed-function-call loop (the
   chain's total, not the completed attempts' total) (decision: Ransom,
   2026-11-17). The failing leg's own partial usage is not captured: the
@@ -373,8 +379,11 @@ A provider that sends one request per call needs no check of its own:
 - **Generation.** In the retried inner generation of `Model._generate()`,
   after the provider returns an output and before it is completed into the
   `ModelEvent` as a success. A call that fails the check completes its
-  attempt's `ModelEvent` with the error and the provider's `ModelCall`, so
-  the log shows the response that came back without usage. It records no
+  attempt's `ModelEvent` with the error and the `ModelCall` the model layer
+  holds: for this check, the provider's request and its response without
+  usage. A check raised inside a provider (a request of a multi-request
+  call) is a provider error like any other, so its `ModelEvent` records the
+  request and the error, not the provider's responses. It records no
   usage and no turn, reaches no usage hook or telemetry, is not cached, and
   is not returned. This holds for every caller of `Model.generate()`:
   agents, scorers, bridged requests (in-process and sandbox), and calls
@@ -431,15 +440,13 @@ most one native call each time compaction triggers.
 ### Provider settlements
 
 - **Azure AI streams.** In auto mode (no `streaming` model arg), Azure AI
-  does not stream a call under a cost limit, even when the call asks for
-  chunks, unless the model args set `stream_options.include_usage` to
-  true: otherwise the stream reports no usage (an empty `stream_options`,
-  or one with `include_usage` false, asks for none), and a display-only
-  request for chunks must not fail the sample. Inspect does not send `stream_options` itself,
-  because it reaches the deployment only as a pass-through extra
+  never streams a call under a cost limit, even when the call asks for
+  chunks: its stream asks for no usage, and a display-only request for
+  chunks must not fail the sample. Inspect does not send `stream_options`
+  itself, because it reaches the deployment only as a pass-through extra
   parameter, which a deployment may reject. A user whose deployment
-  honours it passes `-M stream_options='{"include_usage": true}'` and keeps
-  streaming. `stream_idle_timeout` has no chunks to watch for a call that
+  honours it sets `-M streaming=true` with
+  `-M stream_options='{"include_usage": true}'`. `stream_idle_timeout` has no chunks to watch for a call that
   does not stream; `attempt_timeout` still applies. With `streaming=true`,
   the call streams, and a response without usage fails under the cost
   limit. Its `HttpResponseError` context overflow is a rejection.
@@ -450,8 +457,8 @@ most one native call each time compaction triggers.
   otherwise fails the call: the model produced output that OpenAI did not
   report. A terminal block (a Responses response whose `error` is set,
   after streaming, background polling or a batch) carries that response's
-  usage when reported and is metered by it; without usage or output it is
-  a rejection. OpenAI streams only when asked for chunks or configured to,
+  usage when reported and is metered by it; when the whole request
+  delivered no output or usage it is a rejection. OpenAI streams only when asked for chunks or configured to,
   and uses background mode by default only for deep-research and
   `gpt-5-pro` models.
 - **Anthropic safety blocks.** A refusal Anthropic returns as a message
@@ -549,15 +556,17 @@ call survives. The decision was widened instead (decision: Ransom,
 
 **Refuse streamed calls before dispatch.** A provider cannot tell before
 sending whether a server will report usage for a stream. Azure AI, which
-asks for none unless the user sets `stream_options.include_usage`, is
-handled by
-declining auto-streaming.
+asks for none, is handled by declining auto-streaming.
 
 **Send `stream_options` from Azure AI.** The provider could add
 `stream_options.include_usage` to every Azure AI stream through the
 client's pass-through extra parameters. A deployment that rejects unknown
 parameters would then fail every streamed call, with or without a cost
-limit, so the user opts in instead.
+limit, so the user opts in with `streaming=true` and `stream_options`
+instead. Letting auto mode keep streaming when the user's `stream_options`
+asks for usage would have the provider inspect its own pass-through
+arguments and send `stream_options` on requests that end up not
+streamed.
 
 **Stop auto-streaming for every provider under a cost limit.** It would
 avoid streams that lose usage, but it also disables stall detection and
@@ -578,9 +587,13 @@ Users who run under a cost limit:
   provider returning all-zero usage; a streamed OpenAI policy block after
   output; an extension provider that returns usage-less output, its
   converted errors included. The message says how to turn streaming off.
-- Azure AI no longer streams in auto mode under a cost limit unless the
-  model args set `stream_options.include_usage` to true, so `on_stream` consumers receive no
-  chunks from it and `stream_idle_timeout` does not apply to its calls.
+- Azure AI no longer streams in auto mode under a cost limit, so
+  `on_stream` consumers receive no chunks from it and `stream_idle_timeout`
+  does not apply to its calls. A deployment that honours
+  `stream_options` streams with `-M streaming=true`.
+- A Google leg cut off mid-stream and resumed by the SDK is not required to
+  report usage, so its unreported spend goes uncounted, as for any failed
+  request.
 - Converted errors delivered in a stream before any output or usage are
   rejections, as status responses are, so ReAct's overflow recovery and
   refusal handling work for them under a cost limit.
@@ -592,9 +605,8 @@ Everyone (with or without a cost limit):
 
 - Grok streams report the last usage the stream reported instead of zeros.
 - Google's converted context-overflow output carries the usage of every
-  completed leg, Anthropic's streamed converted errors carry all
-  the usage the stream reported before the error (iterations included),
-  and OpenAI's terminal response errors carry the
+  completed leg, Anthropic's streamed converted errors report the usage
+  a successful stream would report from the events received so far, and OpenAI's terminal response errors carry the
   response's usage. Sample and eval usage, token limits and cost increase
   by usage that was billed but dropped.
 
@@ -642,10 +654,10 @@ comes first. Each step below is one PR and keeps the suite green.
 
 Enforcement lands last. Steps 1 to 5 prepare the providers (labels,
 recovered usage, Azure AI's streaming choice) while no call is checked, so
-every head before step 6 keeps today's behaviour under a cost limit apart
-from usage that is now recovered: no converted rejection fails before its
-provider labels it, and no Azure AI auto-stream fails before Azure AI
-declines it.
+no call is newly rejected before step 6: no converted rejection fails
+before its provider labels it, and no Azure AI auto-stream fails before
+Azure AI declines it. Recovered usage and Azure AI's streaming choice under
+a cost limit can already change at those heads.
 
 1. **Scaffolding.** `src/inspect_ai/util/_limit.py`: the under-a-cost-limit
    test shared with the unpriced-model refusal, the reported-usage test
@@ -658,28 +670,27 @@ declines it.
    delivered output or usage before the error, and terminal response usage
    on the converted output.
 3. **Anthropic.** `src/inspect_ai/model/_providers/anthropic.py`: the
-   rejection label, and on converted stream errors all the usage the stream
-   consumer holds (the snapshot's latest counts and the iterations captured
-   beside it).
+   rejection label, and on converted stream errors the usage a successful
+   stream would report from the events received so far.
 4. **Google.** `src/inspect_ai/model/_providers/google.py`: the
    converted-error branch uses the chain's total, and the rejection label
    on converted `ClientError`s.
 5. **Other providers.** `grok.py`: the last reported stream usage and the
    rejection label. `groq.py`, `bedrock.py`, `mistral.py`,
    `mistral_conversation.py`: the rejection label. `azureai.py`: auto mode
-   declines streaming under a cost limit unless the model args set
-   `stream_options.include_usage` to true, and the rejection label on
+   never streams under a cost limit, and the rejection label on
    `handle_azure_error()`.
 6. **Enforcement.** `src/inspect_ai/model/_model.py`: the check in
    `Model._generate()` (provider outputs only; sidecar-produced outputs and
    cache hits exempt) and in `Model.compact()`. The per-request checks in
    `anthropic.py` (each request of `_ContinuationChain` and the converted
-   request before `chain.report()`), `google.py` (each leg in
-   `_ContinuationChain.add()`) and `litellm_proxy.py` (each attempt of the
+   request before `chain.report()`), `google.py` (each completed leg, not
+   resumed cut-off legs) and `litellm_proxy.py` (each attempt of the
    malformed-function-call loop and the final output). `docs/setting-limits.qmd`
    and `docs/_cost_limits.md`: a cost limit requires reported usage, which
    responses are exempt, how to turn off streaming for providers whose
-   streams do not report it, and Azure AI's `stream_options` opt-in.
+   streams do not report it, and Azure AI's `streaming=true` with
+   `stream_options` for deployments that honour it.
 
 ## Not this design
 
