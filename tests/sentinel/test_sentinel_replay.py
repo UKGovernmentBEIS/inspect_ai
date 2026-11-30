@@ -16435,6 +16435,72 @@ def test_a_call_an_approver_or_reviewer_runs_itself_takes_no_decision(
         assert p_covered(last) == [(position, agents.execution_id)]
 
 
+@approver
+def p_times_out_once() -> Approver:
+    """Raise `TimeoutError` the first time it is asked, then approve."""
+    asked = 0
+
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        nonlocal asked
+        asked += 1
+        if asked == 1:
+            raise TimeoutError("approval service timed out")
+        return Approval(decision="approve")
+
+    return approve
+
+
+@solver
+def p_retries_after_an_approver_timed_out() -> Solver:
+    """One call, whose approver times out; the agent runs the same message again, which the approver approves; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        approval = [ApprovalPolicy(p_times_out_once(), "addition")]
+        first = await execute_tools(state.messages, tools, approval=approval)
+        retried = await execute_tools(state.messages, tools, approval=approval)
+        state.messages.extend(retried.messages)
+        state.output = await model.generate(state.messages, tools)
+        assert [
+            m.error.type if isinstance(m, ChatMessageTool) and m.error else None
+            for m in first.messages
+        ] == ["timeout"]
+        return state
+
+    return solve
+
+
+def test_a_turn_approval_is_taken_by_an_attempt_its_approver_timed_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first execution attempting a turn's call takes the person's turn approval whatever its outcome, also where an approver raised before the tool ran: the retry's result is not covered, live or in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_retries_after_an_approver_timed_out(),
+        sentinel=[
+            r7_probe(seen, copies=True, results=False),
+            h_ask("model_output", ["approve"]),
+        ],
+    )
+    log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
+    assert log.status == "success", log.error
+    ran = p_tool_events(log)
+    assert [e.error.type if e.error else None for e in ran] == ["timeout", None]
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0]
+    assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0]
+
+
 @tool(name="addition")
 def p_returns_after_its_cancel() -> Tool:
     async def execute(x: int, y: int) -> str:

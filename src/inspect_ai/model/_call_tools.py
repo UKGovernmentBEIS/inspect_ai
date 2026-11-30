@@ -1060,9 +1060,19 @@ async def call_tool(
     # if we have a tool approver, apply it now
     from inspect_ai.approval._apply import apply_tool_approval
 
-    approved, approval = await apply_tool_approval(
-        message, call, tool_def.viewer, conversation, execution_id=event.execution_id
-    )
+    try:
+        approved, approval = await apply_tool_approval(
+            message,
+            call,
+            tool_def.viewer,
+            conversation,
+            execution_id=event.execution_id,
+        )
+    except Exception:
+        # an approver that raised (a timeout, say) ends this attempt at the
+        # call, which is logged as an attempt like any other refusal
+        await record_pending_tool_event()
+        raise
     if not approved:
         await record_pending_tool_event()
         if approval and approval.decision == "terminate":
