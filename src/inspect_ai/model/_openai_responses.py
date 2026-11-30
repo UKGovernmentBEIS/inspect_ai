@@ -455,6 +455,12 @@ async def _openai_input_item_from_chat_message(
             message, model_info, synthesize_phase, swap_todo_write, from_call
         )
     elif message.role == "tool":
+        # a tool result can arrive without a call id (valid for the Responses API), so
+        # only fall back to the function name when there is one; the literal "None"
+        # must never become the call_id
+        call_id = message.tool_call_id or (
+            str(message.function) if message.function else None
+        )
         # recover the original call (by call_id) to replay the matching output item
         responses_tool_call = _cached_call_for_result(message, from_call)
         if (
@@ -481,25 +487,34 @@ async def _openai_input_item_from_chat_message(
             responses_tool_call is not None
             and responses_tool_call["type"] == "custom_tool_call"
         ):
-            return [
-                ResponseCustomToolCallOutputParam(
-                    type="custom_tool_call_output",
-                    call_id=message.tool_call_id or str(message.function),
-                    output=message.error.message
-                    if message.error is not None
-                    else await _openai_responses_custom_tool_call_output(message),
-                )
-            ]
+            custom_output: Any = {
+                "type": "custom_tool_call_output",
+                "output": message.error.message
+                if message.error is not None
+                else await _openai_responses_custom_tool_call_output(message),
+            }
+            # the Responses API accepts a tool output with no call id, so omit the key
+            # rather than sending the literal string "None"
+            if call_id is not None:
+                custom_output["call_id"] = call_id
+            return [cast(ResponseCustomToolCallOutputParam, custom_output)]
         else:
-            return [
-                FunctionCallOutput(
-                    type="function_call_output",
-                    call_id=message.tool_call_id or str(message.function),
-                    output=message.error.message
-                    if message.error is not None
-                    else await _openai_responses_function_call_output(message),
-                )
-            ]
+            function_output: Any = {
+                "type": "function_call_output",
+                "output": message.error.message
+                if message.error is not None
+                else await _openai_responses_function_call_output(message),
+            }
+            if call_id is not None:
+                function_output["call_id"] = call_id
+            # the bridge stores a named output's name/namespace (e.g. codex's goal
+            # objective) in metadata; replay them as they arrived
+            output_metadata = message.metadata or {}
+            if isinstance(output_metadata.get("responses_name"), str):
+                function_output["name"] = output_metadata["responses_name"]
+            if isinstance(output_metadata.get("responses_namespace"), str):
+                function_output["namespace"] = output_metadata["responses_namespace"]
+            return [cast(FunctionCallOutput, function_output)]
 
     else:
         raise ValueError(f"Unexpected message role '{message.role}'")
@@ -2063,12 +2078,12 @@ def _cached_call_for_result(
     message: ChatMessageTool, from_call: set[str] | None
 ) -> Any | None:
     """The cached item of the call `message` answers, as its result replays against it."""
-    call_id = message.tool_call_id or str(message.function)
-    return (
-        assistant_internal().tool_calls.get(call_id)
-        if from_call is None or call_id not in from_call
-        else None
+    call_id = message.tool_call_id or (
+        str(message.function) if message.function else None
     )
+    if call_id is None or (from_call is not None and call_id in from_call):
+        return None
+    return assistant_internal().tool_calls.get(call_id)
 
 
 def tool_search_results(messages: Sequence[ChatMessage]) -> list[ChatMessageTool]:

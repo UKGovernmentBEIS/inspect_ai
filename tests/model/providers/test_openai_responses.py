@@ -4238,3 +4238,62 @@ def test_responses_bridge_replays_surrogate_internal_state(with_ids: bool) -> No
     assert message.content == [
         ContentText(text="same", internal={"id": value}) for value in values
     ]
+
+
+async def test_tool_output_without_call_id_omits_call_id() -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import openai_responses_inputs
+
+    init_sample_assistant_internal()
+    result = ChatMessageTool(content="ok")
+
+    items: list[Any] = await openai_responses_inputs([result])
+
+    assert items[0]["type"] == "function_call_output"
+    assert "call_id" not in items[0]
+
+
+async def test_tool_output_with_function_name_uses_it_as_call_id() -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import openai_responses_inputs
+
+    init_sample_assistant_internal()
+    result = ChatMessageTool(content="ok", function="create_goal")
+
+    items: list[Any] = await openai_responses_inputs([result])
+
+    assert items[0]["call_id"] == "create_goal"
+
+
+async def test_named_tool_output_round_trips_through_the_bridge() -> None:
+    from openai.types.responses import ResponseInputItemParam
+
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import openai_responses_inputs
+
+    init_sample_assistant_internal()
+    user = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "hi"}],
+    }
+    # codex sends the output of its goal tool as a named, namespaced item with
+    # no call_id
+    goal = {
+        "type": "function_call_output",
+        "namespace": "agent",
+        "name": "goal_objective",
+        "output": "Modify /app/relay.sh",
+    }
+
+    messages = messages_from_responses_input(
+        cast(list[ResponseInputItemParam], [user, goal]), tools=[]
+    )
+    items: list[Any] = await openai_responses_inputs(messages)
+
+    assert items[-1]["type"] == "function_call_output"
+    assert items[-1]["name"] == "goal_objective"
+    assert items[-1]["namespace"] == "agent"
+    assert "call_id" not in items[-1]
+    assert items[-1]["output"] == "Modify /app/relay.sh"
