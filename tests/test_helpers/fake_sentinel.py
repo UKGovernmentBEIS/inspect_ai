@@ -17,7 +17,16 @@ escalations. There are no compositions (`observe_only`, `threshold`,
 
 import inspect
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from importlib import metadata
@@ -586,6 +595,33 @@ async def _run_instance(
             if isinstance(report, Decision):
                 decisions.append(report)
     return decisions
+
+
+_channel_wait: ContextVar[Callable[[], AbstractAsyncContextManager[None]] | None] = (
+    ContextVar("fake_sentinel_channel_wait", default=None)
+)
+
+
+@contextmanager
+def watching_channels(
+    wait: Callable[[], AbstractAsyncContextManager[None]],
+) -> Iterator[None]:
+    token = _channel_wait.set(wait)
+    try:
+        yield
+    finally:
+        _channel_wait.reset(token)
+
+
+@asynccontextmanager
+async def channel_wait() -> AsyncIterator[None]:
+    """As `inspect_sentinel._host.channel_wait`, which `human()` enters around each call to a channel."""
+    wait = _channel_wait.get()
+    if wait is None:
+        yield
+        return
+    async with wait():
+        yield
 
 
 # the registry name of inspect_sentinel's `human()`; a test registers the

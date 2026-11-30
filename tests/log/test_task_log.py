@@ -193,6 +193,9 @@ class _FlushRecorder:
     ) -> None:
         self.discard_count += 1
 
+    async def sample_summaries(self, eval_spec: EvalSpec) -> list[Any]:
+        return []
+
     async def flush(self, eval_spec: EvalSpec) -> None:
         self.flush_count += 1
         self.flush_started.set()
