@@ -12051,10 +12051,10 @@ def test_a_helper_handoff_never_takes_a_bridge_check(
             for step in all_replay
             for decision in step.step.human_decisions or []
         )
-    # live checks a call by the region that runs it, replay by its producer's
-    # (a known difference), so a handoff a turn proposed has a step with no
-    # check of its own
-    assert len(native) == (1 if native_origin == "agent" else 0)
+    # live checks a call by the region that runs it, which replay reads
+    # (`ToolEvent.origin`): a handoff a turn proposed, run in a helper region,
+    # has no step
+    assert native == []
     assert not any(step.recorded_answers for step in native)
     # the filter's other call under the id is handed over under a fresh one
     bridged = bridged_call_ids(log, all_replay)
@@ -16293,6 +16293,143 @@ def test_a_decision_covers_no_result_whose_review_was_cancelled(
     live, replay = p_inputs_live_and_replayed(log, seen)
     assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0, 0]
     assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0, 0]
+
+
+def p_proposing(history: Sequence[ChatMessage], call: ToolCall) -> ChatMessageAssistant:
+    """The assistant message in `history` proposing `call`."""
+    return next(
+        m
+        for m in reversed(history)
+        if isinstance(m, ChatMessageAssistant)
+        and any(c.id == call.id for c in m.tool_calls or [])
+    )
+
+
+@reviewer
+def p_continues() -> Reviewer:
+    async def review_result(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        return Review(decision="continue")
+
+    return review_result
+
+
+async def p_runs_it_again(proposing: ChatMessageAssistant) -> None:
+    """Run the agent's own message's call, under policies of its own (an empty list would leave the active ones, and the approver or reviewer would run again)."""
+    await execute_tools(
+        [proposing],
+        [addition()],
+        approval=[ApprovalPolicy(auto_approver(), "*")],
+        review=[ReviewPolicy(p_continues(), "*")],
+    )
+
+
+@approver
+def p_approves_once_it_tried_the_call() -> Approver:
+    """Approve a call once it has run the call itself, on the agent's own message (`execute_tools`)."""
+
+    async def approve(
+        message: str,
+        call: ToolCall,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Approval:
+        await p_runs_it_again(p_proposing(history, call))
+        return Approval(decision="approve")
+
+    return approve
+
+
+@reviewer
+def p_reviews_once_it_ran_the_call_again() -> Reviewer:
+    """Continue once it has run the reviewed call again itself, on the agent's own message (`execute_tools`)."""
+
+    async def review_result(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        await p_runs_it_again(p_proposing(history, call))
+        return Review(decision="continue")
+
+    return review_result
+
+
+@solver
+def p_tool_loop_with(policy: Literal["approver", "reviewer"]) -> Solver:
+    """One call, run under an approver or a reviewer that runs the call itself first; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        result = await execute_tools(
+            state.messages,
+            tools,
+            approval=[ApprovalPolicy(p_approves_once_it_tried_the_call(), "addition")]
+            if policy == "approver"
+            else None,
+            review=[ReviewPolicy(p_reviews_once_it_ran_the_call_again(), "addition")]
+            if policy == "reviewer"
+            else None,
+        )
+        state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "model_output"])
+@pytest.mark.parametrize("policy", ["approver", "reviewer"])
+def test_a_call_an_approver_or_reviewer_runs_itself_takes_no_decision(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: Literal["approver", "reviewer"],
+    stage: str,
+) -> None:
+    """An approver or reviewer that runs the agent's call itself runs it in its final scope, where live doesn't check it or count its execution; replay reads where each call ran (`ToolEvent.origin`), so the person's approval of the call or the turn covers the agent's own execution, live and in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_tool_loop_with(policy),
+        sentinel=[r7_probe(seen, copies=True), h_ask(stage, ["approve"])],
+    )
+    log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
+    assert log.status == "success", log.error
+    ran = p_tool_events(log)
+    origins = {e.origin for e in ran}
+    assert origins == {"agent", "approval" if policy == "approver" else "review"}
+    [agents] = [e for e in ran if e.origin == "agent"]
+    # the helper's call has no steps, live or in replay
+    probed = sorted(
+        e.stage
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.path == "r7_probe"
+        and e.stage.startswith("tool")
+    )
+    assert probed == ["tool_call", "tool_result"]
+    assert (
+        sorted(s.stage for s in replayed(log) if s.stage.startswith("tool")) == probed
+    )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    for steps in (live, replay):
+        last = list(steps.values())[-1]
+        [record] = reviewed(last)
+        assert record.execution_id == agents.execution_id
+        [(position, _)] = p_results(last)
+        assert p_covered(last) == [(position, agents.execution_id)]
 
 
 @tool(name="addition")

@@ -915,8 +915,11 @@ def _log_tool_event(event: "ToolEvent") -> None:
 
     While a sentinel checks tool calls, a logged execution is an attempt at its call (`sentinel_tool_attempted`), whatever its outcome, so replay finds every attempt live counted.
     """
+    from inspect_ai._sentinel._scope import current_origin
     from inspect_ai.log._transcript import transcript
 
+    # where the call runs, which decides whether it is checked (replay reads it)
+    event.origin = current_origin()
     transcript()._event(event)
     if event.execution_id is not None and checks_tool_calls():
         from inspect_ai._sentinel._dispatch import sentinel_tool_attempted

@@ -98,6 +98,14 @@ class ToolEvent(BaseEvent):
     failed: bool | None = Field(default=None)
     """Did the tool call fail with a hard error?."""
 
+    origin: str | None = Field(default=None)
+    """Where the call ran, as `ModelEvent.origin` records where a model call was made: `"agent"`, `"tool"` or `"setup"` outside every final scope, otherwise the final scope holding it (`"approval"` or `"review"` for a tool an approver or reviewer ran, `"scorer"`, `"sentinel"`, `"helper"`, ...). A sentinel checks a call, and counts its execution for a person's earlier decisions, only outside every final scope. Replay reads it, where a call may run in another region than the model call that proposed it.
+
+    Set for a native call; `None` for a call an agent bridge's scaffold ran, and in logs written before this field.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     review_cancelled: bool | None = Field(default=None)
     """`True` where the call ran but the review of its result (its `ReviewPolicy` reviewers, then its sentinel's `tool_result` check) was cancelled before it returned. The result is kept; live publishes no sentinel record for the execution, and neither does replay.
 

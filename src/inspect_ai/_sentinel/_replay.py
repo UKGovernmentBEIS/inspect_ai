@@ -2153,10 +2153,12 @@ class _Driver:
             )
 
     def _checks_tool_calls(self, event: ToolEvent, producer: ModelEvent | None) -> bool:
-        """Whether live checked the calls a model call produced, inferred from the region the model call was made in.
+        """Whether live checked a call, and counted its execution for a person's earlier decisions.
 
-        Live decides by the region that runs the call (`checks_tool_calls()` in `call_tool`), which the log does not record, so a call run in a region other than the one its producer was made in is replayed by its producer's. For a producer without a recorded origin, continuity may reject its model turn but cannot cancel tool checks that already ran in an agent, tool, or setup region. A call no model call produced (a pre-filled message) is taken as checked, unless it ran in the scorers' phase, whose scope is final live.
+        Live decides by the region that runs the call (`checks_tool_calls()` in `call_tool`): outside every final scope. Where the log records that region (`ToolEvent.origin`), replay reads it, so a call an approver or reviewer ran on the agent's own message is not checked, as live. Otherwise it is inferred from the region the producing model call was made in, so a call run in a region other than its producer's is replayed by its producer's. For a producer without a recorded origin, continuity may reject its model turn but cannot cancel tool checks that already ran in an agent, tool, or setup region. A call no model call produced (a pre-filled message) is taken as checked, unless it ran in the scorers' phase, whose scope is final live.
         """
+        if event.origin is not None:
+            return event.origin in _NON_FINAL
         if producer is None:
             return not self._scoring(event)
         return self._checks_calls_of(producer)
@@ -2390,7 +2392,12 @@ class _Driver:
             self._at(point, 3, partial(self.bridged_reviews.ran, event))
             return
         execution_id = event.execution_id
-        if execution_id is None or not self._log_tags_results():
+        if (
+            execution_id is None
+            or not self._log_tags_results()
+            # live counts only a call it checks (`_log_tool_event`)
+            or not self._checks_tool_calls(event, call.producer)
+        ):
             return
         reviews = self._record(call.conversation).reviews
         self._at(
