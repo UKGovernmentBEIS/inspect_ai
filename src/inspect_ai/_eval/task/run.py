@@ -57,6 +57,12 @@ from inspect_ai._sentinel._sidecar._state import (
     save_sidecar_monitor_state,
 )
 from inspect_ai._sentinel._sidecar._task import TaskFacts, init_task_sidecars
+from inspect_ai._sentinel._stats import (
+    init_unlogged_sentinel_stats,
+    record_unlogged_sentinel_stats,
+    sample_sentinel_stats,
+    unlogged_sentinel_stats,
+)
 from inspect_ai._util._async import Wake, aexit_shielded_when, raise_unwrapped
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
@@ -144,6 +150,7 @@ from inspect_ai.log._samples import (
     SampleCancelAction,
     active_sample,
 )
+from inspect_ai.log._sentinel_stats import eval_sentinel_stats
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -1132,6 +1139,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     log_images = config.log_images is not False
     log_model_api = config.log_model_api
     log_samples = config.log_samples is not False
+    if not log_samples:
+        init_unlogged_sentinel_stats()
 
     # Reserve every seed id before slicing so a dynamic sample cannot reclaim
     # an excluded id and inherit any identity or authority associated with it.
@@ -1819,6 +1828,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                             await logger.complete_sample(
                                 condense_sample(previous_sample, log_images),
                                 flush=True,
+                            )
+                        else:
+                            record_unlogged_sentinel_stats(
+                                previous_sample.id,
+                                previous_sample.epoch,
+                                previous_sample.sentinel_stats,
                             )
                         sample_scores = (
                             {
@@ -3892,6 +3907,11 @@ async def _task_run_sample_attempt(
                             results = scores_as_logged(results, eval_sample)
                         else:
                             eval_sample = make_eval_sample()
+                            record_unlogged_sentinel_stats(
+                                eval_sample.id,
+                                eval_sample.epoch,
+                                eval_sample.sentinel_stats,
+                            )
                         # a boundary in a scanner or hook below would add a
                         # record after the closing record
                         init_sample_record_writer(None)
@@ -4103,6 +4123,7 @@ def create_eval_sample(
         attachments=attachments,
         model_usage=sample_model_usage(),
         role_usage=sample_role_usage(),
+        sentinel_stats=sample_sentinel_stats(),
         model_fallbacks=sample_model_fallbacks() or None,
         turn_count=turn_count(),
         token_limit=state.token_limit,
@@ -4739,6 +4760,12 @@ async def _finish_task_log(
     prior record before its first write (see ``TaskLogger.seed_from_prior``),
     so nothing needs carrying forward here.
     """
+    # a log that holds no samples has its sentinel totals added up here, from
+    # the stats kept as each sample finished; one that holds them adds them up
+    # as it finishes
+    unlogged = unlogged_sentinel_stats()
+    if unlogged is not None:
+        stats.sentinel_stats = eval_sentinel_stats(unlogged)
     # log_samples_complete (_eval/evalset.py) prefers this count over the
     # planned total_samples. A seeded prior record counts only once the reuse
     # sweep accepts it; a seeded errored record awaiting its re-run does not
