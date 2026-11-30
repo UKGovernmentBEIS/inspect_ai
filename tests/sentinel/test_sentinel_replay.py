@@ -119,6 +119,7 @@ from inspect_ai.model._call_tools import TOOL_CALLS_FAIL_FAST, execute_tools
 from inspect_ai.model._compaction import CompactionEdit
 from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED
 from inspect_ai.model._compaction.types import CompactionStrategy
+from inspect_ai.model._message_ids import same_content
 from inspect_ai.model._providers.mockllm import MockLLM
 from inspect_ai.review import Review, Reviewer, ReviewPolicy, reviewer
 from inspect_ai.scorer import Score, Scorer, Target, scorer
@@ -148,6 +149,7 @@ from inspect_ai.util._span import (
 from .test_sentinel_bridge import (
     bridge_modify,
     bridge_reject_nth,
+    dialect_round_trip,
     openai_scaffold,
     rejecting_approver,
 )
@@ -17177,6 +17179,71 @@ def test_a_bridged_review_covers_only_the_result_the_person_judged(
     if result.text == SAFE:
         assert p_covered(last) == []
         assert p_covered(list(live.values())[-1]) == []
+
+
+@agent
+def p_reports_a_changed_result(
+    dialect: str, results: list[Any], names: list[str] | None = None
+) -> Agent:
+    """A scaffold that reports its call's result in one request, then, changed, in another, in `dialect` (`dialect_round_trip`)."""
+
+    async def execute(state: AgentState) -> AgentState:
+        bridge = AgentBridge(
+            state=state, filter=None, retry_refusals=None, compaction=None
+        )
+        await dialect_round_trip(dialect, bridge, results=results, names=names)
+        return bridge.state
+
+    return execute
+
+
+def p_tagged(internal: str) -> list[dict[str, str]]:
+    from inspect_ai.model._internal import content_internal_tag
+
+    return [{"type": "text", "text": f"x\n{content_internal_tag(internal)}"}]
+
+
+@pytest.mark.parametrize(
+    "dialect,results,names",
+    [
+        ("anthropic", [p_tagged("safe"), p_tagged("unreviewed")], None),
+        ("completions", [p_tagged("safe"), p_tagged("unreviewed")], None),
+        ("google", ["x", "x"], ["read_file", "secret"]),
+    ],
+    ids=["anthropic-internal", "completions-internal", "google-function"],
+)
+def test_a_bridged_review_covers_no_result_changed_only_where_the_model_sees_it(
+    monkeypatch: pytest.MonkeyPatch,
+    dialect: str,
+    results: list[Any],
+    names: list[str] | None,
+) -> None:
+    """A person reviews a bridged result; the scaffold then reports it again changed only in what the provider sends the model and message identity leaves out (a text part's `internal`, which Anthropic sends in its text; the function, Google's `FunctionResponse.name`). The changed result keeps the reviewed one's message and execution ids, and is not covered, live or in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        as_solver(p_reports_a_changed_result(dialect, results, names)),
+        outputs(bridge_calls_output(READ), done(), done()),
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask("tool_result", ["approve", "reject"], times=1),
+        ],
+    )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    reviewed_step, changed_step = list(replay.values())[1:3]
+    [record] = reviewed(reviewed_step)
+    [(_, judged)] = p_results(reviewed_step)
+    assert p_covered(reviewed_step) == [
+        (p_results(reviewed_step)[0][0], judged.execution_id)
+    ]
+    [(_, changed)] = p_results(changed_step)
+    # only what the model sees changed
+    assert (changed.id, changed.execution_id) == (record.result.id, record.execution_id)
+    assert same_content(changed, record.result)
+    assert p_covered(changed_step) == []
+    for step in live.values():
+        for position, _ in p_covered(step):
+            assert step.input[position].id == judged.id
 
 
 async def p_redacts_results(

@@ -43,12 +43,24 @@ def call_digest(call: ToolCall) -> str | None:
 
 
 def result_digest(result: ChatMessageTool) -> str:
-    """The digest of a result message's id and what it shows (content, call id and error), as `SentinelEvent.result_digest` records it: `sha256:<hex>`.
+    """The digest of a result message's id and what it shows (content, call id and error), and of what a provider sends the model of it (`model_visible()`), as `SentinelEvent.result_digest` records it: `sha256:<hex>`.
 
-    Two messages have the same digest where `covers()` can't tell them apart: the same id and `same_content`.
+    Two messages have the same digest where `covers()` can't tell them apart: the same id, `same_content` and the same `model_visible()`.
     """
-    encoded = json.dumps([result.id, content_sha256(result)], ensure_ascii=True)
+    encoded = json.dumps(
+        [result.id, content_sha256(result), model_visible(result)], ensure_ascii=True
+    )
     return "sha256:" + hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def model_visible(result: ChatMessageTool) -> str:
+    """A digest of a result as a provider sends it to the model, beyond what message identity (`same_content`) compares: the function it is reported under (Google's `FunctionResponse.name`) and a text part's `internal` (which Anthropic sends in its text), as an agent bridge's check cache keys a result (`_content_key`).
+
+    A result that differs only there is another result to the model, so a person's decision on one covers none of the others.
+    """
+    from inspect_ai.agent._bridge._sentinel import _content_key
+
+    return _content_key(result)
 
 
 def completes(error: ToolCallError | None) -> bool:
@@ -110,7 +122,7 @@ def result_execution(message: ChatMessage) -> str | None:
 
 
 def covers(record: ReviewedResult, message: ChatMessage) -> bool:
-    """Whether `message` is the result `record` covers: it carries the record's execution, has its result's id, and the same content (`same_content`: content, call id and error).
+    """Whether `message` is the result `record` covers: it carries the record's execution, has its result's id, the same content (`same_content`: content, call id and error) and is the same to the model (`model_visible()`: also its function and text parts' `internal`).
 
     A message this holds for is the record's result as far as the host can tell, an exact copy included. What a mark on it may claim depends on the record (see `ReviewedResult`): a decision before the call ran is about the call, not this content; one after the result is about this content as it was reported; and with `observed=False` the host never saw the tool run.
     """
@@ -120,6 +132,7 @@ def covers(record: ReviewedResult, message: ChatMessage) -> bool:
         and message.execution_id == record.execution_id
         and message.id == record.result.id
         and same_content(message, record.result)
+        and model_visible(message) == model_visible(record.result)
     )
 
 
