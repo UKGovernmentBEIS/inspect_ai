@@ -794,10 +794,9 @@ class _Driver:
         self.timeline = conversations
         self.begins: dict[str, tuple[int, SpanBeginEvent]] = {}
         self.ends: dict[str, int] = {}
-        # call id -> the indexes of the `ReviewEvent`s about calls with that
-        # id, and of the `ToolEvent`s with it, in log order
+        # execution id -> the indexes of the `ReviewEvent`s of the ordinary
+        # review of its result, in log order
         self.result_reviews: dict[str, list[int]] = {}
-        self.tool_events: dict[str, list[int]] = {}
         self.sentinel_span_of: dict[str, str | None] = {}
         # (stage, step id) -> the sentinel span of the step, for generate steps
         self.step_spans: dict[tuple[SentinelStage, str], str] = {}
@@ -815,7 +814,7 @@ class _Driver:
         self.records: dict[str, ConversationRecord] = {}
         # the bridge's human() decisions awaiting their results, and its host
         # tools' runs (`BridgedReviews`)
-        self.bridged_reviews = BridgedReviews()
+        self.bridged_reviews = BridgedReviews(follow_log=True)
         # whether the log's tool messages record their execution
         self._tags_results: bool | None = None
         self.compactions: dict[str, int] = {}
@@ -908,7 +907,8 @@ class _Driver:
             elif isinstance(event, SpanEndEvent):
                 self.ends[event.id] = index
             elif isinstance(event, ReviewEvent):
-                self.result_reviews.setdefault(event.call.id, []).append(index)
+                if event.execution_id is not None:
+                    self.result_reviews.setdefault(event.execution_id, []).append(index)
             elif isinstance(event, SentinelEvent):
                 self._sentinel_event(event)
             elif isinstance(event, ModelEvent):
@@ -973,7 +973,6 @@ class _Driver:
                 conversation = self._conversation(event)
                 self._at(index, 2, partial(self._count_compaction, conversation))
             elif isinstance(event, ToolEvent):
-                self.tool_events.setdefault(event.id, []).append(index)
                 # an imported transcript's tool steps are its messages'
                 # (_imported_tool_steps)
                 if self.imported or self._in_sentinel_span(event.span_id):
@@ -1594,10 +1593,13 @@ class _Driver:
         if not checked:
             return
         step_id = self._tool_step_id(event)
+        # the result's step, which live reaches once the result's ordinary
+        # review returns: never where that review was cancelled before it
         ran = after_span is not None or (
             (event.error is None or event.error.type not in ("parsing", "approval"))
             and not event.failed
             and not event.pending
+            and not event.review_cancelled
         )
 
         modify = self._sentinel_modify(before_span, event)
@@ -2359,6 +2361,7 @@ class _Driver:
                     event.result_digest,
                     conversation,
                     self._modify_reported(span),
+                    covered=event.covered_digest,
                 )
             else:
                 reviews.keep(
@@ -2375,7 +2378,9 @@ class _Driver:
     def _completed(self, call: _Call) -> None:
         """A native execution's attempt where its `ToolEvent` was logged, as live notes it whatever the outcome (`Reviews.attempt`), and its completion, after its `tool_result` step settled, as live publishes the results its earlier decisions cover (`Reviews.complete`); for a bridge's host tool, its run (`BridgedReviews.ran`).
 
-        Live completes an execution whose tool ran and returned without raising, whose result's error `completes()` accepts, and whose own review did not fail or get cancelled. A `ToolEvent` shows that where it is not pending and not failed, its error is accepted (a call a fail-fast turn did not run is `cancelled`, an operator's cancellation reads as a `timeout`) and its `tool_result` check span did not fail.
+        Live completes an execution whose tool ran and returned without raising, whose result's error `completes()` accepts, and whose own review did not fail or get cancelled. A `ToolEvent` shows that where it is not pending and not failed, its error is accepted (a call a fail-fast turn did not run is `cancelled`, an operator's cancellation reads as a `timeout`), its review was not cancelled (`review_cancelled`) and its `tool_result` check span did not fail.
+
+        Only a log whose results record their executions (`_log_tags_results`) records all of that; an earlier log's `ToolEvent.execution_id` has no records to complete.
         """
         event = call.event
         tool_span = call.tool_span
@@ -2385,7 +2390,7 @@ class _Driver:
             self._at(point, 3, partial(self.bridged_reviews.ran, event))
             return
         execution_id = event.execution_id
-        if execution_id is None:
+        if execution_id is None or not self._log_tags_results():
             return
         reviews = self._record(call.conversation).reviews
         self._at(
@@ -2396,6 +2401,7 @@ class _Driver:
         if (
             event.pending
             or event.failed
+            or event.review_cancelled
             or not completes(event.error)
             or call.after_span in self.failed
         ):
@@ -2404,7 +2410,7 @@ class _Driver:
         if after_span is not None and after_span in self.ends:
             # the result's check runs after its ordinary review
             position, phase = self.ends[after_span], 2
-        elif (review := self._result_review(call, point)) is not None:
+        elif (review := self._result_review(execution_id, point)) is not None:
             # with no check of the result, live completes it once its ordinary
             # review returns, as its last reviewer logs its decision
             position, phase = review, 3
@@ -2417,21 +2423,15 @@ class _Driver:
 
         self._at(position, phase, complete)
 
-    def _result_review(self, call: _Call, after: int) -> int | None:
-        """The index of the last `ReviewEvent` of the ordinary review of a native call's result, or `None` where no review policy reviewed it.
+    def _result_review(self, execution_id: str, after: int) -> int | None:
+        """The index of the last `ReviewEvent` of the ordinary review of a native execution's result, or `None` where no review policy reviewed it.
 
-        Live reviews a result once its tool's span ends (`after`), and each reviewer logs its decision as it returns, so the review's events follow that span and precede the next `ToolEvent` under the call's id.
+        Live reviews a result once its tool's span ends (`after`), and each reviewer logs its decision, with the execution (`ReviewEvent.execution_id`), as it returns.
         """
-        reviews = self.result_reviews.get(call.event.id)
-        if not reviews:
+        reviews = self.result_reviews.get(execution_id)
+        if not reviews or reviews[-1] < after:
             return None
-        tools = self.tool_events.get(call.event.id, [])
-        following = bisect_right(tools, call.index)
-        bound = tools[following] if following < len(tools) else len(self.events)
-        first, last = bisect_right(reviews, after), bisect_left(reviews, bound)
-        if first >= last:
-            return None
-        return reviews[last - 1]
+        return reviews[-1]
 
     def _place_bridged_reviews(self, index: int, event: ModelEvent) -> None:
         """Publish the bridge's held decisions whose results a bridged request carries, after its results' steps and before its `model_input` step, as live does after the request's checks (`BridgedReviews.place`)."""

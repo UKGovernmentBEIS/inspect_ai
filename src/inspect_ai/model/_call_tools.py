@@ -593,6 +593,9 @@ async def _execute_tools_impl(
                         message_id=result.messages[0].id,
                         agent_span_id=result_event.agent_span_id,
                     )
+                    # replay reads this to publish no sentinel record for the
+                    # execution, as live publishes none
+                    event.review_cancelled = True
                     transcript()._event_updated(event)
                     transcript().info(
                         f"Review of tool call '{call.function}' ({call.id}) was "
@@ -1252,6 +1255,7 @@ async def _apply_tool_review(
         output,
         tool_def.viewer if tool_def else None,
         conversation,
+        execution_id=execution_id,
     )
     if review is not None and review.decision == "terminate":
         raise TerminateSampleError("Tool result reviewer requested termination.")

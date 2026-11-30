@@ -239,15 +239,22 @@ class _HeldBridged(NamedTuple):
     judged: str | None
     """At `tool_result`, the result the person judged (`result_digest`)."""
     conversation: str
+    covered: str | None
+    """In replay, at `tool_call`, the result live published the decision as covering (`SentinelEvent.covered_digest`)."""
+    bound: Callable[[str], None] | None
+    """Live, at `tool_call`, called with the digest of the result the decision is published as covering, to record it on the decision's event."""
 
 
 class BridgedReviews:
     """A sample's `human()` decisions at an agent bridge's checks, each waiting for a request to carry the result of the execution it judged; and the host's runs of bridged tools.
 
-    A decision is published, with the conversation of the check that made it, after the checks of the first request whose input holds its result: a message carrying its execution (`ChatMessageTool.execution_id`, which the bridge sets), and for a decision after the result (`tool_result`) the result the person judged, by id and content (`result_digest`), wherever in the input and however many other results of the execution it holds. A decision before the call ran (`tool_call`) judged no result: it takes the result of a request holding exactly one message carrying the execution. Where the host ran the execution's tool (`ran`), a decision is published only if the host ran the decided call; otherwise it is published as not observed.
+    A decision is published, with the conversation of the check that made it, after the checks of the first request whose input holds its result: a message carrying its execution (`ChatMessageTool.execution_id`, which the bridge sets), and for a decision after the result (`tool_result`) the result the person judged, by id and content (`result_digest`), wherever in the input and however many other results of the execution it holds. A decision before the call ran (`tool_call`) judged no result: it takes the result of a request holding exactly one message carrying the execution, and records it on its event (`SentinelEvent.covered_digest`). Where the host ran the execution's tool (`ran`), a decision is published only if the host ran the decided call; otherwise it is published as not observed.
+
+    Live places a request's input as the bridge received it, before compaction and any request filter, which the log's `ModelEvent` records only after. So replay (`follow_log`) binds a `tool_call` decision to the result its event records, in the first request whose logged input still holds it, and never where live published it nowhere; a decision at `tool_result` it binds by the result the person judged, as live.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, follow_log: bool = False) -> None:
+        self._follow_log = follow_log
         self._held: dict[str, list[_HeldBridged]] = {}
         # by execution id, the digests of the calls the host ran under it
         self._ran: dict[str, set[str | None]] = {}
@@ -260,6 +267,9 @@ class BridgedReviews:
         judged: str | None,
         conversation: str,
         modified: bool,
+        *,
+        covered: str | None = None,
+        bound: Callable[[str], None] | None = None,
     ) -> None:
         """Hold a bridge check's published decision.
 
@@ -270,12 +280,17 @@ class BridgedReviews:
             judged: At `tool_result`, the result the check judged (`SentinelEvent.result_digest`); a decision without it is not held.
             conversation: The check's conversation.
             modified: Whether any instance reported a modify at the check. The scaffold may then have been handed another call than the one decided on, which the host can't compare for a tool the scaffold runs, so a `tool_call` decision is not held.
+            covered: In replay, the result a `tool_call` decision's event records live published it as covering (`SentinelEvent.covered_digest`).
+            bound: Live, for a `tool_call` decision, called with the digest of the result it is published as covering.
         """
         if decision.stage not in ("tool_call", "tool_result"):
             return
         if decision.stage == "tool_call" and modified:
             return
         if decision.stage == "tool_result" and judged is None:
+            return
+        if decision.stage == "tool_call" and self._follow_log and covered is None:
+            # live published it as covering no result
             return
         if execution_id is not None and digest is not None:
             self._held.setdefault(execution_id, []).append(
@@ -284,6 +299,8 @@ class BridgedReviews:
                     digest,
                     judged if decision.stage == "tool_result" else None,
                     conversation,
+                    covered if decision.stage == "tool_call" else None,
+                    bound if decision.stage == "tool_call" else None,
                 )
             )
 
@@ -313,11 +330,12 @@ class BridgedReviews:
             digests: list[str] | None = None
             waiting: list[_HeldBridged] = []
             for held in self._held.pop(execution_id):
-                if held.judged is not None:
+                wanted = held.judged if held.judged is not None else held.covered
+                if wanted is not None:
                     if digests is None:
                         digests = [result_digest(message) for message in messages]
                     result = next(
-                        (m for m, d in zip(messages, digests) if d == held.judged),
+                        (m for m, d in zip(messages, digests) if d == wanted),
                         None,
                     )
                 else:
@@ -327,6 +345,8 @@ class BridgedReviews:
                     continue
                 if ran is not None and ran != {held.digest}:
                     continue
+                if held.bound is not None:
+                    held.bound(result_digest(result))
                 reviews(held.conversation).published.append(
                     ReviewedResult(
                         held.decision,

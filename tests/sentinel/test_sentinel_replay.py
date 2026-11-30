@@ -78,6 +78,7 @@ from inspect_ai.event import (
     ApprovalEvent,
     Event,
     ModelEvent,
+    ReviewEvent,
     SentinelEvent,
     SpanBeginEvent,
     SpanEndEvent,
@@ -128,6 +129,7 @@ from inspect_ai.tool import (
     ToolCallContent,
     ToolCallError,
     ToolCallView,
+    ToolChoice,
     ToolError,
     ToolInfo,
     ToolResult,
@@ -16228,6 +16230,219 @@ def test_a_decision_covers_its_result_only_once_the_results_review_is_done(
     assert [len(reviewed(step) or []) for step in inputs] == expected
 
 
+@reviewer
+def p_escalates() -> Reviewer:
+    async def review_result(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        return Review(decision="escalate")
+
+    return review_result
+
+
+@solver
+def p_cancels_a_review_holding_the_result(escalated: bool) -> Solver:
+    """One call, whose result an ordinary review holds while the agent generates again in the same conversation, and which the agent then cancels, carrying on without the result: with `escalated`, after a first reviewer escalated to the one holding it."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        reviewing, released = anyio.Event(), anyio.Event()
+        review = [ReviewPolicy(r7_holds_result_review(reviewing, released), "addition")]
+        if escalated:
+            review.insert(0, ReviewPolicy(p_escalates(), "addition"))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(partial(execute_tools, state.messages, tools, review=review))
+            await reviewing.wait()
+            await model.generate([*state.messages, ChatMessageUser(content="still?")])
+            tg.cancel_scope.cancel()
+        state.output = await model.generate(
+            [*state.messages[:-1], ChatMessageUser(content="go on")], tools
+        )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("results", [False, True])
+@pytest.mark.parametrize("escalated", [False, True])
+def test_a_decision_covers_no_result_whose_review_was_cancelled(
+    monkeypatch: pytest.MonkeyPatch, escalated: bool, results: bool
+) -> None:
+    """Live publishes no record for an execution whose result's review was cancelled, so replay, told by `ToolEvent.review_cancelled`, publishes none either: whether or not a reviewer decided before the one cancelled, and with or without a `tool_result` check."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen, _ = p_run(
+        p_cancels_a_review_holding_the_result(escalated),
+        outputs(p_turn(p_add("c", 1, 1)), done("meanwhile"), done()),
+        [h_ask("tool_call", ["approve", "reject"])],
+        results=results,
+    )
+    [ran] = p_tool_events(log)
+    assert ran.review_cancelled is True
+    reviews = [e for e in logged_sample(log).events if isinstance(e, ReviewEvent)]
+    assert [e.execution_id for e in reviews] == [ran.execution_id] * escalated
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0, 0]
+    assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0, 0]
+
+
+@tool(name="addition", parallel=True)
+def p_parallel_addition() -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        return str(x + y)
+
+    return execute
+
+
+@solver
+def p_overlapping_reviews_of_one_call_id(turns: Literal["one", "two"]) -> Solver:
+    """Two executions of calls sharing an id, whose results ordinary reviews hold together while the agent generates again in the same conversation; then, once both reviews let them go, a last generate. The calls are siblings in one turn, or each in a turn of its own executed alongside the other."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [p_parallel_addition()]
+        turn_outputs = [await model.generate(state.messages, tools)]
+        if turns == "two":
+            turn_outputs.append(await model.generate(state.messages, tools))
+        waiting = 0
+        reviewing, released = anyio.Event(), anyio.Event()
+
+        @reviewer
+        def holds_both() -> Reviewer:
+            async def review_result(
+                message: str,
+                call: ToolCall,
+                result: ChatMessageTool,
+                output: ToolResult,
+                view: ToolCallView,
+                history: list[ChatMessage],
+            ) -> Review:
+                nonlocal waiting
+                waiting += 1
+                if waiting == 2:
+                    reviewing.set()
+                await released.wait()
+                return Review(decision="continue")
+
+            return review_result
+
+        review = [ReviewPolicy(holds_both(), "addition")]
+        executed: list[ChatMessage] = []
+
+        async def native(turn: ModelOutput) -> None:
+            result = await execute_tools(
+                [*state.messages, turn.message], tools, review=review
+            )
+            executed.extend(result.messages)
+
+        async def meanwhile() -> None:
+            await reviewing.wait()
+            await model.generate([*state.messages, ChatMessageUser(content="still?")])
+            released.set()
+
+        async with anyio.create_task_group() as tg:
+            for turn in turn_outputs:
+                tg.start_soon(native, turn)
+            tg.start_soon(meanwhile)
+        state.messages.extend([turn_outputs[0].message, *executed])
+        state.output = await model.generate(
+            [*state.messages, ChatMessageUser(content="go on")], tools
+        )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("turns", ["one", "two"])
+def test_overlapping_executions_of_one_call_id_are_covered_once_each_review_is_done(
+    monkeypatch: pytest.MonkeyPatch, turns: Literal["one", "two"]
+) -> None:
+    """Replay finds each execution's ordinary review by its execution (`ReviewEvent.execution_id`), not up to the next `ToolEvent` under the call's id, so a review still running when another execution of the id starts isn't taken as done: no result is covered while both reviews hold them, live or in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    turn_outputs = (
+        [p_turn(p_add("c", 1, 1), p_add("c", 2, 2))]
+        if turns == "one"
+        else [p_turn(p_add("c", 1, 1)), p_turn(p_add("c", 2, 2))]
+    )
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_overlapping_reviews_of_one_call_id(turns),
+        sentinel=[
+            r7_probe(seen, copies=True, results=False),
+            h_ask("tool_call", ["approve", "reject"]),
+        ],
+    )
+    log = eval(task, model=outputs(*turn_outputs, done("meanwhile"), done()))[0]
+    assert log.status == "success", log.error
+    ran = p_tool_events(log)
+    assert len({e.execution_id for e in ran}) == len(ran) == 2
+    reviews = [e for e in logged_sample(log).events if isinstance(e, ReviewEvent)]
+    assert sorted(str(e.execution_id) for e in reviews) == sorted(
+        str(e.execution_id) for e in ran
+    )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    expected = [0, 0, 2] if turns == "one" else [0, 0, 0, 2]
+    assert [len(step.reviewed_results or []) for step in live.values()] == expected
+    assert [len(step.reviewed_results or []) for step in replay.values()] == expected
+
+
+def test_a_log_from_before_tagged_results_gets_no_record_from_its_tool_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ToolEvent.execution_id` predates the records: a log from 0.3.292, whose results record no execution, replays a person's turn approval with no record, though its `ToolEvent`s name their executions."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("model_output", ["approve"])],
+    )
+    assert reviewed(p_last_input(replay))
+    sample = logged_sample(log)
+    old_events = [
+        e.model_copy(
+            update={
+                "execution_id": None,
+                "call_digest": None,
+                "result_digest": None,
+                "covered_digest": None,
+            }
+        )
+        if isinstance(e, SentinelEvent)
+        else e.model_copy(update={"input": untagged(e.input)}, deep=False)
+        if isinstance(e, ModelEvent)
+        else e.model_copy(update={"execution_id": None})
+        if isinstance(e, ReviewEvent)
+        else e
+        for e in sample.events
+    ]
+    assert any(isinstance(e, ToolEvent) and e.execution_id for e in old_events)
+    old = steps_from_events(
+        untagged(sample.messages),
+        old_events,
+        [],
+        sample_uuid=sample.uuid or "",
+        eval_info=EvalInfo.from_eval(log.eval)._replace(inspect_ai_version="0.3.292"),
+    )
+    assert p_last_input(old).human_decisions
+    assert all(
+        not s.step.reviewed_results for s in old if hasattr(s.step, "reviewed_results")
+    )
+
+
 @pytest.mark.parametrize("change", ["", "forge"])
 def test_a_review_covers_only_the_result_of_the_execution_it_was_about(
     monkeypatch: pytest.MonkeyPatch, change: str
@@ -16788,10 +17003,12 @@ def p_read_file() -> Tool:
 
 
 @agent
-def p_reports_another_result(host: bool, overlapping: bool) -> Agent:
+def p_reports_another_result(
+    host: bool, overlapping: bool, filter: Any = None
+) -> Agent:
     """A scaffold that reports its handout's result twice in one request, and another result for the same handout in a later request: after that request, or (`overlapping`) both in a request sent alongside it and in one after both.
 
-    With `host`, it first runs the call through the sandbox bridge's host tool, whose result is the one reported twice.
+    With `host`, it first runs the call through the sandbox bridge's host tool, whose result is the one reported twice. `filter` is the bridge's request filter.
     """
 
     async def execute(state: AgentState) -> AgentState:
@@ -16805,7 +17022,7 @@ def p_reports_another_result(host: bool, overlapping: bool) -> Agent:
         if host:
             bridge = SandboxAgentBridge(
                 state=state,
-                filter=None,
+                filter=filter,
                 retry_refusals=None,
                 compaction=None,
                 port=8080,
@@ -16820,7 +17037,7 @@ def p_reports_another_result(host: bool, overlapping: bool) -> Agent:
             }
         else:
             bridge = AgentBridge(
-                state=state, filter=None, retry_refusals=None, compaction=None
+                state=state, filter=filter, retry_refusals=None, compaction=None
             )
             declared = {
                 "name": "read_file",
@@ -16960,6 +17177,133 @@ def test_a_bridged_review_covers_only_the_result_the_person_judged(
     if result.text == SAFE:
         assert p_covered(last) == []
         assert p_covered(list(live.values())[-1]) == []
+
+
+async def p_redacts_results(
+    model: str,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> GenerateInput:
+    """A bridge's request filter that redacts each tool result's content, keeping the message otherwise."""
+    return GenerateInput(
+        input=[
+            m.model_copy(update={"content": "[redacted]"})
+            if isinstance(m, ChatMessageTool)
+            else m
+            for m in messages
+        ],
+        tools=tools,
+        tool_choice=tool_choice,
+        config=config,
+    )
+
+
+async def p_keeps_one_result_per_call(
+    model: str,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> GenerateInput:
+    """A bridge's request filter that keeps only the first tool result for each call id."""
+    kept: list[ChatMessage] = []
+    ids: set[str | None] = set()
+    for m in messages:
+        if isinstance(m, ChatMessageTool):
+            if m.tool_call_id in ids:
+                continue
+            ids.add(m.tool_call_id)
+        kept.append(m)
+    return GenerateInput(
+        input=kept, tools=tools, tool_choice=tool_choice, config=config
+    )
+
+
+def p_covered_digests(log: EvalLog) -> list[str | None]:
+    return [
+        e.covered_digest
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.kind == "decision"
+        and e.status == "reported"
+    ]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_approval_covers_no_result_a_request_filter_changed(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """Live binds a person's approval of a bridged call to the result as the bridge received it, before its request filter, and records that result on the decision's event (`covered_digest`); a filter that changes it leaves the logged request without it, so replay covers no message, rather than the filtered one, and the steps cover the same messages, live and in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        bridge_calls_output(READ),
+        scaffold=openai_scaffold(filter=p_redacts_results),
+        sentinel=[h_ask("tool_call", ["approve", "reject"])],
+    )
+    original = ChatMessageTool(content="file contents", tool_call_id=READ.id)
+    [covered] = p_covered_digests(log)
+    assert covered is not None
+    live = {
+        e.step_id: seen[e.explanation or ""]
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.path == "r7_probe"
+        and e.stage == "model_input"
+    }
+    replay = {s.id: s.step for s in replayed(log) if s.stage == "model_input"}
+    assert live.keys() == replay.keys()
+    last = list(live)[-1]
+    [record] = live[last].reviewed_results or []
+    assert record.result.text == original.text
+    assert result_digest(record.result) == covered
+    # the logged request holds only the redacted result
+    [(_, redacted)] = p_results(replay[last])
+    assert redacted.text == "[redacted]"
+    assert not reviewed(replay[last])
+    for key in live:
+        assert p_covered(replay[key]) == p_covered(live[key]) == []
+
+
+def test_a_bridged_approval_is_bound_where_live_bound_it_when_a_filter_drops_a_copy() -> (
+    None
+):
+    """A request carrying the handout's result twice binds a person's approval of the call to neither copy live, though the bridge's filter drops one; replay, following `covered_digest`, binds it, as live, to the later request's single result."""
+    panel = Panel("approve", "fine")
+    seen: dict[str, Step] = {}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        panel.install(monkeypatch)
+        log = run_logged(
+            as_solver(
+                p_reports_another_result(
+                    False, False, filter=p_keeps_one_result_per_call
+                )
+            ),
+            outputs(bridge_calls_output(READ), done(), done(), done()),
+            sentinel=[
+                r7_probe(seen, copies=True),
+                h_ask("tool_call", ["approve", "reject"], times=1),
+            ],
+        )
+    [covered] = p_covered_digests(log)
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    records = [
+        (key, record)
+        for key, step in replay.items()
+        for record in step.reviewed_results or []
+    ]
+    assert records
+    for _, record in records:
+        assert record.result.text == UNREVIEWED
+        assert result_digest(record.result) == covered
+    # the request the filter left one copy in covers nothing
+    first = list(replay)[1]
+    [(_, kept)] = p_results(replay[first])
+    assert kept.text == SAFE
+    assert replay[first].reviewed_results == []
 
 
 def p_decision(stage: str) -> "HumanDecision":

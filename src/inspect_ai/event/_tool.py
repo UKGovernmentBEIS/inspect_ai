@@ -98,6 +98,14 @@ class ToolEvent(BaseEvent):
     failed: bool | None = Field(default=None)
     """Did the tool call fail with a hard error?."""
 
+    review_cancelled: bool | None = Field(default=None)
+    """`True` where the call ran but the review of its result (its `ReviewPolicy` reviewers, then its sentinel's `tool_result` check) was cancelled before it returned. The result is kept; live publishes no sentinel record for the execution, and neither does replay.
+
+    `None` otherwise, and in logs written before this field.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     message_id: str | None = Field(default=None)
     """Id of ChatMessageTool associated with this event.
 

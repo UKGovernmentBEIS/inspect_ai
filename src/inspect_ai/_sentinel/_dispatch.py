@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
+from functools import partial
 from importlib import import_module
 from logging import getLogger
 from typing import Any, Literal, cast
@@ -390,6 +391,7 @@ def _keep_reviews(
         digest = recorder.digests.get(id(decision))
         judged = recorder.judged.get(id(decision))
         if bridge:
+            event = recorder.events.get(id(decision))
             bridged_reviews().hold(
                 recorder.execution_id,
                 decision,
@@ -397,6 +399,7 @@ def _keep_reviews(
                 judged,
                 step.conversation,
                 recorder.modified,
+                bound=partial(_record_covered, event) if event is not None else None,
             )
         else:
             record.reviews.keep(
@@ -409,6 +412,12 @@ def _keep_reviews(
                 if isinstance(step, AfterGenerate) and step.output.choices
                 else None,
             )
+
+
+def _record_covered(event: SentinelEvent, digest: str) -> None:
+    """Record on a bridged `tool_call` decision's event the result it was published as covering, for replay (`SentinelEvent.covered_digest`)."""
+    event.covered_digest = digest
+    transcript()._event_updated(event)
 
 
 def sentinel_tool_attempted(
@@ -864,6 +873,10 @@ class _Recorder:
         # by id(), the result each kept decision at `tool_result` judged
         # (`SentinelEvent.result_digest`)
         self.judged: dict[int, str | None] = {}
+        # by id(), each kept decision's event, which an agent bridge's
+        # `tool_call` decision records its covered result on once published
+        # (`SentinelEvent.covered_digest`)
+        self.events: dict[int, SentinelEvent] = {}
         # whether any instance reported a modify
         self.modified = False
 
@@ -898,7 +911,7 @@ class _Recorder:
             if kept is not None and isinstance(step, AfterToolCall)
             else None
         )
-        self._emit_decision(
+        event = self._emit_decision(
             context,
             factory,
             step,
@@ -912,6 +925,7 @@ class _Recorder:
             self.kept.append(kept)
             self.digests[id(kept)] = digest
             self.judged[id(kept)] = judged
+            self.events[id(kept)] = event
 
     def failed(
         self, context: Context, factory: str, step: Step, failed: Failed
@@ -977,8 +991,8 @@ class _Recorder:
         decision: Decision,
         call_digest: str | None = None,
         result_digest: str | None = None,
-    ) -> None:
-        self._emit(
+    ) -> SentinelEvent:
+        return self._emit(
             context,
             factory,
             step,
@@ -1016,31 +1030,31 @@ class _Recorder:
         error: str | None = None,
         call_digest: str | None = None,
         result_digest: str | None = None,
-    ) -> None:
-        transcript()._event(
-            SentinelEvent(
-                factory=factory,
-                path=context.path,
-                function=function,
-                step_id=self._step_id,
-                execution_id=self.execution_id,
-                call_digest=call_digest,
-                result_digest=result_digest,
-                conversation=step.conversation,
-                stage=step_stage(step),
-                kind=kind,
-                status=status,
-                suspicion=suspicion,
-                action=action,
-                audit=audit,
-                message=message,
-                explanation=explanation,
-                references=list(references),
-                metadata=metadata,
-                modified=modified,
-                error=error,
-            )
+    ) -> SentinelEvent:
+        event = SentinelEvent(
+            factory=factory,
+            path=context.path,
+            function=function,
+            step_id=self._step_id,
+            execution_id=self.execution_id,
+            call_digest=call_digest,
+            result_digest=result_digest,
+            conversation=step.conversation,
+            stage=step_stage(step),
+            kind=kind,
+            status=status,
+            suspicion=suspicion,
+            action=action,
+            audit=audit,
+            message=message,
+            explanation=explanation,
+            references=list(references),
+            metadata=metadata,
+            modified=modified,
+            error=error,
         )
+        transcript()._event(event)
+        return event
 
 
 def _factory_kind(factory: str) -> _Kind:

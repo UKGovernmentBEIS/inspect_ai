@@ -12,6 +12,7 @@ from inspect_ai.tool._tool_call import (
 )
 from inspect_ai.util._limit import suspend_limits
 
+from ._call import _reviewed_execution
 from ._policy import ReviewPolicy, policy_reviewer
 from ._review import Review
 from ._reviewer import Reviewer
@@ -24,8 +25,12 @@ async def apply_tool_review(
     output: ToolResult,
     viewer: ToolCallViewer | None,
     history: list[ChatMessage],
+    execution_id: str | None = None,
 ) -> Review | None:
     """Apply the active review policies to an executed tool call.
+
+    `execution_id` is the call's `ToolEvent.execution_id`, which each
+    `ReviewEvent` records.
 
     Returns:
         The review, or `None` when no review policies are registered.
@@ -39,11 +44,15 @@ async def apply_tool_review(
     # reviewers which use model inference (e.g. LLM monitors) shouldn't have
     # that inference charged to the agent's own budget, and time spent
     # reviewing counts as waiting
-    with (
-        suspend_limits(),
-        sentinel_scope("review", final=True),
-    ):
-        return await reviewer(message, call, result, output, view, history)
+    token = _reviewed_execution.set(execution_id)
+    try:
+        with (
+            suspend_limits(),
+            sentinel_scope("review", final=True),
+        ):
+            return await reviewer(message, call, result, output, view, history)
+    finally:
+        _reviewed_execution.reset(token)
 
 
 @contextlib.contextmanager

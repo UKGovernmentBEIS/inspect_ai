@@ -1,3 +1,5 @@
+from contextvars import ContextVar
+
 from inspect_ai._util.registry import registry_log_name
 from inspect_ai.event._review import ReviewEvent
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageTool
@@ -37,6 +39,14 @@ def record_review(
             reviewer=reviewer_name,
             decision=review.decision,
             explanation=review.explanation,
+            execution_id=_reviewed_execution.get(),
             metadata=review.metadata,
         )
     )
+
+
+# the execution whose result is being reviewed (`ReviewEvent.execution_id`),
+# set by `apply_tool_review()` around its reviewers
+_reviewed_execution: ContextVar[str | None] = ContextVar(
+    "_reviewed_execution", default=None
+)

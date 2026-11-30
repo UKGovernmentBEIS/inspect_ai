@@ -26,3 +26,11 @@ class ReviewEvent(BaseEvent):
 
     explanation: str | None = Field(default=None)
     """Explanation for decision."""
+
+    execution_id: str | None = Field(default=None)
+    """The execution whose result was reviewed: the `execution_id` of the call's `ToolEvent`. Replay finds an execution's review by it.
+
+    `None` in logs written before this field.
+
+    Experimental: not yet a stable API; may change without notice.
+    """

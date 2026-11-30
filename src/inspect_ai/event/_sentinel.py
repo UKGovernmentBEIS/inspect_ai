@@ -175,6 +175,14 @@ class SentinelEvent(BaseEvent):
     Experimental: not yet a stable API; may change without notice.
     """
 
+    covered_digest: str | None = Field(default=None)
+    """For a person's decision through `human()` at an agent bridge's `tool_call` check, the result it was published as covering, in `result_digest`'s form: the result message of its execution that a later request carried, as the bridge received it, before compaction and any request filter. Set when the decision is published, so `None` where it never was. Replay binds the decision to the message with this digest, and to none where the logged request no longer holds it.
+
+    `None` on every other event, and in logs written before this field.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     conversation: str
     """The agent conversation this step belongs to."""
 
@@ -338,5 +346,13 @@ class SentinelEvent(BaseEvent):
         ):
             raise ValueError(
                 "result_digest is set only on a reported decision at tool_result."
+            )
+        if self.covered_digest is not None and not (
+            self.kind == "decision"
+            and self.status == "reported"
+            and self.stage == "tool_call"
+        ):
+            raise ValueError(
+                "covered_digest is set only on a reported decision at tool_call."
             )
         return self
