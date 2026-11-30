@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from functools import reduce
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -17,12 +18,21 @@ from inspect_ai._eval.task.results import (
 )
 from inspect_ai._util.registry import registry_info
 from inspect_ai.dataset import Sample
-from inspect_ai.log import ProvenanceData, edit_score
+from inspect_ai.log import (
+    ProvenanceData,
+    edit_score,
+    read_eval_log,
+    recompute_metrics,
+    write_eval_log,
+)
 from inspect_ai.scorer import (
     SampleScore,
     Score,
     ScoreEdit,
+    Scorer,
     ScoreReducer,
+    ScoreReducers,
+    Target,
     Value,
     ValueToFloat,
     accuracy,
@@ -37,11 +47,13 @@ from inspect_ai.scorer import (
     median_score,
     mode_score,
     score_reducer,
+    scorer,
     value_to_float,
 )
 from inspect_ai.scorer._reducer import create_reducers
 from inspect_ai.scorer._reducer.reducer import pass_at, pass_k
 from inspect_ai.scorer._reducer.registry import reducer_log_name
+from inspect_ai.solver import TaskState
 
 avg_reducer = mean_score()
 median_reducer = median_score()
@@ -962,7 +974,10 @@ def test_score_reducer():
     assert log.eval.config.epochs_reducer == ["max"]
 
     log = score(
-        eval_with_reducer(), match(), epochs_reducer=[mode_score(), mean_score()]
+        eval_with_reducer(),
+        match(),
+        epochs_reducer=[mode_score(), mean_score()],
+        action="overwrite",
     )
     assert log.eval.config.epochs_reducer == ["mode", "mean"]
 
@@ -970,6 +985,95 @@ def test_score_reducer():
 def test_score_no_reducer():
     log = score(eval_no_reducer(), match())
     assert log.eval.config.epochs_reducer == []
+
+
+@pytest.mark.parametrize(
+    ("recorded", "requested", "reason"),
+    [
+        ("mean", "max", "names"),
+        (None, "max", "names"),
+        ([], "mean", "disabled"),
+        ("at_least_2", at_least(3), "names"),
+        (["mean", "max"], ["max", "mean"], "names"),
+        (None, mean_score(value_to_float(correct="I")), "parameters"),
+        ("mean", mean_score(value_to_float(correct="I")), "parameters"),
+        (None, mean_score(value_to_float()), "parameters"),
+        ("at_least_3", at_least(3, value=0.5), "parameters"),
+    ],
+)
+def test_score_append_rejects_different_reducer_before_scoring(
+    recorded: str | list[str] | None, requested: ScoreReducers, reason: str
+) -> None:
+    task = Task(dataset=[Sample(input="hi", target="hello")], scorer=match())
+    log = eval(task, model="mockllm/model", epochs=Epochs(3, recorded))[0]
+    original_header = log.eval.config.epochs_reducer
+    calls: list[int] = []
+
+    @scorer(metrics=[accuracy()])
+    def counting_scorer() -> Scorer:
+        async def assess(state: TaskState, target: Target) -> Score:
+            calls.append(state.epoch)
+            return Score(value=1)
+
+        return assess
+
+    with pytest.raises(ValueError, match=reason):
+        score(log, counting_scorer(), epochs_reducer=requested, copy=False)
+
+    assert calls == []
+    assert log.eval.config.epochs_reducer == original_header
+
+
+@pytest.mark.parametrize(
+    ("recorded", "requested", "expected_accuracy"),
+    [
+        (None, "mean", 1 / 3),
+        (["mean"], mean_score(), 1 / 3),
+        (["at_least_2"], at_least(2), 0),
+        (["mean", "max"], [mean_score(), max_score()], 1 / 3),
+    ],
+)
+def test_score_append_matching_reducers_survive_recompute(
+    recorded: list[str] | None,
+    requested: ScoreReducers,
+    expected_accuracy: float,
+    tmp_path: Path,
+) -> None:
+    @scorer(metrics=[accuracy()])
+    def first_epoch_correct() -> Scorer:
+        async def assess(state: TaskState, target: Target) -> Score:
+            return Score(value="C" if state.epoch == 1 else "I")
+
+        return assess
+
+    task = Task(
+        dataset=[Sample(input="hi", target="hello")], scorer=first_epoch_correct()
+    )
+    log = eval(task, model="mockllm/model", epochs=Epochs(3, recorded))[0]
+    log = score(log, match(), epochs_reducer=requested)
+    path = tmp_path / "appended.eval"
+    write_eval_log(log, path)
+    log = read_eval_log(path)
+
+    assert log.eval.config.epochs_reducer == recorded
+    assert log.results is not None
+    scores = log.results.scores
+    expected_labels = recorded if recorded is not None else [None]
+    assert [row.reducer for row in scores] == expected_labels * 2
+    assert scores[0].metrics["accuracy"].value == pytest.approx(expected_accuracy)
+    reductions = log.reductions
+    recompute_metrics(log)
+    assert log.results.scores == scores
+    assert log.reductions == reductions
+
+
+def test_first_score_can_choose_reducer() -> None:
+    task = Task(dataset=[Sample(input="hi", target="hello")])
+    log = eval(task, model="mockllm/model", epochs=2)[0]
+    log = score(log, match(), epochs_reducer="max")
+    assert log.eval.config.epochs_reducer == ["max"]
+    assert log.results is not None
+    assert log.results.scores[0].reducer == "max"
 
 
 def test_main_reducer():

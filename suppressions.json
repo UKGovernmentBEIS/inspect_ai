@@ -1098,10 +1098,6 @@
     }
   },
   "tests/_eval/task/test_logger_flush.py": {
-    "type: ignore[arg-type]": {
-      "count": 1,
-      "undescribed": 1
-    },
     "type: ignore[assignment]": {
       "count": 8,
       "undescribed": 8
