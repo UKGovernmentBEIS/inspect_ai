@@ -3136,6 +3136,26 @@ def test_a_modified_call_on_a_non_modify_decision_is_not_dropped(
         )
 
 
+def tool_call_step() -> BeforeToolCall:
+    return BeforeToolCall(
+        conversation="c",
+        message="",
+        message_id="m1",
+        call=addition_call(),
+        view=ToolCallView(),
+        input=[],
+        agent_messages=[],
+    )
+
+
+def _working_times() -> dict[str, float | None]:
+    return {
+        e.path: e.working_time
+        for e in transcript().events
+        if isinstance(e, SentinelEvent)
+    }
+
+
 def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3146,15 +3166,7 @@ def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
     init_transcript(Transcript())
     clock = [0.0]
     monkeypatch.setattr(_dispatch, "sample_clock", lambda: clock[0])
-    step = BeforeToolCall(
-        conversation="c",
-        message="",
-        message_id="m1",
-        call=addition_call(),
-        view=ToolCallView(),
-        input=[],
-        agent_messages=[],
-    )
+    step = tool_call_step()
     recorder = _dispatch._Recorder("s")
     top = _dispatch._host_context(recorder).context
 
@@ -3182,11 +3194,35 @@ def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
     human_task.run(ends, "h", "decide", Decision.proceed())
     ends("", "run", Decision.proceed())
 
-    assert {
-        e.path: e.working_time
-        for e in transcript().events
-        if isinstance(e, SentinelEvent)
-    } == {"m": 4.0, "h": 2.0, "": 2.0}
+    assert _working_times() == {"m": 4.0, "h": 2.0, "": 2.0}
+
+
+def test_an_instance_run_again_on_a_step_is_timed_over_its_latest_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai._sentinel import _dispatch
+
+    init_transcript(Transcript())
+    clock = [0.0]
+    monkeypatch.setattr(_dispatch, "sample_clock", lambda: clock[0])
+    step = tool_call_step()
+    recorder = _dispatch._Recorder("s")
+    group = replace(_dispatch._host_context(recorder).context, path="g")
+
+    def runs(function: str, start: float, end: float) -> None:
+        clock[0] = start
+        recorder.began(group, "g", step, function)
+        clock[0] = end
+        recorder.ended(group, "g", step, function)
+
+    # a protocol runs a group of two functions, then runs it again, and the
+    # second time a final decision passes it by before its second function
+    runs("a", 0.0, 1.0)
+    runs("b", 1.0, 2.0)
+    runs("a", 10.0, 11.0)
+    recorder.bypassed(group, "g", step, "g")
+
+    assert _working_times() == {"g": 1.0}
 
 
 def test_bypassed_and_superseded_layers_are_recorded() -> None:

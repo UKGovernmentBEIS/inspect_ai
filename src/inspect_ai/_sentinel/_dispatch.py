@@ -752,7 +752,9 @@ class _Wait(NamedTuple):
 class _FunctionRun:
     """One monitor or protocol function's run on a step."""
 
-    def __init__(self) -> None:
+    def __init__(self, invocation: int) -> None:
+        # which of its instance's invocations on the step it belongs to
+        self.invocation = invocation
         self.started = _started_now()
         self.ended: _Ended | None = None
         # the waits for a person of the questions it, or a function it ran, asked
@@ -854,6 +856,8 @@ class _Recorder:
         # when the step's judging started, and each function's run on it
         self._step_started = _started_now()
         self._runs: dict[_Function, _FunctionRun] = {}
+        # how many times over an instance has been invoked again on the step
+        self._invocations: dict[str, int] = {}
         # every wait for a person on the step
         self._waits: list[_Wait] = []
 
@@ -861,7 +865,10 @@ class _Recorder:
         # called, with `ended`, by an inspect_sentinel that says when each
         # function runs; without them a report's event records no times of its own
         at = (context.path, function)
-        self._runs[at] = _FunctionRun()
+        if at in self._runs:
+            # a protocol is running the instance again on the step
+            self._invocations[context.path] = self._invocation(context.path) + 1
+        self._runs[at] = _FunctionRun(self._invocation(context.path))
         _running.set((*_running.get(), at))
 
     def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
@@ -917,8 +924,16 @@ class _Recorder:
         if function is not None:
             run = self._runs.get((path, function))
             return [run] if run is not None else []
-        # a cancelled or bypassed instance: from when its first function started
-        return [run for (at, _), run in self._runs.items() if at == path]
+        # a cancelled or bypassed instance: from when its first function
+        # started, in its latest invocation on the step
+        return [
+            run
+            for (at, _), run in self._runs.items()
+            if at == path and run.invocation == self._invocation(path)
+        ]
+
+    def _invocation(self, path: str) -> int:
+        return self._invocations.get(path, 0)
 
     def record(
         self, context: Context, factory: str, step: Step, reported: Reported[Report]
