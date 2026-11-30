@@ -149,7 +149,7 @@ Where each provider receives such errors:
 | OpenAI-compatible (`openai_compatible.py` and its subclasses) | `BadRequestError`, `UnprocessableEntityError`, `PermissionDeniedError`, a 413 `APIStatusError`, converted by `handle_bad_request()` | A plain `APIError`, converted by `handle_stream_error()` |
 | OpenAI Responses (`generate_responses()` in `openai_responses.py`, used by OpenAI and OpenAI-compatible providers) | `BadRequestError` to `handle_bad_request()`; every other `APIStatusError` (a 403, for example) to `handle_stream_error()` | A stream `error` event (`OpenAIResponseError`), and a *terminal* response whose `error` is set (streamed `response.failed`, non-streamed, background or batch), both to `handle_stream_error()` |
 | LiteLLM proxy (`litellm_proxy.py`) | `handle_bad_request()` (context window and policy markers); `handle_stream_error()` for a 403 on the Responses path (an xAI refusal) | `handle_stream_error()` for a stream-body `APIError` or `OpenAIResponseError` |
-| Anthropic (`anthropic.py`) | `BadRequestError` and a 413, to `handle_bad_request()` | The Anthropic SDK raises a stream `error` event as an `APIStatusError` with the stream's status 200; `_normalize_stream_error()` gives it the status its type implies, and `handle_bad_request()` converts "content filtering" and prompt-length errors |
+| Anthropic (`anthropic.py`) | `AnthropicAPI.generate()` converts in three places: a `BadRequestError` goes to `handle_bad_request()`; a 413 `APIStatusError` is built directly into a `model_length` output with `ModelOutput.from_content()`; any other `APIStatusError` goes to `handle_bad_request()` | The Anthropic SDK raises a stream `error` event as an `APIStatusError` with the stream's status 200; `_normalize_stream_error()` gives it the status its type implies, after which it takes the same three places (a `request_too_large` event becomes the 413 output, others reach `handle_bad_request()` through the last), and `handle_bad_request()` converts "content filtering" and prompt-length errors |
 | Google (`google.py`) | `ClientError` from the request, to `handle_client_error()` (context overflow) | A `ClientError` raised while reading a stream takes the same branch |
 | Groq (`groq.py`) | `APIStatusError` 400, to `handle_bad_request()` | A plain `APIError` mid-stream; context overflow is converted by the same `handle_bad_request()` |
 | Grok (`grok.py`) | gRPC `PERMISSION_DENIED` (safety check) and `INVALID_ARGUMENT` (prompt length) | The same gRPC errors raised while iterating `chat.stream()` |
@@ -176,7 +176,11 @@ Usage reported before an error is dropped:
   output the chain's sum, both for a successful chain and for an error
   converted in any of `generate()`'s three conversion branches, so a
   converted error after a `pause_turn` continuation carries the earlier
-  requests' usage.
+  requests' usage. `report()` replaces `output.usage` with that sum, and
+  `_ContinuationChain.add()` runs only for requests that returned a
+  message, so the failing request's own usage never enters it: a converted
+  error ends with the earlier requests' sum, `None` for a single-request
+  call.
 - **Google.** `_ContinuationChain.add()` sums each response's usage,
   including streamed legs cut off at a checkpoint, which the SDK's stream
   continuation resumes (`_StreamedLeg`; `_cut_off_usage()` gives `None`
@@ -351,13 +355,16 @@ and nothing of the call is charged, including the requests that were
 metered before it, as for any failed attempt.
 
 - **Anthropic.** Each request of the head-and-continuation chain is checked
-  as it is added. A converted error is checked as its own request before
-  `chain.report()` gives it the chain's total: a rejection passes and
-  carries the earlier requests' usage; a stream error reports the usage a
-  successful stream would report from the events received so far (rule 5)
-  and is checked with it. So a streamed
-  "content filtering" block is charged the usage Anthropic reported for
-  it.
+  as it is added. A converted error, from any of `generate()`'s three
+  conversion sites, is checked as its own request, with its own usage,
+  before `chain.report()` runs. `chain.report()` then adds the converted
+  request's usage to the chain's total instead of replacing it, so the
+  output carries the converted request's usage plus every earlier
+  request's (rule 5): a rejection passes and carries the earlier requests'
+  usage; a stream error carries the usage a successful stream would report
+  from the events received so far, plus the earlier requests'. So a
+  streamed "content filtering" block is charged the usage Anthropic
+  reported for it.
 - **Google.** Each leg that completes is checked as it is added. A leg cut
   off mid-stream that the SDK resumes from a checkpoint is a failed request
   (rule 4): its usage is added when it reported some (`_cut_off_usage()`),
@@ -492,13 +499,15 @@ most one native call each time compaction triggers.
   non-streamed "content filtering" 400 is a rejection. A streamed one,
   which Anthropic sends whenever thinking is on or `max_tokens` is large,
   arrives after `message_start` and carries the latest usage the stream
-  accumulated (rule 5), so it is metered and does not fail the call.
+  accumulated, which `chain.report()` adds to the earlier requests' usage
+  (rule 5), so it is metered and does not fail the call.
 - **Groq's mid-stream context overflow** arrives before any output and is
   a rejection, so ReAct's overflow recovery works for streamed Groq calls.
 - **Converted errors after earlier requests** (Anthropic's
   `chain.report()`, Google's converted-error branch) follow "Requests
   summed into one call": the converted request is checked on its own, then
-  carries every completed request's usage.
+  carries every completed request's usage, and on Anthropic its own usage
+  as well.
 - **The LiteLLM proxy.** Its malformed-function-call loop checks each
   attempt and the final output before summing. Both converter entries
   apply the one test: a 403 xAI refusal that `handle_stream_error()`
@@ -696,8 +705,13 @@ a cost limit can already change at those heads.
    delivered output or usage before the error, and terminal response usage
    on the converted output.
 3. **Anthropic.** `src/inspect_ai/model/_providers/anthropic.py`: the
-   rejection label, and on converted stream errors the usage a successful
-   stream would report from the events received so far.
+   rejection label at all three conversion sites in `AnthropicAPI.generate()`
+   (a `BadRequestError` to `handle_bad_request()`, the 413 output built with
+   `ModelOutput.from_content()`, and any other `APIStatusError`, normalized
+   stream errors included, to `handle_bad_request()`); on converted stream
+   errors the usage a successful stream would report from the events
+   received so far; and `chain.report()` adding the converted request's
+   usage to the chain's total instead of replacing it.
 4. **Google.** `src/inspect_ai/model/_providers/google.py`: the
    converted-error branch uses the chain's total, and the rejection label
    on converted `ClientError`s.
@@ -709,9 +723,10 @@ a cost limit can already change at those heads.
 6. **Enforcement.** `src/inspect_ai/model/_model.py`: the check in
    `Model._generate()` (provider outputs only; sidecar-produced outputs and
    cache hits exempt) and in `Model.compact()`. The per-request checks in
-   `anthropic.py` (each request of `_ContinuationChain` and the converted
-   request before `chain.report()`), `google.py` (each completed leg, not
-   resumed cut-off legs) and `litellm_proxy.py` (each attempt of the
+   `anthropic.py` (each request of `_ContinuationChain`, and the converted
+   request from any of the three conversion sites, on its own usage, before
+   `chain.report()` adds that usage to the chain's total), `google.py`
+   (each completed leg, not resumed cut-off legs) and `litellm_proxy.py` (each attempt of the
    malformed-function-call loop and the final output). `docs/setting-limits.qmd`
    and `docs/_cost_limits.md`: a cost limit requires reported usage, which
    responses are exempt, how to turn off streaming for providers whose
