@@ -866,6 +866,9 @@ class _Recorder:
         # each path's latest invocation, for a record whose context isn't its
         # invocation's own
         self._latest: dict[str, _Invocation] = {}
+        # the runs each report was recorded from, by the report's `id`, with
+        # the report held so that its `id` isn't given to another
+        self._recorded: dict[int, tuple[Reported[Report], list[_FunctionRun]]] = {}
         # every wait for a person on the step
         self._waits: list[_Wait] = []
 
@@ -973,6 +976,10 @@ class _Recorder:
                 reported.function,
                 report,
             )
+        self._recorded[id(reported)] = (
+            reported,
+            self._runs_of(context, reported.function),
+        )
         kept = kept_human_decision(factory, step, self._step_id, reported)
         if kept is not None:
             self.kept.append(kept)
@@ -1026,6 +1033,9 @@ class _Recorder:
         step: Step,
         reported: Reported[Decision],
     ) -> None:
+        # a decision superseded after it was recorded comes as the same
+        # report, and not always with its invocation's context
+        recorded = self._recorded.get(id(reported))
         self._emit_decision(
             context,
             factory,
@@ -1033,6 +1043,7 @@ class _Recorder:
             "superseded",
             reported.function,
             reported.report,
+            recorded[1] if recorded is not None and recorded[0] is reported else None,
         )
         self.kept = [k for k in self.kept if not supersedes(context.path, reported, k)]
 
@@ -1044,6 +1055,7 @@ class _Recorder:
         status: SentinelStatus,
         function: str,
         decision: Decision,
+        runs: "Sequence[_FunctionRun] | None" = None,
     ) -> None:
         self._emit(
             context,
@@ -1052,6 +1064,7 @@ class _Recorder:
             "decision",
             status,
             function=function,
+            runs=runs,
             action=decision.action,
             audit=decision.audit,
             message=decision.message,
@@ -1079,7 +1092,10 @@ class _Recorder:
         metadata: dict[str, Any] | None = None,
         modified: ToolCall | None = None,
         error: str | None = None,
+        runs: "Sequence[_FunctionRun] | None" = None,
     ) -> None:
+        if runs is None:
+            runs = self._runs_of(context, function)
         transcript()._event(
             SentinelEvent(
                 factory=factory,
@@ -1100,7 +1116,7 @@ class _Recorder:
                 metadata=metadata,
                 modified=modified,
                 error=error,
-                **self._timing(self._runs_of(context, function)),
+                **self._timing(runs),
             )
         )
 

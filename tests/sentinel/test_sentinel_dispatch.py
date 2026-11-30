@@ -3197,7 +3197,9 @@ def test_a_wait_for_a_person_comes_off_the_asker_and_its_protocols_only(
     assert _working_times() == {"m": 4.0, "h": 2.0, "": 2.0}
 
 
-@pytest.mark.parametrize("first_ends_with", ["report", "final", "cancelled"])
+@pytest.mark.parametrize(
+    "first_ends_with", ["report", "final", "bypassed", "cancelled", "superseded"]
+)
 def test_a_function_run_twice_at_once_on_a_step_has_each_run_s_own_times(
     monkeypatch: pytest.MonkeyPatch, first_ends_with: str
 ) -> None:
@@ -3220,13 +3222,11 @@ def test_a_function_run_twice_at_once_on_a_step_has_each_run_s_own_times(
         clock[0] = at
         recorder.ended(context, "c", step, "decide")
 
+    def reported(action: Decision) -> Reported[Decision]:
+        return Reported(name="c", path="c", function="decide", report=action)
+
     def reports(context: Context, action: Decision) -> None:
-        recorder.record(
-            context,
-            "c",
-            step,
-            Reported(name="c", path="c", function="decide", report=action),
-        )
+        recorder.record(context, "c", step, reported(action))
 
     # as a protocol that runs one child twice at once, each in a task of its
     # own and, as inspect_sentinel gives each invocation, with a context of
@@ -3238,18 +3238,29 @@ def test_a_function_run_twice_at_once_on_a_step_has_each_run_s_own_times(
     second_task.run(ends, second, 2.0)
     second_task.run(reports, second, Decision.proceed())
     first_task.run(ends, first, 5.0)
+    first_s = [5.0]
     if first_ends_with == "report":
         first_task.run(reports, first, Decision.reject("no"))
     elif first_ends_with == "final":
         # a decide_final() is recorded later, by the task that runs the root
         clock[0] = 6.0
         reports(first, Decision.reject("no"))
-    else:
+    elif first_ends_with == "bypassed":
         first_task.run(recorder.bypassed, first, "c", step, "c")
+    elif first_ends_with == "cancelled":
+        first_task.run(recorder.cancelled, first, "c", step, "c")
+    else:
+        # a terminate that a sibling's decide_final() then supersedes is
+        # recorded again, as the same report, with a context built anew
+        ended = reported(Decision.terminate("stop"))
+        first_task.run(recorder.record, first, "c", step, ended)
+        clock[0] = 6.0
+        recorder.superseded(replace(top, path="c"), "c", step, ended)
+        first_s = [5.0, 5.0]
 
     assert [
         e.working_time for e in transcript().events if isinstance(e, SentinelEvent)
-    ] == [1.0, 5.0]
+    ] == [1.0, *first_s]
 
 
 def test_an_instance_run_again_on_a_step_is_timed_over_its_latest_invocation(
