@@ -218,6 +218,16 @@
             ],
             "title": "Explanation"
           },
+          "human": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalHuman"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "title": "Message",
             "type": "string"
@@ -306,6 +316,42 @@
           "decision"
         ],
         "title": "ApprovalEvent",
+        "type": "object"
+      },
+      "ApprovalHuman": {
+        "description": "How a person answered an approval through Inspect's built-in human approver.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "answered": {
+            "title": "Answered",
+            "type": "string"
+          },
+          "asked": {
+            "title": "Asked",
+            "type": "string"
+          },
+          "surface": {
+            "anyOf": [
+              {
+                "enum": [
+                  "acp",
+                  "panel",
+                  "console"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Surface"
+          }
+        },
+        "required": [
+          "surface",
+          "asked",
+          "answered"
+        ],
+        "title": "ApprovalHuman",
         "type": "object"
       },
       "ApprovalPolicyConfig": {

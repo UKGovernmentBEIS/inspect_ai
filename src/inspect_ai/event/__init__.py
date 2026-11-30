@@ -1,7 +1,7 @@
 from inspect_ai._util.deprecation import relocated_module_attribute
 
 from ._anchor import AnchorEvent
-from ._approval import ApprovalEvent
+from ._approval import ApprovalEvent, ApprovalHuman
 from ._branch import BranchEvent
 from ._communication import (
     CommunicationDelivery,
@@ -65,6 +65,7 @@ from ._tree import (
 __all__ = [
     "Event",
     "ApprovalEvent",
+    "ApprovalHuman",
     "ReviewEvent",
     "SentinelEvent",
     "SentinelAction",

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from logging import getLogger
 
 from inspect_ai.model._chat_message import ChatMessage
@@ -7,6 +8,7 @@ from inspect_ai.util._notify import notify
 from .._approval import Approval, ApprovalDecision
 from .._approver import Approver
 from .._registry import approver
+from ._answers import note_human_answer
 from .console import console_approval
 from .panel import panel_approval
 
@@ -67,6 +69,14 @@ def human_approver(
         # approval is actually requested
         from .acp import request_human_approval_via_acp
 
+        asked = datetime.now(timezone.utc)
+
+        def answered(surface: str, approval: Approval) -> Approval:
+            # the record that a person gave this answer, which the approval's
+            # event carries only if it records this same decision
+            note_human_answer(surface, asked, datetime.now(timezone.utc), approval)
+            return approval
+
         # Ping the operator out-of-band via Apprise (no-op when no
         # notification target is configured) regardless of which
         # surface ultimately collects the response.
@@ -92,14 +102,19 @@ def human_approver(
                 message=message, call=call, view=view, choices=choices
             )
             if acp_result is not None:
-                return acp_result
+                return answered("acp", acp_result)
 
             # try to use the panel approval (available in fullscreen display)
             try:
-                return await panel_approval(message, call, view, history, choices)
+                return answered(
+                    "panel",
+                    await panel_approval(message, call, view, history, choices),
+                )
 
             # fallback to plain console approval (available in all displays)
             except NotImplementedError:
-                return console_approval(message, view, choices, call)
+                return answered(
+                    "console", console_approval(message, view, choices, call)
+                )
 
     return approve

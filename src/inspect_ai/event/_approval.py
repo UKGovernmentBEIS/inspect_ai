@@ -1,9 +1,31 @@
+from datetime import datetime
 from typing import Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field, field_serializer
 
+from inspect_ai._util.dateutil import UtcDatetime, datetime_to_iso_format_safe
 from inspect_ai.event._base import BaseEvent
 from inspect_ai.tool._tool_call import ToolCall, ToolCallView
+
+
+class ApprovalHuman(BaseModel):
+    """How a person answered an approval through Inspect's built-in human approver.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    surface: Literal["acp", "panel", "console"] | str
+    """Where the person answered: an ACP client (`acp`), the full-screen display's approval panel (`panel`), or the console (`console`)."""
+
+    asked: UtcDatetime
+    """When the approver began asking."""
+
+    answered: UtcDatetime
+    """When the surface returned the answer."""
+
+    @field_serializer("asked", "answered")
+    def _serialize_time(self, dt: datetime) -> str:
+        return datetime_to_iso_format_safe(dt)
 
 
 class ApprovalEvent(BaseEvent):
@@ -45,3 +67,11 @@ class ApprovalEvent(BaseEvent):
 
     explanation: str | None = Field(default=None)
     """Explanation for decision."""
+
+    human: ApprovalHuman | None = Field(default=None)
+    """How a person gave this decision, when one did through Inspect's built-in `human` approver.
+
+    Inspect sets this only for the built-in `human` approver, from the answer one of its surfaces returned, never from the `Approval` the approver returns, so another approver can't claim it by its name or explanation. An approver that calls `human_approver()` inside itself records `None`, as does every approver in logs written before this field.
+
+    Experimental: not yet a stable API; may change without notice.
+    """

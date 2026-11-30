@@ -27,6 +27,10 @@ This asks a human to approve each tool call made by the task.
 
 The human approver offers approve, reject and terminate by default (`human_approver(choices=...)` changes this). It cannot offer modify, since an operator has no way to enter a modified tool call: if `choices` includes `"modify"`, it is dropped with a warning, and if `"modify"` is the only choice, `human_approver()` raises an error.
 
+When a person answers, the approval event records where they answered and when they were asked and answered (`ApprovalEvent.human`), and the log viewer shows this ("a person answered at the console"). Inspect sets it only for the built-in `human` approver, from the answer its prompt returned, never from the decision, name or explanation an approver returns. A custom approver that approves on its own therefore never reads as a person in the log, and an approver that calls `human_approver()` inside itself isn't marked either, since the decision it returns needn't be the person's. The name `human` is reserved: registering another approver under it, with or without a namespace (e.g. `my_package/human`), raises an error.
+
+These records keep honest code from being mistaken for a person. They don't stop code running in the eval process from forging a log: such code can call Inspect's internals or edit the log file. When it matters that a person decided, run the sentinel outside the eval, so that its human reviews are also recorded outside the eval process.
+
 ## Auto Approver
 
 Whenever you enable approval mode, all tool calls must be handled in some fashion (otherwise they are rejected). However, approving every tool call can be quite tedious, and not all tool calls are necessarily worthy of human oversight.
