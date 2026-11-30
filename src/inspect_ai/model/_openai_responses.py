@@ -91,6 +91,7 @@ from openai.types.responses.response_input_item_param import (
     AdditionalTools,
     ComputerCallOutput,
     FunctionCallOutput,
+    ItemReference,
     Message,
     ToolSearchCall,
 )
@@ -2533,6 +2534,14 @@ def is_additional_tools(
     # tolerate items without a "type" key (e.g. simple user messages) since this
     # is scanned over raw input items, some of which omit "type"
     return param.get("type") == "additional_tools"
+
+
+def is_item_reference(
+    param: ResponseInputItemParam,
+) -> TypeGuard[ItemReference]:
+    # tolerate items without a "type" key (e.g. simple user messages) since this
+    # is scanned over raw input items, some of which omit "type"
+    return param.get("type") == "item_reference"
 
 
 def is_agent_message(param: ResponseInputItemParam) -> bool:
