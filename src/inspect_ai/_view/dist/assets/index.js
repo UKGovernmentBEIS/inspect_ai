@@ -72428,8 +72428,7 @@ var createSampleSlice = (set) => {
 				set((state) => {
 					if (state.sample.collapsedEvents === null) state.sample.collapsedEvents = {};
 					if (!state.sample.collapsedEvents[scope]) state.sample.collapsedEvents[scope] = {};
-					if (collapsed) state.sample.collapsedEvents[scope][id] = true;
-					else delete state.sample.collapsedEvents[scope][id];
+					state.sample.collapsedEvents[scope][id] = collapsed;
 				});
 			},
 			setCollapsedIds: (key, collapsed) => {
@@ -99874,6 +99873,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	}
 	return required > 0 && matching === required;
 };
+var findChangeRenderer = (changes, isStore) => [...RenderableChangeTypes, ...isStore ? StoreSpecificRenderableTypes : []].find((changeType) => changeType.signature ? matchesChangeSignature(changes, changeType.signature) : changeType.match?.(changes) ?? false);
 /** Whether a store event's changes match a renderer marked default-visible
 *  (e.g. the human-baseline terminal session view). */ var storeEventHasDefaultVisiblePreview = (changes) => StoreSpecificRenderableTypes.some((changeType) => changeType.defaultVisible && changeType.signature && matchesChangeSignature(changes, changeType.signature));
 /**
@@ -100081,6 +100081,55 @@ var createSpanEnd = (name, timestamp) => {
 		uuid: null,
 		metadata: null
 	};
+};
+// ../../packages/inspect-components/src/transcript/transform/collapse.ts
+/**
+* Collapse policy for the transcript event tree: which nodes start collapsed
+* by default, and which nodes are collapsible at all (for bulk collapse).
+* Pure functions over EventNode trees.
+*/ var collapseFilters = [
+	(event) => event.type === "solver" && event.name === "system_message",
+	(event) => {
+		if (event.event === "step" || event.event === "span_begin") return event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "init" || event.name === "sample_init";
+		return false;
+	},
+	(event) => event.event === "tool" && !event.agent && !event.failed,
+	(event) => event.event === "subtask"
+];
+var isDiffOnlyStateChange = (event) => (event.event === "state" || event.event === "store") && findChangeRenderer(event.changes, event.event === "store") === void 0;
+/**
+* Compute the node IDs that start collapsed by default (system messages,
+* init spans, successful non-agent tool calls, subtasks, and state or store
+* changes that only have a JSON diff to show).
+*/ var computeDefaultCollapsedIds = (eventNodes) => {
+	const defaultCollapsedIds = {};
+	const findCollapsibleEvents = (nodes) => {
+		for (const node of nodes) {
+			const event = node.event;
+			if (isCollapsibleEvent(event) && collapseFilters.some((filter) => filter(event)) || isDiffOnlyStateChange(event)) defaultCollapsedIds[node.id] = true;
+			findCollapsibleEvents(node.children);
+		}
+	};
+	findCollapsibleEvents(eventNodes);
+	return defaultCollapsedIds;
+};
+var effectiveCollapsedIds = (defaults, recorded) => recorded ? {
+	...defaults,
+	...recorded
+} : defaults;
+/**
+* Collect every collapsible node ID in the tree (tree-collapsible and
+* content-collapsible), for bulk collapse-all.
+*/ var collectAllCollapsibleIds = (nodes) => {
+	const result = {};
+	const traverse = (nodeList) => {
+		for (const node of nodeList) {
+			if (kCollapsibleEventTypes.includes(node.event.event) || kContentCollapsibleEventTypes.includes(node.event.event)) result[node.id] = true;
+			if (node.children.length > 0) traverse(node.children);
+		}
+	};
+	traverse(nodes);
+	return result;
 };
 // ../../packages/inspect-components/src/transcript/transform/flatten.ts
 /**
@@ -107667,24 +107716,9 @@ var StateEventView_module_default = {
 	} else t10 = $[21];
 	return t10;
 };
-/**
-* Renders the value of a change based on its type.
-*/ var generatePreview = (changes, isStore, eventNodeId) => {
-	const results = [];
-	for (const changeType of [...RenderableChangeTypes, ...isStore ? StoreSpecificRenderableTypes : []]) if (changeType.signature) {
-		if (matchesChangeSignature(changes, changeType.signature)) {
-			const el = changeType.render(changes, eventNodeId);
-			results.push(el);
-			break;
-		}
-	} else if (changeType.match) {
-		if (changeType.match(changes)) {
-			const el = changeType.render(changes, eventNodeId);
-			results.push(el);
-			break;
-		}
-	}
-	return results.length > 0 ? results : void 0;
+var generatePreview = (changes, isStore, eventNodeId) => {
+	const changeType = findChangeRenderer(changes, isStore);
+	return changeType ? [changeType.render(changes, eventNodeId)] : void 0;
 };
 /**
 * Renders the value of a change based on its type.
@@ -110410,49 +110444,6 @@ function toolIdsAtLevel(eventNodes, idOf) {
 	}
 	return result ?? events;
 }
-// ../../packages/inspect-components/src/transcript/transform/collapse.ts
-/**
-* Collapse policy for the transcript event tree: which nodes start collapsed
-* by default, and which nodes are collapsible at all (for bulk collapse).
-* Pure functions over EventNode trees; no React.
-*/ var collapseFilters = [
-	(event) => event.type === "solver" && event.name === "system_message",
-	(event) => {
-		if (event.event === "step" || event.event === "span_begin") return event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "init" || event.name === "sample_init";
-		return false;
-	},
-	(event) => event.event === "tool" && !event.agent && !event.failed,
-	(event) => event.event === "subtask"
-];
-/**
-* Compute the node IDs that start collapsed by default (system messages,
-* init spans, successful non-agent tool calls, subtasks).
-*/ var computeDefaultCollapsedIds = (eventNodes) => {
-	const defaultCollapsedIds = {};
-	const findCollapsibleEvents = (nodes) => {
-		for (const node of nodes) {
-			const event = node.event;
-			if (isCollapsibleEvent(event) && collapseFilters.some((filter) => filter(event))) defaultCollapsedIds[node.id] = true;
-			findCollapsibleEvents(node.children);
-		}
-	};
-	findCollapsibleEvents(eventNodes);
-	return defaultCollapsedIds;
-};
-/**
-* Collect every collapsible node ID in the tree (tree-collapsible and
-* content-collapsible), for bulk collapse-all.
-*/ var collectAllCollapsibleIds = (nodes) => {
-	const result = {};
-	const traverse = (nodeList) => {
-		for (const node of nodeList) {
-			if (kCollapsibleEventTypes.includes(node.event.event) || kContentCollapsibleEventTypes.includes(node.event.event)) result[node.id] = true;
-			if (node.children.length > 0) traverse(node.children);
-		}
-	};
-	traverse(nodes);
-	return result;
-};
 // ../../packages/inspect-components/src/transcript/transform/transform.ts
 var transformTree = (roots) => {
 	const treeNodeTransformers = transformers();
@@ -118540,22 +118531,23 @@ function _temp$49(tl) {
 * View-model hook for transcript collapse state.
 *
 * Bridges the app store's collapse callbacks (TranscriptCollapseState) to the
-* event list: bulk collapse/expand, lazy default seeding on the first
-* individual toggle, and batched expansion for deep links.
+* event list: bulk collapse/expand and batched expansion for deep links. The
+* store holds only the user's choices; defaults are applied on read
+* (`effectiveCollapsedIds`), so a node that joins the tree later still gets
+* its default.
 */ function useTranscriptCollapse(options) {
-	const $ = (0, import_compiler_runtime.c)(18);
-	const { eventNodes, defaultCollapsedIds, collapseState, bulkCollapse, eventCount } = options;
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { eventNodes, collapseState, bulkCollapse, eventCount } = options;
 	const onSetTranscriptCollapsed = collapseState?.onSetTranscriptCollapsed;
 	let t0;
 	let t1;
 	if ($[0] !== bulkCollapse || $[1] !== eventCount || $[2] !== eventNodes || $[3] !== onSetTranscriptCollapsed) {
 		t0 = () => {
 			if (eventCount <= 0 || !bulkCollapse || !onSetTranscriptCollapsed) return;
-			if (bulkCollapse === "expand") onSetTranscriptCollapsed({});
-			else {
-				const allCollapsibleIds = collectAllCollapsibleIds(eventNodes);
-				onSetTranscriptCollapsed(allCollapsibleIds);
-			}
+			const collapsed = bulkCollapse === "collapse";
+			const ids = {};
+			for (const id of Object.keys(collectAllCollapsibleIds(eventNodes))) ids[id] = collapsed;
+			onSetTranscriptCollapsed(ids);
 		};
 		t1 = [
 			eventNodes,
@@ -118575,48 +118567,39 @@ function _temp$49(tl) {
 	}
 	(0, import_react.useEffect)(t0, t1);
 	const onCollapseTranscriptRaw = collapseState?.onCollapseTranscript;
-	const transcriptCollapsed = collapseState?.transcript;
 	let t2;
-	if ($[6] !== defaultCollapsedIds || $[7] !== onCollapseTranscriptRaw || $[8] !== onSetTranscriptCollapsed || $[9] !== transcriptCollapsed) {
-		t2 = (nodeId, collapsed) => {
-			if (!onCollapseTranscriptRaw || !onSetTranscriptCollapsed) return;
-			if (!transcriptCollapsed) onSetTranscriptCollapsed({
-				...defaultCollapsedIds,
-				[nodeId]: collapsed
-			});
-			else onCollapseTranscriptRaw(nodeId, collapsed);
+	if ($[6] !== onCollapseTranscriptRaw) {
+		t2 = (nodeId, collapsed_0) => {
+			onCollapseTranscriptRaw?.(nodeId, collapsed_0);
 		};
-		$[6] = defaultCollapsedIds;
-		$[7] = onCollapseTranscriptRaw;
-		$[8] = onSetTranscriptCollapsed;
-		$[9] = transcriptCollapsed;
-		$[10] = t2;
-	} else t2 = $[10];
+		$[6] = onCollapseTranscriptRaw;
+		$[7] = t2;
+	} else t2 = $[7];
 	const onCollapseTranscript = t2;
+	const transcriptCollapsed = collapseState?.transcript;
 	let t3;
-	if ($[11] !== defaultCollapsedIds || $[12] !== onSetTranscriptCollapsed || $[13] !== transcriptCollapsed) {
+	if ($[8] !== onSetTranscriptCollapsed || $[9] !== transcriptCollapsed) {
 		t3 = (nodeIds) => {
 			if (!onSetTranscriptCollapsed) return;
-			const next = { ...transcriptCollapsed ?? defaultCollapsedIds };
-			for (const id of nodeIds) next[id] = false;
+			const next = { ...transcriptCollapsed };
+			for (const id_0 of nodeIds) next[id_0] = false;
 			onSetTranscriptCollapsed(next);
 		};
-		$[11] = defaultCollapsedIds;
-		$[12] = onSetTranscriptCollapsed;
-		$[13] = transcriptCollapsed;
-		$[14] = t3;
-	} else t3 = $[14];
+		$[8] = onSetTranscriptCollapsed;
+		$[9] = transcriptCollapsed;
+		$[10] = t3;
+	} else t3 = $[10];
 	const t4 = onSetTranscriptCollapsed ? t3 : void 0;
 	let t5;
-	if ($[15] !== onCollapseTranscript || $[16] !== t4) {
+	if ($[11] !== onCollapseTranscript || $[12] !== t4) {
 		t5 = {
 			onCollapseTranscript,
 			onExpandNodes: t4
 		};
-		$[15] = onCollapseTranscript;
-		$[16] = t4;
-		$[17] = t5;
-	} else t5 = $[17];
+		$[11] = onCollapseTranscript;
+		$[12] = t4;
+		$[13] = t5;
+	} else t5 = $[13];
 	return t5;
 }
 var OutlineRow_module_default = {
@@ -119941,7 +119924,7 @@ var retryEachFrame = (retry) => {
 	});
 };
 var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function TranscriptViewNodes(t0, ref) {
-	const $ = (0, import_compiler_runtime.c)(212);
+	const $ = (0, import_compiler_runtime.c)(211);
 	const { id, eventNodes, defaultCollapsedIds, running, backfilling, scrollToTopOnFinish, scrollRef, initialEventId, initialMessageId, followRequested, offsetTop: t1, className, renderAgentCard, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, collapsedTranscript, onCollapseTranscript, onExpandNodes, eventNodeContext, onProgrammaticScroll, onHeadroomSetHidden, onPrevAgent, onNextAgent, onNavigatedToEvent, keyboardNavDisabled, selection } = t0;
 	const offsetTop = t1 === void 0 ? 10 : t1;
 	const listHandle = (0, import_react.useRef)(null);
@@ -119961,122 +119944,128 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 	const [transcriptFollow, setTranscriptFollow] = useProperty(id, "follow", t3);
 	let t4;
 	if ($[4] !== collapsedTranscript || $[5] !== defaultCollapsedIds) {
-		t4 = (nodeId) => (collapsedTranscript || defaultCollapsedIds)[nodeId] === true;
+		t4 = effectiveCollapsedIds(defaultCollapsedIds, collapsedTranscript);
 		$[4] = collapsedTranscript;
 		$[5] = defaultCollapsedIds;
 		$[6] = t4;
 	} else t4 = $[6];
-	const getCollapsed = t4;
+	const collapsedIds = t4;
 	let t5;
-	if ($[7] !== eventNodeContext?.recordsExecutionIds || $[8] !== eventNodes) {
-		t5 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
-		$[7] = eventNodeContext?.recordsExecutionIds;
-		$[8] = eventNodes;
-		$[9] = t5;
-	} else t5 = $[9];
-	const recordsExecutions = t5;
+	if ($[7] !== collapsedIds) {
+		t5 = (nodeId) => collapsedIds[nodeId] === true;
+		$[7] = collapsedIds;
+		$[8] = t5;
+	} else t5 = $[8];
+	const getCollapsed = t5;
 	let t6;
-	if ($[10] !== eventNodes || $[11] !== recordsExecutions) {
-		t6 = pairToolApprovals(eventNodes, recordsExecutions);
+	if ($[9] !== eventNodeContext?.recordsExecutionIds || $[10] !== eventNodes) {
+		t6 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
+		$[9] = eventNodeContext?.recordsExecutionIds;
 		$[10] = eventNodes;
-		$[11] = recordsExecutions;
-		$[12] = t6;
-	} else t6 = $[12];
-	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t6;
+		$[11] = t6;
+	} else t6 = $[11];
+	const recordsExecutions = t6;
 	let t7;
-	if ($[13] !== eventNodes || $[14] !== recordsExecutions) {
-		t7 = pairToolSentinels(eventNodes, recordsExecutions);
-		$[13] = eventNodes;
-		$[14] = recordsExecutions;
-		$[15] = t7;
-	} else t7 = $[15];
-	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t7;
+	if ($[12] !== eventNodes || $[13] !== recordsExecutions) {
+		t7 = pairToolApprovals(eventNodes, recordsExecutions);
+		$[12] = eventNodes;
+		$[13] = recordsExecutions;
+		$[14] = t7;
+	} else t7 = $[14];
+	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t7;
 	let t8;
-	if ($[16] !== approvalScrollRedirects || $[17] !== sentinelScrollRedirects) {
-		t8 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
-		$[16] = approvalScrollRedirects;
-		$[17] = sentinelScrollRedirects;
-		$[18] = t8;
-	} else t8 = $[18];
-	const redirectEventId = t8;
+	if ($[15] !== eventNodes || $[16] !== recordsExecutions) {
+		t8 = pairToolSentinels(eventNodes, recordsExecutions);
+		$[15] = eventNodes;
+		$[16] = recordsExecutions;
+		$[17] = t8;
+	} else t8 = $[17];
+	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t8;
 	let t9;
-	if ($[19] !== initialEventId || $[20] !== redirectEventId) {
-		t9 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
-		$[19] = initialEventId;
-		$[20] = redirectEventId;
-		$[21] = t9;
-	} else t9 = $[21];
-	const scrollEventId = t9;
+	if ($[18] !== approvalScrollRedirects || $[19] !== sentinelScrollRedirects) {
+		t9 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
+		$[18] = approvalScrollRedirects;
+		$[19] = sentinelScrollRedirects;
+		$[20] = t9;
+	} else t9 = $[20];
+	const redirectEventId = t9;
 	let t10;
-	if ($[22] !== collapsedTranscript || $[23] !== defaultCollapsedIds || $[24] !== eventNodes || $[25] !== hiddenApprovalIds || $[26] !== hiddenSentinelIds) {
-		const all = flatTree(eventNodes, collapsedTranscript || defaultCollapsedIds);
-		t10 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
-		$[22] = collapsedTranscript;
-		$[23] = defaultCollapsedIds;
-		$[24] = eventNodes;
-		$[25] = hiddenApprovalIds;
-		$[26] = hiddenSentinelIds;
-		$[27] = t10;
-	} else t10 = $[27];
-	const flattenedNodes = t10;
+	if ($[21] !== initialEventId || $[22] !== redirectEventId) {
+		t10 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
+		$[21] = initialEventId;
+		$[22] = redirectEventId;
+		$[23] = t10;
+	} else t10 = $[23];
+	const scrollEventId = t10;
 	let t11;
-	if ($[28] !== eventNodeContext || $[29] !== recordsExecutions || $[30] !== standaloneSentinels || $[31] !== toolApprovals || $[32] !== toolSentinels) {
-		t11 = {
+	if ($[24] !== collapsedIds || $[25] !== eventNodes || $[26] !== hiddenApprovalIds || $[27] !== hiddenSentinelIds) {
+		const all = flatTree(eventNodes, collapsedIds);
+		t11 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
+		$[24] = collapsedIds;
+		$[25] = eventNodes;
+		$[26] = hiddenApprovalIds;
+		$[27] = hiddenSentinelIds;
+		$[28] = t11;
+	} else t11 = $[28];
+	const flattenedNodes = t11;
+	let t12;
+	if ($[29] !== eventNodeContext || $[30] !== recordsExecutions || $[31] !== standaloneSentinels || $[32] !== toolApprovals || $[33] !== toolSentinels) {
+		t12 = {
 			...eventNodeContext,
 			recordsExecutionIds: recordsExecutions,
 			toolApprovals,
 			toolSentinels,
 			standaloneSentinels
 		};
-		$[28] = eventNodeContext;
-		$[29] = recordsExecutions;
-		$[30] = standaloneSentinels;
-		$[31] = toolApprovals;
-		$[32] = toolSentinels;
-		$[33] = t11;
-	} else t11 = $[33];
-	const mergedEventNodeContext = t11;
-	let t12;
-	if ($[34] !== flattenedNodes) {
-		t12 = () => flattenedNodes.filter(_temp$46).map(_temp2$33);
-		$[34] = flattenedNodes;
-		$[35] = t12;
-	} else t12 = $[35];
-	const rowSelection = useListRowSelection(selection, t12);
+		$[29] = eventNodeContext;
+		$[30] = recordsExecutions;
+		$[31] = standaloneSentinels;
+		$[32] = toolApprovals;
+		$[33] = toolSentinels;
+		$[34] = t12;
+	} else t12 = $[34];
+	const mergedEventNodeContext = t12;
 	let t13;
-	if ($[36] !== defaultCollapsedIds || $[37] !== eventNodes || $[38] !== flattenedNodes) {
-		t13 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
-		$[36] = defaultCollapsedIds;
-		$[37] = eventNodes;
-		$[38] = flattenedNodes;
-		$[39] = t13;
-	} else t13 = $[39];
-	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t13;
-	const flattenedNodesRef = useLatestRef(flattenedNodes);
+	if ($[35] !== flattenedNodes) {
+		t13 = () => flattenedNodes.filter(_temp$46).map(_temp2$33);
+		$[35] = flattenedNodes;
+		$[36] = t13;
+	} else t13 = $[36];
+	const rowSelection = useListRowSelection(selection, t13);
 	let t14;
-	if ($[40] !== computedTurnMap || $[41] !== turnAnchorIds) {
-		t14 = {
+	if ($[37] !== defaultCollapsedIds || $[38] !== eventNodes || $[39] !== flattenedNodes) {
+		t14 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
+		$[37] = defaultCollapsedIds;
+		$[38] = eventNodes;
+		$[39] = flattenedNodes;
+		$[40] = t14;
+	} else t14 = $[40];
+	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t14;
+	const flattenedNodesRef = useLatestRef(flattenedNodes);
+	let t15;
+	if ($[41] !== computedTurnMap || $[42] !== turnAnchorIds) {
+		t15 = {
 			turnAnchorIds,
 			computedTurnMap
 		};
-		$[40] = computedTurnMap;
-		$[41] = turnAnchorIds;
-		$[42] = t14;
-	} else t14 = $[42];
-	const turnLookupRef = useLatestRef(t14);
-	let t15;
-	if ($[43] !== computedTurnMap || $[44] !== scrollEventId || $[45] !== turnAnchorIds) {
-		t15 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
-		$[43] = computedTurnMap;
-		$[44] = scrollEventId;
-		$[45] = turnAnchorIds;
-		$[46] = t15;
-	} else t15 = $[46];
-	const [seedTurnIndex] = (0, import_react.useState)(t15);
-	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
+		$[41] = computedTurnMap;
+		$[42] = turnAnchorIds;
+		$[43] = t15;
+	} else t15 = $[43];
+	const turnLookupRef = useLatestRef(t15);
 	let t16;
-	if ($[47] !== flattenedNodesRef || $[48] !== onProgrammaticScroll || $[49] !== turnLookupRef) {
-		t16 = (index, onDone, onAbandon) => {
+	if ($[44] !== computedTurnMap || $[45] !== scrollEventId || $[46] !== turnAnchorIds) {
+		t16 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
+		$[44] = computedTurnMap;
+		$[45] = scrollEventId;
+		$[46] = turnAnchorIds;
+		$[47] = t16;
+	} else t16 = $[47];
+	const [seedTurnIndex] = (0, import_react.useState)(t16);
+	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
+	let t17;
+	if ($[48] !== flattenedNodesRef || $[49] !== onProgrammaticScroll || $[50] !== turnLookupRef) {
+		t17 = (index, onDone, onAbandon) => {
 			onProgrammaticScroll?.(true);
 			const rowId = flattenedNodesRef.current[index]?.id;
 			if (rowId !== void 0) {
@@ -120096,15 +120085,15 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onAbandon
 			});
 		};
-		$[47] = flattenedNodesRef;
-		$[48] = onProgrammaticScroll;
-		$[49] = turnLookupRef;
-		$[50] = t16;
-	} else t16 = $[50];
-	const scrollRowToTop = t16;
-	let t17;
-	if ($[51] !== collapsedTranscript || $[52] !== defaultCollapsedIds || $[53] !== eventNodes || $[54] !== flattenedNodes || $[55] !== flattenedNodesRef || $[56] !== onExpandNodes || $[57] !== onHeadroomSetHidden || $[58] !== onProgrammaticScroll || $[59] !== redirectEventId || $[60] !== scrollRef || $[61] !== scrollRowToTop) {
-		t17 = (targetId, callbacks) => {
+		$[48] = flattenedNodesRef;
+		$[49] = onProgrammaticScroll;
+		$[50] = turnLookupRef;
+		$[51] = t17;
+	} else t17 = $[51];
+	const scrollRowToTop = t17;
+	let t18;
+	if ($[52] !== collapsedIds || $[53] !== eventNodes || $[54] !== flattenedNodes || $[55] !== flattenedNodesRef || $[56] !== onExpandNodes || $[57] !== onHeadroomSetHidden || $[58] !== onProgrammaticScroll || $[59] !== redirectEventId || $[60] !== scrollRef || $[61] !== scrollRowToTop) {
+		t18 = (targetId, callbacks) => {
 			const eventId_0 = redirectEventId(targetId);
 			onHeadroomSetHidden?.(true);
 			const tryScroll = (idx) => {
@@ -120119,7 +120108,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			};
 			const idx_0 = flattenedNodes.findIndex((e) => e.id === eventId_0);
 			if (idx_0 !== -1) return tryScroll(idx_0);
-			const collapsedAncestors = findCollapsedAncestors(eventNodes, eventId_0, collapsedTranscript ?? defaultCollapsedIds);
+			const collapsedAncestors = findCollapsedAncestors(eventNodes, eventId_0, collapsedIds);
 			if (collapsedAncestors.length > 0 && onExpandNodes) {
 				onExpandNodes(collapsedAncestors);
 				let cancelled = false;
@@ -120153,8 +120142,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			callbacks?.onDone?.();
 			return _temp6$7;
 		};
-		$[51] = collapsedTranscript;
-		$[52] = defaultCollapsedIds;
+		$[52] = collapsedIds;
 		$[53] = eventNodes;
 		$[54] = flattenedNodes;
 		$[55] = flattenedNodesRef;
@@ -120164,20 +120152,20 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[59] = redirectEventId;
 		$[60] = scrollRef;
 		$[61] = scrollRowToTop;
-		$[62] = t17;
-	} else t17 = $[62];
-	const scrollToEvent = t17;
+		$[62] = t18;
+	} else t18 = $[62];
+	const scrollToEvent = t18;
 	const rootRef = (0, import_react.useRef)(null);
-	let t18;
 	let t19;
+	let t20;
 	if ($[63] !== flattenedNodesRef || $[64] !== redirectEventId || $[65] !== scrollToEvent) {
-		t18 = () => ({
+		t19 = () => ({
 			scrollToEvent,
 			getFlattenedNodes: () => flattenedNodesRef.current,
 			getElement: () => rootRef.current,
 			rowEventId: redirectEventId
 		});
-		t19 = [
+		t20 = [
 			scrollToEvent,
 			flattenedNodesRef,
 			redirectEventId
@@ -120185,52 +120173,50 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[63] = flattenedNodesRef;
 		$[64] = redirectEventId;
 		$[65] = scrollToEvent;
-		$[66] = t18;
-		$[67] = t19;
+		$[66] = t19;
+		$[67] = t20;
 	} else {
-		t18 = $[66];
-		t19 = $[67];
+		t19 = $[66];
+		t20 = $[67];
 	}
-	(0, import_react.useImperativeHandle)(ref, t18, t19);
+	(0, import_react.useImperativeHandle)(ref, t19, t20);
 	const expandedForTargetRef = (0, import_react.useRef)(null);
-	let t20;
 	let t21;
-	if ($[68] !== collapsedTranscript || $[69] !== defaultCollapsedIds || $[70] !== eventNodes || $[71] !== flattenedNodes || $[72] !== onExpandNodes || $[73] !== scrollEventId) {
-		t20 = () => {
+	let t22;
+	if ($[68] !== collapsedIds || $[69] !== eventNodes || $[70] !== flattenedNodes || $[71] !== onExpandNodes || $[72] !== scrollEventId) {
+		t21 = () => {
 			if (!scrollEventId || !onExpandNodes) return;
 			if (expandedForTargetRef.current === scrollEventId) return;
 			if (flattenedNodes.some((n_2) => n_2.id === scrollEventId)) return;
-			const collapsedAncestors_0 = findCollapsedAncestors(eventNodes, scrollEventId, collapsedTranscript ?? defaultCollapsedIds);
+			const collapsedAncestors_0 = findCollapsedAncestors(eventNodes, scrollEventId, collapsedIds);
 			if (collapsedAncestors_0.length === 0) return;
 			expandedForTargetRef.current = scrollEventId;
 			onExpandNodes(collapsedAncestors_0);
 		};
-		t21 = [
+		t22 = [
 			scrollEventId,
 			onExpandNodes,
 			flattenedNodes,
 			eventNodes,
-			collapsedTranscript,
-			defaultCollapsedIds
+			collapsedIds
 		];
-		$[68] = collapsedTranscript;
-		$[69] = defaultCollapsedIds;
-		$[70] = eventNodes;
-		$[71] = flattenedNodes;
-		$[72] = onExpandNodes;
-		$[73] = scrollEventId;
-		$[74] = t20;
-		$[75] = t21;
+		$[68] = collapsedIds;
+		$[69] = eventNodes;
+		$[70] = flattenedNodes;
+		$[71] = onExpandNodes;
+		$[72] = scrollEventId;
+		$[73] = t21;
+		$[74] = t22;
 	} else {
-		t20 = $[74];
-		t21 = $[75];
+		t21 = $[73];
+		t22 = $[74];
 	}
-	(0, import_react.useEffect)(t20, t21);
+	(0, import_react.useEffect)(t21, t22);
 	const lastScrolledKeyRef = (0, import_react.useRef)(null);
-	let t22;
 	let t23;
-	if ($[76] !== flattenedNodes || $[77] !== initialMessageId || $[78] !== offsetTop || $[79] !== onHeadroomSetHidden || $[80] !== scrollEventId || $[81] !== scrollRef || $[82] !== scrollRowToTop) {
-		t22 = () => {
+	let t24;
+	if ($[75] !== flattenedNodes || $[76] !== initialMessageId || $[77] !== offsetTop || $[78] !== onHeadroomSetHidden || $[79] !== scrollEventId || $[80] !== scrollRef || $[81] !== scrollRowToTop) {
+		t23 = () => {
 			if (!scrollEventId) {
 				lastScrolledKeyRef.current = null;
 				return;
@@ -120287,7 +120273,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				container.removeEventListener("keydown", abort);
 			};
 		};
-		t23 = [
+		t24 = [
 			scrollEventId,
 			initialMessageId,
 			flattenedNodes,
@@ -120296,23 +120282,23 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			offsetTop,
 			onHeadroomSetHidden
 		];
-		$[76] = flattenedNodes;
-		$[77] = initialMessageId;
-		$[78] = offsetTop;
-		$[79] = onHeadroomSetHidden;
-		$[80] = scrollEventId;
-		$[81] = scrollRef;
-		$[82] = scrollRowToTop;
-		$[83] = t22;
-		$[84] = t23;
+		$[75] = flattenedNodes;
+		$[76] = initialMessageId;
+		$[77] = offsetTop;
+		$[78] = onHeadroomSetHidden;
+		$[79] = scrollEventId;
+		$[80] = scrollRef;
+		$[81] = scrollRowToTop;
+		$[82] = t23;
+		$[83] = t24;
 	} else {
-		t22 = $[83];
-		t23 = $[84];
+		t23 = $[82];
+		t24 = $[83];
 	}
-	(0, import_react.useEffect)(t22, t23);
-	let t24;
-	if ($[85] !== flattenedNodesRef || $[86] !== onHeadroomSetHidden || $[87] !== onNavigatedToEvent || $[88] !== scrollRowToTop || $[89] !== turnAnchorIds) {
-		t24 = (index_0, onDone_0) => {
+	(0, import_react.useEffect)(t23, t24);
+	let t25;
+	if ($[84] !== flattenedNodesRef || $[85] !== onHeadroomSetHidden || $[86] !== onNavigatedToEvent || $[87] !== scrollRowToTop || $[88] !== turnAnchorIds) {
+		t25 = (index_0, onDone_0) => {
 			if (turnAnchorIds.length === 0) {
 				onDone_0?.();
 				return;
@@ -120331,17 +120317,17 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onNavigatedToEvent(anchorId);
 			}
 		};
-		$[85] = flattenedNodesRef;
-		$[86] = onHeadroomSetHidden;
-		$[87] = onNavigatedToEvent;
-		$[88] = scrollRowToTop;
-		$[89] = turnAnchorIds;
-		$[90] = t24;
-	} else t24 = $[90];
-	const goToTurn = t24;
-	let t25;
-	if ($[91] !== onHeadroomSetHidden || $[92] !== onProgrammaticScroll) {
-		t25 = () => {
+		$[84] = flattenedNodesRef;
+		$[85] = onHeadroomSetHidden;
+		$[86] = onNavigatedToEvent;
+		$[87] = scrollRowToTop;
+		$[88] = turnAnchorIds;
+		$[89] = t25;
+	} else t25 = $[89];
+	const goToTurn = t25;
+	let t26;
+	if ($[90] !== onHeadroomSetHidden || $[91] !== onProgrammaticScroll) {
+		t26 = () => {
 			onProgrammaticScroll?.(true);
 			listHandle.current?.scrollTo({
 				top: 0,
@@ -120350,14 +120336,14 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onHeadroomSetHidden?.(false);
 			currentTurnIndexRef.current = -1;
 		};
-		$[91] = onHeadroomSetHidden;
-		$[92] = onProgrammaticScroll;
-		$[93] = t25;
-	} else t25 = $[93];
-	const goToVeryTop = t25;
-	let t26;
-	if ($[94] !== goToTurn || $[95] !== running || $[96] !== setTranscriptFollow || $[97] !== transcriptFollow || $[98] !== turnAnchorIds.length) {
-		t26 = () => {
+		$[90] = onHeadroomSetHidden;
+		$[91] = onProgrammaticScroll;
+		$[92] = t26;
+	} else t26 = $[92];
+	const goToVeryTop = t26;
+	let t27;
+	if ($[93] !== goToTurn || $[94] !== running || $[95] !== setTranscriptFollow || $[96] !== transcriptFollow || $[97] !== turnAnchorIds.length) {
+		t27 = () => {
 			const nextIndex = currentTurnIndexRef.current + 1;
 			if (running && turnAnchorIds.length > 0 && nextIndex >= turnAnchorIds.length) {
 				if (transcriptFollow !== true) setTranscriptFollow(true);
@@ -120365,122 +120351,122 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			}
 			goToTurn(nextIndex);
 		};
-		$[94] = goToTurn;
-		$[95] = running;
-		$[96] = setTranscriptFollow;
-		$[97] = transcriptFollow;
-		$[98] = turnAnchorIds.length;
-		$[99] = t26;
-	} else t26 = $[99];
-	const onNext = t26;
-	let t27;
-	if ($[100] !== goToTurn || $[101] !== goToVeryTop) {
-		t27 = (idx_2) => {
+		$[93] = goToTurn;
+		$[94] = running;
+		$[95] = setTranscriptFollow;
+		$[96] = transcriptFollow;
+		$[97] = turnAnchorIds.length;
+		$[98] = t27;
+	} else t27 = $[98];
+	const onNext = t27;
+	let t28;
+	if ($[99] !== goToTurn || $[100] !== goToVeryTop) {
+		t28 = (idx_2) => {
 			if (idx_2 <= 0) {
 				goToVeryTop();
 				return;
 			}
 			goToTurn(idx_2 - 1);
 		};
-		$[100] = goToTurn;
-		$[101] = goToVeryTop;
-		$[102] = t27;
-	} else t27 = $[102];
-	const goToPrevFrom = t27;
-	let t28;
-	if ($[103] !== goToPrevFrom || $[104] !== running || $[105] !== setTranscriptFollow || $[106] !== transcriptFollow) {
-		t28 = () => {
+		$[99] = goToTurn;
+		$[100] = goToVeryTop;
+		$[101] = t28;
+	} else t28 = $[101];
+	const goToPrevFrom = t28;
+	let t29;
+	if ($[102] !== goToPrevFrom || $[103] !== running || $[104] !== setTranscriptFollow || $[105] !== transcriptFollow) {
+		t29 = () => {
 			if (running && transcriptFollow === true) setTranscriptFollow(false);
 			goToPrevFrom(currentTurnIndexRef.current);
 		};
-		$[103] = goToPrevFrom;
-		$[104] = running;
-		$[105] = setTranscriptFollow;
-		$[106] = transcriptFollow;
-		$[107] = t28;
-	} else t28 = $[107];
-	const onPrev = t28;
+		$[102] = goToPrevFrom;
+		$[103] = running;
+		$[104] = setTranscriptFollow;
+		$[105] = transcriptFollow;
+		$[106] = t29;
+	} else t29 = $[106];
+	const onPrev = t29;
 	const goToTurnBarRef = (0, import_react.useRef)(null);
 	const [jumpTargetId, setJumpTargetId] = (0, import_react.useState)(null);
-	let t29;
-	if ($[108] !== computedTurnMap || $[109] !== goToPrevFrom || $[110] !== turnAnchorIds) {
-		t29 = (turnNumber) => {
+	let t30;
+	if ($[107] !== computedTurnMap || $[108] !== goToPrevFrom || $[109] !== turnAnchorIds) {
+		t30 = (turnNumber) => {
 			goToPrevFrom(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber));
 		};
-		$[108] = computedTurnMap;
-		$[109] = goToPrevFrom;
-		$[110] = turnAnchorIds;
-		$[111] = t29;
-	} else t29 = $[111];
-	const onPrevTurn = t29;
-	let t30;
-	if ($[112] !== computedTurnMap || $[113] !== goToTurn || $[114] !== turnAnchorIds) {
-		t30 = (turnNumber_0) => {
+		$[107] = computedTurnMap;
+		$[108] = goToPrevFrom;
+		$[109] = turnAnchorIds;
+		$[110] = t30;
+	} else t30 = $[110];
+	const onPrevTurn = t30;
+	let t31;
+	if ($[111] !== computedTurnMap || $[112] !== goToTurn || $[113] !== turnAnchorIds) {
+		t31 = (turnNumber_0) => {
 			goToTurn(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber_0) + 1);
 		};
-		$[112] = computedTurnMap;
-		$[113] = goToTurn;
-		$[114] = turnAnchorIds;
-		$[115] = t30;
-	} else t30 = $[115];
-	const onNextTurn = t30;
-	let t31;
-	if ($[116] === Symbol.for("react.memo_cache_sentinel")) {
-		t31 = (turnNumber_1) => {
+		$[111] = computedTurnMap;
+		$[112] = goToTurn;
+		$[113] = turnAnchorIds;
+		$[114] = t31;
+	} else t31 = $[114];
+	const onNextTurn = t31;
+	let t32;
+	if ($[115] === Symbol.for("react.memo_cache_sentinel")) {
+		t32 = (turnNumber_1) => {
 			goToTurnBarRef.current?.open(turnNumber_1);
 		};
-		$[116] = t31;
-	} else t31 = $[116];
-	const onTurnLabelClick = t31;
-	let t32;
-	if ($[117] !== flattenedNodesRef || $[118] !== scrollRowToTop) {
-		t32 = (eventNodeId) => {
+		$[115] = t32;
+	} else t32 = $[115];
+	const onTurnLabelClick = t32;
+	let t33;
+	if ($[116] !== flattenedNodesRef || $[117] !== scrollRowToTop) {
+		t33 = (eventNodeId) => {
 			const idx_3 = flattenedNodesRef.current.findIndex((n_5) => n_5.id === eventNodeId);
 			if (idx_3 !== -1) scrollRowToTop(idx_3);
 		};
-		$[117] = flattenedNodesRef;
-		$[118] = scrollRowToTop;
-		$[119] = t32;
-	} else t32 = $[119];
-	const onTabSelected = t32;
-	let t33;
-	if ($[120] === Symbol.for("react.memo_cache_sentinel")) {
-		t33 = /* @__PURE__ */ new Map();
-		$[120] = t33;
-	} else t33 = $[120];
-	const anchorTabsRef = (0, import_react.useRef)(t33);
+		$[116] = flattenedNodesRef;
+		$[117] = scrollRowToTop;
+		$[118] = t33;
+	} else t33 = $[118];
+	const onTabSelected = t33;
 	let t34;
-	if ($[121] === Symbol.for("react.memo_cache_sentinel")) {
-		t34 = (eventNodeId_0, tabName) => {
+	if ($[119] === Symbol.for("react.memo_cache_sentinel")) {
+		t34 = /* @__PURE__ */ new Map();
+		$[119] = t34;
+	} else t34 = $[119];
+	const anchorTabsRef = (0, import_react.useRef)(t34);
+	let t35;
+	if ($[120] === Symbol.for("react.memo_cache_sentinel")) {
+		t35 = (eventNodeId_0, tabName) => {
 			if (tabName === void 0) anchorTabsRef.current.delete(eventNodeId_0);
 			else anchorTabsRef.current.set(eventNodeId_0, tabName);
 		};
-		$[121] = t34;
-	} else t34 = $[121];
-	const onFocusTabChange = t34;
+		$[120] = t35;
+	} else t35 = $[120];
+	const onFocusTabChange = t35;
 	const followArmed = transcriptFollow === true;
-	let t35;
-	if ($[122] !== followArmed || $[123] !== getEventFocusUrl || $[124] !== running) {
-		t35 = getEventFocusUrl ? (eventId_1, selectedTab) => {
+	let t36;
+	if ($[121] !== followArmed || $[122] !== getEventFocusUrl || $[123] !== running) {
+		t36 = getEventFocusUrl ? (eventId_1, selectedTab) => {
 			const href = getEventFocusUrl(eventId_1, selectedTab);
 			if (!href || !running || !followArmed) return href;
 			return `${href}${href.includes("?") ? "&" : "?"}follow=1`;
 		} : void 0;
-		$[122] = followArmed;
-		$[123] = getEventFocusUrl;
-		$[124] = running;
-		$[125] = t35;
-	} else t35 = $[125];
-	const getEventFocusUrlArmed = t35;
-	let t36;
-	if ($[126] !== jumpTargetId) {
-		t36 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
-		$[126] = jumpTargetId;
-		$[127] = t36;
-	} else t36 = $[127];
+		$[121] = followArmed;
+		$[122] = getEventFocusUrl;
+		$[123] = running;
+		$[124] = t36;
+	} else t36 = $[124];
+	const getEventFocusUrlArmed = t36;
 	let t37;
-	if ($[128] !== getCollapsed || $[129] !== getEventFocusUrlArmed || $[130] !== getEventUrl || $[131] !== linkingEnabled || $[132] !== onCollapseTranscript || $[133] !== onNextTurn || $[134] !== onOpenEventFocus || $[135] !== onPrevTurn || $[136] !== onTabSelected || $[137] !== t36) {
-		t37 = {
+	if ($[125] !== jumpTargetId) {
+		t37 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
+		$[125] = jumpTargetId;
+		$[126] = t37;
+	} else t37 = $[126];
+	let t38;
+	if ($[127] !== getCollapsed || $[128] !== getEventFocusUrlArmed || $[129] !== getEventUrl || $[130] !== linkingEnabled || $[131] !== onCollapseTranscript || $[132] !== onNextTurn || $[133] !== onOpenEventFocus || $[134] !== onPrevTurn || $[135] !== onTabSelected || $[136] !== t37) {
+		t38 = {
 			onCollapse: onCollapseTranscript,
 			getCollapsed,
 			getEventUrl,
@@ -120492,24 +120478,24 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onTurnLabelClick,
 			onTabSelected,
 			onOpenEventFocus,
-			isJumpTarget: t36
+			isJumpTarget: t37
 		};
-		$[128] = getCollapsed;
-		$[129] = getEventFocusUrlArmed;
-		$[130] = getEventUrl;
-		$[131] = linkingEnabled;
-		$[132] = onCollapseTranscript;
-		$[133] = onNextTurn;
-		$[134] = onOpenEventFocus;
-		$[135] = onPrevTurn;
-		$[136] = onTabSelected;
-		$[137] = t36;
-		$[138] = t37;
-	} else t37 = $[138];
-	const eventCallbacks = t37;
-	let t38;
-	if ($[139] !== anchorIdByTurn || $[140] !== computedTurnMap || $[141] !== goToTurn || $[142] !== onNavigatedToEvent || $[143] !== scrollToEvent || $[144] !== turnAnchorIds) {
-		t38 = (n_6) => {
+		$[127] = getCollapsed;
+		$[128] = getEventFocusUrlArmed;
+		$[129] = getEventUrl;
+		$[130] = linkingEnabled;
+		$[131] = onCollapseTranscript;
+		$[132] = onNextTurn;
+		$[133] = onOpenEventFocus;
+		$[134] = onPrevTurn;
+		$[135] = onTabSelected;
+		$[136] = t37;
+		$[137] = t38;
+	} else t38 = $[137];
+	const eventCallbacks = t38;
+	let t39;
+	if ($[138] !== anchorIdByTurn || $[139] !== computedTurnMap || $[140] !== goToTurn || $[141] !== onNavigatedToEvent || $[142] !== scrollToEvent || $[143] !== turnAnchorIds) {
+		t39 = (n_6) => {
 			const anchorId_0 = anchorIdByTurn.get(n_6);
 			if (anchorId_0 !== void 0) {
 				lastScrolledKeyRef.current = `${anchorId_0}:`;
@@ -120522,84 +120508,84 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			goToTurn(idx_4);
 			setJumpTargetId(turnAnchorIds[idx_4] ?? null);
 		};
-		$[139] = anchorIdByTurn;
-		$[140] = computedTurnMap;
-		$[141] = goToTurn;
-		$[142] = onNavigatedToEvent;
-		$[143] = scrollToEvent;
-		$[144] = turnAnchorIds;
-		$[145] = t38;
-	} else t38 = $[145];
-	const onGoToTurnJump = t38;
-	let t39;
-	if ($[146] !== goToTurn) {
-		t39 = () => goToTurn(0);
-		$[146] = goToTurn;
-		$[147] = t39;
-	} else t39 = $[147];
-	const onFirst = t39;
+		$[138] = anchorIdByTurn;
+		$[139] = computedTurnMap;
+		$[140] = goToTurn;
+		$[141] = onNavigatedToEvent;
+		$[142] = scrollToEvent;
+		$[143] = turnAnchorIds;
+		$[144] = t39;
+	} else t39 = $[144];
+	const onGoToTurnJump = t39;
 	let t40;
-	if ($[148] !== goToTurn || $[149] !== turnAnchorIds.length) {
-		t40 = () => goToTurn(turnAnchorIds.length - 1);
-		$[148] = goToTurn;
-		$[149] = turnAnchorIds.length;
-		$[150] = t40;
-	} else t40 = $[150];
-	const onLast = t40;
+	if ($[145] !== goToTurn) {
+		t40 = () => goToTurn(0);
+		$[145] = goToTurn;
+		$[146] = t40;
+	} else t40 = $[146];
+	const onFirst = t40;
 	let t41;
-	if ($[151] !== getEventFocusUrl || $[152] !== getEventFocusUrlArmed || $[153] !== onOpenEventFocus || $[154] !== running || $[155] !== transcriptFollow || $[156] !== turnAnchorIds) {
-		t41 = getEventFocusUrl && onOpenEventFocus ? () => {
+	if ($[147] !== goToTurn || $[148] !== turnAnchorIds.length) {
+		t41 = () => goToTurn(turnAnchorIds.length - 1);
+		$[147] = goToTurn;
+		$[148] = turnAnchorIds.length;
+		$[149] = t41;
+	} else t41 = $[149];
+	const onLast = t41;
+	let t42;
+	if ($[150] !== getEventFocusUrl || $[151] !== getEventFocusUrlArmed || $[152] !== onOpenEventFocus || $[153] !== running || $[154] !== transcriptFollow || $[155] !== turnAnchorIds) {
+		t42 = getEventFocusUrl && onOpenEventFocus ? () => {
 			const anchorId_1 = running && transcriptFollow === true ? turnAnchorIds[turnAnchorIds.length - 1] : turnAnchorIds[Math.max(0, currentTurnIndexRef.current)];
 			if (!anchorId_1) return;
 			const href_0 = getEventFocusUrlArmed?.(anchorId_1, anchorTabsRef.current.get(anchorId_1));
 			if (!href_0) return;
 			onOpenEventFocus(href_0);
 		} : void 0;
-		$[151] = getEventFocusUrl;
-		$[152] = getEventFocusUrlArmed;
-		$[153] = onOpenEventFocus;
-		$[154] = running;
-		$[155] = transcriptFollow;
-		$[156] = turnAnchorIds;
-		$[157] = t41;
-	} else t41 = $[157];
-	const onFocusCurrentTurn = t41;
-	let t42;
-	if ($[158] !== flattenedNodes) {
-		t42 = flattenedNodes.map(_temp7$7);
-		$[158] = flattenedNodes;
-		$[159] = t42;
-	} else t42 = $[159];
-	const trackedEventIds = t42;
-	const userScrolledRef = (0, import_react.useRef)(false);
+		$[150] = getEventFocusUrl;
+		$[151] = getEventFocusUrlArmed;
+		$[152] = onOpenEventFocus;
+		$[153] = running;
+		$[154] = transcriptFollow;
+		$[155] = turnAnchorIds;
+		$[156] = t42;
+	} else t42 = $[156];
+	const onFocusCurrentTurn = t42;
 	let t43;
-	if ($[160] !== computedTurnMap || $[161] !== scrollRef || $[162] !== turnAnchorIds) {
-		t43 = (eventId_2) => {
+	if ($[157] !== flattenedNodes) {
+		t43 = flattenedNodes.map(_temp7$7);
+		$[157] = flattenedNodes;
+		$[158] = t43;
+	} else t43 = $[158];
+	const trackedEventIds = t43;
+	const userScrolledRef = (0, import_react.useRef)(false);
+	let t44;
+	if ($[159] !== computedTurnMap || $[160] !== scrollRef || $[161] !== turnAnchorIds) {
+		t44 = (eventId_2) => {
 			if ((scrollRef?.current?.scrollTop ?? 0) > 0) userScrolledRef.current = true;
 			if (!userScrolledRef.current) return;
 			currentTurnIndexRef.current = anchorIndexForEvent(turnAnchorIds, computedTurnMap, eventId_2);
 		};
-		$[160] = computedTurnMap;
-		$[161] = scrollRef;
-		$[162] = turnAnchorIds;
-		$[163] = t43;
-	} else t43 = $[163];
-	const onTopEvent = t43;
-	let t44;
-	if ($[164] !== offsetTop) {
-		t44 = {
+		$[159] = computedTurnMap;
+		$[160] = scrollRef;
+		$[161] = turnAnchorIds;
+		$[162] = t44;
+	} else t44 = $[162];
+	const onTopEvent = t44;
+	let t45;
+	if ($[163] !== offsetTop) {
+		t45 = {
 			topOffset: offsetTop,
 			advanceDetectionPointAtEnd: false
 		};
-		$[164] = offsetTop;
-		$[165] = t44;
-	} else t44 = $[165];
-	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t44);
-	const t45 = turnAnchorIds.length > 0 ? onFirst : void 0;
-	const t46 = turnAnchorIds.length > 0 ? onLast : void 0;
-	let t47;
-	if ($[166] !== flattenedNodes.length || $[167] !== keyboardNavDisabled || $[168] !== onFocusCurrentTurn || $[169] !== onNext || $[170] !== onNextAgent || $[171] !== onPrev || $[172] !== onPrevAgent || $[173] !== scrollRef || $[174] !== t45 || $[175] !== t46) {
-		t47 = {
+		$[163] = offsetTop;
+		$[164] = t45;
+	} else t45 = $[164];
+	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t45);
+	const t46 = turnAnchorIds.length > 0 ? onFirst : void 0;
+	const t47 = turnAnchorIds.length > 0 ? onLast : void 0;
+	let t48;
+	if ($[165] !== flattenedNodes.length || $[166] !== keyboardNavDisabled || $[167] !== onFocusCurrentTurn || $[168] !== onNext || $[169] !== onNextAgent || $[170] !== onPrev || $[171] !== onPrevAgent || $[172] !== scrollRef || $[173] !== t46 || $[174] !== t47) {
+		t48 = {
 			listHandle,
 			scrollRef,
 			itemCount: flattenedNodes.length,
@@ -120608,63 +120594,63 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onPrevAgent,
 			onNextAgent,
 			onFocusCurrentTurn,
-			onFirst: t45,
-			onLast: t46,
+			onFirst: t46,
+			onLast: t47,
 			disabled: keyboardNavDisabled
 		};
-		$[166] = flattenedNodes.length;
-		$[167] = keyboardNavDisabled;
-		$[168] = onFocusCurrentTurn;
-		$[169] = onNext;
-		$[170] = onNextAgent;
-		$[171] = onPrev;
-		$[172] = onPrevAgent;
-		$[173] = scrollRef;
-		$[174] = t45;
-		$[175] = t46;
-		$[176] = t47;
-	} else t47 = $[176];
-	useTranscriptKeyboardNavigation(t47);
+		$[165] = flattenedNodes.length;
+		$[166] = keyboardNavDisabled;
+		$[167] = onFocusCurrentTurn;
+		$[168] = onNext;
+		$[169] = onNextAgent;
+		$[170] = onPrev;
+		$[171] = onPrevAgent;
+		$[172] = scrollRef;
+		$[173] = t46;
+		$[174] = t47;
+		$[175] = t48;
+	} else t48 = $[175];
+	useTranscriptKeyboardNavigation(t48);
 	const firstAnchorId = turnAnchorIds[0];
-	let t48;
-	if ($[177] !== computedTurnMap || $[178] !== firstAnchorId || $[179] !== turnAnchorIds.length) {
-		t48 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
-		$[177] = computedTurnMap;
-		$[178] = firstAnchorId;
-		$[179] = turnAnchorIds.length;
-		$[180] = t48;
-	} else t48 = $[180];
-	const totalTurns = t48;
 	let t49;
-	if ($[181] !== offsetTop || $[182] !== scrollRef) {
-		t49 = {
+	if ($[176] !== computedTurnMap || $[177] !== firstAnchorId || $[178] !== turnAnchorIds.length) {
+		t49 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
+		$[176] = computedTurnMap;
+		$[177] = firstAnchorId;
+		$[178] = turnAnchorIds.length;
+		$[179] = t49;
+	} else t49 = $[179];
+	const totalTurns = t49;
+	let t50;
+	if ($[180] !== offsetTop || $[181] !== scrollRef) {
+		t50 = {
 			stickyTop: offsetTop,
 			scrollRef
 		};
-		$[181] = offsetTop;
-		$[182] = scrollRef;
-		$[183] = t49;
-	} else t49 = $[183];
-	const stickyScroll = t49;
-	let t50;
-	if ($[184] !== keyboardNavDisabled || $[185] !== offsetTop || $[186] !== onGoToTurnJump || $[187] !== totalTurns || $[188] !== turnAnchorIds.length) {
-		t50 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
+		$[180] = offsetTop;
+		$[181] = scrollRef;
+		$[182] = t50;
+	} else t50 = $[182];
+	const stickyScroll = t50;
+	let t51;
+	if ($[183] !== keyboardNavDisabled || $[184] !== offsetTop || $[185] !== onGoToTurnJump || $[186] !== totalTurns || $[187] !== turnAnchorIds.length) {
+		t51 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
 			ref: goToTurnBarRef,
 			totalTurns,
 			offsetTop,
 			disabled: keyboardNavDisabled,
 			onJump: onGoToTurnJump
 		});
-		$[184] = keyboardNavDisabled;
-		$[185] = offsetTop;
-		$[186] = onGoToTurnJump;
-		$[187] = totalTurns;
-		$[188] = turnAnchorIds.length;
-		$[189] = t50;
-	} else t50 = $[189];
-	let t51;
-	if ($[190] !== backfilling || $[191] !== className || $[192] !== computedTurnMap || $[193] !== eventCallbacks || $[194] !== flattenedNodes || $[195] !== followRequested || $[196] !== id || $[197] !== mergedEventNodeContext || $[198] !== navOwned || $[199] !== renderAgentCard || $[200] !== rowSelection || $[201] !== running || $[202] !== scrollEventId || $[203] !== scrollRef || $[204] !== scrollToTopOnFinish) {
-		t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
+		$[183] = keyboardNavDisabled;
+		$[184] = offsetTop;
+		$[185] = onGoToTurnJump;
+		$[186] = totalTurns;
+		$[187] = turnAnchorIds.length;
+		$[188] = t51;
+	} else t51 = $[188];
+	let t52;
+	if ($[189] !== backfilling || $[190] !== className || $[191] !== computedTurnMap || $[192] !== eventCallbacks || $[193] !== flattenedNodes || $[194] !== followRequested || $[195] !== id || $[196] !== mergedEventNodeContext || $[197] !== navOwned || $[198] !== renderAgentCard || $[199] !== rowSelection || $[200] !== running || $[201] !== scrollEventId || $[202] !== scrollRef || $[203] !== scrollToTopOnFinish) {
+		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
 			id,
 			listHandle,
 			eventNodes: flattenedNodes,
@@ -120682,44 +120668,44 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			eventNodeContext: mergedEventNodeContext,
 			selection: rowSelection
 		});
-		$[190] = backfilling;
-		$[191] = className;
-		$[192] = computedTurnMap;
-		$[193] = eventCallbacks;
-		$[194] = flattenedNodes;
-		$[195] = followRequested;
-		$[196] = id;
-		$[197] = mergedEventNodeContext;
-		$[198] = navOwned;
-		$[199] = renderAgentCard;
-		$[200] = rowSelection;
-		$[201] = running;
-		$[202] = scrollEventId;
-		$[203] = scrollRef;
-		$[204] = scrollToTopOnFinish;
-		$[205] = t51;
-	} else t51 = $[205];
-	let t52;
-	if ($[206] !== t50 || $[207] !== t51) {
-		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			ref: rootRef,
-			children: [t50, t51]
-		});
-		$[206] = t50;
-		$[207] = t51;
-		$[208] = t52;
-	} else t52 = $[208];
+		$[189] = backfilling;
+		$[190] = className;
+		$[191] = computedTurnMap;
+		$[192] = eventCallbacks;
+		$[193] = flattenedNodes;
+		$[194] = followRequested;
+		$[195] = id;
+		$[196] = mergedEventNodeContext;
+		$[197] = navOwned;
+		$[198] = renderAgentCard;
+		$[199] = rowSelection;
+		$[200] = running;
+		$[201] = scrollEventId;
+		$[202] = scrollRef;
+		$[203] = scrollToTopOnFinish;
+		$[204] = t52;
+	} else t52 = $[204];
 	let t53;
-	if ($[209] !== stickyScroll || $[210] !== t52) {
-		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
-			value: stickyScroll,
-			children: t52
+	if ($[205] !== t51 || $[206] !== t52) {
+		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			ref: rootRef,
+			children: [t51, t52]
 		});
-		$[209] = stickyScroll;
-		$[210] = t52;
-		$[211] = t53;
-	} else t53 = $[211];
-	return t53;
+		$[205] = t51;
+		$[206] = t52;
+		$[207] = t53;
+	} else t53 = $[207];
+	let t54;
+	if ($[208] !== stickyScroll || $[209] !== t53) {
+		t54 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
+			value: stickyScroll,
+			children: t53
+		});
+		$[208] = stickyScroll;
+		$[209] = t53;
+		$[210] = t54;
+	} else t54 = $[210];
+	return t54;
 });
 function _temp$46(n_0) {
 	return isSelectableEvent(n_0.event);
@@ -120754,7 +120740,7 @@ function renderAgentCard(node, agentCardClassName) {
 	});
 }
 var TranscriptLayout = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(236);
+	const $ = (0, import_compiler_runtime.c)(235);
 	const { events, hiddenEventTypes, running: t1, backfilling: t2, scrollToTopOnFinish, scrollRef, offsetTop: t3, embedded: t4, timeline, deepLink, headroom, empty, listId, eventsListRef, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, onNavigatedToEvent, keyboardNavDisabled, selection, bulkCollapse, collapseState, outline, rightRail, eventNodeContext, className } = t0;
 	const running = t1 === void 0 ? false : t1;
 	const backfilling = t2 === void 0 ? false : t2;
@@ -121107,99 +121093,97 @@ var TranscriptLayout = (t0) => {
 	} else t34 = $[112];
 	const { effectiveInitialEventId } = useDeepLinkResolution(t34);
 	let t35;
-	if ($[113] !== bulkCollapse || $[114] !== collapseState || $[115] !== defaultCollapsedIds || $[116] !== eventNodes || $[117] !== events.length) {
+	if ($[113] !== bulkCollapse || $[114] !== collapseState || $[115] !== eventNodes || $[116] !== events.length) {
 		t35 = {
 			eventNodes,
-			defaultCollapsedIds,
 			collapseState,
 			bulkCollapse,
 			eventCount: events.length
 		};
 		$[113] = bulkCollapse;
 		$[114] = collapseState;
-		$[115] = defaultCollapsedIds;
-		$[116] = eventNodes;
-		$[117] = events.length;
-		$[118] = t35;
-	} else t35 = $[118];
+		$[115] = eventNodes;
+		$[116] = events.length;
+		$[117] = t35;
+	} else t35 = $[117];
 	const { onCollapseTranscript, onExpandNodes } = useTranscriptCollapse(t35);
 	const t36 = !!outline;
 	const t37 = outline?.collapsed;
 	let t38;
-	if ($[119] !== eventNodes || $[120] !== t36 || $[121] !== t37) {
+	if ($[118] !== eventNodes || $[119] !== t36 || $[120] !== t37) {
 		t38 = {
 			eventNodes,
 			hasOutline: t36,
 			outlineCollapsed: t37
 		};
-		$[119] = eventNodes;
-		$[120] = t36;
-		$[121] = t37;
-		$[122] = t38;
-	} else t38 = $[122];
+		$[118] = eventNodes;
+		$[119] = t36;
+		$[120] = t37;
+		$[121] = t38;
+	} else t38 = $[121];
 	const { isOutlineCollapsed, outlineHasNodes, onOutlineHasNodesChange } = useOutlineAutoHide(t38);
 	const hasMatchingEvents = eventNodes.length > 0;
 	let t39;
-	if ($[123] !== onHeadroomResetAnchor) {
+	if ($[122] !== onHeadroomResetAnchor) {
 		t39 = (debounce) => onHeadroomResetAnchor?.(debounce);
-		$[123] = onHeadroomResetAnchor;
-		$[124] = t39;
-	} else t39 = $[124];
+		$[122] = onHeadroomResetAnchor;
+		$[123] = t39;
+	} else t39 = $[123];
 	const handleLayoutShift = t39;
 	const railPanelScrollRef = (0, import_react.useRef)(null);
 	const t40 = outline?.scrollRef;
 	const t41 = outline?.collapsed ?? null;
 	let t42;
-	if ($[125] !== effectiveOffsetTop || $[126] !== t40 || $[127] !== t41) {
+	if ($[124] !== effectiveOffsetTop || $[125] !== t40 || $[126] !== t41) {
 		t42 = {
 			scrollRef: t40,
 			stickyTop: effectiveOffsetTop,
 			remountKey: t41
 		};
-		$[125] = effectiveOffsetTop;
-		$[126] = t40;
-		$[127] = t41;
-		$[128] = t42;
-	} else t42 = $[128];
+		$[124] = effectiveOffsetTop;
+		$[125] = t40;
+		$[126] = t41;
+		$[127] = t42;
+	} else t42 = $[127];
 	const t43 = rightRail?.panel != null;
 	let t44;
-	if ($[129] !== offsetTop || $[130] !== t43) {
+	if ($[128] !== offsetTop || $[129] !== t43) {
 		t44 = {
 			scrollRef: railPanelScrollRef,
 			stickyTop: offsetTop,
 			remountKey: t43
 		};
-		$[129] = offsetTop;
-		$[130] = t43;
-		$[131] = t44;
-	} else t44 = $[131];
+		$[128] = offsetTop;
+		$[129] = t43;
+		$[130] = t44;
+	} else t44 = $[130];
 	let t45;
-	if ($[132] !== t42 || $[133] !== t44) {
+	if ($[131] !== t42 || $[132] !== t44) {
 		t45 = [t42, t44];
-		$[132] = t42;
-		$[133] = t44;
-		$[134] = t45;
-	} else t45 = $[134];
+		$[131] = t42;
+		$[132] = t44;
+		$[133] = t45;
+	} else t45 = $[133];
 	let t46;
-	if ($[135] !== scrollRef || $[136] !== t45) {
+	if ($[134] !== scrollRef || $[135] !== t45) {
 		t46 = {
 			mainScrollRef: scrollRef,
 			sidebars: t45
 		};
-		$[135] = scrollRef;
-		$[136] = t45;
-		$[137] = t46;
-	} else t46 = $[137];
+		$[134] = scrollRef;
+		$[135] = t45;
+		$[136] = t46;
+	} else t46 = $[136];
 	useSidebarScrollCoupling(t46);
 	const scrollerHeight = useElementHeight(scrollRef);
 	let t47;
-	if ($[138] !== className) {
+	if ($[137] !== className) {
 		t47 = clsx(TranscriptLayout_module_default.root, className);
-		$[138] = className;
-		$[139] = t47;
-	} else t47 = $[139];
+		$[137] = className;
+		$[138] = t47;
+	} else t47 = $[138];
 	let t48;
-	if ($[140] !== handleLayoutShift || $[141] !== handleSwimLaneStickyChange || $[142] !== headroomHidden || $[143] !== highlightedKeys || $[144] !== isSwimLaneSticky || $[145] !== offsetTop || $[146] !== onMarkerNavigate || $[147] !== regionCounts || $[148] !== scrollRef || $[149] !== showSwimlanes || $[150] !== swimLaneStickyContentRef || $[151] !== swimlaneHeader || $[152] !== swimlaneNav || $[153] !== swimlanesDefaultCollapsed || $[154] !== timelineLayouts || $[155] !== views) {
+	if ($[139] !== handleLayoutShift || $[140] !== handleSwimLaneStickyChange || $[141] !== headroomHidden || $[142] !== highlightedKeys || $[143] !== isSwimLaneSticky || $[144] !== offsetTop || $[145] !== onMarkerNavigate || $[146] !== regionCounts || $[147] !== scrollRef || $[148] !== showSwimlanes || $[149] !== swimLaneStickyContentRef || $[150] !== swimlaneHeader || $[151] !== swimlaneNav || $[152] !== swimlanesDefaultCollapsed || $[153] !== timelineLayouts || $[154] !== views) {
 		t48 = showSwimlanes && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
 			scrollRef,
 			offsetTop,
@@ -121224,49 +121208,49 @@ var TranscriptLayout = (t0) => {
 				})
 			})
 		});
-		$[140] = handleLayoutShift;
-		$[141] = handleSwimLaneStickyChange;
-		$[142] = headroomHidden;
-		$[143] = highlightedKeys;
-		$[144] = isSwimLaneSticky;
-		$[145] = offsetTop;
-		$[146] = onMarkerNavigate;
-		$[147] = regionCounts;
-		$[148] = scrollRef;
-		$[149] = showSwimlanes;
-		$[150] = swimLaneStickyContentRef;
-		$[151] = swimlaneHeader;
-		$[152] = swimlaneNav;
-		$[153] = swimlanesDefaultCollapsed;
-		$[154] = timelineLayouts;
-		$[155] = views;
-		$[156] = t48;
-	} else t48 = $[156];
+		$[139] = handleLayoutShift;
+		$[140] = handleSwimLaneStickyChange;
+		$[141] = headroomHidden;
+		$[142] = highlightedKeys;
+		$[143] = isSwimLaneSticky;
+		$[144] = offsetTop;
+		$[145] = onMarkerNavigate;
+		$[146] = regionCounts;
+		$[147] = scrollRef;
+		$[148] = showSwimlanes;
+		$[149] = swimLaneStickyContentRef;
+		$[150] = swimlaneHeader;
+		$[151] = swimlaneNav;
+		$[152] = swimlanesDefaultCollapsed;
+		$[153] = timelineLayouts;
+		$[154] = views;
+		$[155] = t48;
+	} else t48 = $[155];
 	const t49 = embedded && TranscriptLayout_module_default.embedded;
 	const t50 = !outline && TranscriptLayout_module_default.noOutline;
 	const t51 = outline && isOutlineCollapsed && TranscriptLayout_module_default.outlineCollapsed;
 	let t52;
-	if ($[157] !== t49 || $[158] !== t50 || $[159] !== t51) {
+	if ($[156] !== t49 || $[157] !== t50 || $[158] !== t51) {
 		t52 = clsx(TranscriptLayout_module_default.container, t49, t50, t51);
-		$[157] = t49;
-		$[158] = t50;
-		$[159] = t51;
-		$[160] = t52;
-	} else t52 = $[160];
+		$[156] = t49;
+		$[157] = t50;
+		$[158] = t51;
+		$[159] = t52;
+	} else t52 = $[159];
 	const t53 = `${effectiveOffsetTop}px`;
 	const t54 = scrollerHeight ? `${scrollerHeight}px` : "100vh";
 	let t55;
-	if ($[161] !== t53 || $[162] !== t54) {
+	if ($[160] !== t53 || $[161] !== t54) {
 		t55 = cssVars$1({
 			"--outline-top": t53,
 			"--scroller-height": t54
 		});
-		$[161] = t53;
-		$[162] = t54;
-		$[163] = t55;
-	} else t55 = $[163];
+		$[160] = t53;
+		$[161] = t54;
+		$[162] = t55;
+	} else t55 = $[162];
 	let t56;
-	if ($[164] !== backfilling || $[165] !== collapseState || $[166] !== defaultCollapsedIds || $[167] !== effectiveOffsetTop || $[168] !== eventNodes || $[169] !== getEventUrl || $[170] !== isOutlineCollapsed || $[171] !== listId || $[172] !== onOutlineHasNodesChange || $[173] !== outline || $[174] !== outlineHasNodes || $[175] !== running || $[176] !== scrollRef || $[177] !== selectedRowName || $[178] !== showSwimlanes) {
+	if ($[163] !== backfilling || $[164] !== collapseState || $[165] !== defaultCollapsedIds || $[166] !== effectiveOffsetTop || $[167] !== eventNodes || $[168] !== getEventUrl || $[169] !== isOutlineCollapsed || $[170] !== listId || $[171] !== onOutlineHasNodesChange || $[172] !== outline || $[173] !== outlineHasNodes || $[174] !== running || $[175] !== scrollRef || $[176] !== selectedRowName || $[177] !== showSwimlanes) {
 		t56 = outline && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OutlineSidebar, {
 			outline,
 			isCollapsed: isOutlineCollapsed,
@@ -121283,25 +121267,25 @@ var TranscriptLayout = (t0) => {
 			collapseState,
 			getEventUrl
 		});
-		$[164] = backfilling;
-		$[165] = collapseState;
-		$[166] = defaultCollapsedIds;
-		$[167] = effectiveOffsetTop;
-		$[168] = eventNodes;
-		$[169] = getEventUrl;
-		$[170] = isOutlineCollapsed;
-		$[171] = listId;
-		$[172] = onOutlineHasNodesChange;
-		$[173] = outline;
-		$[174] = outlineHasNodes;
-		$[175] = running;
-		$[176] = scrollRef;
-		$[177] = selectedRowName;
-		$[178] = showSwimlanes;
-		$[179] = t56;
-	} else t56 = $[179];
+		$[163] = backfilling;
+		$[164] = collapseState;
+		$[165] = defaultCollapsedIds;
+		$[166] = effectiveOffsetTop;
+		$[167] = eventNodes;
+		$[168] = getEventUrl;
+		$[169] = isOutlineCollapsed;
+		$[170] = listId;
+		$[171] = onOutlineHasNodesChange;
+		$[172] = outline;
+		$[173] = outlineHasNodes;
+		$[174] = running;
+		$[175] = scrollRef;
+		$[176] = selectedRowName;
+		$[177] = showSwimlanes;
+		$[178] = t56;
+	} else t56 = $[178];
 	let t57;
-	if ($[180] !== backfilling || $[181] !== collapseState?.transcript || $[182] !== defaultCollapsedIds || $[183] !== effectiveInitialEventId || $[184] !== effectiveListId || $[185] !== effectiveOffsetTop || $[186] !== emptyBusy || $[187] !== emptyText || $[188] !== eventNodes || $[189] !== eventsListRef || $[190] !== getEventFocusUrl || $[191] !== getEventUrl || $[192] !== hasMatchingEvents || $[193] !== initialFollowRequested || $[194] !== initialMessageId || $[195] !== keyboardNavDisabled || $[196] !== linkingEnabled || $[197] !== mergedEventNodeContext || $[198] !== navLanes.lanes || $[199] !== onCollapseTranscript || $[200] !== onExpandNodes || $[201] !== onHeadroomResetAnchor || $[202] !== onHeadroomSetHidden || $[203] !== onLaneNext || $[204] !== onLanePrev || $[205] !== onNavigatedToEvent || $[206] !== onOpenEventFocus || $[207] !== running || $[208] !== scrollRef || $[209] !== scrollToTopOnFinish || $[210] !== selection || $[211] !== showSwimlanes) {
+	if ($[179] !== backfilling || $[180] !== collapseState?.transcript || $[181] !== defaultCollapsedIds || $[182] !== effectiveInitialEventId || $[183] !== effectiveListId || $[184] !== effectiveOffsetTop || $[185] !== emptyBusy || $[186] !== emptyText || $[187] !== eventNodes || $[188] !== eventsListRef || $[189] !== getEventFocusUrl || $[190] !== getEventUrl || $[191] !== hasMatchingEvents || $[192] !== initialFollowRequested || $[193] !== initialMessageId || $[194] !== keyboardNavDisabled || $[195] !== linkingEnabled || $[196] !== mergedEventNodeContext || $[197] !== navLanes.lanes || $[198] !== onCollapseTranscript || $[199] !== onExpandNodes || $[200] !== onHeadroomResetAnchor || $[201] !== onHeadroomSetHidden || $[202] !== onLaneNext || $[203] !== onLanePrev || $[204] !== onNavigatedToEvent || $[205] !== onOpenEventFocus || $[206] !== running || $[207] !== scrollRef || $[208] !== scrollToTopOnFinish || $[209] !== selection || $[210] !== showSwimlanes) {
 		t57 = hasMatchingEvents ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptViewNodes, {
 			ref: eventsListRef,
 			id: effectiveListId,
@@ -121336,65 +121320,65 @@ var TranscriptLayout = (t0) => {
 			text: emptyText,
 			busy: emptyBusy
 		}) : null;
-		$[180] = backfilling;
-		$[181] = collapseState?.transcript;
-		$[182] = defaultCollapsedIds;
-		$[183] = effectiveInitialEventId;
-		$[184] = effectiveListId;
-		$[185] = effectiveOffsetTop;
-		$[186] = emptyBusy;
-		$[187] = emptyText;
-		$[188] = eventNodes;
-		$[189] = eventsListRef;
-		$[190] = getEventFocusUrl;
-		$[191] = getEventUrl;
-		$[192] = hasMatchingEvents;
-		$[193] = initialFollowRequested;
-		$[194] = initialMessageId;
-		$[195] = keyboardNavDisabled;
-		$[196] = linkingEnabled;
-		$[197] = mergedEventNodeContext;
-		$[198] = navLanes.lanes;
-		$[199] = onCollapseTranscript;
-		$[200] = onExpandNodes;
-		$[201] = onHeadroomResetAnchor;
-		$[202] = onHeadroomSetHidden;
-		$[203] = onLaneNext;
-		$[204] = onLanePrev;
-		$[205] = onNavigatedToEvent;
-		$[206] = onOpenEventFocus;
-		$[207] = running;
-		$[208] = scrollRef;
-		$[209] = scrollToTopOnFinish;
-		$[210] = selection;
-		$[211] = showSwimlanes;
-		$[212] = t57;
-	} else t57 = $[212];
+		$[179] = backfilling;
+		$[180] = collapseState?.transcript;
+		$[181] = defaultCollapsedIds;
+		$[182] = effectiveInitialEventId;
+		$[183] = effectiveListId;
+		$[184] = effectiveOffsetTop;
+		$[185] = emptyBusy;
+		$[186] = emptyText;
+		$[187] = eventNodes;
+		$[188] = eventsListRef;
+		$[189] = getEventFocusUrl;
+		$[190] = getEventUrl;
+		$[191] = hasMatchingEvents;
+		$[192] = initialFollowRequested;
+		$[193] = initialMessageId;
+		$[194] = keyboardNavDisabled;
+		$[195] = linkingEnabled;
+		$[196] = mergedEventNodeContext;
+		$[197] = navLanes.lanes;
+		$[198] = onCollapseTranscript;
+		$[199] = onExpandNodes;
+		$[200] = onHeadroomResetAnchor;
+		$[201] = onHeadroomSetHidden;
+		$[202] = onLaneNext;
+		$[203] = onLanePrev;
+		$[204] = onNavigatedToEvent;
+		$[205] = onOpenEventFocus;
+		$[206] = running;
+		$[207] = scrollRef;
+		$[208] = scrollToTopOnFinish;
+		$[209] = selection;
+		$[210] = showSwimlanes;
+		$[211] = t57;
+	} else t57 = $[211];
 	let t58;
-	if ($[213] !== t52 || $[214] !== t55 || $[215] !== t56 || $[216] !== t57) {
+	if ($[212] !== t52 || $[213] !== t55 || $[214] !== t56 || $[215] !== t57) {
 		t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t52,
 			style: t55,
 			children: [t56, t57]
 		});
-		$[213] = t52;
-		$[214] = t55;
-		$[215] = t56;
-		$[216] = t57;
-		$[217] = t58;
-	} else t58 = $[217];
+		$[212] = t52;
+		$[213] = t55;
+		$[214] = t56;
+		$[215] = t57;
+		$[216] = t58;
+	} else t58 = $[216];
 	let t59;
-	if ($[218] !== t48 || $[219] !== t58) {
+	if ($[217] !== t48 || $[218] !== t58) {
 		t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: TranscriptLayout_module_default.main,
 			children: [t48, t58]
 		});
-		$[218] = t48;
-		$[219] = t58;
-		$[220] = t59;
-	} else t59 = $[220];
+		$[217] = t48;
+		$[218] = t58;
+		$[219] = t59;
+	} else t59 = $[219];
 	let t60;
-	if ($[221] !== offsetTop || $[222] !== rightRail || $[223] !== scrollRef || $[224] !== scrollerHeight) {
+	if ($[220] !== offsetTop || $[221] !== rightRail || $[222] !== scrollRef || $[223] !== scrollerHeight) {
 		t60 = rightRail && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailDock, {
 			rail: rightRail.rail,
 			panel: rightRail.panel,
@@ -121409,43 +121393,43 @@ var TranscriptLayout = (t0) => {
 			panelMaxWidth: rightRail.panelMaxWidth,
 			label: rightRail.label
 		});
-		$[221] = offsetTop;
-		$[222] = rightRail;
-		$[223] = scrollRef;
-		$[224] = scrollerHeight;
-		$[225] = t60;
-	} else t60 = $[225];
+		$[220] = offsetTop;
+		$[221] = rightRail;
+		$[222] = scrollRef;
+		$[223] = scrollerHeight;
+		$[224] = t60;
+	} else t60 = $[224];
 	let t61;
-	if ($[226] !== t47 || $[227] !== t59 || $[228] !== t60) {
+	if ($[225] !== t47 || $[226] !== t59 || $[227] !== t60) {
 		t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t47,
 			children: [t59, t60]
 		});
-		$[226] = t47;
-		$[227] = t59;
-		$[228] = t60;
-		$[229] = t61;
-	} else t61 = $[229];
+		$[225] = t47;
+		$[226] = t59;
+		$[227] = t60;
+		$[228] = t61;
+	} else t61 = $[228];
 	let t62;
-	if ($[230] !== selectByRowKey || $[231] !== t61) {
+	if ($[229] !== selectByRowKey || $[230] !== t61) {
 		t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineRowSelectContext.Provider, {
 			value: selectByRowKey,
 			children: t61
 		});
-		$[230] = selectByRowKey;
-		$[231] = t61;
-		$[232] = t62;
-	} else t62 = $[232];
+		$[229] = selectByRowKey;
+		$[230] = t61;
+		$[231] = t62;
+	} else t62 = $[231];
 	let t63;
-	if ($[233] !== selectBySpanId || $[234] !== t62) {
+	if ($[232] !== selectBySpanId || $[233] !== t62) {
 		t63 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineSelectContext.Provider, {
 			value: selectBySpanId,
 			children: t62
 		});
-		$[233] = selectBySpanId;
-		$[234] = t62;
-		$[235] = t63;
-	} else t63 = $[235];
+		$[232] = selectBySpanId;
+		$[233] = t62;
+		$[234] = t63;
+	} else t63 = $[234];
 	return t63;
 };
 function _temp$45() {}
@@ -124057,7 +124041,7 @@ var RetryAttemptCard = (t0) => {
 	return t15;
 };
 var RetryEventsView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(19);
+	const $ = (0, import_compiler_runtime.c)(21);
 	const { retry, listId, scrollRef } = t0;
 	let ids;
 	if ($[0] !== retry.events) {
@@ -124069,63 +124053,60 @@ var RetryEventsView = (t0) => {
 	const initialCollapsed = ids;
 	const [transcriptCollapsed, setTranscriptCollapsed] = (0, import_react.useState)(void 0);
 	const [bulkCollapse, setBulkCollapse] = (0, import_react.useState)("expand");
-	let t1;
-	if ($[2] !== initialCollapsed || $[3] !== transcriptCollapsed) {
-		t1 = transcriptCollapsed ? {
-			...initialCollapsed,
-			...transcriptCollapsed
-		} : Object.keys(initialCollapsed).length > 0 ? initialCollapsed : void 0;
-		$[2] = initialCollapsed;
-		$[3] = transcriptCollapsed;
-		$[4] = t1;
-	} else t1 = $[4];
-	const effectiveCollapsed = t1;
+	const t1 = transcriptCollapsed ?? initialCollapsed;
 	let t2;
-	let t3;
-	if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[2] !== initialCollapsed) {
 		t2 = (nodeId, collapsed) => setTranscriptCollapsed((prev) => ({
-			...prev,
+			...prev ?? initialCollapsed,
 			[nodeId]: collapsed
 		}));
+		$[2] = initialCollapsed;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== bulkCollapse || $[5] !== initialCollapsed) {
 		t3 = (ids_0) => {
-			setTranscriptCollapsed(ids_0);
+			setTranscriptCollapsed(bulkCollapse === "expand" ? {
+				...ids_0,
+				...initialCollapsed
+			} : ids_0);
 			setBulkCollapse(void 0);
 		};
-		$[5] = t2;
+		$[4] = bulkCollapse;
+		$[5] = initialCollapsed;
 		$[6] = t3;
-	} else {
-		t2 = $[5];
-		t3 = $[6];
-	}
+	} else t3 = $[6];
 	let t4;
-	if ($[7] !== effectiveCollapsed) {
+	if ($[7] !== t1 || $[8] !== t2 || $[9] !== t3) {
 		t4 = {
-			transcript: effectiveCollapsed,
+			transcript: t1,
 			onCollapseTranscript: t2,
 			onSetTranscriptCollapsed: t3
 		};
-		$[7] = effectiveCollapsed;
-		$[8] = t4;
-	} else t4 = $[8];
+		$[7] = t1;
+		$[8] = t2;
+		$[9] = t3;
+		$[10] = t4;
+	} else t4 = $[10];
 	const collapseState = t4;
 	let t5;
-	if ($[9] !== retry.events) {
+	if ($[11] !== retry.events) {
 		t5 = retry.events || [];
-		$[9] = retry.events;
-		$[10] = t5;
-	} else t5 = $[10];
+		$[11] = retry.events;
+		$[12] = t5;
+	} else t5 = $[12];
 	let t6;
-	if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
 		t6 = { showSwimlanes: false };
-		$[11] = t6;
-	} else t6 = $[11];
+		$[13] = t6;
+	} else t6 = $[13];
 	let t7;
-	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[14] === Symbol.for("react.memo_cache_sentinel")) {
 		t7 = { inlineExpansionUX: true };
-		$[12] = t7;
-	} else t7 = $[12];
+		$[14] = t7;
+	} else t7 = $[14];
 	let t8;
-	if ($[13] !== bulkCollapse || $[14] !== collapseState || $[15] !== listId || $[16] !== scrollRef || $[17] !== t5) {
+	if ($[15] !== bulkCollapse || $[16] !== collapseState || $[17] !== listId || $[18] !== scrollRef || $[19] !== t5) {
 		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: "text-size-small",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
@@ -124140,13 +124121,13 @@ var RetryEventsView = (t0) => {
 				keyboardNavDisabled: true
 			})
 		});
-		$[13] = bulkCollapse;
-		$[14] = collapseState;
-		$[15] = listId;
-		$[16] = scrollRef;
-		$[17] = t5;
-		$[18] = t8;
-	} else t8 = $[18];
+		$[15] = bulkCollapse;
+		$[16] = collapseState;
+		$[17] = listId;
+		$[18] = scrollRef;
+		$[19] = t5;
+		$[20] = t8;
+	} else t8 = $[20];
 	return t8;
 };
 var RetryTerminalAnchor_module_default = {
@@ -126841,24 +126822,23 @@ var SampleScansSidebar_module_default = {
 var EMPTY_COLLAPSE = {};
 var noopCollapse = () => {};
 var TranscriptPreview = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(4);
+	const $ = (0, import_compiler_runtime.c)(3);
 	const { id, events } = t0;
-	const { eventNodes, defaultCollapsedIds } = useEventNodes(events, false);
+	const { eventNodes } = useEventNodes(events, false);
 	let t1;
-	if ($[0] !== defaultCollapsedIds || $[1] !== eventNodes || $[2] !== id) {
+	if ($[0] !== eventNodes || $[1] !== id) {
 		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptViewNodes, {
 			id,
 			eventNodes,
-			defaultCollapsedIds,
+			defaultCollapsedIds: EMPTY_COLLAPSE,
 			collapsedTranscript: EMPTY_COLLAPSE,
 			onCollapseTranscript: noopCollapse,
 			keyboardNavDisabled: true
 		});
-		$[0] = defaultCollapsedIds;
-		$[1] = eventNodes;
-		$[2] = id;
-		$[3] = t1;
-	} else t1 = $[3];
+		$[0] = eventNodes;
+		$[1] = id;
+		$[2] = t1;
+	} else t1 = $[2];
 	return t1;
 };
 /**
@@ -130170,8 +130150,8 @@ var summarizeChildren = (span) => {
 * may be unfetched — collapsing a span covering a million events costs
 * nothing); runs render as one merged row.
 */ var ChunkedRowView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(25);
-	const { row, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(29);
+	const { row, eventCallbacks, collapsedOverrides } = t0;
 	let t1;
 	if ($[0] !== row) {
 		t1 = row.kind === "event" ? eventNode(row.ev, rowNodeId(row), row.depth) : void 0;
@@ -130248,17 +130228,30 @@ var summarizeChildren = (span) => {
 		} else t4 = $[21];
 		return t4;
 	}
+	if (!node) return null;
 	let t2;
-	if ($[22] !== eventCallbacks || $[23] !== node) {
-		t2 = node ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedEventNode, {
+	if ($[22] !== collapsedOverrides || $[23] !== eventCallbacks || $[24] !== node) {
+		t2 = eventCallbacks && isDiffOnlyStateChange(node.event) ? {
+			...eventCallbacks,
+			getCollapsed: (id) => id === node.id ? collapsedOverrides?.[id] ?? true : eventCallbacks.getCollapsed?.(id) ?? false
+		} : eventCallbacks;
+		$[22] = collapsedOverrides;
+		$[23] = eventCallbacks;
+		$[24] = node;
+		$[25] = t2;
+	} else t2 = $[25];
+	const callbacks = t2;
+	let t3;
+	if ($[26] !== callbacks || $[27] !== node) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedEventNode, {
 			node,
-			eventCallbacks
-		}) : null;
-		$[22] = eventCallbacks;
-		$[23] = node;
-		$[24] = t2;
-	} else t2 = $[24];
-	return t2;
+			eventCallbacks: callbacks
+		});
+		$[26] = callbacks;
+		$[27] = node;
+		$[28] = t3;
+	} else t3 = $[28];
+	return t3;
 };
 var ChunkedTranscriptPanel_module_default = {
 	layout: "_layout_6xi98_1",
@@ -130628,7 +130621,8 @@ var ChunkedTranscriptPanel_module_default = {
 							style: { paddingLeft: `${slot.row.depth <= 1 ? slot.row.depth * .7 : (.7 + slot.row.depth - 1) * 1}em` },
 							children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChunkedRowView, {
 								row: slot.row,
-								eventCallbacks
+								eventCallbacks,
+								collapsedOverrides
 							})
 						}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { className: ChunkedTranscriptPanel_module_default.placeholder })
 					}, item.key);
