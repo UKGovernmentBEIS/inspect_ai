@@ -386,9 +386,14 @@ async def _openai_input_item_from_chat_message(
             message, model_info, synthesize_phase, swap_todo_write
         )
     elif message.role == "tool":
-        # recover the original call (by call_id) to replay the matching output item
-        responses_tool_call = assistant_internal().tool_calls.get(
-            message.tool_call_id or str(message.function)
+        # recover the original call (by call_id) to replay the matching output item.
+        # a tool result can arrive without a call id (valid for the Responses API), so
+        # only fall back to the function name when there is one
+        call_id = message.tool_call_id or (
+            str(message.function) if message.function else None
+        )
+        responses_tool_call = (
+            assistant_internal().tool_calls.get(call_id) if call_id is not None else None
         )
         if (
             responses_tool_call is not None
@@ -412,25 +417,27 @@ async def _openai_input_item_from_chat_message(
             responses_tool_call is not None
             and responses_tool_call["type"] == "custom_tool_call"
         ):
-            return [
-                ResponseCustomToolCallOutputParam(
-                    type="custom_tool_call_output",
-                    call_id=message.tool_call_id or str(message.function),
-                    output=message.error.message
-                    if message.error is not None
-                    else await _openai_responses_custom_tool_call_output(message),
-                )
-            ]
+            custom_output: Any = {
+                "type": "custom_tool_call_output",
+                "output": message.error.message
+                if message.error is not None
+                else await _openai_responses_custom_tool_call_output(message),
+            }
+            # the Responses API accepts a tool output with no call id, so omit the key
+            # rather than sending the literal string "None"
+            if call_id is not None:
+                custom_output["call_id"] = call_id
+            return [cast(ResponseCustomToolCallOutputParam, custom_output)]
         else:
-            return [
-                FunctionCallOutput(
-                    type="function_call_output",
-                    call_id=message.tool_call_id or str(message.function),
-                    output=message.error.message
-                    if message.error is not None
-                    else await _openai_responses_function_call_output(message),
-                )
-            ]
+            function_output: Any = {
+                "type": "function_call_output",
+                "output": message.error.message
+                if message.error is not None
+                else await _openai_responses_function_call_output(message),
+            }
+            if call_id is not None:
+                function_output["call_id"] = call_id
+            return [cast(FunctionCallOutput, function_output)]
 
     else:
         raise ValueError(f"Unexpected message role '{message.role}'")

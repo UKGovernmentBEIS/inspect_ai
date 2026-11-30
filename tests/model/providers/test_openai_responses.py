@@ -11,7 +11,7 @@ from inspect_ai._util.constants import NO_CONTENT
 from inspect_ai._util.content import ContentReasoning, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.model import GenerateConfig, ModelOutput, get_model
-from inspect_ai.model._chat_message import ChatMessageAssistant
+from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
 from inspect_ai.model._openai_responses import (
     MESSAGE_ID,
     MESSAGE_PHASE,
@@ -2941,3 +2941,28 @@ def test_responses_api_provider_ids_logged_without_raw_calls(tmp_path) -> None:
         ModelRequestId(id="req_rate_limited", header="x-request-id", status=429),
         ModelRequestId(id="req_ok", header="x-request-id", status=200),
     ]
+
+
+async def test_tool_output_without_call_id_omits_call_id() -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import openai_responses_inputs
+
+    init_sample_assistant_internal()
+    result = ChatMessageTool(content="ok")
+
+    items: list[Any] = await openai_responses_inputs([result])
+
+    assert items[0]["type"] == "function_call_output"
+    assert "call_id" not in items[0]
+
+
+async def test_tool_output_with_function_name_uses_it_as_call_id() -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import openai_responses_inputs
+
+    init_sample_assistant_internal()
+    result = ChatMessageTool(content="ok", function="create_goal")
+
+    items: list[Any] = await openai_responses_inputs([result])
+
+    assert items[0]["call_id"] == "create_goal"
