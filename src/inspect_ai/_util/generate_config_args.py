@@ -23,11 +23,12 @@ is a mapping of everything rather than a parameter per option.
 """
 
 import json
+import re
 from typing import Any
 
 import click
 import yaml
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.error import PrerequisiteError
@@ -104,8 +105,20 @@ def config_from_locals(locals: dict[str, Any]) -> GenerateConfigArgs:
                         policy = CachePolicy.from_string(value)
                         if policy is not None:
                             value = policy
+                        elif re.fullmatch(
+                            r"[+-]?[0-9]+[A-Za-z]+", value
+                        ) and not filesystem(value).exists(value):
+                            raise PrerequisiteError(
+                                f"Invalid expiry: {value}. Use s, m, h, D, W, M, or Y."
+                            )
                         else:
-                            value = CachePolicy.model_validate(resolve_args(value))
+                            cache_args = resolve_args(value)
+                            try:
+                                value = CachePolicy.model_validate(cache_args)
+                            except ValidationError as ex:
+                                raise PrerequisiteError(
+                                    f"Invalid cache policy in {value}: {ex}"
+                                ) from ex
                     case int():
                         value = CachePolicy(expiry=f"{value}D")
 

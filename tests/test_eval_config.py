@@ -68,6 +68,42 @@ def assert_cli_success(result: Result) -> None:
     assert result.exit_code == 0, f"{result.output}\n{result.exception}"
 
 
+def test_eval_cache_help_examples() -> None:
+    result = run_eval_cli(["--help"])
+    assert_cli_success(result)
+    assert "1h, 3D, 6M" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("cache", ["3d", "cache.yaml"])
+def test_eval_rejects_invalid_cache_expiry_before_launch(
+    cache: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cache.yaml").write_text("expiry: 3d\n", encoding="utf-8")
+
+    with patch.object(cli_eval, "eval_exec") as launch:
+        result = run_eval_cli(["--model", "mockllm/model", "--cache", cache])
+
+    assert result.exit_code != 0
+    assert "Invalid expiry: 3d" in str(result.exception)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("cache", ["3D", "cache.yaml", "3d"])
+def test_eval_accepts_valid_cache_expiry(
+    cache: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for path in ("cache.yaml", "3d"):
+        (tmp_path / path).write_text("expiry: 3D\n", encoding="utf-8")
+
+    with patch.object(cli_eval, "eval_exec") as launch:
+        result = run_eval_cli(["--model", "mockllm/model", "--cache", cache])
+
+    assert_cli_success(result)
+    assert launch.call_args.kwargs["cache"].expiry == "3D"
+
+
 def test_run_config_rejects_unknown_top_level_field():
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         RunConfigInput.model_validate({"unknown_field": "value"})

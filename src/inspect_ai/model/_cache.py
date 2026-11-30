@@ -88,7 +88,7 @@ def _cache_entry_path(entry: "CacheEntry") -> Path | None:
 
 def _parse_expiry(period: str) -> int:
     """Returns the number of seconds in the period where period is a string of the format "12h" or "1W" etc."""
-    factor = period[-1]
+    factor = period[-1:]
     match factor:
         case "s":
             return int(period[:-1])
@@ -132,6 +132,17 @@ class CachePolicy(BaseModel):
     be included in the cache key. This allows for more fine-grained
     control over the cache key generation."""
 
+    @field_validator("expiry")
+    @classmethod
+    def _validate_expiry(cls, expiry: str | None, info: ValidationInfo) -> str | None:
+        # Older failed evaluations may have recorded an invalid expiry in the log.
+        deserializing = isinstance(info.context, dict) and info.context.get(
+            DESERIALIZING, False
+        )
+        if expiry is not None and not deserializing:
+            _parse_expiry(expiry)
+        return expiry
+
     @model_validator(mode="before")
     @classmethod
     def _missing_expiry_is_none(cls, data: Any, info: ValidationInfo) -> Any:
@@ -152,9 +163,8 @@ class CachePolicy(BaseModel):
     @staticmethod
     def from_string(expiry: str) -> Optional["CachePolicy"]:
         try:
-            _parse_expiry(expiry)  # confirm this is a legit expiry
             return CachePolicy(expiry=expiry)
-        except ValueError:
+        except ValidationError:
             return None
 
 

@@ -65,6 +65,14 @@ from inspect_ai.solver import Generate, TaskState, generate, solver
 from inspect_ai.tool import ToolCall, ToolInfo, ToolParam, ToolParams
 
 
+def test_cache_policy_reads_invalid_expiry_from_older_log() -> None:
+    policy = CachePolicy.model_validate(
+        {"expiry": "3d"}, context=get_deserializing_context()
+    )
+
+    assert policy.expiry == "3d"
+
+
 async def test_cache_separates_model_args(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
