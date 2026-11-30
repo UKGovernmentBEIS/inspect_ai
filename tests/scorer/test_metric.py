@@ -679,6 +679,24 @@ def test_grouped_mean_multiple():
     assert result["all"] == 4.0
 
 
+@pytest.mark.parametrize(
+    "metric,expected_keys",
+    [
+        (grouped(mean(), "group"), ["all", "A", "B"]),
+        (grouped(mean(), "group", all=False), ["A", "B"]),
+        (grouped(mean(), "group", all_label="overall"), ["overall", "A", "B"]),
+    ],
+)
+def test_grouped_key_order(metric: Metric, expected_keys: list[str]) -> None:
+    scores = [
+        SampleScore(score=Score(value=1), sample_metadata={"group": group})
+        for group in ["B", "A"]
+    ]
+    result = cast(MetricProtocol, metric)(scores)
+    assert isinstance(result, dict)
+    assert list(result) == expected_keys
+
+
 def test_grouped_mean_error():
     metric = grouped(mean(), group_key="group")
     with pytest.raises(ValueError):
@@ -954,13 +972,13 @@ def test_dict_metric_same_metric_with_other_params():
     metrics = results[0].metrics
     assert list(metrics) == [
         "stderr",
+        "grouped_all",
         "grouped_a",
         "grouped_b",
-        "grouped_all",
         "stderr2",
+        "grouped_all2",
         "grouped_a2",
         "grouped_b2",
-        "grouped_all2",
         "nested_list_metric_0",
         "nested_list_metric_1",
         "nested_list_metric_02",
