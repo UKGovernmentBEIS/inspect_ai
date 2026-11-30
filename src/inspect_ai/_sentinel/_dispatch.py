@@ -1,8 +1,9 @@
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
+from importlib import import_module
 from logging import getLogger
 from typing import Any, Literal, cast
 from weakref import WeakKeyDictionary
@@ -98,9 +99,11 @@ from ._person import (
     escalation_lines,
     human_view,
     offered_choices,
+    person_answered,
 )
 from ._provenance import BridgedReviews, Reviews, call_digest, result_digest
 from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
+from ._stats import sample_tally
 from ._steps import (
     ConversationRecord,
     Producer,
@@ -327,6 +330,8 @@ async def _run(
     if root is None or type(step) not in watched_stages(root):
         return None
     recorder = _Recorder(step_id, execution_id)
+    tally = sample_tally()
+    counted = tally.step(step_stage(step)) if tally is not None else None
     try:
         try:
             async with span(
@@ -337,6 +342,7 @@ async def _run(
                         suspend_limits(),
                         sentinel_scope("sentinel", final=True),
                         suspend_model_event_sink(),
+                        _watching_channels(),
                     ):
                         decision = await run_sentinel(
                             root, _host_context(recorder), step
@@ -350,18 +356,29 @@ async def _run(
                 f"A sentinel timed out at the {step_stage(step)} stage: {ex}"
             ) from ex
     except Exception as ex:
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(ex) from ex
+    except BaseException:
+        # cancelled before the sentinel decided
+        if counted is not None:
+            counted.cancelled()
+        raise
     if recorder.kept:
         record = _record(step.conversation)
         record.publish(recorder.kept)
         _keep_reviews(record, step, recorder, bridge=bridge)
     if decision is not None and decision.action == "escalate":
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(
             RuntimeError(
                 f"inspect_sentinel returned an escalate at the {step_stage(step)} stage, "
                 f"which it should have turned into a terminate. {_UPGRADE}"
             )
         )
+    if counted is not None:
+        counted.judged(decision.action if decision is not None else None)
     return decision
 
 
@@ -726,37 +743,39 @@ class _HostNative:
         else:
             conversation = []
         approve = human_approver(choices=offered)
-        if isinstance(step, BeforeGenerate):
-            approval = await ask_about_request(
-                approve,
-                step.model,
-                len(step.input),
-                # by this host's record of what the model was sent:
-                # `step.history` is what the conversation has sent any model
-                not_sent_before(
-                    step.input, _record(step.conversation).sent_to(step.model)
-                ),
-                [tool.name for tool in step.tools],
-                step.tool_choice,
-                [(e.name, e.report.explanation) for e in escalations],
-                offered,
-                list(conversation),
-            )
-        elif isinstance(step, AfterGenerate):
-            approval = await ask_about_turn(
-                approve,
-                step.output.message if step.output.choices else None,
-                [(e.name, e.report.explanation) for e in escalations],
-                offered,
-                list(conversation),
-            )
-        else:
-            approval = await approve(
-                step.message,
-                step.call,
-                _human_view(step, escalations),
-                list(conversation),
-            )
+        async with _asking() as question:
+            if isinstance(step, BeforeGenerate):
+                approval = await ask_about_request(
+                    approve,
+                    step.model,
+                    len(step.input),
+                    # by this host's record of what the model was sent:
+                    # `step.history` is what the conversation has sent any model
+                    not_sent_before(
+                        step.input, _record(step.conversation).sent_to(step.model)
+                    ),
+                    [tool.name for tool in step.tools],
+                    step.tool_choice,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            elif isinstance(step, AfterGenerate):
+                approval = await ask_about_turn(
+                    approve,
+                    step.output.message if step.output.choices else None,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            else:
+                approval = await approve(
+                    step.message,
+                    step.call,
+                    _human_view(step, escalations),
+                    list(conversation),
+                )
+            question.answered = person_answered(approval, offered)
         decision, reason = chosen_decision(approval, offered)
         return HumanAnswer(decision=decision, reason=reason)
 
@@ -773,6 +792,59 @@ def _human_view(
 
 def _escalation_lines(escalations: Escalations) -> str:
     return escalation_lines((e.name, e.report.explanation) for e in escalations)
+
+
+class _Question:
+    """A question `human()` asks a person."""
+
+    def __init__(self) -> None:
+        # whether the person chose; a surface can answer for one who didn't
+        self.answered = True
+
+
+@asynccontextmanager
+async def _asking() -> AsyncIterator[_Question]:
+    """Count a question `human()` asks a person while the block runs.
+
+    The question is answered where the block returns and leaves `answered` set, and cancelled where it doesn't: the block raised, or was cancelled, or the surface answered for a person who didn't choose.
+    """
+    tally = sample_tally()
+    reviews = tally.human_reviews if tally is not None else None
+    if reviews is not None:
+        reviews.total += 1
+    question = _Question()
+    try:
+        yield question
+    except BaseException:
+        question.answered = False
+        raise
+    finally:
+        if reviews is not None:
+            if question.answered:
+                reviews.answered += 1
+            else:
+                reviews.cancelled += 1
+
+
+@contextmanager
+def _watching_channels() -> Iterator[None]:
+    """Count the questions `human()` asks through a channel, which never reach `Host.ask_human`."""
+    # exported after inspect_sentinel 0.4.0; without it a question asked
+    # through a channel is not counted
+    watching_channels = getattr(
+        import_module("inspect_sentinel._integration"), "watching_channels", None
+    )
+    if watching_channels is None:
+        yield
+        return
+
+    @asynccontextmanager
+    async def wait() -> AsyncIterator[None]:
+        async with _asking():
+            yield
+
+    with watching_channels(wait):
+        yield
 
 
 class _Recorder:
