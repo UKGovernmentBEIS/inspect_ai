@@ -1094,7 +1094,7 @@ The flag is applied to both the model and tokenizer `from_pretrained()` calls.
 
 ### Generation Config
 
-`transformers` applies the model repository's `generation_config.json` to every generation. Inspect sets `do_sample`, `max_new_tokens`, and any of `temperature`, `top_p`, `top_k`, and stop sequences that your `GenerateConfig` specifies; every other field (for example `repetition_penalty`, `num_beams`, or `sequence_bias`) comes from the repository. Use the `generation_config` model arg to change this:
+`transformers` applies the model repository's `generation_config.json` to every generation. Inspect sets `do_sample`, `max_new_tokens`, and any of `temperature`, `top_p`, `top_k`, and stop sequences that your `GenerateConfig` specifies; every other field (for example `repetition_penalty`, `num_beams`, or `sequence_bias`) comes from the repository, except `pad_token_id`, which Inspect overrides with the tokenizer's EOS token ID at generation time. Use the `generation_config` model arg to select the base configuration:
 
 | Value | Behavior |
 |---|---|
@@ -1103,7 +1103,7 @@ The flag is applied to both the model and tokenizer `from_pretrained()` calls.
 | path or Hub id | Load the generation config from that location instead (for example, the model the repository was fine-tuned from), using the model's generation config class. |
 | `transformers.GenerationConfig` (Python only) | Passed to `from_pretrained()`, which uses it in place of the repository's config. Recorded with source `object`. |
 
-`default` is not available for models that use a `GenerationConfig` subclass (for example, diffusion models), since their settings have no defaults; use a path instead. With `default` or a path, the BOS, EOS, PAD and decoder start token ids are still taken from the repository, because they refer to its tokenizer's vocabulary and generation needs the EOS token to stop.
+`default` is not available for models that use a `GenerationConfig` subclass (for example, diffusion models), since their settings have no defaults; use a path instead. With `default` or a path, the BOS, EOS, PAD and decoder start token ids in the generation config are still taken from the repository, because they refer to its tokenizer's vocabulary and generation needs the EOS token to stop.
 
 ``` bash
 inspect eval gsm8k.py --model hf/some-org/fine-tuned-model -M generation_config=default
