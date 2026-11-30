@@ -3,9 +3,11 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
+from datetime import datetime
 from importlib import import_module
 from logging import getLogger
 from typing import Any, Literal, cast
+from typing import Protocol as TypingProtocol
 from weakref import WeakKeyDictionary
 
 from inspect_sentinel import (
@@ -762,7 +764,36 @@ def _watching_channels() -> Iterator[None]:
         yield
 
 
+class _Times(TypingProtocol):
+    """When the function a record is about ran, as inspect_sentinel's runner measures it (its `FunctionTimes`)."""
+
+    @property
+    def timestamp(self) -> datetime: ...
+
+    @property
+    def completed(self) -> datetime: ...
+
+    @property
+    def working_time(self) -> float: ...
+
+
+def _timing(times: _Times | None) -> dict[str, Any]:
+    # an inspect_sentinel whose runner doesn't time the functions passes no
+    # times, and the event is stamped when it is written
+    if times is None:
+        return {}
+    return {
+        "timestamp": times.timestamp,
+        "completed": times.completed,
+        "working_time": times.working_time,
+    }
+
+
 class _Recorder:
+    # asks inspect_sentinel's runner to pass each record's `times` (its
+    # `TimedRecorder`); a runner that doesn't know of it passes none
+    takes_times = True
+
     def __init__(
         self,
         step_id: str,
@@ -775,7 +806,13 @@ class _Recorder:
         self.kept: list[HumanDecision] = []
 
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         report = reported.report
         if isinstance(report, Observation):
@@ -790,6 +827,7 @@ class _Recorder:
                 explanation=report.explanation,
                 references=report.references,
                 metadata=report.metadata,
+                times=times,
             )
         else:
             self._emit_decision(
@@ -799,13 +837,20 @@ class _Recorder:
                 "reported",
                 reported.function,
                 report,
+                times,
             )
         kept = kept_human_decision(factory, step, self._step_id, reported)
         if kept is not None:
             self.kept.append(kept)
 
     def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         self._emit(
             context,
@@ -815,6 +860,7 @@ class _Recorder:
             "error",
             function=failed.function,
             error=f"{type(failed.error).__name__}: {failed.error}",
+            times=times,
         )
 
     def raised(self, root: SentinelRoot, step: Step, error: Exception) -> None:
@@ -835,11 +881,29 @@ class _Recorder:
             )
         )
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._emit(context, factory, step, _factory_kind(factory), "cancelled")
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(
+            context, factory, step, _factory_kind(factory), "cancelled", times=times
+        )
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._emit(context, factory, step, "decision", "bypassed")
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(context, factory, step, "decision", "bypassed", times=times)
 
     def superseded(
         self,
@@ -847,6 +911,8 @@ class _Recorder:
         factory: str,
         step: Step,
         reported: Reported[Decision],
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         self._emit_decision(
             context,
@@ -855,6 +921,7 @@ class _Recorder:
             "superseded",
             reported.function,
             reported.report,
+            times,
         )
         self.kept = [k for k in self.kept if not supersedes(context.path, reported, k)]
 
@@ -866,6 +933,7 @@ class _Recorder:
         status: SentinelStatus,
         function: str,
         decision: Decision,
+        times: "_Times | None" = None,
     ) -> None:
         self._emit(
             context,
@@ -881,6 +949,7 @@ class _Recorder:
             references=decision.references,
             metadata=decision.metadata,
             modified=decision.modified,
+            times=times,
         )
 
     def _emit(
@@ -901,6 +970,7 @@ class _Recorder:
         metadata: dict[str, Any] | None = None,
         modified: ToolCall | None = None,
         error: str | None = None,
+        times: "_Times | None" = None,
     ) -> None:
         transcript()._event(
             SentinelEvent(
@@ -922,6 +992,7 @@ class _Recorder:
                 metadata=metadata,
                 modified=modified,
                 error=error,
+                **_timing(times),
             )
         )
 

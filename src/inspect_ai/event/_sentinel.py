@@ -202,7 +202,7 @@ class SentinelEvent(BaseEvent):
     """
 
     working_time: float | None = Field(default=None)
-    """Working time for the monitor or protocol on the step (clock time minus the sample's waiting time). For a remote sentinel's report, the time it measured.
+    """Working time for the monitor or protocol on the step: clock time minus the time it waited for a person in `human()`. Unlike a `ToolEvent`'s, it isn't clock time minus the sample's waiting time, since Inspect counts all of a sentinel's judging as the sample's waiting time; time queueing for a model connection or a rate limit when a monitor calls a model counts as working time. For a remote sentinel's report, the time it measured, by the same measure.
 
     Experimental: not yet a stable API; may change without notice.
     """
