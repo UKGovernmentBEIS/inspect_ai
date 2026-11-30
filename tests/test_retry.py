@@ -175,10 +175,10 @@ def relabelled_category_task() -> Task:
     )
 
 
-def test_eval_retry_reused_samples_group_by_dataset_metadata(
+def test_eval_retry_reused_samples_match_a_fresh_run_when_a_solver_changes_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Samples reused by a retry give metrics the dataset metadata, as a fresh run does."""
+    """Samples reused by a retry give metrics the final metadata, as a fresh run does."""
     flag = tmp_path / "failed_once"
     monkeypatch.setenv(_RELABEL_FAIL_FLAG, str(flag))
     flag.touch()
@@ -205,13 +205,12 @@ def test_eval_retry_reused_samples_group_by_dataset_metadata(
     assert {k: m.value for k, m in metrics.items()} == {
         k: m.value for k, m in fresh.results.scores[0].metrics.items()
     }
-    assert {k: metrics[k].value for k in ("x", "y", "all")} == {
-        "x": 1.0,
-        "y": 0.0,
+    # grouped by the solver's category: one cluster, so the stderr is 0
+    assert {k: m.value for k, m in metrics.items()} == {
+        "relabelled": 0.5,
         "all": 0.5,
+        "stderr": 0.0,
     }
-    # two clusters (x, y); with the relabelled metadata there is one, giving 0
-    assert metrics["stderr"].value == pytest.approx(0.5)
 
 
 def test_eval_retry_with_task_name():

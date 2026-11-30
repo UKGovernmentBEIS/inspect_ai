@@ -23,10 +23,6 @@ from inspect_ai.log._log import (
     EvalStatus,
 )
 from inspect_ai.log._metric import LogMetrics
-from inspect_ai.log._metric_metadata import (
-    metric_sample_metadata,
-    sample_scoring_record,
-)
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
 from inspect_ai.log._recorders.eval import EvalRecorder, _sample_filename
 from inspect_ai.model._model_output import ModelUsage
@@ -176,15 +172,12 @@ async def write_recovered_eval_log(
         written_keys.add(_sample_filename(sample.id, sample.epoch))
         stats_acc.add_sample(sample)
         if sample.scores:
-            record = sample_scoring_record(sample.events, sample.completed_at)
             scores_acc.append(
                 {
                     name: SampleScore(
                         score=score,
                         sample_id=sample.id,
-                        sample_metadata=metric_sample_metadata(
-                            name, record, sample.metadata
-                        ),
+                        sample_metadata=sample.metadata,
                     )
                     for name, score in sample.scores.items()
                 }
@@ -259,9 +252,7 @@ async def write_recovered_eval_log(
                             name: SampleScore(
                                 score=score,
                                 sample_id=written.summary.id,
-                                sample_metadata=metric_sample_metadata(
-                                    name, written.scoring_record, written.metadata
-                                ),
+                                sample_metadata=written.metadata,
                             )
                             for name, score in written.scores.items()
                         }

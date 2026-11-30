@@ -1395,13 +1395,12 @@ async def test_recovery_restores_full_input_target_and_scores(
 
 
 @pytest.mark.parametrize("buffer_kind", ["database", "filestore"])
-async def test_recovery_metrics_use_dataset_metadata(
+async def test_recovery_metrics_use_final_metadata(
     buffer_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Recovered metrics of run scores see the dataset metadata, as the run did.
+    """Recovered metrics see the final metadata, as the run's metrics did.
 
-    The solver changed the metadata that a grouped() or cluster key reads; the
-    logged sample keeps the final metadata.
+    The solver changed the metadata that a grouped() or cluster key reads.
     """
     from inspect_ai._eval.task import results as results_module
 
@@ -1487,8 +1486,8 @@ async def test_recovery_metrics_use_dataset_metadata(
             )
 
             assert metric_metadata == {
-                "a": {"category": "x"},
-                "b": {"category": "y"},
+                "a": {"category": "relabelled"},
+                "b": {"category": "relabelled"},
             }
             recovered = await read_eval_log_async(output_path)
             assert recovered.samples is not None

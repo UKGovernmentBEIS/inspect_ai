@@ -1,8 +1,6 @@
 """Tests for score editing functionality."""
 
 import json
-import logging
-from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -12,8 +10,6 @@ from inspect_ai import Epochs, Task, eval_async, task
 from inspect_ai._eval.score import score_async
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.event._sample_init import SampleInitEvent
-from inspect_ai.event._score import ScoreEvent
 from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.log import (
     EvalLog,
@@ -24,10 +20,6 @@ from inspect_ai.log import (
 from inspect_ai.log._edit import ProvenanceData
 from inspect_ai.log._log import EvalMetricDefinition
 from inspect_ai.log._metric import recompute_metrics
-from inspect_ai.log._metric_metadata import (
-    metric_sample_metadata,
-    sample_scoring_record,
-)
 from inspect_ai.log._score import edit_score
 from inspect_ai.scorer import (
     Score,
@@ -627,73 +619,40 @@ def _category_task(**kwargs: Any) -> Task:
     )
 
 
-def _metric_values(log: EvalLog) -> dict[str, float]:
+def _metric_values(log: EvalLog, index: int = 0) -> dict[str, float]:
     assert log.results is not None
-    return {k: v.value for k, v in log.results.scores[0].metrics.items()}
+    return {k: v.value for k, v in log.results.scores[index].metrics.items()}
 
 
-# grouped by the dataset categories; the clustered stderr has two clusters
-# (with the relabelled metadata it has one, and is 0)
-DATASET_CATEGORY_METRICS = {"x": 1.0, "y": 0.0, "all": 0.5, "stderr": 0.5}
+# grouped by the solver's category; the clustered stderr has one cluster
 FINAL_CATEGORY_METRICS = {"relabelled": 0.5, "all": 0.5, "stderr": 0.0}
 
 
 @pytest.mark.anyio
-async def test_recomputed_metrics_group_by_dataset_metadata():
-    """Metrics recomputed from a log group samples as the run did.
-
-    A solver changing the grouping key in TaskState.metadata changes the
-    logged sample metadata, but the run's metrics used the dataset metadata.
-    """
+async def test_recomputed_metrics_match_the_run_when_a_solver_changes_metadata():
+    """The run's metrics and recomputed ones group by the final metadata."""
     task = _category_task(
         solver=solver_relabels_category(), scorer=correct_for_sample_one()
     )
     log = (await eval_async(task, model="mockllm/model"))[0]
-    assert _metric_values(log) == DATASET_CATEGORY_METRICS
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
 
     recompute_metrics(log)
-    assert _metric_values(log) == DATASET_CATEGORY_METRICS
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
 
     # a score edit that changes no value leaves the metrics as they were
     edit_score(log, 1, "correct_for_sample_one", ScoreEdit(explanation="clarified"))
-    assert _metric_values(log) == DATASET_CATEGORY_METRICS
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
 
 
 @pytest.mark.anyio
-async def test_scores_after_completion_or_without_completed_at_use_final_metadata():
-    """Only a score produced no later than completed_at gets the dataset metadata."""
+async def test_posthoc_scores_match_the_run_when_a_solver_changes_metadata():
+    """score_async() reports the run's metrics, also for a key only the log has."""
     task = _category_task(
         solver=solver_relabels_category(), scorer=correct_for_sample_one()
     )
     log = (await eval_async(task, model="mockllm/model"))[0]
-    assert log.samples
-    sample = log.samples[0]
-    name = "correct_for_sample_one"
-
-    record = sample_scoring_record(sample.events, sample.completed_at)
-    assert metric_sample_metadata(name, record, sample.metadata) == {"category": "x"}
-
-    for event in sample.events:
-        if isinstance(event, ScoreEvent):
-            event.timestamp = event.timestamp + timedelta(days=1)
-    record = sample_scoring_record(sample.events, sample.completed_at)
-    assert metric_sample_metadata(name, record, sample.metadata) == sample.metadata
-
-    record = sample_scoring_record(sample.events, None)
-    assert metric_sample_metadata(name, record, sample.metadata) == sample.metadata
-
-
-@pytest.mark.anyio
-async def test_posthoc_scores_keep_final_metadata():
-    """Scores added by score_async() use the final metadata, as their scorers saw it.
-
-    Also on a later recompute, including for a key only the final metadata has.
-    """
-    task = _category_task(
-        solver=solver_relabels_category(set_score=True),
-        scorer=correct_for_sample_one(),
-    )
-    log = (await eval_async(task, model="mockllm/model"))[0]
+    assert _metric_values(log) == FINAL_CATEGORY_METRICS
     assert log.samples is not None
     for sample in log.samples:
         sample.metadata["tool_used"] = sample.id == 1
@@ -711,15 +670,10 @@ async def test_posthoc_scores_keep_final_metadata():
     assert _metric_values(rescored) == FINAL_CATEGORY_METRICS
 
     appended = await score_async(rescored, [tool_scorer()], action="append")
-    assert appended.results is not None
     tool_metrics = {"True": 1.0, "False": 0.0, "all": 0.5}
-    assert {
-        k: v.value for k, v in appended.results.scores[-1].metrics.items()
-    } == tool_metrics
+    assert _metric_values(appended, -1) == tool_metrics
     recompute_metrics(appended)
-    assert {
-        k: v.value for k, v in appended.results.scores[-1].metrics.items()
-    } == tool_metrics
+    assert _metric_values(appended, -1) == tool_metrics
 
 
 @pytest.mark.anyio
@@ -737,96 +691,37 @@ async def test_recomputed_metrics_of_solver_set_scores_use_final_metadata():
     assert _metric_values(log) == expected
 
 
+@solver
+def solver_adds_bucket() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state.metadata["bucket"] = "odd" if int(state.sample_id) % 2 else "even"
+        return state
+
+    return solve
+
+
+@scorer(metrics=[grouped(accuracy(), "bucket")])
+def correct_for_odd_ids() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C" if int(state.sample_id) % 2 else "I")
+
+    return score
+
+
 @pytest.mark.anyio
-async def test_posthoc_score_named_like_a_solver_set_score_keeps_final_metadata():
-    """A post-hoc score renamed to avoid a solver-set score keeps the final metadata."""
-
-    @solver
-    def relabel_and_set_scorer_named_score() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            state.metadata["category"] = "relabelled"
-            state.scores = {"correct_for_sample_one": _score_for_sample_one(state)}
-            return state
-
-        return solve
-
-    task = _category_task(
-        solver=relabel_and_set_scorer_named_score(),
-        metrics=[grouped(accuracy(), "category")],
+async def test_run_grouped_by_a_key_a_solver_adds_completes():
+    """Metrics grouped by a key only the solver sets see it in a fresh run."""
+    task = Task(
+        dataset=MemoryDataset([Sample(id=1, input="a"), Sample(id=2, input="b")]),
+        solver=solver_adds_bucket(),
+        scorer=correct_for_odd_ids(),
     )
     log = (await eval_async(task, model="mockllm/model"))[0]
-    log = await score_async(log, [correct_for_sample_one()], action="append")
-    assert log.samples is not None
-    assert sorted(log.samples[0].scores or {}) == [
-        "correct_for_sample_one",
-        "correct_for_sample_one1",
-    ]
-    assert log.results is not None
-    expected = {"relabelled": 0.5, "all": 0.5}
-    before = [_values(s.metrics) for s in log.results.scores]
-    assert before[0] == expected
+    assert log.status == "success"
+    assert _metric_values(log) == {"odd": 1.0, "even": 0.0, "all": 0.5}
 
     recompute_metrics(log)
-    assert [_values(s.metrics) for s in log.results.scores] == before
-
-
-def _values(metrics: dict[str, Any]) -> dict[str, float]:
-    return {k: v.value for k, v in metrics.items() if k in ("relabelled", "all")}
-
-
-@pytest.mark.anyio
-async def test_recomputed_metrics_without_events_warn_once(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-):
-    """Samples logged without events fall back to their final metadata, with one warning."""
-    import inspect_ai._util.logger as util_logger
-
-    monkeypatch.setattr(util_logger, "_warned", [])
-    task = _category_task(
-        solver=solver_relabels_category(), scorer=correct_for_sample_one()
-    )
-    log = (await eval_async(task, model="mockllm/model"))[0]
-    assert log.samples is not None
-    for sample in log.samples:
-        sample.events = []
-
-    with caplog.at_level(logging.WARNING):
-        recompute_metrics(log)
-        recompute_metrics(log)
-
-    assert _metric_values(log) == FINAL_CATEGORY_METRICS
-    warnings = [
-        r.getMessage() for r in caplog.records if "without events" in r.getMessage()
-    ]
-    assert len(warnings) == 1
-
-
-@pytest.mark.anyio
-async def test_recomputed_metrics_without_sample_init_warn(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-):
-    """Run scores of a sample whose events lack a sample init fall back to final metadata, with a warning."""
-    import inspect_ai._util.logger as util_logger
-
-    monkeypatch.setattr(util_logger, "_warned", [])
-    task = _category_task(
-        solver=solver_relabels_category(), scorer=correct_for_sample_one()
-    )
-    log = (await eval_async(task, model="mockllm/model"))[0]
-    assert log.samples is not None
-    for sample in log.samples:
-        sample.events = [e for e in sample.events if not isinstance(e, SampleInitEvent)]
-
-    with caplog.at_level(logging.WARNING):
-        recompute_metrics(log)
-
-    assert _metric_values(log) == FINAL_CATEGORY_METRICS
-    warnings = [
-        r.getMessage()
-        for r in caplog.records
-        if "no sample init event" in r.getMessage()
-    ]
-    assert len(warnings) == 1
+    assert _metric_values(log) == {"odd": 1.0, "even": 0.0, "all": 0.5}
 
 
 def test_resolve_scorers_info_loads_task_file_metrics_once(

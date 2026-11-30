@@ -303,8 +303,8 @@ async def test_write_recovered_eval_log_keeps_genuine_references() -> None:
                 assert event.call.response == {"content": long_text}
 
 
-async def test_write_recovered_eval_log_metrics_group_by_dataset_metadata() -> None:
-    """Recovered metrics give scores from the run's scorers the dataset metadata."""
+async def test_write_recovered_eval_log_metrics_group_by_final_metadata() -> None:
+    """Recovered metrics group by the final metadata, as the run's metrics do."""
 
     def sample(id: int, category: str, value: str) -> EvalSample:
         # a solver relabelled the category, so the final metadata differs
@@ -350,7 +350,6 @@ async def test_write_recovered_eval_log_metrics_group_by_dataset_metadata() -> N
             assert log.results is not None
             metrics = log.results.scores[0].metrics
             assert {k: m.value for k, m in metrics.items()} == {
-                "x": 1.0,
-                "y": 0.0,
+                "relabelled": 0.5,
                 "all": 0.5,
             }

@@ -8,7 +8,6 @@ from inspect_ai.scorer._metric import Metric, SampleScore
 from inspect_ai.scorer._reducer import ScoreReducer, create_reducers
 
 from ._log import EvalLog
-from ._metric_metadata import metric_sample_metadata, sample_scoring_record
 
 REDUCER_MISSING = (
     "Epoch reducer '{name}' (the log's epochs_reducer) could not be built: "
@@ -103,15 +102,10 @@ def compute_log_metrics(log: EvalLog, resolved: LogMetrics) -> None:
     scores = []
     for sample in log.samples:
         if sample.scores:
-            record = sample_scoring_record(sample.events, sample.completed_at)
             sample_scores = {}
             for score_name, score in sample.scores.items():
                 sample_scores[score_name] = SampleScore(
-                    score=score,
-                    sample_id=sample.id,
-                    sample_metadata=metric_sample_metadata(
-                        score_name, record, sample.metadata
-                    ),
+                    score=score, sample_id=sample.id, sample_metadata=sample.metadata
                 )
             scores.append(sample_scores)
 

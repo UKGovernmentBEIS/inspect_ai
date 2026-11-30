@@ -132,10 +132,6 @@ from inspect_ai.log._log import (
     EvalStatus,
     eval_error,
 )
-from inspect_ai.log._metric_metadata import (
-    metric_sample_metadata,
-    sample_scoring_record,
-)
 from inspect_ai.log._recorders.buffer.transcript_history_provider import (
     BufferTranscriptHistoryProvider,
 )
@@ -1818,17 +1814,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                 condense_sample(previous_sample, log_images),
                                 flush=True,
                             )
-                        previous_record = sample_scoring_record(
-                            previous_sample.events, previous_sample.completed_at
-                        )
                         sample_scores = (
                             {
                                 key: SampleScore(
                                     score=score,
                                     sample_id=previous_sample.id,
-                                    sample_metadata=metric_sample_metadata(
-                                        key, previous_record, previous_sample.metadata
-                                    ),
+                                    sample_metadata=previous_sample.metadata,
                                     scorer=key,
                                 )
                                 for key, score in previous_sample.scores.items()
@@ -3693,7 +3684,7 @@ async def _task_run_sample_attempt(
                                                     results[scorer_name] = SampleScore(
                                                         score=score_result,
                                                         sample_id=sample.id,
-                                                        sample_metadata=sample.metadata,
+                                                        sample_metadata=state.metadata,
                                                         scorer=registry_unqualified_name(
                                                             scorer
                                                         ),
