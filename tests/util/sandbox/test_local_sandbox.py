@@ -328,13 +328,13 @@ async def test_local_read_file_stops_at_end_of_file_on_open_terminal(
     text: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sandbox = LocalSandboxEnvironment()
-    master, slave = os.openpty()
     # a session leader would adopt the terminal and be killed when it closes
     monkeypatch.setattr(
         "inspect_ai.util._sandbox.local.open",
         partial(open, opener=lambda path, flags: os.open(path, flags | os.O_NOCTTY)),
         raising=False,
     )
+    master, slave = os.openpty()
     hung = threading.Event()
 
     def hang_up() -> None:
@@ -343,10 +343,10 @@ async def test_local_read_file_stops_at_end_of_file_on_open_terminal(
         os.close(master)
 
     timer = threading.Timer(10, hang_up)
+    timer.start()
     try:
         # one line, then the end-of-file character; the terminal stays open
         os.write(master, b"line\n\x04")
-        timer.start()
         if text:
             assert await sandbox.read_file(os.ttyname(slave)) == "line\n"
         else:
@@ -386,6 +386,9 @@ async def test_local_read_file_preserves_newlines_and_bytes() -> None:
         # the limit counts bytes, and a multibyte character may end exactly on it
         await sandbox.write_file("accented", "\u00e9" * 8)
         with override_max_read_file_size(16):
+            assert await sandbox.read_file("accented") == "\u00e9" * 8
+        # a limit too large to ask for in a single read
+        with override_max_read_file_size(2**63 - 1):
             assert await sandbox.read_file("accented") == "\u00e9" * 8
         await sandbox.write_file("invalid", b"\xff")
         with pytest.raises(UnicodeDecodeError):
