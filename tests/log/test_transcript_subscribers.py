@@ -426,3 +426,27 @@ async def test_cancelled_wait_for_queued_events_leaves_queue_working() -> None:
     await tr._wait_for_queued_events()
 
     assert [_label(event) for event in tr.events] == ["worker"]
+
+
+async def test_worker_thread_event_error_is_logged_and_later_events_record(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A queued call that raises is logged, not raised, and the loop still records later queued events."""
+    tr = Transcript()
+    event = InfoEvent(data="worker")
+
+    def worker() -> None:
+        tr._event(event)
+        tr._event(event)
+        tr.info("after")
+
+    await anyio.to_thread.run_sync(worker)
+    await tr._wait_for_queued_events()
+
+    assert [_label(e) for e in tr.events] == ["worker", "after"]
+    assert [
+        (record.levelno, record.exc_info[1].__class__)
+        for record in caplog.records
+        if record.message == "Transcript event from another thread failed"
+        and record.exc_info is not None
+    ] == [(logging.WARNING, ValueError)]

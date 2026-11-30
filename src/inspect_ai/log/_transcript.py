@@ -874,7 +874,8 @@ class Transcript:
         thread (for example in `to_thread`, which copies the context and so
         the transcript), this function schedules `record` on the loop thread
         and returns. The callback runs in a copy of the caller's context,
-        because trio does not copy it. The loop runs the callbacks from one
+        because trio does not copy it. If the callback raises, the error is
+        logged, not raised. The loop runs the callbacks from one
         thread in the order of the calls. A call on the loop thread runs at
         once, so an update made there can reach subscribers before the
         queued add of the same event from a worker thread.
@@ -899,9 +900,20 @@ class Transcript:
         if loop_thread is None or loop_thread.ident == threading.get_ident():
             record(event)
         else:
+
+            def record_or_log() -> None:
+                try:
+                    record(event)
+                except Exception:
+                    logger.warning(
+                        "Transcript event from another thread failed",
+                        exc_info=True,
+                        extra={SKIP_TRANSCRIPT_DISPATCH: True},
+                    )
+
             with contextlib.suppress(RuntimeError):
                 loop_thread.call_soon(
-                    functools.partial(contextvars.copy_context().run, record, event)
+                    functools.partial(contextvars.copy_context().run, record_or_log)
                 )
 
     async def _wait_for_queued_events(self) -> None:
