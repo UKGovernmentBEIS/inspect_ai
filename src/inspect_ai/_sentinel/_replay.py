@@ -18,6 +18,7 @@ from inspect_ai.event._compaction import CompactionEvent
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import _build_msg_index, condense_model_event_inputs
+from inspect_ai.event._review import ReviewEvent
 from inspect_ai.event._sentinel import SentinelEvent, SentinelStage
 from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._step import StepEvent
@@ -793,6 +794,10 @@ class _Driver:
         self.timeline = conversations
         self.begins: dict[str, tuple[int, SpanBeginEvent]] = {}
         self.ends: dict[str, int] = {}
+        # call id -> the indexes of the `ReviewEvent`s about calls with that
+        # id, and of the `ToolEvent`s with it, in log order
+        self.result_reviews: dict[str, list[int]] = {}
+        self.tool_events: dict[str, list[int]] = {}
         self.sentinel_span_of: dict[str, str | None] = {}
         # (stage, step id) -> the sentinel span of the step, for generate steps
         self.step_spans: dict[tuple[SentinelStage, str], str] = {}
@@ -902,6 +907,8 @@ class _Driver:
                 self.begins[event.id] = (index, event)
             elif isinstance(event, SpanEndEvent):
                 self.ends[event.id] = index
+            elif isinstance(event, ReviewEvent):
+                self.result_reviews.setdefault(event.call.id, []).append(index)
             elif isinstance(event, SentinelEvent):
                 self._sentinel_event(event)
             elif isinstance(event, ModelEvent):
@@ -966,6 +973,7 @@ class _Driver:
                 conversation = self._conversation(event)
                 self._at(index, 2, partial(self._count_compaction, conversation))
             elif isinstance(event, ToolEvent):
+                self.tool_events.setdefault(event.id, []).append(index)
                 # an imported transcript's tool steps are its messages'
                 # (_imported_tool_steps)
                 if self.imported or self._in_sentinel_span(event.span_id):
@@ -2388,7 +2396,12 @@ class _Driver:
             return
         after_span = call.after_span
         if after_span is not None and after_span in self.ends:
+            # the result's check runs after its ordinary review
             position, phase = self.ends[after_span], 2
+        elif (review := self._result_review(call, point)) is not None:
+            # with no check of the result, live completes it once its ordinary
+            # review returns, as its last reviewer logs its decision
+            position, phase = review, 3
         else:
             position, phase = point, 3
         ran = tool_event_call(event)
@@ -2397,6 +2410,22 @@ class _Driver:
             reviews.complete(execution_id, ran, self._result(event))
 
         self._at(position, phase, complete)
+
+    def _result_review(self, call: _Call, after: int) -> int | None:
+        """The index of the last `ReviewEvent` of the ordinary review of a native call's result, or `None` where no review policy reviewed it.
+
+        Live reviews a result once its tool's span ends (`after`), and each reviewer logs its decision as it returns, so the review's events follow that span and precede the next `ToolEvent` under the call's id.
+        """
+        reviews = self.result_reviews.get(call.event.id)
+        if not reviews:
+            return None
+        tools = self.tool_events.get(call.event.id, [])
+        following = bisect_right(tools, call.index)
+        bound = tools[following] if following < len(tools) else len(self.events)
+        first, last = bisect_right(reviews, after), bisect_left(reviews, bound)
+        if first >= last:
+            return None
+        return reviews[last - 1]
 
     def _place_bridged_reviews(self, index: int, event: ModelEvent) -> None:
         """Publish the bridge's held decisions whose results a bridged request carries, after its results' steps and before its `model_input` step, as live does after the request's checks (`BridgedReviews.place`)."""

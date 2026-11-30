@@ -223,8 +223,10 @@ ABSENT: dict[str, set[str]] = {"AfterToolCall": {"output"}}
 
 
 @monitor
-def r7_probe(seen: dict[str, Step], copies: bool = False) -> MonitorGroup:
-    """Record every step it is handed, under a token its observation carries, or with `copies` a copy of its messages as they were then (`as_seen`)."""
+def r7_probe(
+    seen: dict[str, Step], copies: bool = False, results: bool = True
+) -> MonitorGroup:
+    """Record every step it is handed, under a token its observation carries, or with `copies` a copy of its messages as they were then (`as_seen`); without `results`, it doesn't watch `AfterToolCall`."""
 
     def probe(step: Step) -> Observation:
         token = str(len(seen))
@@ -247,6 +249,8 @@ def r7_probe(seen: dict[str, Step], copies: bool = False) -> MonitorGroup:
     async def after_call(context: Context, step: AfterToolCall) -> Observation | None:
         return probe(step)
 
+    if not results:
+        return MonitorGroup(before_generate, after_generate, before_call)
     return MonitorGroup(before_generate, after_generate, before_call, after_call)
 
 
@@ -16042,13 +16046,14 @@ def p_run(
     solver: Solver | list[Solver],
     model: Any,
     sentinel: Sequence[Any],
+    results: bool = True,
 ) -> tuple[EvalLog, dict[str, Step], list["ReplayStep"]]:
-    """Run the eval with a probe watching every stage and then `sentinel`, and check that replay rebuilds every step as live built it: each step by its stage and step id, or, where calls share an id, the generate steps by id and the tool steps in order."""
+    """Run the eval with a probe watching every stage (without `results`, all but `AfterToolCall`) and then `sentinel`, and check that replay rebuilds every step as live built it: each step by its stage and step id, or, where calls share an id, the generate steps by id and the tool steps in order."""
     seen: dict[str, Step] = {}
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
         solver=solver,
-        sentinel=[r7_probe(seen, copies=True), *sentinel],
+        sentinel=[r7_probe(seen, copies=True, results=results), *sentinel],
     )
     log = eval(task, model=model)[0]
     assert log.status == "success", log.error
@@ -16059,6 +16064,15 @@ def p_run(
         for e in sample.events
         if isinstance(e, SentinelEvent) and e.path == "r7_probe"
     ]
+    if not results:
+        # replay rebuilds a step for every stage, live only those watched
+        live = live_steps(sample, seen)
+        replay = replayed(log)
+        rebuilt = {(s.stage, s.id): s for s in replay if s.stage != "tool_result"}
+        assert set(rebuilt) == set(live)
+        for key, step in live.items():
+            assert_step_equals_live(key, rebuilt[key], step)
+        return log, seen, replay
     if len({(e.stage, e.step_id) for e in probed}) == len(probed):
         return log, seen, assert_logged_replay_equals_live(log, seen)
     replay = replayed(log)
@@ -16101,6 +16115,59 @@ def p_results(step: Step, field: str = "input") -> list[tuple[int, ChatMessageTo
         for position, m in enumerate(getattr(step, field) or [])
         if isinstance(m, ChatMessageTool)
     ]
+
+
+@solver
+def p_generates_while_a_review_holds_the_result(
+    decision: Literal["continue", "terminate"] = "continue",
+) -> Solver:
+    """One call, whose result an ordinary review holds while the agent generates again in the same conversation; then, once the review lets it go, a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        reviewing, released = anyio.Event(), anyio.Event()
+        review = [
+            ReviewPolicy(r7_holds_result_review(reviewing, released, decision), "addition")
+        ]
+        executed: list[ChatMessage] = []
+
+        async def native() -> None:
+            result = await execute_tools(state.messages, tools, review=review)
+            executed.extend(result.messages)
+
+        async def meanwhile() -> None:
+            await reviewing.wait()
+            await model.generate([*state.messages, ChatMessageUser(content="still?")])
+            released.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(native)
+            tg.start_soon(meanwhile)
+        state.messages.extend(executed)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("decision", ["continue", "terminate"])
+def test_a_decision_covers_its_result_only_once_the_results_review_is_done(
+    monkeypatch: pytest.MonkeyPatch, decision: Literal["continue", "terminate"]
+) -> None:
+    """A result an ordinary review holds isn't covered yet by the person's decision on its call, as live publishes it only once the review returns, and never where the review terminates the sample; with no `tool_result` check, replay finds that point at the review's event, not at the end of the tool's span."""
+    Panel("approve", "fine").install(monkeypatch)
+    _, _, replay = p_run(
+        p_generates_while_a_review_holds_the_result(decision),
+        outputs(p_turn(p_add("c", 1, 1)), done("meanwhile"), done()),
+        [h_ask("tool_call", ["approve", "reject"])],
+        results=False,
+    )
+    inputs = [s.step for s in replay if s.stage == "model_input"]
+    expected = [0, 0, 1] if decision == "continue" else [0, 0]
+    assert [len(s.reviewed_results or []) for s in inputs] == expected
 
 
 @pytest.mark.parametrize("change", ["", "forge"])
