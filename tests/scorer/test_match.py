@@ -70,6 +70,12 @@ async def test_non_numeric_match_plain():
         ("60% of the base", ["60", "60%"], "begin", CORRECT),
         ("It rose 60% overall", ["60", "60%"], "any", CORRECT),
         ("Answers: 40%,60%", ["60", "60%"], "end", CORRECT),
+        ("Growth was 12.5%", ["2.5", "2.5%"], "end", INCORRECT),
+        # a target ending in a digit must not match the start of a longer number
+        ("We used GPT-4.5 today", ["GPT-4"], "any", INCORRECT),
+        ("We used GPT-4 today", ["GPT-4"], "any", CORRECT),
+        ("I counted 160 items", ["60 items"], "end", INCORRECT),
+        ("I counted 60 items", ["60 items"], "end", CORRECT),
     ],
 )
 async def test_numeric_text_target_does_not_split_number(
