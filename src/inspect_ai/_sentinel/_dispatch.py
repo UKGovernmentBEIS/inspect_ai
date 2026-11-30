@@ -865,9 +865,11 @@ class _Recorder:
         # called, with `ended`, by an inspect_sentinel that says when each
         # function runs; without them a report's event records no times of its own
         at = (context.path, function)
-        if at in self._runs:
-            # a protocol is running the instance again on the step
-            self._invocations[context.path] = self._invocation(context.path) + 1
+        earlier = self._runs.get(at)
+        if earlier is not None and earlier.invocation == self._invocation(context.path):
+            # a protocol is running the instance again on the step; the
+            # functions that follow this one belong to the same invocation
+            self._invocations[context.path] = earlier.invocation + 1
         self._runs[at] = _FunctionRun(self._invocation(context.path))
         _running.set((*_running.get(), at))
 

@@ -3215,14 +3215,15 @@ def test_an_instance_run_again_on_a_step_is_timed_over_its_latest_invocation(
         clock[0] = end
         recorder.ended(group, "g", step, function)
 
-    # a protocol runs a group of two functions, then runs it again, and the
-    # second time a final decision passes it by before its second function
+    # a protocol runs a group of two functions, then runs it again, and a
+    # final decision passes the second run by
     runs("a", 0.0, 1.0)
     runs("b", 1.0, 2.0)
     runs("a", 10.0, 11.0)
+    runs("b", 11.0, 13.0)
     recorder.bypassed(group, "g", step, "g")
 
-    assert _working_times() == {"g": 1.0}
+    assert _working_times() == {"g": 3.0}
 
 
 def test_bypassed_and_superseded_layers_are_recorded() -> None:
