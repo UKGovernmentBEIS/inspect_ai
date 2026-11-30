@@ -2510,7 +2510,7 @@ class _Driver:
     def _result(self, event: ToolEvent) -> ChatMessageTool:
         """The result message the call produced, as its `tool_result` step showed it live.
 
-        Code can edit a tool message in place or replace it under its id, also before it is first sent, so the log may hold no copy with the event's result. Then the message is rebuilt from the event under the event's message id, never taken from an edited copy. In a log whose tool messages record their execution, a copy must record the event's, and a rebuilt message records it.
+        Code can edit a tool message in place or replace it under its id, also before it is first sent, so the log may hold no copy with the event's result (its content, error or function, which a provider can send the model). Then the message is rebuilt from the event under the event's message id, never taken from an edited copy. In a log whose tool messages record their execution, a copy must record the event's, and a rebuilt message records it.
         """
         execution_id = event.execution_id if self._log_tags_results() else None
         if event.message_id is not None:
@@ -2521,6 +2521,7 @@ class _Driver:
                     for message in self._messages_by_id_all().get(event.message_id, [])
                     if isinstance(message, ChatMessageTool)
                     and message.tool_call_id == event.id
+                    and message.function == event.function
                     and message.error == event.error
                     and message.execution_id == execution_id
                     and json_equal(jsonable_python(message.content), result)

@@ -374,12 +374,16 @@ class BridgedReviews:
 
 
 def host_ran(event: ToolEvent) -> bool:
-    """Whether an agent bridge's host tool ran for a complete `ToolEvent`: not a request refused before the tool was called (`parsing`, `approval`, `permission`), and not one that failed the sample."""
+    """Whether an agent bridge's host tool ran for a complete `ToolEvent`: not a request refused before the tool was called (`parsing`, `approval`, `permission`), not one that failed the sample, and not one cancelled (`cancelled`).
+
+    A cancelled request may have been cancelled before its tool was entered (while its span was being allocated), which the event doesn't tell apart from one cancelled while the tool ran, so neither counts as run: the decision is then published as not observed, which claims less.
+    """
     return (
         not event.pending
         and not event.failed
         and (
             event.error is None
-            or event.error.type not in ("parsing", "approval", "permission")
+            or event.error.type
+            not in ("parsing", "approval", "permission", "cancelled")
         )
     )

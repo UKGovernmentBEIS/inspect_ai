@@ -16066,6 +16066,7 @@ def p_tool_loop(change: str = "") -> Solver:
     - `edit_before`: the first result's content becomes "3" before it is first sent.
     - `edit_after`: once the first result was sent, its content becomes "3".
     - `retag`: the first result names another execution before it is first sent.
+    - `rename`: the first result's function changes before it is first sent.
     """
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -16087,6 +16088,8 @@ def p_tool_loop(change: str = "") -> Solver:
                     first.content = "3"
                 elif change == "retag":
                     first.execution_id = "forged"
+                elif change == "rename":
+                    first.function = "renamed"
             elif change == "forge":
                 for result in results:
                     result.id = first.id
@@ -16456,13 +16459,41 @@ def p_returns_after_its_cancel() -> Tool:
     return execute
 
 
+@tool(name="addition")
+def p_returns_after_its_turn_is_cancelled() -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers, once an operator's transport has cancelled the turn, which leaves the tool running.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        # as the ACP transport's `cancel_current_turn()` marks a tool call in
+        # flight (`snapshot_for_cancel`)
+        event = next(
+            e
+            for e in reversed(transcript().events)
+            if isinstance(e, ToolEvent) and e.pending
+        )
+        event.pending = None
+        event.error = ToolCallError("cancelled", "Tool call cancelled by user.")
+        event.failed = True
+        return str(x + y)
+
+    return execute
+
+
 @solver
-def p_operator_cancels_a_call_that_returns() -> Solver:
-    """One call, which an operator cancels while it runs and which returns its result anyway; then a last generate."""
+def p_operator_cancels_a_call_that_returns(by: str = "call") -> Solver:
+    """One call, which an operator cancels while it runs (the call, or with `turn` the turn through its transport) and which returns its result anyway; then a last generate."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         model = get_model()
-        tools = [p_returns_after_its_cancel()]
+        tools = [
+            p_returns_after_its_cancel()
+            if by == "call"
+            else p_returns_after_its_turn_is_cancelled()
+        ]
         output = await model.generate(state.messages, tools)
         state.messages.append(output.message)
         result = await execute_tools(state.messages, tools)
@@ -16473,20 +16504,22 @@ def p_operator_cancels_a_call_that_returns() -> Solver:
     return solve
 
 
+@pytest.mark.parametrize("by", ["call", "turn"])
 @pytest.mark.parametrize("stage", ["tool_call", "model_output"])
 def test_an_operators_cancel_of_a_call_that_returns_anyway_covers_nothing(
-    monkeypatch: pytest.MonkeyPatch, stage: str
+    monkeypatch: pytest.MonkeyPatch, stage: str, by: str
 ) -> None:
-    """A call an operator cancelled returns as a timeout even where its tool absorbed the cancel and returned, so live publishes no record for its execution, as replay of the timeout doesn't: for a person's approval of the call and of the turn, with no `tool_result` check after the tool to stop at."""
+    """A call an operator cancelled returns as cancelled even where its tool absorbed the cancel, or kept running, and returned, so live publishes no record for its execution, as replay of the cancelled event doesn't: for a person's approval of the call and of the turn, with no `tool_result` check after the tool to stop at. The operator cancels the call (a timeout), or the turn through its transport (`cancelled`, which the event keeps)."""
     Panel("approve", "fine").install(monkeypatch)
     log, seen, _ = p_run(
-        p_operator_cancels_a_call_that_returns(),
+        p_operator_cancels_a_call_that_returns(by),
         outputs(p_turn(p_add("c", 1, 1)), done()),
         [h_ask(stage, ["approve"])],
         results=False,
     )
     [ran] = p_tool_events(log)
-    assert ran.error is not None and ran.error.type == "timeout"
+    assert ran.error is not None
+    assert ran.error.type == ("timeout" if by == "call" else "cancelled")
     live, replay = p_inputs_live_and_replayed(log, seen)
     assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0]
     assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0]
@@ -16799,6 +16832,29 @@ def test_a_result_edited_under_its_id_is_not_covered(
         # history holds what was sent before this step: the original
         assert history == ["2"]
         assert [e for _, e in p_covered(last, "history")] == [first.execution_id]
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "model_output", "tool_result"])
+def test_a_result_renamed_under_its_id_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A native result whose function changes before it is first sent is another result to the model (a provider can send the function): the person's decision keeps its record of the result as it ran, which covers the renamed copy neither live nor in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop("rename"),
+        outputs(p_turn(p_add("c", 1, 1)), p_turn(p_add("d", 2, 2)), done()),
+        [h_ask(stage, ["approve"], times=1)],
+    )
+    first = p_tool_events(log)[0]
+    last = p_last_input(replay)
+    # (a turn approval also covers the second turn's call)
+    [record] = [
+        r for r in last.reviewed_results if r.execution_id == first.execution_id
+    ]
+    assert record.result.function == "addition"
+    renamed = [m for _, m in p_results(last) if m.execution_id == first.execution_id]
+    assert [m.function for m in renamed] == ["renamed"]
+    assert first.execution_id not in [e for _, e in p_covered(last)]
 
 
 def test_a_result_the_scaffold_retagged_is_not_covered(

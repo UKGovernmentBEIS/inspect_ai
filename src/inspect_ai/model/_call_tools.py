@@ -166,11 +166,11 @@ def repeated_call_ids(calls: Sequence[ToolCall]) -> set[str]:
 
 
 def _publish_completion(result: "ExecuteToolsResult", event: "ToolEvent") -> None:
-    """Publish the results a native execution's earlier `human()` decisions cover (`sentinel_tool_completed`), once the executor has its outcome: a call that ran, returned a result whose error `completes()` accepts, and whose review returned."""
+    """Publish the results a native execution's earlier `human()` decisions cover (`sentinel_tool_completed`), once the executor has its outcome and has finalised `event`, the call's logged `ToolEvent`: a call that ran, returned a result whose error `completes()` accepts, and whose review returned, unless an operator cancelled it meanwhile."""
     from inspect_ai._sentinel._dispatch import sentinel_tool_completed
     from inspect_ai._sentinel._provenance import completes, tool_event_call
 
-    if event.execution_id is None or not completes(event.error):
+    if event.execution_id is None or event.failed or not completes(event.error):
         return
     message = result.messages[0] if result.messages else None
     if isinstance(message, ChatMessageTool):
@@ -619,8 +619,6 @@ async def _execute_tools_impl(
                             item = await receive_stream.receive()
                             results[idx] = item
                             result, result_event, call_exception = item
-                            if call_exception is None and tag_results:
-                                _publish_completion(result, result_event)
 
                             # Finalise this call's event now so its
                             # `completed`/`working_time` reflect when *this*
@@ -642,6 +640,11 @@ async def _execute_tools_impl(
                                 agent_span_id=result_event.agent_span_id,
                             )
                             transcript()._event_updated(event)
+                            # from the logged event, which keeps a cancel an
+                            # operator's transport stamped on it while the
+                            # tool ran (`_set_result`), as replay reads it
+                            if call_exception is None and tag_results:
+                                _publish_completion(result, event)
 
                             # An unhandled exception captured by call_tool_task
                             # needs to be re-raised here so the surrounding
