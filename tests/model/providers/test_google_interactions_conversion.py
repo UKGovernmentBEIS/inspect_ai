@@ -57,13 +57,14 @@ from inspect_ai.model._generate_config import (
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.model._providers._google_interactions import (
+    DEFAULT_INTERACTIONS_SAFETY_SETTINGS,
+    INTERACTIONS_CHAIN_STATE_KEY,
     INTERACTIONS_RESPONSE_ID_KEY,
     INTERACTIONS_STEPS_KEY,
     INTERACTIONS_THOUGHT_KEY,
-    SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+    RAW_TOOL_ARGUMENTS_KEY,
     _acknowledge_safety_decisions_in_steps,
     find_previous_interaction_id,
-    has_mixed_assistant_turn,
     interactions_chat_choices,
     interactions_citations_from_annotations,
     interactions_generation_config,
@@ -76,12 +77,14 @@ from inspect_ai.model._providers._google_interactions import (
     interactions_tool_choice,
     interactions_tools,
     interactions_usage_to_model_usage,
+    is_interactions_blocked_error,
+    is_interactions_context_overflow,
     is_interactions_native_tool_configured,
     redact_interactions_mcp_tools,
     resolve_stateful_chain,
     resolve_store_mode,
-    sanitize_vertex_struct_value,
     serialize_interactions_obj,
+    stamp_stored_interaction_message,
     utf8_byte_offset_to_char_offset,
 )
 from inspect_ai.model._providers._google_reasoning import (
@@ -492,88 +495,54 @@ def test_stateful_chaining_scan_slice_and_fallback() -> None:
     assert len(full_steps) == 5
 
 
-def test_has_mixed_assistant_turn_and_resolve_store_mode(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    pure_text_steps: list[dict[str, Any]] = [
-        {"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
-        {"type": "model_output", "content": [{"type": "text", "text": "hello"}]},
-    ]
-    pure_call_steps: list[dict[str, Any]] = [
-        {"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
-        {"type": "thought", "signature": "sig"},
-        {"type": "function_call", "id": "c1", "name": "f", "arguments": {}},
-    ]
-    mixed_steps: list[dict[str, Any]] = [
-        {"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
-        {"type": "model_output", "content": [{"type": "text", "text": "Calling tool"}]},
-        {"type": "function_call", "id": "c1", "name": "f", "arguments": {}},
-    ]
-
-    assert not has_mixed_assistant_turn(pure_text_steps)
-    assert not has_mixed_assistant_turn(pure_call_steps)
-    assert has_mixed_assistant_turn(mixed_steps)
-
-    # Default stateless mode
+def test_resolve_store_mode_honors_caller_intent_without_backend_downgrade() -> None:
+    # Default model stateless mode
     default_mode = resolve_store_mode(
         interactions_store=None,
         background=None,
         previous_interaction_id=None,
-        steps=pure_text_steps,
-        is_vertex=False,
     )
     assert default_mode.store is False
     assert default_mode.background is False
-    assert default_mode.fallback_reason is None
+    assert default_mode.previous_interaction_id is None
 
-    # background=True enables store
+    # background=True enables store uniformly across Gemini API and Vertex AI
     bg_mode = resolve_store_mode(
         interactions_store=None,
         background=True,
         previous_interaction_id=None,
-        steps=pure_text_steps,
-        is_vertex=True,
     )
     assert bg_mode.store is True
     assert bg_mode.background is True
 
-    # Gemini API permits store=True on mixed assistant turns
-    gemini_mixed = resolve_store_mode(
+    # Explicit interactions_store=True is never downgraded on mixed assistant turns
+    explicit_store = resolve_store_mode(
         interactions_store=True,
         background=None,
         previous_interaction_id=None,
-        steps=mixed_steps,
-        is_vertex=False,
     )
-    assert gemini_mixed.store is True
-    assert gemini_mixed.background is False
-    assert gemini_mixed.fallback_reason is None
+    assert explicit_store.store is True
+    assert explicit_store.background is False
 
-    # Vertex AI falls back to store=False on mixed assistant turn without previous_interaction_id
-    with caplog.at_level(logging.WARNING):
-        vertex_mixed = resolve_store_mode(
-            interactions_store=True,
-            background=None,
-            previous_interaction_id=None,
-            steps=mixed_steps,
-            is_vertex=True,
-        )
-    assert vertex_mixed.store is False
-    assert vertex_mixed.background is False
-    assert vertex_mixed.fallback_reason == "vertex_mixed_assistant_turn"
-    assert any("falling back to store=False" in r.message for r in caplog.records)
-
-    # Vertex AI with previous_interaction_id keeps store=True
-    vertex_chained = resolve_store_mode(
+    # Chaining with previous_interaction_id enables store=True
+    chained = resolve_store_mode(
         interactions_store=True,
         background=None,
         previous_interaction_id="v1_prev",
-        steps=mixed_steps,
-        is_vertex=True,
     )
-    assert vertex_chained.store is True
-    assert vertex_chained.background is False
-    assert vertex_chained.previous_interaction_id == "v1_prev"
+    assert chained.store is True
+    assert chained.background is False
+    assert chained.previous_interaction_id == "v1_prev"
+
+    # Agent interactions omit store when unset so server defaults apply
+    agent_default = resolve_store_mode(
+        interactions_store=None,
+        background=None,
+        previous_interaction_id=None,
+        is_agent=True,
+    )
+    assert agent_default.store is None
+    assert agent_default.background is False
 
 
 # ===========================================================================
@@ -677,13 +646,11 @@ def test_thought_signature_interleaved_and_parallel_no_duplication() -> None:
     assert replayed_interleaved[4]["signature"] == "sig_b"
 
 
-def test_unsigned_function_call_skip_validator_and_foreign_reasoning_stripping() -> (
-    None
-):
+def test_unsigned_function_call_unpatched_and_foreign_reasoning_stripping() -> None:
     gemini4 = _StubModelInfo("gemini-4-hydrogen")
     gemini25 = _StubModelInfo("gemini-2.5-pro")
 
-    # Unsigned client function call on Gemini 4 -> selective skip_thought_signature_validator
+    # Unsigned client function calls replay untouched (never inject synthetic thought)
     unsigned_msg = ChatMessageAssistant(
         content="",
         tool_calls=[
@@ -692,36 +659,31 @@ def test_unsigned_function_call_skip_validator_and_foreign_reasoning_stripping()
         ],
     )
     steps_g4, _ = interactions_input_steps([unsigned_msg], gemini4)
-    assert [s["type"] for s in steps_g4] == [
-        "thought",
-        "function_call",
-        "function_call",
-    ]
-    assert steps_g4[0] == {
-        "type": "thought",
-        "signature": SKIP_THOUGHT_SIGNATURE_VALIDATOR,
-    }
+    assert [s["type"] for s in steps_g4] == ["function_call", "function_call"]
+    assert "skip_thought_signature_validator" not in json.dumps(steps_g4)
 
-    # Gemini 2.5 does NOT inject skip_thought_signature_validator
     steps_g25, _ = interactions_input_steps([unsigned_msg], gemini25)
     assert [s["type"] for s in steps_g25] == ["function_call", "function_call"]
 
-    # Foreign-provider reasoning stripped (Anthropic & OpenAI rs_*)
-    foreign_anthro = ChatMessageAssistant(
-        model="anthropic/claude-sonnet-4-5",
-        content=[
-            ContentReasoning(
-                reasoning="Claude thinking",
-                signature="anthro_opaque_sig",
-                redacted=False,
-                internal={"provider": "anthropic"},
-            ),
-            ContentText(text="Final answer"),
-        ],
-    )
-    steps_anthro, _ = interactions_input_steps([foreign_anthro], gemini4)
-    assert [s["type"] for s in steps_anthro] == ["model_output"]
-    assert "anthro_opaque_sig" not in json.dumps(steps_anthro)
+    # Foreign-provider reasoning stripped (Anthropic, OpenAI rs_*, arbitrary unknown vendor)
+    for foreign_model in (
+        "anthropic/claude-sonnet-4-5",
+        "custom-vendor/future-model-9",
+    ):
+        foreign_msg = ChatMessageAssistant(
+            model=foreign_model,
+            content=[
+                ContentReasoning(
+                    reasoning="Foreign thinking",
+                    signature="foreign_opaque_sig",
+                    redacted=False,
+                ),
+                ContentText(text="Final answer"),
+            ],
+        )
+        steps_foreign, _ = interactions_input_steps([foreign_msg], gemini4)
+        assert [s["type"] for s in steps_foreign] == ["model_output"]
+        assert "foreign_opaque_sig" not in json.dumps(steps_foreign)
 
     foreign_openai_with_tool = ChatMessageAssistant(
         model="openai/gpt-5",
@@ -735,8 +697,7 @@ def test_unsigned_function_call_skip_validator_and_foreign_reasoning_stripping()
         tool_calls=[ToolCall(id="tc1", function="lookup", arguments={})],
     )
     steps_oai, _ = interactions_input_steps([foreign_openai_with_tool], gemini4)
-    assert [s["type"] for s in steps_oai] == ["thought", "function_call"]
-    assert steps_oai[0]["signature"] == SKIP_THOUGHT_SIGNATURE_VALIDATOR
+    assert [s["type"] for s in steps_oai] == ["function_call"]
     assert "rs_encrypted_123" not in json.dumps(steps_oai)
 
 
@@ -933,63 +894,56 @@ def test_tool_results_errors_images_and_contiguous_non_image_batching() -> None:
 
     steps, _ = interactions_input_steps(messages, model_info)
 
-    # All 4 function_result steps stay contiguous; non-image attachments batched into ONE trailing user_input
+    # All 4 function_result steps keep multimodal subcontent inline with per-call attribution
     assert [s["type"] for s in steps] == [
         "function_result",
         "function_result",
         "function_result",
         "function_result",
-        "user_input",
     ]
     assert steps[0]["result"] == [
         {"type": "text", "text": "Rendered successfully."},
         {"type": "image", "data": _TINY_PNG_B64, "mime_type": "image/png"},
     ]
     assert steps[0]["is_error"] is False
-    assert steps[1]["result"] == "Attached PDF."
-    assert steps[2]["result"] == "Audio clip attached."
+    assert [item["type"] for item in steps[1]["result"]] == ["text", "document"]
+    assert steps[1]["result"][1]["mime_type"] == "application/pdf"
+    assert [item["type"] for item in steps[2]["result"]] == ["text", "audio"]
+    assert steps[2]["result"][1]["mime_type"] == "audio/wav"
     assert steps[3]["is_error"] is True
     assert steps[3]["result"] == "Permission denied"
 
-    # Single trailing user_input step contains PDF + audio in order
-    assert [item["type"] for item in steps[4]["content"]] == ["document", "audio"]
+    # Error tool results carrying screenshots also keep inline media
+    err_img_steps, _ = interactions_input_steps(
+        [
+            ChatMessageTool(
+                tool_call_id="c5",
+                function="browser_step",
+                content=[ContentImage(image=_TINY_PNG_URI)],
+                error=ToolCallError("unknown", "Element missing"),
+            )
+        ],
+        model_info,
+    )
+    assert err_img_steps[0]["is_error"] is True
+    assert [i["type"] for i in err_img_steps[0]["result"]] == ["text", "image"]
 
     # Every emitted step validates cleanly with SDK models
-    for step in steps[:4]:
+    for step in [*steps, *err_img_steps]:
         inter.FunctionResultStep.model_validate(step)
-    inter.UserInputStep.model_validate(steps[4])
 
 
-def test_vertex_struct_empty_list_sanitizer() -> None:
-    payload_with_empty = {"items": [], "nested": {"tags": []}}
-    payload_non_empty = {"items": [1, 2], "nested": {"tags": ["a"]}}
-
-    # On Vertex, dict containing nested [] is serialized to compact JSON string
-    sanitized_vertex = sanitize_vertex_struct_value(payload_with_empty, is_vertex=True)
-    assert isinstance(sanitized_vertex, str)
-    assert json.loads(sanitized_vertex) == payload_with_empty
-
-    # Validated against SDK FunctionResultStep
-    step = inter.FunctionResultStep.model_validate(
-        {
-            "type": "function_result",
-            "call_id": "c1",
-            "name": "search",
-            "result": sanitized_vertex,
-        }
+def test_tool_results_identical_across_gemini_and_vertex() -> None:
+    gemini_info = _StubModelInfo("gemini-4-hydrogen", vertex=False)
+    vertex_info = _StubModelInfo("gemini-4-hydrogen", vertex=True)
+    msg = ChatMessageTool(
+        tool_call_id="c1",
+        function="search",
+        content=json.dumps({"items": [], "nested": {"tags": []}}),
     )
-    assert step.result == sanitized_vertex
-
-    # Non-empty dict stays dict on Vertex; empty-list dict stays dict on Gemini API
-    assert (
-        sanitize_vertex_struct_value(payload_non_empty, is_vertex=True)
-        == payload_non_empty
+    assert interactions_input_steps([msg], gemini_info) == interactions_input_steps(
+        [msg], vertex_info
     )
-    assert (
-        sanitize_vertex_struct_value(payload_with_empty, is_vertex=False)
-        == payload_with_empty
-    )
-    assert sanitize_vertex_struct_value("plain text", is_vertex=True) == "plain text"
 
 
 def test_computer_use_roundtrip_and_safety_acknowledgement() -> None:
@@ -1110,7 +1064,18 @@ def test_all_builtin_and_server_tools_conversion() -> None:
 
     ws_tool = _tool_to_info(web_search({"gemini": {"search_types": ["web_search"]}}))
     ce_tool = _tool_to_info(code_execution(providers={"google": True}))
-    cu_tool = _tool_to_info(computer())
+    base_cu = _tool_to_info(computer())
+    # Match google.py: native computer_use activates on computer-use models or explicit option
+    assert (
+        interactions_tools([base_cu], _StubModelInfo("gemini-3-flash-preview"))[0][
+            "type"
+        ]
+        == "computer_use"
+    )
+    assert interactions_tools([base_cu], model_info)[0]["type"] == "function"
+    cu_tool = base_cu.model_copy(
+        update={"options": {**(base_cu.options or {}), "computer_use": {}}}
+    )
     mcp_tool = _tool_to_info(
         mcp_server_tool(
             MCPServerConfigHTTP(
@@ -1201,12 +1166,20 @@ def test_all_builtin_and_server_tools_conversion() -> None:
 def test_tool_choice_mapping_and_mixed_tools_validated() -> None:
     fn_only = [{"type": "function", "name": "foo"}]
     native_only = [{"type": "google_search"}]
-    mixed = [{"type": "function", "name": "foo"}, {"type": "google_search"}]
+    mixed_search = [{"type": "function", "name": "foo"}, {"type": "google_search"}]
+    mixed_code = [{"type": "function", "name": "foo"}, {"type": "code_execution"}]
+    mixed_mcp = [{"type": "function", "name": "foo"}, {"type": "mcp_server"}]
+    mixed_url = [{"type": "function", "name": "foo"}, {"type": "url_context"}]
+    mixed_cu = [{"type": "function", "name": "foo"}, {"type": "computer_use"}]
 
     assert interactions_tool_choice("auto", []) is None
     assert interactions_tool_choice("auto", fn_only) == "auto"
-    assert interactions_tool_choice("auto", native_only) == "auto"
-    assert interactions_tool_choice("auto", mixed) == "validated"
+    assert interactions_tool_choice("auto", native_only) is None
+    assert interactions_tool_choice("auto", mixed_search) == "validated"
+    assert interactions_tool_choice("auto", mixed_code) == "validated"
+    assert interactions_tool_choice("auto", mixed_mcp) == "auto"
+    assert interactions_tool_choice("auto", mixed_url) == "auto"
+    assert interactions_tool_choice("auto", mixed_cu) == "auto"
     assert interactions_tool_choice("any", fn_only) == "any"
     assert interactions_tool_choice("none", fn_only) == "none"
 
@@ -1270,6 +1243,7 @@ def test_generation_config_response_format_and_guardrails(
         model_info=model_info,
     )
     assert gen_cfg == {
+        "thinking_summaries": "auto",
         "max_output_tokens": 1024,
         "stop_sequences": ["END"],
         "seed": 42,
@@ -1283,11 +1257,20 @@ def test_generation_config_response_format_and_guardrails(
     validated_fmt = inter.TextResponseFormat.model_validate(resp_fmt)
     assert validated_fmt.mime_type == "application/json"
 
-    # Combined text JSON schema + image output modality -> list[ResponseFormat]
+    # Combined text JSON schema + image output modality (with options) -> list[ResponseFormat]
     _, combined_fmt = interactions_generation_config(
         GenerateConfig(
             response_schema=schema,
-            modalities=[ImageOutput()],
+            modalities=[
+                ImageOutput.model_construct(
+                    options={
+                        "google": {
+                            "aspect_ratio": "16:9",
+                            "image_size": "2K",
+                        }
+                    }
+                )
+            ],
         ),
         tools=[],
         tool_choice="auto",
@@ -1295,9 +1278,23 @@ def test_generation_config_response_format_and_guardrails(
     )
     assert isinstance(combined_fmt, list)
     assert [f["type"] for f in combined_fmt] == ["text", "image"]
+    assert combined_fmt[1] == {
+        "type": "image",
+        "aspect_ratio": "16:9",
+        "image_size": "2K",
+    }
     inter.ImageResponseFormat.model_validate(combined_fmt[1])
 
-    # Out-of-range sampling + unsupported params -> warned & omitted
+    # Plain ImageOutput includes both text and image modalities (matching google.py)
+    _, img_only_fmt = interactions_generation_config(
+        GenerateConfig(modalities=[ImageOutput()]),
+        tools=[],
+        tool_choice="auto",
+        model_info=model_info,
+    )
+    assert img_only_fmt == [{"type": "text"}, {"type": "image"}]
+
+    # Sampling ranges pass through untouched for server validation; absent params warn once
     with caplog.at_level(logging.WARNING):
         guarded_cfg, _ = interactions_generation_config(
             GenerateConfig(
@@ -1306,6 +1303,7 @@ def test_generation_config_response_format_and_guardrails(
                 top_k=40,
                 frequency_penalty=0.5,
                 presence_penalty=0.5,
+                logit_bias={10: 1.0},
                 logprobs=True,
                 top_logprobs=5,
                 num_choices=3,
@@ -1316,21 +1314,25 @@ def test_generation_config_response_format_and_guardrails(
             tool_choice="auto",
             model_info=model_info,
         )
-    assert guarded_cfg == {}
+    assert guarded_cfg == {
+        "thinking_summaries": "auto",
+        "temperature": 2.5,
+        "top_p": 1.5,
+    }
     warn_text = "\n".join(r.message for r in caplog.records)
     for token in (
-        "temperature",
-        "top_p",
         "top_k",
         "frequency_penalty",
         "presence_penalty",
+        "logit_bias",
         "logprobs",
         "top_logprobs",
         "num_choices",
-        "cache_prompt",
-        "cached_content",
     ):
         assert token in warn_text
+    # Sampling values, cache_prompt, and cached_content are never stripped/warned here
+    for not_warned in ("temperature", "top_p", "cache_prompt", "cached_content"):
+        assert not_warned not in warn_text
 
 
 def test_safety_settings_all_categories_thresholds_and_sdk_validation() -> None:
@@ -1397,8 +1399,8 @@ def test_safety_settings_all_categories_thresholds_and_sdk_validation() -> None:
     for entry in mapping_wire:
         inter.SafetySetting.model_validate(entry)
 
-    # Gemini Developer API (is_vertex=False): block_none -> off, omits civic_integrity & image_*
-    gemini_wire = interactions_safety_settings(
+    # Caller-specified categories, thresholds, and future values pass verbatim (no backend rewrite)
+    verbatim_wire = interactions_safety_settings(
         [
             {
                 "category": HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
@@ -1410,18 +1412,37 @@ def test_safety_settings_all_categories_thresholds_and_sdk_validation() -> None:
             },
             {
                 "category": HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                "threshold": HarmBlockThreshold.BLOCK_NONE,
+            },
+            {
+                "category": HarmCategory.HARM_CATEGORY_HATE_SPEECH,
                 "threshold": HarmBlockThreshold.BLOCK_ONLY_HIGH,
             },
             {"type": "jailbreak", "threshold": "block_none"},
             {"type": "image_hate", "threshold": "block_low_and_above"},
-        ],
-        is_vertex=False,
+            {
+                "type": "future_category",
+                "threshold": "future_threshold",
+                "method": "future_method",
+            },
+        ]
     )
-    assert gemini_wire == [
-        {"type": "harassment", "threshold": "off"},
+    assert verbatim_wire == [
+        {"type": "civic_integrity", "threshold": "block_none"},
+        {"type": "harassment", "threshold": "block_none"},
         {"type": "hate_speech", "threshold": "block_only_high"},
-        {"type": "jailbreak", "threshold": "off"},
+        {"type": "jailbreak", "threshold": "block_none"},
+        {"type": "image_hate", "threshold": "block_low_and_above"},
+        {
+            "type": "future_category",
+            "threshold": "future_threshold",
+            "method": "future_method",
+        },
     ]
+    # Note: latest duplicate entry moves to end with deduplicated type.
+    assert len({e["type"] for e in verbatim_wire}) == len(verbatim_wire)
+    assert len(DEFAULT_INTERACTIONS_SAFETY_SETTINGS) == 4
+    assert all(s["threshold"] == "off" for s in DEFAULT_INTERACTIONS_SAFETY_SETTINGS)
 
 
 # ===========================================================================
@@ -1928,10 +1949,12 @@ def test_error_stop_reasons_and_model_output_step_error() -> None:
     )
     out_safety = interactions_model_output(safety_interaction, "gemini-4-hydrogen")
     assert out_safety.stop_reason == "content_filter"
-    assert out_safety.error == "Blocked by safety policy"
+    # content_filter outputs keep ModelOutput.error unset (explanation lives in stop_details)
+    assert out_safety.error is None
     assert out_safety.choices[0].stop_details is not None
     assert out_safety.choices[0].stop_details.type == "safety"
     assert out_safety.choices[0].stop_details.category == "safety"
+    assert out_safety.choices[0].stop_details.explanation == "Blocked by safety policy"
 
     ctx_interaction = inter.Interaction.model_validate(
         {
@@ -1941,7 +1964,7 @@ def test_error_stop_reasons_and_model_output_step_error() -> None:
                     "type": "model_output",
                     "error": {
                         "code": 3,
-                        "message": "Prompt exceeds context_length limit",
+                        "message": "The input token count exceeds the maximum number of tokens allowed.",
                     },
                 }
             ],
@@ -1952,7 +1975,10 @@ def test_error_stop_reasons_and_model_output_step_error() -> None:
     details = interactions_stop_details(ctx_interaction)
     assert details is not None
     assert details.type == "3"
-    assert details.explanation == "Prompt exceeds context_length limit"
+    assert (
+        details.explanation
+        == "The input token count exceeds the maximum number of tokens allowed."
+    )
 
     # Generic failed & cancelled emit StopDetails
     cancelled = inter.Interaction(status="cancelled")
@@ -2014,7 +2040,7 @@ def test_response_id_normalization_and_full_json_serializable_metadata() -> None
     output = interactions_model_output(
         full,
         "gemini-4-hydrogen",
-        request_previous_interaction_id="v1_turn1_id",
+        is_stored=True,
     )
 
     assert output.response_id == "v1_abc123"
@@ -2022,8 +2048,11 @@ def test_response_id_normalization_and_full_json_serializable_metadata() -> None
     assert output.metadata is not None
     assert output.metadata["interaction_id"] == "v1_abc123"
     assert output.metadata["status"] == "completed"
-    # Fallback to request_previous_interaction_id when server echoes None
-    assert output.metadata["previous_interaction_id"] == "v1_turn1_id"
+    # When the server omits previous_interaction_id, do not fabricate one client-side
+    assert "previous_interaction_id" not in output.metadata
+    # Unstored responses never stamp INTERACTIONS_RESPONSE_ID_KEY on the assistant message
+    unstored_out = interactions_model_output(full, "gemini-4-hydrogen", is_stored=False)
+    assert unstored_out.message.metadata is None
     assert output.metadata["continuation_ids"] == ["cont_1", "cont_2"]
     assert output.metadata["service_tier"] == "standard"
     assert output.metadata["created"] == "2026-11-25T02:00:00Z"
@@ -2117,7 +2146,7 @@ def test_additional_edge_cases_orphan_server_tool_errors_and_boundaries(
     assert empty_out.usage is None
 
     # 3. reasoning_effort="none" on thinking-only model warns & omits thinking_level;
-    #    boundary sampling values [0.0, 2.0] and [0.0, 1.0] pass, negative values warn & omit.
+    #    sampling parameters pass through verbatim without client-side clamping.
     with caplog.at_level(logging.WARNING):
         cfg_none, _ = interactions_generation_config(
             GenerateConfig(reasoning_effort="none", temperature=-0.1, top_p=-0.2),
@@ -2125,13 +2154,13 @@ def test_additional_edge_cases_orphan_server_tool_errors_and_boundaries(
             tool_choice="auto",
             model_info=model_info,
         )
-    assert "thinking_level" not in cfg_none
-    assert "temperature" not in cfg_none
-    assert "top_p" not in cfg_none
+    assert cfg_none == {
+        "thinking_summaries": "auto",
+        "temperature": -0.1,
+        "top_p": -0.2,
+    }
     warn_text = "\n".join(r.message for r in caplog.records)
     assert "cannot be disabled" in warn_text
-    assert "temperature" in warn_text
-    assert "top_p" in warn_text
 
     cfg_bounds_lo, _ = interactions_generation_config(
         GenerateConfig(temperature=0.0, top_p=0.0),
@@ -2139,7 +2168,11 @@ def test_additional_edge_cases_orphan_server_tool_errors_and_boundaries(
         tool_choice="auto",
         model_info=model_info,
     )
-    assert cfg_bounds_lo == {"temperature": 0.0, "top_p": 0.0}
+    assert cfg_bounds_lo == {
+        "thinking_summaries": "auto",
+        "temperature": 0.0,
+        "top_p": 0.0,
+    }
 
     cfg_bounds_hi, _ = interactions_generation_config(
         GenerateConfig(temperature=2.0, top_p=1.0),
@@ -2147,7 +2180,11 @@ def test_additional_edge_cases_orphan_server_tool_errors_and_boundaries(
         tool_choice="auto",
         model_info=model_info,
     )
-    assert cfg_bounds_hi == {"temperature": 2.0, "top_p": 1.0}
+    assert cfg_bounds_hi == {
+        "thinking_summaries": "auto",
+        "temperature": 2.0,
+        "top_p": 1.0,
+    }
 
     # 4. SafetySetting with method preserved & validated
     safety_with_method = interactions_safety_settings(
@@ -2318,34 +2355,15 @@ def test_stateful_chaining_rejects_foreign_ids_unstored_turns_and_empty_slices()
     assert len(chain_sys_only.messages) == 3
 
 
-def test_resolve_store_mode_vertex_background_mixed_turn_disables_both(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    mixed_steps: list[dict[str, Any]] = [
-        {"type": "user_input", "content": [{"type": "text", "text": "hi"}]},
-        {"type": "model_output", "content": [{"type": "text", "text": "calling"}]},
-        {"type": "function_call", "id": "c1", "name": "f", "arguments": {}},
-        {
-            "type": "function_result",
-            "call_id": "c1",
-            "name": "f",
-            "result": "ok",
-            "is_error": False,
-        },
-    ]
-    with caplog.at_level(logging.WARNING):
-        resolved = resolve_store_mode(
-            interactions_store=None,
-            background=True,
-            previous_interaction_id=None,
-            steps=mixed_steps,
-            is_vertex=True,
-        )
-    assert resolved.store is False
-    assert resolved.background is False
+def test_resolve_store_mode_preserves_background_and_store_unconditionally() -> None:
+    resolved = resolve_store_mode(
+        interactions_store=None,
+        background=True,
+        previous_interaction_id=None,
+    )
+    assert resolved.store is True
+    assert resolved.background is True
     assert resolved.previous_interaction_id is None
-    assert resolved.fallback_reason == "vertex_mixed_assistant_turn"
-    assert any("disabling background=True" in r.message for r in caplog.records)
 
 
 def test_safety_decision_stripped_on_parse_and_acknowledged_on_replay() -> None:
@@ -2488,14 +2506,14 @@ def test_safety_decision_stripped_on_parse_and_acknowledged_on_replay() -> None:
             "is_error": False,
         },
     ]
-    _acknowledge_safety_decisions_in_steps(dict_steps, is_vertex=False)
+    _acknowledge_safety_decisions_in_steps(dict_steps)
     assert dict_steps[1]["result"] == {
         "status": "ok",
         "safety_acknowledgement": "true",
     }
     inter.FunctionResultStep.model_validate(dict_steps[1])
 
-    vertex_dict_steps: list[dict[str, Any]] = [
+    empty_list_dict_steps: list[dict[str, Any]] = [
         {
             "type": "function_call",
             "id": "sd_vdict",
@@ -2510,9 +2528,9 @@ def test_safety_decision_stripped_on_parse_and_acknowledged_on_replay() -> None:
             "is_error": False,
         },
     ]
-    _acknowledge_safety_decisions_in_steps(vertex_dict_steps, is_vertex=True)
-    assert isinstance(vertex_dict_steps[1]["result"], str)
-    assert json.loads(vertex_dict_steps[1]["result"]) == {
+    _acknowledge_safety_decisions_in_steps(empty_list_dict_steps)
+    # Empty lists remain intact as a real dict (never silently stringified)
+    assert empty_list_dict_steps[1]["result"] == {
         "items": [],
         "safety_acknowledgement": "true",
     }
@@ -2616,22 +2634,46 @@ def test_citations_proto3_omitted_start_index_and_bool_guard() -> None:
 def test_gemini_2_5_and_2_0_thinking_level_and_summaries_gating(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Gemini 2.5 omits thinking_level with warning, keeps thinking_summaries
-    g25 = _StubModelInfo("gemini-2.5-pro")
+    # Gemini 2.5 forwards thinking_level and thinking_summaries natively
+    g25_pro = _StubModelInfo("gemini-2.5-pro")
+    cfg_25, _ = interactions_generation_config(
+        GenerateConfig(reasoning_effort="high"),
+        tools=[],
+        tool_choice="auto",
+        model_info=g25_pro,
+    )
+    assert cfg_25 == {"thinking_level": "high", "thinking_summaries": "auto"}
+
+    g25_flash = _StubModelInfo("gemini-2.5-flash")
+    cfg_25_flash, _ = interactions_generation_config(
+        GenerateConfig(reasoning_effort="minimal"),
+        tools=[],
+        tool_choice="auto",
+        model_info=g25_flash,
+    )
+    assert cfg_25_flash == {"thinking_level": "minimal", "thinking_summaries": "auto"}
+
+    # Flash reasoning_effort="none" warns once (no thinking_budget=0 on Interactions) and disables summaries
     with caplog.at_level(logging.WARNING):
-        cfg_25, _ = interactions_generation_config(
-            GenerateConfig(reasoning_effort="high", reasoning_summary="detailed"),
+        cfg_25_none, _ = interactions_generation_config(
+            GenerateConfig(reasoning_effort="none"),
             tools=[],
             tool_choice="auto",
-            model_info=g25,
+            model_info=g25_flash,
         )
-    assert "thinking_level" not in cfg_25
-    assert cfg_25["thinking_summaries"] == "auto"
-    assert any("does not support thinking_level" in r.message for r in caplog.records)
+    assert cfg_25_none == {"thinking_summaries": "none"}
+    assert any("disabling thinking" in r.message for r in caplog.records)
 
-    # Non-thinking Gemini 2.0 omits BOTH thinking_level and thinking_summaries with warnings
+    # Non-thinking Gemini 2.0 omits BOTH thinking_level and thinking_summaries (only warns when set)
     caplog.clear()
     g20 = _StubModelInfo("gemini-2.0-flash")
+    cfg_20_default, _ = interactions_generation_config(
+        GenerateConfig(),
+        tools=[],
+        tool_choice="auto",
+        model_info=g20,
+    )
+    assert cfg_20_default == {}
     with caplog.at_level(logging.WARNING):
         cfg_20, _ = interactions_generation_config(
             GenerateConfig(reasoning_effort="low", reasoning_summary="detailed"),
@@ -2639,8 +2681,7 @@ def test_gemini_2_5_and_2_0_thinking_level_and_summaries_gating(
             tool_choice="auto",
             model_info=g20,
         )
-    assert "thinking_level" not in cfg_20
-    assert "thinking_summaries" not in cfg_20
+    assert cfg_20 == {}
     warn_text = "\n".join(r.message for r in caplog.records)
     assert "thinking_level" in warn_text
     assert "thinking_summaries" in warn_text
@@ -2859,11 +2900,18 @@ def test_defensive_edge_cases_empty_summary_processing_tuples_safety_obj_negativ
     assert validated_vid_step.content is not None
     assert len(validated_vid_step.content) == 3
 
-    # 3. sanitize_vertex_struct_value handles empty tuples () inside dicts on Vertex
-    sanitized_tuple = sanitize_vertex_struct_value({"a": ()}, is_vertex=True)
-    assert isinstance(sanitized_tuple, str)
-    assert json.loads(sanitized_tuple) == {"a": []}
-    assert sanitize_vertex_struct_value({"a": ()}, is_vertex=False) == {"a": ()}
+    # 3. Empty/partial usage behavior: empty returns None; missing total_tokens computes sum
+    assert interactions_usage_to_model_usage({}) is None
+    partial_usage = interactions_usage_to_model_usage(
+        {"total_input_tokens": 10, "total_output_tokens": 4, "total_thought_tokens": 3}
+    )
+    assert partial_usage == ModelUsage(
+        input_tokens=10,
+        output_tokens=7,
+        total_tokens=17,
+        input_tokens_cache_read=None,
+        reasoning_tokens=3,
+    )
 
     # 4. interactions_safety_settings supports SDK SafetySetting Pydantic objects
     sdk_settings = [
@@ -2904,4 +2952,451 @@ def test_defensive_edge_cases_empty_summary_processing_tuples_safety_obj_negativ
         total_tokens=0,
         input_tokens_cache_read=None,
         reasoning_tokens=0,
+    )
+
+
+# ===========================================================================
+# Group 11: Parity & Audit Regression Coverage
+# ===========================================================================
+
+
+def test_zero_arg_function_omits_parameters_for_gc_token_parity() -> None:
+    model_info = _StubModelInfo("gemini-4-hydrogen")
+    zero_arg = ToolInfo(
+        name="list_workspace_files",
+        description="List files.",
+        parameters=ToolParams(),
+    )
+    wire = interactions_tools([zero_arg], model_info)
+    assert wire == [
+        {
+            "type": "function",
+            "name": "list_workspace_files",
+            "description": "List files.",
+        }
+    ]
+    inter.Function.model_validate(wire[0])
+
+
+def test_compaction_edit_preserves_list_result_schemas_and_call_order() -> None:
+    from inspect_ai.model._compaction.edit import _clear_reasoning
+
+    g4 = _StubModelInfo("gemini-4-hydrogen")
+    # 1. All list-typed server-tool results clear to [] and validate cleanly in SDK
+    interaction = inter.Interaction.model_validate(
+        {
+            "status": "requires_action",
+            "model": "gemini-4-hydrogen",
+            "steps": [
+                {
+                    "type": "thought",
+                    "signature": "sig_1",
+                    "summary": [{"type": "text", "text": "Search first."}],
+                },
+                {
+                    "type": "google_search_call",
+                    "id": "gs1",
+                    "arguments": {"queries": ["inspect ai"]},
+                },
+                {
+                    "type": "google_search_result",
+                    "call_id": "gs1",
+                    "result": [{"search_suggestions": "Inspect AI"}],
+                },
+                {
+                    "type": "url_context_call",
+                    "id": "uc1",
+                    "arguments": {"urls": ["https://inspect.aisi.org.uk"]},
+                },
+                {
+                    "type": "url_context_result",
+                    "call_id": "uc1",
+                    "result": [
+                        {"url": "https://inspect.aisi.org.uk", "status": "success"}
+                    ],
+                },
+                {
+                    "type": "google_maps_call",
+                    "id": "gm1",
+                    "arguments": {"queries": ["SF"]},
+                },
+                {
+                    "type": "google_maps_result",
+                    "call_id": "gm1",
+                    "result": [{"places": [{"name": "SF", "place_id": "p1"}]}],
+                },
+                {
+                    "type": "thought",
+                    "signature": "sig_2",
+                    "summary": [{"type": "text", "text": "Now call f1."}],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_first",
+                    "name": "f1",
+                    "arguments": {"a": 1},
+                },
+                {
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": "Interim note."}],
+                },
+                {
+                    "type": "thought",
+                    "signature": "sig_3",
+                    "summary": [{"type": "text", "text": "Now call f2."}],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_second",
+                    "name": "f2",
+                    "arguments": {"b": 2},
+                },
+            ],
+        }
+    )
+    out = interactions_model_output(interaction, "gemini-4-hydrogen")
+
+    # Clear every server tool result AND clear all visible thinking via CompactionEdit helper
+    assert isinstance(out.message.content, list)
+    cleared_content = [
+        c.model_copy(update={"result": TOOL_RESULT_REMOVED})
+        if isinstance(c, ContentToolUse)
+        else c
+        for c in out.message.content
+    ]
+    compacted = _clear_reasoning(
+        out.message.model_copy(update={"content": cleared_content})
+    )
+
+    replayed, _ = interactions_input_steps(
+        [ChatMessageUser(content="go"), compacted], g4
+    )
+    # Validate cleared list-typed server tool results against SDK Pydantic models
+    gs_res = next(s for s in replayed if s["type"] == "google_search_result")
+    uc_res = next(s for s in replayed if s["type"] == "url_context_result")
+    gm_res = next(s for s in replayed if s["type"] == "google_maps_result")
+    assert gs_res["result"] == []
+    assert uc_res["result"] == []
+    assert gm_res["result"] == []
+    inter.GoogleSearchResultStep.model_validate(gs_res)
+    inter.URLContextResultStep.model_validate(uc_res)
+    inter.GoogleMapsResultStep.model_validate(gm_res)
+
+    # Interleaved call order AND call-specific thought signatures survive thinking removal
+    tail_types = [s["type"] for s in replayed[7:]]
+    assert tail_types == [
+        "thought",
+        "function_call",
+        "model_output",
+        "thought",
+        "function_call",
+    ]
+    assert replayed[7] == {"type": "thought", "signature": "sig_2"}
+    assert replayed[8]["id"] == "fc_first"
+    assert replayed[10] == {"type": "thought", "signature": "sig_3"}
+    assert replayed[11]["id"] == "fc_second"
+
+
+def test_stateful_chain_invalidates_on_edit_compaction_and_scope_change() -> None:
+    u1 = ChatMessageUser(content="Secret value is 123")
+    a1 = ChatMessageAssistant(content="Noted.", model="gemini-4-hydrogen")
+    scope_a = "gemini|gemini-4-hydrogen|||https://generativelanguage.googleapis.com/"
+    scope_b = "vertex|gemini-4-hydrogen|proj|global|https://aiplatform.googleapis.com/"
+    stamp_stored_interaction_message(
+        a1, interaction_id="int_stored_1", prior_messages=[u1], chain_scope=scope_a
+    )
+    assert isinstance(a1.metadata, dict)
+    assert INTERACTIONS_CHAIN_STATE_KEY in a1.metadata
+
+    # Unmodified prefix + same scope chains cleanly
+    ok = resolve_stateful_chain(
+        [
+            ChatMessageUser(content="Secret value is 123"),
+            a1,
+            ChatMessageUser(content="Next"),
+        ],
+        chain_scope=scope_a,
+    )
+    assert ok.previous_interaction_id == "int_stored_1"
+    assert ok.resumed_from_index == 1
+
+    # Edited prior message invalidates chain -> full history replay
+    edited = resolve_stateful_chain(
+        [ChatMessageUser(content="REDACTED"), a1, ChatMessageUser(content="Next")],
+        chain_scope=scope_a,
+    )
+    assert edited.previous_interaction_id is None
+    assert len(edited.messages) == 3
+
+    # Inserted message invalidates chain -> full history replay
+    inserted = resolve_stateful_chain(
+        [
+            ChatMessageUser(content="Injected"),
+            ChatMessageUser(content="Secret value is 123"),
+            a1,
+            ChatMessageUser(content="Next"),
+        ],
+        chain_scope=scope_a,
+    )
+    assert inserted.previous_interaction_id is None
+
+    # Cross-backend or cross-model switch invalidates chain -> full history replay
+    switched = resolve_stateful_chain(
+        [u1, a1, ChatMessageUser(content="Next")],
+        chain_scope=scope_b,
+    )
+    assert switched.previous_interaction_id is None
+
+    # Safety decision on sliced-out assistant turn still acknowledges the trailing tool result
+    raw_sd = {
+        "id": "int_sd_1",
+        "status": "requires_action",
+        "model": "gemini-4-hydrogen",
+        "steps": [
+            {
+                "type": "function_call",
+                "id": "call_sd",
+                "name": "risky_op",
+                "arguments": {
+                    "target": "db",
+                    "safety_decision": {"decision": "require_confirmation"},
+                },
+            }
+        ],
+    }
+    sd_out = interactions_model_output(
+        raw_sd,
+        "gemini-4-hydrogen",
+        is_stored=True,
+        prior_messages=[u1],
+        chain_scope=scope_a,
+    )
+    tool_reply = ChatMessageTool(
+        tool_call_id="call_sd",
+        function="risky_op",
+        content=[
+            ContentText(text="executed"),
+            ContentImage(image=_TINY_PNG_URI),
+        ],
+    )
+    sliced_sd, _ = interactions_input_steps(
+        [u1, sd_out.message, tool_reply],
+        _StubModelInfo("gemini-4-hydrogen"),
+        previous_interaction_id="int_sd_1",
+        resumed_from_index=1,
+    )
+    assert len(sliced_sd) == 1
+    assert sliced_sd[0]["type"] == "function_result"
+    # Merged into the single text item (no extra dangling text element)
+    assert len(sliced_sd[0]["result"]) == 2
+    assert json.loads(sliced_sd[0]["result"][0]["text"]) == {
+        "output": "executed",
+        "safety_acknowledgement": "true",
+    }
+    assert sliced_sd[0]["result"][1]["type"] == "image"
+
+
+def test_exact_error_classification_no_false_positive_400s() -> None:
+    # Real blocked codes map to content_filter
+    for blocked in (
+        "safety",
+        "recitation",
+        "prohibited_content",
+        "content_blocked",
+        "jailbreak",
+        "model_armor",
+        "image_other",
+        "escalation",
+        "spii",
+        "blocklist",
+    ):
+        assert is_interactions_blocked_error(blocked, "blocked")
+    # Vertex prompt-block message with invalid_request maps to content_filter
+    assert is_interactions_blocked_error(
+        "invalid_request", "The prompt is blocked due to safety settings."
+    )
+    # Parameter/schema 400s containing words like 'safety', 'prohibited', 'refusal' never match!
+    for false_msg in (
+        "Unknown parameter 'disabled_safety_policies'.",
+        "response_format is prohibited when function tools are set.",
+        "Schema property 'refusal' has unsupported keyword.",
+        "Invalid value for safety threshold 'block_none'.",
+    ):
+        assert not is_interactions_blocked_error("invalid_request", false_msg)
+
+    # max_output_tokens / schema range 400s never match context overflow
+    for non_overflow in (
+        "max_output_tokens exceeds the maximum value 65536.",
+        "stop_sequences length is too_long (max 5).",
+        "Parameter token_limit is unknown.",
+    ):
+        assert not is_interactions_context_overflow("invalid_request", non_overflow)
+    assert is_interactions_context_overflow(
+        "invalid_request",
+        "The input token count exceeds the maximum number of tokens allowed (1048576).",
+    )
+    assert is_interactions_context_overflow("context_length_exceeded", "too large")
+
+    # agent_max_token_limit maps to max_tokens
+    assert (
+        interactions_status_to_stop_reason(
+            "failed", errors=[{"code": "agent_max_token_limit", "message": "Hit cap"}]
+        )
+        == "max_tokens"
+    )
+
+
+def test_empty_call_ids_malformed_args_continued_text_and_filter_precision() -> None:
+    # 1. Parallel empty call IDs receive distinct fallback IDs; malformed args set parse_error
+    out = interactions_model_output(
+        {
+            "status": "requires_action",
+            "steps": [
+                {"type": "function_call", "id": "", "name": "ping", "arguments": {}},
+                {"type": "function_call", "id": "", "name": "ping", "arguments": {}},
+                {
+                    "type": "function_call",
+                    "id": "bad_1",
+                    "name": "calc",
+                    RAW_TOOL_ARGUMENTS_KEY: '{"x": invalid',
+                },
+            ],
+        },
+        "gemini-4-hydrogen",
+    )
+    assert out.message.tool_calls is not None
+    assert len(out.message.tool_calls) == 3
+    assert out.message.tool_calls[0].id.startswith("ping_")
+    assert out.message.tool_calls[1].id.startswith("ping_")
+    assert out.message.tool_calls[0].id != out.message.tool_calls[1].id
+    assert out.message.tool_calls[2].parse_error is not None
+    assert out.message.tool_calls[2].arguments == {}
+
+    # 2. Multi-hop continuation joins split JSON without injecting newlines & shifts citations
+    cont_out = interactions_model_output(
+        {
+            "status": "completed",
+            "continuation_ids": ["hop_1", "hop_2"],
+            "steps": [
+                {
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": '{"key": "hel'}],
+                },
+                {
+                    "type": "model_output",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": 'lo"}',
+                            "annotations": [
+                                {
+                                    "type": "url_citation",
+                                    "start_index": 0,
+                                    "end_index": 2,
+                                    "url": "https://example.com",
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ],
+            "usage": {
+                "total_input_tokens": 500,
+                "initial_input_tokens": 200,
+                "total_output_tokens": 10,
+                "total_tokens": 510,
+            },
+        },
+        "gemini-4-hydrogen",
+    )
+    assert json.loads(cont_out.completion) == {"key": "hello"}
+    assert json.loads(cont_out.message.text) == {"key": "hello"}
+    assert cont_out.input_context_tokens == 200
+    assert isinstance(cont_out.message.content, list)
+    text_part = cont_out.message.content[0]
+    assert isinstance(text_part, ContentText) and text_part.citations is not None
+    first_cit = text_part.citations[0]
+    assert isinstance(first_cit, UrlCitation)
+    assert first_cit.cited_text == (12, 14)
+
+    # 3. Single-hop input_context_tokens includes total_tool_use_tokens (matching google.py)
+    video_out = interactions_model_output(
+        {
+            "status": "completed",
+            "steps": [
+                {"type": "model_output", "content": [{"type": "text", "text": "A"}]}
+            ],
+            "usage": {
+                "total_input_tokens": 7245,
+                "total_tool_use_tokens": 32772,
+                "total_output_tokens": 10,
+                "total_thought_tokens": 50,
+                "total_tokens": 40077,
+            },
+        },
+        "gemini-4-hydrogen",
+    )
+    assert video_out.input_context_tokens == 7245 + 32772
+
+    # 4. Log filter preserves client payloads that lack wire media shape; custom MCP rejects REDACTED
+    user_payload: dict[str, Any] = {"type": "document", "data": "keep-me", "id": 7}
+    assert interactions_model_call_filter(None, user_payload) == user_payload
+    wire_media: dict[str, Any] = {
+        "type": "document",
+        "data": "JVBERi0=",
+        "mime_type": "application/pdf",
+    }
+    assert interactions_model_call_filter(None, wire_media) == {
+        "type": "document",
+        "data": BASE_64_DATA_REMOVED,
+        "mime_type": "application/pdf",
+    }
+    # Raw dict mcp_server options reject headers so secrets never land in ToolInfo dumps.
+    with pytest.raises(ValueError, match="mcp_server_http"):
+        interactions_tools(
+            [
+                ToolInfo(
+                    name="custom_mcp",
+                    description="mcp",
+                    options={
+                        "type": "mcp_server",
+                        "name": "srv",
+                        "url": "https://mcp.example.com",
+                        "headers": {"Authorization": "Bearer secret"},
+                    },
+                )
+            ],
+            _StubModelInfo("gemini-4-hydrogen"),
+        )
+
+    # Non-chainable stored statuses never stamp google_interactions_id on messages.
+    for non_chainable in (
+        "cancelled",
+        "incomplete",
+        "requires_continuation",
+        "in_progress",
+        "queued",
+    ):
+        nc_out = interactions_model_output(
+            {
+                "id": f"int_{non_chainable}",
+                "status": non_chainable,
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "part"}],
+                    }
+                ],
+            },
+            "gemini-4-hydrogen",
+            is_stored=True,
+            prior_messages=[ChatMessageUser(content="hi")],
+            chain_scope="gemini|gemini-4-hydrogen|||",
+        )
+        assert nc_out.message.metadata is None
+
+    # Context overflow ignores output-cap phrasing mentioning max_output_tokens.
+    assert not is_interactions_context_overflow(
+        "invalid_request",
+        "max_output_tokens exceeds maximum number of tokens (65536).",
     )

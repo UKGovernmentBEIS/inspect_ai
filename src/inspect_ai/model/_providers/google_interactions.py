@@ -1,73 +1,47 @@
-"""Provider execution layer for Google Gemini Interactions API.
+"""Provider execution layer for Google's Gemini Interactions API.
 
 Mirrors `openai_responses.py` for Google's Interactions API across both the
 Gemini Developer API (`google/<model>`) and Vertex AI (`google/vertex/<model>`):
-- Stateless (`store=False`) and stateful (`interactions_store=True` /
+- Stateless (`store=False`) and verified stateful (`interactions_store=True` /
   `previous_interaction_id`) execution
-- SSE streaming with per-step accumulation (`StepStart`/`StepDelta`/`StepStop`)
-  and multi-hop continuation merging
-- Background execution polling (`interactions.get`) with shielded cancellation
-  (`interactions.cancel`)
-- AnyIO/Trio-compatible hook adaptation for `google-genai`'s async Interactions
-  resource
-- Structured error handling and retry classification for
-  `google.genai._interactions_errors`, `ContinuationInterruptedError`, SSE
-  `ErrorEvent`, and HTTP-200 `status="failed"` responses
+- SSE streaming with per-step accumulation, checkpoint resume handling, and
+  multi-hop continuation merging
+- Background and agent execution polling (`interactions.get`) with shielded
+  cancellation (`interactions.cancel`)
+- On-demand Trio hook adaptation (loaded only under the `trio` async backend)
+- Exact error-code handling and retry classification
 """
 
 from __future__ import annotations
 
+import functools
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from logging import getLogger
-from typing import Any, Callable, cast
+from types import ModuleType
+from typing import Any, cast
 
 import anyio
-import google.genai._interactions_errors as interactions_errors
 import httpx
 from google.genai import Client
-from google.genai._gaos._hooks.adapters import (
-    SyncToAsyncAfterErrorAdapter,
-    SyncToAsyncAfterParseErrorAdapter,
-    SyncToAsyncAfterSuccessAdapter,
-    SyncToAsyncBeforeRequestAdapter,
-)
-from google.genai._gaos._hooks.asynctypes import (
-    AsyncAfterErrorHook,
-    AsyncAfterParseErrorHook,
-    AsyncAfterSuccessHook,
-    AsyncBeforeRequestHook,
-)
-from google.genai._gaos._hooks.types import (
-    AfterErrorContext,
-    AfterErrorHook,
-    AfterParseErrorContext,
-    AfterParseErrorHook,
-    AfterSuccessContext,
-    AfterSuccessHook,
-    BeforeRequestContext,
-    BeforeRequestHook,
-)
-from google.genai.errors import ContinuationInterruptedError
-from google.genai.types import (
-    SafetySetting,
-    SafetySettingDict,
-)
+from google.genai.types import SafetySetting, SafetySettingDict
 from tenacity import (
     retry,
-    retry_if_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     stop_after_delay,
     wait_exponential_jitter,
 )
 
+from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.http import (
     is_retryable_http_status,
     parse_retry_after,
     parse_retry_after_from_exception,
 )
 from inspect_ai._util.httpx import log_httpx_retry_attempt
+from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
 from inspect_ai.model._generate_config import GenerateConfig
@@ -86,109 +60,109 @@ from inspect_ai.model._stream import (
     model_stream_requested,
     report_model_stream_delta,
     report_model_stream_progress,
+    report_model_stream_restart,
     report_model_stream_start,
 )
 from inspect_ai.tool import ToolChoice, ToolInfo
 
 from ._google_interactions import (
+    RAW_TOOL_ARGUMENTS_KEY,
     InteractionsModelInfo,
+    _is_int,
     interactions_generation_config,
     interactions_input_steps,
     interactions_model_call_filter,
     interactions_model_output,
     interactions_safety_settings,
     interactions_tools,
-    interactions_warn_scope,
+    interactions_usage_input_context_tokens,
+    is_interactions_blocked_error,
+    is_interactions_context_overflow,
+    is_interactions_max_tokens_error,
     redact_interactions_mcp_tools,
     resolve_stateful_chain,
     resolve_store_mode,
     serialize_interactions_obj,
-    warn_interactions_once,
 )
 from .util.hooks import HttpHooks, polling
 
 logger = getLogger(__name__)
 
-VALID_INTERACTIONS_SERVICE_TIERS: frozenset[str] = frozenset(
-    {"standard", "flex", "priority", "deferred"}
+# Top-level `interactions.create(...)` parameters accepted directly by google-genai
+# that callers may supply via `config.extra_body` without conflicting with Inspect.
+_DIRECT_CREATE_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+    {
+        "agent",
+        "agent_config",
+        "cached_content",
+        "continuation_token",
+        "environment",
+        "labels",
+        "response_mime_type",
+        "response_modalities",
+        "webhook_config",
+    }
 )
-VALID_VERTEX_INTERACTIONS_LOCATIONS: frozenset[str] = frozenset({"global", "us", "eu"})
 
-# Keys managed directly by Inspect or explicitly disallowed on Interactions API.
-_MANAGED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+# `extra_body` keys explicitly consumed and handled by `generate_interactions`.
+_CONSUMED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+    {
+        "store",
+        "background",
+        "previous_interaction_id",
+        "service_tier",
+        "safety_settings",
+        "generation_config",
+        *_DIRECT_CREATE_EXTRA_BODY_KEYS,
+    }
+)
+
+# `extra_body` keys owned by Inspect that are ignored with a one-time warning.
+_INSPECT_OWNED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
     {
         "model",
         "input",
         "system_instruction",
         "tools",
-        "generation_config",
         "response_format",
-        "safety_settings",
-        "store",
-        "background",
-        "previous_interaction_id",
-        "service_tier",
         "stream",
-        "cached_content",
     }
 )
 
-_INTERACTIONS_AUTO_ROUTE_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+# `extra_body` keys that select Interactions API when `interactions_api` is unset.
+_AUTO_ROUTE_VALUE_KEYS: frozenset[str] = frozenset(
     {
         "previous_interaction_id",
         "agent",
         "agent_config",
-        "background",
-        "store",
+        "environment",
         "service_tier",
     }
 )
+_AUTO_ROUTE_BOOL_TRUE_KEYS: frozenset[str] = frozenset({"background", "store"})
 
-_SAFETY_MARKERS: tuple[str, ...] = (
-    "safety",
-    "content_filter",
-    "content_blocked",
-    "input blocked",
-    "blocked by gemini",
-    "prohibited",
-    "recitation",
-    "blocklist",
-    "spii",
-    "refusal",
-    "policy_violation",
-)
-
-_CONTEXT_OVERFLOW_MARKERS: tuple[str, ...] = (
-    "maximum number of tokens",
-    "size exceeds the limit",
-    "exceeds the maximum",
-    "context_length",
-    "max_context",
-    "token_limit",
-    "too_long",
-    "exceeds_context",
-    "input_too_large",
-    "prompt_too_long",
-    "context_window",
-)
-
+# Canonical Google Interactions API error codes.
 _NON_RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
     {
+        "invalid_request",
         "invalid_argument",
-        "failed_precondition",
-        "out_of_range",
+        "parameter_unknown",
+        "model_not_found",
+        "authentication",
         "unauthenticated",
         "permission_denied",
         "not_found",
         "already_exists",
+        "failed_precondition",
+        "out_of_range",
         "unimplemented",
-        "safety",
-        "content_filter",
-        "content_blocked",
-        "policy_violation",
-        "bad_request",
         "cancelled",
         "canceled",
+        "bad_request",
+        "unexpected_tool_call",
+        "no_image",
+        "too_many_tool_calls",
+        "agent_max_token_limit",
         "400",
         "401",
         "403",
@@ -200,9 +174,9 @@ _NON_RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
 
 _RATE_LIMIT_ERROR_CODES: frozenset[str] = frozenset(
     {
-        "resource_exhausted",
-        "rate_limit",
         "rate_limit_exceeded",
+        "quota_exceeded",
+        "resource_exhausted",
         "too_many_requests",
         "429",
     }
@@ -210,19 +184,19 @@ _RATE_LIMIT_ERROR_CODES: frozenset[str] = frozenset(
 
 _RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
     {
+        "api_error",
+        "service_unavailable",
+        "deadline_exceeded",
+        "aborted",
         "internal",
         "internal_error",
         "server_error",
         "unavailable",
-        "service_unavailable",
-        "deadline_exceeded",
-        "timeout",
-        "request_timeout",
-        "overloaded",
-        "transient",
         "stream_incomplete",
-        "unknown",
-        "aborted",
+        "malformed_response",
+        "malformed_function_call",
+        "malformed_tool_call",
+        "missing_thought_signature",
         "408",
         "500",
         "502",
@@ -231,7 +205,9 @@ _RETRYABLE_ERROR_CODES: frozenset[str] = frozenset(
     }
 )
 
-_POLL_SCHEDULE_SECONDS: tuple[float, ...] = (0.05, 0.2, 0.5, 1.0, 2.0, 5.0)
+_POLL_SCHEDULE_SECONDS: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0)
+
+_NON_TERMINAL_STATUSES: frozenset[str] = frozenset({"in_progress", "queued"})
 
 try:
     import httpx2 as _httpx2
@@ -261,6 +237,47 @@ except ImportError:
     )
 
 
+# ---------------------------------------------------------------------------
+# Lazy SDK Error & Trio Hook Helpers
+# ---------------------------------------------------------------------------
+
+
+@functools.cache
+def _sdk_interactions_errors() -> ModuleType | None:
+    """Import `google.genai._interactions_errors` lazily and defensively."""
+    try:
+        import google.genai._interactions_errors as mod
+
+        return mod
+    except ImportError:
+        return None
+
+
+@functools.cache
+def _sdk_continuation_error_type() -> type[BaseException] | None:
+    """Import `ContinuationInterruptedError` lazily (added in newer google-genai)."""
+    try:
+        from google.genai.errors import ContinuationInterruptedError
+
+        return ContinuationInterruptedError
+    except ImportError:
+        return None
+
+
+def _is_sdk_error(ex: BaseException, *class_names: str) -> bool:
+    """Check whether `ex` is an instance of named `_interactions_errors` classes."""
+    mod = _sdk_interactions_errors()
+    if mod is None:
+        return False
+    types = tuple(
+        cls
+        for name in class_names
+        if isinstance((cls := getattr(mod, name, None)), type)
+        and issubclass(cls, BaseException)
+    )
+    return bool(types) and isinstance(ex, types)
+
+
 class GoogleInteractionsError(Exception):
     """Structured error surfaced by an Interactions API response or SSE stream."""
 
@@ -271,6 +288,7 @@ class GoogleInteractionsError(Exception):
         code: str | None = None,
         retryable: bool = False,
         rate_limit: bool = False,
+        retry_after: float | None = None,
         status_code: int | None = None,
         interaction_id: str | None = None,
         body: Any = None,
@@ -280,168 +298,165 @@ class GoogleInteractionsError(Exception):
         self.message = message
         self.retryable = retryable
         self.rate_limit = rate_limit
+        self.retry_after = retry_after
         self.status_code = status_code
         self.interaction_id = interaction_id
         self.body = body
 
 
-# ---------------------------------------------------------------------------
-# AnyIO / Trio Hook Compatibility Adapter
-# ---------------------------------------------------------------------------
-
-
-class _AnyIOBeforeRequestAdapter(AsyncBeforeRequestHook):
-    def __init__(self, sync_hook: BeforeRequestHook) -> None:
-        self._sync_hook = sync_hook
-
-    async def before_request(
-        self, hook_ctx: BeforeRequestContext, request: httpx.Request
-    ) -> httpx.Request | Exception:
-        return await anyio.to_thread.run_sync(
-            self._sync_hook.before_request, hook_ctx, request
+@functools.cache
+def _build_trio_hook_adapters() -> dict[type[Any], Callable[[Any], Any]] | None:
+    """Build per-instance AnyIO hook adapters lazily when running under Trio."""
+    try:
+        from google.genai._gaos._hooks.adapters import (
+            SyncToAsyncAfterErrorAdapter,
+            SyncToAsyncAfterParseErrorAdapter,
+            SyncToAsyncAfterSuccessAdapter,
+            SyncToAsyncBeforeRequestAdapter,
         )
-
-
-class _AnyIOAfterSuccessAdapter(AsyncAfterSuccessHook):
-    def __init__(self, sync_hook: AfterSuccessHook) -> None:
-        self._sync_hook = sync_hook
-
-    async def after_success(
-        self, hook_ctx: AfterSuccessContext, response: httpx.Response
-    ) -> httpx.Response | Exception:
-        return await anyio.to_thread.run_sync(
-            self._sync_hook.after_success, hook_ctx, response
+        from google.genai._gaos._hooks.asynctypes import (
+            AsyncAfterErrorHook,
+            AsyncAfterParseErrorHook,
+            AsyncAfterSuccessHook,
+            AsyncBeforeRequestHook,
         )
+    except ImportError:
+        return None
+
+    class _AnyIOBeforeRequestAdapter(AsyncBeforeRequestHook):
+        def __init__(self, sync_hook: Any) -> None:
+            self._sync_hook = sync_hook
+
+        async def before_request(
+            self, hook_ctx: Any, request: httpx.Request
+        ) -> httpx.Request | Exception:
+            return await anyio.to_thread.run_sync(
+                self._sync_hook.before_request, hook_ctx, request
+            )
+
+    class _AnyIOAfterSuccessAdapter(AsyncAfterSuccessHook):
+        def __init__(self, sync_hook: Any) -> None:
+            self._sync_hook = sync_hook
+
+        async def after_success(
+            self, hook_ctx: Any, response: httpx.Response
+        ) -> httpx.Response | Exception:
+            return await anyio.to_thread.run_sync(
+                self._sync_hook.after_success, hook_ctx, response
+            )
+
+    class _AnyIOAfterErrorAdapter(AsyncAfterErrorHook):
+        def __init__(self, sync_hook: Any) -> None:
+            self._sync_hook = sync_hook
+
+        async def after_error(
+            self,
+            hook_ctx: Any,
+            response: httpx.Response | None,
+            error: Exception | None,
+        ) -> tuple[httpx.Response | None, Exception | None] | Exception:
+            return await anyio.to_thread.run_sync(
+                self._sync_hook.after_error, hook_ctx, response, error
+            )
+
+    class _AnyIOAfterParseErrorAdapter(AsyncAfterParseErrorHook):
+        def __init__(self, sync_hook: Any) -> None:
+            self._sync_hook = sync_hook
+
+        async def after_parse_error(
+            self, hook_ctx: Any, response: httpx.Response, error: Exception
+        ) -> Exception:
+            return await anyio.to_thread.run_sync(
+                self._sync_hook.after_parse_error, hook_ctx, response, error
+            )
+
+    return {
+        SyncToAsyncBeforeRequestAdapter: _AnyIOBeforeRequestAdapter,
+        SyncToAsyncAfterSuccessAdapter: _AnyIOAfterSuccessAdapter,
+        SyncToAsyncAfterErrorAdapter: _AnyIOAfterErrorAdapter,
+        SyncToAsyncAfterParseErrorAdapter: _AnyIOAfterParseErrorAdapter,
+    }
 
 
-class _AnyIOAfterErrorAdapter(AsyncAfterErrorHook):
-    def __init__(self, sync_hook: AfterErrorHook) -> None:
-        self._sync_hook = sync_hook
-
-    async def after_error(
-        self,
-        hook_ctx: AfterErrorContext,
-        response: httpx.Response | None,
-        error: Exception | None,
-    ) -> tuple[httpx.Response | None, Exception | None] | Exception:
-        return await anyio.to_thread.run_sync(
-            self._sync_hook.after_error, hook_ctx, response, error
-        )
-
-
-class _AnyIOAfterParseErrorAdapter(AsyncAfterParseErrorHook):
-    def __init__(self, sync_hook: AfterParseErrorHook) -> None:
-        self._sync_hook = sync_hook
-
-    async def after_parse_error(
-        self,
-        hook_ctx: AfterParseErrorContext,
-        response: httpx.Response,
-        error: Exception,
-    ) -> Exception:
-        return await anyio.to_thread.run_sync(
-            self._sync_hook.after_parse_error, hook_ctx, response, error
-        )
-
-
-def _ensure_anyio_interactions_hooks(interactions_resource: Any) -> None:
-    """Replace asyncio-only hook adapters on an Interactions resource with anyio.
-
-    `google-genai`'s generated `AsyncSDKHooks` wraps synchronous auth/error
-    hooks with `asyncio.to_thread`, which raises `RuntimeError: no running
-    event loop` under `trio`. Replacing those per-instance adapters with
-    `anyio.to_thread.run_sync` keeps both `asyncio` and `trio` working cleanly
-    with zero global mutation.
-    """
-    sdk_config = getattr(interactions_resource, "sdk_configuration", None)
-    if sdk_config is None:
+def _ensure_trio_interactions_hooks(interactions_resource: Any) -> None:
+    """Adapt `asyncio.to_thread` SDK hooks to AnyIO only under the `trio` backend."""
+    if current_async_backend() != "trio":
         return
-    async_hooks = getattr(sdk_config, "__dict__", {}).get("_async_hooks")
+    adapters = _build_trio_hook_adapters()
+    if adapters is None:
+        warn_once(
+            logger,
+            "google-genai Interactions hook adapters could not be loaded; "
+            "Trio execution may fail if the SDK invokes asyncio.to_thread.",
+        )
+        return
+
+    sdk_config = getattr(interactions_resource, "sdk_configuration", None)
+    async_hooks = (
+        getattr(sdk_config, "__dict__", {}).get("_async_hooks")
+        if sdk_config is not None
+        else None
+    )
     if async_hooks is None:
         return
 
-    before = getattr(async_hooks, "before_request_hooks", None)
-    if isinstance(before, list):
-        async_hooks.before_request_hooks = [
-            _AnyIOBeforeRequestAdapter(h._sync_hook)
-            if isinstance(h, SyncToAsyncBeforeRequestAdapter)
-            else h
-            for h in before
-        ]
-
-    after_success = getattr(async_hooks, "after_success_hooks", None)
-    if isinstance(after_success, list):
-        async_hooks.after_success_hooks = [
-            _AnyIOAfterSuccessAdapter(h._sync_hook)
-            if isinstance(h, SyncToAsyncAfterSuccessAdapter)
-            else h
-            for h in after_success
-        ]
-
-    after_error = getattr(async_hooks, "after_error_hooks", None)
-    if isinstance(after_error, list):
-        async_hooks.after_error_hooks = [
-            _AnyIOAfterErrorAdapter(h._sync_hook)
-            if isinstance(h, SyncToAsyncAfterErrorAdapter)
-            else h
-            for h in after_error
-        ]
-
-    after_parse = getattr(async_hooks, "after_parse_error_hooks", None)
-    if isinstance(after_parse, list):
-        async_hooks.after_parse_error_hooks = [
-            _AnyIOAfterParseErrorAdapter(h._sync_hook)
-            if isinstance(h, SyncToAsyncAfterParseErrorAdapter)
-            else h
-            for h in after_parse
-        ]
+    for attr_name in (
+        "before_request_hooks",
+        "after_success_hooks",
+        "after_error_hooks",
+        "after_parse_error_hooks",
+    ):
+        hooks = getattr(async_hooks, attr_name, None)
+        if not isinstance(hooks, list):
+            continue
+        replaced: list[Any] = []
+        for hook in hooks:
+            factory = adapters.get(type(hook))
+            sync_hook = getattr(hook, "_sync_hook", None)
+            replaced.append(
+                factory(sync_hook)
+                if factory is not None and sync_hook is not None
+                else hook
+            )
+        setattr(async_hooks, attr_name, replaced)
 
 
 # ---------------------------------------------------------------------------
-# Validation & Error Classification Helpers
+# Validation, Auto-Routing & Error Classification Helpers
 # ---------------------------------------------------------------------------
 
 
-def validate_service_tier(service_tier: str | None) -> str | None:
-    """Validate optional Interactions `service_tier` value."""
+def normalize_service_tier(service_tier: Any) -> str | None:
+    """Normalize optional `service_tier` without restricting future server tiers."""
     if service_tier is None:
         return None
     if not isinstance(service_tier, str) or not service_tier.strip():
-        raise ValueError(f"Invalid Interactions service_tier: {service_tier!r}")
-    normalized = service_tier.strip().lower()
-    if normalized not in VALID_INTERACTIONS_SERVICE_TIERS:
-        valid = ", ".join(sorted(VALID_INTERACTIONS_SERVICE_TIERS))
         raise ValueError(
-            f"Invalid Interactions service_tier {service_tier!r}; "
-            f"expected one of: {valid}."
+            f"service_tier must be a non-empty string, got {service_tier!r}."
         )
-    return normalized
-
-
-def validate_vertex_interactions_location(location: str | None) -> None:
-    """Validate that a Vertex AI location supports the Interactions API."""
-    if location is None or not str(location).strip():
-        return
-    normalized = str(location).strip().lower()
-    if normalized not in VALID_VERTEX_INTERACTIONS_LOCATIONS:
-        raise ValueError(
-            f"Vertex AI Interactions API does not support location {location!r}. "
-            "Supported locations are 'global', 'us', and 'eu'."
-        )
+    return service_tier.strip().lower()
 
 
 def has_interactions_only_extra_body(config: GenerateConfig) -> bool:
-    """Return True if `config.extra_body` requests an Interactions-only field."""
+    """Return True if `config.extra_body` enables an Interactions-only feature."""
     if not isinstance(config.extra_body, Mapping):
         return False
-    return any(
-        k in config.extra_body and config.extra_body[k] is not None
-        for k in _INTERACTIONS_AUTO_ROUTE_EXTRA_BODY_KEYS
-    )
+    for key in _AUTO_ROUTE_VALUE_KEYS:
+        val = config.extra_body.get(key)
+        if val is not None and val != "":
+            return True
+    for key in _AUTO_ROUTE_BOOL_TRUE_KEYS:
+        if config.extra_body.get(key) is True:
+            return True
+    return False
 
 
-def has_interactions_only_tool(tools: Sequence[ToolInfo]) -> bool:
-    """Return True if any tool requires Interactions API (not supported by GenerateContent)."""
+def has_interactions_only_tool(
+    tools: Sequence[ToolInfo], config: GenerateConfig | None = None
+) -> bool:
+    """Return True if any active internal tool requires the Interactions API."""
+    if config is not None and config.internal_tools is False:
+        return False
     from inspect_ai.tool._mcp._remote import is_mcp_server_tool
 
     for tool in tools:
@@ -459,6 +474,41 @@ def has_interactions_only_tool(tools: Sequence[ToolInfo]) -> bool:
     return False
 
 
+def _break_exception_cycle(ex: BaseException) -> None:
+    """Break `__cause__`/`__context__` cycles left by `_gaos.utils.retries`.
+
+    `google.genai._gaos.utils.retries.retry_async` wraps non-retryable exceptions
+    with `raise PermanentError(ex) from ex` and then re-raises `e.inner`, which
+    sets `ex.__context__ = PermanentError` and hangs `rich.traceback` extraction.
+    """
+    # `_gaos.utils.retries` attaches an internal `PermanentError` whose
+    # `__cause__` points right back to `ex`; unwrap that synthetic sentinel.
+    ctx = ex.__context__
+    if (
+        ctx is not None
+        and type(ctx).__name__ == "PermanentError"
+        and (ctx.__cause__ is ex or ctx.__context__ is ex)
+    ):
+        ex.__context__ = None
+        ex.__suppress_context__ = True
+
+    seen: set[int] = set()
+    cur: BaseException | None = ex
+    while cur is not None:
+        seen.add(id(cur))
+        if cur.__cause__ is not None and id(cur.__cause__) in seen:
+            cur.__cause__ = None
+        if cur.__context__ is not None and id(cur.__context__) in seen:
+            cur.__context__ = None
+            cur.__suppress_context__ = True
+        nxt = (
+            cur.__cause__
+            if cur.__cause__ is not None
+            else (None if cur.__suppress_context__ else cur.__context__)
+        )
+        cur = nxt
+
+
 def _extract_error_code_and_message(
     body: Any, fallback_message: str | None = None
 ) -> tuple[str | None, str]:
@@ -469,14 +519,18 @@ def _extract_error_code_and_message(
     if isinstance(body, Mapping):
         err = body.get("error")
         if isinstance(err, Mapping):
-            raw_code = err.get("code") or err.get("status")
+            raw_code = err.get("code")
+            if raw_code is None or str(raw_code) == "":
+                raw_code = err.get("status")
             if raw_code is not None and str(raw_code):
                 code = str(raw_code)
             raw_msg = err.get("message")
             if isinstance(raw_msg, str) and raw_msg:
                 message = raw_msg
         if code is None:
-            raw_code = body.get("code") or body.get("status")
+            raw_code = body.get("code")
+            if raw_code is None or str(raw_code) == "":
+                raw_code = body.get("status")
             if raw_code is not None and str(raw_code):
                 code = str(raw_code)
         if message is None:
@@ -487,66 +541,29 @@ def _extract_error_code_and_message(
     return code, message or fallback_message or "Interactions API error"
 
 
-def _is_safety_text(code: str | None, message: str | None) -> bool:
-    norm_code = (code or "").strip().lower()
-    if any(marker in norm_code for marker in _SAFETY_MARKERS):
-        return True
-    norm_msg = (
-        (message or "")
-        .lower()
-        .replace("safety_settings", "")
-        .replace("safety_setting", "")
-    )
-    return any(marker in norm_msg for marker in _SAFETY_MARKERS)
-
-
-def _is_context_overflow_text(code: str | None, message: str | None) -> bool:
-    combined = f"{code or ''} {message or ''}".lower()
-    return any(marker in combined for marker in _CONTEXT_OVERFLOW_MARKERS)
-
-
 def _classify_interactions_error_code(
     code: str | None, message: str | None
 ) -> tuple[bool, bool]:
-    """Return `(retryable, rate_limit)` for an Interactions status/SSE error entry."""
+    """Return `(retryable, rate_limit)` using exact canonical Interactions codes."""
     norm_code = (code or "").strip().lower()
-    combined = f"{norm_code} {(message or '').lower()}"
-
-    if _is_safety_text(code, message) or _is_context_overflow_text(code, message):
+    if (
+        is_interactions_blocked_error(code, message)
+        or is_interactions_context_overflow(code, message)
+        or is_interactions_max_tokens_error(code)
+    ):
         return False, False
     if norm_code in _NON_RETRYABLE_ERROR_CODES:
         return False, False
-    if (
-        norm_code in _RATE_LIMIT_ERROR_CODES
-        or "resource_exhausted" in combined
-        or "rate limit" in combined
-    ):
+    if norm_code in _RATE_LIMIT_ERROR_CODES:
         return True, True
     if norm_code in _RETRYABLE_ERROR_CODES:
-        return True, False
-    if any(
-        tok in combined
-        for tok in (
-            "internal",
-            "unavailable",
-            "timeout",
-            "timed out",
-            "deadline",
-            "overloaded",
-            "transient",
-            "500",
-            "502",
-            "503",
-            "504",
-        )
-    ):
+        if norm_code == "503" and "RESOURCE_EXHAUSTED" in (message or "").upper():
+            return True, True
         return True, False
     return False, False
 
 
-def _retry_after_from_interactions_error(
-    ex: interactions_errors.APIStatusError,
-) -> float | None:
+def _retry_after_from_status_error(ex: BaseException) -> float | None:
     parsed = parse_retry_after_from_exception(ex)
     if parsed is not None:
         return parsed
@@ -559,56 +576,53 @@ def _retry_after_from_interactions_error(
 
 def is_interactions_auth_failure(ex: BaseException) -> bool:
     """Return True if `ex` is an Interactions API authentication failure (HTTP 401)."""
-    if isinstance(ex, interactions_errors.AuthenticationError):
-        return True
-    if isinstance(ex, interactions_errors.APIStatusError):
-        return ex.status_code == 401
     if isinstance(ex, GoogleInteractionsError):
-        return ex.status_code == 401
+        return ex.status_code == 401 or (ex.code or "").strip().lower() in (
+            "authentication",
+            "unauthenticated",
+            "401",
+        )
+    if _is_sdk_error(ex, "AuthenticationError"):
+        return True
+    if _is_sdk_error(ex, "APIStatusError"):
+        return getattr(ex, "status_code", None) == 401
     return False
 
 
 def should_retry_interactions_error(ex: BaseException) -> RetryDecision | None:
-    """Classify retryability for Interactions API, continuation, and httpx errors.
-
-    Returns `None` for unrelated exceptions so `GoogleGenAIAPI.should_retry()`
-    can fall through to its GenerateContent classification logic.
-    """
+    """Classify retryability for Interactions API, continuation, and httpx errors."""
     if isinstance(ex, GoogleInteractionsError):
         if not ex.retryable:
             return RetryDecision.no()
         if ex.rate_limit:
-            return RetryDecision.rate_limit()
-        return RetryDecision.transient()
+            return RetryDecision.rate_limit(retry_after=ex.retry_after)
+        return RetryDecision.transient(retry_after=ex.retry_after)
 
-    if isinstance(ex, ContinuationInterruptedError):
+    cont_err = _sdk_continuation_error_type()
+    if cont_err is not None and isinstance(ex, cont_err):
         cause = ex.__cause__
         if cause is None or isinstance(cause, TimeoutError):
             return RetryDecision.transient()
         nested = should_retry_interactions_error(cause)
-        if nested is not None:
-            return nested
-        return RetryDecision.transient()
+        return nested if nested is not None else RetryDecision.transient()
 
-    if isinstance(ex, interactions_errors.APIStatusError):
-        status = ex.status_code
-        if status is None or not is_retryable_http_status(status):
+    if _is_sdk_error(ex, "APIStatusError"):
+        status = getattr(ex, "status_code", None)
+        if not isinstance(status, int) or not is_retryable_http_status(status):
             return RetryDecision.no()
-        retry_after = _retry_after_from_interactions_error(ex)
+        retry_after = _retry_after_from_status_error(ex)
         if status == 429:
             return RetryDecision.rate_limit(retry_after=retry_after)
-        combined = f"{ex.message or ''} {ex.body or ''}".upper()
-        if status == 503 and "RESOURCE_EXHAUSTED" in combined:
+        msg = getattr(ex, "message", "") or ""
+        body = getattr(ex, "body", "") or ""
+        if status == 503 and "RESOURCE_EXHAUSTED" in f"{msg} {body}".upper():
             return RetryDecision.rate_limit(retry_after=retry_after)
         return RetryDecision.transient(retry_after=retry_after)
 
-    if isinstance(
-        ex,
-        (interactions_errors.APITimeoutError, interactions_errors.APIConnectionError),
-    ):
+    if _is_sdk_error(ex, "APITimeoutError", "APIConnectionError"):
         return RetryDecision.transient()
 
-    if isinstance(ex, interactions_errors.GeminiNextGenAPIClientError):
+    if _is_sdk_error(ex, "GeminiNextGenAPIClientError"):
         return RetryDecision.no()
 
     if isinstance(ex, _HTTPX_RETRYABLE_ERRORS):
@@ -617,22 +631,36 @@ def should_retry_interactions_error(ex: BaseException) -> RetryDecision | None:
     return None
 
 
-def _handle_interactions_bad_request(
-    ex: interactions_errors.BadRequestError, model_name: str
-) -> ModelOutput | Exception:
-    """Map HTTP 400 Interactions errors to `ModelOutput` where appropriate."""
-    code, message = _extract_error_code_and_message(ex.body, ex.message)
-    if _is_context_overflow_text(code, message):
+def _blocked_or_overflow_model_output(
+    code: str | None,
+    message: str,
+    model_name: str,
+) -> ModelOutput | None:
+    """Convert a blocked or context-overflow error into a non-error `ModelOutput`."""
+    if is_interactions_context_overflow(code, message):
         return ModelOutput.from_content(
             model_name,
             content=message,
             stop_reason="model_length",
         )
-    if _is_safety_text(code, message):
+    if is_interactions_max_tokens_error(code):
+        return ModelOutput.from_content(
+            model_name,
+            content="",
+            stop_reason="max_tokens",
+        )
+    if is_interactions_blocked_error(code, message):
+        norm_code = (code or "").strip().lower()
+        category = (
+            norm_code
+            if norm_code
+            and norm_code not in ("invalid_request", "invalid_argument", "400")
+            else "safety"
+        )
         stop_details = StopDetails(
-            type=code or "safety",
+            type=category,
             explanation=message,
-            categories=[StopCategory(category=code or "safety")],
+            categories=[StopCategory(category=category)],
         )
         return ModelOutput(
             model=model_name,
@@ -645,9 +673,21 @@ def _handle_interactions_bad_request(
                     stop_details=stop_details,
                 )
             ],
-            error=message,
         )
-    return ex
+    return None
+
+
+def _handle_interactions_bad_request(
+    ex: BaseException, model_name: str
+) -> ModelOutput | Exception:
+    """Map HTTP 400 Interactions refusals and context overflows to `ModelOutput`."""
+    code, message = _extract_error_code_and_message(
+        getattr(ex, "body", None), getattr(ex, "message", str(ex))
+    )
+    mapped = _blocked_or_overflow_model_output(code, message, model_name)
+    if mapped is not None:
+        return mapped
+    return ex if isinstance(ex, Exception) else RuntimeError(str(ex))
 
 
 def _check_failed_interaction(
@@ -655,16 +695,11 @@ def _check_failed_interaction(
     model_name: str,
     *,
     first_hop_input_tokens: int | None = None,
-    request_previous_interaction_id: str | None = None,
     computer_use: bool = False,
+    tools: list[ToolInfo] | None = None,
+    is_continued: bool = False,
 ) -> ModelOutput | None:
-    """Inspect a completed/terminal interaction with `status == 'failed'`.
-
-    Returns a `ModelOutput` for safety or context-length blocks, raises
-    `GoogleInteractionsError` for transient/non-safety failures (marking
-    retryable errors so Inspect's retry loop recovers), or returns `None` when
-    status is not `'failed'`.
-    """
+    """Inspect a terminal interaction with `status == 'failed'`."""
     serialized = serialize_interactions_obj(interaction)
     if not isinstance(serialized, dict):
         return None
@@ -687,14 +722,20 @@ def _check_failed_interaction(
                 )
 
     if any(
-        _is_safety_text(c, m) or _is_context_overflow_text(c, m) for c, m in entries
+        is_interactions_blocked_error(c, m)
+        or is_interactions_context_overflow(c, m)
+        or is_interactions_max_tokens_error(c)
+        for c, m in entries
     ):
+        # Never stamp failed interactions for stateful continuation.
         return interactions_model_output(
             serialized,
             model_name,
             first_hop_input_tokens=first_hop_input_tokens,
-            request_previous_interaction_id=request_previous_interaction_id,
             computer_use=computer_use,
+            tools=tools,
+            is_stored=False,
+            is_continued=is_continued,
         )
 
     retryable = False
@@ -707,10 +748,8 @@ def _check_failed_interaction(
         if m:
             messages.append(m)
         is_ret, is_rl = _classify_interactions_error_code(c, m)
-        if is_ret:
-            retryable = True
-        if is_rl:
-            rate_limit = True
+        retryable = retryable or is_ret
+        rate_limit = rate_limit or is_rl
 
     if not entries:
         retryable = True
@@ -726,9 +765,11 @@ def _check_failed_interaction(
         code=primary_code or "failed",
         retryable=retryable,
         rate_limit=rate_limit,
-        interaction_id=interaction_id
-        if isinstance(interaction_id, str) and interaction_id
-        else None,
+        interaction_id=(
+            interaction_id
+            if isinstance(interaction_id, str) and interaction_id
+            else None
+        ),
         body={"errors": raw_errors} if raw_errors else serialized,
     )
 
@@ -765,19 +806,19 @@ def _merge_usage_dicts(
         return accumulated
     if accumulated is None:
         merged = dict(hop_usage)
-        if merged.get("initial_input_tokens") is None and isinstance(
-            merged.get("total_input_tokens"), int
+        if merged.get("initial_input_tokens") is None and _is_int(
+            merged.get("total_input_tokens")
         ):
-            merged["initial_input_tokens"] = merged["total_input_tokens"]
+            merged["initial_input_tokens"] = int(merged["total_input_tokens"])
         return merged
 
     merged = dict(accumulated)
     for field_name in _USAGE_INT_FIELDS:
         a_val = merged.get(field_name)
         b_val = hop_usage.get(field_name)
-        if isinstance(a_val, int) or isinstance(b_val, int):
-            merged[field_name] = (a_val if isinstance(a_val, int) else 0) + (
-                b_val if isinstance(b_val, int) else 0
+        if _is_int(a_val) or _is_int(b_val):
+            merged[field_name] = (int(a_val) if _is_int(a_val) else 0) + (
+                int(b_val) if _is_int(b_val) else 0
             )
 
     for list_field, (key_name, count_name) in _USAGE_LIST_MERGE_KEYS.items():
@@ -795,20 +836,26 @@ def _merge_usage_dicts(
             if k not in by_key:
                 order.append(k)
                 by_key[k] = 0
-            if isinstance(cnt, int):
-                by_key[k] += cnt
+            if _is_int(cnt):
+                by_key[k] += int(cnt)
         merged[list_field] = [{key_name: k, count_name: by_key[k]} for k in order]
 
     for extra_key, extra_val in hop_usage.items():
         if (
-            extra_key not in _USAGE_INT_FIELDS
-            and extra_key not in _USAGE_LIST_MERGE_KEYS
-            and extra_key != "initial_input_tokens"
+            extra_key in _USAGE_INT_FIELDS
+            or extra_key in _USAGE_LIST_MERGE_KEYS
+            or extra_key == "initial_input_tokens"
         ):
-            if isinstance(extra_val, list) and isinstance(merged.get(extra_key), list):
-                merged[extra_key] = [*merged[extra_key], *extra_val]
-            elif extra_key not in merged:
-                merged[extra_key] = extra_val
+            continue
+        existing = merged.get(extra_key)
+        if _is_int(extra_val) and _is_int(existing):
+            merged[extra_key] = int(existing) + int(extra_val)
+        elif isinstance(extra_val, list) and isinstance(existing, list):
+            merged[extra_key] = [*existing, *extra_val]
+        elif isinstance(extra_val, Mapping) and isinstance(existing, Mapping):
+            merged[extra_key] = {**existing, **extra_val}
+        else:
+            merged[extra_key] = extra_val
 
     return merged
 
@@ -818,8 +865,8 @@ def _usage_output_tokens(usage: Any) -> int | None:
         return None
     out = usage.get("total_output_tokens")
     thought = usage.get("total_thought_tokens")
-    total = (out if isinstance(out, int) else 0) + (
-        thought if isinstance(thought, int) else 0
+    total = (int(out) if _is_int(out) else 0) + (
+        int(thought) if _is_int(thought) else 0
     )
     return total if total > 0 else None
 
@@ -828,15 +875,22 @@ def _usage_output_tokens(usage: Any) -> int | None:
 class _InteractionsStreamAccumulator:
     """Reconstructs complete Interactions steps, usage, and metadata from SSE."""
 
+    on_hop_completed: Callable[[], None] | None = None
     all_steps: list[dict[str, Any]] = field(default_factory=list)
     hop_steps: dict[int, dict[str, Any]] = field(default_factory=dict)
     arg_buffers: dict[int, list[str]] = field(default_factory=dict)
+    emitted_call_events: set[int] = field(default_factory=set)
     continuation_ids: list[str] = field(default_factory=list)
     accumulated_usage: dict[str, Any] | None = None
     first_hop_input_tokens: int | None = None
     latest_interaction_id: str | None = None
     latest_model: str | None = None
+    latest_status: str | None = None
+    latest_status_error: dict[str, Any] | None = None
     terminal_interaction: dict[str, Any] | None = None
+    checkpoint_token: str | None = None
+    checkpoint_usage: dict[str, Any] | None = None
+    has_content_since_checkpoint: bool = False
     hop_count: int = 0
 
     def _record_interaction_id(self, interaction_id: Any) -> None:
@@ -845,22 +899,27 @@ class _InteractionsStreamAccumulator:
             if not self.continuation_ids or self.continuation_ids[-1] != interaction_id:
                 self.continuation_ids.append(interaction_id)
 
-    def _finalize_step(self, index: int) -> None:
+    def _finalize_step(self, index: int) -> dict[str, Any] | None:
         step = self.hop_steps.get(index)
         if step is None:
-            return
+            return None
         chunks = self.arg_buffers.pop(index, None)
-        if chunks:
+        if chunks is not None:
             raw_args = "".join(chunks)
-            try:
-                parsed = json.loads(raw_args)
-                if isinstance(parsed, dict):
-                    step["arguments"] = parsed
-                else:
-                    step["arguments"] = {"value": parsed}
-            except json.JSONDecodeError:
+            if raw_args.strip() == "":
                 if not step.get("arguments"):
-                    step["arguments"] = {"raw": raw_args}
+                    step["arguments"] = {}
+            else:
+                try:
+                    parsed = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    step[RAW_TOOL_ARGUMENTS_KEY] = raw_args
+                else:
+                    if isinstance(parsed, dict):
+                        step["arguments"] = parsed
+                    else:
+                        step[RAW_TOOL_ARGUMENTS_KEY] = raw_args
+        return step
 
     def _flush_hop_steps(self, fallback_steps: Any = None) -> None:
         for idx in sorted(self.hop_steps):
@@ -872,6 +931,70 @@ class _InteractionsStreamAccumulator:
                     self.all_steps.append(step)
         self.hop_steps.clear()
         self.arg_buffers.clear()
+        self.emitted_call_events.clear()
+
+    def _build_terminal_from_error(
+        self,
+        *,
+        status: str,
+        code: str | None,
+        message: str,
+    ) -> dict[str, Any]:
+        """Materialize a terminal failed interaction preserving prior streamed steps."""
+        self._flush_hop_steps()
+        terminal: dict[str, Any] = {
+            "status": status,
+            "steps": list(self.all_steps),
+            "errors": [
+                {
+                    **({"code": code} if code else {}),
+                    "message": message,
+                }
+            ],
+        }
+        if self.latest_interaction_id:
+            terminal["id"] = self.latest_interaction_id
+        if self.latest_model:
+            terminal["model"] = self.latest_model
+        if self.accumulated_usage is not None:
+            terminal["usage"] = self.accumulated_usage
+        if len(self.continuation_ids) > 1 or (
+            self.hop_count > 1 and self.continuation_ids
+        ):
+            terminal["continuation_ids"] = list(self.continuation_ids)
+        return terminal
+
+    def finalize_on_eof(self) -> dict[str, Any] | None:
+        """Return a terminal dict on stream EOF, or materialize terminal status_update."""
+        if self.terminal_interaction is not None:
+            return self.terminal_interaction
+        if self.latest_status in ("failed", "cancelled"):
+            err_code, err_msg = _extract_error_code_and_message(
+                {"error": self.latest_status_error}
+                if isinstance(self.latest_status_error, Mapping)
+                else {},
+                f"Interaction stream ended with status='{self.latest_status}'.",
+            )
+            if self.latest_status == "failed" and (
+                is_interactions_blocked_error(err_code, err_msg)
+                or is_interactions_context_overflow(err_code, err_msg)
+                or is_interactions_max_tokens_error(err_code)
+            ):
+                self.terminal_interaction = self._build_terminal_from_error(
+                    status="failed", code=err_code, message=err_msg
+                )
+                return self.terminal_interaction
+            retryable, rate_limit = _classify_interactions_error_code(err_code, err_msg)
+            raise GoogleInteractionsError(
+                err_msg,
+                code=err_code or self.latest_status,
+                retryable=retryable,
+                rate_limit=rate_limit,
+                interaction_id=self.latest_interaction_id,
+                body=self.latest_status_error
+                or {"status": self.latest_status, "message": err_msg},
+            )
+        return None
 
     async def process_event(self, event: Any) -> None:
         raw = serialize_interactions_obj(event)
@@ -882,23 +1005,85 @@ class _InteractionsStreamAccumulator:
         event_type = str(raw.get("event_type") or "")
 
         if event_type == "interaction.created":
+            if (
+                self.checkpoint_token is not None
+                and not self.has_content_since_checkpoint
+            ):
+                # Resumed from a mid-hop `interaction.status_update` checkpoint:
+                # the server sends only post-checkpoint steps on the new leg, so
+                # commit pre-checkpoint steps and usage into the accumulated run.
+                had_pre_checkpoint = bool(
+                    self.hop_steps or self.arg_buffers or self.checkpoint_usage
+                )
+                self._flush_hop_steps()
+                if had_pre_checkpoint:
+                    self.hop_count += 1
+                    if isinstance(self.checkpoint_usage, dict):
+                        if self.hop_count == 1 and self.first_hop_input_tokens is None:
+                            self.first_hop_input_tokens = (
+                                interactions_usage_input_context_tokens(
+                                    self.checkpoint_usage
+                                )
+                            )
+                        self.accumulated_usage = _merge_usage_dicts(
+                            self.accumulated_usage, self.checkpoint_usage
+                        )
+                self.checkpoint_token = None
+                self.checkpoint_usage = None
+                self.has_content_since_checkpoint = False
+                if self.on_hop_completed is not None:
+                    self.on_hop_completed()
+                report_model_stream_start()
+            elif self.hop_steps or self.arg_buffers:
+                # Uncheckpointed stream restart: discard uncommitted partial state.
+                self.hop_steps.clear()
+                self.arg_buffers.clear()
+                self.emitted_call_events.clear()
+                self.checkpoint_token = None
+                self.checkpoint_usage = None
+                self.has_content_since_checkpoint = False
+                await report_model_stream_restart()
             inter = raw.get("interaction")
             if isinstance(inter, dict):
                 self._record_interaction_id(inter.get("id"))
                 if isinstance(inter.get("model"), str) and inter["model"]:
                     self.latest_model = inter["model"]
+                if isinstance(inter.get("status"), str) and inter["status"]:
+                    self.latest_status = inter["status"].strip().lower()
             report_model_stream_progress()
             return
 
         if event_type == "interaction.status_update":
             self._record_interaction_id(raw.get("interaction_id"))
-            report_model_stream_progress(_usage_output_tokens(raw.get("usage")))
+            status = raw.get("status")
+            if isinstance(status, str) and status.strip():
+                self.latest_status = status.strip().lower()
+            err = raw.get("error")
+            if isinstance(err, dict):
+                self.latest_status_error = err
+            status_usage = raw.get("usage")
+            ckpt_token = raw.get("continuation_token")
+            if isinstance(ckpt_token, str) and ckpt_token.strip():
+                self.checkpoint_token = ckpt_token.strip()
+                self.has_content_since_checkpoint = False
+                self.checkpoint_usage = (
+                    dict(status_usage) if isinstance(status_usage, dict) else None
+                )
+            elif (
+                self.checkpoint_token is not None
+                and not self.has_content_since_checkpoint
+                and isinstance(status_usage, dict)
+            ):
+                self.checkpoint_usage = dict(status_usage)
+            report_model_stream_progress(_usage_output_tokens(status_usage))
             return
 
         if event_type == "step.start":
+            self.has_content_since_checkpoint = True
             index = raw.get("index")
             step = raw.get("step")
-            if isinstance(index, int) and isinstance(step, dict):
+            if _is_int(index) and isinstance(step, dict):
+                idx = int(index)
                 step_copy = dict(step)
                 step_type = step_copy.get("type")
                 if step_type == "model_output" and not isinstance(
@@ -911,23 +1096,54 @@ class _InteractionsStreamAccumulator:
                     and step_copy["summary"] is None
                 ):
                     step_copy.pop("summary", None)
-                self.hop_steps[index] = step_copy
+                self.hop_steps[idx] = step_copy
             report_model_stream_progress()
             return
 
         if event_type == "step.delta":
+            self.has_content_since_checkpoint = True
             index = raw.get("index")
             delta = raw.get("delta")
-            if isinstance(index, int) and isinstance(delta, dict):
-                await self._apply_delta(index, delta)
+            if _is_int(index) and isinstance(delta, dict):
+                await self._apply_delta(int(index), delta)
             else:
                 report_model_stream_progress()
             return
 
         if event_type == "step.stop":
+            self.has_content_since_checkpoint = True
             index = raw.get("index")
-            if isinstance(index, int):
-                self._finalize_step(index)
+            if _is_int(index):
+                idx = int(index)
+                step = self._finalize_step(idx)
+                if (
+                    step is not None
+                    and step.get("type") == "function_call"
+                    and idx not in self.emitted_call_events
+                    and model_stream_requested()
+                ):
+                    # Emit tool-call stream notification for zero-arg calls with no delta.
+                    self.emitted_call_events.add(idx)
+                    call_id = (
+                        step.get("id") if isinstance(step.get("id"), str) else None
+                    )
+                    fn_name = (
+                        step.get("name") if isinstance(step.get("name"), str) else None
+                    )
+                    args = step.get("arguments")
+                    args_str = (
+                        json.dumps(args, ensure_ascii=False)
+                        if isinstance(args, dict)
+                        else "{}"
+                    )
+                    await report_model_stream_delta(
+                        StreamToolCallEvent(
+                            id=call_id or None,
+                            function=fn_name or None,
+                            arguments=args_str,
+                        )
+                    )
+                    return
             report_model_stream_progress(_usage_output_tokens(raw.get("usage")))
             return
 
@@ -943,13 +1159,10 @@ class _InteractionsStreamAccumulator:
 
             hop_usage = inter_dict.get("usage")
             if isinstance(hop_usage, dict):
-                if self.first_hop_input_tokens is None:
-                    init_in = hop_usage.get("initial_input_tokens")
-                    tot_in = hop_usage.get("total_input_tokens")
-                    if isinstance(init_in, int):
-                        self.first_hop_input_tokens = init_in
-                    elif isinstance(tot_in, int):
-                        self.first_hop_input_tokens = tot_in
+                if self.hop_count == 1 and self.first_hop_input_tokens is None:
+                    self.first_hop_input_tokens = (
+                        interactions_usage_input_context_tokens(hop_usage)
+                    )
                 self.accumulated_usage = _merge_usage_dicts(
                     self.accumulated_usage, hop_usage
                 )
@@ -957,8 +1170,16 @@ class _InteractionsStreamAccumulator:
                 _usage_output_tokens(self.accumulated_usage or hop_usage)
             )
 
+            self.checkpoint_token = None
+            self.checkpoint_usage = None
+            self.has_content_since_checkpoint = False
+
             status = str(inter_dict.get("status") or "").strip().lower()
+            self.latest_status = status or self.latest_status
             if status == "requires_continuation":
+                if self.on_hop_completed is not None:
+                    self.on_hop_completed()
+                report_model_stream_start()
                 return
 
             final_interaction = dict(inter_dict)
@@ -976,16 +1197,25 @@ class _InteractionsStreamAccumulator:
             self.terminal_interaction = final_interaction
             return
 
-        if event_type == "error":
+        if event_type in ("error", "interaction.failed", "interaction.cancelled"):
             err_obj = raw.get("error")
             code, message = _extract_error_code_and_message(
                 {"error": err_obj} if isinstance(err_obj, Mapping) else raw,
                 "Interactions SSE stream error",
             )
+            if (
+                is_interactions_blocked_error(code, message)
+                or is_interactions_context_overflow(code, message)
+                or is_interactions_max_tokens_error(code)
+            ):
+                self.terminal_interaction = self._build_terminal_from_error(
+                    status="failed", code=code, message=message
+                )
+                return
             retryable, rate_limit = _classify_interactions_error_code(code, message)
             raise GoogleInteractionsError(
                 message,
-                code=code or "server_error",
+                code=code or "api_error",
                 retryable=retryable,
                 rate_limit=rate_limit,
                 interaction_id=self.latest_interaction_id,
@@ -1092,11 +1322,16 @@ class _InteractionsStreamAccumulator:
             return
 
         elif delta_type in ("arguments", "arguments_delta"):
+            if isinstance(delta.get("id"), str) and delta["id"]:
+                step["id"] = delta["id"]
+            if isinstance(delta.get("signature"), str) and delta["signature"]:
+                step["signature"] = delta["signature"]
             raw_args = delta.get("arguments")
             call_id = step.get("id") if isinstance(step.get("id"), str) else None
             fn_name = step.get("name") if isinstance(step.get("name"), str) else None
             if isinstance(raw_args, str):
                 self.arg_buffers.setdefault(index, []).append(raw_args)
+                self.emitted_call_events.add(index)
                 if model_stream_requested():
                     await report_model_stream_delta(
                         StreamToolCallEvent(
@@ -1114,6 +1349,7 @@ class _InteractionsStreamAccumulator:
                     current_args.update(raw_args)
                 else:
                     step["arguments"] = dict(raw_args)
+                self.emitted_call_events.add(index)
                 if model_stream_requested():
                     await report_model_stream_delta(
                         StreamToolCallEvent(
@@ -1130,12 +1366,28 @@ class _InteractionsStreamAccumulator:
             content_list = step.setdefault("content", [])
             if isinstance(content_list, list):
                 media_item = {k: v for k, v in delta.items() if v is not None}
-                content_list.append(media_item)
+                # Merge consecutive chunked inline deltas when flagged via `chunk_index`
+                # or when a subsequent delta supplies continuation bytes without `uri`.
+                if (
+                    content_list
+                    and isinstance(content_list[-1], dict)
+                    and content_list[-1].get("type") == delta_type
+                    and isinstance(content_list[-1].get("data"), str)
+                    and isinstance(media_item.get("data"), str)
+                    and "uri" not in media_item
+                    and _is_int(media_item.get("chunk_index"))
+                    and int(media_item["chunk_index"]) > 0
+                ):
+                    content_list[-1]["data"] = (
+                        content_list[-1]["data"] + media_item["data"]
+                    )
+                else:
+                    media_item.pop("chunk_index", None)
+                    content_list.append(media_item)
             report_model_stream_progress()
             return
 
         else:
-            # Server-tool call/result deltas & future delta types: merge fields cleanly
             for k, v in delta.items():
                 if k == "type" or v is None:
                     continue
@@ -1170,10 +1422,12 @@ async def _generate_interactions_stream(
     interactions_resource: Any,
     create_kwargs: dict[str, Any],
     extra_headers: dict[str, str],
-) -> tuple[dict[str, Any], int | None]:
-    """Execute a streaming Interactions API call and return `(interaction_dict, first_hop_input_tokens)`."""
+    *,
+    on_hop_completed: Callable[[], None] | None = None,
+) -> tuple[dict[str, Any], int | None, bool]:
+    """Execute a streaming Interactions call; return `(interaction, first_hop_in, continued)`."""
     report_model_stream_start()
-    accumulator = _InteractionsStreamAccumulator()
+    accumulator = _InteractionsStreamAccumulator(on_hop_completed=on_hop_completed)
 
     stream = await interactions_resource.create(
         **create_kwargs,
@@ -1189,7 +1443,8 @@ async def _generate_interactions_stream(
         async for event in stream:
             await accumulator.process_event(event)
 
-    if accumulator.terminal_interaction is None:
+    terminal = accumulator.finalize_on_eof()
+    if terminal is None:
         raise GoogleInteractionsError(
             "Streaming Interactions response ended without a terminal interaction.completed event.",
             code="stream_incomplete",
@@ -1197,7 +1452,9 @@ async def _generate_interactions_stream(
             interaction_id=accumulator.latest_interaction_id,
         )
 
-    return accumulator.terminal_interaction, accumulator.first_hop_input_tokens
+    is_continued = accumulator.hop_count > 1
+    first_hop_in = accumulator.first_hop_input_tokens if is_continued else None
+    return terminal, first_hop_in, is_continued
 
 
 # ---------------------------------------------------------------------------
@@ -1205,12 +1462,51 @@ async def _generate_interactions_stream(
 # ---------------------------------------------------------------------------
 
 
+def _is_retryable_poll_error(ex: BaseException) -> bool:
+    """Return True for transient transport, rate-limit, or 5xx errors during `get`."""
+    if isinstance(ex, _HTTPX_RETRYABLE_ERRORS):
+        return True
+    if _is_sdk_error(
+        ex,
+        "APIConnectionError",
+        "APITimeoutError",
+        "RateLimitError",
+        "InternalServerError",
+    ):
+        return True
+    if _is_sdk_error(ex, "APIStatusError"):
+        status = getattr(ex, "status_code", None)
+        return isinstance(status, int) and is_retryable_http_status(status)
+    return False
+
+
+async def _cancel_interaction_best_effort(
+    interactions_resource: Any,
+    interaction_id: str,
+    poll_headers: dict[str, str] | None,
+) -> None:
+    """Best-effort shielded cancel so failed or aborted background runs don't linger."""
+    with anyio.move_on_after(5, shield=True):
+        try:
+            kwargs: dict[str, Any] = {}
+            if poll_headers:
+                kwargs["extra_headers"] = poll_headers
+            await interactions_resource.cancel(interaction_id, **kwargs)
+        except BaseException as cancel_ex:
+            logger.debug(
+                f"Best-effort cancel for background interaction {interaction_id} failed: {cancel_ex}"
+            )
+
+
 async def _wait_for_background_interaction(
     interactions_resource: Any,
     interaction: Any,
     model_name: str,
+    *,
+    poll_headers: dict[str, str] | None = None,
+    timeout_seconds: float | None = None,
 ) -> Any:
-    """Poll `interactions.get(id)` until terminal status; cancel shielded on cancellation."""
+    """Poll `interactions.get(id)` until terminal status; cancel on abort or failure."""
     serialized = serialize_interactions_obj(interaction)
     status = (
         str(serialized.get("status") or "").strip().lower()
@@ -1223,31 +1519,29 @@ async def _wait_for_background_interaction(
         else None
     )
 
-    if status not in {"in_progress", "queued"} or not interaction_id:
+    if status not in _NON_TERMINAL_STATUSES or not interaction_id:
         return interaction
 
     @retry(
-        wait=wait_exponential_jitter(),
-        stop=stop_after_attempt(5) | stop_after_delay(60),
-        retry=retry_if_exception_type(
-            (
-                interactions_errors.APIConnectionError,
-                interactions_errors.APITimeoutError,
-                interactions_errors.InternalServerError,
-                *_HTTPX_RETRYABLE_ERRORS,
-            )
-        ),
+        wait=wait_exponential_jitter(initial=1, max=30),
+        stop=stop_after_attempt(6) | stop_after_delay(120),
+        retry=retry_if_exception(_is_retryable_poll_error),
         reraise=True,
         before_sleep=log_httpx_retry_attempt(f"background polling: {model_name}"),
     )
     async def poll_once(target_id: str) -> Any:
         with polling():
+            if poll_headers:
+                return await interactions_resource.get(
+                    target_id, extra_headers=poll_headers
+                )
             return await interactions_resource.get(target_id)
 
-    poll_index = 0
-    current = interaction
-    try:
-        while status in {"in_progress", "queued"}:
+    async def _poll_loop() -> Any:
+        nonlocal status
+        poll_index = 0
+        current = interaction
+        while status in _NON_TERMINAL_STATUSES:
             delay = _POLL_SCHEDULE_SECONDS[
                 min(poll_index, len(_POLL_SCHEDULE_SECONDS) - 1)
             ]
@@ -1261,20 +1555,103 @@ async def _wait_for_background_interaction(
                 else ""
             )
         return current
-    except anyio.get_cancelled_exc_class():
-        with anyio.move_on_after(5, shield=True):
-            try:
-                await interactions_resource.cancel(interaction_id)
-            except BaseException as cancel_ex:
-                logger.warning(
-                    f"Error while attempting to cancel background interaction {interaction_id}: {cancel_ex}"
-                )
+
+    try:
+        if timeout_seconds is not None and timeout_seconds > 0:
+            with anyio.fail_after(timeout_seconds):
+                return await _poll_loop()
+        return await _poll_loop()
+    except BaseException:
+        await _cancel_interaction_best_effort(
+            interactions_resource, interaction_id, poll_headers
+        )
         raise
+
+
+# ---------------------------------------------------------------------------
+# Extra-Body Merging & Chain Scope Helpers
+# ---------------------------------------------------------------------------
+
+
+def _build_chain_scope(client: Client, model_name: str) -> str:
+    """Build a non-secret scope string binding stateful chains to model + endpoint."""
+    api_client = getattr(client, "_api_client", None)
+    http_opts = getattr(api_client, "_http_options", None)
+    base_url = getattr(http_opts, "base_url", None) or ""
+    project = getattr(api_client, "project", None) or ""
+    location = getattr(api_client, "location", None) or ""
+    backend = "vertex" if bool(getattr(client, "vertexai", False)) else "gemini"
+    return f"{backend}|{model_name}|{project}|{location}|{base_url}"
+
+
+def _merge_extra_generation_config(
+    base_gen_cfg: dict[str, Any], extra_gen_cfg: Any
+) -> dict[str, Any]:
+    """Merge caller `extra_body['generation_config']` without clobbering Inspect keys."""
+    if not isinstance(extra_gen_cfg, Mapping):
+        return base_gen_cfg
+    merged = dict(base_gen_cfg)
+    ignored = sorted(k for k in extra_gen_cfg if k in merged)
+    if ignored:
+        warn_once(
+            logger,
+            f"extra_body.generation_config fields {ignored} are set by Inspect "
+            "and are not overridden.",
+        )
+    for k, v in extra_gen_cfg.items():
+        if k not in merged and v is not None:
+            merged[str(k)] = v
+    return merged
+
+
+def _split_extra_body(
+    extra_body: Mapping[str, Any],
+    *,
+    is_agent: bool,
+    extra_body_filter: Callable[[dict[str, Any]], dict[str, Any]] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split `extra_body` into `(direct_create_kwargs, passthrough_extra_body)`."""
+    ignored = sorted(
+        k
+        for k in extra_body
+        if k in _INSPECT_OWNED_EXTRA_BODY_KEYS and not (is_agent and k == "model")
+    )
+    if is_agent and "model" in extra_body:
+        ignored = sorted({*ignored, "model"})
+    if ignored:
+        warn_once(
+            logger,
+            f"extra_body fields {ignored} are set by Inspect and are not sent as given.",
+        )
+
+    direct: dict[str, Any] = {}
+    passthrough: dict[str, Any] = {}
+    for k, v in extra_body.items():
+        if k in _INSPECT_OWNED_EXTRA_BODY_KEYS:
+            continue
+        if k in _DIRECT_CREATE_EXTRA_BODY_KEYS:
+            if v is not None:
+                direct[k] = v
+        elif k not in _CONSUMED_EXTRA_BODY_KEYS:
+            passthrough[k] = v
+
+    if extra_body_filter is not None and passthrough:
+        passthrough = extra_body_filter(passthrough)
+
+    return direct, passthrough
 
 
 # ---------------------------------------------------------------------------
 # Main Provider Entry Point
 # ---------------------------------------------------------------------------
+
+
+@functools.cache
+def _verify_interactions_sdk_version() -> None:
+    """Require `google-genai>=3.6.0` for Interactions API continuation fixes."""
+    from inspect_ai._util.version import verify_required_version
+
+    verify_required_version("Google Interactions API", "google-genai", "3.6.0")
 
 
 async def generate_interactions(
@@ -1288,66 +1665,49 @@ async def generate_interactions(
     *,
     model_info: InteractionsModelInfo,
     safety_settings: Sequence[SafetySettingDict | SafetySetting | Mapping[str, Any]],
+    explicit_safety_settings: Sequence[
+        SafetySettingDict | SafetySetting | Mapping[str, Any]
+    ] = (),
     interactions_store: bool | None,
     background: bool | None,
     service_tier: str | None,
-    streaming: bool,
+    streaming: bool | None,
     extra_body_filter: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-    warned_scope: set[str] | None = None,
 ) -> tuple[ModelOutput | Exception, ModelCall]:
     """Generate a `ModelOutput` using Google's Gemini Interactions API."""
-    with interactions_warn_scope(warned_scope):
-        return await _generate_interactions_scoped(
-            client=client,
-            http_hooks=http_hooks,
-            model_name=model_name,
-            input=input,
-            tools=tools,
-            tool_choice=tool_choice,
-            config=config,
-            model_info=model_info,
-            safety_settings=safety_settings,
-            interactions_store=interactions_store,
-            background=background,
-            service_tier=service_tier,
-            streaming=streaming,
-            extra_body_filter=extra_body_filter,
-        )
+    _verify_interactions_sdk_version()
 
-
-async def _generate_interactions_scoped(
-    client: Client,
-    http_hooks: HttpHooks,
-    model_name: str,
-    input: list[ChatMessage],
-    tools: list[ToolInfo],
-    tool_choice: ToolChoice,
-    config: GenerateConfig,
-    *,
-    model_info: InteractionsModelInfo,
-    safety_settings: Sequence[SafetySettingDict | SafetySetting | Mapping[str, Any]],
-    interactions_store: bool | None,
-    background: bool | None,
-    service_tier: str | None,
-    streaming: bool,
-    extra_body_filter: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-) -> tuple[ModelOutput | Exception, ModelCall]:
-    extra_body = (
+    extra_body: dict[str, Any] = (
         dict(config.extra_body) if isinstance(config.extra_body, Mapping) else {}
     )
 
-    # Resolve per-call overrides from extra_body without mutating model defaults
+    agent_name: str | None = None
+    if "agent" in extra_body and extra_body["agent"] is not None:
+        raw_agent = extra_body["agent"]
+        if not isinstance(raw_agent, str) or not raw_agent.strip():
+            raise ValueError(
+                f"extra_body.agent must be a non-empty string, got {raw_agent!r}."
+            )
+        agent_name = raw_agent.strip()
+    is_agent = agent_name is not None
+
     effective_store_arg = interactions_store
     if effective_store_arg is None and "store" in extra_body:
         raw_store = extra_body["store"]
         if isinstance(raw_store, bool):
             effective_store_arg = raw_store
+        elif raw_store is not None:
+            raise ValueError(f"extra_body.store must be a boolean, got {raw_store!r}.")
 
     effective_background_arg = background
     if effective_background_arg is None and "background" in extra_body:
         raw_bg = extra_body["background"]
         if isinstance(raw_bg, bool):
             effective_background_arg = raw_bg
+        elif raw_bg is not None:
+            raise ValueError(
+                f"extra_body.background must be a boolean, got {raw_bg!r}."
+            )
 
     if effective_background_arg is True and effective_store_arg is False:
         raise ValueError(
@@ -1355,74 +1715,70 @@ async def _generate_interactions_scoped(
             "(cannot combine background=True with interactions_store=False)."
         )
 
-    effective_service_tier = service_tier
+    effective_service_tier = normalize_service_tier(service_tier)
     if effective_service_tier is None and "service_tier" in extra_body:
-        raw_tier = extra_body["service_tier"]
-        effective_service_tier = validate_service_tier(
-            raw_tier if isinstance(raw_tier, str) else str(raw_tier)
-        )
-    else:
-        effective_service_tier = validate_service_tier(effective_service_tier)
+        effective_service_tier = normalize_service_tier(extra_body["service_tier"])
 
     explicit_prev_id: str | None = None
     if "previous_interaction_id" in extra_body:
         raw_prev = extra_body["previous_interaction_id"]
         if isinstance(raw_prev, str) and raw_prev:
             explicit_prev_id = raw_prev
+        elif raw_prev is not None and raw_prev != "":
+            raise ValueError(
+                "extra_body.previous_interaction_id must be a string, "
+                f"got {raw_prev!r}."
+            )
 
     if effective_store_arg is False and explicit_prev_id is not None:
         raise ValueError(
             "Interactions API cannot combine store=False with previous_interaction_id."
         )
 
-    # Warn if Vertex AI Interactions explicitly uses v1 where long-decode
-    # continuation_token (>65,536 tokens) requires v1beta1.
-    effective_api_version = getattr(
-        getattr(client, "_api_client", None), "_http_options", None
-    )
-    resolved_api_version = getattr(effective_api_version, "api_version", None)
-    if (
-        model_info.is_vertex()
-        and isinstance(resolved_api_version, str)
-        and resolved_api_version.strip().lower() == "v1"
-        and (config.max_tokens is None or config.max_tokens > 65536)
-    ):
-        warn_interactions_once(
-            "Vertex AI Interactions API with api_version='v1' does not support "
-            "long-decode continuation_token (>65,536 tokens); use default "
-            "'v1beta1' for multi-hop continuation."
-        )
+    target_name = agent_name or model_name
+    chain_scope = _build_chain_scope(client, target_name)
 
-    # Resolve stateful chaining when store=True or explicit previous_interaction_id
+    # Resolve stateful chaining when store=True or explicit previous_interaction_id.
     candidate_prev_id: str | None = None
+    resumed_from_index: int | None = None
     if explicit_prev_id is not None:
         chain_slice = resolve_stateful_chain(
-            input, explicit_previous_interaction_id=explicit_prev_id
+            input,
+            explicit_previous_interaction_id=explicit_prev_id,
+            chain_scope=chain_scope,
         )
-        candidate_prev_id = chain_slice.previous_interaction_id or explicit_prev_id
-    elif effective_store_arg is True:
-        chain_slice = resolve_stateful_chain(input)
         candidate_prev_id = chain_slice.previous_interaction_id
+        resumed_from_index = chain_slice.resumed_from_index
+    elif effective_store_arg is True:
+        chain_slice = resolve_stateful_chain(input, chain_scope=chain_scope)
+        candidate_prev_id = chain_slice.previous_interaction_id
+        resumed_from_index = chain_slice.resumed_from_index
 
-    # Convert input steps & system instruction
     input_steps = interactions_input_steps(
         input,
         model_info,
         previous_interaction_id=candidate_prev_id,
+        resumed_from_index=resumed_from_index,
     )
 
-    # Resolve effective store/background mode (with Vertex mixed-turn guard)
     resolved_store = resolve_store_mode(
         interactions_store=effective_store_arg,
         background=effective_background_arg,
         previous_interaction_id=candidate_prev_id,
-        steps=input_steps.steps,
-        is_vertex=model_info.is_vertex(),
+        is_agent=is_agent,
     )
 
-    # Convert tools, generation_config, response_format, and safety_settings
     wire_tools = interactions_tools(tools, model_info, config) if tools else []
+    # When tool_choice == "none" and only built-in server tools were declared,
+    # omit tools entirely so built-in tools are not invoked.
+    if (
+        tool_choice == "none"
+        and wire_tools
+        and not any(t.get("type") == "function" for t in wire_tools)
+    ):
+        wire_tools = []
     has_computer_use = any(t.get("type") == "computer_use" for t in wire_tools)
+
     cfg_params = interactions_generation_config(
         config,
         tools,
@@ -1430,25 +1786,77 @@ async def _generate_interactions_scoped(
         model_info,
         wire_tools=wire_tools,
     )
-    wire_safety = interactions_safety_settings(
-        safety_settings, is_vertex=model_info.is_vertex()
+    gen_config = _merge_extra_generation_config(
+        cfg_params.generation_config, extra_body.get("generation_config")
+    )
+    if is_agent and gen_config:
+        # Agents reject model generation_config; drop default thinking_summaries
+        # silently and warn once if caller set explicit generation parameters.
+        explicit_agent_gen = sorted(k for k in gen_config if k != "thinking_summaries")
+        if explicit_agent_gen:
+            warn_once(
+                logger,
+                f"Interactions API agent requests do not accept generation_config "
+                f"fields {explicit_agent_gen}; omitting generation_config.",
+            )
+        gen_config = {}
+
+    # Explicit `extra_body["safety_settings"]` replaces provider defaults (including `[]`).
+    if "safety_settings" in extra_body and extra_body["safety_settings"] is not None:
+        raw_extra_safety = extra_body["safety_settings"]
+        if isinstance(raw_extra_safety, (Sequence, Mapping)) and not isinstance(
+            raw_extra_safety, str
+        ):
+            wire_safety = interactions_safety_settings(raw_extra_safety)
+        else:
+            raise ValueError(
+                "extra_body.safety_settings must be a list or dict, "
+                f"got {type(raw_extra_safety).__name__}."
+            )
+    elif is_agent:
+        # Omit implicit model defaults in agent mode while forwarding any
+        # explicit caller `-M safety_settings` overrides.
+        wire_safety = (
+            interactions_safety_settings(explicit_safety_settings)
+            if explicit_safety_settings
+            else []
+        )
+    else:
+        wire_safety = interactions_safety_settings(safety_settings)
+
+    # Resolve streaming: explicit `streaming=True` is honored (including with
+    # `background=True` or `service_tier="deferred"`); background and deferred
+    # suppress only implicit UI auto-streaming when `streaming is None`.
+    if streaming is True:
+        use_stream = True
+    elif (
+        streaming is False
+        or resolved_store.background
+        or effective_service_tier == "deferred"
+    ):
+        use_stream = False
+    else:
+        use_stream = model_stream_requested()
+
+    direct_extra, passthrough_extra = _split_extra_body(
+        extra_body,
+        is_agent=is_agent,
+        extra_body_filter=extra_body_filter,
     )
 
-    # Streaming and background execution are mutually exclusive
-    use_stream = streaming and not resolved_store.background
-
-    # Assemble canonical Interactions request body
-    request_body: dict[str, Any] = {
-        "model": model_name,
-        "input": input_steps.steps,
-        "store": resolved_store.store,
-    }
+    request_body: dict[str, Any] = {"input": input_steps.steps}
+    if is_agent:
+        request_body["agent"] = agent_name
+    else:
+        request_body["model"] = model_name
+    if resolved_store.store is not None:
+        request_body["store"] = resolved_store.store
     if input_steps.system_instruction:
         request_body["system_instruction"] = input_steps.system_instruction
     if wire_tools:
         request_body["tools"] = wire_tools
-    if cfg_params.generation_config:
-        request_body["generation_config"] = cfg_params.generation_config
+    if gen_config:
+        request_body["generation_config"] = gen_config
     if cfg_params.response_format is not None:
         request_body["response_format"] = cfg_params.response_format
     if wire_safety:
@@ -1461,28 +1869,58 @@ async def _generate_interactions_scoped(
         request_body["service_tier"] = effective_service_tier
     if use_stream:
         request_body["stream"] = True
+    for k, v in direct_extra.items():
+        if k != "agent":
+            request_body[k] = v
 
-    # Forward unrecognized extra_body keys cleanly without overriding managed keys
-    passthrough_extra = {
-        k: v for k, v in extra_body.items() if k not in _MANAGED_EXTRA_BODY_KEYS
-    }
-    if extra_body_filter is not None and passthrough_extra:
-        passthrough_extra = extra_body_filter(passthrough_extra)
-    if passthrough_extra:
-        request_body["extra_body"] = passthrough_extra
-
-    # Ensure Trio/AnyIO hook compatibility on this per-call Interactions resource
     interactions_resource = client.aio.interactions
-    _ensure_anyio_interactions_hooks(interactions_resource)
+    _ensure_trio_interactions_hooks(interactions_resource)
 
     with http_hooks.request() as request_id:
-        extra_headers = {HttpHooks.REQUEST_ID_HEADER: request_id} | (
-            config.extra_headers or {}
+        user_headers = dict(config.extra_headers) if config.extra_headers else {}
+        extra_headers = {HttpHooks.REQUEST_ID_HEADER: request_id, **user_headers}
+        accumulated_time = 0.0
+
+        def _record_hop_boundary() -> None:
+            nonlocal accumulated_time
+            accumulated_time += http_hooks.restart_request(request_id)
+
+        def _finish_request_time() -> float:
+            return accumulated_time + http_hooks.end_request(request_id)
+
+        # For unary auto-continuation, separate completed POST legs cleanly so a
+        # continuation request is never counted as an HTTP retry.
+        unary_hook_list: list[Any] | None = None
+        async_httpx = getattr(
+            getattr(client, "_api_client", None), "_async_httpx_client", None
         )
+        event_hooks = getattr(async_httpx, "event_hooks", None)
+
+        async def _unary_leg_hook(response: Any) -> None:
+            req = getattr(response, "request", None)
+            headers = getattr(req, "headers", None)
+            status_code = getattr(response, "status_code", 0)
+            if (
+                not use_stream
+                and getattr(req, "method", None) == "POST"
+                and isinstance(headers, Mapping)
+                and headers.get(HttpHooks.REQUEST_ID_HEADER) == request_id
+                and isinstance(status_code, int)
+                and 200 <= status_code < 300
+            ):
+                _record_hop_boundary()
+
+        if (
+            not use_stream
+            and not resolved_store.background
+            and isinstance(event_hooks, Mapping)
+            and isinstance(event_hooks.get("response"), list)
+        ):
+            unary_hook_list = event_hooks["response"]
+            unary_hook_list.append(_unary_leg_hook)
 
         logged_request = redact_interactions_mcp_tools(
-            {k: v for k, v in request_body.items() if k != "extra_body"}
-            | passthrough_extra
+            dict(request_body) | passthrough_extra
         )
         model_call = set_active_model_event_call(
             request=logged_request,
@@ -1492,28 +1930,48 @@ async def _generate_interactions_scoped(
         create_kwargs = dict(request_body)
         if passthrough_extra:
             create_kwargs["extra_body"] = passthrough_extra
-        else:
-            create_kwargs.pop("extra_body", None)
 
         first_hop_input_tokens: int | None = None
+        stream_continued = False
         try:
             if use_stream:
-                raw_response: Any
                 (
                     raw_response,
                     first_hop_input_tokens,
+                    stream_continued,
                 ) = await _generate_interactions_stream(
                     interactions_resource,
                     create_kwargs,
                     extra_headers=extra_headers,
+                    on_hop_completed=_record_hop_boundary,
                 )
-            elif resolved_store.background:
+                if resolved_store.background or is_agent:
+                    polled_response = await _wait_for_background_interaction(
+                        interactions_resource,
+                        raw_response,
+                        target_name,
+                        poll_headers=user_headers or None,
+                        timeout_seconds=float(config.timeout)
+                        if config.timeout is not None
+                        else None,
+                    )
+                    if polled_response is not raw_response:
+                        raw_response = polled_response
+                        first_hop_input_tokens = None
+                        stream_continued = False
+            elif resolved_store.background or is_agent:
                 raw_response = await interactions_resource.create(
                     **create_kwargs,
                     extra_headers=extra_headers,
                 )
                 raw_response = await _wait_for_background_interaction(
-                    interactions_resource, raw_response, model_name
+                    interactions_resource,
+                    raw_response,
+                    target_name,
+                    poll_headers=user_headers or None,
+                    timeout_seconds=float(config.timeout)
+                    if config.timeout is not None
+                    else None,
                 )
             else:
                 raw_response = await interactions_resource.create(
@@ -1521,67 +1979,76 @@ async def _generate_interactions_scoped(
                     extra_headers=extra_headers,
                     automatic_continuation=True,
                 )
-        except interactions_errors.BadRequestError as ex:
-            model_call.set_error(
-                as_error_response(
-                    ex.body
-                    if ex.body is not None
-                    else {"error": {"message": str(ex.message), "code": ex.status_code}}
-                ),
-                http_hooks.end_request(request_id),
-            )
-            return _handle_interactions_bad_request(ex, model_name), model_call
-        except interactions_errors.RateLimitError as ex:
-            model_call.set_error(
-                as_error_response(
-                    ex.body
-                    if ex.body is not None
-                    else {"error": {"message": str(ex.message), "code": ex.status_code}}
-                ),
-                http_hooks.end_request(request_id),
-            )
-            msg = str(ex.message or "")
-            if "quota" in msg and "limit: 0" in msg:
-                return RuntimeError(msg), model_call
+        except anyio.get_cancelled_exc_class():
             raise
-        except (
-            interactions_errors.APIError,
-            ContinuationInterruptedError,
-            GoogleInteractionsError,
-        ) as ex:
-            err_payload: Any
+        except Exception as ex:
+            _break_exception_cycle(ex)
+            elapsed = _finish_request_time()
+            if _is_sdk_error(ex, "BadRequestError"):
+                body = getattr(ex, "body", None)
+                err_payload: Any = (
+                    body
+                    if body is not None
+                    else {
+                        "error": {
+                            "message": str(getattr(ex, "message", ex)),
+                            "code": getattr(ex, "status_code", 400),
+                        }
+                    }
+                )
+                model_call.set_error(as_error_response(err_payload), elapsed)
+                return _handle_interactions_bad_request(ex, target_name), model_call
+
+            if _is_sdk_error(ex, "RateLimitError"):
+                body = getattr(ex, "body", None)
+                msg = str(getattr(ex, "message", ex) or "")
+                err_payload = (
+                    body
+                    if body is not None
+                    else {
+                        "error": {
+                            "message": msg,
+                            "code": getattr(ex, "status_code", 429),
+                        }
+                    }
+                )
+                model_call.set_error(as_error_response(err_payload), elapsed)
+                if "quota" in msg.lower() and "limit: 0" in msg.lower():
+                    return RuntimeError(msg), model_call
+                raise
+
             if (
-                isinstance(ex, interactions_errors.APIStatusError)
-                and ex.body is not None
+                _is_sdk_error(ex, "APIStatusError")
+                and getattr(ex, "body", None) is not None
             ):
-                err_payload = ex.body
+                err_payload = getattr(ex, "body")
             elif isinstance(ex, GoogleInteractionsError) and ex.body is not None:
                 err_payload = ex.body
             else:
-                err_payload = {"error": {"message": str(ex)}}
-            model_call.set_error(
-                as_error_response(err_payload),
-                http_hooks.end_request(request_id),
-            )
+                err_payload = {"error": {"type": type(ex).__name__, "message": str(ex)}}
+            model_call.set_error(as_error_response(err_payload), elapsed)
             raise
+        finally:
+            if unary_hook_list is not None and _unary_leg_hook in unary_hook_list:
+                unary_hook_list.remove(_unary_leg_hook)
 
         serialized_response = serialize_interactions_obj(raw_response)
 
-        # Inspect HTTP-200 status="failed" before recording success response
         try:
             failed_output = _check_failed_interaction(
                 serialized_response,
-                model_name,
+                target_name,
                 first_hop_input_tokens=first_hop_input_tokens,
-                request_previous_interaction_id=resolved_store.previous_interaction_id,
                 computer_use=has_computer_use,
+                tools=tools,
+                is_continued=stream_continued,
             )
         except GoogleInteractionsError as ex:
             model_call.set_error(
                 as_error_response(
                     ex.body if ex.body is not None else {"error": {"message": str(ex)}}
                 ),
-                http_hooks.end_request(request_id),
+                _finish_request_time(),
             )
             raise
 
@@ -1589,17 +2056,22 @@ async def _generate_interactions_scoped(
             cast(dict[str, Any], serialized_response)
             if isinstance(serialized_response, dict)
             else {"response": serialized_response},
-            http_hooks.end_request(request_id),
+            _finish_request_time(),
         )
 
         if failed_output is not None:
             return failed_output, model_call
 
+        was_stored = resolved_store.store is not False
         output = interactions_model_output(
             serialized_response,
-            model_name,
+            target_name,
             first_hop_input_tokens=first_hop_input_tokens,
-            request_previous_interaction_id=resolved_store.previous_interaction_id,
             computer_use=has_computer_use,
+            tools=tools,
+            is_stored=was_stored,
+            prior_messages=input,
+            chain_scope=chain_scope,
+            is_continued=stream_continued,
         )
         return output, model_call

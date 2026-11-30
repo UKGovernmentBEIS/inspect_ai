@@ -210,7 +210,7 @@ def test_routing_and_validation_rules(monkeypatch: pytest.MonkeyPatch) -> None:
             interactions_store=False,
         )
 
-    # Invalid service_tier rejected
+    # Empty/whitespace service_tier rejected; unrecognized future tier passes through
     with pytest.raises(ValueError, match="service_tier"):
         GoogleGenAIAPI(
             "gemini-4-hydrogen",
@@ -218,37 +218,45 @@ def test_routing_and_validation_rules(monkeypatch: pytest.MonkeyPatch) -> None:
             None,
             cfg,
             interactions_api=True,
-            service_tier="invalid-tier",
+            service_tier="   ",
         )
+    future_tier_api = GoogleGenAIAPI(
+        "gemini-4-hydrogen",
+        None,
+        None,
+        cfg,
+        interactions_api=True,
+        service_tier="Future-Tier",
+    )
+    assert future_tier_api.service_tier == "future-tier"
 
 
-def test_vertex_location_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vertex_locations_pass_through_to_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-proj")
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
     cfg = GenerateConfig()
 
-    # GenerateContent still allows single-region locations
-    gc_api = GoogleGenAIAPI("vertex/gemini-4-hydrogen", None, None, cfg)
-    assert gc_api.is_vertex() is True
-
-    # Interactions API rejects single-region locations eagerly
-    with pytest.raises(ValueError, match="us-central1"):
-        GoogleGenAIAPI(
+    # Neither GenerateContent nor Interactions blocks Vertex locations client-side
+    for flag in (None, False, True):
+        api = GoogleGenAIAPI(
             "vertex/gemini-4-hydrogen",
             None,
             None,
             cfg,
-            interactions_api=True,
+            interactions_api=flag,
         )
+        assert api.is_vertex() is True
 
-    for valid_loc in ("global", "us", "eu"):
+    for loc in ("global", "us", "eu", "europe-west4"):
         api = GoogleGenAIAPI(
             "vertex/gemini-4-hydrogen",
             None,
             None,
             cfg,
             interactions_api=True,
-            location=valid_loc,
+            location=loc,
         )
         assert api.is_vertex() is True
 
@@ -482,8 +490,22 @@ async def test_interactions_streaming_reasoning_text_and_tool_deltas(
     reasoning_blocks = [
         c for c in out.message.content_list if isinstance(c, ContentReasoning)
     ]
-    assert len(reasoning_blocks) == 1
-    assert reasoning_blocks[0].signature == "sig_stream"
+    thought_blocks = [
+        c
+        for c in reasoning_blocks
+        if isinstance(c.internal, dict)
+        and c.internal.get("google_interactions_thought")
+    ]
+    anchor_blocks = [
+        c
+        for c in reasoning_blocks
+        if isinstance(c.internal, dict) and "gemini_function_call_id" in c.internal
+    ]
+    assert len(thought_blocks) == 1
+    assert thought_blocks[0].signature == "sig_stream"
+    assert len(anchor_blocks) == 1
+    assert isinstance(anchor_blocks[0].internal, dict)
+    assert anchor_blocks[0].internal["gemini_function"] == "lookup"
 
 
 async def test_interactions_background_poll_and_cancel(
@@ -757,10 +779,40 @@ async def test_interactions_gemini_vs_vertex_safety_settings_wire_payload(
     assert isinstance(safety, list) and len(safety) > 0
     categories = {item["type"] for item in safety}
     thresholds = {item["threshold"] for item in safety}
-    assert "civic_integrity" not in categories
-    assert not any(c.startswith("image_") for c in categories)
-    assert "block_none" not in thresholds
+    assert categories == {
+        "dangerous_content",
+        "harassment",
+        "hate_speech",
+        "sexually_explicit",
+    }
     assert thresholds == {"off"}
+
+    # Explicit caller safety_settings (including block_none, civic_integrity, image_*) pass verbatim without rewriting
+    override_transport = _StubTransport(
+        [_json_response(_make_interaction(interaction_id="", text="ok"))]
+    )
+    _patch_default_async_client(monkeypatch, override_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        safety_settings={
+            "hate_speech": "none",
+            "civic_integrity": "none",
+            "image_hate": "only_high",
+            "jailbreak": "medium_and_above",
+        },
+        memoize=False,
+    ) as model:
+        await model.generate("hello")
+
+    override_body = override_transport.bodies[0]
+    assert override_body is not None
+    by_type = {s["type"]: s["threshold"] for s in override_body["safety_settings"]}
+    assert by_type["hate_speech"] == "block_none"
+    assert by_type["civic_integrity"] == "block_none"
+    assert by_type["image_hate"] == "block_only_high"
+    assert by_type["jailbreak"] == "block_medium_and_above"
+    assert by_type["harassment"] == "off"
 
 
 async def test_interactions_stateless_zero_id_leakage_vs_stateful_chaining(
@@ -867,7 +919,19 @@ async def test_interactions_vertex_multimodal_inline_pdf_and_tool_image(
     """Vertex AI Interactions sends inline PDF and tool-result image natively without Files API."""
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-proj")
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "global")
-    monkeypatch.setenv("VERTEX_API_KEY", "vertex-express-key")
+    monkeypatch.delenv("VERTEX_API_KEY", raising=False)
+
+    from unittest.mock import MagicMock
+
+    fake_creds = MagicMock()
+    fake_creds.valid = True
+    fake_creds.expired = False
+    fake_creds.token = "test-vertex-adc-token"
+    fake_creds.quota_project_id = None
+    monkeypatch.setattr(
+        "google.auth.default",
+        lambda scopes=None: (fake_creds, "test-proj"),
+    )
 
     from inspect_ai._util.content import ContentDocument, ContentImage, ContentText
     from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ChatMessageUser
@@ -1026,3 +1090,792 @@ def test_live_gemini_interactions_eval_tool_loop() -> None:
     assert len(log.samples) == 1
     assert log.samples[0].score is not None
     assert log.samples[0].score.value == "C"
+
+
+async def test_audit_regressions_client_close_sse_refusal_agent_and_extra_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify socket cleanup, SSE refusal/overflow, agent oneof, and extra_body merge."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+
+    # 1. Per-call httpx.AsyncClient is always closed on both success and failure
+    created_clients: list[httpx.AsyncClient] = []
+
+    def _tracking_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
+        c = httpx.AsyncClient(
+            transport=_StubTransport(
+                [_json_response(_make_interaction(interaction_id="", text="ok"))]
+            ),
+            timeout=kwargs.get("timeout", 30.0),
+        )
+        created_clients.append(c)
+        return c
+
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.google.default_async_client", _tracking_client
+    )
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out = await model.generate("ping")
+        assert out.completion == "ok"
+    assert len(created_clients) == 1
+    assert created_clients[0].is_closed is True
+
+    # 2. SSE error event with blocked code returns content_filter (not exception) with error=None
+    sse_transport = _StubTransport(
+        [
+            _sse_response(
+                [
+                    {
+                        "event_type": "interaction.created",
+                        "interaction": {"id": "", "model": "gemini-4-hydrogen"},
+                    },
+                    {
+                        "event_type": "error",
+                        "error": {
+                            "code": "content_blocked",
+                            "message": "Input blocked by policy.",
+                        },
+                    },
+                ]
+            ),
+            _sse_response(
+                [
+                    {
+                        "event_type": "interaction.created",
+                        "interaction": {"id": "", "model": "gemini-4-hydrogen"},
+                    },
+                    {
+                        "event_type": "step.start",
+                        "index": 0,
+                        "step": {"type": "function_call", "id": "c_bad", "name": "fn"},
+                    },
+                    {
+                        "event_type": "step.delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "arguments_delta",
+                            "arguments": "{not valid json",
+                        },
+                    },
+                    {"event_type": "step.stop", "index": 0},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "",
+                            "model": "gemini-4-hydrogen",
+                            "status": "requires_action",
+                            "usage": {
+                                "total_input_tokens": 10,
+                                "total_output_tokens": 5,
+                                "total_tokens": 15,
+                            },
+                        },
+                    },
+                ]
+            ),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, sse_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        streaming=True,
+        memoize=False,
+    ) as model:
+        blocked = await model.generate("blocked prompt")
+        assert blocked.stop_reason == "content_filter"
+        assert blocked.error is None
+        assert blocked.choices[0].stop_details is not None
+        assert blocked.choices[0].stop_details.type == "content_blocked"
+
+        bad_tool = await model.generate(
+            "call fn",
+            tools=[ToolInfo(name="fn", description="fn", parameters=ToolParams())],
+        )
+        assert bad_tool.message.tool_calls is not None
+        assert bad_tool.message.tool_calls[0].parse_error is not None
+
+    # 3. Agent extra_body omits model & store=False; cached_content & speech_config merge cleanly
+    misc_transport = _StubTransport(
+        [
+            _json_response(
+                _make_interaction(interaction_id="ag_1", text="research done")
+            ),
+            _json_response(_make_interaction(interaction_id="", text="spoken")),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, misc_transport)
+    async with get_model("google/gemini-4-hydrogen", memoize=False) as model:
+        ag_out = await model.generate(
+            "research topic",
+            config=GenerateConfig(
+                extra_body={"agent": "deep-research-pro-preview-12-2025"}
+            ),
+        )
+        assert ag_out.completion == "research done"
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        with caplog.at_level("WARNING"):
+            await model.generate(
+                "say hi",
+                config=GenerateConfig(
+                    temperature=0.4,
+                    extra_body={
+                        "cached_content": "cachedContents/123",
+                        "service_tier": None,
+                        "stream": False,
+                        "generation_config": {
+                            "speech_config": [{"voice": "kore"}],
+                            "temperature": 1.9,
+                        },
+                    },
+                ),
+            )
+
+    agent_body = misc_transport.bodies[0]
+    assert agent_body is not None
+    assert agent_body["agent"] == "deep-research-pro-preview-12-2025"
+    assert "model" not in agent_body
+    assert "store" not in agent_body
+    assert "generation_config" not in agent_body
+
+    extra_req = misc_transport.bodies[1]
+    assert extra_req is not None
+    assert extra_req["cached_content"] == "cachedContents/123"
+    assert "service_tier" not in extra_req
+    assert extra_req["generation_config"]["temperature"] == 0.4
+    assert extra_req["generation_config"]["speech_config"] == [{"voice": "kore"}]
+    assert any("extra_body" in r.message for r in caplog.records)
+
+    # 4. Auto-routing ignores store=False/background=False and internal_tools=False
+    api_auto = GoogleGenAIAPI("gemini-4-hydrogen", None, None, GenerateConfig())
+    assert not api_auto.uses_interactions_api(
+        [], GenerateConfig(extra_body={"store": False, "background": False})
+    )
+    assert not api_auto.uses_interactions_api(
+        [
+            ToolInfo(
+                name="url_context", description="u", options={"type": "url_context"}
+            )
+        ],
+        GenerateConfig(internal_tools=False),
+    )
+    assert api_auto.uses_interactions_api(
+        [
+            ToolInfo(
+                name="url_context", description="u", options={"type": "url_context"}
+            )
+        ],
+        GenerateConfig(),
+    )
+
+    # 5. Canonical non-retryable error codes never retry even when message contains '500'/'timeout'
+    from inspect_ai.model._providers.google_interactions import (
+        _classify_interactions_error_code,
+    )
+
+    for code in (
+        "invalid_request",
+        "parameter_unknown",
+        "model_not_found",
+        "authentication",
+    ):
+        assert _classify_interactions_error_code(
+            code, "max_output_tokens 500 timeout internal error"
+        ) == (False, False)
+    assert _classify_interactions_error_code("quota_exceeded", "quota hit") == (
+        True,
+        True,
+    )
+    assert _classify_interactions_error_code("api_error", "backend fault") == (
+        True,
+        False,
+    )
+    assert _classify_interactions_error_code("malformed_function_call", "bad call") == (
+        True,
+        False,
+    )
+
+
+async def test_background_poll_retries_429_and_cancels_on_fatal_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    cancel_called: list[str] = []
+
+    def _handle_429(_req: httpx.Request) -> httpx.Response:
+        return _json_response(
+            {"error": {"code": "rate_limit_exceeded", "message": "Slow down"}},
+            status_code=429,
+            headers={"retry-after": "0"},
+        )
+
+    # First run: transient 429 on GET recovers without re-POSTing create
+    recover_transport = _StubTransport(
+        [
+            _json_response(
+                {"id": "bg_ok", "status": "in_progress", "model": "gemini-4-hydrogen"}
+            ),
+            _handle_429,
+            _json_response(_make_interaction(interaction_id="bg_ok", text="completed")),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, recover_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        background=True,
+        memoize=False,
+    ) as model:
+        res = await model.generate("run bg")
+        assert res.completion == "completed"
+    assert [r.method for r in recover_transport.requests] == ["POST", "GET", "GET"]
+
+    # Second run: fatal 403 on GET triggers best-effort POST .../cancel
+    def _record_cancel(req: httpx.Request) -> httpx.Response:
+        cancel_called.append(str(req.url))
+        return _json_response({"id": "bg_fail", "status": "cancelled"})
+
+    fail_transport = _StubTransport(
+        [
+            _json_response(
+                {"id": "bg_fail", "status": "in_progress", "model": "gemini-4-hydrogen"}
+            ),
+            _json_response(
+                {"error": {"code": "permission_denied", "message": "Denied"}},
+                status_code=403,
+            ),
+            _record_cancel,
+        ]
+    )
+    _patch_default_async_client(monkeypatch, fail_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        background=True,
+        memoize=False,
+    ) as model:
+        with pytest.raises(Exception):
+            await model.generate("run bg fail")
+    assert len(cancel_called) == 1
+    assert cancel_called[0].endswith("/bg_fail/cancel")
+
+
+async def test_interactions_oauth_never_sends_placeholder_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """use_adc=True injects Bearer token + quota project and strips x-goog-api-key."""
+    from unittest.mock import MagicMock
+
+    from inspect_ai.model._providers.util import OAUTH_PLACEHOLDER_API_KEY
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    fake_creds = MagicMock()
+    fake_creds.token = "test-oauth-bearer-token"
+    fake_creds.valid = True
+
+    async def _noop_ensure() -> None:
+        return None
+
+    fake_creds.ensure_valid = _noop_ensure
+    fake_creds.headers.return_value = {
+        "Authorization": "Bearer test-oauth-bearer-token",
+        "x-goog-user-project": "my-quota-proj",
+    }
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.google.resolve_google_credentials",
+        lambda _scopes: fake_creds,
+    )
+
+    oauth_transport = _StubTransport(
+        [_json_response(_make_interaction(interaction_id="", text="authed"))]
+    )
+    _patch_default_async_client(monkeypatch, oauth_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        use_adc=True,
+        quota_project_id="my-quota-proj",
+        memoize=False,
+    ) as model:
+        res = await model.generate("hi")
+        assert res.completion == "authed"
+
+    sent_headers = {
+        k.lower(): v for k, v in oauth_transport.requests[0].headers.items()
+    }
+    assert "x-goog-api-key" not in sent_headers
+    assert OAUTH_PLACEHOLDER_API_KEY not in str(sent_headers)
+    assert sent_headers["authorization"] == "Bearer test-oauth-bearer-token"
+    assert sent_headers["x-goog-user-project"] == "my-quota-proj"
+
+
+async def test_deferred_stream_checkpoint_resume_and_cross_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify deferred auto-streaming, checkpoint resume, zero-arg events, and cross-replay."""
+    from inspect_ai._util.content import ContentToolUse
+    from inspect_ai.model import ChatMessageUser
+    from inspect_ai.model._providers.google import parts_from_server_tool_use
+    from inspect_ai.model._providers.google_interactions import (
+        GoogleInteractionsError,
+        _InteractionsStreamAccumulator,
+    )
+    from inspect_ai.model._stream import StreamToolCallEvent
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+
+    # 1. service_tier="deferred" suppresses implicit on_stream auto-streaming
+    deferred_transport = _StubTransport(
+        [_json_response(_make_interaction(interaction_id="", text="deferred ok"))]
+    )
+    _patch_default_async_client(monkeypatch, deferred_transport)
+
+    async def _noop_stream(_e: Any) -> None:
+        return None
+
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        service_tier="deferred",
+        memoize=False,
+    ) as model:
+        out = await model.generate("batch me", on_stream=_noop_stream)
+        assert out.completion == "deferred ok"
+    assert deferred_transport.bodies[0] is not None
+    assert deferred_transport.bodies[0]["service_tier"] == "deferred"
+    assert "stream" not in deferred_transport.bodies[0]
+
+    # 2. Uncheckpointed stream drop clears uncommitted hop state (no continuation_token)
+    acc = _InteractionsStreamAccumulator()
+    await acc.process_event(
+        {
+            "event_type": "interaction.created",
+            "interaction": {"id": "hop_a", "model": "gemini-4-hydrogen"},
+        }
+    )
+    await acc.process_event(
+        {
+            "event_type": "step.start",
+            "index": 0,
+            "step": {"type": "model_output", "content": []},
+        }
+    )
+    await acc.process_event(
+        {
+            "event_type": "step.delta",
+            "index": 0,
+            "delta": {"type": "text", "text": "STALE_PARTIAL"},
+        }
+    )
+    # Reconnect emits a new interaction.created without interaction.completed
+    await acc.process_event(
+        {
+            "event_type": "interaction.created",
+            "interaction": {"id": "hop_b", "model": "gemini-4-hydrogen"},
+        }
+    )
+    await acc.process_event(
+        {
+            "event_type": "step.start",
+            "index": 0,
+            "step": {"type": "model_output", "content": []},
+        }
+    )
+    await acc.process_event(
+        {
+            "event_type": "step.delta",
+            "index": 0,
+            "delta": {"type": "text", "text": "CLEAN_FINAL"},
+        }
+    )
+    await acc.process_event({"event_type": "step.stop", "index": 0})
+    await acc.process_event(
+        {
+            "event_type": "interaction.completed",
+            "interaction": {
+                "id": "hop_b",
+                "model": "gemini-4-hydrogen",
+                "status": "completed",
+            },
+        }
+    )
+    final = acc.finalize_on_eof()
+    assert final is not None
+    assert "STALE_PARTIAL" not in json.dumps(final)
+    assert final["steps"][0]["content"][0]["text"] == "CLEAN_FINAL"
+
+    # 3. Terminal status_update(failed) without interaction.completed surfaces exact error
+    acc_fail = _InteractionsStreamAccumulator()
+    await acc_fail.process_event(
+        {
+            "event_type": "interaction.status_update",
+            "interaction_id": "i_dead",
+            "status": "failed",
+            "error": {"code": "invalid_request", "message": "Bad tool schema"},
+        }
+    )
+    with pytest.raises(GoogleInteractionsError, match="Bad tool schema") as exc_info:
+        acc_fail.finalize_on_eof()
+    assert exc_info.value.retryable is False
+
+    # 4. Zero-arg streamed function_call emits StreamToolCallEvent on step.stop
+    seen_events: list[Any] = []
+    zero_transport = _StubTransport(
+        [
+            _sse_response(
+                [
+                    {
+                        "event_type": "interaction.created",
+                        "interaction": {"id": "", "model": "gemini-4-hydrogen"},
+                    },
+                    {
+                        "event_type": "step.start",
+                        "index": 0,
+                        "step": {
+                            "type": "function_call",
+                            "id": "call_z",
+                            "name": "list_files",
+                        },
+                    },
+                    {"event_type": "step.stop", "index": 0},
+                    {
+                        "event_type": "interaction.completed",
+                        "interaction": {
+                            "id": "",
+                            "model": "gemini-4-hydrogen",
+                            "status": "requires_action",
+                        },
+                    },
+                ]
+            )
+        ]
+    )
+    _patch_default_async_client(monkeypatch, zero_transport)
+
+    async def _collect_stream(ev: Any) -> None:
+        seen_events.append(ev)
+
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        streaming=True,
+        memoize=False,
+    ) as model:
+        await model.generate(
+            [ChatMessageUser(content="list")],
+            tools=[
+                ToolInfo(name="list_files", description="ls", parameters=ToolParams())
+            ],
+            on_stream=_collect_stream,
+        )
+    assert any(
+        isinstance(e, StreamToolCallEvent) and e.function == "list_files"
+        for e in seen_events
+    )
+
+    # 5. Cross-replay: Interactions code_execution ContentToolUse converts cleanly to GC Parts
+    tu = ContentToolUse(
+        tool_type="code_execution",
+        id="ce_1",
+        name="code_execution",
+        arguments='{"language": "python", "code": "print(1)"}',
+        result="1\n",
+        internal={
+            "interactions_steps": [
+                {
+                    "type": "code_execution_call",
+                    "id": "ce_1",
+                    "arguments": {"language": "python", "code": "print(1)"},
+                },
+                {
+                    "type": "code_execution_result",
+                    "call_id": "ce_1",
+                    "result": "1\n",
+                    "is_error": False,
+                },
+            ]
+        },
+    )
+    gc_parts = parts_from_server_tool_use(tu)
+    assert len(gc_parts) == 2
+    assert gc_parts[0].executable_code is not None
+    assert gc_parts[0].executable_code.code == "print(1)"
+    assert gc_parts[1].code_execution_result is not None
+    assert gc_parts[1].code_execution_result.output == "1\n"
+
+
+@pytest.mark.anyio
+async def test_non_retryable_exception_breaks_gaos_permanent_error_cycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-retryable transport exceptions unwrap _gaos PermanentError cycles."""
+    from inspect_ai._util.rich import format_traceback
+
+    async def _fail_handler(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("boom in custom transport")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_fail_handler)
+    ) as client:
+        monkeypatch.setattr(
+            "inspect_ai.model._providers.google.default_async_client",
+            lambda **_: client,
+        )
+        model = get_model(
+            "google/gemini-4-hydrogen",
+            api_key="test-key",
+            interactions_api=True,
+        )
+        with pytest.raises(RuntimeError, match="boom in custom transport") as exc_info:
+            await model.generate("hi")
+
+    ex = exc_info.value
+    assert ex.__context__ is None
+    tb_text, _ = format_traceback(type(ex), ex, ex.__traceback__)
+    assert "boom in custom transport" in tb_text
+
+
+@pytest.mark.anyio
+async def test_mid_hop_sse_checkpoint_resume_preserves_steps_signatures_and_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-hop checkpoint reconnect keeps pre-checkpoint text, thought signature, and usage."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    captured_bodies: list[dict[str, Any]] = []
+    attempt = 0
+
+    class _DroppingLegStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            events: list[dict[str, Any]] = [
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": "int_ckpt_1",
+                        "model": "gemini-4-hydrogen",
+                        "status": "in_progress",
+                    },
+                },
+                {
+                    "event_type": "step.start",
+                    "index": 0,
+                    "step": {"type": "thought"},
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "thought_signature", "signature": "sig_leg1"},
+                },
+                {"event_type": "step.stop", "index": 0},
+                {
+                    "event_type": "step.start",
+                    "index": 1,
+                    "step": {"type": "model_output", "content": []},
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 1,
+                    "delta": {"type": "text", "text": "Part A "},
+                },
+                {"event_type": "step.stop", "index": 1},
+                {
+                    "event_type": "interaction.status_update",
+                    "interaction_id": "int_ckpt_1",
+                    "status": "in_progress",
+                    "continuation_token": "ckpt_tok_1",
+                    "usage": {
+                        "total_input_tokens": 100,
+                        "total_output_tokens": 2,
+                        "total_thought_tokens": 5,
+                        "total_tokens": 107,
+                    },
+                },
+            ]
+            for ev in events:
+                yield f"event: {ev['event_type']}\ndata: {json.dumps(ev)}\n\n".encode()
+            raise httpx.RemoteProtocolError("mid-hop disconnect after checkpoint")
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt
+        attempt += 1
+        captured_bodies.append(json.loads(request.content.decode()))
+        if attempt == 1:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_DroppingLegStream(),
+                request=request,
+            )
+        return _sse_response(
+            [
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": "int_ckpt_2",
+                        "model": "gemini-4-hydrogen",
+                        "status": "in_progress",
+                    },
+                },
+                {
+                    "event_type": "step.start",
+                    "index": 0,
+                    "step": {"type": "model_output", "content": []},
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "text", "text": "Part B"},
+                },
+                {"event_type": "step.stop", "index": 0},
+                {
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "id": "int_ckpt_2",
+                        "model": "gemini-4-hydrogen",
+                        "status": "completed",
+                        "usage": {
+                            "total_input_tokens": 102,
+                            "total_output_tokens": 2,
+                            "total_thought_tokens": 3,
+                            "total_tokens": 107,
+                        },
+                    },
+                },
+            ]
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        monkeypatch.setattr(
+            "inspect_ai.model._providers.google.default_async_client",
+            lambda **_: client,
+        )
+        async with get_model(
+            "google/gemini-4-hydrogen",
+            interactions_api=True,
+            streaming=True,
+            memoize=False,
+        ) as model:
+            out = await model.generate("Stream across checkpoint")
+
+    assert attempt == 2
+    assert captured_bodies[1].get("continuation_token") == "ckpt_tok_1"
+    assert out.completion == "Part A Part B"
+    assert out.input_context_tokens == 100
+    assert out.usage is not None
+    assert out.usage.output_tokens == 12  # (2 + 5) + (2 + 3)
+    assert out.usage.reasoning_tokens == 8  # 5 + 3
+    assert isinstance(out.message.content, list)
+    sigs = [
+        c.signature
+        for c in out.message.content
+        if isinstance(c, ContentReasoning) and c.signature
+    ]
+    assert sigs == ["sig_leg1"]
+
+
+@pytest.mark.anyio
+async def test_agent_mode_options_static_autoroute_and_max_token_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify agent response_format/safety/stream, invalid agent, static autoroute, and 400 max_tokens."""
+    from inspect_ai.model import ResponseSchema
+    from inspect_ai.util._json import JSONSchema
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+
+    # 1. Agent mode forwards response_format, explicit safety_settings, and explicit background streaming
+    sse_events = [
+        {
+            "event_type": "interaction.completed",
+            "interaction": {
+                "id": "int_agent_1",
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": '{"ok": true}'}],
+                    }
+                ],
+            },
+        }
+    ]
+    transport = _StubTransport(
+        [
+            _sse_response(sse_events),
+            _json_response(
+                {
+                    "error": {
+                        "code": "agent_max_token_limit",
+                        "message": "Agent reached max token budget.",
+                    }
+                },
+                status_code=400,
+            ),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, transport)
+
+    schema = ResponseSchema(
+        name="res",
+        json_schema=JSONSchema(
+            type="object", properties={"ok": JSONSchema(type="boolean")}
+        ),
+    )
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        background=True,
+        streaming=True,
+        safety_settings={"harassment": "block_only_high"},
+        memoize=False,
+    ) as model:
+        out = await model.generate(
+            "Research",
+            config=GenerateConfig(
+                extra_body={"agent": "deep-research-pro-preview-12-2025"},
+                response_schema=schema,
+            ),
+        )
+        assert out.completion == '{"ok": true}'
+        max_out = await model.generate(
+            "Over budget",
+            config=GenerateConfig(
+                extra_body={"agent": "deep-research-pro-preview-12-2025"}
+            ),
+        )
+        assert max_out.stop_reason == "max_tokens"
+
+        # Invalid non-string or blank extra_body.agent raises ValueError
+        for bad_agent in (123, "   "):
+            with pytest.raises(ValueError, match="extra_body.agent"):
+                await model.generate(
+                    "Bad", config=GenerateConfig(extra_body={"agent": bad_agent})
+                )
+
+    body = transport.bodies[0]
+    assert body is not None
+    assert body["agent"] == "deep-research-pro-preview-12-2025"
+    assert "model" not in body
+    assert body["background"] is True
+    assert body["stream"] is True
+    assert "response_format" in body
+    assert body["safety_settings"] == [
+        {"type": "harassment", "threshold": "block_only_high"}
+    ]
+
+    # 2. Static auto-routed Interactions instances advertise tool_result_documents & tools_required
+    auto_model = get_model(
+        "google/gemini-4-hydrogen",
+        interactions_store=True,
+        memoize=False,
+    )
+    assert auto_model.api.tool_result_documents() is True
+    assert auto_model.api.tools_required() is True
