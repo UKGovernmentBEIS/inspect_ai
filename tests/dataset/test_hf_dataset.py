@@ -1,5 +1,8 @@
+import os
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -360,7 +363,7 @@ class _FakeHFDataset:
             [{**record, name: value} for record, value in zip(self._records, values)]
         )
 
-    def shuffle(self, seed=None):
+    def shuffle(self, seed=None, keep_in_memory=False):
         import random
 
         rng = random.Random(seed)
@@ -783,24 +786,22 @@ def test_hf_dataset_auto_id_multi_sample_mapping_ids_and_limit(tmp_path, monkeyp
 def test_hf_dataset_cache_key_includes_revision(tmp_path, monkeypatch) -> None:
     # Regression: loading with revision="X" must not poison the cache for a
     # subsequent default (revision=None) load of the same dataset.
-    saved_dirs: dict[str, list] = {}
-
     def fake_load_dataset(*_a, revision=None, **_k):
         target = revision or "default"
         ds = _FakeHFDataset([{"input": "q", "target": target}])
-        # capture where each revision gets cached
+        # record which revision is cached in the saved directory
         orig_save = ds.save_to_disk
 
         def save(path):
             orig_save(path)
-            saved_dirs.setdefault(path, []).append(target)
+            Path(path, "target").write_text(target)
 
         ds.save_to_disk = save
         return ds
 
     def fake_load_from_disk(path):
         # return whatever was last saved at this path
-        target = saved_dirs[path][-1]
+        target = Path(path, "target").read_text()
         return _FakeHFDataset([{"input": "q", "target": target}])
 
     _install_fake_datasets_full(
@@ -920,3 +921,150 @@ def test_hf_dataset_retries_httpx_timeout(
         with pytest.raises(httpx.ReadTimeout):
             hf_dataset(path="org/ds", split="test", cached=False, retry=False)
     assert calls == expected_calls
+
+
+class _ArrowHFDataset(_FakeHFDataset):
+    """Fake that saves as `datasets` does: an Arrow stream in place, metadata last."""
+
+    on_partial_save: Callable[[], None] | None = None
+    loaded_from: str | None = None
+
+    def shuffle(self, seed=None, keep_in_memory=False):
+        if self.loaded_from is not None and not keep_in_memory:
+            # like `datasets`, write the shuffle indices next to the loaded data
+            (Path(self.loaded_from) / "cache-indices.arrow").write_bytes(b"")
+        return super().shuffle(seed)
+
+    def save_to_disk(self, path: str) -> None:
+        import pyarrow as pa
+
+        os.makedirs(path, exist_ok=True)
+        table = pa.Table.from_pylist(self._records)
+        with pa.OSFile(os.path.join(path, "data.arrow"), "wb") as sink:
+            with pa.ipc.new_stream(sink, table.schema) as writer:
+                for i, batch in enumerate(table.to_batches(max_chunksize=2)):
+                    writer.write_batch(batch)
+                    if i == 0 and _ArrowHFDataset.on_partial_save is not None:
+                        sink.flush()
+                        _ArrowHFDataset.on_partial_save()
+        (Path(path) / "state.json").write_text("{}")
+
+    @staticmethod
+    def load_from_disk(path: str) -> "_ArrowHFDataset":
+        import pyarrow as pa
+
+        if not (Path(path) / "state.json").exists():
+            raise FileNotFoundError(f"Directory {path} is not a `Dataset` directory")
+        with pa.OSFile(os.path.join(path, "data.arrow"), "rb") as source:
+            dataset = _ArrowHFDataset(pa.ipc.open_stream(source).read_all().to_pylist())
+        dataset.loaded_from = path
+        return dataset
+
+
+_CACHED_ROWS = 6
+
+
+@pytest.fixture
+def load_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., int]:
+    """Load through hf_dataset() and its on-disk cache; returns the row count."""
+    from inspect_ai.dataset import hf_dataset
+
+    records = [{"input": str(i), "target": "t"} for i in range(_CACHED_ROWS)]
+    _install_fake_datasets_full(
+        monkeypatch,
+        tmp_path,
+        lambda *_a, **_k: _ArrowHFDataset(records),
+        _ArrowHFDataset.load_from_disk,
+    )
+    monkeypatch.setattr(_ArrowHFDataset, "on_partial_save", None)
+
+    def load(**kwargs: Any) -> int:
+        return len(hf_dataset("org/ds", split="test", retry=False, **kwargs))
+
+    return load
+
+
+def _interrupt() -> None:
+    raise KeyboardInterrupt
+
+
+def test_hf_dataset_interrupted_first_save_is_not_cached(
+    load_cached: Callable[..., int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_ArrowHFDataset, "on_partial_save", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        load_cached()
+    monkeypatch.setattr(_ArrowHFDataset, "on_partial_save", None)
+
+    assert list(tmp_path.iterdir()) == []
+    assert load_cached() == _CACHED_ROWS
+
+
+def test_hf_dataset_interrupted_refresh_keeps_complete_entry(
+    load_cached: Callable[..., int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    load_cached()
+    monkeypatch.setattr(_ArrowHFDataset, "on_partial_save", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        load_cached(cached=False)
+    monkeypatch.setattr(_ArrowHFDataset, "on_partial_save", None)
+
+    assert load_cached() == _CACHED_ROWS
+
+
+def test_hf_dataset_load_during_refresh_reads_complete_entry(
+    load_cached: Callable[..., int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    load_cached()
+    during: list[int] = []
+    monkeypatch.setattr(
+        _ArrowHFDataset, "on_partial_save", lambda: during.append(load_cached())
+    )
+    load_cached(cached=False)
+
+    assert during == [_CACHED_ROWS]
+
+
+def test_hf_dataset_failed_replace_restores_previous_entry(
+    load_cached: Callable[..., int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    load_cached()
+    (entry,) = tmp_path.iterdir()
+    rename = os.rename
+
+    def fail_publish(src: str, dst: str) -> None:
+        if os.path.basename(src) == "dataset":
+            raise PermissionError("in use")
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", fail_publish)
+    assert load_cached(cached=False) == _CACHED_ROWS
+    assert "Could not update dataset cache" in caplog.text
+    assert list(tmp_path.iterdir()) == [entry]
+    assert (entry / "state.json").exists()
+
+
+def test_hf_dataset_incomplete_entry_is_reloaded_with_warning(
+    load_cached: Callable[..., int], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    load_cached()
+    (entry,) = tmp_path.iterdir()
+    (entry / "state.json").unlink()
+
+    assert load_cached() == _CACHED_ROWS
+    assert "could not read dataset cache entry" in caplog.text
+    assert (entry / "state.json").exists()
+
+
+def test_hf_dataset_shuffled_cache_hit_leaves_entry_unchanged(
+    load_cached: Callable[..., int], tmp_path: Path
+) -> None:
+    load_cached()
+    (entry,) = tmp_path.iterdir()
+    before = sorted(p.name for p in entry.iterdir())
+
+    assert load_cached(shuffle=1) == _CACHED_ROWS
+    assert sorted(p.name for p in entry.iterdir()) == before

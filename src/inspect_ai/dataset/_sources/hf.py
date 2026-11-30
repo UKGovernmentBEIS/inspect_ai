@@ -1,9 +1,12 @@
 # mypy: disable-error-code="unused-ignore"
 
+import contextlib
 import importlib
 import logging
 import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -186,6 +189,34 @@ def _call_with_hf_retry(fn: Callable[[], _T]) -> _T:
     return retrier(fn)
 
 
+def _save_to_cache(dataset: Any, cache_dir: str) -> None:
+    """Save a dataset to its cache directory once it is complete.
+
+    `save_to_disk()` writes data in place and metadata last, so an unfinished
+    save in the cache directory could be read as a shorter dataset. Save to a
+    temporary sibling and rename it into place instead.
+    """
+    staging = tempfile.mkdtemp(prefix=".inspect_tmp_", dir=os.path.dirname(cache_dir))
+    replaced = os.path.join(staging, "replaced")
+    try:
+        complete = os.path.join(staging, "dataset")
+        dataset.save_to_disk(complete)
+        try:
+            if os.path.exists(cache_dir):
+                os.rename(cache_dir, replaced)
+            os.rename(complete, cache_dir)
+        except OSError as ex:
+            # another process published first, or (Windows) has the entry open.
+            # The dataset is already loaded, so only caching is lost.
+            logger.warning("Could not update dataset cache %s: %s", cache_dir, ex)
+    finally:
+        # put the previous entry back if its replacement didn't make it
+        if os.path.exists(replaced) and not os.path.exists(cache_dir):
+            with contextlib.suppress(OSError):
+                os.rename(replaced, cache_dir)
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def hf_dataset(
     path: str,
     split: str,
@@ -270,9 +301,16 @@ def hf_dataset(
     dataset_cache_dir = os.path.join(
         datasets_cache_dir, f"{safe_filename(path)}-{dataset_hash}"
     )
+    dataset: Any = None
     if os.path.exists(dataset_cache_dir) and cached and revision is None:
-        dataset = datasets.load_from_disk(dataset_cache_dir)
-    else:
+        try:
+            dataset = datasets.load_from_disk(dataset_cache_dir)
+        except FileNotFoundError as ex:
+            # left by a save that never finished, or replaced by another process
+            logger.warning(
+                "Reloading %s: could not read dataset cache entry (%s)", path, ex
+            )
+    if dataset is None:
 
         def _load() -> Any:
             print(f"Loading dataset {path} from Hugging Face...")
@@ -287,7 +325,7 @@ def hf_dataset(
             )
 
         dataset = _call_with_hf_retry(_load) if retry else _load()
-        dataset.save_to_disk(dataset_cache_dir)
+        _save_to_cache(dataset, dataset_cache_dir)
 
     # Assigning auto ids once shuffling is involved needs care: an id must
     # track its *record* (mirroring csv/json), not the record's shuffled
@@ -331,7 +369,9 @@ def hf_dataset(
         if recover_ids:
             dataset = dataset.add_column(index_col, list(range(len(dataset))))
         if resolved_shuffle.enabled:
-            dataset = dataset.shuffle(seed=resolved_shuffle.seed)
+            # by default the shuffle indices are written into the cache entry,
+            # which another process may be replacing
+            dataset = dataset.shuffle(seed=resolved_shuffle.seed, keep_in_memory=True)
         if limit is not None:
             dataset = dataset.select(range(limit))
         records = dataset.to_list()
