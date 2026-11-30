@@ -16295,6 +16295,66 @@ def test_a_decision_covers_no_result_whose_review_was_cancelled(
     assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0, 0]
 
 
+@tool(name="addition")
+def p_returns_after_its_cancel() -> Tool:
+    async def execute(x: int, y: int) -> str:
+        """Add two numbers, once an operator cancels the call, which it absorbs.
+
+        Args:
+            x: First number to add.
+            y: Second number to add.
+        """
+        event = next(
+            e
+            for e in reversed(transcript().events)
+            if isinstance(e, ToolEvent) and e.pending
+        )
+        event._cancel()
+        try:
+            await anyio.sleep_forever()
+        except anyio.get_cancelled_exc_class():
+            pass
+        return str(x + y)
+
+    return execute
+
+
+@solver
+def p_operator_cancels_a_call_that_returns() -> Solver:
+    """One call, which an operator cancels while it runs and which returns its result anyway; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [p_returns_after_its_cancel()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        result = await execute_tools(state.messages, tools)
+        state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "model_output"])
+def test_an_operators_cancel_of_a_call_that_returns_anyway_covers_nothing(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A call an operator cancelled returns as a timeout even where its tool absorbed the cancel and returned, so live publishes no record for its execution, as replay of the timeout doesn't: for a person's approval of the call and of the turn, with no `tool_result` check after the tool to stop at."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen, _ = p_run(
+        p_operator_cancels_a_call_that_returns(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask(stage, ["approve"])],
+        results=False,
+    )
+    [ran] = p_tool_events(log)
+    assert ran.error is not None and ran.error.type == "timeout"
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(step.reviewed_results or []) for step in live.values()] == [0, 0]
+    assert [len(step.reviewed_results or []) for step in replay.values()] == [0, 0]
+
+
 @tool(name="addition", parallel=True)
 def p_parallel_addition() -> Tool:
     async def execute(x: int, y: int) -> str:
