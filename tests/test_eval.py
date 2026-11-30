@@ -1126,13 +1126,109 @@ def test_display_choice_between_evals_keeps_configured_default(
     assert types == ["rich", "rich"]
 
 
+def test_eval_set_with_configured_conversation_display_is_refused(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", "conversation")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", display="plain", log_dir=str(tmp_path / "eval"))
+
+    # resolved at eval_set() entry, so refused rather than run one sample at
+    # a time
+    with pytest.raises(RuntimeError, match="conversation display"):
+        eval_set(task, model="mockllm/model", log_dir=str(tmp_path / "set"))
+    assert types == ["plain"]
+
+
+@pytest.mark.parametrize(
+    "configured,display,shown",
+    [("rich", "none", False), ("none", None, False), ("rich", None, True)],
+)
+def test_reused_eval_set_summary_follows_its_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    configured: str,
+    display: DisplayType | None,
+    shown: bool,
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", configured)
+    task = Task(dataset=[Sample(input="hi", target="hi")], scorer=match())
+    log_dir = str(tmp_path / "set")
+    success, _ = eval_set(task, model="mockllm/model", display=display, log_dir=log_dir)
+    assert success
+    # an ordinary eval in between builds the configured display
+    eval(task, model="mockllm/model", log_dir=str(tmp_path / "eval"))
+    capsys.readouterr()
+
+    # every task already has a successful log, so no eval() runs
+    success, _ = eval_set(task, model="mockllm/model", display=display, log_dir=log_dir)
+    assert success
+    assert ("Completed all tasks" in capsys.readouterr().out) == shown
+
+
+def test_bare_eval_retry_after_trace_uses_configured_display(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai.util._display import display_type
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    log_dir = str(tmp_path / "logs")
+    [log] = eval(
+        max_samples_retry_task(
+            failed_marker=str(tmp_path / "failed"), max_samples=None
+        ),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    eval(_display_task([]), model="mockllm/model", trace=True, log_dir=log_dir)
+
+    [retried] = eval_retry(log, log_dir=log_dir)
+    assert retried.status == "success"
+    assert retried.eval.config.max_samples is None
+    assert display_type() == "rich"
+
+
+@pytest.mark.parametrize("first", ["none", "conversation"])
+def test_eval_with_nothing_configured_uses_full_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first: DisplayType,
+) -> None:
+    monkeypatch.delenv("INSPECT_DISPLAY", raising=False)
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", display=first, log_dir=str(tmp_path))
+    [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == [first, "full"]
+    assert log.eval.config.max_samples is None
+
+
+def test_eval_reads_configured_display_on_each_call(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    monkeypatch.setenv("INSPECT_DISPLAY", "none")
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == ["rich", "none"]
+
+
 def test_process_display_type_is_the_default_for_later_evals(
-    fresh_display: None, tmp_path: Path
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from inspect_ai._display.core.active import display
     from inspect_ai._display.plain.display import PlainDisplay
     from inspect_ai.util._display import init_process_display_type
 
+    # the CLI's --display wins over INSPECT_DISPLAY
+    monkeypatch.setenv("INSPECT_DISPLAY", "none")
     # as `inspect --display plain` sets it
     init_process_display_type("plain")
     types: list[DisplayType] = []

@@ -310,6 +310,18 @@ def isolate_active_model():
 
 
 @pytest.fixture(autouse=True)
+def isolate_process_display_type():
+    """Keep the process display type an in-process CLI run sets from leaking.
+
+    See `preserve_process_display_type()`.
+    """
+    from test_helpers.utils import preserve_process_display_type
+
+    with preserve_process_display_type():
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolate_request_had_retry():
     """Keep the retried-request contextvar from leaking across tests.
 
