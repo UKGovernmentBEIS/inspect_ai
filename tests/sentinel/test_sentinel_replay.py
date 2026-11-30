@@ -16120,10 +16120,14 @@ def p_run(
         # replay rebuilds a step for every stage, live only those watched
         live = live_steps(sample, seen)
         replay = replayed(log)
-        rebuilt = {(s.stage, s.id): s for s in replay if s.stage != "tool_result"}
-        assert set(rebuilt) == set(live)
+        watched: dict[tuple[str, str], ReplayStep] = {
+            (step.stage, step.id): step
+            for step in replay
+            if step.stage != "tool_result"
+        }
+        assert set(watched) == set(live)
         for key, step in live.items():
-            assert_step_equals_live(key, rebuilt[key], step)
+            assert_step_equals_live(key, watched[key], step)
         return log, seen, replay
     if len({(e.stage, e.step_id) for e in probed}) == len(probed):
         return log, seen, assert_logged_replay_equals_live(log, seen)
@@ -16182,7 +16186,9 @@ def p_generates_while_a_review_holds_the_result(
         state.messages.append(output.message)
         reviewing, released = anyio.Event(), anyio.Event()
         review = [
-            ReviewPolicy(r7_holds_result_review(reviewing, released, decision), "addition")
+            ReviewPolicy(
+                r7_holds_result_review(reviewing, released, decision), "addition"
+            )
         ]
         executed: list[ChatMessage] = []
 
@@ -16217,9 +16223,9 @@ def test_a_decision_covers_its_result_only_once_the_results_review_is_done(
         [h_ask("tool_call", ["approve", "reject"])],
         results=False,
     )
-    inputs = [s.step for s in replay if s.stage == "model_input"]
+    inputs = [step.step for step in replay if step.stage == "model_input"]
     expected = [0, 0, 1] if decision == "continue" else [0, 0]
-    assert [len(s.reviewed_results or []) for s in inputs] == expected
+    assert [len(reviewed(step) or []) for step in inputs] == expected
 
 
 @pytest.mark.parametrize("change", ["", "forge"])
