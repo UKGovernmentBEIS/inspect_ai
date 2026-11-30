@@ -8,8 +8,8 @@ calls of that kind can run on without bound under a cost limit. This design
 makes such a call fail under a cost limit: the response is not returned,
 and the sample fails with `UnmeteredCallError`, the error the
 [limit-handling design](limit-handling.md#unpriced-models) already uses to
-refuse unpriced models. Outside a cost limit, and for calls whose cost is
-suspended (approval, review, sentinel monitors), nothing changes.
+refuse unpriced models. The usage check does not run outside a cost
+limit or while cost is suspended (approval, review, sentinel monitors).
 
 One kind of response is exempt: a *rejection*, an error the provider
 delivered before producing anything, such as "context too long" or a
@@ -255,7 +255,7 @@ for chunks or configured to.
    (the test limit-handling's unpriced-model refusal uses). Under a cost
    limit, a generation or native compaction whose output has no reported
    usage fails with `UnmeteredCallError`, unless the output is a
-   rejection. Nothing else changes outside a cost limit or while cost is
+   rejection. The check does not run outside a cost limit or while cost is
    suspended.
 2. **Reported usage.** Usage is *reported* when it is present and at least
    one of its input, output, total, cache-read or cache-write counts is
@@ -264,7 +264,9 @@ for chunks or configured to.
 3. **Rejections are exempt.** A *rejection* is an output a provider
    converts from an error when Inspect received no output and no usage from
    that request before the error. The provider that converts the error
-   labels it. Every other converted error is checked like a reply. A
+   labels it. A call that sends several requests returns a rejection only
+   when none of its requests produced output or usage (decision: Ransom,
+   2026-11-30). Every other converted error is checked like a reply. A
    rejection's usage, if it has any, is still charged.
 4. **The call's total is checked.** A provider that sums several requests
    into one call returns their total, and only that total is checked, in
@@ -350,6 +352,19 @@ names the model, rather than passing unmetered.
 Labelling is independent of the cost limit: providers label every
 rejection they convert, and only the check reads the label.
 
+The exemption belongs to the call, because the check judges the call. A
+provider that sends several requests for one call (the LiteLLM proxy's
+malformed-function-call retries, Google's and Anthropic's chains) keeps
+the label on the output it returns only when no request of the call
+produced output or usage; once any request has, a final rejection is
+returned unlabelled. A rejection after metered requests still passes, on
+their usage. A rejection after a request that produced output without
+usage (a malformed function call the LiteLLM proxy discarded, for example)
+leaves the call unreported, so under a cost limit it fails rather than
+being exempt: otherwise repeated calls of that shape would spend without
+advancing the limit. Providers keep this fact across their internal
+retries without reading cost-limit state.
+
 ### Requests summed into one call
 
 A multi-request call is checked once, on the total its provider returns,
@@ -378,7 +393,9 @@ request's reported usage to the output (rule 5):
   usage is not captured: the errors Google's branch converts (input too
   large) arrive before generation.
 - **LiteLLM proxy.** The final output carries the discarded attempts'
-  usage, as today, whatever that output is.
+  usage, as today, whatever that output is. A final rejection keeps its
+  label only when no earlier attempt produced output or usage
+  ("Rejections").
 
 This replaces the carried-over decision to check each request before it is
 summed (2026-11-17), which guarded against an unreported request hidden in
@@ -500,8 +517,9 @@ most one native call each time compaction triggers.
   summed into one call": they carry every completed request's usage, and
   on Anthropic their own usage as well, and the total is checked.
 - **The LiteLLM proxy.** Its malformed-function-call loop sums every
-  attempt's usage into the final output, and the total is checked. Both
-  converter entries
+  attempt's usage into the final output, and the total is checked; a final
+  rejection after an attempt that produced output is not a rejection of
+  the call ("Rejections"). Both converter entries
   apply the one test: a 403 xAI refusal that `handle_stream_error()`
   receives as a status response is a rejection, and so is a stream-body
   error before any output or usage; a stream-body error after output is
@@ -628,6 +646,10 @@ Users who run under a cost limit:
   converted errors included. The message says how to turn streaming off.
 - A multi-request call passes when its total is metered, even if one of
   its requests reported no usage ("What a cost limit still does not see").
+  It is exempt as a rejection only when none of its requests produced
+  output or usage, so a LiteLLM proxy Gemini call whose discarded
+  malformed function call reported no usage and whose retry is rejected
+  now fails the sample, and ReAct's overflow recovery does not run for it.
 - Converted errors delivered in a stream before any output or usage are
   rejections, as status responses are, so ReAct's overflow recovery and
   refusal handling work for them under a cost limit.
@@ -702,7 +724,9 @@ heads.
    `openai_responses.py`, `openai_compatible.py`, `src/inspect_ai/model/_openai.py`:
    the rejection label at each conversion site, from whether the request
    delivered output or usage before the error, and terminal response usage
-   on the converted output.
+   on the converted output. `litellm_proxy.py`: the label at both converter
+   entries, kept on the final output only when no attempt of the
+   malformed-function-call loop produced output or usage.
 3. **Anthropic.** `src/inspect_ai/model/_providers/anthropic.py`: the
    rejection label at all three conversion sites in `AnthropicAPI.generate()`
    (a `BadRequestError` to `handle_bad_request()`, the 413 output built with
@@ -712,10 +736,12 @@ heads.
    received so far; and `chain.report()` adding the converted request's
    usage to the chain's total instead of replacing it, attributed to its
    serving model in the chain's served-usage breakdown when the chain fell
-   back.
+   back. A converted error after a request of the chain that returned a
+   message is not labelled.
 4. **Google.** `src/inspect_ai/model/_providers/google.py`: the
    converted-error branch uses the chain's total, and the rejection label
-   on converted `ClientError`s.
+   on converted `ClientError`s, only when no earlier leg or attempt of the
+   call produced output or usage.
 5. **Other providers.** `grok.py`: the last reported stream usage and the
    rejection label. `groq.py`, `bedrock.py`, `mistral.py`,
    `mistral_conversation.py`, `azureai.py` (on `handle_azure_error()`):
