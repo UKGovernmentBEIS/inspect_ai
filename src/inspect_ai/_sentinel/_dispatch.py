@@ -752,18 +752,24 @@ class _Wait(NamedTuple):
 class _FunctionRun:
     """One monitor or protocol function's run on a step."""
 
-    def __init__(self, function: "_Function", invocation: int) -> None:
-        self.function = function
-        # which of its instance's invocations on the step it belongs to
-        self.invocation = invocation
+    def __init__(self) -> None:
         self.started = _started_now()
         self.ended: _Ended | None = None
         # the waits for a person of the questions it, or a function it ran, asked
         self.waits: list[_Wait] = []
 
 
-_Function = tuple[str, str]
-"""A function on a step: its instance's path, and its name."""
+class _Invocation:
+    """One invocation of an instance on a step, and its functions' runs.
+
+    inspect_sentinel builds a `Context` for each invocation of an instance, and hands that one object to `began`, to `ended` and to every record of the invocation, a final or superseded decision's included. So the object tells one invocation from another where a protocol runs an instance twice on a step, at once or in turn.
+    """
+
+    def __init__(self, context: Context) -> None:
+        # held, so that its `id` isn't given to another
+        self.context = context
+        self.runs: dict[str, _FunctionRun] = {}
+
 
 # The function runs under way on a step in the current task, outermost first.
 # inspect_sentinel calls `began` and `ended` in the task that runs the
@@ -771,14 +777,6 @@ _Function = tuple[str, str]
 # the function that is running and the protocols it runs inside.
 _running: ContextVar[tuple[_FunctionRun, ...]] = ContextVar(
     "_sentinel_running", default=()
-)
-
-# Each function's run that last ended in the current task. inspect_sentinel
-# records a function's report in the task that ran it, straight after `ended`,
-# so a report takes the times of its own run, even where a protocol runs the
-# same function twice at once.
-_ended_here: ContextVar[dict[_Function, _FunctionRun]] = ContextVar(
-    "_sentinel_ended_here", default={}
 )
 
 
@@ -864,42 +862,32 @@ class _Recorder:
         self.kept: list[HumanDecision] = []
         # when the step's judging started, and each function's run on it
         self._step_started = _started_now()
-        self._runs: dict[_Function, list[_FunctionRun]] = {}
-        # how many times over an instance has been invoked again on the step
-        self._invocations: dict[str, int] = {}
+        self._invocations: dict[int, _Invocation] = {}
+        # each path's latest invocation, for a record whose context isn't its
+        # invocation's own
+        self._latest: dict[str, _Invocation] = {}
         # every wait for a person on the step
         self._waits: list[_Wait] = []
 
     def began(self, context: Context, factory: str, step: Step, function: str) -> None:
         # called, with `ended`, by an inspect_sentinel that says when each
         # function runs; without them a report's event records no times of its own
-        at = (context.path, function)
-        runs = self._runs.setdefault(at, [])
-        if runs and runs[-1].invocation == self._invocation(context.path):
-            # a protocol is running the instance again on the step; the
-            # functions that follow this one belong to the same invocation
-            self._invocations[context.path] = runs[-1].invocation + 1
-        run = _FunctionRun(at, self._invocation(context.path))
-        runs.append(run)
+        invocation = self._invocations.get(id(context))
+        if invocation is None or invocation.context is not context:
+            invocation = self._invocations[id(context)] = _Invocation(context)
+        self._latest[context.path] = invocation
+        run = invocation.runs[function] = _FunctionRun()
         _running.set((*_running.get(), run))
 
     def ended(self, context: Context, factory: str, step: Step, function: str) -> None:
-        at = (context.path, function)
-        running = _running.get()
-        run: _FunctionRun | None
-        if running and running[-1].function == at:
-            run = running[-1]
-            _running.set(running[:-1])
-        else:
-            # not the task `began` was called in
-            run = next(
-                (r for r in reversed(self._runs.get(at, [])) if r.ended is None),
-                None,
-            )
-        if run is None:
+        runs = self._runs_of(context, function)
+        if not runs:
             return
+        [run] = runs
         run.ended = _ended_now()
-        _ended_here.set({**_ended_here.get(), at: run})
+        running = _running.get()
+        if running and running[-1] is run:
+            _running.set(running[:-1])
 
     def waited(self, start: float, end: float) -> None:
         """Note that a question waited for a person from `start` to `end`, on the sample clock.
@@ -939,27 +927,25 @@ class _Recorder:
             "working_time": max(0.0, ended.clock - started.clock - waited),
         }
 
-    def _runs_of(self, path: str, function: str | None) -> list[_FunctionRun]:
-        if function is not None:
-            runs = self._runs.get((path, function), [])
-            # the run that ended in this task, which the report is of; a
-            # report written from another task, as a final or a superseded
-            # decision is, takes the function's latest run
-            here = _ended_here.get().get((path, function))
-            if here is not None and any(run is here for run in runs):
-                return [here]
-            return runs[-1:]
-        # a cancelled or bypassed instance: from when its first function
-        # started, in its latest invocation on the step
-        return [
-            run
-            for (at, _), runs in self._runs.items()
-            for run in runs
-            if at == path and run.invocation == self._invocation(path)
-        ]
+    def _runs_of(self, context: Context, function: str | None) -> list[_FunctionRun]:
+        """The run of the function a record names, in the invocation the record's context is of; for a cancelled or bypassed instance, which names none, every run of that invocation."""
+        invocation = self._invocations.get(id(context))
+        if invocation is None or invocation.context is not context:
+            return self._runs_at(context.path, function)
+        if function is None:
+            return list(invocation.runs.values())
+        run = invocation.runs.get(function)
+        return [run] if run is not None else []
 
-    def _invocation(self, path: str) -> int:
-        return self._invocations.get(path, 0)
+    def _runs_at(self, path: str, function: str | None = None) -> list[_FunctionRun]:
+        """As `_runs_of`, in the latest invocation at a path."""
+        invocation = self._latest.get(path)
+        if invocation is None:
+            return []
+        if function is None:
+            return list(invocation.runs.values())
+        run = invocation.runs.get(function)
+        return [run] if run is not None else []
 
     def record(
         self, context: Context, factory: str, step: Step, reported: Reported[Report]
@@ -1021,7 +1007,7 @@ class _Recorder:
                 error=f"{type(error).__name__}: {error}",
                 # the root's own times, or the step's where the root never ran
                 **(
-                    self._timing(self._runs_of("", None))
+                    self._timing(self._runs_at(""))
                     or self._times(self._step_started, _ended_now(), self._waits)
                 ),
             )
@@ -1114,7 +1100,7 @@ class _Recorder:
                 metadata=metadata,
                 modified=modified,
                 error=error,
-                **self._timing(self._runs_of(context.path, function)),
+                **self._timing(self._runs_of(context, function)),
             )
         )
 
