@@ -485,6 +485,49 @@ def test_prose_wrapped_numeric_answers_are_extracted(answer: str, target: str) -
 @pytest.mark.parametrize(
     "answer,target",
     [
+        ("The answer is \uff11\uff12.", "12"),  # full-width
+        ("The answer is \u0661\u0662.", "12"),  # Arabic-Indic
+        ("The answer is \u06f1\u06f2.", "12"),  # Extended Arabic-Indic
+        ("The answer is \u0967\u0968.", "12"),  # Devanagari
+        ("\\boxed{\uff11\uff12}", "12"),
+        ("ANSWER: \u0661\u0662", "12"),
+        ("**Answer:** \uff11\uff12", "12"),
+        ("The total is \u0661\u0662 apples.", "12"),
+        ("\u0661\u0662.\u0665", "12.5"),
+        ("-\uff18", "-8"),
+        ("12", "\uff11\uff12"),
+    ],
+)
+def test_non_ascii_decimal_digits_are_numbers(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("The answer is \uff11\uff13.", "12"),
+        ("\\boxed{\u0661\u0663}", "12"),
+        # Superscripts are not decimal digits, so "1²" does not become "12".
+        ("1\u00b2", "12"),
+    ],
+)
+def test_non_ascii_decimal_digit_mismatches_stay_incorrect(
+    answer: str, target: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == "incorrect"
+
+
+async def test_math_scorer_accepts_non_ascii_digits() -> None:
+    scorer = math()
+    for answer in ["The answer is \uff11\uff12.", "The answer is \u0661\u0662."]:
+        result = await scorer(simple_task_state(model_output=answer), Target(["12"]))
+        assert result is not None
+        assert result.value == CORRECT, answer
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
         (r"\boxed{\frac{x}{2}}", "x/2"),
         (r"\boxed{x/2}", r"\frac{x}{2}"),
         (r"\boxed{2\pi r}", "2*pi*r"),

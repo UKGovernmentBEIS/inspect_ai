@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import math as stdlib_math
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -221,7 +222,20 @@ def _replace_unicode(text: str) -> str:
     }
     for source, replacement in replacements.items():
         text = text.replace(source, replacement)
-    return text
+    return _ascii_decimal_digits(text)
+
+
+def _ascii_decimal_digits(text: str) -> str:
+    """Map decimal digits of any script (e.g. full-width, Arabic-Indic) to ASCII.
+
+    Only characters with a Unicode decimal value are mapped, so superscripts and
+    other numeric symbols (e.g. "²", "½") are left unchanged.
+    """
+    if text.isascii():
+        return text
+    return "".join(
+        str(unicodedata.decimal(char)) if char.isdecimal() else char for char in text
+    )
 
 
 def _balanced_content(text: str, opening: int) -> tuple[str, int] | None:
