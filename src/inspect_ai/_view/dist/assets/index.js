@@ -100871,117 +100871,143 @@ function _temp$73(score, i) {
 /**
 * Renders the ApprovalEventView component.
 */ var ApprovalEventView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(32);
+	const $ = (0, import_compiler_runtime.c)(35);
 	const { eventNode, className } = t0;
 	const event = eventNode.event;
 	const decision = event.decision;
 	let alarming;
 	let approver;
 	let explanation;
+	let person;
 	let t1;
-	if ($[0] !== decision || $[1] !== event.approver || $[2] !== event.explanation) {
+	if ($[0] !== decision || $[1] !== event) {
 		explanation = event.explanation?.trim() ?? "";
 		approver = event.approver;
+		let t2;
+		if ($[7] !== event) {
+			t2 = personNote(event);
+			$[7] = event;
+			$[8] = t2;
+		} else t2 = $[8];
+		person = t2;
 		alarming = decision === "reject" || decision === "terminate";
 		t1 = explanation.includes("\n");
 		$[0] = decision;
-		$[1] = event.approver;
-		$[2] = event.explanation;
-		$[3] = alarming;
-		$[4] = approver;
-		$[5] = explanation;
+		$[1] = event;
+		$[2] = alarming;
+		$[3] = approver;
+		$[4] = explanation;
+		$[5] = person;
 		$[6] = t1;
 	} else {
-		alarming = $[3];
-		approver = $[4];
-		explanation = $[5];
+		alarming = $[2];
+		approver = $[3];
+		explanation = $[4];
+		person = $[5];
 		t1 = $[6];
 	}
 	const explanationIsBlock = t1;
 	const t2 = eventNode.id;
 	let t3;
-	if ($[7] !== alarming || $[8] !== decision) {
+	if ($[9] !== alarming || $[10] !== decision) {
 		t3 = alarming ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: ApprovalEventView_module_default.rejected,
 			children: decisionLabel$1(decision)
 		}) : decisionLabel$1(decision);
-		$[7] = alarming;
-		$[8] = decision;
-		$[9] = t3;
-	} else t3 = $[9];
-	let t4;
-	if ($[10] !== decision) {
-		t4 = decisionIcon$1(decision);
+		$[9] = alarming;
 		$[10] = decision;
-		$[11] = t4;
-	} else t4 = $[11];
+		$[11] = t3;
+	} else t3 = $[11];
+	let t4;
+	if ($[12] !== decision) {
+		t4 = decisionIcon$1(decision);
+		$[12] = decision;
+		$[13] = t4;
+	} else t4 = $[13];
 	const t5 = alarming ? ApprovalEventView_module_default.rejected : void 0;
 	let t6;
-	if ($[12] !== explanation || $[13] !== explanationIsBlock) {
+	if ($[14] !== explanation || $[15] !== explanationIsBlock) {
 		t6 = explanation && explanationIsBlock ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: explanation }) : void 0;
-		$[12] = explanation;
-		$[13] = explanationIsBlock;
-		$[14] = t6;
-	} else t6 = $[14];
+		$[14] = explanation;
+		$[15] = explanationIsBlock;
+		$[16] = t6;
+	} else t6 = $[16];
 	let t7;
-	if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
 		t7 = clsx("text-style-secondary");
-		$[15] = t7;
-	} else t7 = $[15];
-	let t8;
-	if ($[16] !== approver) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		$[17] = t7;
+	} else t7 = $[17];
+	const t8 = person ? `, ${person}` : "";
+	let t9;
+	if ($[18] !== approver || $[19] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: t7,
 			children: [
 				"(",
 				approver,
+				t8,
 				")"
 			]
 		});
-		$[16] = approver;
-		$[17] = t8;
-	} else t8 = $[17];
-	let t9;
-	if ($[18] !== explanation || $[19] !== explanationIsBlock) {
-		t9 = explanation && !explanationIsBlock ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-			className: ApprovalEventView_module_default.inlineExplanation,
-			children: explanation
-		}) : null;
-		$[18] = explanation;
-		$[19] = explanationIsBlock;
+		$[18] = approver;
+		$[19] = t8;
 		$[20] = t9;
 	} else t9 = $[20];
 	let t10;
-	if ($[21] !== t8 || $[22] !== t9) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
-			className: ApprovalEventView_module_default.headline,
-			children: [t8, t9]
-		});
-		$[21] = t8;
-		$[22] = t9;
+	if ($[21] !== explanation || $[22] !== explanationIsBlock) {
+		t10 = explanation && !explanationIsBlock ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: ApprovalEventView_module_default.inlineExplanation,
+			children: explanation
+		}) : null;
+		$[21] = explanation;
+		$[22] = explanationIsBlock;
 		$[23] = t10;
 	} else t10 = $[23];
 	let t11;
-	if ($[24] !== className || $[25] !== eventNode.id || $[26] !== t10 || $[27] !== t3 || $[28] !== t4 || $[29] !== t5 || $[30] !== t6) {
-		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
+	if ($[24] !== t10 || $[25] !== t9) {
+		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+			className: ApprovalEventView_module_default.headline,
+			children: [t9, t10]
+		});
+		$[24] = t10;
+		$[25] = t9;
+		$[26] = t11;
+	} else t11 = $[26];
+	let t12;
+	if ($[27] !== className || $[28] !== eventNode.id || $[29] !== t11 || $[30] !== t3 || $[31] !== t4 || $[32] !== t5 || $[33] !== t6) {
+		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
 			eventNodeId: t2,
 			title: t3,
 			icon: t4,
 			iconClassName: t5,
 			className,
 			below: t6,
-			children: t10
+			children: t11
 		});
-		$[24] = className;
-		$[25] = eventNode.id;
-		$[26] = t10;
-		$[27] = t3;
-		$[28] = t4;
-		$[29] = t5;
-		$[30] = t6;
-		$[31] = t11;
-	} else t11 = $[31];
-	return t11;
+		$[27] = className;
+		$[28] = eventNode.id;
+		$[29] = t11;
+		$[30] = t3;
+		$[31] = t4;
+		$[32] = t5;
+		$[33] = t6;
+		$[34] = t12;
+	} else t12 = $[34];
+	return t12;
+};
+/**
+* Where a person gave the decision, when Inspect's human approver took it
+* from one (`ApprovalEvent.human`). Never inferred from the approver's name or
+* explanation, which any approver can choose.
+*/ var personNote = (event) => {
+	const surface = event.human?.surface;
+	if (surface === void 0) return;
+	switch (surface) {
+		case "acp": return "a person answered in an ACP client";
+		case "panel": return "a person answered in the approval panel";
+		case "console": return "a person answered at the console";
+		default: return `a person answered (${surface})`;
+	}
 };
 var decisionLabel$1 = (decision) => {
 	switch (decision) {
@@ -101002,6 +101028,10 @@ var decisionIcon$1 = (decision) => {
 		case "modify": return "approvalModify";
 		default: return "approve";
 	}
+};
+var whoSuffix = (person, escalated) => {
+	const parts = [person, escalated ? "after escalation" : void 0].filter((part) => part !== void 0);
+	return parts.length > 0 ? `, ${parts.join(", ")}` : void 0;
 };
 /**
 * The approvals of a tool call as an inset in its input region: one summary
@@ -101054,7 +101084,7 @@ var decisionIcon$1 = (decision) => {
 				verdict: decisionLabel$1(event.decision),
 				verdictClassName: look.text,
 				who: event.approver,
-				whoSuffix: escalated ? ", after escalation" : void 0,
+				whoSuffix: whoSuffix(personNote(event), escalated),
 				reason: event.explanation?.trim() || void 0,
 				reasonClassName: look.reason,
 				clampReason: chain.length > 1 && collapsed,
@@ -101098,9 +101128,9 @@ function _temp2$46(node, index) {
 			className: ApprovalEventView_module_default.chainIndex,
 			children: index + 1
 		}),
-		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ApprovalEventView_module_default.chainApprover,
-			children: node.event.approver
+			children: [node.event.approver, node.event.human ? " (person)" : ""]
 		}),
 		/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: clsx(ApprovalEventView_module_default.chainDecision, step.text),
