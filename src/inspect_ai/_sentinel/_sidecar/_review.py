@@ -24,6 +24,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
@@ -33,14 +34,15 @@ from pydantic import BaseModel, TypeAdapter
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.http import status_code_of
-from inspect_ai.approval._approval import ApprovalDecision
+from inspect_ai.approval._approval import Approval, ApprovalDecision
+from inspect_ai.approval._approver import Approver
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
 )
-from inspect_ai.tool._tool_call import ToolCall, ToolCallView
+from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.util._limit import LimitExceededError
 
@@ -884,6 +886,39 @@ class _RequestShown(BaseModel):
 _REQUEST = TypeAdapter(_RequestShown)
 
 
+def _question_approver(offered: list[ApprovalDecision], closes: object) -> Approver:
+    approve = human_approver(choices=offered)
+    if not isinstance(closes, (int, float)) or isinstance(closes, bool):
+        return approve
+    try:
+        deadline = datetime.fromtimestamp(closes, timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        # An unreadable optional deadline must not hide the question itself.
+        return approve
+
+    fallback = "reject" if "reject" in offered else "terminate"
+    expiry = (
+        f"Review expires at {deadline:%Y-%m-%d %H:%M:%S UTC}. "
+        f"If unanswered, the sidecar will {fallback}."
+    )
+
+    async def approve_with_expiry(
+        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
+    ) -> Approval:
+        context = view.context
+        if context is None:
+            context = ToolCallContent(format="text", content=expiry)
+        else:
+            context = context.model_copy(
+                update={"content": f"{expiry}\n\n{context.content}"}
+            )
+        return await approve(
+            message, call, view.model_copy(update={"context": context}), history
+        )
+
+    return approve_with_expiry
+
+
 async def _show_question(
     question: dict[str, Any],
     offered: list[ApprovalDecision],
@@ -896,7 +931,7 @@ async def _show_question(
         for escalation in question.get("escalations") or []
         if isinstance(escalation, dict)
     ]
-    approve = human_approver(choices=offered)
+    approve = _question_approver(offered, question.get("closes"))
     if question.get("stage") == _REQUEST_STAGE:
         request = _REQUEST.validate_python(question.get("request"))
         approval = await ask_about_request(

@@ -16,6 +16,7 @@ import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 import anyio
@@ -1198,6 +1199,50 @@ def test_a_rejected_call_goes_on_as_the_models_turn(
         "Not Oslo.",
     )
     assert _LOOKED_UP == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "fallback"),
+    [
+        ("model_input", "terminate"),
+        ("model_output", "terminate"),
+        ("tool_call", "reject"),
+        ("tool_result", "reject"),
+    ],
+)
+@pytest.mark.parametrize("closes", [None, "unknown", 1893456000.0])
+def test_sidecar_approval_shows_when_the_review_expires(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stage: str,
+    fallback: str,
+    closes: float | str | None,
+) -> None:
+    person = Person("approve")
+    person.install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=[stage], turns=[_OSLO, Turn(text="Done.")])
+    listed = stand_in._list_pending_questions
+
+    def pending(params: dict[str, Any]) -> dict[str, Any]:
+        result = listed(params)
+        for question in result["questions"]:
+            question["closes"] = closes
+        return result
+
+    stand_in.methods["list_pending_questions"] = pending
+    _sample(_run(stand_in, log_dir=str(tmp_path)))
+
+    [(_, _, view, choices)] = person.asked
+    [answer] = _called(stand_in, "answer_question")
+    assert answer["decision"] == "approve"
+    assert fallback in choices
+
+    context = view.context.content if view.context else ""
+    if isinstance(closes, float):
+        assert "Review expires at 2030-01-01 00:00:00 UTC." in context
+        assert f"If unanswered, the sidecar will {fallback}." in context
+    else:
+        assert "Review expires" not in context
 
 
 def test_a_question_that_cant_be_shown_leaks_none_of_its_contents(
