@@ -21,9 +21,10 @@ requests into one call (continuations, retries of a malformed function
 call), each request is checked before it is added. Usage that providers
 lose or overwrite today (Grok streams, Anthropic errors that arrive
 mid-stream, OpenAI responses that fail after running) is carried to the
-output, and Azure AI, whose streams report usage only when asked through a
-pass-through parameter, stops streaming automatically under a cost limit
-unless the user asks for usage.
+output. Azure AI, whose streams report usage only when asked through a
+pass-through parameter, stops streaming automatically under a cost limit;
+a user whose deployment honours that parameter turns streaming on
+explicitly and asks for usage through it.
 
 ## Why
 
@@ -144,7 +145,8 @@ Where each provider receives such errors:
 
 | Provider | Status response (before any output) | Error delivered in the stream or a finished response |
 |---|---|---|
-| OpenAI Chat Completions (`openai_completions.py`), OpenAI-compatible (`openai_compatible.py` and its subclasses) | `BadRequestError`, `UnprocessableEntityError`, `PermissionDeniedError`, a 413 `APIStatusError`, converted by `handle_bad_request()` | A plain `APIError` (the OpenAI SDK raises stream error events without a status), converted by `handle_stream_error()` / `openai_handle_stream_error()` |
+| OpenAI Chat Completions (`openai_completions.py`) | `BadRequestError` and `UnprocessableEntityError`, converted by `openai_handle_bad_request()`; other status errors (a 403, a 413) reach `openai_handle_stream_error()`, which declines them, so they are raised | A plain `APIError` (the OpenAI SDK raises stream error events without a status), converted by `openai_handle_stream_error()` |
+| OpenAI-compatible (`openai_compatible.py` and its subclasses) | `BadRequestError`, `UnprocessableEntityError`, `PermissionDeniedError`, a 413 `APIStatusError`, converted by `handle_bad_request()` | A plain `APIError`, converted by `handle_stream_error()` |
 | OpenAI Responses (`generate_responses()` in `openai_responses.py`, used by OpenAI and OpenAI-compatible providers) | `BadRequestError` to `handle_bad_request()`; every other `APIStatusError` (a 403, for example) to `handle_stream_error()` | A stream `error` event (`OpenAIResponseError`), and a *terminal* response whose `error` is set (streamed `response.failed`, non-streamed, background or batch), both to `handle_stream_error()` |
 | LiteLLM proxy (`litellm_proxy.py`) | `handle_bad_request()` (context window and policy markers); `handle_stream_error()` for a 403 on the Responses path (an xAI refusal) | `handle_stream_error()` for a stream-body `APIError` or `OpenAIResponseError` |
 | Anthropic (`anthropic.py`) | `BadRequestError` and a 413, to `handle_bad_request()` | The Anthropic SDK raises a stream `error` event as an `APIStatusError` with the stream's status 200; `_normalize_stream_error()` gives it the status its type implies, and `handle_bad_request()` converts "content filtering" and prompt-length errors |
@@ -290,8 +292,11 @@ catches the error, from what its own request or stream code has seen.
 *Received output* means any output the request delivered: a delta or
 chunk of text, reasoning or tool-call arguments, or an output item or
 content block announced in the stream, even one with no text yet, such as
-a bare reasoning item. Events that only describe the request (OpenAI
-Responses' `response.created` and `response.in_progress`) are not output.
+a bare reasoning item. Events that only describe the request or announce
+the message, with no content and no usage, are not output: OpenAI
+Responses' `response.created` and `response.in_progress`, a Chat
+Completions first chunk that carries only the assistant role, Anthropic's
+`message_start` apart from its usage, and Bedrock's `messageStart`.
 Usage is any usage the request reported (rule 2's counts above zero).
 
 
