@@ -40,7 +40,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.scorer import CORRECT, includes
-from inspect_ai.solver import generate
+from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
 from inspect_ai.util import (
     CheckpointConfig,
@@ -103,6 +103,17 @@ def counting(fail_at: int | None = None, model_name: str = MODEL) -> Task:
         model=get_model(model_name, custom_outputs=_script),
         checkpoint=CheckpointConfig(trigger=TurnInterval(every=1)),
     )
+
+
+@solver
+def generate_until_limit() -> Solver:
+    """Generate until a limit ends the sample, without entering ``checkpointer()``."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        while True:
+            state = await generate(state)
+
+    return solve
 
 
 def _source(log: str | None, **kwargs: Any) -> CheckpointConfig:
@@ -270,18 +281,55 @@ def test_source_at_the_final_checkpoint_only_scores(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("ends_on_a_limit", [False, True])
 def test_agent_that_never_enters_checkpointer_is_an_error(
-    first_log: EvalLog, tmp_path: Path
+    first_log: EvalLog, tmp_path: Path, ends_on_a_limit: bool
 ) -> None:
     log = eval(
         counting(),
-        solver=generate(),
+        solver=generate_until_limit() if ends_on_a_limit else generate(),
+        message_limit=4 if ends_on_a_limit else None,
         log_dir=str(tmp_path),
         checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
     )[0]
 
     assert log.status == "error"
     error = _only_sample(log).error
+    assert error is not None and "nothing was restored" in error.message
+
+
+@pytest.mark.slow
+def test_restored_sample_ending_on_a_spent_limit_is_not_an_error(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    """Restoring 3 turns under a 1-turn limit raises inside ``checkpointer()``."""
+    log = eval(
+        counting(),
+        turn_limit=1,
+        log_dir=str(tmp_path),
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=3),
+    )[0]
+
+    sample = _only_sample(log)
+    assert sample.error is None, sample.error
+    assert sample.limit is not None and sample.limit.type == "turn"
+    _after_restore(sample)
+
+
+@pytest.mark.slow
+def test_retry_without_the_source_still_requires_entering_checkpointer(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    config = _source(first_log.location, sample_id=1, checkpoint_id=2)
+    sourced = eval(
+        counting(), solver=generate(), log_dir=str(tmp_path), checkpoint=config
+    )[0]
+    assert sourced.status == "error"
+
+    retried = eval_retry(sourced, log_dir=str(tmp_path))[0]
+
+    assert retried.status == "error"
+    error = _only_sample(retried).error
     assert error is not None and "nothing was restored" in error.message
 
 
@@ -341,15 +389,20 @@ def test_retry_of_a_sourced_eval_ignores_the_source(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("retry_with_source", [True, False])
 def test_invalidated_sourced_sample_fails_instead_of_starting_fresh(
-    first_log: EvalLog, tmp_path: Path
+    first_log: EvalLog, tmp_path: Path, retry_with_source: bool
 ) -> None:
     config = _source(first_log.location, sample_id=1, checkpoint_id=3)
     sourced = eval(counting(fail_at=2), log_dir=str(tmp_path), checkpoint=config)[0]
     assert sourced.status == "error"
     invalidated = invalidate_samples(sourced, "all", ProvenanceData(author="test"))
 
-    retried = eval_retry(invalidated, log_dir=str(tmp_path), checkpoint=config)[0]
+    retried = eval_retry(
+        invalidated,
+        log_dir=str(tmp_path),
+        checkpoint=config if retry_with_source else None,
+    )[0]
 
     sample = _only_sample(retried)
     assert sample.error is not None

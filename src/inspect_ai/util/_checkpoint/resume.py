@@ -43,4 +43,4 @@ async def resolve_resume_checkpoint(
     attempt: Literal["initial", "resume", "resume_for_scoring"] = (
         "resume_for_scoring" if checkpoint.trigger == "agent_complete" else "resume"
     )
-    return ResumeCheckpoint(attempt=attempt, origin=origin)
+    return ResumeCheckpoint(attempt=attempt, origin=origin, sourced=record is not None)

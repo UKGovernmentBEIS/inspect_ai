@@ -190,6 +190,8 @@ from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint._layout import (
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
+    read_source_record,
+    sample_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._resume_copy import (
     copy_resume_payloads,
@@ -1313,6 +1315,18 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         location, checkpoint, eval_checkpoint
     )
 
+    # a checkpoint source's config errors fail before any copy is made
+    checkpoint_source = checkpoint_source_from_config(checkpoint, eval_checkpoint)
+    if checkpoint_source is not None:
+        if eval_checkpoints_dir is None:
+            raise RuntimeError("checkpoint source requires checkpointing to be enabled")
+        if checkpoint_source.sample_id not in sample_ids:
+            raise RuntimeError(
+                f"checkpoint source sample id {checkpoint_source.sample_id!r} "
+                f"({checkpoint_source.sample_id.__class__.__name__}) is not among "
+                "the samples this eval runs"
+            )
+
     # before `log_start` (see `_resume_copy`), and before the dataset is
     # paged to disk so a failed copy has no temp file to leak
     if (
@@ -1332,28 +1346,23 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             ) from ex
 
     # a checkpoint source seeds the source sample's dirs from another eval,
-    # also before `log_start`. Checked on every attempt; a retry's own
-    # checkpoints (copied above) supersede the source, so it is not re-seeded
-    source = checkpoint_source_from_config(checkpoint, eval_checkpoint)
-    if source is not None:
-        if eval_checkpoints_dir is None:
-            raise RuntimeError("checkpoint source requires checkpointing to be enabled")
-        if source.sample_id not in sample_ids:
-            raise RuntimeError(
-                f"checkpoint source sample id {source.sample_id!r} "
-                f"({source.sample_id.__class__.__name__}) is not in the dataset"
+    # also before `log_start`. A retry's own checkpoints (copied above)
+    # supersede the source, so it is not re-seeded
+    if (
+        checkpoint_source is not None
+        and eval_checkpoints_dir is not None
+        and (sample_source is None or not sample_source.prior_checkpoints_dir)
+    ):
+        try:
+            await copy_source_payload(
+                source=checkpoint_source,
+                destination_eval_dir=eval_checkpoints_dir,
+                epochs=range(1, epochs + 1),
             )
-        if sample_source is None or not sample_source.prior_checkpoints_dir:
-            try:
-                await copy_source_payload(
-                    source=source,
-                    destination_eval_dir=eval_checkpoints_dir,
-                    epochs=range(1, epochs + 1),
-                )
-            except Exception as ex:
-                raise RuntimeError(
-                    f"checkpoint source copy failed (from {source.log}): {ex}"
-                ) from ex
+        except Exception as ex:
+            raise RuntimeError(
+                f"checkpoint source copy failed (from {checkpoint_source.log}): {ex}"
+            ) from ex
 
     # bounds run_sample's per-sample checkpoint probes and deletes: every
     # planned sample's run_sample starts at once, and on a remote checkpoint
@@ -1799,8 +1808,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                     )
 
                     resume_checkpoint: ResumeCheckpoint | None = None
+                    # also set below when the sample's own dir holds a source
+                    # record, so a retry that no longer passes the source
+                    # keeps the guarantees
                     checkpoint_sourced = (
-                        source is not None and sample_id == source.sample_id
+                        checkpoint_source is not None
+                        and sample_id == checkpoint_source.sample_id
                     )
                     # prior task-attempt errors to seed this re-run's
                     # error_retries (empty unless the sample source reports a
@@ -1926,6 +1939,21 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                 async with checkpoint_probe_limit:
                                     resume_checkpoint = await resolve_resume_checkpoint(
                                         eval_checkpoints_dir, sample_id, epoch
+                                    )
+                                if resume_checkpoint is not None:
+                                    checkpoint_sourced = (
+                                        checkpoint_sourced or resume_checkpoint.sourced
+                                    )
+                            elif not checkpoint_sourced:
+                                # read before the delete below removes it
+                                async with checkpoint_probe_limit:
+                                    checkpoint_sourced = (
+                                        await read_source_record(
+                                            sample_checkpoints_dir(
+                                                eval_checkpoints_dir, sample_id, epoch
+                                            )
+                                        )
+                                        is not None
                                     )
                             if resume_checkpoint is None:
                                 async with checkpoint_probe_limit:
@@ -3453,17 +3481,6 @@ async def _task_run_sample_attempt(
                                     async with span("solvers"):
                                         with sentinel_solving():
                                             state = await plan(state, generate)
-                                    # the checkpointer is the attempt's own (a
-                                    # sample retry replaces it above)
-                                    if (
-                                        checkpoint_sourced
-                                        and not active.checkpointer.was_entered
-                                    ):
-                                        raise RuntimeError(
-                                            "sample was given a checkpoint source "
-                                            "but its agent never entered "
-                                            "checkpointer(); nothing was restored"
-                                        )
 
                                 # some 'cancel' exceptions are actually user interrupts or the
                                 # result of monitor_working_limit() - for these exceptions we
@@ -3659,6 +3676,23 @@ async def _task_run_sample_attempt(
                                 record_error(unwrapped)
                         else:
                             record_error(ex)
+
+                    # every solver exit that reaches scoring (a return, a
+                    # limit, an operator score interrupt) passes here; the
+                    # checkpointer is the attempt's own (a sample retry
+                    # replaces it above)
+                    if (
+                        failure is None
+                        and checkpoint_sourced
+                        and not active.checkpointer.was_entered
+                    ):
+                        record_error(
+                            RuntimeError(
+                                "sample was given a checkpoint source but its "
+                                "agent never entered checkpointer(); nothing "
+                                "was restored"
+                            )
+                        )
 
                     # mark completed
                     state.completed = True

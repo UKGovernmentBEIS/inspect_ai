@@ -141,7 +141,6 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
     async def __aenter__(self) -> Checkpointer:
         if self._cached is not None:
             self._entered = True
-            self._was_entered = True
             return self._cached
         result = await hydrate(
             config=self._config,
@@ -150,6 +149,8 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             epoch=self._epoch,
             resume_checkpoint=self._resume_checkpoint,
         )
+        # restored: a limit the restored usage already exceeds raises below
+        self._was_entered = True
         if result.host.assistant_internal is not None:
             init_sample_assistant_internal(result.host.assistant_internal)
         if result.host.sample_runtime is not None:
@@ -189,7 +190,6 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             restored=restored,
         )
         self._entered = True
-        self._was_entered = True
         return self._cached
 
     async def __aexit__(self, *exc: object) -> None:

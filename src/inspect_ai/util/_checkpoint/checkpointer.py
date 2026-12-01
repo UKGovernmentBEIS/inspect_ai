@@ -45,6 +45,9 @@ class ResumeCheckpoint:
     origin: Literal["retry", "source"] = "retry"
     """``"source"`` when the resume starts from a checkpoint copied from
     another eval's sample and nothing has been committed since."""
+    sourced: bool = False
+    """The sample's checkpoints dir holds a source record (it was seeded
+    from a checkpoint source), whatever was committed since."""
 
 
 class Checkpointer(Protocol):
@@ -206,7 +209,10 @@ class CheckpointerSetup(Protocol):
 
     @property
     def was_entered(self) -> bool:
-        """``True`` once ``__aenter__`` has completed; stays ``True`` after ``close()``."""
+        """``True`` once ``__aenter__`` has restored the sample, even if it then raised.
+
+        Stays ``True`` after ``close()``.
+        """
         ...
 
     async def __aenter__(self) -> Checkpointer: ...

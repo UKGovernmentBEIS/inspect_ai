@@ -88,7 +88,7 @@ async def _seed(tmp_path: Path) -> str:
 async def test_origin_is_source_right_after_seeding(tmp_path: Path) -> None:
     dest = await _seed(tmp_path)
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
-    assert resume is not None and resume.origin == "source"
+    assert resume is not None and resume.origin == "source" and resume.sourced
 
 
 async def test_origin_is_retry_once_a_checkpoint_follows(tmp_path: Path) -> None:
@@ -96,14 +96,14 @@ async def test_origin_is_retry_once_a_checkpoint_follows(tmp_path: Path) -> None
     d = Path(sample_checkpoints_dir(dest, "s1", 1))
     (d / "ckpt-00004.json").write_text(_checkpoint_json(4))
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
-    assert resume is not None and resume.origin == "retry"
+    assert resume is not None and resume.origin == "retry" and resume.sourced
 
 
 async def test_origin_is_retry_without_a_record(tmp_path: Path) -> None:
     dest = await _seed(tmp_path)
     (Path(sample_checkpoints_dir(dest, "s1", 1)) / "source.json").unlink()
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
-    assert resume is not None and resume.origin == "retry"
+    assert resume is not None and resume.origin == "retry" and not resume.sourced
 
 
 async def test_noop_checkpointer_has_no_origin() -> None:
