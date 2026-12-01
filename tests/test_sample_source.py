@@ -1716,6 +1716,67 @@ def test_sample_source_failed_sandbox_setup_keeps_only_its_sample() -> None:
     assert alive == {"bad_env": True, "good": False}
 
 
+async def test_sample_source_failed_sandbox_setup_spares_a_running_sibling() -> None:
+    # an added sample fails setup while a sibling is running: the sibling
+    # finishes, and a sample added afterwards runs in the same task
+    _sandbox_events.clear()
+    sibling_started = anyio.Event()
+    released = anyio.Event()
+    order: list[str] = []
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+
+    @solver
+    def router() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if state.input_text == "sibling":
+                sibling_started.set()
+                with anyio.fail_after(10):
+                    await released.wait()
+                order.append("sibling-end")
+            elif state.input_text == "injector":
+                await sibling_started.wait()
+                enqueue_sample(Sample(id="bad", input="bad", target="ok", sandbox=bad))
+            elif state.input_text == "after":
+                order.append("after")
+            return state
+
+        return solve
+
+    class _Src(SampleSource):
+        def initial_samples(self) -> list[Sample]:
+            return [
+                Sample(id="sibling", input="sibling", target="ok"),
+                Sample(id="injector", input="injector", target="ok"),
+            ]
+
+        async def next_samples(self) -> list[Sample] | None:
+            return None
+
+        async def sample_complete(self, sample: EvalSample) -> list[Sample] | None:
+            if sample.id != "bad":
+                return None
+            order.append("bad-errored" if sample.error else "bad-ok")
+            released.set()
+            return [Sample(id="after", input="after", target="ok")]
+
+    with anyio.fail_after(30):
+        logs = await eval_async(
+            Task(dataset=_Src(), solver=[router()], fail_on_error=False),
+            model="mockllm/model",
+        )
+
+    [log] = logs
+    assert log.status == "success"
+    assert log.samples is not None
+    errors = {sample.id: sample.error for sample in log.samples}
+    assert errors.keys() == {"sibling", "injector", "bad", "after"}
+    assert errors["bad"] is not None
+    assert "task_init failed for bad" in errors["bad"].message
+    assert errors["sibling"] is None and errors["after"] is None
+    assert order[0] == "bad-errored"
+    assert sorted(order[1:]) == ["after", "sibling-end"]
+
+
 def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None:
     # the failed setup is an ordinary sample error: under the default
     # fail_on_error it fails the task as any sample error does
