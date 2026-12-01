@@ -13601,7 +13601,17 @@ var import_client = require_client();
 var json_parse_worker_default = new URL("json-parse.worker.js", import.meta.url).href;
 // src/client/jsonParseWorker.ts
 configureJsonParseWorker(json_parse_worker_default);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
+var IsRestoringContext = import_react.createContext(false);
+/**
+* If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
+* check if a restore is currently in progress. `useQuery` and friends also check this internally to avoid
+* race conditions between the restore and mounting queries.
+* @returns `true` while a persisted client is being restored, `false` otherwise.
+*/
+var useIsRestoring = () => import_react.useContext(IsRestoringContext);
+IsRestoringContext.Provider;
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
 /**
 * The context that `useQueryClient` reads from. `QueryClientProvider` is the normal way to set it.
 */
@@ -13650,7 +13660,230 @@ var QueryClientProvider = ({ client, children }) => {
 		children
 	});
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
+/**
+* Creates the value shared through the boundary's context, which tracks whether a reset was
+* requested.
+* @returns The `clearReset`, `isReset`, and `reset` functions of the boundary.
+*/
+function createValue() {
+	let isReset = false;
+	return {
+		/**
+		* Clears the reset state, so queries know not to try again until the boundary is reset again.
+		*/
+		clearReset: () => {
+			isReset = false;
+		},
+		/**
+		* Resets any query errors within the boundary, so queries know they can try again.
+		*/
+		reset: () => {
+			isReset = true;
+		},
+		/**
+		* Returns whether the boundary has been reset and not yet cleared.
+		* @returns `true` if the boundary has been reset and not yet cleared.
+		*/
+		isReset: () => {
+			return isReset;
+		}
+	};
+}
+var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
+/**
+* This hook will reset any query errors within the closest `QueryErrorResetBoundary`. If there is no boundary
+* defined it will reset them globally.
+* @returns The boundary's {@link QueryErrorResetBoundaryValue}.
+* @example
+* ```tsx
+* import { ErrorBoundary } from 'react-error-boundary'
+* import { useQueryErrorResetBoundary } from '@tanstack/react-query'
+*
+* function App({ children }: { children: React.ReactNode }) {
+*   const { reset } = useQueryErrorResetBoundary()
+*
+*   return (
+*     <ErrorBoundary
+*       onReset={reset}
+*       fallbackRender={({ resetErrorBoundary }) => (
+*         <div>
+*           There was an error!
+*           <button onClick={() => resetErrorBoundary()}>Try again</button>
+*         </div>
+*       )}
+*     >
+*       {children}
+*     </ErrorBoundary>
+*   )
+* }
+* ```
+*/
+var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/subscribable.js
+/**
+* The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
+* the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
+* Subclasses decide what a listener receives and when it is called.
+*/
+var Subscribable = class {
+	constructor() {
+		this.listeners = /* @__PURE__ */ new Set();
+		this.subscribe = this.subscribe.bind(this);
+	}
+	/**
+	* Registers a listener to be called on every update this object notifies about. Returns a function
+	* that removes the listener again — call it to stop listening. The base class never drops a listener
+	* on its own, though some subclasses clear all of theirs in `destroy()`.
+	* @param listener - Called on each update, with whatever the subclass passes to its subscribers.
+	* @returns A function that removes the listener.
+	* @example
+	* ```ts
+	* const unsubscribe = subscribable.subscribe(() => {
+	*   // react to the update
+	* })
+	*
+	* unsubscribe()
+	* ```
+	*/
+	subscribe(listener) {
+		this.listeners.add(listener);
+		this.onSubscribe();
+		return () => {
+			this.listeners.delete(listener);
+			this.onUnsubscribe();
+		};
+	}
+	/**
+	* Returns `true` while at least one listener is registered, `false` once they have all unsubscribed.
+	* @returns `true` if at least one listener is registered.
+	*/
+	hasListeners() {
+		return this.listeners.size > 0;
+	}
+	/**
+	* Called after a listener is added. Does nothing here; subclasses override it, e.g. to start
+	* tracking what they observe once the first listener subscribes.
+	*/
+	onSubscribe() {}
+	/**
+	* Called after a listener is removed. Does nothing here; subclasses override it, e.g. to clean up
+	* once the last listener unsubscribes.
+	*/
+	onUnsubscribe() {}
+};
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/focusManager.js
+/**
+* The `FocusManager` manages the focus state within TanStack Query.
+*
+* It can be used to change the default event listeners or to manually change the focus state.
+*/
+var FocusManager = class extends Subscribable {
+	#focused;
+	#cleanup;
+	#setup;
+	constructor() {
+		super();
+		this.#setup = (onFocus) => {
+			if (typeof window !== "undefined" && window.addEventListener) {
+				const listener = () => onFocus();
+				window.addEventListener("visibilitychange", listener, false);
+				return () => {
+					window.removeEventListener("visibilitychange", listener);
+				};
+			}
+		};
+	}
+	onSubscribe() {
+		if (!this.#cleanup) this.setEventListener(this.#setup);
+	}
+	onUnsubscribe() {
+		if (!this.hasListeners()) {
+			this.#cleanup?.();
+			this.#cleanup = void 0;
+		}
+	}
+	/**
+	* `setEventListener` can be used to set a custom event listener that will
+	* be used to determine the focus state. The provided `setup` function
+	* receives a `setFocused` callback: call it with a `boolean` to manually
+	* set the focus state, or with no arguments to re-evaluate the current
+	* focus state and notify subscribers.
+	* @param setup - Receives the `setFocused` callback, registers the event listener, and may return
+	* a cleanup function that is called when the listener is replaced or no longer needed.
+	* @example
+	* ```ts
+	* import { focusManager } from '@tanstack/query-core'
+	*
+	* focusManager.setEventListener((handleFocus) => {
+	*   const listener = () => handleFocus()
+	*   // Listen to visibilitychange
+	*   if (typeof window !== 'undefined' && window.addEventListener) {
+	*     window.addEventListener('visibilitychange', listener, false)
+	*   }
+	*
+	*   return () => {
+	*     // Be sure to unsubscribe if a new handler is set
+	*     window.removeEventListener('visibilitychange', listener)
+	*   }
+	* })
+	* ```
+	*/
+	setEventListener(setup) {
+		this.#setup = setup;
+		this.#cleanup?.();
+		this.#cleanup = setup((focused) => {
+			if (typeof focused === "boolean") this.setFocused(focused);
+			else this.onFocus();
+		});
+	}
+	/**
+	* `setFocused` can be used to manually set the focus state. Set `undefined`
+	* to fall back to the default focus check.
+	* @param focused - The focus state, or `undefined` to use the default focus check.
+	* @example
+	* ```ts
+	* import { focusManager } from '@tanstack/query-core'
+	*
+	* // Set focused
+	* focusManager.setFocused(true)
+	*
+	* // Set unfocused
+	* focusManager.setFocused(false)
+	*
+	* // Fallback to the default focus check
+	* focusManager.setFocused(undefined)
+	* ```
+	*/
+	setFocused(focused) {
+		if (this.#focused !== focused) {
+			this.#focused = focused;
+			this.onFocus();
+		}
+	}
+	/**
+	* `onFocus` notifies all subscribed listeners with the current focus state.
+	*/
+	onFocus() {
+		const isFocused = this.isFocused();
+		this.listeners.forEach((listener) => {
+			listener(isFocused);
+		});
+	}
+	/**
+	* `isFocused` can be used to get the current focus state.
+	* @returns The focus state set with `setFocused`, or otherwise whether the document is visible.
+	*/
+	isFocused() {
+		if (typeof this.#focused === "boolean") return this.#focused;
+		return globalThis.document?.visibilityState !== "hidden";
+	}
+};
+/**
+* Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
+*/
+var focusManager = new FocusManager();
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
 var defaultTimeoutProvider = {
 	setTimeout: (callback, delay) => setTimeout(callback, delay),
 	clearTimeout: (timeoutId) => clearTimeout(timeoutId),
@@ -13802,7 +14035,7 @@ var timeoutManager = new TimeoutManager();
 function systemSetTimeoutZero(callback) {
 	setTimeout(callback, 0);
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/utils.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/utils.js
 /**
 * @deprecated use `environmentManager.isServer()` instead.
 */
@@ -13936,6 +14169,7 @@ function partialMatchKey(a, b) {
 	if (a === b) return true;
 	if (typeof a !== typeof b) return false;
 	if (a && b && typeof a === "object" && typeof b === "object") {
+		if (Array.isArray(a) !== Array.isArray(b)) return false;
 		if (Array.isArray(a) && Array.isArray(b)) {
 			if (b.length > a.length) return false;
 			for (let i = 0; i < b.length; i++) if (!partialMatchKey(a[i], b[i])) return false;
@@ -14066,28 +14300,18 @@ function keepPreviousData(previousData) {
 	return previousData;
 }
 /**
-* Returns a new array with `item` added at the end. If that makes the array longer than `max`,
-* excess items are removed from the start.
+* Adds an item to one end of a new array. If the result exceeds `max`, removes
+* excess items from the opposite end.
 * @param items - The current items.
-* @param item - The value to append.
-* @param max - The maximum number of items to keep. `0` (the default) means no limit.
+* @param item - The value to add.
+* @param max - The maximum number of items to keep. Omit it or use `0` for no limit.
+* @param prepend - Pass `true` to add at the start. The default is to add at the end.
 * @returns A new array with `item` added.
 */
-function addToEnd(items, item, max = 0) {
-	const newItems = [...items, item];
-	return max && newItems.length > max ? newItems.slice(-max) : newItems;
-}
-/**
-* Returns a new array with `item` added at the start. If that makes the array longer than `max`,
-* excess items are removed from the end.
-* @param items - The current items.
-* @param item - The value to prepend.
-* @param max - The maximum number of items to keep. `0` (the default) means no limit.
-* @returns A new array with `item` added.
-*/
-function addToStart(items, item, max = 0) {
-	const newItems = [item, ...items];
-	return max && newItems.length > max ? newItems.slice(0, max) : newItems;
+function addToArray(items, item, max, prepend) {
+	const newItems = prepend ? [item, ...items] : [...items, item];
+	if (max && newItems.length > max) return prepend ? newItems.slice(0, max) : newItems.slice(-max);
+	return newItems;
 }
 /**
 * Sentinel value that can be passed as a query's `queryFn` to conditionally disable the query (equivalent
@@ -14167,177 +14391,135 @@ function addConsumeAwareSignal(object, getSignal, onCancelled, internalSignal) {
 	});
 	return object;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/environmentManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/environmentManager.js
 var isServerFn = () => isServer$1;
 /**
 * Returns whether the current runtime should be treated as a server environment.
 * @returns `true` if the runtime is treated as a server.
 */
 var isServer = () => isServerFn();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/subscribable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
 /**
-* The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
-* the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
-* Subclasses decide what a listener receives and when it is called.
+* Creates the behavior that fetches the pages of an infinite query: the next or previous page for
+* `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
+* @param pages - The number of pages to fetch from the start when all pages are fetched again,
+* e.g. from the `pages` option of `queryClient.infiniteQuery`. Defaults to the number of cached
+* pages.
+* @returns The query behavior to set on an infinite query.
 */
-var Subscribable = class {
-	constructor() {
-		this.listeners = /* @__PURE__ */ new Set();
-		this.subscribe = this.subscribe.bind(this);
-	}
-	/**
-	* Registers a listener to be called on every update this object notifies about. Returns a function
-	* that removes the listener again — call it to stop listening. The base class never drops a listener
-	* on its own, though some subclasses clear all of theirs in `destroy()`.
-	* @param listener - Called on each update, with whatever the subclass passes to its subscribers.
-	* @returns A function that removes the listener.
-	* @example
-	* ```ts
-	* const unsubscribe = subscribable.subscribe(() => {
-	*   // react to the update
-	* })
-	*
-	* unsubscribe()
-	* ```
-	*/
-	subscribe(listener) {
-		this.listeners.add(listener);
-		this.onSubscribe();
-		return () => {
-			this.listeners.delete(listener);
-			this.onUnsubscribe();
+function infiniteQueryBehavior(pages) {
+	return { onFetch: (context, query) => {
+		const options = context.options;
+		const direction = context.fetchOptions?.meta?.fetchMore?.direction;
+		const oldPages = context.state.data?.pages || [];
+		const oldPageParams = context.state.data?.pageParams || [];
+		let result = {
+			pages: [],
+			pageParams: []
 		};
-	}
-	/**
-	* Returns `true` while at least one listener is registered, `false` once they have all unsubscribed.
-	* @returns `true` if at least one listener is registered.
-	*/
-	hasListeners() {
-		return this.listeners.size > 0;
-	}
-	/**
-	* Called after a listener is added. Does nothing here; subclasses override it, e.g. to start
-	* tracking what they observe once the first listener subscribes.
-	*/
-	onSubscribe() {}
-	/**
-	* Called after a listener is removed. Does nothing here; subclasses override it, e.g. to clean up
-	* once the last listener unsubscribes.
-	*/
-	onUnsubscribe() {}
-};
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/focusManager.js
-/**
-* The `FocusManager` manages the focus state within TanStack Query.
-*
-* It can be used to change the default event listeners or to manually change the focus state.
-*/
-var FocusManager = class extends Subscribable {
-	#focused;
-	#cleanup;
-	#setup;
-	constructor() {
-		super();
-		this.#setup = (onFocus) => {
-			if (typeof window !== "undefined" && window.addEventListener) {
-				const listener = () => onFocus();
-				window.addEventListener("visibilitychange", listener, false);
-				return () => {
-					window.removeEventListener("visibilitychange", listener);
+		let currentPage = 0;
+		const fetchFn = async () => {
+			let cancelled = false;
+			const signalContext = context;
+			const addSignalProperty = (object) => {
+				addConsumeAwareSignal(object, () => context.signal, () => cancelled = true, signalContext[fetchSignal]);
+			};
+			const queryFn = ensureQueryFn(context.options, context.fetchOptions);
+			const fetchPage = async (data, param, previous) => {
+				if (cancelled) return Promise.reject(context.signal.reason);
+				if (param == null && data.pages.length) return Promise.resolve(data);
+				const createQueryFnContext = () => {
+					const queryFnContext = {
+						client: context.client,
+						queryKey: context.queryKey,
+						pageParam: param,
+						direction: previous ? "backward" : "forward",
+						meta: context.options.meta
+					};
+					addSignalProperty(queryFnContext);
+					return queryFnContext;
 				};
+				const queryFnContext = createQueryFnContext();
+				const page = await queryFn(queryFnContext);
+				const { maxPages } = context.options;
+				return {
+					pages: addToArray(data.pages, page, maxPages, previous),
+					pageParams: addToArray(data.pageParams, param, maxPages, previous)
+				};
+			};
+			if (direction && oldPages.length) {
+				const previous = direction === "backward";
+				const pageParamFn = previous ? getPreviousPageParam : getNextPageParam;
+				const oldData = {
+					pages: oldPages,
+					pageParams: oldPageParams
+				};
+				result = await fetchPage(oldData, pageParamFn(options, oldData), previous);
+			} else {
+				const remainingPages = pages ?? oldPages.length;
+				do {
+					const param = currentPage === 0 ? oldPageParams[0] === void 0 ? options.initialPageParam : oldPageParams[0] : getNextPageParam(options, result);
+					if (currentPage > 0 && param == null) break;
+					result = await fetchPage(result, param);
+					currentPage++;
+				} while (currentPage < remainingPages);
 			}
+			return result;
 		};
-	}
-	onSubscribe() {
-		if (!this.#cleanup) this.setEventListener(this.#setup);
-	}
-	onUnsubscribe() {
-		if (!this.hasListeners()) {
-			this.#cleanup?.();
-			this.#cleanup = void 0;
-		}
-	}
-	/**
-	* `setEventListener` can be used to set a custom event listener that will
-	* be used to determine the focus state. The provided `setup` function
-	* receives a `setFocused` callback: call it with a `boolean` to manually
-	* set the focus state, or with no arguments to re-evaluate the current
-	* focus state and notify subscribers.
-	* @param setup - Receives the `setFocused` callback, registers the event listener, and may return
-	* a cleanup function that is called when the listener is replaced or no longer needed.
-	* @example
-	* ```ts
-	* import { focusManager } from '@tanstack/query-core'
-	*
-	* focusManager.setEventListener((handleFocus) => {
-	*   const listener = () => handleFocus()
-	*   // Listen to visibilitychange
-	*   if (typeof window !== 'undefined' && window.addEventListener) {
-	*     window.addEventListener('visibilitychange', listener, false)
-	*   }
-	*
-	*   return () => {
-	*     // Be sure to unsubscribe if a new handler is set
-	*     window.removeEventListener('visibilitychange', listener)
-	*   }
-	* })
-	* ```
-	*/
-	setEventListener(setup) {
-		this.#setup = setup;
-		this.#cleanup?.();
-		this.#cleanup = setup((focused) => {
-			if (typeof focused === "boolean") this.setFocused(focused);
-			else this.onFocus();
-		});
-	}
-	/**
-	* `setFocused` can be used to manually set the focus state. Set `undefined`
-	* to fall back to the default focus check.
-	* @param focused - The focus state, or `undefined` to use the default focus check.
-	* @example
-	* ```ts
-	* import { focusManager } from '@tanstack/query-core'
-	*
-	* // Set focused
-	* focusManager.setFocused(true)
-	*
-	* // Set unfocused
-	* focusManager.setFocused(false)
-	*
-	* // Fallback to the default focus check
-	* focusManager.setFocused(undefined)
-	* ```
-	*/
-	setFocused(focused) {
-		if (this.#focused !== focused) {
-			this.#focused = focused;
-			this.onFocus();
-		}
-	}
-	/**
-	* `onFocus` notifies all subscribed listeners with the current focus state.
-	*/
-	onFocus() {
-		const isFocused = this.isFocused();
-		this.listeners.forEach((listener) => {
-			listener(isFocused);
-		});
-	}
-	/**
-	* `isFocused` can be used to get the current focus state.
-	* @returns The focus state set with `setFocused`, or otherwise whether the document is visible.
-	*/
-	isFocused() {
-		if (typeof this.#focused === "boolean") return this.#focused;
-		return globalThis.document?.visibilityState !== "hidden";
-	}
-};
+		if (context.options.persister) context.fetchFn = () => {
+			return context.options.persister?.(fetchFn, {
+				client: context.client,
+				queryKey: context.queryKey,
+				meta: context.options.meta,
+				signal: context.signal
+			}, query);
+		};
+		else context.fetchFn = fetchFn;
+	} };
+}
 /**
-* Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
+* Computes the page param of the page after the last one, with the `getNextPageParam` option.
+* @param options - The infinite query options.
+* @param data - The current pages and page params.
+* @returns The next page param, or `undefined` if there are no pages yet.
 */
-var focusManager = new FocusManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/notifyManager.js
+function getNextPageParam(options, { pages, pageParams }) {
+	const lastIndex = pages.length - 1;
+	return pages.length > 0 ? options.getNextPageParam(pages[lastIndex], pages, pageParams[lastIndex], pageParams) : void 0;
+}
+/**
+* Computes the page param of the page before the first one, with the `getPreviousPageParam`
+* option.
+* @param options - The infinite query options.
+* @param data - The current pages and page params.
+* @returns The previous page param, or `undefined` if there are no pages yet or no
+* `getPreviousPageParam` option.
+*/
+function getPreviousPageParam(options, { pages, pageParams }) {
+	return pages.length > 0 ? options.getPreviousPageParam?.(pages[0], pages, pageParams[0], pageParams) : void 0;
+}
+/**
+* Checks if there is a next page.
+* @param options - The infinite query options with `getNextPageParam`.
+* @param data - The current pages and page params.
+* @returns `true` if `getNextPageParam` returns a value other than `null` or `undefined`.
+*/
+function hasNextPage(options, data) {
+	if (!data) return false;
+	return getNextPageParam(options, data) != null;
+}
+/**
+* Checks if there is a previous page.
+* @param options - The infinite query options with `getPreviousPageParam`.
+* @param data - The current pages and page params.
+* @returns `true` if `getPreviousPageParam` is set and returns a value other than `null` or
+* `undefined`.
+*/
+function hasPreviousPage(options, data) {
+	if (!data || !options.getPreviousPageParam) return false;
+	return getPreviousPageParam(options, data) != null;
+}
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/notifyManager.js
 /**
 * Default scheduling function used by the notify manager.
 * Schedules the callback with the system's `setTimeout(callback, 0)`.
@@ -14463,7 +14645,50 @@ function createNotifyManager() {
 * Handles scheduling and batching callbacks in TanStack Query.
 */
 var notifyManager = createNotifyManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/onlineManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/removable.js
+/**
+* The base class for cache entries that are garbage collected once nothing is using them —
+* `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
+*/
+var Removable = class {
+	#gcTimeout;
+	/**
+	* Clears the pending garbage collection timeout, so the entry is no longer scheduled for removal.
+	* A subclass may override this to release what it holds on to as well — `Query` also cancels any
+	* in-flight fetch.
+	*/
+	destroy() {
+		this.clearGcTimeout();
+	}
+	/**
+	* Schedules the entry to be removed from its cache after `gcTime`, replacing any timeout scheduled
+	* before. Nothing is scheduled if `gcTime` is `Infinity`.
+	*/
+	scheduleGc() {
+		this.clearGcTimeout();
+		if (isValidTimeout(this.gcTime)) this.#gcTimeout = timeoutManager.setTimeout(() => {
+			this.optionalRemove();
+		}, this.gcTime);
+	}
+	/**
+	* Updates `gcTime`, keeping the longest one seen so far. Without a value, it defaults to 5 minutes
+	* on the client and `Infinity` on the server.
+	* @param newGcTime - The `gcTime` from the latest options, if any.
+	*/
+	updateGcTime(newGcTime) {
+		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
+	}
+	/**
+	* Cancels the scheduled removal, if there is one.
+	*/
+	clearGcTimeout() {
+		if (this.#gcTimeout !== void 0) {
+			timeoutManager.clearTimeout(this.#gcTimeout);
+			this.#gcTimeout = void 0;
+		}
+	}
+};
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/onlineManager.js
 /**
 * The `OnlineManager` manages the online state within TanStack Query. It can
 * be used to change the default event listeners or to manually change the
@@ -14559,7 +14784,7 @@ var OnlineManager = class extends Subscribable {
 * Singleton instance of {@link OnlineManager}, used to manage and observe the online state within TanStack Query.
 */
 var onlineManager = new OnlineManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/retryer.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/retryer.js
 /**
 * The default `retryDelay`: doubles with every failure, starting at 1 second, up to 30 seconds.
 * @param failureCount - The number of failures so far.
@@ -14710,172 +14935,7 @@ function createRetryer(config) {
 		}
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/removable.js
-/**
-* The base class for cache entries that are garbage collected once nothing is using them —
-* `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
-*/
-var Removable = class {
-	#gcTimeout;
-	/**
-	* Clears the pending garbage collection timeout, so the entry is no longer scheduled for removal.
-	* A subclass may override this to release what it holds on to as well — `Query` also cancels any
-	* in-flight fetch.
-	*/
-	destroy() {
-		this.clearGcTimeout();
-	}
-	/**
-	* Schedules the entry to be removed from its cache after `gcTime`, replacing any timeout scheduled
-	* before. Nothing is scheduled if `gcTime` is `Infinity`.
-	*/
-	scheduleGc() {
-		this.clearGcTimeout();
-		if (isValidTimeout(this.gcTime)) this.#gcTimeout = timeoutManager.setTimeout(() => {
-			this.optionalRemove();
-		}, this.gcTime);
-	}
-	/**
-	* Updates `gcTime`, keeping the longest one seen so far. Without a value, it defaults to 5 minutes
-	* on the client and `Infinity` on the server.
-	* @param newGcTime - The `gcTime` from the latest options, if any.
-	*/
-	updateGcTime(newGcTime) {
-		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
-	}
-	/**
-	* Cancels the scheduled removal, if there is one.
-	*/
-	clearGcTimeout() {
-		if (this.#gcTimeout !== void 0) {
-			timeoutManager.clearTimeout(this.#gcTimeout);
-			this.#gcTimeout = void 0;
-		}
-	}
-};
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
-/**
-* Creates the behavior that fetches the pages of an infinite query: the next or previous page for
-* `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
-* @param pages - The number of pages to fetch from the start when all pages are fetched again,
-* e.g. from the `pages` option of `queryClient.infiniteQuery`. Defaults to the number of cached
-* pages.
-* @returns The query behavior to set on an infinite query.
-*/
-function infiniteQueryBehavior(pages) {
-	return { onFetch: (context, query) => {
-		const options = context.options;
-		const direction = context.fetchOptions?.meta?.fetchMore?.direction;
-		const oldPages = context.state.data?.pages || [];
-		const oldPageParams = context.state.data?.pageParams || [];
-		let result = {
-			pages: [],
-			pageParams: []
-		};
-		let currentPage = 0;
-		const fetchFn = async () => {
-			let cancelled = false;
-			const signalContext = context;
-			const addSignalProperty = (object) => {
-				addConsumeAwareSignal(object, () => context.signal, () => cancelled = true, signalContext[fetchSignal]);
-			};
-			const queryFn = ensureQueryFn(context.options, context.fetchOptions);
-			const fetchPage = async (data, param, previous) => {
-				if (cancelled) return Promise.reject(context.signal.reason);
-				if (param == null && data.pages.length) return Promise.resolve(data);
-				const createQueryFnContext = () => {
-					const queryFnContext = {
-						client: context.client,
-						queryKey: context.queryKey,
-						pageParam: param,
-						direction: previous ? "backward" : "forward",
-						meta: context.options.meta
-					};
-					addSignalProperty(queryFnContext);
-					return queryFnContext;
-				};
-				const queryFnContext = createQueryFnContext();
-				const page = await queryFn(queryFnContext);
-				const { maxPages } = context.options;
-				const addTo = previous ? addToStart : addToEnd;
-				return {
-					pages: addTo(data.pages, page, maxPages),
-					pageParams: addTo(data.pageParams, param, maxPages)
-				};
-			};
-			if (direction && oldPages.length) {
-				const previous = direction === "backward";
-				const pageParamFn = previous ? getPreviousPageParam : getNextPageParam;
-				const oldData = {
-					pages: oldPages,
-					pageParams: oldPageParams
-				};
-				result = await fetchPage(oldData, pageParamFn(options, oldData), previous);
-			} else {
-				const remainingPages = pages ?? oldPages.length;
-				do {
-					const param = currentPage === 0 ? oldPageParams[0] === void 0 ? options.initialPageParam : oldPageParams[0] : getNextPageParam(options, result);
-					if (currentPage > 0 && param == null) break;
-					result = await fetchPage(result, param);
-					currentPage++;
-				} while (currentPage < remainingPages);
-			}
-			return result;
-		};
-		if (context.options.persister) context.fetchFn = () => {
-			return context.options.persister?.(fetchFn, {
-				client: context.client,
-				queryKey: context.queryKey,
-				meta: context.options.meta,
-				signal: context.signal
-			}, query);
-		};
-		else context.fetchFn = fetchFn;
-	} };
-}
-/**
-* Computes the page param of the page after the last one, with the `getNextPageParam` option.
-* @param options - The infinite query options.
-* @param data - The current pages and page params.
-* @returns The next page param, or `undefined` if there are no pages yet.
-*/
-function getNextPageParam(options, { pages, pageParams }) {
-	const lastIndex = pages.length - 1;
-	return pages.length > 0 ? options.getNextPageParam(pages[lastIndex], pages, pageParams[lastIndex], pageParams) : void 0;
-}
-/**
-* Computes the page param of the page before the first one, with the `getPreviousPageParam`
-* option.
-* @param options - The infinite query options.
-* @param data - The current pages and page params.
-* @returns The previous page param, or `undefined` if there are no pages yet or no
-* `getPreviousPageParam` option.
-*/
-function getPreviousPageParam(options, { pages, pageParams }) {
-	return pages.length > 0 ? options.getPreviousPageParam?.(pages[0], pages, pageParams[0], pageParams) : void 0;
-}
-/**
-* Checks if there is a next page.
-* @param options - The infinite query options with `getNextPageParam`.
-* @param data - The current pages and page params.
-* @returns `true` if `getNextPageParam` returns a value other than `null` or `undefined`.
-*/
-function hasNextPage(options, data) {
-	if (!data) return false;
-	return getNextPageParam(options, data) != null;
-}
-/**
-* Checks if there is a previous page.
-* @param options - The infinite query options with `getPreviousPageParam`.
-* @param data - The current pages and page params.
-* @returns `true` if `getPreviousPageParam` is set and returns a value other than `null` or
-* `undefined`.
-*/
-function hasPreviousPage(options, data) {
-	if (!data || !options.getPreviousPageParam) return false;
-	return getPreviousPageParam(options, data) != null;
-}
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/query.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/query.js
 /**
 * Represents a single cached query. A `Query` holds the query's key, options,
 * state (data/error/status), and the observers currently subscribed to it.
@@ -15013,14 +15073,14 @@ var Query = class extends Removable {
 		return promise ? promise.then(noop).catch(noop) : Promise.resolve();
 	}
 	/**
-	* Clears the query's garbage collection timeout and silently cancels any
-	* in-flight fetch. Called by `QueryCache` when the query is removed from
+	* Silently cancels any in-flight fetch, then clears the query's garbage
+	* collection timeout. Called by `QueryCache` when the query is removed from
 	* the cache.
 	* @see {@link Query#cancel}
 	*/
 	destroy() {
-		super.destroy();
 		this.cancel({ silent: true });
+		super.destroy();
 	}
 	/**
 	* The state the query was created with.
@@ -15160,7 +15220,7 @@ var Query = class extends Removable {
 	* @internal
 	* @param observer - The observer to remove. When the last observer is removed, the in-flight
 	* fetch is cancelled if its abort signal was consumed (otherwise only its retries are stopped),
-	* and garbage collection is scheduled.
+	* and garbage collection is scheduled if the query is still in the cache.
 	*/
 	removeObserver(observer) {
 		const index = this.observers.indexOf(observer);
@@ -15171,7 +15231,7 @@ var Query = class extends Removable {
 					if (this.#abortSignalConsumed || this.state.fetchStatus === "paused" && this.state.status === "pending") this.#retryer.cancel({ revert: true });
 					else this.#retryer.cancelRetry();
 				}
-				this.scheduleGc();
+				this.#scheduleGcIfCached();
 			}
 			this.#cache.notify({
 				type: "observerRemoved",
@@ -15344,12 +15404,15 @@ var Query = class extends Removable {
 					this.#retryer = void 0;
 					this.#fetchPromise = void 0;
 				}
-				this.scheduleGc();
+				this.#scheduleGcIfCached();
 			}
 		})();
 		this.#fetchPromise = fetchPromise;
 		retryer.start();
 		return fetchPromise;
+	}
+	#scheduleGcIfCached() {
+		if (this.#cache.get(this.queryHash) === this) this.scheduleGc();
 	}
 	#dispatch(action) {
 		const reducer = (state) => {
@@ -15372,7 +15435,7 @@ var Query = class extends Removable {
 					...fetchState(state.data, this.options),
 					fetchMeta: action.meta ?? null
 				};
-				case "success":
+				case "success": {
 					const newState = {
 						...state,
 						...successState(action.data, action.dataUpdatedAt),
@@ -15385,7 +15448,8 @@ var Query = class extends Removable {
 					};
 					this.#revertState = action.manual ? newState : void 0;
 					return newState;
-				case "error":
+				}
+				case "error": {
 					const error = action.error;
 					return {
 						...state,
@@ -15398,6 +15462,7 @@ var Query = class extends Removable {
 						status: "error",
 						isInvalidated: true
 					};
+				}
 				case "invalidate": return {
 					...state,
 					isInvalidated: true
@@ -15480,7 +15545,7 @@ function getDefaultState$1(options) {
 		fetchStatus: "idle"
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryObserver.js
 /**
 * A `QueryObserver` watches a single query in the `QueryCache` and computes a
 * `QueryObserverResult` from its state, recomputing and notifying subscribers
@@ -15505,10 +15570,10 @@ var QueryObserver = class extends Subscribable {
 	#currentQuery = void 0;
 	#currentQueryInitialState = void 0;
 	#currentResult = void 0;
-	#currentResultState;
 	#currentResultOptions;
 	#selectError;
 	#selectFn;
+	#selectInput;
 	#selectResult;
 	#lastQueryWithDefinedData;
 	#staleTimeoutId;
@@ -15618,8 +15683,7 @@ var QueryObserver = class extends Subscribable {
 		const result = this.createResult(query, options);
 		if (!shallowEqualObjects(this.getCurrentResult(), result)) {
 			this.#currentResult = result;
-			this.#currentResultOptions = this.options;
-			this.#currentResultState = this.#currentQuery.state;
+			this.#currentResultOptions = options;
 		}
 		return result;
 	}
@@ -15796,7 +15860,6 @@ var QueryObserver = class extends Subscribable {
 		const prevQuery = this.#currentQuery;
 		const prevOptions = this.options;
 		const prevResult = this.#currentResult;
-		const prevResultState = this.#currentResultState;
 		const prevResultOptions = this.#currentResultOptions;
 		const queryInitialState = query !== prevQuery ? query.state : this.#currentQueryInitialState;
 		const { state } = query;
@@ -15818,20 +15881,22 @@ var QueryObserver = class extends Subscribable {
 		let skipSelect = false;
 		if (options.placeholderData !== void 0 && data === void 0 && status === "pending") {
 			let placeholderData;
-			if (prevResult?.isPlaceholderData && options.placeholderData === prevResultOptions?.placeholderData) {
+			const isMemoizedPlaceholder = prevResult?.isPlaceholderData && options.placeholderData === prevResultOptions?.placeholderData;
+			if (isMemoizedPlaceholder) {
 				placeholderData = prevResult.data;
 				skipSelect = true;
 			} else placeholderData = typeof options.placeholderData === "function" ? options.placeholderData(this.#lastQueryWithDefinedData?.state.data, this.#lastQueryWithDefinedData) : options.placeholderData;
-			if (placeholderData !== void 0) {
+			if (isMemoizedPlaceholder || placeholderData !== void 0) {
 				status = "success";
-				data = replaceData(prevResult?.data, placeholderData, options);
+				data = replaceData(options.select && !skipSelect ? this.#selectInput : prevResult?.data, placeholderData, options);
 				isPlaceholderData = true;
 			}
 		}
 		if (options.select && data !== void 0 && !skipSelect) {
-			if (prevResult && data === prevResultState?.data && options.select === this.#selectFn) data = this.#selectResult;
+			if (data === this.#selectInput && options.select === this.#selectFn) data = this.#selectResult;
 			else try {
 				this.#selectFn = options.select;
+				this.#selectInput = data;
 				data = options.select(data);
 				data = replaceData(prevResult?.data, data, options);
 				this.#selectResult = data;
@@ -15839,7 +15904,10 @@ var QueryObserver = class extends Subscribable {
 			} catch (selectError) {
 				this.#selectError = selectError;
 			}
-		} else if (data === void 0) this.#selectError = null;
+		} else if (data === void 0) {
+			this.#selectInput = void 0;
+			this.#selectError = null;
+		}
 		if (this.#selectError) {
 			error = this.#selectError;
 			data = this.#selectResult;
@@ -15888,9 +15956,8 @@ var QueryObserver = class extends Subscribable {
 	updateResult() {
 		const prevResult = this.#currentResult;
 		const nextResult = this.createResult(this.#currentQuery, this.options);
-		this.#currentResultState = this.#currentQuery.state;
 		this.#currentResultOptions = this.options;
-		if (this.#currentResultState.data !== void 0) this.#lastQueryWithDefinedData = this.#currentQuery;
+		if (this.#currentQuery.state.data !== void 0) this.#lastQueryWithDefinedData = this.#currentQuery;
 		if (shallowEqualObjects(nextResult, prevResult)) return;
 		this.#currentResult = nextResult;
 		const shouldNotifyListeners = () => {
@@ -15991,7 +16058,7 @@ function shouldFetchOptionally(query, prevQuery, options, prevOptions) {
 function isStale(query, options) {
 	return resolveQueryValue(options.enabled, query) !== false && query.isStaleByTime(resolveQueryValue(options.staleTime, query));
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
 /**
 * An `InfiniteQueryObserver` extends `QueryObserver` to observe and switch
 * between infinite queries. It augments the base `QueryObserverResult` with
@@ -16118,7 +16185,7 @@ var InfiniteQueryObserver = class extends QueryObserver {
 		};
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutation.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutation.js
 /**
 * Represents a single mutation attempt. A `Mutation` holds the mutation's
 * options, state (data/error/status), and the `MutationObserver`s currently
@@ -16186,11 +16253,12 @@ var Mutation = class extends Removable {
 	/**
 	* Unsubscribes an observer from the mutation.
 	* @internal
-	* @param observer - The observer to remove. Garbage collection is scheduled afterwards.
+	* @param observer - The observer to remove. Schedules garbage collection if the mutation
+	* is still in the cache.
 	*/
 	removeObserver(observer) {
 		this.#observers = this.#observers.filter((x) => x !== observer);
-		this.scheduleGc();
+		if (this.#mutationCache.has(this)) this.scheduleGc();
 		this.#mutationCache.notify({
 			type: "observerRemoved",
 			mutation: this,
@@ -16426,7 +16494,7 @@ function getDefaultState() {
 		submittedAt: 0
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutationCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationCache.js
 /**
 * The `MutationCache` is the storage for mutations.
 *
@@ -16490,12 +16558,13 @@ var MutationCache = class extends Subscribable {
 		});
 	}
 	/**
-	* Removes a mutation from the cache.
+	* Removes a mutation from the cache and clears its garbage collection timer.
 	* @internal
 	* @param mutation - The mutation to remove, also from its scope's queue.
 	*/
 	remove(mutation) {
 		if (this.#mutations.delete(mutation)) {
+			mutation.destroy();
 			const scope = scopeFor(mutation);
 			if (typeof scope === "string") {
 				const scopedMutations = this.#scopes.get(scope);
@@ -16511,6 +16580,15 @@ var MutationCache = class extends Subscribable {
 			type: "removed",
 			mutation
 		});
+	}
+	/**
+	* Checks whether this cache still holds the given mutation.
+	* @internal
+	* @param mutation - The mutation to check.
+	* @returns Whether the mutation is in the cache.
+	*/
+	has(mutation) {
+		return this.#mutations.has(mutation);
 	}
 	/**
 	* Checks whether a mutation can run now, given the other mutations in its `scope`.
@@ -16539,7 +16617,8 @@ var MutationCache = class extends Subscribable {
 		else return Promise.resolve();
 	}
 	/**
-	* Removes all mutations from the cache.
+	* Removes all mutations and clears their garbage collection timers.
+	* Mutations that are already running continue to execute.
 	* @example
 	* ```ts
 	* const mutationCache = queryClient.getMutationCache()
@@ -16552,6 +16631,7 @@ var MutationCache = class extends Subscribable {
 			const mutations = this.getAll();
 			this.#mutations.clear();
 			this.#scopes.clear();
+			mutations.forEach((mutation) => mutation.destroy());
 			mutations.forEach((mutation) => {
 				this.notify({
 					type: "removed",
@@ -16648,7 +16728,7 @@ var MutationCache = class extends Subscribable {
 function scopeFor(mutation) {
 	return mutation.options.scope?.id;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
 /**
 * Observes a single mutation and derives a `MutationObserverResult` from it.
 * A framework hook like `useMutation` creates one `MutationObserver` per hook
@@ -16839,7 +16919,7 @@ var MutationObserver$1 = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryCache.js
 /**
 * The `QueryCache` is the storage mechanism for TanStack Query. It stores all the data, meta
 * information, and state of the queries it contains.
@@ -17071,7 +17151,7 @@ var QueryCache = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryClient.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryClient.js
 /**
 * `QueryClient` is used to interact with a cache of queries and mutations. It owns a
 * `QueryCache` and a `MutationCache` (creating default ones if none are passed in) and holds
@@ -17514,20 +17594,24 @@ var QueryClient = class {
 	* Asynchronous method to fetch and cache an infinite query, resolving with an
 	* {@link InfiniteData} object or throwing with the error.
 	*
-	* Behaves like {@link QueryClient#query}, accepting the same options (minus
-	* `initialPageParam`), plus the required `initialPageParam`, and an optional `pages` /
-	* `getNextPageParam` pair used to refetch a fixed number of pages from the start.
+	* Requires `initialPageParam` and `getNextPageParam`. Use `pages` to specify how many
+	* pages to fetch. If you omit `pages`, the client fetches up to the number of cached
+	* pages, or one page if the cache has no pages.
 	*
 	* This method replaces the deprecated `fetchInfiniteQuery`, and — combined with
 	* `{ staleTime: 'static' }` — the deprecated `ensureInfiniteQueryData`.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The query to fetch and the options that control which pages to fetch.
 	* @returns A promise that resolves to the {@link InfiniteData}, or to the result of `select` if
 	* provided. It rejects with the error from the fetch or from `select`.
 	* @example
 	* ```ts
 	* try {
-	*   const data = await queryClient.infiniteQuery({ queryKey, queryFn, initialPageParam: 0 })
+	*   const data = await queryClient.infiniteQuery({
+	*     queryKey,
+	*     queryFn,
+	*     initialPageParam: 0,
+	*     getNextPageParam: (lastPage) => lastPage.nextCursor,
+	*   })
 	*   console.log(data.pages)
 	* } catch (error) {
 	*   console.log(error)
@@ -17540,8 +17624,7 @@ var QueryClient = class {
 	}
 	/**
 	* Fetches and caches an infinite query, or returns its cached data if it isn't stale.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves to the cached or fetched {@link InfiniteData}, or rejects with
 	* the fetch error.
 	* @deprecated Use queryClient.infiniteQuery(options) instead. This method will be removed in the next major version.
@@ -17553,8 +17636,7 @@ var QueryClient = class {
 	/**
 	* Fetches and caches an infinite query like {@link QueryClient#fetchInfiniteQuery}, but ignores
 	* the result and any error.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves once the fetch settles. It never rejects.
 	* @deprecated Use queryClient.infiniteQuery(options) instead. You can swallow errors with `.catch(noop)`. This method will be removed in the next major version.
 	*/
@@ -17564,8 +17646,7 @@ var QueryClient = class {
 	/**
 	* Returns the cached data of an infinite query, or fetches it if there is none. With
 	* `revalidateIfStale`, stale cached data is also refetched in the background.
-	* @param options - The infinite query options. If the query has no cached data yet, it is fetched
-	* with these options.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves to the cached {@link InfiniteData}, or to the fetched data if
 	* nothing was cached yet.
 	* @deprecated Use queryClient.infiniteQuery({ ...options, staleTime: 'static' }) instead. This method will be removed in the next major version.
@@ -17778,6 +17859,8 @@ var QueryClient = class {
 	}
 	/**
 	* Clears both the query cache and the mutation cache this client is connected to.
+	* This clears their garbage collection timers and cancels in-flight query fetches.
+	* Running mutations continue to execute.
 	* @example
 	* ```ts
 	* import { QueryClient } from '@tanstack/query-core'
@@ -17791,77 +17874,7 @@ var QueryClient = class {
 		this.#mutationCache.clear();
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
-var IsRestoringContext = import_react.createContext(false);
-/**
-* If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
-* check if a restore is currently in progress. `useQuery` and friends also check this internally to avoid
-* race conditions between the restore and mounting queries.
-* @returns `true` while a persisted client is being restored, `false` otherwise.
-*/
-var useIsRestoring = () => import_react.useContext(IsRestoringContext);
-IsRestoringContext.Provider;
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
-/**
-* Creates the value shared through the boundary's context, which tracks whether a reset was
-* requested.
-* @returns The `clearReset`, `isReset`, and `reset` functions of the boundary.
-*/
-function createValue() {
-	let isReset = false;
-	return {
-		/**
-		* Clears the reset state, so queries know not to try again until the boundary is reset again.
-		*/
-		clearReset: () => {
-			isReset = false;
-		},
-		/**
-		* Resets any query errors within the boundary, so queries know they can try again.
-		*/
-		reset: () => {
-			isReset = true;
-		},
-		/**
-		* Returns whether the boundary has been reset and not yet cleared.
-		* @returns `true` if the boundary has been reset and not yet cleared.
-		*/
-		isReset: () => {
-			return isReset;
-		}
-	};
-}
-var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
-/**
-* This hook will reset any query errors within the closest `QueryErrorResetBoundary`. If there is no boundary
-* defined it will reset them globally.
-* @returns The boundary's {@link QueryErrorResetBoundaryValue}.
-* @example
-* ```tsx
-* import { ErrorBoundary } from 'react-error-boundary'
-* import { useQueryErrorResetBoundary } from '@tanstack/react-query'
-*
-* function App({ children }: { children: React.ReactNode }) {
-*   const { reset } = useQueryErrorResetBoundary()
-*
-*   return (
-*     <ErrorBoundary
-*       onReset={reset}
-*       fallbackRender={({ resetErrorBoundary }) => (
-*         <div>
-*           There was an error!
-*           <button onClick={() => resetErrorBoundary()}>Try again</button>
-*         </div>
-*       )}
-*     >
-*       {children}
-*     </ErrorBoundary>
-*   )
-* }
-* ```
-*/
-var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
 /**
 * Turns off `retryOnMount` for a query that throws its errors (with `suspense` or `throwOnError`),
 * unless the error boundary has been reset, so a remount doesn't retry the failed query before the
@@ -17897,7 +17910,7 @@ var useClearResetErrorBoundary = (errorResetBoundary) => {
 var getHasError = ({ result, errorResetBoundary, throwOnError, query, suspense }) => {
 	return result.isError && !errorResetBoundary.isReset() && !result.isFetching && query && (suspense && result.data === void 0 || shouldThrowError(throwOnError, [result.error, query]));
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
 /**
 * Raises `staleTime` and a numeric `gcTime` to at least 1000ms when `suspense` is enabled, so a
 * component that remounts after suspending doesn't refetch right away or find the query garbage
@@ -17931,7 +17944,7 @@ var shouldSuspend = (defaultedOptions, result) => defaultedOptions?.suspense && 
 var fetchOptimistic = (defaultedOptions, observer, errorResetBoundary) => observer.fetchOptimistic(defaultedOptions).catch(() => {
 	errorResetBoundary.clearReset();
 });
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
 /**
 * Base implementation shared by `useQuery`, `useInfiniteQuery`, `useSuspenseQuery`, and
 * `useSuspenseInfiniteQuery`.
@@ -17977,11 +17990,11 @@ function useBaseQuery(options, Observer, queryClient) {
 	})) throw result.error;
 	return !defaultedOptions.notifyOnChangeProps ? observer.trackResult(result) : result;
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
 function useQuery(options, queryClient) {
 	return useBaseQuery(options, QueryObserver, queryClient);
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
 /**
 * Unlike queries, mutations are typically used to create/update/delete data or perform server side-effects.
 * `useMutation` is the hook for that.
@@ -18167,7 +18180,7 @@ function useMutation(options, queryClient) {
 		mutateAsync: result.mutate
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
 function useInfiniteQuery(options, queryClient) {
 	return useBaseQuery(options, InfiniteQueryObserver, queryClient);
 }
@@ -34177,9 +34190,9 @@ var sameItems = (a, b) => a.length === b.length && a.every((item, i) => item ===
 		}, [engageLock])
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/url.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/url.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34193,9 +34206,9 @@ var PROTOCOL_RELATIVE_URL_REGEX = /^[\\/]{2}/;
 function normalizeProtocolRelativeUrl(url, protocol) {
 	return protocol + url.replace(/\\/g, "/");
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/history.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/history.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34430,8 +34443,65 @@ function createBrowserURLImpl(windowImpl, to, isAbsolute = false) {
 	if (!isAbsolute && PROTOCOL_RELATIVE_URL_REGEX.test(href)) href = base + href;
 	return new URL(href, base);
 }
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/navigation.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
+*
+* Copyright (c) Remix Software Inc.
+*
+* This source code is licensed under the MIT license found in the
+* LICENSE.md file in the root directory of this source tree.
+*
+* @license MIT
+*/
+var DEFAULT_NAVIGATION_URL = new URL("http://localhost");
+function getNavigatorCurrentUrl(navigator) {
+	if (navigator.createURL) return navigator.createURL("/");
+	try {
+		return new URL(navigator.createHref("/"), DEFAULT_NAVIGATION_URL);
+	} catch {
+		return DEFAULT_NAVIGATION_URL;
+	}
+}
+function isSameOrigin(a, b) {
+	return a.origin === b.origin && (a.origin !== "null" || a.protocol === b.protocol && a.host === b.host);
+}
+function isExplicitUrl(destination, target) {
+	if (destination.startsWith("//")) return true;
+	let protocol = target.protocol.toLowerCase();
+	if (!destination.toLowerCase().startsWith(protocol)) return false;
+	return target.host === "" || destination.slice(protocol.length).startsWith("//");
+}
+function validateDocumentNavigationTarget(destination) {
+	let normalized = destination.replace(/[\t\n\r]/g, "");
+	let start = 0;
+	while (normalized.charCodeAt(start) <= 32) start++;
+	normalized = normalized.slice(start);
+	if (!ABSOLUTE_URL_REGEX.test(normalized)) return;
+	let target;
+	try {
+		target = new URL(destination, DEFAULT_NAVIGATION_URL);
+	} catch {
+		return;
+	}
+	if (!isExplicitUrl(destination, target)) throw new Error("External navigation is not allowed");
+}
+function validateNavigationTarget(original, resolved, currentUrl, externalPolicy) {
+	let originalUrl = null;
+	try {
+		originalUrl = original == null ? null : new URL(original, currentUrl);
+	} catch {}
+	let resolvedUrl = new URL(resolved, currentUrl);
+	let originalIsExternal = originalUrl != null && !isSameOrigin(originalUrl, currentUrl);
+	let resolvedIsExternal = !isSameOrigin(resolvedUrl, currentUrl);
+	if (externalPolicy === "reject") {
+		if (originalIsExternal || resolvedIsExternal) throw new Error("External navigation is not allowed");
+	} else if (resolvedIsExternal) {
+		if (originalUrl == null || !isExplicitUrl(original, originalUrl) || !isSameOrigin(originalUrl, resolvedUrl)) throw new Error("External navigation is not allowed");
+	}
+}
+/**
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35007,9 +35077,9 @@ function parseToInfo(_to, basename) {
 		to
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/instrumentation.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/instrumentation.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35265,9 +35335,9 @@ function getReadonlyRequest(request) {
 function getReadonlyContext(context) {
 	return { get: (ctx) => context.get(ctx) };
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/matcher.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/matcher.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35297,7 +35367,7 @@ var V6RegExMatcher = class {
 	}
 };
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35306,52 +35376,9 @@ var V6RegExMatcher = class {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/navigation.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/router.js
 /**
-* react-router v8.5.1
-*
-* Copyright (c) Remix Software Inc.
-*
-* This source code is licensed under the MIT license found in the
-* LICENSE.md file in the root directory of this source tree.
-*
-* @license MIT
-*/
-var DEFAULT_NAVIGATION_URL = new URL("http://localhost");
-function getNavigatorCurrentUrl(navigator) {
-	if (navigator.createURL) return navigator.createURL("/");
-	try {
-		return new URL(navigator.createHref("/"), DEFAULT_NAVIGATION_URL);
-	} catch {
-		return DEFAULT_NAVIGATION_URL;
-	}
-}
-function isSameOrigin(a, b) {
-	return a.origin === b.origin && (a.origin !== "null" || a.protocol === b.protocol && a.host === b.host);
-}
-function isExplicitUrl(destination, target) {
-	if (destination.startsWith("//")) return true;
-	let protocol = target.protocol.toLowerCase();
-	if (!destination.toLowerCase().startsWith(protocol)) return false;
-	return target.host === "" || destination.slice(protocol.length).startsWith("//");
-}
-function validateNavigationTarget(original, resolved, currentUrl, externalPolicy) {
-	let originalUrl = null;
-	try {
-		originalUrl = original == null ? null : new URL(original, currentUrl);
-	} catch {}
-	let resolvedUrl = new URL(resolved, currentUrl);
-	let originalIsExternal = originalUrl != null && !isSameOrigin(originalUrl, currentUrl);
-	let resolvedIsExternal = !isSameOrigin(resolvedUrl, currentUrl);
-	if (externalPolicy === "reject") {
-		if (originalIsExternal || resolvedIsExternal) throw new Error("External navigation is not allowed");
-	} else if (resolvedIsExternal) {
-		if (originalUrl == null || !isExplicitUrl(original, originalUrl) || !isSameOrigin(originalUrl, resolvedUrl)) throw new Error("External navigation is not allowed");
-	}
-}
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/router.js
-/**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35917,6 +35944,7 @@ function createRouter(init) {
 			}
 			matches = actionResult.matches || matches;
 			pendingActionResult = actionResult.pendingActionResult;
+			historyAction = pendingAction;
 			loadingNavigation = getLoadingNavigation(location, matches, historyAction, opts.submission);
 			flushSync = false;
 			fogOfWar.active = false;
@@ -36195,6 +36223,7 @@ function createRouter(init) {
 		let flushSync = (opts && opts.flushSync) === true;
 		let instrumentationResultMetaReceiver = consumeInstrumentationClientResultMetaReceiver(router);
 		let normalizedPath = normalizeTo(state.location, state.matches, basename, href, routeId, opts?.relative);
+		validateNavigationTarget(null, normalizedPath, init.history.createURL("/"), "reject");
 		let matches = dataRouteMatcher.match(normalizedPath);
 		let fogOfWar = checkFogOfWar(matches, normalizedPath);
 		if (fogOfWar.active && fogOfWar.matches) matches = fogOfWar.matches;
@@ -37605,6 +37634,7 @@ async function convertDataStrategyResultToDataResult(dataStrategyResult) {
 function normalizeRelativeRoutingRedirectResponse(response, request, routeId, matches, basename) {
 	let location = response.headers.get("Location");
 	invariant$1(location, "Redirects returned/thrown from loaders/actions must have a Location header");
+	validateNavigationTarget(location, location, new URL(request.url), "allow-explicit");
 	if (!isAbsoluteUrl(location)) {
 		let trimmedMatches = matches.slice(0, matches.findIndex((m) => m.route.id === routeId) + 1);
 		location = normalizeTo(new URL(request.url), trimmedMatches, basename, location);
@@ -38028,9 +38058,9 @@ function createDeferred() {
 		reject
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/context.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/context.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38073,9 +38103,9 @@ var RouteIdContext = import_react.createContext(void 0);
 RouteIdContext.displayName = "RouteId";
 var RouteErrorContext = import_react.createContext(null);
 RouteErrorContext.displayName = "RouteError";
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/errors.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/errors.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38099,9 +38129,9 @@ function decodeRouteErrorResponseDigest(digest) {
 		if (typeof parsed === "object" && parsed && typeof parsed.status === "number" && typeof parsed.statusText === "string") return new ErrorResponseImpl(parsed.status, parsed.statusText, parsed.data);
 	} catch {}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/hooks.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/hooks.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38786,9 +38816,9 @@ function warningOnce(key, cond, message) {
 		warning$2(false, message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38800,9 +38830,9 @@ function warningOnce(key, cond, message) {
 function invariant(value, message) {
 	if (value === false || value === null || typeof value === "undefined") throw new Error(message);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38822,9 +38852,9 @@ var ESCAPE_REGEX = /[&><\u2028\u2029]/g;
 function escapeHtml(html) {
 	return html.replace(ESCAPE_REGEX, (match) => ESCAPE_LOOKUP[match]);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38840,9 +38870,9 @@ function singleFetchUrl(reqUrl, extension, serverOrigin) {
 	else url.pathname = `${url.pathname}.${extension}`;
 	return url;
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38869,9 +38899,9 @@ async function loadRouteModule(route, routeModulesCache) {
 		return new Promise(() => {});
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/links.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/links.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38969,9 +38999,9 @@ function dedupeLinkDescriptors(descriptors, preloads) {
 		return deduped;
 	}, []);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38987,9 +39017,9 @@ function warnOnce(condition, message) {
 		console.warn(message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/components.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/components.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39240,7 +39270,7 @@ function mergeRefs(...refs) {
 	};
 }
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39249,9 +39279,9 @@ function mergeRefs(...refs) {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/components.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/components.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39719,9 +39749,9 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 	}));
 }
 import_react.Component;
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/dom.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/dom.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39812,6 +39842,15 @@ function getFormEncType(encType) {
 	}
 	return encType;
 }
+function stripBasenameFromAction(action, basename) {
+	if (basename === "/") return action;
+	let path = parsePath(action);
+	let pathname = stripBasename(path.pathname || "", basename);
+	return pathname == null ? null : createPath({
+		...path,
+		pathname
+	});
+}
 function getFormSubmissionInfo(target, basename) {
 	let method;
 	let action;
@@ -39820,7 +39859,7 @@ function getFormSubmissionInfo(target, basename) {
 	let body;
 	if (isFormElement(target)) {
 		let attr = target.getAttribute("action");
-		action = attr ? stripBasename(attr, basename) : null;
+		action = attr ? stripBasenameFromAction(attr, basename) : null;
 		method = target.getAttribute("method") || "get";
 		encType = getFormEncType(target.getAttribute("enctype")) || defaultEncType;
 		formData = new FormData(target);
@@ -39828,7 +39867,7 @@ function getFormSubmissionInfo(target, basename) {
 		let form = target.form;
 		if (form == null) throw new Error(`Cannot submit a <button> or <input type="submit"> without a <form>`);
 		let attr = target.getAttribute("formaction") || form.getAttribute("action");
-		action = attr ? stripBasename(attr, basename) : null;
+		action = attr ? stripBasenameFromAction(attr, basename) : null;
 		method = target.getAttribute("formmethod") || form.getAttribute("method") || "get";
 		encType = getFormEncType(target.getAttribute("formenctype")) || getFormEncType(form.getAttribute("enctype")) || defaultEncType;
 		formData = new FormData(form, target);
@@ -39859,9 +39898,9 @@ function getFormSubmissionInfo(target, basename) {
 		body
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/lib.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/lib.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -40043,10 +40082,12 @@ var Link = import_react.forwardRef(function LinkWithRef({ onClick, discover = "r
 		if (!event.defaultPrevented) internalOnClick(event);
 	}
 	let isSpaLink = !(parsed.isExternal || reloadDocument);
+	let renderedHref = (isSpaLink ? maskedHref : void 0) || parsed.absoluteURL || href;
+	validateDocumentNavigationTarget(renderedHref);
 	let link = /* @__PURE__ */ import_react.createElement("a", {
 		...rest,
 		...prefetchHandlers,
-		href: (isSpaLink ? maskedHref : void 0) || parsed.absoluteURL || href,
+		href: renderedHref,
 		onClick: isSpaLink ? handleClick : onClick,
 		ref: mergeRefs(forwardedRef, prefetchRef),
 		target,
@@ -40291,7 +40332,9 @@ function ScrollRestoration({ getKey, storageKey, ...props }) {
 			if (typeof storedY === "number") window.scrollTo(0, storedY);
 		} catch (error) {
 			console.error(error);
-			sessionStorage.removeItem(storageKey);
+			try {
+				sessionStorage.removeItem(storageKey);
+			} catch {}
 		}
 	}).toString();
 	if (props.nonce == null && remixContext?.nonce) props.nonce = remixContext.nonce;
@@ -40601,7 +40644,9 @@ function useFormAction(action, { relative } = {}) {
 	}
 	if ((!action || action === ".") && match.route.index) path.search = path.search ? path.search.replace(/^\?/, "?index&") : "?index";
 	if (basename !== "/") path.pathname = path.pathname === "/" ? basename : joinPaths([basename, path.pathname]);
-	return createPath(path);
+	let formAction = createPath(path);
+	validateDocumentNavigationTarget(formAction);
+	return formAction;
 }
 var SCROLL_RESTORATION_STORAGE_KEY = "react-router-scroll-positions";
 var savedScrollPositions = {};
@@ -50246,9 +50291,9 @@ var LogLocationRefusal = (t0) => {
 	} else t7 = $[12];
 	return t7;
 };
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -62407,7 +62452,7 @@ var isRenderableImageDocument = (source, declaredMimeType) => {
 	const normalizedDeclared = normalizedImageMimeType(declaredMimeType);
 	return isRasterImageMimeType(normalizedSource) && normalizedSource === normalizedDeclared;
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
 function getMeasurementKey(item) {
 	return typeof item === "object" ? item.key : item;
 }
@@ -62439,7 +62484,7 @@ function createLazyMeasurementsView(cache, flat) {
 		return Reflect.get(target, prop, receiver);
 	} });
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/utils.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/utils.js
 function memo$9(getDeps, fn, opts) {
 	let deps = opts.initialDeps ?? [];
 	let result;
@@ -62472,19 +62517,22 @@ var debounce = (targetWindow, fn, ms) => {
 		targetWindow.clearTimeout(timeoutId);
 	} });
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
-function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite }) {
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
+function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite, ownWriteAt }) {
 	var _a;
 	if (isScrolling && pendingWrite === null && offset === scrollOffset) return "spurious";
 	if (pendingWrite !== null && Math.abs(offset - pendingWrite.target) < 1.5) return "readBack";
 	if (pendingWrite !== null && !pendingWrite.smooth && elementMax !== null && pendingWrite.target > elementMax + holdOffset + .5 && Math.abs(offset - (elementMax + holdOffset)) < 1.5) return "clampedReadBack";
 	if (pendingWrite !== null && !pendingWrite.smooth && ((_a = pendingWrite.lowMaxes) == null ? void 0 : _a.some((max) => Math.abs(offset - max) < 1.5))) return "clampedReadBack";
 	if (clampedMaxAtWrite !== null && Math.abs(offset - clampedMaxAtWrite) < 1.5) return "clampedEcho";
+	if (!isScrolling && ownWriteAt !== null && Math.abs(offset - ownWriteAt) < 1.5) return "restEcho";
 	return "external";
 }
 var isAnimating = (phase) => phase === "smooth" || phase === "smoothFinishing";
 function externalRetiresCommand({ kind, offset, command, target }) {
-	return kind !== "spurious" && kind !== "readBack" && kind !== "clampedReadBack" && (command == null ? void 0 : command.index) != null && command.phase !== "queued" && !isAnimating(command.phase) && !approxEqual(offset, command.lastTargetOffset) && !approxEqual(offset, target()) && kind !== "clampedEcho";
+	let fresh;
+	const freshTarget = () => fresh ?? (fresh = target());
+	return kind !== "spurious" && kind !== "readBack" && kind !== "clampedReadBack" && (command == null ? void 0 : command.index) != null && command.phase !== "queued" && !isAnimating(command.phase) && !approxEqual(offset, command.lastTargetOffset) && !approxEqual(offset, freshTarget()) && (kind !== "restEcho" || freshTarget() === command.lastTargetOffset) && kind !== "clampedEcho";
 }
 var FLING_WINDOW_MS = 40;
 function flingSpedUp(samples) {
@@ -62511,7 +62559,7 @@ function flingCaught(samples) {
 	const from = samples[j];
 	return Math.abs(last.offset - from.offset) / (last.t - from.t) >= .05;
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
 var _isIOSResult;
 var isIOSWebKit = () => {
 	if (_isIOSResult !== void 0) return _isIOSResult;
@@ -62615,7 +62663,7 @@ var IosGesture = class {
 		return this._touch;
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/index.js
 var getRect = (element) => {
 	const { clientWidth, clientHeight } = element;
 	return {
@@ -62763,17 +62811,23 @@ var Virtualizer = class {
 		this._singleLaneMeasurements = null;
 		this.itemSizeCache = /* @__PURE__ */ new Map();
 		this.itemSizeCacheVersion = 0;
+		this.builtMeasurementOptions = null;
+		this.builtItemSizeCacheVersion = -1;
+		this.pendingResizes = [];
 		this.laneAssignments = /* @__PURE__ */ new Map();
 		this.pendingMin = null;
 		this.prevLanes = void 0;
 		this.lanesChangedFlag = false;
 		this.lanesSettling = false;
+		this.initialMeasurementsCacheApplied = false;
 		this.pendingScrollAnchor = null;
 		this.scrollRect = null;
 		this.scrollOffset = null;
 		this.scrollDirection = null;
 		this._holdOffset = 0;
 		this._reportedOverscroll = false;
+		this._trailing = 0;
+		this._drawnListEnd = Infinity;
 		this._iosGesture = new IosGesture({
 			getWindow: () => this.targetWindow,
 			now: () => this.now(),
@@ -62799,6 +62853,7 @@ var Virtualizer = class {
 		});
 		this._lastElementOffset = null;
 		this.pendingWrite = null;
+		this._ownWriteAt = null;
 		this._clampedAdjustment = null;
 		this.elementsCache = /* @__PURE__ */ new Map();
 		this._resizeBatch = null;
@@ -62991,7 +63046,7 @@ var Virtualizer = class {
 				};
 				else {
 					this._holdOffset += anchorDelta;
-					this._followOffsetTarget(anchorDelta);
+					this._followAnchor(anchorDelta);
 				}
 			}
 		};
@@ -63033,8 +63088,10 @@ var Virtualizer = class {
 			this.scrollDirection = null;
 			this._holdOffset = 0;
 			this._reportedOverscroll = false;
+			this._trailing = 0;
 			this._clampedAdjustment = null;
 			this.pendingWrite = null;
+			this._ownWriteAt = null;
 			this.scrollElement = null;
 			this.targetWindow = null;
 		};
@@ -63065,6 +63122,7 @@ var Virtualizer = class {
 				this.unsubs.push(this.options.observeElementOffset(this, (offset, isScrolling) => {
 					var _a2, _b, _c, _d;
 					const elementMax = isScrolling ? this._elementMaxScrollOffset() : null;
+					this._readTrailing(elementMax);
 					const wasOverscrolled = this._reportedOverscroll;
 					this._reportedOverscroll = offset < 0 || elementMax !== null && offset > elementMax + 1;
 					const elementOffset = offset;
@@ -63081,6 +63139,8 @@ var Virtualizer = class {
 						target: () => this.getScrollStateTarget(this.scrollState)
 					})) this.scrollState = null;
 					this.pendingWrite = null;
+					if (kind === "readBack" || kind === "clampedReadBack" || kind === "clampedEcho") this._ownWriteAt = offset;
+					else if (kind !== "restEcho") this._ownWriteAt = null;
 					if (this._clampedAdjustment !== null && Math.abs(offset - this._clampedAdjustment.maxAtWrite) >= 1.5) this._clampedAdjustment = null;
 					const prevOffset = this.getScrollOffset();
 					const prevDirection = this.scrollDirection;
@@ -63111,6 +63171,8 @@ var Virtualizer = class {
 				}));
 				if ("addEventListener" in this.scrollElement) this.unsubs.push(this._iosGesture.listen(this.scrollElement));
 				this._scrollToOffset(this.getScrollOffset());
+				this._readTrailing(this._elementMaxScrollOffset());
+				this.maybeNotify();
 			}
 			this._noteClampMax();
 			const anchor = this.pendingScrollAnchor;
@@ -63119,11 +63181,11 @@ var Virtualizer = class {
 				if (anchor.kind === "anchor") {
 					if (!this._canWriteScroll()) {
 						this._holdOffset += anchor.delta;
-						this._followOffsetTarget(anchor.delta);
+						this._followAnchor(anchor.delta);
 						this.notify(false);
-					} else if (isSmoothScroll(this.scrollState) && !approxEqual(this.getScrollOffset() - anchor.delta, this.scrollState.lastTargetOffset));
+					} else if (isSmoothScroll(this.scrollState) && !this._landedBeforeAnchor(this.scrollState, anchor.delta));
 					else {
-						this._followOffsetTarget(anchor.delta);
+						this._followAnchor(anchor.delta);
 						this._scrollToOffset(this.getScrollOffset());
 					}
 				} else this.scrollToEnd({ behavior: anchor.behavior });
@@ -63140,7 +63202,8 @@ var Virtualizer = class {
 				holdOffset: this._holdOffset,
 				scrollOffset: this.scrollOffset,
 				pendingWrite: this.pendingWrite,
-				clampedMaxAtWrite: ((_a = this._clampedAdjustment) == null ? void 0 : _a.maxAtWrite) ?? null
+				clampedMaxAtWrite: ((_a = this._clampedAdjustment) == null ? void 0 : _a.maxAtWrite) ?? null,
+				ownWriteAt: this._ownWriteAt
 			});
 		};
 		this._retryClampedAdjustment = () => {
@@ -63231,14 +63294,19 @@ var Virtualizer = class {
 			};
 		}, { key: false });
 		this.isIndexInRange = (index) => index >= 0 && index < this.options.count;
-		this.getMeasurements = memo$9(() => [this.getMeasurementOptions(), this.itemSizeCacheVersion], ({ count, paddingStart, scrollMargin, getItemKey, enabled, lanes, laneAssignmentMode, gap }, _itemSizeCacheVersion) => {
+		this.getMeasurements = memo$9(() => [this.getMeasurementOptions(), this.itemSizeCacheVersion], (measurementOptions, itemSizeCacheVersion) => {
 			var _a;
+			const { count, paddingStart, scrollMargin, getItemKey, enabled, lanes, laneAssignmentMode, gap } = measurementOptions;
+			this.builtMeasurementOptions = measurementOptions;
+			this.builtItemSizeCacheVersion = itemSizeCacheVersion;
+			this.pendingResizes = [];
 			const itemSizeCache = this.itemSizeCache;
 			if (!enabled) {
 				this.measurementsCache = [];
 				this._singleLaneMeasurements = null;
 				this.itemSizeCache.clear();
 				this.laneAssignments.clear();
+				this.initialMeasurementsCacheApplied = false;
 				return [];
 			}
 			if (this.laneAssignments.size > count) {
@@ -63253,7 +63321,8 @@ var Virtualizer = class {
 				this.laneAssignments.clear();
 				this.pendingMin = null;
 			}
-			if (this.measurementsCache.length === 0 && !this.lanesSettling) {
+			if (!this.initialMeasurementsCacheApplied && this.measurementsCache.length === 0 && !this.lanesSettling) {
+				this.initialMeasurementsCacheApplied = true;
 				this.measurementsCache = this.options.initialMeasurementsCache;
 				this.measurementsCache.forEach((item) => {
 					this.itemSizeCache.set(item.key, item.size);
@@ -63363,13 +63432,14 @@ var Virtualizer = class {
 			this.getSize(),
 			this.getScrollOffset(),
 			this.options.lanes,
-			this._getLayoutTotalSize() + this.options.scrollMargin
-		], (measurements, outerSize, scrollOffset, lanes, listEnd) => {
+			this._getLayoutTotalSize() + this.options.scrollMargin,
+			this._trailing
+		], (measurements, outerSize, scrollOffset, lanes, listEnd, trailing) => {
 			if (measurements.length === 0 || outerSize === 0) {
 				this.range = null;
 				return null;
 			}
-			const maxScrollOffset = Math.max(listEnd - outerSize, 0);
+			const maxScrollOffset = Math.max(listEnd + trailing - outerSize, 0);
 			this.range = calculateRangeImpl(measurements, outerSize, Math.min(scrollOffset, maxScrollOffset), lanes, lanes === 1 && this._singleLaneMeasurements !== null ? this._singleLaneMeasurements.flat : null);
 			return this.range;
 		}, {
@@ -63451,17 +63521,23 @@ var Virtualizer = class {
 			}
 			if (node.isConnected && (!this.isScrolling || this.scrollState) && this.shouldMeasureDuringScroll(index)) this.resizeItem(index, this.options.measureElement(node, void 0, this));
 		};
+		this.canShiftFromPendingResizes = () => this.options.lanes === 1 && this._singleLaneMeasurements !== null && this.shouldAdjustScrollPositionOnItemSizeChange === void 0 && !this.lanesChangedFlag && !this.lanesSettling && this.getMeasurementOptions() === this.builtMeasurementOptions && this.itemSizeCacheVersion === this.builtItemSizeCacheVersion + this.pendingResizes.length;
 		this.resizeItem = (index, size) => {
 			var _a, _b, _c;
 			if (!this.isIndexInRange(index)) return;
-			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) this.getMeasurements();
+			let startShift = 0;
+			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) {
+				if (this.canShiftFromPendingResizes()) {
+					for (const resize of this.pendingResizes) if (resize.index < index) startShift += resize.delta;
+				} else this.getMeasurements();
+			}
 			let cachedSize;
 			let itemStart;
 			let key;
 			const flat = (_b = this._singleLaneMeasurements) == null ? void 0 : _b.flat;
 			if (this.options.lanes === 1 && flat != null) {
 				key = this.options.getItemKey(index);
-				itemStart = flat[index * 2];
+				itemStart = flat[index * 2] + startShift;
 				cachedSize = flat[index * 2 + 1];
 			} else {
 				const item = this.measurementsCache[index];
@@ -63488,6 +63564,10 @@ var Virtualizer = class {
 				if (this.pendingMin === null || index < this.pendingMin) this.pendingMin = index;
 				this.itemSizeCache.set(key, size);
 				this.itemSizeCacheVersion++;
+				this.pendingResizes.push({
+					index,
+					delta
+				});
 				let adjustedSync = false;
 				if (!this._awaitingCommandReadBack()) {
 					if (wasAtEnd) adjustedSync = this.applyScrollAdjustment(this._getLayoutTotalSize() - prevTotalSize);
@@ -63502,6 +63582,9 @@ var Virtualizer = class {
 				this._noteClampMax();
 				this._flushHoldIfReady(true);
 				this._retryClampedAdjustment();
+			} else if (this.options.lanes > 1 && !this.options.useCachedMeasurements && !this.laneAssignments.has(index)) {
+				const item = this.getMeasurements()[index];
+				if (item) this.laneAssignments.set(index, item.lane);
 			}
 		};
 		this.getVirtualItems = memo$9(() => [
@@ -63547,6 +63630,11 @@ var Virtualizer = class {
 			let offset = elementOffset + this._holdOffset;
 			if (((_a = this.pendingScrollAnchor) == null ? void 0 : _a.kind) === "anchor") offset += this.pendingScrollAnchor.delta;
 			return offset;
+		};
+		this._readTrailing = (elementMax) => {
+			if (elementMax === null) return;
+			const trailing = elementMax + this.getSize() - this._drawnListEnd;
+			this._trailing = trailing > 0 ? trailing : 0;
 		};
 		this._elementMaxScrollOffset = () => {
 			const el = this.scrollElement;
@@ -63683,12 +63771,16 @@ var Virtualizer = class {
 			}
 			this.scrollState = null;
 		};
-		this.getTotalSize = () => Math.max(this._getLayoutTotalSize() - this._holdOffset, 0);
+		this.getTotalSize = () => {
+			const total = Math.max(this._getLayoutTotalSize() - this._holdOffset, 0);
+			this._drawnListEnd = total + this.options.scrollMargin;
+			return total;
+		};
 		this._getLayoutTotalSize = () => {
 			var _a, _b;
 			const measurements = this.getMeasurements();
 			let end;
-			if (measurements.length === 0) end = this.options.paddingStart;
+			if (measurements.length === 0) end = this.options.scrollMargin + this.options.paddingStart;
 			else if (this.options.lanes === 1) {
 				const lastIdx = measurements.length - 1;
 				const flat = (_a = this._singleLaneMeasurements) == null ? void 0 : _a.flat;
@@ -63739,6 +63831,12 @@ var Virtualizer = class {
 		};
 		this._followOffsetTarget = (delta) => {
 			if (this.scrollState !== null && this.scrollState.index == null) this.scrollState.lastTargetOffset += delta;
+		};
+		this._landedBeforeAnchor = (state, delta) => state.phase !== "queued" && (state.stableFrames > 0 || approxEqual(this.getScrollOffset() - delta, state.lastTargetOffset));
+		this._followAnchor = (delta) => {
+			this._followOffsetTarget(delta);
+			const state = this.scrollState;
+			if ((state == null ? void 0 : state.index) != null && !state.toEnd && this._landedBeforeAnchor(state, delta)) this.scrollState = null;
 		};
 		this.measure = () => {
 			this.pendingMin = null;
@@ -63934,10 +64032,11 @@ function calculateRangeImpl(measurements, outerSize, scrollOffset, lanes, flat) 
 		endIndex
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.26_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.28_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
 var useIsomorphicLayoutEffect$1 = typeof document !== "undefined" ? import_react.useLayoutEffect : import_react.useEffect;
 function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, directDomUpdatesMode = "transform", ...options }) {
-	const rerender = import_react.useReducer((x) => x + 1, 0)[1];
+	const [, dispatch] = import_react.useReducer((x) => x + 1, 0);
+	const rerender = import_react.useRef(dispatch).current;
 	const directRef = import_react.useRef({
 		enabled: directDomUpdates,
 		mode: directDomUpdatesMode,
@@ -131390,7 +131489,7 @@ var TranscriptFilterPopover = (t0) => {
 * Renders the Transcript Virtual List, with optional timeline swimlanes
 * when the sample provides timeline data.
 */ var TranscriptPanel = /*#__PURE__*/ (0, import_react.memo)((props) => {
-	const $ = (0, import_compiler_runtime.c)(113);
+	const $ = (0, import_compiler_runtime.c)(109);
 	const { id, scrollRef, onHeaderResetAnchor, onHeaderSetHidden, chromeNavOwnsRef, events, running, backfilling, scrollToTopOnFinish, initialEventId, initialMessageId, followRequested, offsetTop, timelines: serverTimelines, eventNodeContext, rightRail, defaultExcludeEvents: defaultExcludeEventsProp, selection } = props;
 	const storedEventTypes = useStore(_temp$31);
 	let t0;
@@ -131590,157 +131689,142 @@ var TranscriptFilterPopover = (t0) => {
 	const outlineCollapsed = outlineCollapsedRaw ?? false;
 	const selectedOutlineId = useStore(_temp13$3);
 	const setSelectedOutlineId = useStore(_temp14$3);
-	let t19;
-	let t20;
-	if ($[48] !== initialEventId || $[49] !== setSelectedOutlineId) {
-		t19 = () => {
-			if (initialEventId) setSelectedOutlineId(initialEventId);
-		};
-		t20 = [initialEventId, setSelectedOutlineId];
-		$[48] = initialEventId;
-		$[49] = setSelectedOutlineId;
-		$[50] = t19;
-		$[51] = t20;
-	} else {
-		t19 = $[50];
-		t20 = $[51];
-	}
-	(0, import_react.useEffect)(t19, t20);
+	useMirrorToStore(initialEventId || void 0, setSelectedOutlineId);
 	const builder = useSampleUrlBuilder();
 	const { logPath: urlLogPath, id: urlSampleId, epoch: urlEpoch } = useLogOrSampleRouteParams();
 	const logFile = useCurrentLogFile();
 	const logDir = useLogDir();
-	let t21;
-	if ($[52] !== builder || $[53] !== logDir || $[54] !== logFile || $[55] !== urlEpoch || $[56] !== urlLogPath || $[57] !== urlSampleId) {
-		t21 = (eventId) => {
+	let t19;
+	if ($[48] !== builder || $[49] !== logDir || $[50] !== logFile || $[51] !== urlEpoch || $[52] !== urlLogPath || $[53] !== urlSampleId) {
+		t19 = (eventId) => {
 			let targetLogPath = urlLogPath;
 			if (!targetLogPath && logFile) targetLogPath = makeLogsPath(logFile, logDir);
 			if (!targetLogPath) return;
 			return sampleEventUrl(builder, eventId, targetLogPath, urlSampleId, urlEpoch);
 		};
-		$[52] = builder;
-		$[53] = logDir;
-		$[54] = logFile;
-		$[55] = urlEpoch;
-		$[56] = urlLogPath;
-		$[57] = urlSampleId;
-		$[58] = t21;
-	} else t21 = $[58];
-	const getEventUrl = t21;
-	let t22;
-	if ($[59] !== getEventUrl) {
-		t22 = (eventId_0) => toFullUrlMaybe(getEventUrl(eventId_0));
-		$[59] = getEventUrl;
-		$[60] = t22;
-	} else t22 = $[60];
-	const getFullEventUrl = t22;
+		$[48] = builder;
+		$[49] = logDir;
+		$[50] = logFile;
+		$[51] = urlEpoch;
+		$[52] = urlLogPath;
+		$[53] = urlSampleId;
+		$[54] = t19;
+	} else t19 = $[54];
+	const getEventUrl = t19;
+	let t20;
+	if ($[55] !== getEventUrl) {
+		t20 = (eventId_0) => toFullUrlMaybe(getEventUrl(eventId_0));
+		$[55] = getEventUrl;
+		$[56] = t20;
+	} else t20 = $[56];
+	const getFullEventUrl = t20;
 	const getEventFocusUrl = useSampleEventFocusUrlBuilder();
 	const onNavigatedToEvent = useReflectEventNavigationInUrl(setSearchParams);
 	const renderLink = _temp15$2;
 	const navigate = useNavigate();
 	const onOpenEventFocus = useOpenEventFocus();
-	let t23;
-	if ($[61] !== getEventUrl || $[62] !== navigate || $[63] !== setTimelineSelected) {
-		t23 = (eventId_1, selectedKey) => {
+	let t21;
+	if ($[57] !== getEventUrl || $[58] !== navigate || $[59] !== setTimelineSelected) {
+		t21 = (eventId_1, selectedKey) => {
 			const url_0 = getEventUrl(eventId_1);
 			if (!url_0) return;
 			if (selectedKey) setTimelineSelected(selectedKey);
 			navigate(url_0, { replace: true });
 		};
-		$[61] = getEventUrl;
-		$[62] = navigate;
-		$[63] = setTimelineSelected;
-		$[64] = t23;
-	} else t23 = $[64];
-	const onMarkerNavigate = t23;
+		$[57] = getEventUrl;
+		$[58] = navigate;
+		$[59] = setTimelineSelected;
+		$[60] = t21;
+	} else t21 = $[60];
+	const onMarkerNavigate = t21;
 	const eventsListRef = (0, import_react.useRef)(null);
-	let t24;
-	if ($[65] === Symbol.for("react.memo_cache_sentinel")) {
-		t24 = (eventId_2) => {
+	let t22;
+	if ($[61] === Symbol.for("react.memo_cache_sentinel")) {
+		t22 = (eventId_2) => {
 			eventsListRef.current?.scrollToEvent(eventId_2);
 		};
-		$[65] = t24;
-	} else t24 = $[65];
-	const onOutlineNavigate = t24;
-	let t25;
-	if ($[66] !== activeTimeline || $[67] !== onMarkerNavigate || $[68] !== serverTimelines || $[69] !== timelineSelection) {
-		t25 = {
+		$[61] = t22;
+	} else t22 = $[61];
+	const onOutlineNavigate = t22;
+	let t23;
+	if ($[62] !== activeTimeline || $[63] !== onMarkerNavigate || $[64] !== serverTimelines || $[65] !== timelineSelection) {
+		t23 = {
 			selection: timelineSelection,
 			active: activeTimeline,
 			serverTimelines,
 			showSwimlanes: "auto",
 			onMarkerNavigate
 		};
-		$[66] = activeTimeline;
-		$[67] = onMarkerNavigate;
-		$[68] = serverTimelines;
-		$[69] = timelineSelection;
-		$[70] = t25;
-	} else t25 = $[70];
-	let t26;
-	if ($[71] !== headroomHidden || $[72] !== onHeadroomResetAnchor || $[73] !== onHeadroomSetHidden) {
-		t26 = {
+		$[62] = activeTimeline;
+		$[63] = onMarkerNavigate;
+		$[64] = serverTimelines;
+		$[65] = timelineSelection;
+		$[66] = t23;
+	} else t23 = $[66];
+	let t24;
+	if ($[67] !== headroomHidden || $[68] !== onHeadroomResetAnchor || $[69] !== onHeadroomSetHidden) {
+		t24 = {
 			hidden: headroomHidden,
 			onSetHidden: onHeadroomSetHidden,
 			onResetAnchor: onHeadroomResetAnchor
 		};
-		$[71] = headroomHidden;
-		$[72] = onHeadroomResetAnchor;
-		$[73] = onHeadroomSetHidden;
-		$[74] = t26;
-	} else t26 = $[74];
-	let t27;
-	if ($[75] !== followRequested || $[76] !== initialEventId || $[77] !== initialMessageId) {
-		t27 = {
+		$[67] = headroomHidden;
+		$[68] = onHeadroomResetAnchor;
+		$[69] = onHeadroomSetHidden;
+		$[70] = t24;
+	} else t24 = $[70];
+	let t25;
+	if ($[71] !== followRequested || $[72] !== initialEventId || $[73] !== initialMessageId) {
+		t25 = {
 			eventId: initialEventId,
 			messageId: initialMessageId,
 			follow: followRequested
 		};
-		$[75] = followRequested;
-		$[76] = initialEventId;
-		$[77] = initialMessageId;
-		$[78] = t27;
-	} else t27 = $[78];
+		$[71] = followRequested;
+		$[72] = initialEventId;
+		$[73] = initialMessageId;
+		$[74] = t25;
+	} else t25 = $[74];
+	let t26;
+	if ($[75] === Symbol.for("react.memo_cache_sentinel")) {
+		t26 = isHostedEnvironment();
+		$[75] = t26;
+	} else t26 = $[75];
+	const t27 = outlineCollapsed ? "Show transcript outline" : "Hide transcript outline";
 	let t28;
-	if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
-		t28 = isHostedEnvironment();
-		$[79] = t28;
-	} else t28 = $[79];
-	const t29 = outlineCollapsed ? "Show transcript outline" : "Hide transcript outline";
-	let t30;
-	if ($[80] !== outlineCollapsed || $[81] !== selectedOutlineId || $[82] !== setOutlineCollapsed || $[83] !== setSelectedOutlineId || $[84] !== t29) {
-		t30 = {
+	if ($[76] !== outlineCollapsed || $[77] !== selectedOutlineId || $[78] !== setOutlineCollapsed || $[79] !== setSelectedOutlineId || $[80] !== t27) {
+		t28 = {
 			collapsed: outlineCollapsed,
 			onCollapsedChange: setOutlineCollapsed,
-			toggleTitle: t29,
+			toggleTitle: t27,
 			renderLink,
 			onNavigateToEvent: onOutlineNavigate,
 			selectedId: selectedOutlineId,
 			setSelectedId: setSelectedOutlineId,
 			scrollRef: outlineScrollRef
 		};
-		$[80] = outlineCollapsed;
-		$[81] = selectedOutlineId;
-		$[82] = setOutlineCollapsed;
-		$[83] = setSelectedOutlineId;
-		$[84] = t29;
-		$[85] = t30;
-	} else t30 = $[85];
-	const t31 = backfilling && isDefaultFilter ? "Loading events" : running && isDefaultFilter ? "Sample is starting" : filteredEventTypes.length > 0 ? "The currently applied filter hides all events." : void 0;
-	const t32 = (running || backfilling) && isDefaultFilter;
-	let t33;
-	if ($[86] !== t31 || $[87] !== t32) {
-		t33 = {
-			text: t31,
-			busy: t32
+		$[76] = outlineCollapsed;
+		$[77] = selectedOutlineId;
+		$[78] = setOutlineCollapsed;
+		$[79] = setSelectedOutlineId;
+		$[80] = t27;
+		$[81] = t28;
+	} else t28 = $[81];
+	const t29 = backfilling && isDefaultFilter ? "Loading events" : running && isDefaultFilter ? "Sample is starting" : filteredEventTypes.length > 0 ? "The currently applied filter hides all events." : void 0;
+	const t30 = (running || backfilling) && isDefaultFilter;
+	let t31;
+	if ($[82] !== t29 || $[83] !== t30) {
+		t31 = {
+			text: t29,
+			busy: t30
 		};
-		$[86] = t31;
-		$[87] = t32;
-		$[88] = t33;
-	} else t33 = $[88];
-	let t34;
-	if ($[89] !== backfilling || $[90] !== bulkCollapse || $[91] !== collapseState || $[92] !== eventNodeContext || $[93] !== events || $[94] !== filteredEventTypes || $[95] !== getEventFocusUrl || $[96] !== getFullEventUrl || $[97] !== id || $[98] !== offsetTop || $[99] !== onNavigatedToEvent || $[100] !== onOpenEventFocus || $[101] !== rightRail || $[102] !== running || $[103] !== scrollRef || $[104] !== scrollToTopOnFinish || $[105] !== selection || $[106] !== showFind || $[107] !== t25 || $[108] !== t26 || $[109] !== t27 || $[110] !== t30 || $[111] !== t33) {
-		t34 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
+		$[82] = t29;
+		$[83] = t30;
+		$[84] = t31;
+	} else t31 = $[84];
+	let t32;
+	if ($[85] !== backfilling || $[86] !== bulkCollapse || $[87] !== collapseState || $[88] !== eventNodeContext || $[89] !== events || $[90] !== filteredEventTypes || $[91] !== getEventFocusUrl || $[92] !== getFullEventUrl || $[93] !== id || $[94] !== offsetTop || $[95] !== onNavigatedToEvent || $[96] !== onOpenEventFocus || $[97] !== rightRail || $[98] !== running || $[99] !== scrollRef || $[100] !== scrollToTopOnFinish || $[101] !== selection || $[102] !== showFind || $[103] !== t23 || $[104] !== t24 || $[105] !== t25 || $[106] !== t28 || $[107] !== t31) {
+		t32 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
 			events,
 			hiddenEventTypes: filteredEventTypes,
 			running,
@@ -131748,51 +131832,51 @@ var TranscriptFilterPopover = (t0) => {
 			scrollToTopOnFinish,
 			scrollRef,
 			offsetTop,
-			timeline: t25,
-			headroom: t26,
+			timeline: t23,
+			headroom: t24,
 			eventNodeContext,
 			listId: id,
-			deepLink: t27,
+			deepLink: t25,
 			getEventUrl: getFullEventUrl,
 			getEventFocusUrl,
 			onOpenEventFocus,
 			onNavigatedToEvent,
 			keyboardNavDisabled: showFind,
 			selection,
-			linkingEnabled: t28,
+			linkingEnabled: t26,
 			bulkCollapse,
 			collapseState,
 			eventsListRef,
 			rightRail,
-			outline: t30,
-			empty: t33
+			outline: t28,
+			empty: t31
 		});
-		$[89] = backfilling;
-		$[90] = bulkCollapse;
-		$[91] = collapseState;
-		$[92] = eventNodeContext;
-		$[93] = events;
-		$[94] = filteredEventTypes;
-		$[95] = getEventFocusUrl;
-		$[96] = getFullEventUrl;
-		$[97] = id;
-		$[98] = offsetTop;
-		$[99] = onNavigatedToEvent;
-		$[100] = onOpenEventFocus;
-		$[101] = rightRail;
-		$[102] = running;
-		$[103] = scrollRef;
-		$[104] = scrollToTopOnFinish;
-		$[105] = selection;
-		$[106] = showFind;
-		$[107] = t25;
-		$[108] = t26;
-		$[109] = t27;
-		$[110] = t30;
-		$[111] = t33;
-		$[112] = t34;
-	} else t34 = $[112];
-	return t34;
+		$[85] = backfilling;
+		$[86] = bulkCollapse;
+		$[87] = collapseState;
+		$[88] = eventNodeContext;
+		$[89] = events;
+		$[90] = filteredEventTypes;
+		$[91] = getEventFocusUrl;
+		$[92] = getFullEventUrl;
+		$[93] = id;
+		$[94] = offsetTop;
+		$[95] = onNavigatedToEvent;
+		$[96] = onOpenEventFocus;
+		$[97] = rightRail;
+		$[98] = running;
+		$[99] = scrollRef;
+		$[100] = scrollToTopOnFinish;
+		$[101] = selection;
+		$[102] = showFind;
+		$[103] = t23;
+		$[104] = t24;
+		$[105] = t25;
+		$[106] = t28;
+		$[107] = t31;
+		$[108] = t32;
+	} else t32 = $[108];
+	return t32;
 });
 TranscriptPanel.displayName = "TranscriptPanel";
 function _temp$31(state) {
