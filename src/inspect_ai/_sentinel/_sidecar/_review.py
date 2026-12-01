@@ -24,6 +24,7 @@ import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
@@ -33,14 +34,15 @@ from pydantic import BaseModel, TypeAdapter
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.http import status_code_of
-from inspect_ai.approval._approval import ApprovalDecision
+from inspect_ai.approval._approval import Approval, ApprovalDecision
+from inspect_ai.approval._approver import Approver
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
 )
-from inspect_ai.tool._tool_call import ToolCall, ToolCallView
+from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.util._limit import LimitExceededError
 
@@ -884,6 +886,57 @@ class _RequestShown(BaseModel):
 _REQUEST = TypeAdapter(_RequestShown)
 
 
+def _expiry_notice(offered: list[ApprovalDecision], closes: object) -> str | None:
+    # What a person is told about a question that expires: when, and the
+    # answer the sidecar gives then. None if the question has no expiry, or
+    # one Inspect can't read: the question is still shown, since an error
+    # here would answer it with caution and ask nobody.
+    if not isinstance(closes, (int, float)) or isinstance(closes, bool):
+        return None
+    try:
+        expires = datetime.fromtimestamp(closes, timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    answer = "reject" if "reject" in offered else "terminate"
+    return (
+        f"This question expires at {expires:%Y-%m-%d %H:%M:%S} UTC. "
+        f"If nobody answers by then, the answer is '{answer}'."
+    )
+
+
+def _view_with_notice(view: ToolCallView, notice: str) -> ToolCallView:
+    # The notice goes above the call's context, in bold where the context is
+    # markdown or there is none. A plain text context stays plain text: the
+    # surfaces fill in the call's arguments after this, so it can't be put in
+    # a code block here.
+    context = view.context
+    if context is None:
+        context = ToolCallContent(format="markdown", content=f"**{notice}**")
+    elif context.format == "markdown":
+        context = context.model_copy(
+            update={"content": f"**{notice}**\n\n{context.content}"}
+        )
+    else:
+        context = context.model_copy(
+            update={"content": f"{notice}\n\n{context.content}"}
+        )
+    return view.model_copy(update={"context": context})
+
+
+def _question_approver(offered: list[ApprovalDecision], closes: object) -> Approver:
+    approve = human_approver(choices=offered)
+    notice = _expiry_notice(offered, closes)
+    if notice is None:
+        return approve
+
+    async def approve_with_notice(
+        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
+    ) -> Approval:
+        return await approve(message, call, _view_with_notice(view, notice), history)
+
+    return approve_with_notice
+
+
 async def _show_question(
     question: dict[str, Any],
     offered: list[ApprovalDecision],
@@ -896,7 +949,7 @@ async def _show_question(
         for escalation in question.get("escalations") or []
         if isinstance(escalation, dict)
     ]
-    approve = human_approver(choices=offered)
+    approve = _question_approver(offered, question.get("closes"))
     if question.get("stage") == _REQUEST_STAGE:
         request = _REQUEST.validate_python(question.get("request"))
         approval = await ask_about_request(
