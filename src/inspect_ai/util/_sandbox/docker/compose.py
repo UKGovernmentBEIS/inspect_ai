@@ -378,7 +378,9 @@ async def compose_ls() -> list[Project]:
     result = await subprocess(["docker", "compose", "ls", "--all", "--format", "json"])
     if result.success:
         projects: list[dict[str, Any]] = json.loads(result.stdout)
-        projects = list(filter(lambda p: is_inspect_project(p["Name"]), projects))
+        projects = [
+            p for p in projects if is_inspect_project(p["Name"], p.get("ConfigFiles"))
+        ]
         return [Project(**project) for project in projects]
     else:
         raise RuntimeError(result.stderr)

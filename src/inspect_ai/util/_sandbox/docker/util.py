@@ -1,17 +1,23 @@
+import os
 import re
 import secrets
 from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
+from typing import Any
 
 import yaml
+
+from inspect_ai._util.error import PrerequisiteError
 
 from ..compose import ComposeConfig, is_dockerfile
 from ..environment import SandboxEnvironmentConfigType
 from .config import (
     COMPOSE_DOCKERFILE_YAML,
     auto_compose_file,
+    docker_sandbox_settings,
     ensure_auto_compose_file,
+    find_compose_file,
     resolve_compose_file,
 )
 from .mounts import validate_generated_host_paths
@@ -105,8 +111,18 @@ class ComposeProject:
             return self.name == other.name
 
 
-def task_project_name(task: str) -> str:
-    """Name a Compose project with 80 random bits to avoid sandbox collisions."""
+def task_project_name(task: str, prefix: str | None = None) -> str:
+    """Name a Compose project with 80 random bits to avoid sandbox collisions.
+
+    Args:
+        task: Task name, included in the default name.
+        prefix: Validated project prefix (see ``compose_project_prefix``). When
+            set, the name is ``<prefix>-i<id>`` and omits "inspect" and the task.
+    """
+    suffix = "".join(secrets.choice(_PROJECT_ID_ALPHABET) for _ in range(16))
+    if prefix is not None:
+        return f"{prefix}-i{suffix}"
+
     # ensure that task conforms to docker project name constraints
     task = task.lower()
     task = re.sub(r"[^a-z\d\-_]", "-", task)
@@ -114,13 +130,84 @@ def task_project_name(task: str) -> str:
     if len(task) == 0:
         task = "task"
 
-    suffix = "".join(secrets.choice(_PROJECT_ID_ALPHABET) for _ in range(16))
     # _- breaks docker project name constraints so we strip trailing underscores.
     return f"inspect-{task[:12].rstrip('_')}-i{suffix}"
 
 
+# No longer than the default "inspect-<task>" part, so names stay as short.
+PROJECT_PREFIX_MAX_LENGTH = 20
+_PROJECT_PREFIX_PATTERN = r"[a-z\d](?:[a-z\d_-]*[a-z\d])?"
+
+
+def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str | None:
+    """Read ``x-inspect_docker_sandbox.project_prefix`` from a sandbox config.
+
+    The prefix is read from the Compose file as written (or from a
+    ``ComposeConfig``'s extensions), before Compose interpolation, so it must
+    be a literal. A Dockerfile, or a config with no Compose file, has no prefix.
+
+    Raises:
+        PrerequisiteError: The prefix is not a valid Compose project name part.
+    """
+    if isinstance(config, ComposeConfig):
+        data: Any = config.extensions
+    else:
+        if config is None:
+            config = find_compose_file()
+        if not isinstance(config, str) or is_dockerfile(Path(config).name):
+            return None
+        data = _read_compose_yaml(config)
+
+    if not isinstance(data, dict):
+        return None
+    prefix = docker_sandbox_settings(data).get("project_prefix")
+    if prefix is None:
+        return None
+    if (
+        not isinstance(prefix, str)
+        or len(prefix) > PROJECT_PREFIX_MAX_LENGTH
+        or re.fullmatch(_PROJECT_PREFIX_PATTERN, prefix) is None
+    ):
+        raise PrerequisiteError(
+            f"Invalid x-inspect_docker_sandbox.project_prefix {prefix!r}: it must "
+            f"be a literal string of 1 to {PROJECT_PREFIX_MAX_LENGTH} lowercase "
+            "letters, digits, dashes and underscores that starts and ends with "
+            "a letter or digit, without environment or sample metadata "
+            "interpolation."
+        )
+    return prefix
+
+
+def _read_compose_yaml(file: str) -> Any:
+    if not os.path.isfile(file):
+        return None
+    with open(file, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
 inspect_project_pattern = r"^inspect-[a-z\d\-_]*-i[a-z\d]{6,}$"
+_prefixed_project_suffix = r"-i[a-z\d]{16}"
 
 
-def is_inspect_project(name: str) -> bool:
-    return re.match(inspect_project_pattern, name) is not None
+def is_inspect_project(name: str, config_files: str | None = None) -> bool:
+    """Whether a Compose project was created by Inspect.
+
+    A project named with a ``project_prefix`` is recognized only from its own
+    Compose file (``config_files``, comma separated as ``docker compose ls``
+    reports them), which must declare the prefix the name starts with. Without
+    a readable Compose file such a project is not recognized.
+    """
+    if re.match(inspect_project_pattern, name) is not None:
+        return True
+    if not config_files or re.search(_prefixed_project_suffix + "$", name) is None:
+        return False
+    for file in config_files.split(","):
+        try:
+            prefix = compose_project_prefix(file)
+        except Exception:
+            continue
+        if prefix is not None and re.fullmatch(
+            re.escape(prefix) + _prefixed_project_suffix, name
+        ):
+            return True
+    return False

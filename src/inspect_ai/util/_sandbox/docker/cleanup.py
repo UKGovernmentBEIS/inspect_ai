@@ -18,7 +18,7 @@ from inspect_ai.util._anyio import safe_current_task_id
 from ..lifecycle import sandbox_lifecycle_state
 from .compose import compose_down, compose_ls, compose_ps
 from .config import auto_compose_dir, is_auto_compose_file, safe_cleanup_auto_compose
-from .util import TRACE_DOCKER, ComposeProject, is_inspect_project
+from .util import TRACE_DOCKER, ComposeProject
 
 logger = getLogger(__name__)
 
@@ -299,11 +299,11 @@ async def cleanup_projects(
 
 
 async def cli_cleanup(project_name: str | None) -> None:
-    # enumerate all inspect projects
+    # enumerate all inspect projects (including those with a project_prefix)
     projects = await compose_ls()
 
     # get set of running project names for orphan cleanup
-    running_names = {p.Name for p in projects if is_inspect_project(p.Name)}
+    running_names = {p.Name for p in projects}
 
     # filter by project name
     if project_name:

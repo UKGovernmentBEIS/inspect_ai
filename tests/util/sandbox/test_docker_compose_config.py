@@ -37,6 +37,7 @@ from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.mounts import validate_compose_mounts
 from inspect_ai.util._sandbox.docker.util import (
     ComposeProject,
+    compose_project_prefix,
     is_inspect_project,
     task_project_name,
 )
@@ -66,6 +67,114 @@ def test_project_name_changes_for_the_same_task() -> None:
 )
 def test_project_recognition_accepts_legacy_names(name: str) -> None:
     assert is_inspect_project(name)
+
+
+def test_project_name_with_prefix_omits_inspect_and_task() -> None:
+    name = task_project_name("my_secret_task", "ws")
+    assert re.fullmatch(r"ws-i[0-9abcdefghjkmnpqrstvwxyz]{16}", name)
+    assert task_project_name("my_secret_task", "ws") != name
+
+
+def _prefixed_compose(prefix: Any) -> dict[str, Any]:
+    return {
+        "x-inspect_docker_sandbox": {"project_prefix": prefix},
+        "services": {"default": {"image": "python:3.12-bookworm"}},
+    }
+
+
+def test_project_prefix_from_compose_file(tmp_path: Path) -> None:
+    compose_file = tmp_path / "compose.yaml"
+    compose_file.write_text(yaml.safe_dump(_prefixed_compose("ws")))
+    assert compose_project_prefix(compose_file.as_posix()) == "ws"
+
+
+def test_project_prefix_from_compose_config() -> None:
+    config = ComposeConfig.model_validate(_prefixed_compose("web_2-x"))
+    assert compose_project_prefix(config) == "web_2-x"
+
+
+def test_project_prefix_from_working_directory_compose_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "compose.yaml").write_text(yaml.safe_dump(_prefixed_compose("ws")))
+    monkeypatch.chdir(tmp_path)
+    assert compose_project_prefix(None) == "ws"
+
+
+def test_project_prefix_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    compose_file = tmp_path / "compose.yaml"
+    compose_file.write_text(
+        yaml.safe_dump({"services": {"default": {"image": "python:3.12-bookworm"}}})
+    )
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text("FROM scratch\n")
+    assert compose_project_prefix(compose_file.as_posix()) is None
+    assert compose_project_prefix(dockerfile.as_posix()) is None
+    assert compose_project_prefix(ComposeConfig(services={})) is None
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.chdir(empty)
+    assert compose_project_prefix(None) is None
+
+
+@pytest.mark.parametrize("prefix", ["a", "ws", "web_2-x", "0", "a" * 20])
+def test_project_prefix_accepts_compose_project_names(prefix: str) -> None:
+    config = ComposeConfig.model_validate(_prefixed_compose(prefix))
+    assert compose_project_prefix(config) == prefix
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "WS",
+        "-ws",
+        "_ws",
+        "ws-",
+        "ws_",
+        "w.s",
+        "w s",
+        "a" * 21,
+        "${PREFIX}",
+        1,
+        True,
+    ],
+)
+def test_project_prefix_rejects_invalid_names(prefix: Any) -> None:
+    config = ComposeConfig.model_validate(_prefixed_compose(prefix))
+    with pytest.raises(PrerequisiteError, match="project_prefix"):
+        compose_project_prefix(config)
+
+
+def test_project_prefix_requires_settings_mapping() -> None:
+    config = ComposeConfig.model_validate(
+        {"x-inspect_docker_sandbox": "ws", "services": {}}
+    )
+    with pytest.raises(PrerequisiteError, match="Put its options underneath"):
+        compose_project_prefix(config)
+
+
+def test_prefixed_project_recognized_from_its_compose_file(tmp_path: Path) -> None:
+    declared = tmp_path / "declared.yaml"
+    declared.write_text(yaml.safe_dump(_prefixed_compose("ws")))
+    other = tmp_path / "other.yaml"
+    other.write_text(yaml.safe_dump(_prefixed_compose("other")))
+    invalid = tmp_path / "invalid.yaml"
+    invalid.write_text(yaml.safe_dump(_prefixed_compose("WS")))
+    missing = (tmp_path / "missing.yaml").as_posix()
+
+    name = task_project_name("task", "ws")
+    assert is_inspect_project(name, declared.as_posix())
+    assert is_inspect_project(name, f"{missing},{declared.as_posix()}")
+    # the name alone, or a compose file that does not declare the prefix, is
+    # not enough to treat a project as Inspect's
+    assert not is_inspect_project(name)
+    assert not is_inspect_project(name, other.as_posix())
+    assert not is_inspect_project(name, invalid.as_posix())
+    assert not is_inspect_project(name, missing)
+    assert not is_inspect_project("ws-web", declared.as_posix())
+    assert not is_inspect_project(f"{name}-x", declared.as_posix())
+    assert not is_inspect_project(f"x{name}", declared.as_posix())
 
 
 @skip_if_no_docker

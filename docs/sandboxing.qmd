@@ -434,6 +434,23 @@ This opt-in is also required for `volumes_from` and volumes with custom names or
 
 :::
 
+### Project Names
+
+Inspect names each Docker Compose project `inspect-<task>-i<id>`, where `<id>` is random. Docker derives container, network and volume names from the project name, and a process inside the sandbox can read them (for example, through reverse DNS lookups or the mount table). If agents should not see "inspect" or the task name, set a project prefix in your Compose file:
+
+``` {.yaml filename="compose.yaml"}
+x-inspect_docker_sandbox:
+  project_prefix: ws
+
+services:
+  default:
+    image: ubuntu:24.04
+```
+
+Projects are then named `ws-i<id>`, without "inspect" or the task name. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field.
+
+`inspect sandbox cleanup docker` recognizes a prefixed project through the Compose file that `docker compose ls` reports for it, so do not delete or change that file while the project is still running.
+
 ## Environment Cleanup
 
 When a task is completed, Inspect will automatically cleanup resources associated with the sandbox environment (e.g. containers, images, and networks). If for any reason resources are not cleaned up (e.g. if the cleanup itself is interrupted via Ctrl+C) you can globally cleanup all environments with the `inspect sandbox cleanup` command. For example, here we cleanup all environments associated with the `docker` provider:
