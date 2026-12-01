@@ -368,7 +368,15 @@ class BridgedReviews:
             waiting: list[_HeldBridged] = []
             for held in self._held.pop(execution_id):
                 wanted = held.result
-                if wanted is not None:
+                if (
+                    held.decision.stage == "tool_call"
+                    and wanted is not None
+                    and len(messages) != 1
+                ):
+                    # replay: live binds a `tool_call` decision only in a
+                    # request holding exactly one result of the execution
+                    result = None
+                elif wanted is not None:
                     if digests is None:
                         digests = [result_digest(message) for message in messages]
                     result = next(

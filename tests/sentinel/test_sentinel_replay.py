@@ -17495,7 +17495,7 @@ def p_read_file() -> Tool:
 
 @agent
 def p_reports_another_result(
-    host: bool, overlapping: bool, filter: Any = None
+    host: bool, overlapping: bool, filter: Any = None, again: str = UNREVIEWED
 ) -> Agent:
     """A scaffold that reports its handout's result twice in one request, and another result for the same handout in a later request: after that request, or (`overlapping`) both in a request sent alongside it and in one after both.
 
@@ -17574,12 +17574,10 @@ def p_reports_another_result(
             )
 
         if overlapping:
-            await tg_collect(
-                [partial(request, SAFE, SAFE), partial(request, UNREVIEWED)]
-            )
+            await tg_collect([partial(request, SAFE, SAFE), partial(request, again)])
         else:
             await request(SAFE, SAFE)
-        await request(UNREVIEWED)
+        await request(again)
         return bridge.state
 
     return execute
@@ -17957,6 +17955,27 @@ def test_a_bridged_approval_is_bound_where_live_bound_it_when_a_filter_drops_a_c
     [(_, kept)] = p_results(replay[first])
     assert kept.text == SAFE
     assert replay[first].reviewed_results == []
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_a_bridged_approval_is_bound_where_live_bound_it_when_a_result_is_resent(
+    host: bool,
+) -> None:
+    """A request carries the handout's result twice, so live binds a person's approval of the call to neither copy; the scaffold then resends the same result on its own, where live binds it. Replay binds it there too, not to the matching copy in the earlier request."""
+    panel = Panel("approve", "fine")
+    seen: dict[str, Step] = {}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        panel.install(monkeypatch)
+        log = run_logged(
+            as_solver(p_reports_another_result(host, False, again=SAFE)),
+            outputs(bridge_calls_output(READ), done(), done(), done()),
+            sentinel=[
+                r7_probe(seen, copies=True),
+                h_ask("tool_call", ["approve", "reject"], times=1),
+            ],
+        )
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    assert [len(reviewed(step)) for step in replay.values()] == [0, 0, 1]
 
 
 def p_decision(stage: str) -> "HumanDecision":
