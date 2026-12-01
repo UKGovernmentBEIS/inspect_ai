@@ -9,6 +9,7 @@ from tenacity import RetryCallState
 
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.http import is_retryable_http_status, parse_retry_after
+from inspect_ai._util.url import url_for_display
 
 if TYPE_CHECKING:
     from inspect_ai.model._model import RetryDecision
@@ -57,6 +58,45 @@ def httpx_classify_retry(ex: BaseException) -> "RetryDecision | None":
     if httpx_should_retry_no_status_code(ex):
         return RetryDecision.transient()
     return None
+
+
+_STATUS_ERROR_TYPES = {
+    1: "Informational response",
+    3: "Redirect response",
+    4: "Client error",
+    5: "Server error",
+}
+
+
+def httpx_raise_for_status(response: httpx.Response) -> None:
+    """Raise `HTTPStatusError` for a non-2xx response, without credentials in its message.
+
+    Use in place of `response.raise_for_status()` for a caller-supplied URL.
+    httpx's message holds the final request's whole URL: its userinfo and
+    query, and after a redirect a URL the caller never supplied. This message
+    has the same form, but names the requested URL through `url_for_display()`
+    and only the scheme and host of a redirect target.
+
+    The error is built here rather than rewritten from httpx's, which would
+    stay on the traceback with its message.
+    """
+    if response.is_success:
+        return
+    status = response.status_code
+    error_type = _STATUS_ERROR_TYPES.get(status // 100, "Invalid status code")
+    requested = response.history[0].url if response.history else response.url
+    message = (
+        f"{error_type} '{status} {response.reason_phrase}' "
+        f"for url '{url_for_display(str(requested))}'"
+    )
+    if response.history:
+        target = response.url
+        message += f" (redirected to {target.scheme}://{target.netloc.decode('ascii')})"
+    message += (
+        "\nFor more information check: "
+        f"https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{status}"
+    )
+    raise HTTPStatusError(message, request=response.request, response=response)
 
 
 def log_httpx_retry_attempt(context: str) -> Callable[[RetryCallState], None]:
