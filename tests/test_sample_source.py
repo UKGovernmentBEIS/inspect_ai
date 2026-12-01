@@ -9,9 +9,8 @@ samples are live: they start as soon as there is free capacity.
 import gc
 import tempfile
 import weakref
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator, Literal, overload
+from typing import Any, Literal, overload
 from zipfile import ZIP_STORED, ZipFile
 
 import anyio
@@ -38,17 +37,7 @@ from inspect_ai import (
 from inspect_ai._eval.task.enqueue import get_run_queue
 from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.registry import _registry, registry_lookup
 from inspect_ai.dataset import Sample
-from inspect_ai.hooks import (
-    Hooks,
-    SampleAttemptEnd,
-    SampleAttemptStart,
-    SampleEnd,
-    SampleEvent,
-    SampleStart,
-    hooks,
-)
 from inspect_ai.log import (
     EvalLog,
     EvalSample,
@@ -1810,140 +1799,6 @@ def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None
     assert logs[0].samples is not None
     [errored] = [sample for sample in logs[0].samples if sample.id == "bad1"]
     assert errored.error is not None
-
-
-class _SampleHookLog(Hooks):
-    """Records each sample's lifecycle hooks and event types, in order."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str]] = []
-
-    async def on_sample_start(self, data: SampleStart) -> None:
-        self.calls.append((data.sample_id, "start"))
-
-    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
-        self.calls.append((data.sample_id, "attempt_start"))
-
-    async def on_sample_event(self, data: SampleEvent) -> None:
-        self.calls.append((data.sample_id, f"event:{data.event.event}"))
-
-    async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
-        self.calls.append((data.sample_id, "attempt_end"))
-
-    async def on_sample_end(self, data: SampleEnd) -> None:
-        self.calls.append((data.sample_id, "end"))
-
-    def of(self, uuid: str) -> list[str]:
-        return [call for id, call in self.calls if id == uuid]
-
-
-@contextmanager
-def _sample_hook_log() -> Generator[_SampleHookLog, None, None]:
-    name = "test_sample_source_hook_log"
-
-    @hooks(name, description="records sample hooks")
-    def _hook_log() -> type[_SampleHookLog]:
-        return _SampleHookLog
-
-    hook = registry_lookup("hooks", name)
-    assert isinstance(hook, _SampleHookLog)
-    try:
-        yield hook
-    finally:
-        del _registry[f"hooks:{name}"]
-
-
-@pytest.mark.parametrize("retries", [0, 1])
-async def test_sample_source_failed_sandbox_setup_is_scored_on_error(
-    retries: int,
-) -> None:
-    # under score_on_error the failed setup is scored on its final attempt,
-    # without a sandbox, like any other sample error, and its hooks see the
-    # sample start, each attempt and the score event before the sample ends
-    _sandbox_events.clear()
-    scored: list[tuple[str | int, int]] = []
-    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
-    source = _AddedSandboxSource(
-        [[Sample(id="bad1", input="bad1", target="ok", sandbox=bad)]]
-    )
-
-    with _sample_hook_log() as hook, anyio.fail_after(30):
-        logs = await eval_async(
-            Task(
-                dataset=source,
-                solver=[generate()],
-                scorer=_record_scored_ids(scored),
-                fail_on_error=False,
-            ),
-            model="mockllm/model",
-            score_on_error=True,
-            retry_on_error=retries,
-        )
-
-    [log] = logs
-    assert log.status == "success"
-    assert log.samples is not None
-    [errored] = [sample for sample in log.samples if sample.id == "bad1"]
-    assert errored.error is not None
-    assert "Sandbox setup failed" in errored.error.message
-    assert len(errored.error_retries or []) == retries
-    assert errored.scores is not None and "_record_scored_ids" in errored.scores
-    assert sorted(scored) == [("bad1", 1), ("seed", 1)]
-    assert _sandbox_events.count("task_init:bad") == 1
-    assert "sample_init:bad" not in _sandbox_events
-
-    calls = hook.of(errored.uuid or "")
-    assert calls[0] == "start" and calls[-1] == "end"
-    assert calls.count("start") == 1 and calls.count("end") == 1
-    assert calls.count("attempt_start") == calls.count("attempt_end") == retries + 1
-    assert calls.count("event:score") == 1
-    final_attempt = len(calls) - 1 - calls[::-1].index("attempt_start")
-    assert final_attempt < calls.index("event:score") < calls.index("end")
-
-
-async def test_sample_source_failed_sandbox_setup_cancelled_while_scoring() -> None:
-    # cancelling the run while a setup-failed sample is being scored ends the
-    # run promptly (its event emitter does not hold it open), after the
-    # sample's start hooks ran
-    _sandbox_events.clear()
-    scoring = anyio.Event()
-    uuids: list[str] = []
-    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
-    source = _AddedSandboxSource(
-        [[Sample(id="bad1", input="bad1", target="ok", sandbox=bad)]]
-    )
-
-    @scorer(metrics=[accuracy()])
-    def _block_bad() -> Scorer:
-        async def score(state: TaskState, target: Target) -> Score:
-            if state.sample_id == "bad1":
-                uuids.append(state.uuid)
-                scoring.set()
-                await anyio.sleep_forever()
-            return Score(value=CORRECT)
-
-        return score
-
-    async def run() -> None:
-        await eval_async(
-            Task(
-                dataset=source,
-                solver=[generate()],
-                scorer=_block_bad(),
-                fail_on_error=False,
-            ),
-            model="mockllm/model",
-            score_on_error=True,
-        )
-
-    with _sample_hook_log() as hook, anyio.fail_after(30):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(run)
-            await scoring.wait()
-            tg.cancel_scope.cancel()
-
-    [uuid] = uuids
-    assert hook.of(uuid)[:2] == ["start", "attempt_start"]
 
 
 class _EarlyStoppingStub:

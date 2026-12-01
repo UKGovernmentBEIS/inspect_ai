@@ -258,12 +258,12 @@ dropping samples.
 - **A failed setup for an added sample fails that sample, not the task.**
   When resolving an added sample's sandbox config or running its config's
   `task_init` raises, the error is recorded for each sample of the batch that
-  needs it. The sample starts without a sandbox (its start, attempt and
-  event hooks run as usual) and raises the error (wrapped as "Sandbox setup
-  failed") where its solvers would run: an ordinary sample error, with its
-  error retries, counted under `fail_on_error` and scored under
-  `score_on_error`. Task `cleanup` is not called for it, since no solver
-  ran. The task and its other samples carry on. A
+  needs it, and the sample raises it (wrapped as "Sandbox setup failed") where
+  its sandbox would start: an ordinary sample error, with its error retries,
+  counted under `fail_on_error`. Like any sample whose initialization fails
+  before it starts, it is not scored under `score_on_error`, gets no
+  sample-start hook and runs no task `cleanup`. The task and its other
+  samples carry on. A
   config whose `task_init` failed is not set up again in the run: later
   samples that need it get the same error at once
   (`test_sample_source_failed_sandbox_setup_fails_only_its_samples`), and a
