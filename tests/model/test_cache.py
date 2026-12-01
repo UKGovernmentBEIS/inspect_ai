@@ -579,8 +579,9 @@ def test_cache_key_excludes_tool_execution_id():
     # which execution a tool result came from is never sent to the provider,
     # so it mustn't change the key: each run of a tool loop under a sentinel
     # gets new execution ids, and would otherwise always miss. Pinned to the
-    # key from before the field existed, so existing cache entries still hit.
-    key = "b4e7c243c1e7df3ffd0f184a075b8f33"
+    # key main computes without the field (which includes the model since
+    # #6839), so existing cache entries still hit.
+    key = "955b128775c12623bedb957dfe6d6cd5"
     assert _key_for_tool_loop() == key
     assert _key_for_tool_loop(execution_id=None) == key
     assert _key_for_tool_loop(execution_id="exec-1") == key
