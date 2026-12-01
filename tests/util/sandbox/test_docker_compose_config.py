@@ -995,6 +995,157 @@ async def test_docker_sandbox_with_compose_config(request) -> None:
         )
 
 
+async def _project_containers(project_name: str) -> list[str]:
+    """IDs of a Compose project's containers, found by label rather than name."""
+    result = await anyio.run_process(
+        [
+            "docker",
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            f"label=com.docker.compose.project={project_name}",
+        ]
+    )
+    return result.stdout.decode().split()
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["compose_file", "compose_config"])
+async def test_docker_project_prefix_names_and_cleanup(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a prefix, the sandbox sees neither "inspect" nor the task name.
+
+    After a failed ``compose down`` the project is still cleaned up by name.
+    For a ``ComposeConfig`` Inspect has by then removed the generated file, so
+    this relies on Docker still reporting that file's path.
+    """
+
+    def data_dir(subdir: str | None) -> Path:
+        path = tmp_path / "data" / (subdir or "")
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    # cli_cleanup sweeps the auto-compose directory and falls back to a config
+    # in the working directory, so keep both to this test
+    monkeypatch.setattr(config_module, "inspect_data_dir", data_dir)
+    (tmp_path / "cwd").mkdir()
+    monkeypatch.chdir(tmp_path / "cwd")
+
+    compose = {
+        "x-inspect_docker_sandbox": {"project_prefix": "ws"},
+        "services": {
+            "default": {
+                "image": "python:3.12-bookworm",
+                "init": True,
+                "command": "tail -f /dev/null",
+                "network_mode": "none",
+                "volumes": ["data:/data"],
+            }
+        },
+        "volumes": {"data": {}},
+    }
+    config: str | ComposeConfig
+    if kind == "compose_file":
+        compose_file = tmp_path / "compose.yaml"
+        compose_file.write_text(yaml.safe_dump(compose))
+        config = compose_file.as_posix()
+    else:
+        config = ComposeConfig.model_validate(compose)
+
+    task_name = "secret_task"
+    await DockerSandboxEnvironment.task_init(task_name=task_name, config=config)
+    environments = await DockerSandboxEnvironment.sample_init(
+        task_name=task_name, config=config, metadata={}
+    )
+    sandbox = environments["default"].as_type(DockerSandboxEnvironment)
+    project = sandbox._project
+    try:
+        assert re.fullmatch(r"ws-i[0-9a-z]{16}", project.name)
+
+        # the mount table shows the volume's host path, which has its name
+        result = await sandbox.exec(["cat", "/proc/self/mountinfo"])
+        assert result.success, result.stderr
+        (data_mount,) = [
+            line for line in result.stdout.splitlines() if " /data " in line
+        ]
+        assert f"{project.name}_data" in data_mount
+        assert "inspect" not in data_mount
+        assert "secret" not in data_mount
+
+        compose_command = compose_module.compose_command
+
+        async def failing_down(command: list[str], **kwargs: Any) -> ExecResult[str]:
+            if command[0] == "down":
+                raise TimeoutError()
+            return await compose_command(command, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(compose_module, "compose_command", failing_down)
+            await DockerSandboxEnvironment.sample_cleanup(
+                task_name=task_name,
+                config=config,
+                environments=environments,
+                interrupted=False,
+            )
+            await DockerSandboxEnvironment.task_cleanup(
+                task_name=task_name, config=config, cleanup=True
+            )
+        assert await _project_containers(project.name)
+        if kind == "compose_config":
+            assert project.config is not None
+            assert not Path(project.config).exists()
+
+        await DockerSandboxEnvironment.cli_cleanup(project.name)
+        assert not await _project_containers(project.name)
+    finally:
+        # by exact name, in case an assertion failed before the cleanup above
+        await anyio.run_process(
+            ["docker", "compose", "-p", project.name, "down", "--timeout", "0"],
+            check=False,
+        )
+        await anyio.run_process(
+            ["docker", "volume", "rm", "--force", f"{project.name}_data"],
+            check=False,
+        )
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+async def test_docker_fails_when_only_compose_reads_the_project_prefix(
+    tmp_path: Path,
+) -> None:
+    """Compose merges the documents of a file that PyYAML cannot load as one."""
+    compose_file = tmp_path / "compose.yaml"
+    compose_file.write_text(
+        "x-inspect_docker_sandbox:\n"
+        "  project_prefix: ws\n"
+        "services:\n"
+        "  default:\n"
+        "    image: python:3.12-bookworm\n"
+        "    command: tail -f /dev/null\n"
+        "    network_mode: none\n"
+        "---\n"
+        "services:\n"
+        "  default:\n"
+        "    environment:\n"
+        "      A: b\n"
+    )
+    config = compose_file.as_posix()
+    assert compose_project_prefix(config) is None
+    try:
+        with pytest.raises(PrerequisiteError, match="does not match"):
+            await DockerSandboxEnvironment.task_init(
+                task_name="secret_task", config=config
+            )
+    finally:
+        await DockerSandboxEnvironment.task_cleanup(
+            task_name="secret_task", config=config, cleanup=True
+        )
+
+
 @skip_if_no_docker
 async def test_compose_config_hashable():
     """Test that ComposeConfig is hashable and can be used in sets."""

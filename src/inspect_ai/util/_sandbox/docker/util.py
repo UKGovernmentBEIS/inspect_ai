@@ -191,8 +191,8 @@ def check_project_prefix(config: dict[str, Any], project_name: str) -> None:
         f"Docker project '{project_name}' does not match "
         "x-inspect_docker_sandbox.project_prefix as Docker Compose resolves it "
         f"({prefix!r}). Inspect reads the prefix from "
-        "the Compose file before Compose loads it: put project_prefix in a "
-        "single-document Compose file, as a literal without YAML tags."
+        "the Compose file before Compose loads it: set project_prefix as a "
+        "literal in a single-document Compose file."
     )
 
 

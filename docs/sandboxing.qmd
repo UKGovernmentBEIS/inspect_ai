@@ -448,7 +448,7 @@ services:
     command: tail -f /dev/null
 ```
 
-Projects are then named `ws-i<id>`, without "inspect" or the task name. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`. Write the prefix in a single-document Compose file, without YAML tags; if Docker Compose resolves a different prefix than Inspect reads, the sample fails before its containers start.
+Projects are then named `ws-i<id>`, without "inspect" or the task name. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`.
 
 This removes one way an agent can tell it is being evaluated, and is not sufficient on its own to hide that.
 
