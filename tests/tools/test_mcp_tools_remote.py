@@ -885,3 +885,29 @@ def test_grok_request_redaction() -> None:
     assert json.dumps(request) == sent
     no_mcp: dict[str, Any] = {"tools": [function]}
     assert redact_grok_mcp_tools(no_mcp) is no_mcp
+
+
+@pytest.mark.parametrize("header", AUTHORIZATION_NAMES[1:])
+def test_resolve_headers_does_not_mutate_and_deduplicates_authorization(
+    header: str,
+) -> None:
+    from inspect_ai.tool._mcp.server import _resolve_headers
+
+    shared: dict[str, str] = {"X-Tenant": "acme"}
+    resolved = _resolve_headers(authorization=MCP_TOKEN, headers=shared)
+    assert shared == {"X-Tenant": "acme"}
+    assert resolved == {
+        "X-Tenant": "acme",
+        "Authorization": f"Bearer {MCP_TOKEN}",
+    }
+
+    caller_headers: dict[str, str] = {
+        header: "Bearer stale-token",
+        "X-Mode": "1",
+    }
+    deduped = _resolve_headers(authorization=MCP_TOKEN, headers=caller_headers)
+    assert caller_headers == {header: "Bearer stale-token", "X-Mode": "1"}
+    assert deduped == {
+        "X-Mode": "1",
+        "Authorization": f"Bearer {MCP_TOKEN}",
+    }

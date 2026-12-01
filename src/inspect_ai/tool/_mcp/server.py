@@ -213,8 +213,9 @@ def _resolve_headers(
 ) -> dict[str, str] | None:
     if authorization is None and headers is None:
         return None
-    if headers is None:
-        headers = dict()
+    resolved = dict(headers) if headers is not None else {}
     if authorization is not None:
-        headers["Authorization"] = f"Bearer {authorization}"
-    return headers
+        for key in [k for k in resolved if k.lower() == "authorization"]:
+            del resolved[key]
+        resolved["Authorization"] = f"Bearer {authorization}"
+    return resolved
