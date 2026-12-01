@@ -6,7 +6,7 @@ teardown reads the counts into `EvalSample.sentinel_stats`.
 """
 
 from contextvars import ContextVar
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 from pydantic import JsonValue
 
@@ -156,6 +156,7 @@ def restore_sentinel_stats(dumped: JsonValue, *, recorded: bool) -> None:
         dumped: What the checkpoint recorded.
         recorded: Whether the checkpoint recorded any, which one from before this did not. Without them the steps judged before the checkpoint can't be counted, so the sample's counts are incomplete.
     """
+    _resumed.add(transcript())
     tally = sample_tally()
     if tally is None:
         return
@@ -165,6 +166,11 @@ def restore_sentinel_stats(dumped: JsonValue, *, recorded: bool) -> None:
         )
     elif isinstance(dumped, dict) and tally.name in dumped:
         tally.restore(SentinelStats.model_validate(dumped[tally.name]))
+
+
+def sample_resumed() -> bool:
+    """Whether the current attempt resumed its sample from a checkpoint, whether or not a sentinel is active inside Inspect."""
+    return transcript() in _resumed
 
 
 def init_unlogged_sentinel_stats() -> None:
@@ -195,3 +201,7 @@ _unlogged: ContextVar[
 
 # each sample's counts, by its transcript
 _tallies: "WeakKeyDictionary[Transcript, SampleTally]" = WeakKeyDictionary()
+
+
+# the transcripts of attempts that resumed their sample from a checkpoint
+_resumed: "WeakSet[Transcript]" = WeakSet()

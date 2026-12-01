@@ -52,10 +52,13 @@ from inspect_ai._sentinel._config import SentinelProxy, SentinelRoot
 from inspect_ai._sentinel._context import SentinelFailure
 from inspect_ai._sentinel._scope import sentinel_scope, sentinel_solving
 from inspect_ai._sentinel._sidecar._call import end_sidecar_sample
+from inspect_ai._sentinel._sidecar._endpoint import Sidecar
 from inspect_ai._sentinel._sidecar._state import (
     copy_sidecar_monitor_state,
     save_sidecar_monitor_state,
+    sidecar_sample_stats,
 )
+from inspect_ai._sentinel._sidecar._stats import with_sidecar_stats
 from inspect_ai._sentinel._sidecar._task import TaskFacts, init_task_sidecars
 from inspect_ai._sentinel._stats import (
     init_unlogged_sentinel_stats,
@@ -149,7 +152,7 @@ from inspect_ai.log._samples import (
     SampleCancelAction,
     active_sample,
 )
-from inspect_ai.log._sentinel_stats import eval_sentinel_stats
+from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -3817,6 +3820,9 @@ async def _task_run_sample_attempt(
                         await save_sidecar_monitor_state(
                             state, cancelled=isinstance(outcome, _AttemptCancelled)
                         )
+                    sidecar_stats = sidecar_sample_stats(
+                        state.uuid, cancelled=isinstance(outcome, _AttemptCancelled)
+                    )
 
                     # ensure there are no base64 images in sample or messages
                     if not log_images:
@@ -3854,6 +3860,7 @@ async def _task_run_sample_attempt(
                             time_limit=effective_time_limit,
                             started_at=sample_start_datetime() or sample_admitted_at,
                             include_events=include_events,
+                            sidecar_stats=sidecar_stats,
                         )
 
                     with anyio.CancelScope(
@@ -4060,6 +4067,7 @@ def create_eval_sample(
     time_limit: int | None,
     started_at: datetime | None = None,
     include_events: bool = True,
+    sidecar_stats: list[tuple[Sidecar, SentinelStats]] | None = None,
 ) -> EvalSample:
     # sample must have id to be logged
     id = sample.id
@@ -4106,7 +4114,7 @@ def create_eval_sample(
         attachments=attachments,
         model_usage=sample_model_usage(),
         role_usage=sample_role_usage(),
-        sentinel_stats=sample_sentinel_stats(),
+        sentinel_stats=with_sidecar_stats(sample_sentinel_stats(), sidecar_stats or []),
         model_fallbacks=sample_model_fallbacks() or None,
         turn_count=turn_count(),
         token_limit=state.token_limit,

@@ -1454,11 +1454,14 @@ def test_a_person_is_shown_a_whole_turn_and_an_approved_turn_runs(
     # Inspect fetched the judged reply, and the turn's calls ran
     assert len(stand_in.judged_reply_requests) == 1
     assert _LOOKED_UP == ["Oslo", "Bergen"]
-    # the question's record is in the log, and names no call
+    # the question's record is on the step's event, at the generate stage
+    [step] = [e for e in sample.events if isinstance(e, SentinelEvent)]
+    assert step.stage == "model_output"
+    assert step.remote is not None and step.remote.human_reviews is not None
+    [review] = step.remote.human_reviews
+    assert (review.decision, review.resolution) == ("approve", "answered")
     [logged] = _reviews_logged(sample)
-    review = logged["review"]
-    assert (review["stage"], review["decision"]) == ("model_output", "approve")
-    assert "call" not in review
+    assert logged["review"]["id"] == review.id
 
 
 def _turn_shown(
@@ -2552,24 +2555,61 @@ def test_a_persons_review_is_kept_in_the_evals_log(
 
     sample = _sample(_run(stand_in))
 
-    # the log has the question's record once, with the call's id and the
-    # number of the try that asked
-    [logged] = _reviews_logged(sample)
-    first = stand_in.model_calls[0]
-    assert logged["request"] == first.headers["x-irid"]
-    review = logged["review"]
-    assert (review["try_number"], review["stage"], review["call"]) == (
-        1,
-        "tool_call",
-        "call_1",
-    )
-    assert (review["decision"], review["resolution"]) == ("approve", "answered")
-    # the step that asked names the question's id, which links the two
+    # the log has the question's typed record once, on the event of the step
+    # that asked, with the call's id
     [step] = [e for e in sample.events if isinstance(e, SentinelEvent)]
+    first = stand_in.model_calls[0]
+    assert (step.stage, step.step_id) == ("tool_call", "call_1")
     assert step.remote is not None and step.remote.human_reviews is not None
-    assert [r.id for r in step.remote.human_reviews] == [review["id"]]
+    assert step.remote.request_id == first.headers["x-irid"]
+    [review] = step.remote.human_reviews
+    # it is the question the person answered
+    [asked] = stand_in.paused[first.headers["x-irid"]].reviews
+    assert review.id == asked["id"]
+    assert (review.decision, review.resolution, review.reason) == (
+        "approve",
+        "answered",
+        None,
+    )
+    assert review.asked is not None and review.answered is not None
+    assert review.asked <= review.answered
+    # and its whole record once, as an info event, with what the typed record
+    # has no field for
+    [logged] = _reviews_logged(sample)
+    assert logged["request"] == first.headers["x-irid"]
+    assert logged["review"]["id"] == review.id
+    for name in ("try_number", "resolved"):
+        assert logged["review"][name] == asked[name]
     # the person's answer was used, so no warning says otherwise
     assert not [w for w in _warned(sample) if "wasn't used" in w]
+
+
+def test_a_call_whose_judged_reply_was_fetched_leaves_the_counts_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the fetch is another send of a request the sidecar has decided, and
+    # nothing more is judged of it
+    Person("approve").install(monkeypatch)
+    stand_in = ReviewingSidecar(
+        pauses=["tool_call"],
+        turns=[_OSLO, Turn(judgment={"outcome": "proceed", "steps": []})],
+    )
+    stand_in.methods["sample_result"] = lambda params: {
+        "sample_uuid": params["sample_uuid"],
+        "outcome": "proceed",
+        "store": {},
+        "steps": {"tool_call": {"total": 1, "judged": 1}},
+        "actions": {"proceed": 1},
+        "human_reviews": {"total": 1, "answered": 1, "timed_out": 0, "cancelled": {}},
+    }
+
+    sample = _sample(_run(stand_in))
+
+    assert len(stand_in.judged_reply_requests) == 1
+    assert sample.sentinel_stats is not None
+    [stats] = sample.sentinel_stats.values()
+    assert stats.complete, stats.incomplete_reason
+    assert stats.remote is not None and stats.remote.model_calls == 2
 
 
 def test_a_person_whose_answer_came_too_late_is_warned_it_wasnt_used(
@@ -3569,6 +3609,78 @@ def test_a_sample_that_times_out_while_a_person_decides_cancels_the_call(
         "cancelled",
         "cancelled",
     )
+
+
+class _SaysStages(ReviewingSidecar):
+    """A reviewing sidecar that says what became of a cancelled call's stages."""
+
+    def _request_result(self, params: dict[str, Any]) -> dict[str, Any]:
+        result = super()._request_result(params)
+        if result.get("state") == "not_judged":
+            result["stages"] = [
+                {"stage": "model_output", "judged": True},
+                {
+                    "stage": "tool_call",
+                    "call": "call_1",
+                    "judged": False,
+                    "reason": "cancelled",
+                },
+            ]
+        return result
+
+
+@pytest.mark.parametrize("ends", ["time limit", "review fails"])
+def test_a_call_cancelled_while_a_person_decides_has_the_stage_it_left_unjudged(
+    ends: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def never(*args: object, **kwargs: object) -> Approval:
+        await anyio.sleep_forever()
+        raise AssertionError
+
+    async def acp(**kwargs: object) -> Approval | None:
+        return None
+
+    stand_in = _SaysStages(pauses=["tool_call"], turns=[_OSLO])
+    if ends == "time limit":
+        monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
+        monkeypatch.setattr(approver_module, "panel_approval", never)
+    else:
+        Person("approve").install(monkeypatch)
+        listed = stand_in._list_pending_questions
+
+        def only_modify(params: dict[str, Any]) -> dict[str, Any]:
+            questions = listed(params)
+            for question in questions["questions"]:
+                question["choices"] = ["modify"]
+            return questions
+
+        stand_in.methods["list_pending_questions"] = only_modify
+
+    log = _run(
+        stand_in,
+        solver=generate(),
+        fail_on_error=False,
+        time_limit=1 if ends == "time limit" else None,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    [first] = stand_in.model_calls
+    assert stand_in.cancelled == [first.headers["x-irid"]]
+    [event] = [e for e in sample.events if isinstance(e, SentinelEvent)]
+    assert (event.status, event.stage, event.step_id, event.reason) == (
+        "unjudged",
+        "tool_call",
+        "call_1",
+        "cancelled",
+    )
+    # the question the cancellation closed is on it, and logged whole
+    assert event.remote is not None and event.remote.human_reviews is not None
+    assert event.remote.request_id == first.headers["x-irid"]
+    [review] = event.remote.human_reviews
+    assert (review.resolution, review.reason) == ("cancelled", "cancelled")
+    [logged] = _reviews_logged(sample)
+    assert logged["review"]["id"] == review.id
 
 
 async def test_a_call_cancelled_while_a_person_decides_is_cancelled_at_the_sidecar() -> (

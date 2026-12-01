@@ -125,6 +125,12 @@ class Sidecar:
 
     Inspect shows them in its approval UI.
     """
+    sentinel: str | None = None
+    """The name of the sentinel the sidecar runs, the instance name of its root, which keys the sample's stats; None where its probe doesn't say, as an older sidecar's or one that withholds its results doesn't."""
+    results_withheld: bool | None = None
+    """Whether the sidecar withholds its results from the eval (`--no-eval-results`), as its probe says; None where it doesn't say, as an older sidecar's doesn't."""
+    number: int = 1
+    """Which of the sidecars at its proxy's address it is to the task, from 1 in the order the task found them, as models with other credentials in their URLs can reach others there. Its stats' key has it past the first, so a sidecar has one key in every sample of the task. It isn't taken from the credentials, which a key derived from them could give away."""
     access: EvalAccess | None = field(default=None, repr=False)
     base_url: str | None = field(default=None, repr=False)
     """The model's base URL, whose query and fragment, which the origin drops, an error may still repeat. Where it isn't given, the origin's credentials are the only secrets the URL holds."""
@@ -387,7 +393,26 @@ async def probe(client: _Client) -> Sidecar | NoSidecar:
     # A sidecar that doesn't report `review`, such as one from before sidecars
     # could ask a person through an eval, asks no questions through the eval.
     review = info.get("review") is True
-    return Sidecar(origin, release, client.sdk, version, review, base_url=base_url)
+    # what goes into the eval's log only: a value that can't be one is left
+    # out, as a sidecar that doesn't say leaves it
+    sentinel = info.get("sentinel")
+    if isinstance(sentinel, str) and _replaced(sentinel, _credentials(base_url)) != (
+        sentinel
+    ):
+        # the name is logged, and one that repeats a secret of the base URL
+        # would log it
+        sentinel = None
+    withheld = info.get("results_withheld")
+    return Sidecar(
+        origin,
+        release,
+        client.sdk,
+        version,
+        review,
+        sentinel=sentinel if isinstance(sentinel, str) and sentinel else None,
+        results_withheld=withheld if isinstance(withheld, bool) else None,
+        base_url=base_url,
+    )
 
 
 def _no_answer(origin: str, status: object, failure: str) -> tuple[str, bool]:
