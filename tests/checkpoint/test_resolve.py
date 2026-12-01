@@ -1,7 +1,8 @@
-"""Unit tests for `merge_checkpoint_configs`."""
+"""Unit tests for `merge_checkpoint_configs` and the checkpoint source config."""
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import timedelta
 from typing import Literal
 
@@ -12,6 +13,7 @@ from inspect_ai.util._checkpoint import (
     ArchiveSnapshots,
     CheckpointConfig,
     CheckpointSampleConfig,
+    CheckpointSource,
     Manual,
     ResticSnapshots,
     SandboxSnapshotConfig,
@@ -23,6 +25,7 @@ from inspect_ai.util._checkpoint.config import (
     DEFAULT_CHECKPOINT_TRIGGER,
     DEFAULT_MAX_SANDBOX_SNAPSHOT_BYTES,
     CheckpointDisabled,
+    checkpoint_source_from_config,
     merge_checkpoint_configs,
 )
 
@@ -582,3 +585,37 @@ def test_strategy_selection_survives_json_round_trip() -> None:
         value = back.checkpoint.sandbox_paths["default"]
         assert isinstance(value, SandboxSnapshotConfig)
         assert type(value.strategy) is strategy_type
+
+
+# --- checkpoint source ----------------------------------------------
+
+
+def test_sample_layer_cannot_set_source() -> None:
+    assert "source" not in {f.name for f in dataclasses.fields(CheckpointSampleConfig)}
+
+
+def test_source_from_config_survives_a_veto() -> None:
+    src = CheckpointSource(log="a.eval", sample_id=1)
+    assert (
+        checkpoint_source_from_config(
+            CheckpointDisabled(), CheckpointConfig(source=src)
+        )
+        == src
+    )
+    assert checkpoint_source_from_config(None, CheckpointConfig(source=src)) == src
+    assert checkpoint_source_from_config(None, None) is None
+
+
+def test_source_from_config_eval_wins_over_task() -> None:
+    a = CheckpointSource(log="a.eval", sample_id=1)
+    b = CheckpointSource(log="b.eval", sample_id=1)
+    assert (
+        checkpoint_source_from_config(
+            CheckpointConfig(source=a), CheckpointConfig(source=b)
+        )
+        == b
+    )
+    assert (
+        checkpoint_source_from_config(CheckpointConfig(source=a), CheckpointConfig())
+        == a
+    )

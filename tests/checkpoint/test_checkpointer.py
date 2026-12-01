@@ -1920,6 +1920,19 @@ def test_noop_checkpointer_restored_is_none() -> None:
     assert _NoopCheckpointer().restored is None
 
 
+async def test_noop_checkpointer_has_no_resume_origin_and_records_entry() -> None:
+    from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
+
+    setup = create_checkpointer(
+        config=None, log_location="unused.eval", sample_id=1, epoch=1
+    )
+    assert setup.was_entered is False
+    async with setup as cp:
+        assert cp.resume_origin is None
+        assert setup.was_entered is True
+    assert setup.was_entered is True
+
+
 def test_attempt_reflects_resume_checkpoint() -> None:
     from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 

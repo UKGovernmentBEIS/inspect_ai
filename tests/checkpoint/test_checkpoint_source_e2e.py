@@ -21,6 +21,8 @@ from checkpoint.transcript_store_cache import (
     redirect_transcript_store_cache_dir,
 )
 from inspect_ai import Task, eval, eval_retry, task, task_with
+from inspect_ai._util import asyncfiles
+from inspect_ai._util.file import file
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
@@ -30,7 +32,6 @@ from inspect_ai.log import (
     EvalSample,
     ProvenanceData,
     invalidate_samples,
-    list_eval_logs,
 )
 from inspect_ai.model import (
     ChatMessage,
@@ -51,6 +52,11 @@ from inspect_ai.util import (
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir,
 )
+from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    SOURCE_RECORD_FILE,
+    sample_checkpoints_dir,
+)
+from inspect_ai.util._checkpoint._layout.schemas import CheckpointSourceRecord
 
 MODEL = "mockllm/model"
 ANSWER = "done"
@@ -124,9 +130,11 @@ def _source(log: str | None, **kwargs: Any) -> CheckpointConfig:
 
 
 def _checkpoint_ids(log: EvalLog) -> list[int]:
-    assert log.location is not None
-    sample_dir = Path(eval_checkpoints_dir(log.location, None)) / "1__1"
-    return sorted(int(f.name[5:10]) for f in sample_dir.glob("ckpt-*.json"))
+    return [
+        e.checkpoint_id
+        for e in _only_sample(log).events
+        if isinstance(e, CheckpointEvent)
+    ]
 
 
 def _only_sample(log: EvalLog) -> EvalSample:
@@ -347,18 +355,127 @@ def test_source_requires_checkpointing(first_log: EvalLog, tmp_path: Path) -> No
 
 
 @pytest.mark.slow
-def test_unknown_sample_id_fails_before_the_log(
-    first_log: EvalLog, tmp_path: Path
+@pytest.mark.parametrize(
+    "sample_id,checkpoint_id,message",
+    [
+        ("1", 2, "'1' (str) is not among the samples this eval runs"),
+        (1, 99, "checkpoint source copy failed (from {log})"),
+    ],
+)
+def test_bad_source_fails_before_the_log(
+    first_log: EvalLog,
+    tmp_path: Path,
+    sample_id: int | str,
+    checkpoint_id: int,
+    message: str,
 ) -> None:
     log = eval(
         counting(),
         log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id="1", checkpoint_id=2),
+        checkpoint=_source(
+            first_log.location, sample_id=sample_id, checkpoint_id=checkpoint_id
+        ),
     )[0]
 
     assert log.status == "error"
-    assert log.error is not None and "'1' (str)" in log.error.message
-    assert list_eval_logs(str(tmp_path)) == []
+    assert log.error is not None
+    assert message.format(log=first_log.location) in log.error.message
+    # no log and no checkpoints dir
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fail_at,origin,turns", [(1, "source", 3), (2, "retry", 4)])
+def test_sample_retry_of_a_sourced_sample(
+    first_log: EvalLog, tmp_path: Path, fail_at: int, origin: str, turns: int
+) -> None:
+    """The tool fails before (call 1) or after (call 2) the new eval's first commit."""
+    log = eval(
+        counting(fail_at=fail_at),
+        log_dir=str(tmp_path),
+        retry_on_error=1,
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=3),
+    )[0]
+
+    assert log.status == "success", log.error
+    sample = _only_sample(log)
+    assert sample.error_retries is not None and len(sample.error_retries) == 1
+    assert _first_call_assistant_turns(sample) == turns
+    assert _first_tool_result(sample) == f"resume origin: {origin}"
+
+
+@pytest.mark.slow
+def test_a_sample_the_source_does_not_name_runs_from_the_start(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    two_samples = task_with(
+        counting(),
+        dataset=[
+            Sample(id=1, input="Count.", target=ANSWER),
+            Sample(id=2, input="Count.", target=ANSWER),
+        ],
+    )
+
+    log = eval(
+        two_samples,
+        log_dir=str(tmp_path),
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
+    )[0]
+
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    samples = {s.id: s for s in log.samples}
+    assert _first_call_assistant_turns(samples[1]) == 2
+    other = samples[2]
+    assert not [
+        e
+        for e in other.events
+        if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+    ]
+    first_call = next(e for e in other.events if isinstance(e, ModelEvent))
+    assert not [m for m in first_call.input if m.role == "assistant"]
+    tool_result = next(e for e in other.events if isinstance(e, ToolEvent)).result
+    assert tool_result == "resume origin: None"
+
+
+@pytest.fixture
+def unshared_async_fs() -> Iterator[None]:
+    """Each run opens its own ``AsyncFilesystem``, as outside the test harness.
+
+    The autouse one in ``conftest.py`` would keep the eval's S3 client,
+    bound to an event loop that is closed once ``eval()`` returns, for the
+    log's lazy sample reads afterwards.
+    """
+    token = asyncfiles._current_async_fs.set(None)
+    yield
+    asyncfiles._current_async_fs.reset(token)
+
+
+@pytest.mark.slow
+def test_source_into_a_remote_log_dir(
+    first_log: EvalLog, mock_s3: None, unshared_async_fs: None, tmp_path: Path
+) -> None:
+    """The record is copied to S3, and restore pulls the dir through local staging."""
+    assert first_log.location is not None
+    config = _source(first_log.location, sample_id=1, checkpoint_id=2)
+    config.retention = "retain"
+
+    log = eval(
+        counting(), log_dir=f"s3://test-bucket/{tmp_path.name}", checkpoint=config
+    )[0]
+
+    assert log.status == "success", log.error
+    assert log.location is not None and log.location.startswith("s3://")
+    sample = _only_sample(log)
+    assert _first_call_assistant_turns(sample) == 2
+    assert _first_tool_result(sample) == "resume origin: source"
+    record = sample_checkpoints_dir(eval_checkpoints_dir(log.location, None), 1, 1)
+    with file(f"{record}/{SOURCE_RECORD_FILE}", "r") as f:
+        assert CheckpointSourceRecord.model_validate_json(
+            f.read()
+        ) == CheckpointSourceRecord(
+            log=first_log.location, sample_id=1, epoch=1, checkpoint_id=2
+        )
 
 
 @pytest.mark.slow

@@ -4593,6 +4593,35 @@ async def test_read_file_into_stays_on_one_version(pinned_fs: _PinnedFS) -> None
     assert dest.getvalue() == _PAYLOAD[:256]
 
 
+async def test_copy_file_to_s3_spools_without_a_whole_file_read(
+    gated_fs: _GatedFS,
+    mock_s3: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    gated_fs.release.set()
+    async with AsyncFilesystem() as afs:
+        await afs.copy_file(_GATED_URL, "s3://test-bucket/copy/spooled")
+        assert await afs.read_file("s3://test-bucket/copy/spooled") == _PAYLOAD
+    assert gated_fs.cat_ranges == []
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_failed_copy_file_to_s3_leaves_no_spool_file(
+    gated_fs: _GatedFS,
+    mock_s3: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    gated_fs.release.set()
+    async with AsyncFilesystem() as afs:
+        with pytest.raises(ClientError, match="NoSuchBucket"):
+            await afs.copy_file(_GATED_URL, "s3://no-such-bucket/spooled")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_http_keeps_the_synchronous_path() -> None:
     assert not asyncfiles._is_async_remote(filesystem("https://example.com/x.eval"))
 
