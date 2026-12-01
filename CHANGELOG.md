@@ -3,7 +3,7 @@
 ## [0.3.293](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.292...0.3.293) (2026-12-01)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * `score(action="append")` now raises `ValueError` when `epochs_reducer` differs in name or parameters from the reducers recorded for existing scores (mean if none was recorded). The order must also match. Omit `epochs_reducer` to use the log's reduction, or use `action="overwrite"` with all the scorers whose results you want to keep.
 * a `None` value under a dictionary score key is no longer counted as `0` by per-key metrics (`metrics={"key": [...]}`) or by the `max`, `mode`, `majority` and `at_least` reducers. It is left out and counted in `unscored_samples`. To keep counting a missing value as `0`, use `aggregate("key", mean(), on_missing="zero")`, or return `0` from the scorer.
