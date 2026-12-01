@@ -28,7 +28,9 @@ controller tracking (mirroring the override knobs' ``clear``). Independently,
 ``max_connections`` retunes the controllers' scaling ceiling (``max``) —
 lowering it clamps live concurrency down at once (blocking new acquires until
 in-flight drains, never preempting), raising it lets the controllers climb higher
-on subsequent clean rounds. The view carries an ``adaptive`` section reporting
+on subsequent clean rounds. A ``max_connections`` retune is also stored for
+the run, and a controller created later gets the stored retunes that select it.
+The view carries an ``adaptive`` section reporting
 each controller's live limit, in-flight count, scaling bounds, and recent scale
 changes, so the path is observable rather than opaque.
 
@@ -304,7 +306,8 @@ async def task_limits(
         max_sandboxes: New per-provider sandbox-concurrency limit, or ``None``.
         max_subprocesses: New subprocess-concurrency limit, or ``None``.
         max_connections: New adaptive-controller scaling ceiling (applied to
-            every adaptive controller in the process), or ``None`` to leave it.
+            every adaptive controller in the process, and stored for
+            controllers created later), or ``None`` to leave it.
         model: Restrict the adaptive controllers ``max_connections`` targets (and
             the reported adaptive view) to those matching, or ``None`` for all.
         key: Name of a ``concurrency()`` registry entry to retune (exact
@@ -795,6 +798,7 @@ def _apply_process_knobs(
         ResizableSemaphore,
         adaptive_controllers,
         sandbox_limiters,
+        store_connection_ceiling,
         subprocess_limiter,
     )
 
@@ -900,25 +904,36 @@ def _apply_process_knobs(
             f"no adaptive connection controller matches model '{model}' "
             f"(active: {', '.join(sorted(c.name for c in all_controllers))})."
         )
+    # The retune is also stored, so a controller created later gets it; that
+    # makes a stored retune a change even when no live controller moved.
     if max_connections is not None:
         requested["max_connections"] = max_connections
-        if not all_controllers:
+        if not controllers:
             warnings.append(
-                "max_connections is not adjustable (this process isn't using "
-                "adaptive connections)."
+                "max_connections would be stored; it would apply to adaptive "
+                "controllers created later (no adaptive controller matches now)."
+                if dry_run
+                else "max_connections is stored; it applies to adaptive "
+                "controllers created later (no adaptive controller matches now)."
             )
-        elif controllers and not dry_run:
+        if not dry_run:
+            stored = store_connection_ceiling(model, max_connections)
             previous_maxes = [ctrl.max for ctrl in controllers]
             for ctrl in controllers:
                 ctrl.set_max(max_connections)
-            change = _record_retune(
-                previous_maxes,
-                max_connections,
-                config="generate",
-                name="max_connections",
-            )
-            if change is not None:
-                applied.append(change)
+            if stored or any(prev != max_connections for prev in previous_maxes):
+                applied.append(
+                    ConfigValueChange(
+                        config="generate",
+                        name="max_connections",
+                        value=max_connections,
+                        # None (no controller, or several that disagreed):
+                        # each log fills it from its launch config
+                        previous=previous_maxes[0]
+                        if len(set(previous_maxes)) == 1
+                        else None,
+                    )
+                )
                 # a filtered retune never touched the other models' controllers,
                 # yet its record reaches every live log — stamp the filter so a
                 # reader can tell (see _ProcessKnobViews.record_metadata)

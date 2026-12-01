@@ -4,12 +4,13 @@ import time
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from logging import getLogger
-from typing import Any, AsyncIterator, Literal, Protocol
+from typing import Any, AsyncIterator, Literal, NamedTuple, Protocol
 
 import anyio
 from pydantic import BaseModel, Field, model_validator
 
 from inspect_ai._util.constants import HTTP
+from inspect_ai._util.name_match import match_name_prefix
 from inspect_ai._util.working import sample_waiting_for
 
 logger = getLogger(__name__)
@@ -652,6 +653,7 @@ class _AnyIOSemaphoreRegistry:
         if adaptive is not None:
             ctrl = AdaptiveConcurrencyController(name, adaptive, visible, key=base)
             self._semaphores[k] = ctrl
+            _apply_connection_ceilings(ctrl)
             _fire_controller_created(ctrl)
             return ctrl
         # Static entries are resizable by default (not just under an explicit
@@ -769,6 +771,84 @@ def add_controller_created_observer(
 def _fire_controller_created(ctrl: "AdaptiveConcurrencyController") -> None:
     for obs in list(_controller_created_observers):
         obs(ctrl)
+
+
+class ConnectionCeilingRetune(NamedTuple):
+    """A stored ``max_connections`` retune (``inspect ctl config``)."""
+
+    model: str | None
+    """The ``--model`` selector, or ``None`` for every controller."""
+
+    max: int
+    """The new scaling ceiling."""
+
+
+# The run's max_connections retunes, in the order they were made. Kept so a
+# controller created after a retune (an added task's model, a grader) still
+# gets it. Run-scoped: reset by `reset_run_registries`, not by
+# `init_concurrency`, so controllers rebuilt for a legacy batch-retry attempt
+# get the run's retunes too.
+_connection_ceilings: list[ConnectionCeilingRetune] = []
+
+
+def store_connection_ceiling(model: str | None, max: int) -> bool:
+    """Remember a ``max_connections`` retune for controllers created later.
+
+    Args:
+       model: The retune's ``--model`` selector, or ``None`` for all models.
+       max: The new scaling ceiling.
+
+    Returns:
+       ``False`` (storing nothing) when the retune changes no controller's
+       ceiling: the last stored retune with the same selector set the same
+       value, and no retune stored since can select a controller it selects.
+    """
+    retune = ConnectionCeilingRetune(model, max)
+    for stored in reversed(_connection_ceilings):
+        if stored.model == model:
+            if stored.max == max:
+                return False
+            break
+        if not _selectors_disjoint(stored.model, model):
+            break
+    _connection_ceilings.append(retune)
+    return True
+
+
+def _selectors_disjoint(a: str | None, b: str | None) -> bool:
+    """Whether no controller name can be selected by both ``--model`` selectors.
+
+    A selector matches a name's start or its leaf (the part after the last
+    ``/``). A selector containing ``/`` can only match a name's start, so two
+    such selectors are disjoint when neither is a prefix of the other. Any
+    other pair can match a common name (``None`` matches every name).
+    """
+    if a is None or b is None or "/" not in a or "/" not in b:
+        return False
+    return not (a.startswith(b) or b.startswith(a))
+
+
+def reset_connection_ceilings() -> None:
+    """Clear the stored ``max_connections`` retunes (run boundary)."""
+    _connection_ceilings.clear()
+
+
+def _apply_connection_ceilings(ctrl: "AdaptiveConcurrencyController") -> None:
+    """Apply the stored retunes that select ``ctrl`` to it, in order.
+
+    ``ctrl`` must already be registered: a retune selects it exactly as it
+    would have selected a live controller (``match_name_prefix`` over the
+    registered controllers, so an exact name match narrows out prefix
+    matches), and the last selecting retune wins.
+    """
+    for retune in _connection_ceilings:
+        if retune.model is None or any(
+            c is ctrl
+            for c in match_name_prefix(
+                adaptive_controllers(), retune.model, lambda c: c.name
+            )
+        ):
+            ctrl.set_max(retune.max)
 
 
 # ContextVars for adaptive concurrency controller signal flow.
