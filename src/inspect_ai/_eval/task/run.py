@@ -3927,6 +3927,7 @@ async def _task_run_sample_attempt(
         # the semaphore (it goes to the back of the sample queue)
         case _AttemptRetry(error=retry_cause):
             await emit_attempt_end(will_retry=True)
+            sample_transcript._flush_queued_events()
 
             retry_error = _eval_retry_error(
                 retry_cause, logger, state.sample_id, state.epoch

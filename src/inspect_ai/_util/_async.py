@@ -440,7 +440,11 @@ class LoopThread(NamedTuple):
     """`threading.get_ident()` of the loop's thread."""
 
     call_soon: Callable[[Callable[[], None]], object]
-    """Schedule a callback on the loop without waiting for it. Safe to call from any thread. Raises `RuntimeError` when the loop has finished."""
+    """Schedule a callback on the loop without waiting for it. Safe to call from any thread.
+
+    Raises `RuntimeError` once an asyncio loop is closed (a stopped loop that
+    is not closed accepts the callback) or once a trio run has finished.
+    """
 
 
 def current_loop_thread() -> LoopThread | None:

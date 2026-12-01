@@ -2,8 +2,10 @@
 
 import contextvars
 import logging
+import math
 import queue
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,7 +22,11 @@ from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._logger import LoggerEvent, LoggingMessage
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.types import SampleEvent
-from inspect_ai.log._transcript import _QUEUED_RECORD_BATCH, Transcript, _transcript
+from inspect_ai.log._transcript import (
+    _QUEUED_DRAIN_SECONDS,
+    Transcript,
+    _transcript,
+)
 
 
 def _info(data: str) -> InfoEvent:
@@ -375,18 +381,24 @@ async def test_worker_thread_event_update_comes_after_the_event() -> None:
     event = InfoEvent(data="worker", pending=True)
     # (thread, whether the transcript already holds the event): False for the add, True for the update
     seen: list[tuple[int, bool]] = []
-    tr._subscribe(
-        lambda _event: seen.append(
-            (threading.get_ident(), any(e is event for e in tr.events))
-        )
-    )
+    updated = anyio.Event()
+
+    def subscriber(_event: Event) -> None:
+        held = any(e is event for e in tr.events)
+        seen.append((threading.get_ident(), held))
+        if held:
+            updated.set()
 
     def worker() -> None:
         tr._event(event)
         event.pending = None
         tr._event_updated(event)
 
+    tr._subscribe(subscriber)
     await anyio.to_thread.run_sync(worker)
+    # the worker's return does not mean the loop has run its queued records
+    with anyio.fail_after(10):
+        await updated.wait()
 
     assert seen == [(loop_thread, False), (loop_thread, True)]
     assert list(tr.events) == [event]
@@ -414,9 +426,10 @@ async def test_flush_queued_events_records_events_of_a_joined_thread() -> None:
 
 
 async def test_active_worker_thread_cannot_hold_the_loop() -> None:
-    """A worker that queues two events for each event the loop records still lets a loop task run between batches."""
+    """A worker that queues two events for each event the loop records still lets a loop task run between drains."""
     tr = Transcript()
-    limit = 500
+    limit = 200
+    record_seconds = 0.001
     recorded = 0
     delivered: queue.Queue[None] = queue.Queue()
     worker_stepped: queue.Queue[None] = queue.Queue()
@@ -427,6 +440,7 @@ async def test_active_worker_thread_cannot_hold_the_loop() -> None:
         delivered.put(None)
         # the worker queues its next events before this returns
         worker_stepped.get(timeout=10)
+        time.sleep(record_seconds)
 
     def worker() -> None:
         queued = 1
@@ -455,9 +469,35 @@ async def test_active_worker_thread_cannot_hold_the_loop() -> None:
         done = True
 
     assert recorded == limit
-    # trio may run the ticker before or after the loop's callbacks in one
-    # scheduling batch, so two batches can fall between ticks
-    assert max(per_tick) <= 2 * _QUEUED_RECORD_BATCH
+    # each record takes at least `record_seconds`, so one drain runs at most
+    # this many; trio may run the ticker before or after the loop's callbacks
+    # in one scheduling batch, so two drains can fall between ticks
+    assert max(per_tick) <= 2 * math.ceil(_QUEUED_DRAIN_SECONDS / record_seconds)
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_records_queued_when_the_run_ends_do_not_fail_the_run(backend: str) -> None:
+    """Worker-thread records still queued when the run ends stay queued, and the run ends normally."""
+    count = 50
+
+    async def main() -> Transcript:
+        tr = Transcript()
+        # slow records, so the loop is still draining when `main` returns
+        tr._subscribe(lambda _event: time.sleep(0.001))
+
+        def worker() -> None:
+            for i in range(count):
+                tr.info(str(i))
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        return tr
+
+    tr = anyio.run(main, backend=backend)
+
+    assert len(tr.events) + len(tr._queued_records) == count
 
 
 async def test_worker_thread_event_error_is_logged_and_later_events_record(

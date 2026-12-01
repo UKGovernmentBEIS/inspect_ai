@@ -338,6 +338,46 @@ async def test_worker_thread_event_from_sample_event_hook_is_in_sample(
     assert hook_worker_events(persisted.samples[0]) == ["hook worker info"]
 
 
+class RetryWorkerHooks(Hooks):
+    """On an attempt end that will retry, awaits a worker thread that records 20 events."""
+
+    async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+        if data.will_retry:
+
+            def worker() -> None:
+                for i in range(20):
+                    transcript().info(f"retry hook {i}")
+
+            await anyio.to_thread.run_sync(worker)
+
+
+@pytest.fixture
+def retry_worker_hooks() -> Generator[RetryWorkerHooks, None, None]:
+    yield from _create_mock_hooks("test_retry_worker_hooks", RetryWorkerHooks)
+
+
+@pytest.mark.parametrize("log_realtime", [True, False])
+async def test_worker_thread_events_from_retrying_attempt_end_hook_are_in_error_retries(
+    retry_worker_hooks: RetryWorkerHooks, log_realtime: bool
+) -> None:
+    """Events a worker thread awaited by `on_sample_attempt_end(will_retry=True)` records are in the retry's events."""
+    (log,) = await eval_async(
+        Task(dataset=[Sample("sample_1")], solver=_fail_n_times_solver(2)),
+        model="mockllm/model",
+        retry_on_error=1,
+        log_realtime=log_realtime,
+        ctl_server=False,
+    )
+    assert log.samples is not None
+    (retry,) = log.samples[0].error_retries or []
+
+    assert [
+        e.data
+        for e in retry.events or []
+        if isinstance(e, InfoEvent) and str(e.data).startswith("retry hook")
+    ] == [f"retry hook {i}" for i in range(20)]
+
+
 def test_can_subscribe_to_events(mock_hooks: MockHooks) -> None:
     mock_hooks.assert_no_events()
 

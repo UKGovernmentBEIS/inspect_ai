@@ -3,6 +3,7 @@ import contextvars
 import functools
 import os
 import threading
+import time
 import weakref
 from collections import ChainMap, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -62,8 +63,8 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
-_QUEUED_RECORD_BATCH = 1
-"""Most queued worker-thread records that one scheduled drain runs."""
+_QUEUED_DRAIN_SECONDS = 0.005
+"""About how long one scheduled drain runs queued worker-thread records before it yields the loop."""
 
 
 ET = TypeVar("ET", bound=Event)
@@ -897,12 +898,15 @@ class Transcript:
         hooks may get it twice.
 
         The caller creates the event, so the event keeps its time and span.
-        If the loop is closed, the record is dropped, the transcript does not
-        get the event, and no error goes to the caller. With `asyncio.run` or
-        `anyio.run`, the eval log is written before the loop closes. If the
-        loop is stopped but not closed, or an asyncio loop closes with a drain
-        still pending, the record stays in the queue. A transcript that was
-        created where no loop runs records on the calling thread.
+        If the loop has finished (an asyncio loop is closed, or a trio run has
+        ended) and no drain is pending, the record is dropped, the transcript
+        does not get the event, and no error goes to the caller. With
+        `asyncio.run` or `anyio.run`, the eval log is written before the loop
+        finishes. A record queued while a drain is pending stays in the queue
+        if the loop finishes before that drain runs it, and so does a record
+        a drain could not reschedule for (see `_drain_queued_events`). A
+        transcript that was created where no loop runs records on the calling
+        thread.
         """
         loop_thread = self._loop_thread
         if loop_thread is None or loop_thread.ident == threading.get_ident():
@@ -931,45 +935,52 @@ class Transcript:
                         self._queued_records.remove(queued)
 
     def _drain_queued_events(self) -> None:
-        """Record up to `_QUEUED_RECORD_BATCH` queued events, then schedule another drain if more remain.
+        """Record queued events for about `_QUEUED_DRAIN_SECONDS`, then schedule another drain if more remain.
 
         The loop has one drain pending at a time (two threads that record at
-        the same moment may each schedule one), so it runs at most one batch
-        per loop turn and gives other tasks a turn between batches. The drain
-        clears `_drain_scheduled` before it counts the queue, so a record
-        queued during the drain schedules the next one. A worker that records
-        faster than the subscribers run builds a backlog that the loop works
-        off in batches; nothing slows the worker down.
+        the same moment may each schedule one), so a loop turn spends about
+        `_QUEUED_DRAIN_SECONDS` on queued records, plus the time of the last
+        record a drain starts, and other tasks get a turn between drains. The
+        drain clears `_drain_scheduled` before it runs records, so a record
+        queued during the drain that the drain does not run schedules the
+        next one. A worker that records faster than the subscribers run
+        builds a backlog that the loop works off about `_QUEUED_DRAIN_SECONDS`
+        per turn; nothing slows the worker down, and the saved-result flush
+        (`_flush_queued_events`) runs what remains. If the loop has finished,
+        the drain does not reschedule and the remaining records stay in the
+        queue.
         """
         self._drain_scheduled = False
-        self._flush_queued_events(_QUEUED_RECORD_BATCH)
+        deadline = time.monotonic() + _QUEUED_DRAIN_SECONDS
+        while self._queued_records and time.monotonic() < deadline:
+            self._queued_records.popleft()()
         if self._queued_records and not self._drain_scheduled:
             assert self._loop_thread is not None
             self._drain_scheduled = True
-            self._loop_thread.call_soon(self._drain_queued_events)
+            try:
+                self._loop_thread.call_soon(self._drain_queued_events)
+            except RuntimeError:
+                self._drain_scheduled = False
 
-    def _flush_queued_events(self, limit: int | None = None) -> None:
+    def _flush_queued_events(self) -> None:
         """Record the events that other threads queued before this call, without yielding to the loop.
 
         A worker thread that has returned may still have events in the queue
         (see `_on_loop_thread`). The places that write a transcript into a
-        saved result call this first: the sample in the eval log, the
-        re-scored sample, and the checkpoint snapshot. Because it does not
+        saved result call this first: the sample in the eval log, the events
+        of a retried attempt, the re-scored sample, and the checkpoint
+        snapshot. Because it does not
         yield, no other task can change state between a caller's state
         capture and its transcript export. Other readers see a worker-thread
         event once a scheduled drain has recorded it. An event that a
         subscriber's own joined worker thread records during this call
         misses that saved result, and a later drain records it. Must be
         called on the loop thread.
-
-        Args:
-            limit: Record at most this many queued events.
         """
         assert self._loop_thread is None or (
             self._loop_thread.ident == threading.get_ident()
         )
-        count = len(self._queued_records)
-        for _ in range(count if limit is None else min(count, limit)):
+        for _ in range(len(self._queued_records)):
             # a record may run a nested call that takes records counted here
             if not self._queued_records:
                 return
