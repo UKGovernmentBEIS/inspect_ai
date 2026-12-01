@@ -15,9 +15,10 @@ or drained, and stays listed as finished once it ends.
 Each task sets up its own sandboxes (a provider's `task_init`) inside its
 attempt, so the dispatcher never waits for an image build: a task without
 sandboxes starts at once, a task holds its slot while it builds, and a
-setup failure ends only that task, which is retried like any other task
-failure. Setup never changes the process's working directory or
-environment: Inspect makes relative config paths absolute against the task
+setup failure for a task's seed samples ends only that task, which is
+retried like any other task failure (a failure for samples added to a
+running task errors only those samples). Setup never changes the
+process's working directory or environment: Inspect makes relative config paths absolute against the task
 directory before a provider sees them, and every provider call runs in the
 launch directory. The `ContextVar` state a provider binds in `task_init` is
 captured per setup, so each `task_cleanup` sees the state its own
@@ -386,13 +387,18 @@ preview sets up nothing (`test_preview_runs_no_setup`).
   starts other tasks meanwhile, so a task with no sandboxes, or whose
   configurations are set up, starts at once
   (`test_sandbox_free_task_runs_while_another_task_builds`).
-- **Failure.** A setup error ends only that task, with its error log, and
-  it is retried under `task_retry_attempts`
-  (`test_setup_failure_ends_only_its_task_and_is_retried`). A failed
+- **Failure.** A setup error for a task's seed samples ends only that
+  task, with its error log, and it is retried under `task_retry_attempts`
+  (`test_setup_failure_ends_only_its_task_and_is_retried`). Such a
   configuration is not marked set up, so a retry, or another task that
-  needs it, runs `task_init` again; a call that raised gets no
-  `task_cleanup`, so the provider releases what it allocated before
-  raising. The provider docs state this repeat-call rule.
+  needs it, runs `task_init` again. A setup error for samples added to a
+  running task is an ordinary error of each of those samples, counted
+  under `fail_on_error` ([sample-source.md](sample-source.md)). That configuration's
+  failure is kept for the run: later added samples get the same error,
+  and a later task's seed samples fail that attempt with it, without
+  another `task_init`. A call that raised gets no `task_cleanup`, so the
+  provider releases what it allocated before raising. The provider docs
+  state these repeat-call rules.
 - **Cancellation.** Cancelling an attempt during its `task_init` cancels
   that call, and nothing is marked set up.
 
@@ -489,8 +495,9 @@ worker threads can.
   `PrerequisiteError` naming the migration (put the values in the config
   and pass them to the subprocesses `task_init` starts; "Lifecycle Methods"
   in the provider docs), before the
-  provider's `task_init` runs; the error ends that task like any setup
-  error (`test_non_docker_task_init_environment_is_refused`). An empty
+  provider's `task_init` runs; the error is handled like any setup error
+  (it ends the task for seed samples and errors the sample for added
+  ones; `test_non_docker_task_init_environment_is_refused`). An empty
   mapping, every provider's default, is unaffected.
 - **Subprocesses keep their ordinary `cwd`**, the process directory, in
   setup as in samples. Compose resolves a compose file's own paths against
@@ -598,9 +605,6 @@ Tests: `test_setup_bindings_per_configuration`,
   - An abort that interrupts a header write can leave a partial log file,
     and the returned log's `location` names the file the attempt was
     writing, written or not.
-  - A task's setup failure fails the task, not the whole run, but a sample
-    a `SampleSource` adds whose own configuration fails to set up fails
-    its whole task too ("Not this design").
   - A task pause or resume of a queued task that has never registered
     answers "not found".
   - Tasks whose `task:id` selectors name each other must be added in one
@@ -744,13 +748,14 @@ Alternatives for the handles are in
   rewrite or, on failure, delete those samples' `.compose.yaml` when the
   config is an inline `ComposeConfig` or missing. A compose file path is
   unaffected.
-- **Failures.** A sandbox setup error and a failed log initialisation end
-  only that task with its error log, and it is retried under
-  `task_retry_attempts`, rather than failing the run. A bad adaptive
-  setting on an added task stays inside that task too: either the task
-  fails as above, or its samples error under the task's normal
-  sample-error policy, and a task attempt that succeeds despite errored
-  samples is not retried.
+- **Failures.** A sandbox setup error for seed samples and a failed log
+  initialisation end only that task with its error log, and it is retried
+  under `task_retry_attempts`, rather than failing the run. A setup error
+  for an added sample errors only that sample ("Sandbox setup in the
+  attempt"). A bad adaptive setting on an added task stays inside that
+  task too: either the task fails as above, or its samples error under the
+  task's normal sample-error policy, and a task attempt that succeeds
+  despite errored samples is not retried.
 - **Logs.** An ordinary task cancelled before it starts is returned by
   `eval()` with the abort error log ("Task cancelled by user (abort)") and
   an empty `location`, as code reading `log.location` can already see for a
@@ -782,9 +787,6 @@ Alternatives for the handles are in
   it, as an added task's lazily created controller is: remember each
   retune and apply the matching ones when a controller is created
   ([#6645](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6645)).
-- A failed sandbox setup for one sample a `SampleSource` (or a handle)
-  adds failing only that sample rather than its task
-  ([#6646](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6646)).
 - Task pause and resume of a queued task that has never registered. It
   needs the pause directives to look in the queued registry first and a
   pause gate that keeps holding the task's samples after it starts; a
