@@ -7,7 +7,7 @@ silently poisoning results.
 
 The implementations skip the network entirely when the destination already
 exists with a matching checksum, retry on transient HTTP failures (408, 429,
-5xx) using the same policy as model providers, and write atomically via a
+5xx, as for model providers, plus GitHub's 618), and write atomically via a
 sibling tempfile + rename so a failed download never leaves a partial file
 in place. Each call gets its own uniquely named `<name>.<random>.partial`
 tempfile, so concurrent calls for the same destination don't collide; a
@@ -47,8 +47,9 @@ def download(
     """Download a file and verify its SHA256 checksum.
 
     If `dest` already exists and its checksum matches, the download is
-    skipped. Retries on transient HTTP errors (408, 429, 5xx) with
-    exponential backoff; gives up immediately on other 4xx responses.
+    skipped. Retries on transient HTTP errors (408, 429, 5xx, and GitHub's
+    618) with exponential backoff; gives up immediately on other 4xx
+    responses.
 
     The download is streamed to a sibling tempfile and atomically renamed
     to `dest` only after the checksum has been verified, so a failed or
@@ -82,7 +83,7 @@ def download(
     @retry(
         wait=wait_exponential_jitter(),
         stop=stop_after_attempt(5) | stop_after_delay(60),
-        retry=retry_if_exception(httpx_should_retry),
+        retry=retry_if_exception(_should_retry),
         before_sleep=log_httpx_retry_attempt(f"download {url}"),
     )
     def _stream_to_tmp() -> str:
@@ -160,6 +161,18 @@ def gdrive_download(file_id: str, sha256: str, dest: Path) -> Path:
             tmp.unlink()
 
     return dest
+
+
+def _should_retry(ex: BaseException) -> bool:
+    """Retry like `httpx_should_retry`, plus GitHub's release-asset CDN 618.
+
+    The CDN occasionally answers 618 ("jwt:expired") for a signed asset URL.
+    Each retry re-requests the original URL, whose redirect yields a freshly
+    signed one.
+    """
+    return httpx_should_retry(ex) or (
+        isinstance(ex, httpx.HTTPStatusError) and ex.response.status_code == 618
+    )
 
 
 def _partial_path(dest: Path) -> Path:
