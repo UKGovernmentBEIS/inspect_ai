@@ -10,8 +10,10 @@ import pytest
 
 from inspect_ai import Task, eval
 from inspect_ai.analysis import (
+    Column,
     EvalModel,
     EvalSentinelStats,
+    EventColumn,
     EventTiming,
     SampleColumn,
     SampleSentinelStats,
@@ -299,6 +301,10 @@ def test_samples_df_reads_sentinel_stats_without_an_eval_logs_samples(
     assert len(samples_df(log, columns=SampleSentinelStats)) == 2
 
 
+# a field no event has a value for
+MISSING: Column = EventColumn("missing", path="modified")
+
+
 def _sentinel_only(event: Event) -> bool:
     return event.event == "sentinel"
 
@@ -322,6 +328,12 @@ def test_a_log_with_no_sentinel_events_gives_the_columns_and_no_rows(
         )
         assert len(some) == len(EVENTS)
         assert set(some.columns) == set(none.columns)
+        # typed as a read of the log alone types them, all-missing ones too
+        alone = events_df(log, columns=[*columns, MISSING], filter=_sentinel_only)
+        beside = events_df(
+            logs, columns=[*columns, MISSING], filter=_sentinel_only, parallel=parallel
+        )
+        assert beside["missing"].dtype == alone["missing"].dtype
 
 
 def test_parallel_reads_type_columns_as_serial_ones_do(tmp_path: Path) -> None:

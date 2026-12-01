@@ -540,7 +540,7 @@ from inspect_ai.analysis import (
 )
 
 samples = samples_df(
-    logs="logs", 
+    logs="logs",
     columns = SampleSummary + SampleSentinelStats
 )
 ```
@@ -749,7 +749,7 @@ def sentinel_event_filter(event: Event) -> bool:
     return event.event == "sentinel"
 
 sentinel_events = events_df(
-    logs="logs", 
+    logs="logs",
     columns=EventTiming + SentinelEventColumns,
     filter=sentinel_event_filter
 )
