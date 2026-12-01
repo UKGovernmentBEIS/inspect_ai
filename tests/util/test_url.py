@@ -104,6 +104,7 @@ def test_url_for_display_redacts_userinfo_query_and_fragment(
         "https://cdn.example/npm/react@18/index.js",
         "HTTP://Example.COM:8080/Path/",
         "https://files.example/data.zip?",
+        "https://:8443/docs/manual",
         "files.example/data.zip",
         "",
     ],
@@ -118,6 +119,8 @@ def test_url_for_display_returns_other_urls_as_given(url: str) -> None:
         "http://u:pw@[::1/f?k=v",
         "user:pw@files.example/f.bin",
         "https:/user:pw@files.example/f.bin",
+        "https://:8443/user:pw@files.example/f.bin",
+        "https://user:pw@:8443/f.bin",
     ],
 )
 def test_url_for_display_replaces_a_malformed_url_whole(url: str) -> None:

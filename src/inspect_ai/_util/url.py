@@ -10,15 +10,15 @@ def url_for_display(url: str) -> str:
     Userinfo, the query and the fragment are each replaced by `<redacted>`, so
     the result is visibly not the URL that was requested. A URL with none of
     them is returned as given. A string that cannot be parsed, or that has an
-    `@` but no host to attach it to (a missing scheme or slash), is replaced
-    whole. Credentials in the path are not recognised, including a password
-    whose unencoded `/` ends the host early.
+    `@` but no host to attach it to (a missing scheme, slash or host name), is
+    replaced whole. Credentials in the path are not recognised, including a
+    password whose unencoded `/` ends the host early.
     """
     try:
         parts = urlsplit(url)
     except ValueError:
         return REDACTED
-    if not parts.netloc and "@" in url:
+    if not parts.hostname and "@" in url:
         return REDACTED
     _, has_userinfo, host = parts.netloc.rpartition("@")
     if not (has_userinfo or parts.query or parts.fragment):
