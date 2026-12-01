@@ -390,6 +390,11 @@ SampleTerminalOutcome = Literal["completed", "errored", "cancelled"]
 ScoresByScorer: TypeAlias = dict[str, SampleScore]
 
 
+def _sandbox_setup_failed(error: Exception) -> RuntimeError:
+    """The error an added sample raises when its sandbox setup failed."""
+    return RuntimeError(f"Sandbox setup failed: {exception_message(error)}")
+
+
 def _single_failure(ex: BaseException) -> bool:
     """Whether `ex` is an exception group that holds exactly one failure, through any groups nested in it."""
     if not isinstance(ex, BaseExceptionGroup):
@@ -3326,17 +3331,30 @@ async def _task_run_sample_attempt(
                         sample_summary,
                     )
 
-                if sandbox_setup_error is not None:
-                    raise RuntimeError(
-                        "Sandbox setup failed: "
-                        f"{exception_message(sandbox_setup_error)}"
+                # a failed setup the attempt will score (`score_on_error`, no
+                # retries left) is raised where solver errors are recorded,
+                # so it reaches scoring, without a sandbox
+                score_setup_error = (
+                    sandbox_setup_error is not None
+                    and score_on_error
+                    and attempt.retries_remaining == 0
+                )
+                if sandbox_setup_error is not None and not score_setup_error:
+                    raise _sandbox_setup_failed(
+                        sandbox_setup_error
                     ) from sandbox_setup_error
 
-                async with sandboxenv_cm:
+                async with (
+                    contextlib.nullcontext() if score_setup_error else sandboxenv_cm
+                ):
                     try:
                         # update active sample wth sandboxes now that we are initialised
                         # (ensure that we still exit init context in presence of sandbox error)
                         try:
+                            if sandbox_setup_error is not None:
+                                raise _sandbox_setup_failed(
+                                    sandbox_setup_error
+                                ) from sandbox_setup_error
                             # publish the environments (the interim-scoring
                             # pass binds them into its scoring context —
                             # design/ctl/interim-scoring.md) and derive the
@@ -3779,7 +3797,8 @@ async def _task_run_sample_attempt(
                             scoring_finished = True
 
                             # run task cleanup if required (inside sandbox context)
-                            if cleanup is not None:
+                            # no solver ran for a failed setup
+                            if cleanup is not None and not score_setup_error:
                                 with anyio.CancelScope(shield=True):
                                     try:
                                         await cleanup(state)

@@ -1801,6 +1801,45 @@ def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None
     assert errored.error is not None
 
 
+@pytest.mark.parametrize("retries", [0, 1])
+async def test_sample_source_failed_sandbox_setup_is_scored_on_error(
+    retries: int,
+) -> None:
+    # under score_on_error the failed setup is scored on its final attempt,
+    # without a sandbox, like any other sample error
+    _sandbox_events.clear()
+    scored: list[tuple[str | int, int]] = []
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    source = _AddedSandboxSource(
+        [[Sample(id="bad1", input="bad1", target="ok", sandbox=bad)]]
+    )
+
+    with anyio.fail_after(30):
+        logs = await eval_async(
+            Task(
+                dataset=source,
+                solver=[generate()],
+                scorer=_record_scored_ids(scored),
+                fail_on_error=False,
+            ),
+            model="mockllm/model",
+            score_on_error=True,
+            retry_on_error=retries,
+        )
+
+    [log] = logs
+    assert log.status == "success"
+    assert log.samples is not None
+    [errored] = [sample for sample in log.samples if sample.id == "bad1"]
+    assert errored.error is not None
+    assert "Sandbox setup failed" in errored.error.message
+    assert len(errored.error_retries or []) == retries
+    assert errored.scores is not None and "_record_scored_ids" in errored.scores
+    assert sorted(scored) == [("bad1", 1), ("seed", 1)]
+    assert _sandbox_events.count("task_init:bad") == 1
+    assert "sample_init:bad" not in _sandbox_events
+
+
 class _EarlyStoppingStub:
     """Minimal EarlyStopping implementation (never stops anything)."""
 
