@@ -170,7 +170,7 @@ def _publish_completion(result: "ExecuteToolsResult", event: "ToolEvent") -> Non
     from inspect_ai._sentinel._dispatch import sentinel_tool_completed
     from inspect_ai._sentinel._provenance import completes, tool_event_call
 
-    if event.execution_id is None or event.failed or not completes(event.error):
+    if event.execution_id is None or not completes(event):
         return
     message = result.messages[0] if result.messages else None
     if isinstance(message, ChatMessageTool):
@@ -1258,7 +1258,6 @@ async def _apply_tool_review(
         output,
         tool_def.viewer if tool_def else None,
         conversation,
-        execution_id=execution_id,
     )
     if review is not None and review.decision == "terminate":
         raise TerminateSampleError("Tool result reviewer requested termination.")

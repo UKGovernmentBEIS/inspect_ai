@@ -18,7 +18,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
 )
 from inspect_ai.model._message_ids import content_sha256, same_content
-from inspect_ai.tool._tool_call import ToolCall, ToolCallError
+from inspect_ai.tool._tool_call import ToolCall
 
 if TYPE_CHECKING:
     from inspect_sentinel import HumanDecision
@@ -63,16 +63,19 @@ def model_visible(result: ChatMessageTool) -> str:
     return _content_key(result)
 
 
-def completes(error: ToolCallError | None) -> bool:
-    """Whether a native execution that ran its tool and returned a result with `error` completes, publishing the records of the decisions made before it ran (`Reviews.complete`).
+def completes(event: ToolEvent) -> bool:
+    """Whether a native execution completed, publishing the records of the decisions made before it ran (`Reviews.complete`): live once its executor has the outcome, and in replay from the logged `ToolEvent`.
 
-    Not one refused before its tool ran (`parsing`, `approval`), cancelled (`cancelled`: a call a fail-fast turn did not run, or one cancelled with a sibling or its sample) or timed out (`timeout`). A log records an operator's cancellation of a running call as a timeout, so live and replay treat every timeout alike.
+    It completes where its tool ran and returned: the event is not pending and not failed, its review was not cancelled (`review_cancelled`), and its error, if any, is not one of a call refused before its tool ran (`parsing`, `approval`), cancelled (`cancelled`: a call a fail-fast turn did not run, one cancelled with a sibling or its sample, or a turn an operator's transport cancelled) or timed out (`timeout`). A log records an operator's cancellation of a running call as a timeout, so live and replay treat every timeout alike.
     """
-    return error is None or error.type not in (
-        "parsing",
-        "approval",
-        "cancelled",
-        "timeout",
+    return (
+        not event.pending
+        and not event.failed
+        and not event.review_cancelled
+        and (
+            event.error is None
+            or event.error.type not in ("parsing", "approval", "cancelled", "timeout")
+        )
     )
 
 
@@ -249,11 +252,9 @@ class Reviews:
 class _HeldBridged(NamedTuple):
     decision: "HumanDecision"
     digest: str
-    judged: str | None
-    """At `tool_result`, the result the person judged (`result_digest`)."""
+    result: str | None
+    """The digest of the result the decision is bound to: at `tool_result`, the one the person judged (`result_digest`); in replay at `tool_call`, the one live published it as covering (`SentinelEvent.covered_digest`); live at `tool_call`, none, so the request's one result of the execution."""
     conversation: str
-    covered: str | None
-    """In replay, at `tool_call`, the result live published the decision as covering (`SentinelEvent.covered_digest`)."""
     bound: Callable[[str], None] | None
     """Live, at `tool_call`, called with the digest of the result the decision is published as covering, to record it on the decision's event."""
 
@@ -310,9 +311,8 @@ class BridgedReviews:
                 _HeldBridged(
                     decision,
                     digest,
-                    judged if decision.stage == "tool_result" else None,
+                    judged if decision.stage == "tool_result" else covered,
                     conversation,
-                    covered if decision.stage == "tool_call" else None,
                     bound if decision.stage == "tool_call" else None,
                 )
             )
@@ -343,7 +343,7 @@ class BridgedReviews:
             digests: list[str] | None = None
             waiting: list[_HeldBridged] = []
             for held in self._held.pop(execution_id):
-                wanted = held.judged if held.judged is not None else held.covered
+                wanted = held.result
                 if wanted is not None:
                     if digests is None:
                         digests = [result_digest(message) for message in messages]

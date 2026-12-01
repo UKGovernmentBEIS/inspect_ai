@@ -16723,10 +16723,11 @@ def test_overlapping_executions_of_one_call_id_are_covered_once_each_review_is_d
     assert [len(step.reviewed_results or []) for step in replay.values()] == expected
 
 
+@pytest.mark.parametrize("version", ["0.3.292", "0.3.293.dev80+g238c91045"])
 def test_a_log_from_before_tagged_results_gets_no_record_from_its_tool_events(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
-    """`ToolEvent.execution_id` predates the records: a log from 0.3.292, whose results record no execution, replays a person's turn approval with no record, though its `ToolEvent`s name their executions."""
+    """`ToolEvent.execution_id` predates the records: a log written before them (no `ToolEvent.origin`, no tagged results) replays a person's turn approval with no record, though its `ToolEvent`s name their executions."""
     Panel("approve", "fine").install(monkeypatch)
     log, _, replay = p_run(
         p_tool_loop(),
@@ -16749,6 +16750,9 @@ def test_a_log_from_before_tagged_results_gets_no_record_from_its_tool_events(
         if isinstance(e, ModelEvent)
         else e.model_copy(update={"execution_id": None})
         if isinstance(e, ReviewEvent)
+        # an earlier log's `ToolEvent` records no origin
+        else e.model_copy(update={"origin": None})
+        if isinstance(e, ToolEvent)
         else e
         for e in sample.events
     ]
@@ -16758,7 +16762,9 @@ def test_a_log_from_before_tagged_results_gets_no_record_from_its_tool_events(
         old_events,
         [],
         sample_uuid=sample.uuid or "",
-        eval_info=EvalInfo.from_eval(log.eval)._replace(inspect_ai_version="0.3.292"),
+        # whatever its version: a development build before these records reports
+        # a later one
+        eval_info=EvalInfo.from_eval(log.eval)._replace(inspect_ai_version=version),
     )
     assert p_last_input(old).human_decisions
     assert all(
@@ -17970,7 +17976,11 @@ def test_a_result_digest_is_of_the_id_and_what_the_result_shows() -> None:
 def test_an_execution_completes_only_where_its_tool_ran_and_returned(
     error: ToolCallError | None, completed: bool
 ) -> None:
-    assert completes(error) is completed
+    event = p_host_run(p_add("c", 1, 1), "e1", error=error)
+    assert completes(event) is completed
+    # nor one that failed, or whose review was cancelled
+    assert not completes(event.model_copy(update={"failed": True}))
+    assert not completes(event.model_copy(update={"review_cancelled": True}))
 
 
 def test_a_native_turn_approval_covers_the_first_attempt_at_each_call() -> None:

@@ -28,9 +28,9 @@ class ReviewEvent(BaseEvent):
     """Explanation for decision."""
 
     execution_id: str | None = Field(default=None)
-    """The execution whose result was reviewed: the `execution_id` of the call's `ToolEvent`. Replay finds an execution's review by it.
+    """The execution whose result was reviewed: the `execution_id` of the call's `ToolEvent`, which its result message records while a sentinel checks the call. Replay finds an execution's review by it.
 
-    `None` in logs written before this field.
+    `None` without a sentinel, and in logs written before this field.
 
     Experimental: not yet a stable API; may change without notice.
     """
