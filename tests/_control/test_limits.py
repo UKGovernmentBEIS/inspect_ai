@@ -45,10 +45,12 @@ def _reset_all_states() -> None:
     """
     from inspect_ai._control.config_record import reset_process_config_updates
     from inspect_ai._control.max_tasks import reset_max_tasks_override
+    from inspect_ai.util._concurrency import reset_connection_ceilings
     from inspect_ai.util._limit_overrides import reset_sample_limit_overrides
 
     clear_all_eval_states()
     init_concurrency()  # resets the sandbox and subprocess limiter registries
+    reset_connection_ceilings()
     reset_generate_config_overrides()
     reset_max_tasks_override()
     reset_sample_limit_overrides()
@@ -425,12 +427,57 @@ async def test_limits_adaptive_empty_when_no_controllers() -> None:
     assert result["adaptive"] == []
 
 
-async def test_limits_max_connections_not_adjustable_without_controllers() -> None:
+async def test_limits_max_connections_stored_without_controllers() -> None:
     register_eval("e1", 5, task_id="t1")  # no adaptive controllers registered
     result = await task_limits("t1", max_connections=30)
     assert result is not None
     assert result["adaptive"] == []
-    assert any("max_connections is not adjustable" in w for w in result["warnings"])
+    assert any(
+        "max_connections is stored; it applies to adaptive controllers created later"
+        in w
+        for w in result["warnings"]
+    )
+
+
+async def test_max_connections_retune_reaches_controller_created_later() -> None:
+    """A retune made before a model's first generate reaches its new controller."""
+    from inspect_ai._control.eval_state import reset_run_registries
+    from inspect_ai._control.limits import process_limits
+    from inspect_ai.model import get_model
+    from inspect_ai.util._concurrency import adaptive_controllers
+
+    await process_limits(max_connections=3)
+
+    model = get_model("mockllm/model")
+    await model.generate("hello")  # creates the model's adaptive controller
+    [ctrl] = adaptive_controllers()
+    assert ctrl.name == "mockllm/model"
+    assert (ctrl.max, ctrl.concurrency) == (3, 3)
+    assert ctrl.history[-1][3:] == (3, "manual")  # clamped at creation
+
+    # the stored retunes end with the run
+    reset_run_registries()
+    init_concurrency()
+    later = await _register_controller(name="mockllm/model", max=100, start=50)
+    assert later.max == 100
+
+
+async def test_max_connections_stored_retunes_select_like_live_ones() -> None:
+    """Stored retunes apply in order, and an exact name match beats a prefix."""
+    from inspect_ai._control.limits import process_limits
+
+    await process_limits(max_connections=50)
+    await process_limits(max_connections=30, model="gpt-4")
+
+    # nothing else matches yet, so `gpt-4` selects a prefix match; the later
+    # retune wins over the earlier global one
+    turbo = await _register_controller(name="openai/gpt-4-turbo", max=100)
+    assert turbo.max == 30
+    # an exact match for `gpt-4` selects only that controller
+    gpt4 = await _register_controller(name="openai/gpt-4", max=100)
+    assert gpt4.max == 30
+    mini = await _register_controller(name="openai/gpt-4-mini", max=100)
+    assert mini.max == 50
 
 
 # ---------------------------------------------------------------------------
@@ -2403,6 +2450,31 @@ async def test_config_update_model_filter_stamped_in_provenance() -> None:
     live.updates.clear()
     await process_limits(max_connections=40)
     assert live.updates[0].provenance.metadata == {}
+
+
+async def test_config_update_max_connections_recorded_without_controllers() -> None:
+    """A retune matching no controller is stored, and recorded when made."""
+    from inspect_ai._control.limits import process_limits
+
+    live = _RecordingLive()
+    _register_with_live("e1", "t1", live)
+    await _register_controller(name="openai/gpt-4", max=100, start=50)
+
+    result = await process_limits(max_connections=30, model="claude")
+    assert result["persisted"] == {"max_connections": True}
+    [update] = live.updates
+    assert update.scope == "process"
+    assert update.provenance.metadata == {"max_connections_model": "claude"}
+    change = update.changes[0]
+    assert (change.config, change.name) == ("generate", "max_connections")
+    # no controller to read: each log fills it from its launch config
+    assert (change.value, change.previous) == (30, None)
+
+    # a re-send of the same retune is a no-op
+    live.updates.clear()
+    result = await process_limits(max_connections=30, model="claude")
+    assert result["persisted"] is None
+    assert live.updates == []
 
 
 async def test_config_update_mixed_scopes_split_by_scope() -> None:

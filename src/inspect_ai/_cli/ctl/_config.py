@@ -392,7 +392,8 @@ def _applied_knob_names(
             (
                 "--max-connections",
                 max_connections,
-                bool(limits_view.get("adaptive")),
+                # stored for controllers created later even when none is live
+                True,
             ),
             (
                 "--key",
