@@ -136,6 +136,30 @@ class ResolvedReview(NamedTuple):
     request_id: str | None
 
 
+def keep_resolved_reviews(
+    received: "ReceivedCall", request_id: str, result: dict[str, Any]
+) -> None:
+    """Keep the sidecar's record of each resolved question in a `request_result` answer, for the eval's log.
+
+    Every answer is kept from, whatever it was asked for: a later one may fail, or no longer hold the records.
+
+    Args:
+        received: Inspect's record of the call.
+        request_id: The `x-irid` the sidecar was asked about.
+        result: The sidecar's answer.
+    """
+    listed = result.get("reviews")
+    if result.get("records") != "held" or not isinstance(listed, list):
+        return
+    for record in listed:
+        if (
+            isinstance(record, dict)
+            and isinstance(record.get("id"), str)
+            and record.get("resolution") is not None
+        ):
+            received.reviews_resolved[record["id"]] = ResolvedReview(record, request_id)
+
+
 @dataclass
 class Send:
     """One send of a paused call's request, timed on the sample clock.
@@ -301,13 +325,15 @@ class ReceivedCall:
         when the person answered, in seconds since the epoch.
         """
         self.reviews_resolved: dict[str, ResolvedReview] = {}
-        """The sidecar's latest record of each resolved question about the call, by question id, once Inspect has checked whether a person's answer to it was used."""
+        """The sidecar's latest record of each resolved question about the call, by question id, from every answer of the sidecar's that held it."""
+        self.reviews_checked: set[str] = set()
+        """The ids of the resolved questions for which Inspect has checked whether a person's answer was used."""
         self.cancelled: "CancelledCall | None" = None
         """What the sidecar said of the call once Inspect had cancelled it there, or None for a call Inspect didn't cancel."""
         self.reported = False
         """Whether what the sidecar said of the call is in the transcript."""
         self.reviews_logged: set[str] = set()
-        """The ids of the resolved questions whose records are in the eval's log: typed, on the event of their step, or, for a question no event carries, as an info event."""
+        """The ids of the resolved questions whose records are in the eval's log as info events."""
         self.warned_unknown_answers: set[str] = set()
         """The ids of the answered questions that Inspect has warned about.
 

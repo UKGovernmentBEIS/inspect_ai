@@ -394,6 +394,12 @@ async def probe(client: _Client) -> Sidecar | NoSidecar:
     # what goes into the eval's log only: a value that can't be one is left
     # out, as a sidecar that doesn't say leaves it
     sentinel = info.get("sentinel")
+    if isinstance(sentinel, str) and _replaced(sentinel, _credentials(base_url)) != (
+        sentinel
+    ):
+        # the name is logged, and one that repeats a secret of the base URL
+        # would log it
+        sentinel = None
     withheld = info.get("results_withheld")
     return Sidecar(
         origin,

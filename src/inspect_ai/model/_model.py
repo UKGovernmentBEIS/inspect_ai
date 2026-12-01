@@ -1323,12 +1323,10 @@ class Model:
                 from inspect_ai._sentinel._sidecar._events import (
                     record_cancelled_call,
                 )
-                from inspect_ai._sentinel._sidecar._review import (
-                    log_unplaced_reviews,
-                )
+                from inspect_ai._sentinel._sidecar._review import log_reviews
 
                 record_cancelled_call(receiving, through_sidecar.sidecar, generate_id)
-                log_unplaced_reviews(receiving)
+                log_reviews(receiving)
             if attempts is not None:
                 judged_for = count_judging_as_waiting(
                     receiving,

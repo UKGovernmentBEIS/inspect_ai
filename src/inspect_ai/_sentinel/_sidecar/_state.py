@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING
 
+from .._stats import sample_resumed
 from ._endpoint import SentinelProxyError, Sidecar
 from ._task import MONITOR_STATE_COPY, attempt_number, task_sidecars
 
@@ -79,7 +80,9 @@ def sidecar_sample_stats(
     sample = sample_active()
     if sidecars is None or sample is None:
         return []
-    return sidecars.sample_stats(sample_uuid, attempt_number(sample), cancelled)
+    return sidecars.sample_stats(
+        sample_uuid, attempt_number(sample), cancelled, resumed=sample_resumed()
+    )
 
 
 def monitor_state_missing(store: "Store") -> str | None:

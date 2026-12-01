@@ -71,7 +71,7 @@ from ._lookup import (
     ask_request_result,
     request_result,
 )
-from ._received import CancelledCall, ReceivedCall, ResolvedReview, record_send
+from ._received import CancelledCall, ReceivedCall, record_send
 
 if TYPE_CHECKING:
     from inspect_ai.model._response_headers import ResponseHeaders
@@ -498,9 +498,9 @@ _CAUSES = {
 
 
 def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
-    """Keep the sidecar's record of each resolved question about the call, and warn if an answer a person gave here wasn't used.
+    """Warn if an answer a person gave here to a question about the call wasn't used.
 
-    `request_result` returns a record for each question a sentinel asked a person about the call. Once a question is resolved (answered, timed out or cancelled), Inspect keeps its record for the eval's log, and, if the record shows that an answer a person gave here wasn't used, logs a warning that says why, once. The record goes into the log on the event of its step (`record_sidecar_reports`), or, where no event carries it, through `log_unplaced_reviews`.
+    `request_result` returns a record for each question a sentinel asked a person about the call. Once a question is resolved (answered, timed out or cancelled), and its record shows that an answer a person gave here wasn't used, Inspect logs a warning that says why, once. The record itself is kept as each answer arrives (`keep_resolved_reviews`), and goes into the log through `log_reviews` and, typed, on the event of its step (`record_sidecar_reports`).
 
     Args:
         received: Inspect's record of the call.
@@ -513,18 +513,15 @@ def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
         if record.get("resolution") is None:
             continue
         id = record["id"]
-        warned = id in received.reviews_resolved
-        received.reviews_resolved[id] = ResolvedReview(
-            record, received.reviewed_request_id or received.request_id
-        )
-        if not warned:
+        if id not in received.reviews_checked:
+            received.reviews_checked.add(id)
             _warn_if_answer_unused(received, record, result)
 
 
-def log_unplaced_reviews(received: ReceivedCall) -> None:
-    """Log the record of each resolved question about the call that no event in the eval's log carries, once the call is over.
+def log_reviews(received: ReceivedCall) -> None:
+    """Log the sidecar's record of each resolved question about the call as an info event, with the `x-irid` it was asked about, once the call is over.
 
-    A question is typed on the event of its step where the call's reports are written. One that no event carries, as one an earlier try of the call asked, or one about a call whose sample was cancelled before its reports were written, is logged as an info event with the call's `x-irid`, so its record is never lost.
+    A question is also typed on the event of its step, where the call's reports are written. The info event has what the typed record has no field for: the reason given with the answer, when the question was resolved, and the try that asked it. And it has the questions no event carries, as one an earlier try of the call asked.
     """
     from inspect_ai.log._transcript import transcript
 
@@ -558,7 +555,7 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
             `unknown`.
     """
     for id, (decision, _) in received.decisions.items():
-        if id in received.reviews_resolved or id in received.warned_unknown_answers:
+        if id in received.reviews_checked or id in received.warned_unknown_answers:
             continue
         received.warned_unknown_answers.add(id)
         about, _ = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
@@ -1153,7 +1150,7 @@ async def cancel_paused_calls(sample_uuid: str) -> None:
     """
     for request_id, received in _paused_calls.pop(sample_uuid, {}).items():
         await _cancel(received, request_id)
-        log_unplaced_reviews(received)
+        log_reviews(received)
 
 
 async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:

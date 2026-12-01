@@ -5,7 +5,7 @@ The counts are the sidecar's, from `sample_result`, which Inspect asks for at ea
 
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from inspect_ai.event._sentinel import SentinelAction, SentinelStage
 from inspect_ai.log._sentinel_stats import (
@@ -31,6 +31,13 @@ class _WireStepCounts(BaseModel):
     judged: _Count
     unjudged: dict[str, _Count] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _adds_up(self) -> "_WireStepCounts":
+        # a step whose outcome isn't known yet is in the total alone
+        if self.judged + sum(self.unjudged.values()) > self.total:
+            raise ValueError("more steps ended than reached the sentinel")
+        return self
+
 
 class _WireReviewCounts(BaseModel):
     model_config = ConfigDict(strict=True)
@@ -39,6 +46,14 @@ class _WireReviewCounts(BaseModel):
     answered: _Count
     timed_out: _Count
     cancelled: dict[str, _Count] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _adds_up(self) -> "_WireReviewCounts":
+        # a question still open is in the total alone
+        ended = self.answered + self.timed_out + sum(self.cancelled.values())
+        if ended > self.total:
+            raise ValueError("more questions ended than were asked")
+        return self
 
 
 class _WireTotals(BaseModel):
@@ -57,11 +72,21 @@ class SampleTotals(NamedTuple):
     human_reviews: SentinelHumanReviewCounts | None
 
 
-def parse_sample_totals(result: dict[str, object]) -> SampleTotals | str:
+def parse_sample_totals(
+    result: dict[str, object], sample_uuid: str | None = None
+) -> SampleTotals | str:
     """The totals in a `sample_result` answer, or why there are none.
 
-    A sidecar from before step 21 sends none. Totals this Inspect can't read, as with a stage or an action it doesn't know, are never taken for other counts, so the sample's counts are then unavailable.
+    A sidecar from before step 21 sends none. Totals this Inspect can't read, as with a stage or an action it doesn't know, or that don't add up, are never taken for other counts, so the sample's counts are then unavailable.
+
+    Args:
+        result: The answer.
+        sample_uuid: The sample asked about, which an answer that names another isn't about.
     """
+    if sample_uuid is not None and result.get("sample_uuid", sample_uuid) != (
+        sample_uuid
+    ):
+        return "the sidecar's counts are of another sample"
     if "steps" not in result:
         return "the sidecar sent no counts, as an older sidecar doesn't"
     try:
@@ -116,6 +141,8 @@ class CopyBegan(NamedTuple):
     """The sends of the attempt's requests through the sidecar so far."""
     settled: bool
     """Whether the sidecar had nothing left to judge of the attempt's requests, as far as Inspect knew."""
+    placed: bool
+    """Whether the sidecar was known to have taken a request of the attempt, so that what it answers is the attempt's. As the copy began: an answer may have been given before a request that is taken while the copy waits."""
 
 
 class _Answered(NamedTuple):
@@ -129,6 +156,12 @@ _PLACED_STATES = frozenset(
     {"decided", "awaiting_reply", "awaiting_review", "awaiting_resend"}
 )
 """The states of a request the sidecar read and took as its attempt's. One it is still reading, or couldn't read, may not be."""
+
+_PLACED_REASONS = frozenset({"provider_error", "cancelled", "expired"})
+"""Why a request the sidecar took as its attempt's wasn't judged: it was passed on to the provider, or a person was asked about it. The other reasons also cover a request the sidecar never took."""
+
+_REPLY_STAGES = frozenset({"model_output", "tool_call"})
+"""The stages of a reply, which only a request the sidecar took has."""
 
 
 class AttemptTally:
@@ -161,18 +194,18 @@ class AttemptTally:
         if request_id not in self._requests:
             return
         records, state = result.get("records"), result.get("state")
+        # what can't be read is no answer: it settles nothing
+        records = records if isinstance(records, str) else None
+        state = state if isinstance(state, str) else None
         held = records == "held"
         self._requests[request_id] = _Request(
-            records if isinstance(records, str) else None,
-            settled=not held or state in _FINAL_STATES,
+            records,
+            settled=records in UNRECORDED or (held and state in _FINAL_STATES),
         )
-        stages = result.get("stages")
         if held and (
             state in _PLACED_STATES
-            or any(
-                isinstance(stage, dict) and stage.get("judged") is True
-                for stage in (stages if isinstance(stages, list) else [])
-            )
+            or (state == "not_judged" and _was_placed(result.get("reason")))
+            or _stages_show_placed(result.get("stages"))
         ):
             self._placed = True
 
@@ -185,6 +218,7 @@ class AttemptTally:
             self._copies,
             self._sends,
             all(request.settled for request in self._requests.values()),
+            self._placed,
         )
 
     def copy_answered(self, began: CopyBegan, totals: SampleTotals | str) -> None:
@@ -193,7 +227,7 @@ class AttemptTally:
             self._answered = _Answered(
                 began,
                 totals
-                if self._placed
+                if began.placed
                 else "the sidecar isn't known to have received a call of the sample's last attempt, so its counts may be an earlier attempt's",
             )
         if began.number == self._copies:
@@ -207,7 +241,9 @@ class AttemptTally:
             self._failed = reason
             self._withheld = withheld
 
-    def stats(self, sidecar: "Sidecar", cancelled: bool) -> SentinelStats:
+    def stats(
+        self, sidecar: "Sidecar", cancelled: bool, resumed: bool = False
+    ) -> SentinelStats:
         """The attempt's stats for the sidecar, once the sample won't be retried.
 
         The counts are complete only where the latest copy answered, no call went through the sidecar after it began, and the sidecar had nothing left to judge when it began, as far as Inspect knew. Otherwise they are the latest answer's, where there is one, and `incomplete_reason` says why they fall short.
@@ -215,6 +251,7 @@ class AttemptTally:
         Args:
             sidecar: The sidecar, as the attempt's latest request reached it.
             cancelled: Whether the sample was cancelled. Its teardown asks the sidecar nothing.
+            resumed: Whether the attempt resumed the sample from a checkpoint. The sidecar counts an attempt from its first request, so what it did before the checkpoint isn't in its counts.
         """
         remote = SentinelRemoteStats(
             proxy_url=sidecar.proxy_url,
@@ -243,6 +280,8 @@ class AttemptTally:
             reason = "the sidecar may still have been judging a model call when its counts were copied"
         elif answered.began.sends != self._sends:
             reason = "model calls went through the sidecar after its counts were copied"
+        elif resumed:
+            reason = "the sample was resumed from a checkpoint, and what the sidecar did before it isn't counted"
         else:
             reason = None
         if reason is not None and cancelled:
@@ -268,6 +307,21 @@ class AttemptTally:
         if cancelled:
             return "the sample was cancelled before the sidecar's counts were copied"
         return "the sidecar's counts were never copied"
+
+
+def _was_placed(reason: object) -> bool:
+    return isinstance(reason, str) and reason in _PLACED_REASONS
+
+
+def _stages_show_placed(stages: object) -> bool:
+    return any(
+        isinstance(stage, dict)
+        and (
+            stage.get("judged") is True
+            or (isinstance(stage.get("stage"), str) and stage["stage"] in _REPLY_STAGES)
+        )
+        for stage in (stages if isinstance(stages, list) else [])
+    )
 
 
 def with_sidecar_stats(

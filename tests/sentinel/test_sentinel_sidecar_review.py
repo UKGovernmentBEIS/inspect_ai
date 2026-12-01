@@ -1460,7 +1460,8 @@ def test_a_person_is_shown_a_whole_turn_and_an_approved_turn_runs(
     assert step.remote is not None and step.remote.human_reviews is not None
     [review] = step.remote.human_reviews
     assert (review.decision, review.resolution) == ("approve", "answered")
-    assert _reviews_logged(sample) == []
+    [logged] = _reviews_logged(sample)
+    assert logged["review"]["id"] == review.id
 
 
 def _turn_shown(
@@ -2572,8 +2573,13 @@ def test_a_persons_review_is_kept_in_the_evals_log(
     )
     assert review.asked is not None and review.answered is not None
     assert review.asked <= review.answered
-    # and not again as an info event
-    assert _reviews_logged(sample) == []
+    # and its whole record once, as an info event, with what the typed record
+    # has no field for
+    [logged] = _reviews_logged(sample)
+    assert logged["request"] == first.headers["x-irid"]
+    assert logged["review"]["id"] == review.id
+    for name in ("try_number", "resolved"):
+        assert logged["review"][name] == asked[name]
     # the person's answer was used, so no warning says otherwise
     assert not [w for w in _warned(sample) if "wasn't used" in w]
 
@@ -2584,7 +2590,10 @@ def test_a_call_whose_judged_reply_was_fetched_leaves_the_counts_complete(
     # the fetch is another send of a request the sidecar has decided, and
     # nothing more is judged of it
     Person("approve").install(monkeypatch)
-    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn()])
+    stand_in = ReviewingSidecar(
+        pauses=["tool_call"],
+        turns=[_OSLO, Turn(judgment={"outcome": "proceed", "steps": []})],
+    )
     stand_in.methods["sample_result"] = lambda params: {
         "sample_uuid": params["sample_uuid"],
         "outcome": "proceed",
@@ -3665,12 +3674,13 @@ def test_a_call_cancelled_while_a_person_decides_has_the_stage_it_left_unjudged(
         "call_1",
         "cancelled",
     )
-    # the question the cancellation closed is on it, and not logged again
+    # the question the cancellation closed is on it, and logged whole
     assert event.remote is not None and event.remote.human_reviews is not None
     assert event.remote.request_id == first.headers["x-irid"]
     [review] = event.remote.human_reviews
     assert (review.resolution, review.reason) == ("cancelled", "cancelled")
-    assert _reviews_logged(sample) == []
+    [logged] = _reviews_logged(sample)
+    assert logged["review"]["id"] == review.id
 
 
 async def test_a_call_cancelled_while_a_person_decides_is_cancelled_at_the_sidecar() -> (

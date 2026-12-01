@@ -1,6 +1,6 @@
 """Asking a sidecar what it decided of an agent call, after every call that went through it, reply or error alike."""
 
-import math
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Literal, NamedTuple, get_args
@@ -18,6 +18,7 @@ from ._received import (
     JudgingUsage,
     Judgment,
     ReceivedCall,
+    keep_resolved_reviews,
     parse_judging_usage,
     parse_judgment,
     record_judging_time,
@@ -203,6 +204,7 @@ async def ask_request_result(
     result: dict[str, Any] = await received.sidecar.eval_call("request_result", params)
     if received.registration is not None:
         received.registration.tally.answered_about(request_id, result)
+    keep_resolved_reviews(received, request_id, result)
     return Answer(result, restarts_found)
 
 
@@ -650,8 +652,8 @@ def _judging(looked: Looked, answer: Answer) -> Looked:
     if judging_time is not None and (
         isinstance(judging_time, bool)
         or not isinstance(judging_time, int | float)
-        or not math.isfinite(judging_time)
-        or judging_time < 0
+        # an integer no float holds included, which `math.isfinite` raises on
+        or not 0 <= judging_time <= sys.float_info.max
     ):
         raise ValueError(f"The sidecar's judging time can't be read: {judging_time!r}")
     return looked._replace(
@@ -677,7 +679,6 @@ def epoch_seconds(value: object) -> float | None:
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(value)
         or not 0 <= value <= _LATEST_TIME
     ):
         return None

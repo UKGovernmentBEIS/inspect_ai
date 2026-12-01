@@ -22,7 +22,7 @@ def record_sidecar_reports(
 ) -> None:
     """Write what the sidecar said of the call into the transcript.
 
-    Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each stage the call reached that the sidecar didn't judge is an `unjudged` event at the empty path, with the sidecar's reason, whether or not the call has a judgment. Each question a step asked a person is a typed record in `remote.human_reviews`: on the step's root event, or its last where the sidecar sent no root record, or on the `unjudged` event of a step that wasn't judged.
+    Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each stage the call reached that the sidecar didn't judge is an `unjudged` event at the empty path, with the sidecar's reason, whether or not the call has a judgment. Each question a step asked a person is a typed record in `remote.human_reviews`: on the step's root event, or its last where the sidecar sent no root record, or on the `unjudged` event of a step that wasn't judged. `log_reviews` logs its whole record.
 
     Each step is tied to Inspect's own ids, as an in-process sentinel's: a tool stage's to the call's id, and both generate stages to the generate's id, the `uuid` of its first `ModelEvent`.
     """
@@ -49,20 +49,30 @@ def record_sidecar_reports(
         "trimmed": bool(judgment is not None and judgment.trimmed),
     }
     asked = {review["id"]: review for review in looked.reviews or []}
+    # the questions of the judged steps, which no other event carries
+    judged = {
+        id
+        for step in (judgment.steps if judgment is not None else [])
+        for id in step.reviews or []
+    }
+    carried: set[str] = set()
 
     def typed_reviews(ids: list[str]) -> list[dict[str, Any]] | None:
-        return [_typed_review(asked.get(id, {"id": id})) for id in ids] or None
+        # each question once, though an answer lists it twice
+        new = [id for id in dict.fromkeys(ids) if id not in carried]
+        carried.update(new)
+        return [_typed_review(_review_record(id)) for id in new] or None
+
+    def _review_record(id: str) -> dict[str, Any]:
+        # an answer may list a question by its id alone: an earlier one may
+        # have held its record
+        if id in asked:
+            return asked[id]
+        kept = received.reviews_resolved.get(id)
+        return kept.record if kept is not None else {"id": id}
 
     def write(fields: dict[str, Any]) -> None:
-        event = SentinelEvent.model_validate(fields)
-        transcript()._event(event)
-        # only now is a question it carries in the log, and not logged again
-        carried = event.remote.human_reviews if event.remote is not None else None
-        received.reviews_logged.update(
-            review.id
-            for review in carried or []
-            if review.id in received.reviews_resolved
-        )
+        transcript()._event(SentinelEvent.model_validate(fields))
 
     for stage in looked.stages or []:
         if stage.judged:
@@ -83,7 +93,8 @@ def record_sidecar_reports(
                         [
                             id
                             for id, review in asked.items()
-                            if review.get("stage") == stage.stage
+                            if id not in judged
+                            and review.get("stage") == stage.stage
                             and review.get("call") == stage.call
                         ]
                     ),
@@ -222,9 +233,16 @@ def record_cancelled_call(
 ) -> None:
     """Write the stages a call's sidecar didn't judge, for a call Inspect cancelled there that ended before its reports were written, as when its sample's time limit ran out while a person decided."""
     if received.cancelled is not None and not received.reported:
-        record_sidecar_reports(
-            received, received.cancelled.looked, sidecar, generate_id
-        )
+        # Written as the call ends on the error that ended it, which one in
+        # writing the log never replaces.
+        try:
+            record_sidecar_reports(
+                received, received.cancelled.looked, sidecar, generate_id
+            )
+        except Exception as ex:
+            logger.warning(
+                f"What the sentinel sidecar at {sidecar.proxy_url} said of a cancelled call couldn't be logged ({type(ex).__name__})."
+            )
 
 
 async def record_reports_past_limit(

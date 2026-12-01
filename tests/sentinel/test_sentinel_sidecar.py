@@ -37,9 +37,18 @@ from inspect_ai._sentinel._sidecar._endpoint import (
     probe,
     proxy_client,
 )
-from inspect_ai._sentinel._sidecar._lookup import RESULT_WAIT, request_result
+from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
+from inspect_ai._sentinel._sidecar._lookup import (
+    RESULT_WAIT,
+    Looked,
+    ask_request_result,
+    epoch_seconds,
+    request_result,
+)
 from inspect_ai._sentinel._sidecar._received import (
+    Judgment,
     ReceivedCall,
+    SentinelStep,
     receiving_call,
     sending,
 )
@@ -58,6 +67,7 @@ from inspect_ai._sentinel._sidecar._task import (
     _redact_eval_tokens,
     task_sidecars,
 )
+from inspect_ai._sentinel._stats import restore_sentinel_stats, sample_resumed
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.exception import SampleRefusedError, TerminateSampleError
 from inspect_ai.agent import AgentState, react
@@ -79,6 +89,7 @@ from inspect_ai.log._sentinel_stats import (
     SentinelStepCounts,
     eval_sentinel_stats,
 )
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -5771,12 +5782,13 @@ def test_a_steps_question_has_its_record_on_the_steps_root_event(
     [asked] = root.remote.human_reviews
     assert (asked.id, asked.asked) == ("q_1", _at(1794182400.0))
     assert (asked.answered, asked.decision, asked.resolution, asked.reason) == typed
-    # and not again as an info event
-    assert not [
-        e
+    # and its whole record once, as an info event
+    [logged] = [
+        e.data
         for e in sample.events
         if isinstance(e, InfoEvent) and isinstance(e.data, dict) and "review" in e.data
     ]
+    assert logged["review"] == review
 
 
 def test_a_question_of_a_step_with_no_records_is_still_in_the_log() -> None:
@@ -6203,6 +6215,11 @@ def _counts(
     return answer
 
 
+def _was_decided(params: dict[str, Any]) -> dict[str, Any]:
+    # `request_result`, for a request the sidecar judged
+    return {"id": params["id"], **_decided({"outcome": "proceed", "steps": []})}
+
+
 _NAMED_KEY = "weather_rule (http://proxy.test)"
 
 
@@ -6287,7 +6304,10 @@ def test_a_sample_has_the_sidecars_totals_and_inspects_count_of_its_calls(
 def test_a_sample_scored_twice_has_its_last_scorings_counts() -> None:
     stand_in = StandInSidecar(
         info=_NAMED,
-        methods={"sample_result": _counts(_COUNTED, _COUNTED_LATER)},
+        methods={
+            "sample_result": _counts(_COUNTED, _COUNTED_LATER),
+            "request_result": _was_decided,
+        },
     )
     task = Task(
         dataset=[Sample(input="Hi.")],
@@ -6355,7 +6375,10 @@ def test_a_sample_whose_last_copy_failed_has_an_earlier_copys_counts() -> None:
 def test_a_sample_cancelled_after_calls_that_followed_a_scoring_has_its_counts() -> (
     None
 ):
-    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={"sample_result": _counts(_COUNTED), "request_result": _was_decided},
+    )
     task = Task(
         dataset=[Sample(input="Hi.")],
         solver=_scores_then_calls(cancel=True),
@@ -6685,7 +6708,11 @@ def _scores_then_hangs() -> Solver:
 def test_a_sample_ended_by_its_time_limit_has_its_final_scorings_counts() -> None:
     # a time limit ends the agent and not the sample, which is scored
     stand_in = StandInSidecar(
-        info=_NAMED, methods={"sample_result": _counts(_COUNTED, _COUNTED_LATER)}
+        info=_NAMED,
+        methods={
+            "sample_result": _counts(_COUNTED, _COUNTED_LATER),
+            "request_result": _was_decided,
+        },
     )
     task = Task(
         dataset=[Sample(input="Hi.")],
@@ -6729,6 +6756,234 @@ def test_an_older_copy_that_answers_late_doesnt_replace_a_newer_ones_counts() ->
     stats = tally.stats(Sidecar("http://proxy.test", "whole", None), cancelled=False)
     assert stats.complete
     assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+
+
+_STATS_SIDECAR = Sidecar("http://proxy.test", "whole", None)
+
+
+def _judged_tally(first: bool = True) -> AttemptTally:
+    tally = AttemptTally(first)
+    tally.sent("irid-1")
+    return tally
+
+
+def _copied(tally: AttemptTally, resumed: bool = False) -> SentinelStats:
+    tally.copy_answered(tally.copy_began(), parse_sample_totals(_COUNTED))
+    return tally.stats(_STATS_SIDECAR, cancelled=False, resumed=resumed)
+
+
+def test_a_sample_resumed_from_a_checkpoint_isnt_complete() -> None:
+    tally = _judged_tally()
+    tally.answered_about("irid-1", {"records": "held", "state": "decided"})
+
+    assert _copied(tally).complete
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False, resumed=True)
+    assert stats.steps is not None and not stats.complete
+    assert "resumed from a checkpoint" in (stats.incomplete_reason or "")
+
+
+def test_a_resume_is_noted_with_no_sentinel_inside_inspect() -> None:
+    init_transcript(Transcript())
+    assert not sample_resumed()
+
+    restore_sentinel_stats(None, recorded=True)
+
+    assert sample_resumed()
+    init_transcript(Transcript())
+    assert not sample_resumed()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {},
+        {"records": "new"},
+        {"records": ["held"], "state": "decided"},
+        {"records": "held", "state": ["decided"]},
+        {"records": "held", "state": {}},
+    ],
+)
+def test_an_answer_that_cant_be_read_settles_nothing(answer: dict[str, Any]) -> None:
+    tally = _judged_tally()
+    tally.answered_about("irid-1", answer)
+
+    assert not _copied(tally).complete
+
+
+@pytest.mark.parametrize("records", ["unknown", "dropped"])
+def test_a_request_the_sidecar_holds_nothing_of_is_settled(records: str) -> None:
+    tally = _judged_tally()
+    tally.answered_about("irid-1", {"records": records})
+
+    assert _copied(tally).complete
+
+
+def test_a_retrys_copy_that_began_before_its_request_was_taken_has_no_counts() -> None:
+    # what the sidecar answered may be the discarded attempt's, though the
+    # request was taken before the copy settled
+    tally = _judged_tally(first=False)
+    began = tally.copy_began()
+    tally.answered_about("irid-1", {"records": "held", "state": "decided"})
+    tally.copy_answered(began, parse_sample_totals(_COUNTED))
+
+    assert tally.stats(_STATS_SIDECAR, cancelled=False).steps is None
+    assert _copied(tally).complete
+
+
+@pytest.mark.parametrize(
+    "answer,taken",
+    [
+        ({"reason": "provider_error"}, True),
+        ({"reason": "expired"}, True),
+        (
+            {
+                "reason": "error",
+                "stages": [{"stage": "model_output", "judged": False}],
+            },
+            True,
+        ),
+        ({"reason": "unregistered"}, False),
+        ({"reason": "unreadable"}, False),
+        ({"reason": "replaced_attempt"}, False),
+        ({"reason": "error"}, False),
+        ({"reason": ["provider_error"]}, False),
+    ],
+)
+def test_a_retry_whose_request_was_taken_and_not_judged_has_its_counts(
+    answer: dict[str, Any], taken: bool
+) -> None:
+    tally = _judged_tally(first=False)
+    tally.answered_about("irid-1", {"records": "held", "state": "not_judged", **answer})
+
+    assert _copied(tally).complete is taken
+
+
+@pytest.mark.parametrize(
+    "value", [10**400, -(10**400), inf, nan, -1, True, "1", [1], None]
+)
+def test_a_time_that_cant_be_one_is_left_out(value: object) -> None:
+    assert epoch_seconds(value) is None
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        {"steps": {"tool_call": {"total": 1, "judged": 2}}},
+        {"steps": {"tool_call": {"total": 1, "judged": 1, "unjudged": {"error": 1}}}},
+        {
+            "steps": {},
+            "human_reviews": {
+                "total": 1,
+                "answered": 1,
+                "timed_out": 1,
+                "cancelled": {},
+            },
+        },
+        {"steps": {}, "sample_uuid": "another"},
+    ],
+)
+def test_totals_that_dont_add_up_or_are_anothers_are_unavailable(
+    totals: dict[str, Any],
+) -> None:
+    assert isinstance(parse_sample_totals(totals, "sample_123"), str)
+
+
+async def test_a_sidecar_that_lost_the_sample_leaves_anothers_counts() -> None:
+    first, second = (
+        StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+        for _ in range(2)
+    )
+    sidecars = TaskSidecars("required", _FACTS)
+    origins: list[str] = []
+    for model in _two_models(first, second):
+        sidecar = await sidecars.sidecar(model.api)
+        assert sidecar is not None
+        origins.append(sidecar.origin)
+        await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+        sidecars.attempt_registration(
+            sidecar, _sample(), "sample_123", 1
+        ).tally.answered_about("irid-1", _decided({"outcome": "proceed", "steps": []}))
+
+    answer = second.methods["sample_result"]
+
+    def loses(params: dict[str, Any]) -> dict[str, Any]:
+        # found to have lost the sample once the first has answered
+        sidecars.lost_monitor_state("sample_123", 1, origins[1])
+        return answer(params)
+
+    second.methods["sample_result"] = loses
+
+    # the sample still isn't scored on monitor state that began afresh
+    with pytest.raises(SentinelProxyError, match="lost the sample"):
+        await sidecars.copy_monitor_state("sample_123", 1, Store())
+
+    kept, lost = (
+        stats for _, stats in sidecars.sample_stats("sample_123", 1, cancelled=False)
+    )
+    assert kept.complete and kept.steps is not None
+    assert lost.steps is None and not lost.complete
+    assert "lost the sample" in (lost.incomplete_reason or "")
+
+
+async def test_a_resolved_question_is_kept_from_any_lookup_that_held_it() -> None:
+    review = {"id": "q1", "resolution": "timed_out", "resolved": 1.0}
+    answers = [
+        {"records": "held", "reviews": [review, {"id": "q2"}, "q3"]},
+        {"records": "dropped"},
+    ]
+
+    class Answers:
+        async def eval_call(self, method: str, params: dict[str, Any]) -> Any:
+            return answers.pop(0)
+
+    received = ReceivedCall(Answers())
+    await ask_request_result(received, "irid-1")
+    await ask_request_result(received, "irid-1")
+
+    [(id, kept)] = received.reviews_resolved.items()
+    assert (id, kept.record, kept.request_id) == ("q1", review, "irid-1")
+    # an event that names the question by its id alone has its record
+    init_transcript(Transcript())
+    received.request_id = "irid-1"
+    record_sidecar_reports(
+        received,
+        Looked(
+            "decided",
+            judgment=Judgment(
+                outcome="proceed",
+                steps=[
+                    SentinelStep(
+                        stage="model_output",
+                        decision={"action": "proceed"},
+                        reviews=["q1", "q1"],
+                    )
+                ],
+            ),
+        ),
+        _STATS_SIDECAR,
+        "generate-1",
+    )
+    [event] = [e for e in transcript().events if isinstance(e, SentinelEvent)]
+    assert event.remote is not None and event.remote.human_reviews is not None
+    [typed] = event.remote.human_reviews
+    assert (typed.id, typed.resolution) == ("q1", "timed_out")
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["http://user:s3cret@proxy.test", "http://proxy.test/?key=s3cret"],
+)
+async def test_a_sentinel_name_that_repeats_a_proxys_secret_isnt_logged(
+    base_url: str,
+) -> None:
+    stand_in = StandInSidecar(info={**_NAMED, "sentinel": "rule-s3cret"})
+    sidecar = await TaskSidecars("required", _FACTS).sidecar(
+        _model(stand_in, base_url=base_url).api
+    )
+
+    assert sidecar is not None and sidecar.sentinel is None
+    merged = with_sidecar_stats(None, [(sidecar, SentinelStats())])
+    assert merged is not None and "s3cret" not in "".join(merged)
 
 
 async def test_a_copy_cancelled_at_one_sidecar_keeps_what_another_answered() -> None:

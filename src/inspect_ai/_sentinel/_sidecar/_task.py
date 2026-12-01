@@ -109,7 +109,7 @@ class TaskSidecars:
         self._unjudged: dict[str, set[tuple[int, str]]] = {}
         # the attempts at each sample whose monitor state a sidecar said it
         # lost, by the sample's uuid
-        self._lost: dict[str, set[int]] = {}
+        self._lost: dict[str, set[tuple[str, int]]] = {}
         # whether the task was warned that a sidecar withholds monitor state
         self._warned_withheld = False
 
@@ -161,12 +161,14 @@ class TaskSidecars:
             )
         return registration
 
-    def lost_monitor_state(self, sample_uuid: str, attempt_number: int) -> None:
+    def lost_monitor_state(
+        self, sample_uuid: str, attempt_number: int, origin: str
+    ) -> None:
         """Note that a sidecar said it lost an attempt's sample partway through, so the attempt's monitor state is never copied: what the sidecar holds for it began afresh.
 
         A sidecar can say so before the eval finds it restarted: it answers that it holds no sample it had accepted, or no record of a call it was required to judge. A restart the eval finds itself needs no note here.
         """
-        self._lost.setdefault(sample_uuid, set()).add(attempt_number)
+        self._lost.setdefault(sample_uuid, set()).add((origin, attempt_number))
 
     def note_unjudged(self, sample_uuid: str, attempt_number: int, model: str) -> bool:
         """Note that an attempt at a sample called a model with no sidecar behind it; whether this is the attempt's first such call to the model."""
@@ -261,8 +263,10 @@ class TaskSidecars:
         answered: list[tuple[AttemptRegistration, SampleTotals | str]] = []
 
         def settle_answered() -> None:
+            lost = self._lost_registrations(sample_uuid, attempt_number)
             for registration, totals in answered:
-                registration.tally.copy_answered(began[id(registration)], totals)
+                if registration not in lost:
+                    registration.tally.copy_answered(began[id(registration)], totals)
 
         try:
             for registration in through:
@@ -294,7 +298,9 @@ class TaskSidecars:
                         withheld = False
                         registration.tally.copy_failed(began[id(registration)], failed)
                         continue
-                    answered.append((registration, parse_sample_totals(result)))
+                    answered.append(
+                        (registration, parse_sample_totals(result, sample_uuid))
+                    )
 
                     for key, value in kept.items():
                         # which sentinel a scorer reads can't be told, and a
@@ -331,9 +337,9 @@ class TaskSidecars:
                     registration.tally.copy_failed(began[id(registration)], failed)
         finally:
             # whatever ended the copy, such as a cancellation while a later
-            # sidecar was asked, what the others answered stands
-            if not self._monitor_state_lost(sample_uuid, attempt_number):
-                settle_answered()
+            # sidecar was asked, or another sidecar's loss of the sample, what
+            # the others answered stands
+            settle_answered()
         # Asked again, as a restart may have been found while the sidecars
         # answered, as by another sample: what one answered may then have
         # begun afresh.
@@ -365,14 +371,27 @@ class TaskSidecars:
         raise SentinelProxyError(_not_scored(failed))
 
     def _monitor_state_lost(self, sample_uuid: str, attempt_number: int) -> bool:
-        restarted = any(
-            registration.restarted_since_first_request()
-            for (_, attempt), registration in self._registrations.get(
+        return bool(self._lost_registrations(sample_uuid, attempt_number)) or any(
+            attempt == attempt_number
+            for _, attempt in self._lost.get(sample_uuid, set())
+        )
+
+    def _lost_registrations(
+        self, sample_uuid: str, attempt_number: int
+    ) -> list["AttemptRegistration"]:
+        # the attempt's registrations at the sidecars that lost its sample
+        lost = self._lost.get(sample_uuid, set())
+        return [
+            registration
+            for (origin, attempt), registration in self._registrations.get(
                 sample_uuid, {}
             ).items()
             if attempt == attempt_number
-        )
-        return restarted or attempt_number in self._lost.get(sample_uuid, set())
+            and (
+                (origin, attempt) in lost
+                or registration.restarted_since_first_request()
+            )
+        ]
 
     def _raise_if_monitor_state_lost(
         self, sample_uuid: str, attempt_number: int, store: Store
@@ -383,9 +402,7 @@ class TaskSidecars:
             lost = (
                 "the sentinel sidecar lost the sample partway through, as on a restart"
             )
-            for registration in self._attempt_registrations(
-                sample_uuid, attempt_number
-            ):
+            for registration in self._lost_registrations(sample_uuid, attempt_number):
                 registration.tally.copy_failed(registration.tally.copy_began(), lost)
             self.skip_monitor_state_copy(sample_uuid, attempt_number, store, lost)
             raise SentinelProxyError(_not_scored(lost))
@@ -405,7 +422,11 @@ class TaskSidecars:
             )
 
     def sample_stats(
-        self, sample_uuid: str, attempt_number: int, cancelled: bool
+        self,
+        sample_uuid: str,
+        attempt_number: int,
+        cancelled: bool,
+        resumed: bool = False,
     ) -> list[tuple[Sidecar, SentinelStats]]:
         """The stats of each sidecar a request of the sample's final attempt was sent through, once it won't be retried, before it is logged.
 
@@ -413,12 +434,15 @@ class TaskSidecars:
             sample_uuid: The sample's uuid.
             attempt_number: The final attempt's number.
             cancelled: Whether the sample was cancelled: its teardown asks the sidecars nothing.
+            resumed: Whether the attempt resumed the sample from a checkpoint.
         """
         stats: list[tuple[Sidecar, SentinelStats]] = []
         for registration in self._attempt_registrations(sample_uuid, attempt_number):
             assert registration.latest_request is not None
             sidecar = registration.latest_request.through
-            stats.append((sidecar, registration.tally.stats(sidecar, cancelled)))
+            stats.append(
+                (sidecar, registration.tally.stats(sidecar, cancelled, resumed))
+            )
         return stats
 
     def _attempt_sidecars(self, sample_uuid: str, attempt_number: int) -> list[Sidecar]:
