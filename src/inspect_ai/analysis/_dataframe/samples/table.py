@@ -608,11 +608,10 @@ def reorder_samples_df_columns(
 def _empty_details(
     name: str, columns: Sequence[Column], sample_id_dtype: Any
 ) -> "pd.DataFrame":
-    import pandas as pd
-
+    # typed as records_to_pandas() types a column with no values
     names = [f"{name}_id", *(c.name for c in columns if "*" not in c.name), "order"]
-    empty = pd.DataFrame({column: pd.Series(dtype=object) for column in names})
-    empty[SAMPLE_ID] = pd.Series(dtype=sample_id_dtype)
+    empty = records_to_pandas([dict.fromkeys(names)]).iloc[:0]
+    empty[SAMPLE_ID] = empty[f"{name}_id"].astype(sample_id_dtype)
     return empty
 
 
@@ -623,11 +622,13 @@ def _reconcile_null_columns(dfs: list["pd.DataFrame"]) -> list["pd.DataFrame"]:
     """
     import pandas as pd
 
-    dtypes: dict[str, Any] = {}
+    # where the frames with values differ, the concatenation resolves them
+    found: dict[str, set[Any]] = {}
     for df in dfs:
         for col in df.columns:
-            if col not in dtypes and df[col].notna().any():
-                dtypes[col] = df[col].dtype
+            if df[col].notna().any():
+                found.setdefault(col, set()).add(df[col].dtype)
+    dtypes = {col: types.pop() for col, types in found.items() if len(types) == 1}
 
     reconciled: list[pd.DataFrame] = []
     for df in dfs:
