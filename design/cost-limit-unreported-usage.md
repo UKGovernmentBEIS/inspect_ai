@@ -473,8 +473,10 @@ ReAct's overflow recovery, `CompactionAuto`'s native-to-summary fallback,
 hooks, `tg_collect()`) swallow it as they swallow other errors. Unlike an
 unpriced-model refusal, the call was made and billed, so each swallowed
 failure is one more unmetered call. `CompactionAuto` falls back to summary
-compaction, which is metered, so an unmetered native compaction costs at
-most one native call each time compaction triggers.
+compaction, which is metered, but it tries native compaction again on every
+compaction pass, and one trigger can run several passes while the result
+stays above the threshold. An unmetered native compaction therefore costs
+one native call per pass, bounded by the passes a trigger allows.
 
 ### Provider settlements
 
