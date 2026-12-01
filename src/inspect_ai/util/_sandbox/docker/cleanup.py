@@ -302,7 +302,8 @@ async def cli_cleanup(project_name: str | None) -> None:
     # enumerate all inspect projects (including those with a project_prefix)
     projects = await compose_ls()
 
-    # get set of running project names for orphan cleanup
+    # get set of running project names for orphan cleanup (compose_ls lists
+    # only Inspect projects)
     running_names = {p.Name for p in projects}
 
     # filter by project name

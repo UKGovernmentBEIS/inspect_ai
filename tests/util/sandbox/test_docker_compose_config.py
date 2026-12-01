@@ -117,6 +117,34 @@ def test_project_prefix_absent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert compose_project_prefix(None) is None
 
 
+def test_project_prefix_accepts_compose_yaml_tags(tmp_path: Path) -> None:
+    """Compose's !reset and !override tags do not stop the prefix being read."""
+    services = "services:\n  default:\n    image: python:3.12-bookworm\n"
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(services + "    ports: !reset []\n")
+    prefixed = tmp_path / "prefixed.yaml"
+    prefixed.write_text(
+        "x-inspect_docker_sandbox:\n  project_prefix: ws\n"
+        + services
+        + "    ports: !override ['8080:80']\n"
+    )
+    assert compose_project_prefix(plain.as_posix()) is None
+    assert compose_project_prefix(prefixed.as_posix()) == "ws"
+
+
+def test_project_prefix_leaves_unreadable_compose_files_to_compose(
+    tmp_path: Path,
+) -> None:
+    """Compose reports its own error for a file that is not valid YAML."""
+    malformed = tmp_path / "malformed.yaml"
+    malformed.write_text("services: [unclosed\n")
+    binary = tmp_path / "binary.yaml"
+    binary.write_bytes(b"\xff\xfe\x00")
+    assert compose_project_prefix(malformed.as_posix()) is None
+    assert compose_project_prefix(binary.as_posix()) is None
+    assert compose_project_prefix(tmp_path.as_posix()) is None
+
+
 @pytest.mark.parametrize("prefix", ["a", "ws", "web_2-x", "0", "a" * 20])
 def test_project_prefix_accepts_compose_project_names(prefix: str) -> None:
     config = ComposeConfig.model_validate(_prefixed_compose(prefix))

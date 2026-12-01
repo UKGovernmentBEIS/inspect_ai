@@ -48,8 +48,6 @@ class ComposeProject:
         epoch: int | None = None,
         env: dict[str, str] | None = None,
     ) -> "ComposeProject":
-        import os
-
         # resolve config to full path if we have one
         config_path = None
         if isinstance(config, str):
@@ -134,8 +132,10 @@ def task_project_name(task: str, prefix: str | None = None) -> str:
     return f"inspect-{task[:12].rstrip('_')}-i{suffix}"
 
 
-# No longer than the default "inspect-<task>" part, so names stay as short.
+# Keeps prefixed names no longer than default "inspect-<task>" names.
 PROJECT_PREFIX_MAX_LENGTH = 20
+# Compose project name characters. Ending with a letter or digit is stricter
+# than Compose, for the same reason task_project_name strips trailing "_".
 _PROJECT_PREFIX_PATTERN = r"[a-z\d](?:[a-z\d_-]*[a-z\d])?"
 
 
@@ -145,6 +145,8 @@ def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str |
     The prefix is read from the Compose file as written (or from a
     ``ComposeConfig``'s extensions), before Compose interpolation, so it must
     be a literal. A Dockerfile, or a config with no Compose file, has no prefix.
+    Neither has a Compose file that cannot be read or parsed as YAML: Compose
+    reports that error itself when it loads the file.
 
     Raises:
         PrerequisiteError: The prefix is not a valid Compose project name part.
@@ -178,11 +180,19 @@ def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str |
     return prefix
 
 
+class _ComposeYamlLoader(yaml.SafeLoader):
+    """Safe loader that accepts Compose's custom tags (``!reset``, ``!override``)."""
+
+
+_ComposeYamlLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+
+
 def _read_compose_yaml(file: str) -> Any:
-    if not os.path.isfile(file):
+    try:
+        with open(file, "r", encoding="utf-8") as f:
+            return yaml.load(f, Loader=_ComposeYamlLoader)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
-    with open(file, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
 
 
 inspect_project_pattern = r"^inspect-[a-z\d\-_]*-i[a-z\d]{6,}$"
@@ -195,11 +205,12 @@ def is_inspect_project(name: str, config_files: str | None = None) -> bool:
     A project named with a ``project_prefix`` is recognized only from its own
     Compose file (``config_files``, comma separated as ``docker compose ls``
     reports them), which must declare the prefix the name starts with. Without
-    a readable Compose file such a project is not recognized.
+    a readable Compose file (or for a path containing a comma) such a project
+    is not recognized.
     """
     if re.match(inspect_project_pattern, name) is not None:
         return True
-    if not config_files or re.search(_prefixed_project_suffix + "$", name) is None:
+    if not config_files or re.search(_prefixed_project_suffix + r"\Z", name) is None:
         return False
     for file in config_files.split(","):
         try:

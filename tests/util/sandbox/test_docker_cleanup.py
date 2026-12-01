@@ -881,7 +881,12 @@ async def test_project_prefix_names_projects_and_cli_cleanup_finds_them(
     foreign_name = "ws-iaaaaaaaaaaaaaaaa"
     foreign_config = write_compose_file(tmp_path / "foreign" / "compose.yaml")
     listed = [
-        {"Name": project_name, "Status": "running(1)", "ConfigFiles": config_file},
+        # Compose lists every file of a project, comma separated
+        {
+            "Name": project_name,
+            "Status": "running(1)",
+            "ConfigFiles": f"{foreign_config},{config_file}",
+        },
         {"Name": foreign_name, "Status": "running(1)", "ConfigFiles": foreign_config},
         {"Name": "ws-ibbbbbbbbbbbbbbbb", "Status": "running(1)", "ConfigFiles": ""},
     ]
@@ -892,12 +897,17 @@ async def test_project_prefix_names_projects_and_cli_cleanup_finds_them(
             success=True, returncode=0, stdout=json.dumps(listed), stderr=""
         )
 
+    downed: list[str] = []
+
+    async def compose_down(project: ComposeProject, quiet: bool = True) -> None:
+        downed.append(project.name)
+
     monkeypatch.setattr(compose_module, "subprocess", docker_compose_ls)
+    monkeypatch.setattr(cleanup_module, "compose_down", compose_down)
 
     await DockerSandboxEnvironment.cli_cleanup(None)
 
-    assert fake_docker.running == set()
-    assert fake_docker.downs() == ["down:None"]
+    assert downed == [project_name]
 
 
 # -- eval level -----------------------------------------------------------------
