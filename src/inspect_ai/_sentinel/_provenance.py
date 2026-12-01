@@ -161,6 +161,9 @@ class Reviews:
         self._calls: dict[str, list[_HeldCall]] = {}
         # by the turn's output message id, `model_output` decisions
         self._turns: dict[str, list[_HeldTurn]] = {}
+        # turn message ids more than one generation produced (as the model
+        # output cache does), whose decisions cover nothing
+        self._shared_turns: set[str] = set()
         # by execution id, the `model_output` decisions its attempt took, each
         # with the digest of the turn's call
         self._attempts: dict[str, list[_HeldCall]] = {}
@@ -209,10 +212,20 @@ class Reviews:
                 )
         elif decision.stage == "model_output":
             if turn is not None and turn.id is not None and turn.tool_calls:
+                if turn.id in self._shared_turns:
+                    return
+                held = self._turns.setdefault(turn.id, [])
+                if any(h.decision.step_id != decision.step_id for h in held):
+                    # another generation produced this message (a cached
+                    # output): an execution can't tell which turn it ran, so
+                    # neither generation's approvals cover it
+                    self._shared_turns.add(turn.id)
+                    del self._turns[turn.id]
+                    return
                 calls: dict[str, str | None] = {}
                 for call in turn.tool_calls:
                     calls[call.id] = None if call.id in calls else call_digest(call)
-                self._turns.setdefault(turn.id, []).append(_HeldTurn(decision, calls))
+                held.append(_HeldTurn(decision, calls))
 
     def attempt(self, execution_id: str, call_id: str, message_id: str | None) -> None:
         """Note a native execution's attempt at the call `call_id` of the turn `message_id`, once its `ToolEvent` is logged, whatever its outcome.

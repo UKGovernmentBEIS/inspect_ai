@@ -17038,6 +17038,54 @@ def test_a_result_whose_internal_changed_under_its_id_is_not_covered(
     assert p_covered(last) == []
 
 
+@solver
+def p_runs_two_cached_turns() -> Solver:
+    """Two generations of the same input, the second a cache hit with the first's message id, each of whose calls runs; then a last generate."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        messages: list[ChatMessage] = [ChatMessageUser(content="Same question.")]
+        turns = [
+            await model.generate(messages, tools=tools, cache=True) for _ in range(2)
+        ]
+        assert turns[0].message.id == turns[1].message.id
+        for turn in turns:
+            await execute_tools([*messages, turn.message], tools)
+        state.output = await model.generate(
+            [*messages, ChatMessageUser(content="Done?")], tools
+        )
+        return state
+
+    return solve
+
+
+def test_cached_turns_sharing_a_message_id_take_no_turn_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache hit gives two generations one output message id, so an execution of its call can't tell which turn the person approved: neither execution is covered by either approval, live and in replay, rather than the first taking both."""
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        p_runs_two_cached_turns(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        sentinel=[r7_probe(seen, copies=True), h_ask("model_output", ["approve"])],
+    )
+    turns = [e for e in logged_sample(log).events if isinstance(e, ModelEvent)]
+    assert [e.cache for e in turns][:2] == ["write", "read"]
+    ran = p_tool_events(log)
+    assert len({e.execution_id for e in ran}) == len(ran) == 2
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    for steps in (live, replay):
+        for execution in ran:
+            assert [
+                r
+                for r in reviewed(list(steps.values())[-1])
+                if r.execution_id == execution.execution_id
+            ] == []
+
+
 def test_a_result_the_scaffold_retagged_is_not_covered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
