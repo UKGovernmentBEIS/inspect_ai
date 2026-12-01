@@ -5865,6 +5865,83 @@ def test_a_time_or_question_field_that_cant_be_read_is_left_out_of_the_log() -> 
     )
 
 
+def test_a_stage_this_inspect_doesnt_know_is_left_out_of_the_log() -> None:
+    result = {
+        "records": "held",
+        "state": "not_judged",
+        "reason": "time_limit",
+        "stages": [
+            {"stage": "model_thinking", "judged": False, "reason": "time_limit"},
+            {"stage": "model_output", "judged": False, "reason": "time_limit"},
+        ],
+    }
+    stand_in = StandInSidecar(methods={"request_result": _answers(result)})
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=_model(stand_in),
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert [(e.stage, e.status) for e in _sentinel_events(sample)] == [
+        ("model_output", "unjudged")
+    ]
+
+
+@pytest.mark.parametrize("status", [200, 400], ids=["a reply", "an error"])
+def test_a_stage_the_sidecar_didnt_judge_has_an_unjudged_event(status: int) -> None:
+    # the request was judged before the model's turn ran out of time: the
+    # call is not judged, and its stages say which of them was
+    result = {
+        "records": "held",
+        "state": "not_judged",
+        "reason": "time_limit",
+        "stages": [
+            {"stage": "model_input", "judged": True},
+            {"stage": "model_output", "judged": False, "reason": "time_limit"},
+        ],
+        "reviews": [
+            {
+                "id": "q_1",
+                "stage": "model_output",
+                "asked": 1794182400.0,
+                "resolution": "cancelled",
+                "cause": "stopped",
+            }
+        ],
+    }
+    stand_in = StandInSidecar(
+        turns=[Turn(status=status)], methods={"request_result": _answers(result)}
+    )
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=_model(stand_in),
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    # an error the sidecar couldn't judge fails the sample, and still says
+    assert (sample.error is None) == (status == 200)
+    [event] = _sentinel_events(sample)
+    [generated] = [e for e in sample.events if isinstance(e, ModelEvent)]
+    assert (event.status, event.stage, event.reason, event.path) == (
+        "unjudged",
+        "model_output",
+        "time_limit",
+        "",
+    )
+    assert event.step_id == generated.uuid
+    assert event.remote is not None and event.remote.human_reviews is not None
+    assert event.remote.request_id == stand_in.model_calls[0].headers["x-irid"]
+    [asked] = event.remote.human_reviews
+    assert (asked.id, asked.resolution, asked.reason) == ("q_1", "cancelled", "stopped")
+
+
 @scorer(metrics=[mean()])
 def _reads_monitor_state() -> Scorer:
     # reads the monitor state as copied, with nothing to check: a sample whose

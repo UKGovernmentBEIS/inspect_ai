@@ -3,7 +3,7 @@
 import math
 import time
 from datetime import datetime, timezone
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, get_args
 
 import anyio
 
@@ -94,6 +94,17 @@ class Answer(NamedTuple):
     """
 
 
+class StageOutcome(NamedTuple):
+    """What became of one stage the call reached at the sidecar: a step its sentinel judged, or one it didn't."""
+
+    stage: str
+    call: str | None
+    """The id of the tool call, at a tool stage."""
+    judged: bool
+    reason: str | None
+    """Why the step wasn't judged."""
+
+
 class Looked(NamedTuple):
     """What `request_result` said of the call's latest attempt."""
 
@@ -124,6 +135,8 @@ class Looked(NamedTuple):
     """What the provider billed for the models the sidecar's sentinel called while judging every attempt at the call."""
     restarts_found: int = 0
     """The sidecar's `restarts_found` when the lookup that gave the judging time and usage began, as in `Answer`."""
+    stages: list[StageOutcome] | None = None
+    """Each stage the call reached, in order, or None from a sidecar that doesn't say: an older one, or one that withholds its results."""
     request_received: float | None = None
     """When the proxy handed the sidecar the call's request, in seconds since the epoch, where the sidecar says."""
     reply_received: float | None = None
@@ -643,6 +656,7 @@ def _judging(looked: Looked, answer: Answer) -> Looked:
         judging_time=float(judging_time) if judging_time is not None else None,
         judging_usage=parse_judging_usage(result.get("judging_usage")) or None,
         restarts_found=answer.restarts_found,
+        stages=_parse_stages(result.get("stages")),
         request_received=epoch_seconds(result.get("request_received")),
         reply_received=epoch_seconds(result.get("reply_received")),
         reviews=_parse_reviews(result.get("reviews")),
@@ -666,6 +680,42 @@ def epoch_seconds(value: object) -> float | None:
     ):
         return None
     return float(value)
+
+
+def after_cancel(answer: Answer) -> Looked:
+    """What the sidecar says of a call Inspect has just cancelled there, for the eval's log only: nothing acts on it."""
+    result = answer.result
+    reason = result.get("reason")
+    return Looked(
+        "not_judged",
+        str(reason) if reason is not None else None,
+        stages=_parse_stages(result.get("stages")),
+        request_received=epoch_seconds(result.get("request_received")),
+        reply_received=epoch_seconds(result.get("reply_received")),
+        reviews=_parse_reviews(result.get("reviews")),
+    )
+
+
+def _parse_stages(stages: object) -> list[StageOutcome] | None:
+    # an outcome at a stage this Inspect doesn't know, as a newer sidecar's,
+    # can't be an event in the log, and is left out
+    from inspect_ai.event._sentinel import SentinelStage
+
+    if not isinstance(stages, list):
+        return None
+    known = get_args(SentinelStage)
+    return [
+        StageOutcome(
+            stage["stage"],
+            stage["call"] if isinstance(stage.get("call"), str) else None,
+            stage["judged"],
+            str(stage["reason"]) if stage.get("reason") is not None else None,
+        )
+        for stage in stages
+        if isinstance(stage, dict)
+        and stage.get("stage") in known
+        and isinstance(stage.get("judged"), bool)
+    ]
 
 
 def _parse_reviews(reviews: object) -> list[dict[str, Any]] | None:

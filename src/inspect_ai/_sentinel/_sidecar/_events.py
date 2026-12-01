@@ -22,17 +22,28 @@ def record_sidecar_reports(
 ) -> None:
     """Write what the sidecar said of the call into the transcript.
 
-    Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each question a step asked a person is a typed record in `remote.human_reviews`, on the step's root event, or its last where the sidecar sent no root record.
+    Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each stage the call reached that the sidecar didn't judge is an `unjudged` event at the empty path, with the sidecar's reason, whether or not the call has a judgment. Each question a step asked a person is a typed record in `remote.human_reviews`: on the step's root event, or its last where the sidecar sent no root record, or on the `unjudged` event of a step that wasn't judged.
 
     Each step is tied to Inspect's own ids, as an in-process sentinel's: a tool stage's to the call's id, and both generate stages to the generate's id, the `uuid` of its first `ModelEvent`.
     """
     from inspect_ai.log._transcript import transcript
 
+    received.reported = True
     conversation = current_conversation()
     judgment = looked.judgment
+    request_id = received.request_id
+    cancelled = received.cancelled
+    if (
+        cancelled is not None
+        and judgment is None
+        and (looked is cancelled.looked or request_id == cancelled.request_id)
+    ):
+        # what the call came to: the answer Inspect acted on came before it
+        # cancelled the call, with a stage still open
+        request_id, looked = cancelled
     call: dict[str, Any] = {
         "proxy_url": sidecar.proxy_url,
-        "request_id": received.request_id,
+        "request_id": request_id,
         "request_received": _time(looked.request_received),
         "reply_received": _time(looked.reply_received),
         "trimmed": bool(judgment is not None and judgment.trimmed),
@@ -53,6 +64,32 @@ def record_sidecar_reports(
             if review.id in received.reviews_resolved
         )
 
+    for stage in looked.stages or []:
+        if stage.judged:
+            continue
+        write(
+            {
+                "factory": "",
+                "path": "",
+                "step_id": stage.call if stage.call is not None else generate_id,
+                "conversation": conversation,
+                "stage": stage.stage,
+                "kind": "observation",
+                "status": "unjudged",
+                "reason": stage.reason or looked.reason or "unknown",
+                "remote": {
+                    **call,
+                    "human_reviews": typed_reviews(
+                        [
+                            id
+                            for id, review in asked.items()
+                            if review.get("stage") == stage.stage
+                            and review.get("call") == stage.call
+                        ]
+                    ),
+                },
+            }
+        )
     for step in judgment.steps if judgment is not None else []:
         step_id = step.call if step.call is not None else generate_id
         if step.models:
@@ -172,9 +209,22 @@ def _warn_of_unused_roles(models: list[dict[str, Any]], sidecar: Sidecar) -> Non
 def record_refusal_reports(
     received: ReceivedCall, sidecar: Sidecar, generate_id: str
 ) -> None:
-    """Write the reports of a refusal that stands as the call's error into the transcript, as a bridged agent's rejected turn does: the agent is handed the error, and the transcript still shows what the sidecar decided."""
+    """Write what the sidecar said of a call that ends on an error into the transcript.
+
+    A refusal that stands as the call's error has its reports, as a bridged agent's rejected turn does: the agent is handed the error, and the transcript still shows what the sidecar decided. A call the sidecar didn't finish judging has the stages it didn't judge.
+    """
     if received.looked is not None:
         record_sidecar_reports(received, received.looked, sidecar, generate_id)
+
+
+def record_cancelled_call(
+    received: ReceivedCall, sidecar: Sidecar, generate_id: str
+) -> None:
+    """Write the stages a call's sidecar didn't judge, for a call Inspect cancelled there that ended before its reports were written, as when its sample's time limit ran out while a person decided."""
+    if received.cancelled is not None and not received.reported:
+        record_sidecar_reports(
+            received, received.cancelled.looked, sidecar, generate_id
+        )
 
 
 async def record_reports_past_limit(

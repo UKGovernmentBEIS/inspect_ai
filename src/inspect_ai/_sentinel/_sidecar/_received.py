@@ -122,6 +122,13 @@ def _unreadable(read: JudgingUsage, entry: dict[str, Any]) -> str | None:
     return None
 
 
+class CancelledCall(NamedTuple):
+    """A call Inspect cancelled at the sidecar, and what the sidecar said of it then."""
+
+    request_id: str
+    looked: "Looked"
+
+
 class ResolvedReview(NamedTuple):
     """The sidecar's record of a resolved question about a call, with the `x-irid` the call was asked about under when it was resolved."""
 
@@ -295,6 +302,10 @@ class ReceivedCall:
         """
         self.reviews_resolved: dict[str, ResolvedReview] = {}
         """The sidecar's latest record of each resolved question about the call, by question id, once Inspect has checked whether a person's answer to it was used."""
+        self.cancelled: "CancelledCall | None" = None
+        """What the sidecar said of the call once Inspect had cancelled it there, or None for a call Inspect didn't cancel."""
+        self.reported = False
+        """Whether what the sidecar said of the call is in the transcript."""
         self.reviews_logged: set[str] = set()
         """The ids of the resolved questions whose records are in the eval's log: typed, on the event of their step, or, for a question no event carries, as an info event."""
         self.warned_unknown_answers: set[str] = set()

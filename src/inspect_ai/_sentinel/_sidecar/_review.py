@@ -65,10 +65,11 @@ from ._lookup import (
     SAMPLE_FAILURES,
     Answer,
     Looked,
+    after_cancel,
     ask_request_result,
     request_result,
 )
-from ._received import ReceivedCall, ResolvedReview, record_send
+from ._received import CancelledCall, ReceivedCall, ResolvedReview, record_send
 
 if TYPE_CHECKING:
     from inspect_ai.model._response_headers import ResponseHeaders
@@ -1099,6 +1100,7 @@ async def cancel_paused_calls(sample_uuid: str) -> None:
     """
     for request_id, received in _paused_calls.pop(sample_uuid, {}).items():
         await _cancel(received, request_id)
+        log_unplaced_reviews(received)
 
 
 async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:
@@ -1114,7 +1116,9 @@ async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:
             answer = await ask_request_result(received, request_id, wait=0)
             if answer.result.get("records") == "held":
                 check_reviews(received, answer.result)
-                log_unplaced_reviews(received)
+                # written by the call as it ends, with the questions the
+                # cancellation closed
+                received.cancelled = CancelledCall(request_id, after_cancel(answer))
             return answer
         except Exception as ex:
             logger.debug(
