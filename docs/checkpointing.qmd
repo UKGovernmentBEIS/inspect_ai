@@ -82,6 +82,39 @@ For incomplete samples, Inspect locates the checkpoint directory, restores each 
 
 By default checkpoints are deleted once the eval completes successfully; use `retention="retain"` in the `CheckpointConfig` to preserve them.
 
+### Starting from a Checkpoint {#checkpoint-source}
+
+A new eval can start a sample from a checkpoint of a sample in another eval's log, for example to try a different model from the same point. Set a `CheckpointSource` in the `CheckpointConfig` at the eval or task layer (eval wins; a sample-level config cannot set it):
+
+``` python
+from inspect_ai import eval
+from inspect_ai.util import CheckpointConfig, CheckpointSource
+
+eval(
+    "ctf.py",
+    model="openai/gpt-5",
+    sample_id=3,
+    checkpoint=CheckpointConfig(
+        source=CheckpointSource(
+            log="logs/2026-12-01T10-00-00_ctf_abc123.eval",
+            sample_id=3,
+            epoch=1,
+            checkpoint_id=None,  # None = the latest committed checkpoint
+        )
+    ),
+)
+```
+
+-   At task start, before the log is first written, Inspect copies the source sample's checkpoints (those up to and including `checkpoint_id`) into the new eval's own checkpoint directory, once per epoch. The source is never written, and every epoch starts from the same checkpoint.
+-   `sample_id` must equal a dataset sample's id exactly, including its type (`1` is not `"1"`), and that sample must be part of the run as selected. Samples produced only by a dynamic sample source are not supported.
+-   The eval fails before any log is written if the chosen checkpoint is missing or unreadable, the source has no committed checkpoint, the sample id is not in the dataset, or the task sets `checkpoint=False`.
+-   The model may differ. The set of sandboxes, `sandbox_paths` and the snapshot strategy must match the source, as for any resume (see [What can be restored](#restore-constraints)).
+-   Usage and limits are restored with the checkpoint, so a source that spent its budget needs higher limits. Choosing the final checkpoint of a sample whose agent had finished only re-runs scoring.
+-   A sample given a source never starts from an empty conversation: if its agent never enters `checkpointer()`, or it has no committed checkpoint to restore (including a retry after the sample was invalidated), the sample ends in an error.
+-   A retry of the new eval ignores the source and resumes from the new eval's own checkpoints.
+-   `Checkpointer.resume_origin` tells an agent which kind of resume it is: `"source"` while nothing has been committed since the copy, `"retry"` once the new eval has committed a checkpoint of its own (or when there is no source), and `None` on an initial attempt.
+-   A source eval that set `checkpoints_location` is not supported: the source's checkpoints are looked for beside its log.
+
 ### Triggers
 
 Checkpoints are recorded according to the configured `trigger`. All triggers fire at the next turn boundary after the trigger condition is reached. Agents are never interrupted mid-turn, and in-flight tool calls are never paused to checkpoint.
