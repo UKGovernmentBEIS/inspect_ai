@@ -16545,9 +16545,9 @@ def p_returns_after_its_cancel() -> Tool:
 
 
 @tool(name="addition")
-def p_returns_after_its_turn_is_cancelled() -> Tool:
+def p_returns_after_its_turn_is_cancelled(raises: bool = False) -> Tool:
     async def execute(x: int, y: int) -> str:
-        """Add two numbers, once an operator's transport has cancelled the turn, which leaves the tool running.
+        """Add two numbers, once an operator's transport has cancelled the turn, which leaves the tool running; or, with `raises`, fail with a tool error.
 
         Args:
             x: First number to add.
@@ -16563,6 +16563,8 @@ def p_returns_after_its_turn_is_cancelled() -> Tool:
         event.pending = None
         event.error = ToolCallError("cancelled", "Tool call cancelled by user.")
         event.failed = True
+        if raises:
+            raise ToolError("disk full")
         return str(x + y)
 
     return execute
@@ -16577,7 +16579,7 @@ def p_operator_cancels_a_call_that_returns(by: str = "call") -> Solver:
         tools = [
             p_returns_after_its_cancel()
             if by == "call"
-            else p_returns_after_its_turn_is_cancelled()
+            else p_returns_after_its_turn_is_cancelled(raises=by == "turn_error")
         ]
         output = await model.generate(state.messages, tools)
         state.messages.append(output.message)
@@ -16589,15 +16591,16 @@ def p_operator_cancels_a_call_that_returns(by: str = "call") -> Solver:
     return solve
 
 
+@pytest.mark.parametrize("ending", ["turn", "turn_error"])
 def test_a_review_of_a_result_returned_after_the_turn_was_cancelled_covers_it(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     """An operator's transport cancels the turn while the tool keeps running and returns; the person reviews that result at `tool_result`. The event keeps the transport's `cancelled` error, but the result the model got, and the person judged, has none: replay takes it, and the review covers it, as live."""
     Panel("approve", "fine").install(monkeypatch)
     seen: dict[str, Step] = {}
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
-        solver=p_operator_cancels_a_call_that_returns("turn"),
+        solver=p_operator_cancels_a_call_that_returns(ending),
         sentinel=[r7_probe(seen, copies=True), h_ask("tool_result", ["approve"])],
     )
     log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
@@ -16610,8 +16613,12 @@ def test_a_review_of_a_result_returned_after_the_turn_was_cancelled_covers_it(
     live, replay = p_inputs_live_and_replayed(log, seen)
     last = list(replay.values())[-1]
     [record] = reviewed(last)
-    assert record.result.error is None
-    [(position, _)] = p_results(last)
+    [(position, message)] = p_results(last)
+    # the result the model got: the tool's own, or its late tool error
+    assert record.result.error == message.error
+    assert (message.error.type if message.error else None) == (
+        "unknown" if ending == "turn_error" else None
+    )
     assert p_covered(last) == [(position, ran.execution_id)]
 
 

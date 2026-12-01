@@ -2502,10 +2502,10 @@ class _Driver:
                         message.error == event.error
                         # an operator's turn cancel is stamped on the event
                         # (`cancelled`, `failed`) while its tool kept running
-                        # and returned this result, which the model got
+                        # and returned this result, or raised this error,
+                        # which the model got
                         or (
-                            message.error is None
-                            and event.failed is True
+                            event.failed is True
                             and event.error is not None
                             and event.error.type == "cancelled"
                         )
