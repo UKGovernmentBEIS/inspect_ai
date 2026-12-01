@@ -5,6 +5,7 @@ See `design/eval-set-scanners.md` for the full design.
 
 import contextlib
 import hashlib
+import inspect
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -47,6 +48,8 @@ def verify_scout_prerequisites() -> None:
 
 if TYPE_CHECKING:
     from inspect_scout import Scanner
+    from inspect_scout._concurrency.common import ScannerJob
+    from inspect_scout._scanner.result import ResultReport
     from inspect_scout._scanspec import ScanSpec
 
 
@@ -318,7 +321,6 @@ async def scan_eval_sample(
 
     from inspect_scout._concurrency.common import ScannerJob
     from inspect_scout._recorder.file import FileRecorder
-    from inspect_scout._scan import _scan_one
     from inspect_scout._transcript.eval_log import (
         transcript_from_eval_sample,
         transcript_info_from_eval_sample,
@@ -356,13 +358,24 @@ async def scan_eval_sample(
             scanner_name=name,
         )
         try:
-            reports = await _scan_one(job)
+            reports = await _scan_job(job)
         except PrerequisiteError as e:
             raise _rewrap_no_model_error(name, e) from None
         recorder = FileRecorder()
         await recorder.attach(scan_dir)
         await recorder.record(info, name, reports, metrics=None)
         push_results(summary=await recorder.summary(), scanner=name)
+
+
+async def _scan_job(job: "ScannerJob") -> "list[ResultReport]":
+    from inspect_scout._scan import _scan_one
+
+    # scout 0.6 returns the reports; scout 0.7 yields items that each scan to one
+    if not inspect.isasyncgenfunction(_scan_one):
+        return await _scan_one(job)
+    async with contextlib.aclosing(_scan_one(job)) as items:
+        reports = [await item.scan() async for item in items]
+    return [report for report in reports if report is not None]
 
 
 async def resume_scan_previous_sample(
