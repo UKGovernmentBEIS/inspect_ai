@@ -932,12 +932,17 @@ class Transcript:
         yield, no other task can change state between a caller's state
         capture and its transcript export. Other readers see a worker-thread
         event once the loop has run `_flush_queued_events` from its callback.
+        Records queued during this call wait for the call that their own
+        append scheduled, so a worker that keeps recording cannot hold the
+        loop. A record may run a nested call that takes records counted here.
         Must be called on the loop thread.
         """
         assert self._loop_thread is None or (
             self._loop_thread.ident == threading.get_ident()
         )
-        while self._queued_records:
+        for _ in range(len(self._queued_records)):
+            if not self._queued_records:
+                return
             self._queued_records.popleft()()
 
     def _update_pending(self, event: Event) -> None:

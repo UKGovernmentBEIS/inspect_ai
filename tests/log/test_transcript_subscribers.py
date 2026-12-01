@@ -2,6 +2,7 @@
 
 import contextvars
 import logging
+import queue
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -410,6 +411,47 @@ async def test_flush_queued_events_records_events_of_a_joined_thread() -> None:
     tr._flush_queued_events()
 
     assert [_label(event) for event in tr.events] == labels
+
+
+async def test_active_worker_thread_cannot_hold_the_loop_in_one_flush() -> None:
+    """A worker that queues events while the loop records them does not stop a loop task from running."""
+    tr = Transcript()
+    limit = 100
+    delivered: queue.Queue[None] = queue.Queue()
+    worker_stepped: queue.Queue[None] = queue.Queue()
+    stop = threading.Event()
+    first_delivered = anyio.Event()
+
+    def subscriber(event: Event) -> None:
+        first_delivered.set()
+        delivered.put(None)
+        # the worker queues its next event (or stops) before this returns
+        worker_stepped.get(timeout=10)
+
+    def worker() -> None:
+        tr.info("0")
+        for i in range(1, limit):
+            delivered.get(timeout=10)
+            more = not stop.is_set()
+            if more:
+                tr.info(str(i))
+            worker_stepped.put(None)
+            if not more:
+                return
+        delivered.get(timeout=10)
+        worker_stepped.put(None)
+
+    async def stopper() -> None:
+        await first_delivered.wait()
+        stop.set()
+
+    tr._subscribe(subscriber)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(stopper)
+        await anyio.to_thread.run_sync(worker)
+    tr._flush_queued_events()
+
+    assert 0 < len(tr.events) < limit
 
 
 async def test_worker_thread_event_error_is_logged_and_later_events_record(
