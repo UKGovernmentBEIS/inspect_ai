@@ -60,14 +60,14 @@ class _WireTotals(BaseModel):
     model_config = ConfigDict(strict=True)
 
     steps: dict[SentinelStage, _WireStepCounts]
-    actions: dict[SentinelAction, _Count] = Field(default_factory=dict)
+    actions: dict[SentinelAction, _Count] | None = None
     human_reviews: _WireReviewCounts | None = None
 
     @model_validator(mode="after")
     def _adds_up(self) -> "_WireTotals":
         # a judged step takes one decision, or none
         judged = sum(counts.judged for counts in self.steps.values())
-        if sum(self.actions.values()) > judged:
+        if sum((self.actions or {}).values()) > judged:
             raise ValueError("more decisions were taken than steps judged")
         return self
 
@@ -76,7 +76,7 @@ class SampleTotals(NamedTuple):
     """What the sentinel did over the sample's attempt, as `sample_result` added it up."""
 
     steps: dict[SentinelStage, SentinelStepCounts]
-    actions: dict[SentinelAction, int]
+    actions: dict[SentinelAction, int] | None
     human_reviews: SentinelHumanReviewCounts | None
 
 
@@ -107,7 +107,8 @@ def parse_sample_totals(result: dict[str, object]) -> SampleTotals | str:
             )
             for stage, counts in totals.steps.items()
         },
-        actions=dict(totals.actions),
+        # left out is unknown, and not none
+        actions=dict(totals.actions) if totals.actions is not None else None,
         human_reviews=(
             SentinelHumanReviewCounts(
                 total=reviews.total,
@@ -127,7 +128,7 @@ class _Request(NamedTuple):
     records: str | None = None
     """Its records of the request, or None before it answered, or where it didn't say."""
     settled: bool = False
-    """Whether it has nothing left to judge of the request, as far as Inspect knows: its answer was final, or it holds nothing of it."""
+    """Whether it has nothing left to judge of the request, as far as Inspect knows: its answer was final, or it never kept the request."""
 
 
 class CopyBegan(NamedTuple):
@@ -196,10 +197,14 @@ class AttemptTally:
         records = records if isinstance(records, str) else None
         state = state if isinstance(state, str) else None
         held = records == "held"
-        self._requests[request_id] = _Request(
-            records,
-            settled=records in UNRECORDED or (held and state in _FINAL_STATES),
+        # A request whose records were dropped may still be judged: the sidecar
+        # says so once any try's records have expired. So it stands as it did.
+        settled = (
+            self._requests[request_id].settled
+            if records == "dropped"
+            else records == "unknown" or (held and state in _FINAL_STATES)
         )
+        self._requests[request_id] = _Request(records, settled)
         if held and (
             state in _PLACED_STATES
             or (state == "not_judged" and _was_placed(result.get("reason")))

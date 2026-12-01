@@ -5714,9 +5714,13 @@ def test_an_events_times_are_its_records(timed: bool) -> None:
     )
     began = datetime.now(timezone.utc)
 
-    [event] = _sentinel_events(_run_agent(stand_in))
+    sample = _run_agent(stand_in)
+    [event] = _sentinel_events(sample)
 
     assert event.remote is not None
+    # Inspect's own measure, between its neighbors', whatever the sidecar sent
+    around = [e.working_start for e in sample.events if e is not event]
+    assert min(around) < event.working_start <= max(around)
     if timed:
         assert (event.timestamp, event.completed, event.working_time) == (
             _at(1794182400.0),
@@ -6822,12 +6826,115 @@ def test_an_answer_that_cant_be_read_settles_nothing(answer: dict[str, Any]) -> 
     assert not _copied(tally).complete
 
 
-@pytest.mark.parametrize("records", ["unknown", "dropped"])
-def test_a_request_the_sidecar_holds_nothing_of_is_settled(records: str) -> None:
+def test_a_request_the_sidecar_never_kept_is_settled() -> None:
     tally = _judged_tally()
-    tally.answered_about("irid-1", {"records": records})
+    tally.answered_about("irid-1", {"records": "unknown"})
 
     assert _copied(tally).complete
+
+
+@pytest.mark.parametrize("judged", [True, False])
+def test_dropped_records_leave_a_request_as_it_stood(judged: bool) -> None:
+    # the sidecar says so once any try's records have expired, though the
+    # latest is still judged
+    tally = _judged_tally()
+    if judged:
+        tally.answered_about("irid-1", {"records": "held", "state": "decided"})
+    tally.answered_about("irid-1", {"records": "dropped"})
+
+    stats = _copied(tally)
+    assert stats.complete is judged
+    assert stats.remote is not None and stats.remote.unrecorded_calls == 1
+
+
+def test_a_decided_request_sent_again_isnt_settled() -> None:
+    tally = _judged_tally()
+    tally.answered_about("irid-1", {"records": "held", "state": "decided"})
+    tally.sent("irid-1")
+
+    assert not _copied(tally).complete
+
+
+async def test_an_answer_about_another_request_is_no_answer() -> None:
+    answer = {
+        "id": "irid-2",
+        "records": "held",
+        "state": "decided",
+        "judgment": {"outcome": "proceed", "steps": []},
+        "reviews": [_FULL_REVIEW],
+    }
+    stand_in = StandInSidecar(info=_NAMED, methods={"request_result": lambda _: answer})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    # a retry, which the answer would show the sidecar took
+    await _send_request(sidecars, sidecar, _sample(), "sample_123", 2)
+    registration = sidecars.attempt_registration(sidecar, _sample(), "sample_123", 2)
+    received = ReceivedCall(sidecar, registration)
+    received.request_id = "irid-1"
+
+    looked = await request_result(received, replied=True)
+
+    assert looked.state == "unavailable" and looked.judgment is None
+    assert received.reviews_resolved == {}
+    assert _copied(registration.tally).steps is None
+
+
+@pytest.mark.parametrize(
+    "said,actions",
+    [({}, None), ({"actions": None}, None), ({"actions": {}}, {})],
+    ids=["left out", "null", "none"],
+)
+def test_actions_left_out_arent_none(
+    said: dict[str, Any], actions: dict[str, int] | None
+) -> None:
+    totals = parse_sample_totals({"steps": {}, **said})
+
+    assert not isinstance(totals, str) and totals.actions == actions
+
+
+def test_a_time_past_what_a_platform_converts_is_logged() -> None:
+    seconds = datetime(4000, 1, 1, tzinfo=timezone.utc).timestamp()
+
+    assert events_module._time(seconds) == datetime(4000, 1, 1, tzinfo=timezone.utc)
+
+
+async def test_a_sidecar_has_one_key_whichever_client_reached_it_last() -> None:
+    # a query value the sentinel's name repeats, harmless or not
+    plain, secret = "http://proxy.test", "http://proxy.test/?team=weather"
+    for urls in ([plain, secret], [secret, plain]):
+        sidecars = TaskSidecars("required", _FACTS)
+        for number, url in enumerate(urls):
+            model = _model(StandInSidecar(info=_NAMED), base_url=url)
+            sidecar = await sidecars.sidecar(model.api)
+            assert sidecar is not None
+            await _send_request(
+                sidecars, sidecar, _sample(), "sample_123", 1, f"irid-{number}"
+            )
+
+        stats = sidecars.sample_stats("sample_123", 1, cancelled=False)
+        assert list(with_sidecar_stats(None, stats) or {}) == ["http://proxy.test"]
+
+
+def test_an_error_logging_questions_isnt_raised_and_leaves_them_to_log(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fails(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("The log can't be written.")
+
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    keep_resolved_reviews(
+        received, "irid-1", {"records": "held", "reviews": [_FULL_REVIEW]}
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(Transcript, "info", fails)
+        log_reviews(received)
+    assert "couldn't be logged (RuntimeError)" in caplog.text
+
+    log_reviews(received)
+
+    assert len([e for e in transcript().events if isinstance(e, InfoEvent)]) == 1
 
 
 def test_a_retrys_copy_that_began_before_its_request_was_taken_has_no_counts() -> None:
@@ -6972,6 +7079,60 @@ def test_a_resumed_samples_logged_counts_arent_complete() -> None:
     assert "resumed from a checkpoint" in (stats.incomplete_reason or "")
 
 
+def test_an_eval_that_logs_no_samples_adds_up_their_sidecars_counts() -> None:
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={"sample_result": _counts(_COUNTED), "request_result": _was_decided},
+    )
+    task = Task(
+        dataset=[Sample(input="Hi."), Sample(input="Hello.")],
+        solver=generate(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), log_samples=False, display="none")
+
+    assert not log.samples
+    assert log.stats.sentinel_stats is not None
+    totals = log.stats.sentinel_stats[_NAMED_KEY]
+    assert (totals.samples, totals.incomplete_samples) == (2, 0)
+    assert totals.model_calls == 2
+    assert totals.steps is not None and totals.steps["tool_call"].judged == 6
+
+
+def test_a_stage_not_judged_of_a_reply_past_a_limit_is_in_the_log() -> None:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                judgment={"outcome": "proceed", "steps": []},
+                judging={
+                    "stages": [
+                        {"stage": "model_input", "judged": True},
+                        {
+                            "stage": "model_output",
+                            "judged": False,
+                            "reason": "judging_timeout",
+                        },
+                    ]
+                },
+            )
+        ]
+    )
+    task = Task(dataset=[Sample(input="Hi.")], solver=generate(), token_limit=6)
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.limit is not None and sample.limit.type == "token"
+    [event] = _sentinel_events(sample)
+    assert (event.status, event.stage, event.reason) == (
+        "unjudged",
+        "model_output",
+        "judging_timeout",
+    )
+
+
 def test_an_error_logging_a_cancelled_call_isnt_raised(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -7035,7 +7196,9 @@ def test_a_partial_record_of_a_question_takes_nothing_from_a_fuller_one(
     received = ReceivedCall()
     received.decisions["q1"] = ("approve", None)
     partial = {"id": "q1", "resolution": "answered", "reason": None}
-    reviews = [_FULL_REVIEW, partial] if full_first else [partial, _FULL_REVIEW]
+    # one that says the rest, and not that the question is resolved
+    rest = {k: v for k, v in _FULL_REVIEW.items() if k != "resolution"}
+    reviews = [_FULL_REVIEW, partial] if full_first else [partial, rest]
     for review in reviews:
         result = {"records": "held", "reviews": [review]}
         keep_resolved_reviews(received, "irid-1", result)
@@ -7106,14 +7269,18 @@ def test_an_answer_given_after_its_question_was_checked_is_checked(
         ("irid-2", {"id": "q1", "resolution": "answered"}),
         ("irid-1", {"id": "q1", "resolution": "cancelled", "cause": "stopped"}),
         ("irid-1", {"id": "q1", "resolution": "answered", "decision": "reject"}),
+        ("irid-1", {"id": "q1", "resolution": "answered", "cause": "stopped"}),
     ],
-    ids=["another request", "another end", "another answer"],
+    ids=["another request", "another end", "another answer", "another cause"],
 )
 def test_records_that_arent_of_one_question_and_end_arent_put_together(
     request_id: str, later: dict[str, Any]
 ) -> None:
     received = ReceivedCall()
-    for id, review in (("irid-1", _FULL_REVIEW), (request_id, later)):
+    for id, review in (
+        ("irid-1", {**_FULL_REVIEW, "cause": "sample_ended"}),
+        (request_id, later),
+    ):
         keep_resolved_reviews(received, id, {"records": "held", "reviews": [review]})
 
     assert received.reviews_resolved["q1"] == (later, request_id)

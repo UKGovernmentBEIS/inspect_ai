@@ -152,11 +152,7 @@ def keep_resolved_reviews(
     if result.get("records") != "held" or not isinstance(listed, list):
         return
     for record in listed:
-        if (
-            isinstance(record, dict)
-            and isinstance(record.get("id"), str)
-            and record.get("resolution") is not None
-        ):
+        if isinstance(record, dict) and isinstance(record.get("id"), str):
             id = record["id"]
             said = {name: value for name, value in record.items() if value is not None}
             earlier = received.reviews_resolved.get(id)
@@ -171,6 +167,9 @@ def keep_resolved_reviews(
                 )
             ):
                 said = {**earlier.record, **said}
+            if "resolution" not in said:
+                # a question still open, as far as its record says
+                continue
             received.reviews_resolved[id] = ResolvedReview(said, request_id)
 
 

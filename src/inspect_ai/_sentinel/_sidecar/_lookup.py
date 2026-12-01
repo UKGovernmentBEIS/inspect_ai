@@ -202,6 +202,9 @@ async def ask_request_result(
     if question is not None:
         params["question"] = question
     result: dict[str, Any] = await received.sidecar.eval_call("request_result", params)
+    if result.get("id") not in (None, request_id):
+        # what it says is of another request, and none of it is used
+        raise SidecarCallError("request_result", "the answer is about another request")
     if received.registration is not None:
         received.registration.tally.answered_about(request_id, result)
     keep_resolved_reviews(received, request_id, result)

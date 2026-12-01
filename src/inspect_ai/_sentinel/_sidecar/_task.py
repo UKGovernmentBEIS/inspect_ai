@@ -104,6 +104,8 @@ class TaskSidecars:
         # other credentials reach the same sidecar, which keeps one token for
         # the eval
         self._access: dict[str, EvalAccess] = {}
+        # the name of each sidecar's sentinel, by its origin, for its stats' key
+        self._sentinels: dict[str, str | None] = {}
         # the models each attempt at a sample called with no sidecar behind
         # them, by the sample's uuid, so each is noted in its transcript once
         self._unjudged: dict[str, set[tuple[int, str]]] = {}
@@ -447,6 +449,10 @@ class TaskSidecars:
         for registration in self._attempt_registrations(sample_uuid, attempt_number):
             assert registration.latest_request is not None
             sidecar = registration.latest_request.through
+            sidecar = replace(
+                sidecar,
+                sentinel=self._sentinels.get(sidecar.origin, sidecar.sentinel),
+            )
             stats.append(
                 (sidecar, registration.tally.stats(sidecar, cancelled, resumed))
             )
@@ -533,6 +539,12 @@ class TaskSidecars:
         async def probe_and_register() -> Sidecar | NoSidecar:
             found = await probe(client)
             if isinstance(found, Sidecar):
+                # One name for a sidecar, whichever client reaches it: the
+                # first its probes gave, or none once one client's URL holds
+                # a secret the name repeats.
+                named = self._sentinels.setdefault(found.origin, found.sentinel)
+                if named is not None and found.sentinel is None:
+                    self._sentinels[found.origin] = None
                 found.access = self._access.setdefault(
                     found.origin, EvalAccess(self.facts.eval_id)
                 )

@@ -1,6 +1,6 @@
 """The sidecar's reports in Inspect's transcript, as `SentinelEvent`s like an in-process sentinel's."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from ._lookup import Looked
 
 logger = getLogger(__name__)
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def record_sidecar_reports(
@@ -157,7 +159,8 @@ def record_sidecar_reports(
 
 def _time(seconds: float | None) -> datetime | None:
     return (
-        datetime.fromtimestamp(seconds, timezone.utc) if seconds is not None else None
+        # `datetime.fromtimestamp` takes no time past the year 3000 on Windows
+        _EPOCH + timedelta(seconds=seconds) if seconds is not None else None
     )
 
 

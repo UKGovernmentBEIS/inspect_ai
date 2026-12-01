@@ -511,13 +511,10 @@ def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
     for record in listed if isinstance(listed, list) else []:
         if not isinstance(record, dict) or not isinstance(record.get("id"), str):
             continue
-        if record.get("resolution") is None:
-            continue
         # with what an earlier answer held of it
         kept = received.reviews_resolved.get(record["id"])
-        _check_answer_used(
-            received, kept.record if kept is not None else record, result
-        )
+        if kept is not None:
+            _check_answer_used(received, kept.record, result)
 
 
 def _check_kept_reviews(received: ReceivedCall) -> None:
@@ -547,13 +544,23 @@ def log_reviews(received: ReceivedCall) -> None:
 
     A question is also typed on the event of its step, where the call's reports are written. The info event has what the typed record has no field for: the reason given with the answer, when the question was resolved, and the try that asked it. And it has the questions no event carries, as one an earlier try of the call asked.
     """
+    # Logged as the call ends, perhaps on an error, which one in writing the
+    # log never replaces.
+    try:
+        _log_reviews(received)
+    except Exception as ex:
+        logger.warning(
+            f"The sentinel sidecar's records of a call's questions couldn't be logged ({type(ex).__name__})."
+        )
+
+
+def _log_reviews(received: ReceivedCall) -> None:
     from inspect_ai.log._transcript import transcript
 
     _check_kept_reviews(received)
     for id, (record, request_id) in received.reviews_resolved.items():
         if id in received.reviews_logged:
             continue
-        received.reviews_logged.add(id)
         transcript().info(
             {
                 "request": request_id,
@@ -565,6 +572,7 @@ def log_reviews(received: ReceivedCall) -> None:
             },
             source="sentinel sidecar",
         )
+        received.reviews_logged.add(id)
 
 
 def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
