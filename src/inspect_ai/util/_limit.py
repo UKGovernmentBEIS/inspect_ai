@@ -57,7 +57,9 @@ class LimitExceededError(Exception):
        source (Limit | None): Optional. The `Limit` instance which was responsible for raising this error.
        limits (Sequence[LimitExceededError] | None): Optional. The limit errors
          this error combines, when several limits were reached together. Its other
-         fields should be those of the first of them in `limits` order.
+         fields should be those of the first of them in `limits` order. The
+         errors as given become this error's `__cause__`, an exception group,
+         so that their histories stay reachable from it.
     """
 
     def __init__(
@@ -81,6 +83,8 @@ class LimitExceededError(Exception):
         self.source = source
         self._limits = _ordered_limit_errors(limits) if limits else None
         super().__init__(self.message)
+        if limits:
+            self.__cause__ = ExceptionGroup("limits", list(limits))
 
     @property
     def limits(self) -> list[LimitExceededError]:
@@ -133,25 +137,24 @@ def _entry_order(error: LimitExceededError) -> tuple[bool, int]:
 def _combine_limit_errors(
     errors: Sequence[LimitExceededError],
 ) -> LimitExceededError | None:
-    """One error for `errors`: the only limit's own error, or their combined error."""
-    ordered = _ordered_limit_errors(errors)
-    if not ordered:
+    """One error for `errors`: the only error itself, or a new error for their limits."""
+    if not errors:
         return None
-    if len(ordered) == 1:
-        return ordered[0]
-    return _error_for_limits(ordered)
+    if len(errors) == 1:
+        return errors[0]
+    return _error_for_limits(errors)
 
 
-def _error_for_limits(ordered: list[LimitExceededError]) -> LimitExceededError:
-    """A new error for the ordered limits, with the first one's fields."""
-    primary = ordered[0]
+def _error_for_limits(errors: Sequence[LimitExceededError]) -> LimitExceededError:
+    """A new error for the limits in `errors`, with the first limit's fields."""
+    primary = _ordered_limit_errors(errors)[0]
     return LimitExceededError(
         primary.type,
         value=primary.value,
         limit=primary.limit,
         message=primary.message,
         source=primary.source,
-        limits=ordered,
+        limits=errors,
     )
 
 
@@ -175,10 +178,10 @@ def combined_limit_error(error: BaseException) -> LimitExceededError | None:
     """
     if isinstance(error, LimitExceededError):
         return error
-    ordered = _ordered_limit_errors(_limit_error_leaves(error))
-    if not ordered:
+    leaves = _limit_error_leaves(error)
+    if not leaves:
         return None
-    combined = _error_for_limits(ordered)
+    combined = _error_for_limits(leaves)
     combined.__cause__ = error
     return combined
 

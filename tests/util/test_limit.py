@@ -17,6 +17,7 @@ from inspect_ai.solver._task_state import TaskState
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    _combine_limit_errors,
     _tree_root,
     apply_limits,
     check_limits,
@@ -431,6 +432,60 @@ def test_reducing_to_one_limit_keeps_a_termination_in_the_history(
     assert isinstance(reduced, LimitExceededError)
     assert reduced.limits == [first]
     assert find_control_flow(reduced) is termination
+
+
+def test_a_combined_error_keeps_a_members_history() -> None:
+    with token_limit(5) as token, cost_limit(1.0) as cost:
+        pass
+    # a member raised from a termination, combined after its handler returned
+    try:
+        try:
+            raise TerminateSampleError("stop")
+        except TerminateSampleError as termination:
+            raise _error(token) from termination
+    except LimitExceededError as ex:
+        raised_from = ex
+
+    combined = LimitExceededError(
+        "token", value=2, limit=1, source=token, limits=[raised_from, _error(cost)]
+    )
+
+    assert isinstance(find_control_flow(combined), TerminateSampleError)
+
+
+def test_a_combined_error_keeps_a_combined_members_own_history() -> None:
+    with token_limit(5) as token, cost_limit(1.0) as cost:
+        pass
+    member = _error(token)
+    nested = LimitExceededError(
+        "token", value=2, limit=1, source=token, limits=[member]
+    )
+    nested.__context__ = TerminateSampleError("stop")
+    cost_error = _error(cost)
+
+    combined = LimitExceededError(
+        "token", value=2, limit=1, source=token, limits=[nested, cost_error]
+    )
+
+    assert combined.limits == [member, cost_error]
+    assert isinstance(find_control_flow(combined), TerminateSampleError)
+
+
+def test_combining_keeps_a_dropped_duplicates_history() -> None:
+    with token_limit(5) as token:
+        pass
+    first = _error(token)
+    # a second error from the same limit, which the combination drops
+    duplicate = _error(token)
+    duplicate.__cause__ = TerminateSampleError("stop")
+
+    combined = _combine_limit_errors([first, duplicate])
+
+    assert combined is not None
+    assert combined.limits == [first]
+    assert isinstance(find_control_flow(combined), TerminateSampleError)
+    # one error alone is returned as it is
+    assert _combine_limit_errors([first]) is first
 
 
 def test_entry_numbers_survive_exit() -> None:
