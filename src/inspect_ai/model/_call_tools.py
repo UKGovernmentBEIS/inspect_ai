@@ -170,13 +170,7 @@ def _publish_completion(result: "ExecuteToolsResult", event: "ToolEvent") -> Non
     from inspect_ai._sentinel._dispatch import sentinel_tool_completed
     from inspect_ai._sentinel._provenance import completes, tool_event_call
 
-    if (
-        event.execution_id is None
-        # an error before the tool body (an approver's, a span's) is no run
-        or not event._entered
-        or event.failed
-        or not completes(event.error)
-    ):
+    if event.execution_id is None or event.failed or not completes(event.error):
         return
     message = result.messages[0] if result.messages else None
     if isinstance(message, ChatMessageTool):
@@ -323,7 +317,6 @@ async def _execute_tools_impl(
                 """
                 nonlocal executed_call
                 executed_call = executed
-                event._entered = True
 
             # Track this tool call on the active sample's execution observer
             # so an intervention producer (ACP today) can snapshot the
@@ -923,7 +916,7 @@ def _report_handoffs(
 def _log_tool_event(event: "ToolEvent") -> None:
     """Log a native call's `ToolEvent` for the first time.
 
-    While a sentinel checks tool calls, a logged execution is an attempt at its call (`sentinel_tool_attempted`), whatever its outcome, so replay finds every attempt live counted.
+    While a sentinel checks tool calls, a logged execution is an attempt at its call (`sentinel_tool_attempted`), whatever its outcome, so replay finds every attempt live counted. A call whose approver raised is not logged here, so it is no attempt.
     """
     from inspect_ai._sentinel._scope import current_origin
     from inspect_ai.log._transcript import transcript
@@ -1067,20 +1060,9 @@ async def call_tool(
     # if we have a tool approver, apply it now
     from inspect_ai.approval._apply import apply_tool_approval
 
-    try:
-        approved, approval = await apply_tool_approval(
-            message,
-            call,
-            tool_def.viewer,
-            conversation,
-            execution_id=event.execution_id,
-        )
-    except Exception:
-        # an approver that raised (a timeout, say) ends this attempt at the
-        # call: logged, so it counts as the attempt, but outside a tool span,
-        # which would read as the call having reached its tool checks
-        _log_tool_event(event)
-        raise
+    approved, approval = await apply_tool_approval(
+        message, call, tool_def.viewer, conversation, execution_id=event.execution_id
+    )
     if not approved:
         await record_pending_tool_event()
         if approval and approval.decision == "terminate":

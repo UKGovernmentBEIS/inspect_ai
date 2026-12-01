@@ -85,7 +85,7 @@ def tool_event_call(event: ToolEvent) -> ToolCall:
 class ReviewedResult:
     """A tool result a person's `human()` decision covers, published to the later steps of the decision's conversation.
 
-    The host publishes one only where the call that ran is the call the person decided on: for a decision before the call ran (`tool_call`, or the turn that proposed it at `model_output`), when the execution completes (`completes()`) and its call has the decided call's digest; for a decision after it ran (`tool_result`), with the result the person judged (`result_digest()`), when the step settles, or for an agent bridge's check when a request carries that result. A later change to the call (a peer protocol's or an approver's modify, a scaffold's edit of the turn's call) means no record. A turn approval covers only the first execution attempting each of its calls (`Reviews.attempt`), whatever that attempt's outcome: an execution that doesn't complete leaves nothing for a retry.
+    The host publishes one only where the call that ran is the call the person decided on: for a decision before the call ran (`tool_call`, or the turn that proposed it at `model_output`), when the execution completes (`completes()`) and its call has the decided call's digest; for a decision after it ran (`tool_result`), with the result the person judged (`result_digest()`), when the step settles, or for an agent bridge's check when a request carries that result. A later change to the call (a peer protocol's or an approver's modify, a scaffold's edit of the turn's call) means no record. A turn approval covers only the first execution attempting each of its calls (`Reviews.attempt`), whatever that attempt's outcome: an execution that doesn't complete leaves nothing for a retry. An approver that raises before the tool is entered makes no attempt (no `ToolEvent` is logged for it), so a retry of the call takes the approval.
 
     What a record says, and what it doesn't:
 
@@ -213,7 +213,7 @@ class Reviews:
     def attempt(self, execution_id: str, call_id: str, message_id: str | None) -> None:
         """Note a native execution's attempt at the call `call_id` of the turn `message_id`, once its `ToolEvent` is logged, whatever its outcome.
 
-        The first attempt at each of a turn's calls takes the turn's `model_output` decisions about it: they cover that execution's result if it completes (`complete`), and no later execution under the same turn and call id, such as a retry after a timeout.
+        The first attempt at each of a turn's calls takes the turn's `model_output` decisions about it: they cover that execution's result if it completes (`complete`), and no later execution under the same turn and call id, such as a retry after a timeout. An approver that raises before the tool is entered makes no attempt (no `ToolEvent` is logged for it), so a retry of the call takes the approval.
         """
         if message_id is None:
             return

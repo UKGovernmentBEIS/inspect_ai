@@ -423,7 +423,7 @@ def _record_covered(event: SentinelEvent, digest: str) -> None:
 def sentinel_tool_attempted(
     execution_id: str, call_id: str, message_id: str | None
 ) -> None:
-    """Note a native execution's attempt at a call once its `ToolEvent` is logged, whatever its outcome (`Reviews.attempt`): the first attempt at a turn's call takes the turn's approval of it.
+    """Note a native execution's attempt at a call once its `ToolEvent` is logged, whatever its outcome (`Reviews.attempt`): the first attempt at a turn's call takes the turn's approval of it. An approver that raises before the tool is entered makes no attempt (no `ToolEvent` is logged for it), so a retry of the call takes the approval.
 
     Args:
         execution_id: The execution (`ToolEvent.execution_id`).
