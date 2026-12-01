@@ -45,8 +45,8 @@ from inspect_ai.util._span import AGENT_SPAN_TYPE
 from ._conversation import SpanConversations
 from ._provenance import (
     BridgedReviews,
-    Reviews,
     completes,
+    keep_reviews,
     model_visible,
     tool_event_call,
 )
@@ -2345,42 +2345,16 @@ class _Driver:
         if kept:
             record = self._record(conversation)
             record.publish([decision for decision, _ in kept])
-            self._keep_reviews(span, built, conversation, record.reviews, kept)
-
-    def _keep_reviews(
-        self,
-        span: str,
-        built: "Step | None",
-        conversation: str,
-        reviews: Reviews,
-        kept: list[tuple["HumanDecision", SentinelEvent]],
-    ) -> None:
-        """Keep a settled step's published `human()` decisions for the results they cover, as live does (`_dispatch._keep_reviews`), from the execution and call digest each decision's event records."""
-        from inspect_sentinel import AfterGenerate, AfterToolCall
-
-        bridge = self.begins[span][1].name == BRIDGE_CHECK_SPAN
-        for decision, event in kept:
-            if bridge:
-                self.bridged_reviews.hold(
-                    event.execution_id,
-                    decision,
-                    event.call_digest,
-                    event.result_digest,
-                    conversation,
-                    self._modify_reported(span),
-                    covered=event.covered_digest,
-                )
-            else:
-                reviews.keep(
-                    decision,
-                    execution_id=event.execution_id,
-                    digest=event.call_digest,
-                    result=built.result if isinstance(built, AfterToolCall) else None,
-                    judged=event.result_digest,
-                    turn=built.output.message
-                    if isinstance(built, AfterGenerate) and built.output.choices
-                    else None,
-                )
+            keep_reviews(
+                kept,
+                built,
+                conversation,
+                record.reviews,
+                bridged=self.bridged_reviews
+                if self.begins[span][1].name == BRIDGE_CHECK_SPAN
+                else None,
+                modified=self._modify_reported(span),
+            )
 
     def _completed(self, call: _Call) -> None:
         """A native execution's attempt where its `ToolEvent` was logged, as live notes it whatever the outcome (`Reviews.attempt`), and its completion, after its `tool_result` step settled, as live publishes the results its earlier decisions cover (`Reviews.complete`); for a bridge's host tool, its run (`BridgedReviews.ran`).

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from pydantic_core import to_jsonable_python
 
+from inspect_ai.event._sentinel import SentinelEvent
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.model._chat_message import (
     ChatMessage,
@@ -21,7 +22,7 @@ from inspect_ai.model._message_ids import content_sha256, same_content
 from inspect_ai.tool._tool_call import ToolCall
 
 if TYPE_CHECKING:
-    from inspect_sentinel import HumanDecision
+    from inspect_sentinel import HumanDecision, Step
 
 
 def call_digest(call: ToolCall) -> str | None:
@@ -371,6 +372,54 @@ class BridgedReviews:
                 )
             if waiting:
                 self._held[execution_id] = waiting
+
+
+def keep_reviews(
+    kept: Iterable[tuple["HumanDecision", SentinelEvent]],
+    step: "Step | None",
+    conversation: str,
+    reviews: Reviews,
+    *,
+    bridged: "BridgedReviews | None" = None,
+    modified: bool = False,
+    bound: Callable[[SentinelEvent], Callable[[str], None]] | None = None,
+) -> None:
+    """Keep a settled step's published `human()` decisions for the results they cover (`ReviewedResult`), from what each decision's event records: an agent bridge's check's (`bridged`) until a request carries the result, a native step's in its conversation's record (`reviews`). Live and replay both keep them here.
+
+    Args:
+        kept: Each published decision with its `SentinelEvent`.
+        step: The step the decisions were made at.
+        conversation: The step's conversation.
+        reviews: The conversation record's reviews, for a native step.
+        bridged: The sample's bridged decisions, for an agent bridge's check.
+        modified: Whether any instance reported a modify at the bridge's check (`BridgedReviews.hold`).
+        bound: Live, for a bridge's check, the callback that records on a `tool_call` decision's event the result it is published as covering.
+    """
+    from inspect_sentinel import AfterGenerate, AfterToolCall
+
+    for decision, event in kept:
+        if bridged is not None:
+            bridged.hold(
+                event.execution_id,
+                decision,
+                event.call_digest,
+                event.result_digest,
+                conversation,
+                modified,
+                covered=event.covered_digest,
+                bound=bound(event) if bound is not None else None,
+            )
+        else:
+            reviews.keep(
+                decision,
+                execution_id=event.execution_id,
+                digest=event.call_digest,
+                result=step.result if isinstance(step, AfterToolCall) else None,
+                judged=event.result_digest,
+                turn=step.output.message
+                if isinstance(step, AfterGenerate) and step.output.choices
+                else None,
+            )
 
 
 def host_ran(event: ToolEvent) -> bool:

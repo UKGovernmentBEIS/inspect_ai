@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -102,7 +102,13 @@ from ._person import (
     offered_choices,
     person_answered,
 )
-from ._provenance import BridgedReviews, Reviews, call_digest, result_digest
+from ._provenance import (
+    BridgedReviews,
+    Reviews,
+    call_digest,
+    keep_reviews,
+    result_digest,
+)
 from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
 from ._stats import sample_tally
 from ._steps import (
@@ -367,8 +373,16 @@ async def _run(
         raise
     if recorder.kept:
         record = _record(step.conversation)
-        record.publish(recorder.kept)
-        _keep_reviews(record, step, recorder, bridge=bridge)
+        record.publish([decision for decision, _ in recorder.kept])
+        keep_reviews(
+            recorder.kept,
+            step,
+            step.conversation,
+            record.reviews,
+            bridged=bridged_reviews() if bridge else None,
+            modified=recorder.modified,
+            bound=_covered_recorder,
+        )
     if decision is not None and decision.action == "escalate":
         if counted is not None:
             counted.unjudged("error")
@@ -383,35 +397,9 @@ async def _run(
     return decision
 
 
-def _keep_reviews(
-    record: ConversationRecord, step: Step, recorder: "_Recorder", *, bridge: bool
-) -> None:
-    """Keep a settled step's published `human()` decisions for the results they cover (`ReviewedResult`): an agent bridge's until a request carries the result, a native step's in its conversation's record."""
-    for decision in recorder.kept:
-        digest = recorder.digests.get(id(decision))
-        judged = recorder.judged.get(id(decision))
-        if bridge:
-            event = recorder.events.get(id(decision))
-            bridged_reviews().hold(
-                recorder.execution_id,
-                decision,
-                digest,
-                judged,
-                step.conversation,
-                recorder.modified,
-                bound=partial(_record_covered, event) if event is not None else None,
-            )
-        else:
-            record.reviews.keep(
-                decision,
-                execution_id=recorder.execution_id,
-                digest=digest,
-                result=step.result if isinstance(step, AfterToolCall) else None,
-                judged=judged,
-                turn=step.output.message
-                if isinstance(step, AfterGenerate) and step.output.choices
-                else None,
-            )
+def _covered_recorder(event: SentinelEvent) -> Callable[[str], None]:
+    """The callback that records on a bridged `tool_call` decision's event the result it was published as covering (`_record_covered`)."""
+    return partial(_record_covered, event)
 
 
 def _record_covered(event: SentinelEvent, digest: str) -> None:
@@ -865,18 +853,11 @@ class _Recorder:
         self._step_id = step_id
         # the execution a tool-stage step judged (`SentinelEvent.execution_id`)
         self.execution_id = execution_id
-        # this step's human() decisions, published once it settles
-        self.kept: list[HumanDecision] = []
-        # by id(), the call each kept decision at a tool stage judged
-        # (`SentinelEvent.call_digest`)
-        self.digests: dict[int, str | None] = {}
-        # by id(), the result each kept decision at `tool_result` judged
-        # (`SentinelEvent.result_digest`)
-        self.judged: dict[int, str | None] = {}
-        # by id(), each kept decision's event, which an agent bridge's
-        # `tool_call` decision records its covered result on once published
-        # (`SentinelEvent.covered_digest`)
-        self.events: dict[int, SentinelEvent] = {}
+        # this step's human() decisions, published once it settles, each with
+        # its event, which records what it judged (`call_digest`,
+        # `result_digest`) and, for an agent bridge's `tool_call` decision,
+        # the result it is published as covering (`covered_digest`)
+        self.kept: list[tuple[HumanDecision, SentinelEvent]] = []
         # whether any instance reported a modify
         self.modified = False
 
@@ -922,10 +903,7 @@ class _Recorder:
             result_digest=judged,
         )
         if kept is not None:
-            self.kept.append(kept)
-            self.digests[id(kept)] = digest
-            self.judged[id(kept)] = judged
-            self.events[id(kept)] = event
+            self.kept.append((kept, event))
 
     def failed(
         self, context: Context, factory: str, step: Step, failed: Failed
@@ -979,7 +957,9 @@ class _Recorder:
             reported.function,
             reported.report,
         )
-        self.kept = [k for k in self.kept if not supersedes(context.path, reported, k)]
+        self.kept = [
+            (k, e) for k, e in self.kept if not supersedes(context.path, reported, k)
+        ]
 
     def _emit_decision(
         self,
