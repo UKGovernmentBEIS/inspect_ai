@@ -72,9 +72,13 @@ call's total is checked ("Requests summed into one call" says why).
 
 ### Goals
 
-- Under a cost limit, every model call that returns output (a generation
-  or native compaction) is either metered by usage its provider reported or
-  is a labelled rejection; otherwise it fails with `UnmeteredCallError`.
+- Under a cost limit, every provider output a model call returns (a
+  generation or native compaction) is either metered by usage its provider
+  reported or is a labelled rejection; otherwise the call fails with
+  `UnmeteredCallError`. Outputs that are not provider replies are outside
+  this goal: a cache hit, and a sentinel sidecar's output, which is charged
+  the billed usage the sidecar reports, or nothing without it ("Where the
+  check runs", "The error").
 - One definition of *reported usage* and of *rejection*, and one place
   where the check runs, for single- and multi-request calls alike.
 - Each provider path the task names is settled by a rule, and each
