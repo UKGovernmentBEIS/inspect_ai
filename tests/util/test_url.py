@@ -88,6 +88,7 @@ def test_data_uri_to_base64() -> None:
             "http://u:pw@[::1]:8080/f.bin?k=v#frag",
             "http://<redacted>@[::1]:8080/f.bin?<redacted>#<redacted>",
         ),
+        ("https://user:pw@:8443/f.bin", "https://<redacted>@:8443/f.bin"),
     ],
 )
 def test_url_for_display_redacts_userinfo_query_and_fragment(
@@ -120,7 +121,9 @@ def test_url_for_display_returns_other_urls_as_given(url: str) -> None:
         "user:pw@files.example/f.bin",
         "https:/user:pw@files.example/f.bin",
         "https://:8443/user:pw@files.example/f.bin",
-        "https://user:pw@:8443/f.bin",
+        "https://user:p@/w@files.example/f.bin",
+        "user:pa?ss@files.example/f.bin",
+        "user:pa#ss@files.example/f.bin",
     ],
 )
 def test_url_for_display_replaces_a_malformed_url_whole(url: str) -> None:
