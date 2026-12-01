@@ -25,7 +25,13 @@ from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
 from inspect_ai.event._checkpoint import CheckpointEvent
-from inspect_ai.log import EvalLog, EvalSample, list_eval_logs
+from inspect_ai.log import (
+    EvalLog,
+    EvalSample,
+    ProvenanceData,
+    invalidate_samples,
+    list_eval_logs,
+)
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageTool,
@@ -332,3 +338,20 @@ def test_retry_of_a_sourced_eval_ignores_the_source(
     # its own checkpoint 4, not the source's checkpoint 3
     assert _first_call_assistant_turns(sample) == 4
     assert _first_tool_result(sample) == "resume origin: retry"
+
+
+@pytest.mark.slow
+def test_invalidated_sourced_sample_fails_instead_of_starting_fresh(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    config = _source(first_log.location, sample_id=1, checkpoint_id=3)
+    sourced = eval(counting(fail_at=2), log_dir=str(tmp_path), checkpoint=config)[0]
+    assert sourced.status == "error"
+    invalidated = invalidate_samples(sourced, "all", ProvenanceData(author="test"))
+
+    retried = eval_retry(invalidated, log_dir=str(tmp_path), checkpoint=config)[0]
+
+    sample = _only_sample(retried)
+    assert sample.error is not None
+    assert "no committed checkpoint to restore" in sample.error.message
+    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
