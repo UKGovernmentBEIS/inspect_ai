@@ -12,6 +12,7 @@ submodule that owns them rather than widening this facade.
 """
 
 from .eval_checkpoints_dir import (
+    checkpoint_source_from_config,
     eval_checkpoints_dir,
     eval_checkpoints_dir_from_config,
 )
@@ -31,6 +32,7 @@ from .sample_checkpoints_dir import (
 # of the import statement.
 
 __all__ = [
+    "checkpoint_source_from_config",
     "delete_sample_checkpoints_dir",
     "eval_checkpoints_dir",
     "eval_checkpoints_dir_from_config",

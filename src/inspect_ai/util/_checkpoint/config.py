@@ -109,6 +109,23 @@ class SandboxSnapshotConfig:
     (:class:`ResticSnapshots`)."""
 
 
+@dataclass(frozen=True)
+class CheckpointSource:
+    """A checkpoint of a sample in another eval's log to start a sample from."""
+
+    log: str
+    """Location of the eval log to start from."""
+
+    sample_id: int | str
+    """Id of the sample in that log."""
+
+    epoch: int = 1
+    """Epoch of the sample in that log."""
+
+    checkpoint_id: int | None = None
+    """Checkpoint to start from. ``None`` = the latest committed checkpoint."""
+
+
 @dataclass
 class CheckpointSampleConfig:
     """Checkpoint configuration fields that may be set at the sample layer.
@@ -190,6 +207,11 @@ class CheckpointConfig(CheckpointSampleConfig):
     Eval-wide — settable only at the task or eval layer, since
     it bounds the host disk written on a sandbox's behalf."""
 
+    source: CheckpointSource | None = None
+    """Start samples from a checkpoint of a sample in another eval's
+    log. ``None`` = inherit / start from scratch. Settable only at the
+    task or eval layer (eval wins over task)."""
+
 
 class CheckpointDisabled(CheckpointConfig):
     """Sentinel ``CheckpointConfig`` meaning checkpointing is vetoed.
@@ -232,6 +254,7 @@ class ResolvedCheckpointConfig:
     sandbox_snapshots: dict[str, SandboxSnapshotConfig] = field(default_factory=dict)
     retention: Literal["delete", "retain"] = "delete"
     checkpoints_location: str | None = None
+    source: CheckpointSource | None = None
     max_consecutive_failures: int | None = None
     max_sandbox_snapshot_bytes: int = DEFAULT_MAX_SANDBOX_SNAPSHOT_BYTES
     on_checkpoint: OnCheckpointCallback | None = None
@@ -333,9 +356,12 @@ def merge_checkpoint_configs(
     checkpoints_location: str | None = None
     retention: Literal["delete", "retain"] | None = None
     max_sandbox_snapshot_bytes: int | None = None
+    source: CheckpointSource | None = None
     for layer in (task, eval_):
         if layer is None:
             continue
+        if layer.source is not None:
+            source = layer.source
         if layer.checkpoints_location is not None:
             checkpoints_location = layer.checkpoints_location
         if layer.retention is not None:
@@ -378,6 +404,7 @@ def merge_checkpoint_configs(
         sandbox_snapshots=resolved_snapshots,
         retention=retention if retention is not None else "delete",
         checkpoints_location=checkpoints_location,
+        source=source,
         max_consecutive_failures=max_consecutive_failures,
         max_sandbox_snapshot_bytes=(
             max_sandbox_snapshot_bytes

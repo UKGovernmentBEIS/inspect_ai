@@ -16,7 +16,7 @@ from __future__ import annotations
 # re-exported: the package facade and checkpoint callers import it from here
 from inspect_ai._util.log_layout import eval_checkpoints_dir as eval_checkpoints_dir
 
-from ..config import CheckpointConfig, checkpoint_vetoed
+from ..config import CheckpointConfig, CheckpointSource, checkpoint_vetoed
 
 
 def eval_checkpoints_dir_from_config(
@@ -41,3 +41,18 @@ def eval_checkpoints_dir_from_config(
         if layer is not None and layer.checkpoints_location is not None:
             override = layer.checkpoints_location
     return eval_checkpoints_dir(log_location, override)
+
+
+def checkpoint_source_from_config(
+    task: CheckpointConfig | None, eval_: CheckpointConfig | None
+) -> CheckpointSource | None:
+    """Resolve the configured checkpoint source (eval layer wins over task).
+
+    Unlike :func:`eval_checkpoints_dir_from_config` this ignores a veto
+    (``checkpoint=False``), so callers can report a source that disabled
+    checkpointing leaves unusable.
+    """
+    for layer in (eval_, task):
+        if layer is not None and layer.source is not None:
+            return layer.source
+    return None
