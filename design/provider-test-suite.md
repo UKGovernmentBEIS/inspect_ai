@@ -322,9 +322,14 @@ A cell with no fixture yet is in one of two states:
   that does not retry that case itself.
 
 One check fails the suite when a cell has no fixture and no entry, when a
-cell has a fixture and a "missing" or "does not apply" entry, or when an
-entry names a provider, scenario, fixture or variant that does not
-exist. A gap entry names the fixture and variant it applies to. Adding a scenario row therefore
+cell has a fixture and a cell-wide "missing" or "does not apply" entry,
+or when an entry names a provider, scenario, fixture or variant that does
+not exist. A "does not apply" entry for one delivery variant coexists with
+the cell's fixtures and the tests of its other variant: a streamed OpenAI
+connection drop, for example, is not retried by the SDK once headers have
+arrived, so its SDK-retry run does not apply while its Inspect-retry run
+is an ordinary test. A gap entry names the fixture and variant it applies
+to. Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
 adding a provider shows its whole row at once. A fix that adds a row
 writes the fixture for the provider it fixes and may record the others as
@@ -454,7 +459,12 @@ guarantees:
   hooks keep the server's deadline and report the remaining wait when the
   SDK retries). The guarantee is that the server's deadline is preserved,
   not that the header's number is echoed. The clock and sleep mechanism
-  is the implementation's choice.
+  is the implementation's choice. One exception is allowed: a retry timer
+  inside a native library that Python cannot control (gRPC's own retry
+  backoff in the Grok SDK, about 0.1 seconds) may run for real, provided
+  the adapter keeps the SDK's production retry settings and each such wait
+  stays under a second; the suite never shortens it by changing what the
+  SDK retries or how often.
 
 ### Provider adapters
 
@@ -665,9 +675,10 @@ fixtures in the same PR.
 None new. The suite needs no network beyond loopback, no Docker and no
 keys, and runs in the existing PR test job on the locked SDKs and in the
 scheduled live run on the newest ones. The capture scripts need a
-provider key and run only by hand. The suite must keep its share of the PR test job
-small: no real waits, one player per test, and fixtures small enough to
-load at collection.
+provider key and run only by hand. The suite must keep its share of the
+PR test job small: no real waits apart from the sub-second native retry
+backoffs allowed under "The player" (a handful of Grok tests), one player
+per test, and fixtures small enough to load at collection.
 
 ## Implementation plan
 
