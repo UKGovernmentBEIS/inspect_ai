@@ -3380,12 +3380,16 @@ PATH_SCHEMA: dict[str, Any] = {
 
 
 async def dialect_round_trip(
-    dialect: str, bridge: AgentBridge, results: Sequence[Any] = ("x",)
+    dialect: str,
+    bridge: AgentBridge,
+    results: Sequence[Any] = ("x",),
+    names: Sequence[str] | None = None,
 ) -> None:
     """A scaffold sending one request, then its response and the call's result.
 
     With several `results`, a request is sent with each in turn, as a
-    scaffold reporting the call's result again, changed.
+    scaffold reporting the call's result again, changed. For Google, `names`
+    gives the function each result is reported under (`read_file` by default).
     """
     if dialect == "completions":
         from inspect_ai.agent._bridge.completions import (
@@ -3499,7 +3503,7 @@ async def dialect_round_trip(
         parts = first["candidates"][0]["content"]["parts"]
         [function_call] = [p["functionCall"] for p in parts if "functionCall" in p]
         contents.append({"role": "model", "parts": parts})
-        for text in results:
+        for index, text in enumerate(results):
             contents[2:] = [
                 {
                     "role": "user",
@@ -3507,7 +3511,7 @@ async def dialect_round_trip(
                         {
                             "functionResponse": {
                                 "id": function_call.get("id"),
-                                "name": "read_file",
+                                "name": names[index] if names else "read_file",
                                 "response": {"output": text},
                             }
                         }

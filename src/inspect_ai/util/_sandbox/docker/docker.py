@@ -64,7 +64,7 @@ from .failure import (
     raise_for_unsupported_user,
 )
 from .prereqs import validate_prereqs
-from .util import ComposeProject, task_project_name
+from .util import ComposeProject, compose_project_prefix, task_project_name
 
 logger = getLogger(__name__)
 
@@ -105,7 +105,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         try:
             # create project
             project = await ComposeProject.create(
-                name=task_project_name(task_name),
+                name=task_project_name(task_name, compose_project_prefix(config)),
                 config=config,
                 env=current_task_init_env(),
             )
@@ -210,7 +210,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
 
         sample = sample_active()
         project = await ComposeProject.create(
-            name=task_project_name(task_name),
+            name=task_project_name(task_name, compose_project_prefix(config)),
             config=config,
             sample_id=sample.sample.id if sample is not None else None,
             epoch=sample.epoch if sample is not None else None,

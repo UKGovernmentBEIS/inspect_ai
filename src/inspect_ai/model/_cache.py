@@ -329,6 +329,7 @@ def _cache_key_config(config: BaseModel) -> dict[str, Any]:
 
 def _cache_key(entry: CacheEntry) -> str:
     components = [
+        entry.model,
         _cache_key_config(entry.config),
         ",".join(
             [
@@ -336,6 +337,10 @@ def _cache_key(entry: CacheEntry) -> str:
                     message.model_dump(
                         exclude={
                             "id": True,
+                            # which tool execution a result came from isn't sent
+                            # to the provider; leaving it out, even when None,
+                            # keeps keys as they were before the field existed
+                            "execution_id": True,
                             "content": {"__all__": {"cache_breakpoint"}},
                         }
                     )

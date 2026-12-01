@@ -1007,6 +1007,17 @@
               }
             ]
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "function": {
             "anyOf": [
               {
@@ -2541,6 +2552,25 @@
           "every"
         ],
         "title": "CostInterval",
+        "type": "object"
+      },
+      "CoveredMessage": {
+        "description": "The tool result message a person's `human()` decision at an agent bridge's check was published as covering (`SentinelEvent.covered_message`).\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "observed": {
+            "title": "Observed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "digest",
+          "observed"
+        ],
+        "title": "CoveredMessage",
         "type": "object"
       },
       "DocumentCitation": {
@@ -9019,6 +9049,17 @@
             "title": "Event",
             "type": "string"
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "explanation": {
             "anyOf": [
               {
@@ -10791,6 +10832,17 @@
             "title": "Audit",
             "type": "boolean"
           },
+          "call_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Digest"
+          },
           "completed": {
             "anyOf": [
               {
@@ -10805,6 +10857,16 @@
           "conversation": {
             "title": "Conversation",
             "type": "string"
+          },
+          "covered_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoveredMessage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "error": {
             "anyOf": [
@@ -10943,6 +11005,17 @@
                 "type": "null"
               }
             ]
+          },
+          "result_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Digest"
           },
           "span_id": {
             "anyOf": [
@@ -13026,6 +13099,17 @@
             ],
             "title": "Metadata"
           },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
           "pending": {
             "anyOf": [
               {
@@ -13090,6 +13174,17 @@
               }
             ],
             "title": "Result"
+          },
+          "review_cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Cancelled"
           },
           "span_id": {
             "anyOf": [

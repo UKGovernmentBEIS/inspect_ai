@@ -13601,7 +13601,17 @@ var import_client = require_client();
 var json_parse_worker_default = new URL("json-parse.worker.js", import.meta.url).href;
 // src/client/jsonParseWorker.ts
 configureJsonParseWorker(json_parse_worker_default);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
+var IsRestoringContext = import_react.createContext(false);
+/**
+* If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
+* check if a restore is currently in progress. `useQuery` and friends also check this internally to avoid
+* race conditions between the restore and mounting queries.
+* @returns `true` while a persisted client is being restored, `false` otherwise.
+*/
+var useIsRestoring = () => import_react.useContext(IsRestoringContext);
+IsRestoringContext.Provider;
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
 /**
 * The context that `useQueryClient` reads from. `QueryClientProvider` is the normal way to set it.
 */
@@ -13650,7 +13660,230 @@ var QueryClientProvider = ({ client, children }) => {
 		children
 	});
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
+/**
+* Creates the value shared through the boundary's context, which tracks whether a reset was
+* requested.
+* @returns The `clearReset`, `isReset`, and `reset` functions of the boundary.
+*/
+function createValue() {
+	let isReset = false;
+	return {
+		/**
+		* Clears the reset state, so queries know not to try again until the boundary is reset again.
+		*/
+		clearReset: () => {
+			isReset = false;
+		},
+		/**
+		* Resets any query errors within the boundary, so queries know they can try again.
+		*/
+		reset: () => {
+			isReset = true;
+		},
+		/**
+		* Returns whether the boundary has been reset and not yet cleared.
+		* @returns `true` if the boundary has been reset and not yet cleared.
+		*/
+		isReset: () => {
+			return isReset;
+		}
+	};
+}
+var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
+/**
+* This hook will reset any query errors within the closest `QueryErrorResetBoundary`. If there is no boundary
+* defined it will reset them globally.
+* @returns The boundary's {@link QueryErrorResetBoundaryValue}.
+* @example
+* ```tsx
+* import { ErrorBoundary } from 'react-error-boundary'
+* import { useQueryErrorResetBoundary } from '@tanstack/react-query'
+*
+* function App({ children }: { children: React.ReactNode }) {
+*   const { reset } = useQueryErrorResetBoundary()
+*
+*   return (
+*     <ErrorBoundary
+*       onReset={reset}
+*       fallbackRender={({ resetErrorBoundary }) => (
+*         <div>
+*           There was an error!
+*           <button onClick={() => resetErrorBoundary()}>Try again</button>
+*         </div>
+*       )}
+*     >
+*       {children}
+*     </ErrorBoundary>
+*   )
+* }
+* ```
+*/
+var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/subscribable.js
+/**
+* The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
+* the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
+* Subclasses decide what a listener receives and when it is called.
+*/
+var Subscribable = class {
+	constructor() {
+		this.listeners = /* @__PURE__ */ new Set();
+		this.subscribe = this.subscribe.bind(this);
+	}
+	/**
+	* Registers a listener to be called on every update this object notifies about. Returns a function
+	* that removes the listener again — call it to stop listening. The base class never drops a listener
+	* on its own, though some subclasses clear all of theirs in `destroy()`.
+	* @param listener - Called on each update, with whatever the subclass passes to its subscribers.
+	* @returns A function that removes the listener.
+	* @example
+	* ```ts
+	* const unsubscribe = subscribable.subscribe(() => {
+	*   // react to the update
+	* })
+	*
+	* unsubscribe()
+	* ```
+	*/
+	subscribe(listener) {
+		this.listeners.add(listener);
+		this.onSubscribe();
+		return () => {
+			this.listeners.delete(listener);
+			this.onUnsubscribe();
+		};
+	}
+	/**
+	* Returns `true` while at least one listener is registered, `false` once they have all unsubscribed.
+	* @returns `true` if at least one listener is registered.
+	*/
+	hasListeners() {
+		return this.listeners.size > 0;
+	}
+	/**
+	* Called after a listener is added. Does nothing here; subclasses override it, e.g. to start
+	* tracking what they observe once the first listener subscribes.
+	*/
+	onSubscribe() {}
+	/**
+	* Called after a listener is removed. Does nothing here; subclasses override it, e.g. to clean up
+	* once the last listener unsubscribes.
+	*/
+	onUnsubscribe() {}
+};
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/focusManager.js
+/**
+* The `FocusManager` manages the focus state within TanStack Query.
+*
+* It can be used to change the default event listeners or to manually change the focus state.
+*/
+var FocusManager = class extends Subscribable {
+	#focused;
+	#cleanup;
+	#setup;
+	constructor() {
+		super();
+		this.#setup = (onFocus) => {
+			if (typeof window !== "undefined" && window.addEventListener) {
+				const listener = () => onFocus();
+				window.addEventListener("visibilitychange", listener, false);
+				return () => {
+					window.removeEventListener("visibilitychange", listener);
+				};
+			}
+		};
+	}
+	onSubscribe() {
+		if (!this.#cleanup) this.setEventListener(this.#setup);
+	}
+	onUnsubscribe() {
+		if (!this.hasListeners()) {
+			this.#cleanup?.();
+			this.#cleanup = void 0;
+		}
+	}
+	/**
+	* `setEventListener` can be used to set a custom event listener that will
+	* be used to determine the focus state. The provided `setup` function
+	* receives a `setFocused` callback: call it with a `boolean` to manually
+	* set the focus state, or with no arguments to re-evaluate the current
+	* focus state and notify subscribers.
+	* @param setup - Receives the `setFocused` callback, registers the event listener, and may return
+	* a cleanup function that is called when the listener is replaced or no longer needed.
+	* @example
+	* ```ts
+	* import { focusManager } from '@tanstack/query-core'
+	*
+	* focusManager.setEventListener((handleFocus) => {
+	*   const listener = () => handleFocus()
+	*   // Listen to visibilitychange
+	*   if (typeof window !== 'undefined' && window.addEventListener) {
+	*     window.addEventListener('visibilitychange', listener, false)
+	*   }
+	*
+	*   return () => {
+	*     // Be sure to unsubscribe if a new handler is set
+	*     window.removeEventListener('visibilitychange', listener)
+	*   }
+	* })
+	* ```
+	*/
+	setEventListener(setup) {
+		this.#setup = setup;
+		this.#cleanup?.();
+		this.#cleanup = setup((focused) => {
+			if (typeof focused === "boolean") this.setFocused(focused);
+			else this.onFocus();
+		});
+	}
+	/**
+	* `setFocused` can be used to manually set the focus state. Set `undefined`
+	* to fall back to the default focus check.
+	* @param focused - The focus state, or `undefined` to use the default focus check.
+	* @example
+	* ```ts
+	* import { focusManager } from '@tanstack/query-core'
+	*
+	* // Set focused
+	* focusManager.setFocused(true)
+	*
+	* // Set unfocused
+	* focusManager.setFocused(false)
+	*
+	* // Fallback to the default focus check
+	* focusManager.setFocused(undefined)
+	* ```
+	*/
+	setFocused(focused) {
+		if (this.#focused !== focused) {
+			this.#focused = focused;
+			this.onFocus();
+		}
+	}
+	/**
+	* `onFocus` notifies all subscribed listeners with the current focus state.
+	*/
+	onFocus() {
+		const isFocused = this.isFocused();
+		this.listeners.forEach((listener) => {
+			listener(isFocused);
+		});
+	}
+	/**
+	* `isFocused` can be used to get the current focus state.
+	* @returns The focus state set with `setFocused`, or otherwise whether the document is visible.
+	*/
+	isFocused() {
+		if (typeof this.#focused === "boolean") return this.#focused;
+		return globalThis.document?.visibilityState !== "hidden";
+	}
+};
+/**
+* Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
+*/
+var focusManager = new FocusManager();
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
 var defaultTimeoutProvider = {
 	setTimeout: (callback, delay) => setTimeout(callback, delay),
 	clearTimeout: (timeoutId) => clearTimeout(timeoutId),
@@ -13802,7 +14035,7 @@ var timeoutManager = new TimeoutManager();
 function systemSetTimeoutZero(callback) {
 	setTimeout(callback, 0);
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/utils.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/utils.js
 /**
 * @deprecated use `environmentManager.isServer()` instead.
 */
@@ -13936,6 +14169,7 @@ function partialMatchKey(a, b) {
 	if (a === b) return true;
 	if (typeof a !== typeof b) return false;
 	if (a && b && typeof a === "object" && typeof b === "object") {
+		if (Array.isArray(a) !== Array.isArray(b)) return false;
 		if (Array.isArray(a) && Array.isArray(b)) {
 			if (b.length > a.length) return false;
 			for (let i = 0; i < b.length; i++) if (!partialMatchKey(a[i], b[i])) return false;
@@ -14066,28 +14300,18 @@ function keepPreviousData(previousData) {
 	return previousData;
 }
 /**
-* Returns a new array with `item` added at the end. If that makes the array longer than `max`,
-* excess items are removed from the start.
+* Adds an item to one end of a new array. If the result exceeds `max`, removes
+* excess items from the opposite end.
 * @param items - The current items.
-* @param item - The value to append.
-* @param max - The maximum number of items to keep. `0` (the default) means no limit.
+* @param item - The value to add.
+* @param max - The maximum number of items to keep. Omit it or use `0` for no limit.
+* @param prepend - Pass `true` to add at the start. The default is to add at the end.
 * @returns A new array with `item` added.
 */
-function addToEnd(items, item, max = 0) {
-	const newItems = [...items, item];
-	return max && newItems.length > max ? newItems.slice(-max) : newItems;
-}
-/**
-* Returns a new array with `item` added at the start. If that makes the array longer than `max`,
-* excess items are removed from the end.
-* @param items - The current items.
-* @param item - The value to prepend.
-* @param max - The maximum number of items to keep. `0` (the default) means no limit.
-* @returns A new array with `item` added.
-*/
-function addToStart(items, item, max = 0) {
-	const newItems = [item, ...items];
-	return max && newItems.length > max ? newItems.slice(0, max) : newItems;
+function addToArray(items, item, max, prepend) {
+	const newItems = prepend ? [item, ...items] : [...items, item];
+	if (max && newItems.length > max) return prepend ? newItems.slice(0, max) : newItems.slice(-max);
+	return newItems;
 }
 /**
 * Sentinel value that can be passed as a query's `queryFn` to conditionally disable the query (equivalent
@@ -14167,177 +14391,135 @@ function addConsumeAwareSignal(object, getSignal, onCancelled, internalSignal) {
 	});
 	return object;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/environmentManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/environmentManager.js
 var isServerFn = () => isServer$1;
 /**
 * Returns whether the current runtime should be treated as a server environment.
 * @returns `true` if the runtime is treated as a server.
 */
 var isServer = () => isServerFn();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/subscribable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
 /**
-* The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
-* the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
-* Subclasses decide what a listener receives and when it is called.
+* Creates the behavior that fetches the pages of an infinite query: the next or previous page for
+* `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
+* @param pages - The number of pages to fetch from the start when all pages are fetched again,
+* e.g. from the `pages` option of `queryClient.infiniteQuery`. Defaults to the number of cached
+* pages.
+* @returns The query behavior to set on an infinite query.
 */
-var Subscribable = class {
-	constructor() {
-		this.listeners = /* @__PURE__ */ new Set();
-		this.subscribe = this.subscribe.bind(this);
-	}
-	/**
-	* Registers a listener to be called on every update this object notifies about. Returns a function
-	* that removes the listener again — call it to stop listening. The base class never drops a listener
-	* on its own, though some subclasses clear all of theirs in `destroy()`.
-	* @param listener - Called on each update, with whatever the subclass passes to its subscribers.
-	* @returns A function that removes the listener.
-	* @example
-	* ```ts
-	* const unsubscribe = subscribable.subscribe(() => {
-	*   // react to the update
-	* })
-	*
-	* unsubscribe()
-	* ```
-	*/
-	subscribe(listener) {
-		this.listeners.add(listener);
-		this.onSubscribe();
-		return () => {
-			this.listeners.delete(listener);
-			this.onUnsubscribe();
+function infiniteQueryBehavior(pages) {
+	return { onFetch: (context, query) => {
+		const options = context.options;
+		const direction = context.fetchOptions?.meta?.fetchMore?.direction;
+		const oldPages = context.state.data?.pages || [];
+		const oldPageParams = context.state.data?.pageParams || [];
+		let result = {
+			pages: [],
+			pageParams: []
 		};
-	}
-	/**
-	* Returns `true` while at least one listener is registered, `false` once they have all unsubscribed.
-	* @returns `true` if at least one listener is registered.
-	*/
-	hasListeners() {
-		return this.listeners.size > 0;
-	}
-	/**
-	* Called after a listener is added. Does nothing here; subclasses override it, e.g. to start
-	* tracking what they observe once the first listener subscribes.
-	*/
-	onSubscribe() {}
-	/**
-	* Called after a listener is removed. Does nothing here; subclasses override it, e.g. to clean up
-	* once the last listener unsubscribes.
-	*/
-	onUnsubscribe() {}
-};
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/focusManager.js
-/**
-* The `FocusManager` manages the focus state within TanStack Query.
-*
-* It can be used to change the default event listeners or to manually change the focus state.
-*/
-var FocusManager = class extends Subscribable {
-	#focused;
-	#cleanup;
-	#setup;
-	constructor() {
-		super();
-		this.#setup = (onFocus) => {
-			if (typeof window !== "undefined" && window.addEventListener) {
-				const listener = () => onFocus();
-				window.addEventListener("visibilitychange", listener, false);
-				return () => {
-					window.removeEventListener("visibilitychange", listener);
+		let currentPage = 0;
+		const fetchFn = async () => {
+			let cancelled = false;
+			const signalContext = context;
+			const addSignalProperty = (object) => {
+				addConsumeAwareSignal(object, () => context.signal, () => cancelled = true, signalContext[fetchSignal]);
+			};
+			const queryFn = ensureQueryFn(context.options, context.fetchOptions);
+			const fetchPage = async (data, param, previous) => {
+				if (cancelled) return Promise.reject(context.signal.reason);
+				if (param == null && data.pages.length) return Promise.resolve(data);
+				const createQueryFnContext = () => {
+					const queryFnContext = {
+						client: context.client,
+						queryKey: context.queryKey,
+						pageParam: param,
+						direction: previous ? "backward" : "forward",
+						meta: context.options.meta
+					};
+					addSignalProperty(queryFnContext);
+					return queryFnContext;
 				};
+				const queryFnContext = createQueryFnContext();
+				const page = await queryFn(queryFnContext);
+				const { maxPages } = context.options;
+				return {
+					pages: addToArray(data.pages, page, maxPages, previous),
+					pageParams: addToArray(data.pageParams, param, maxPages, previous)
+				};
+			};
+			if (direction && oldPages.length) {
+				const previous = direction === "backward";
+				const pageParamFn = previous ? getPreviousPageParam : getNextPageParam;
+				const oldData = {
+					pages: oldPages,
+					pageParams: oldPageParams
+				};
+				result = await fetchPage(oldData, pageParamFn(options, oldData), previous);
+			} else {
+				const remainingPages = pages ?? oldPages.length;
+				do {
+					const param = currentPage === 0 ? oldPageParams[0] === void 0 ? options.initialPageParam : oldPageParams[0] : getNextPageParam(options, result);
+					if (currentPage > 0 && param == null) break;
+					result = await fetchPage(result, param);
+					currentPage++;
+				} while (currentPage < remainingPages);
 			}
+			return result;
 		};
-	}
-	onSubscribe() {
-		if (!this.#cleanup) this.setEventListener(this.#setup);
-	}
-	onUnsubscribe() {
-		if (!this.hasListeners()) {
-			this.#cleanup?.();
-			this.#cleanup = void 0;
-		}
-	}
-	/**
-	* `setEventListener` can be used to set a custom event listener that will
-	* be used to determine the focus state. The provided `setup` function
-	* receives a `setFocused` callback: call it with a `boolean` to manually
-	* set the focus state, or with no arguments to re-evaluate the current
-	* focus state and notify subscribers.
-	* @param setup - Receives the `setFocused` callback, registers the event listener, and may return
-	* a cleanup function that is called when the listener is replaced or no longer needed.
-	* @example
-	* ```ts
-	* import { focusManager } from '@tanstack/query-core'
-	*
-	* focusManager.setEventListener((handleFocus) => {
-	*   const listener = () => handleFocus()
-	*   // Listen to visibilitychange
-	*   if (typeof window !== 'undefined' && window.addEventListener) {
-	*     window.addEventListener('visibilitychange', listener, false)
-	*   }
-	*
-	*   return () => {
-	*     // Be sure to unsubscribe if a new handler is set
-	*     window.removeEventListener('visibilitychange', listener)
-	*   }
-	* })
-	* ```
-	*/
-	setEventListener(setup) {
-		this.#setup = setup;
-		this.#cleanup?.();
-		this.#cleanup = setup((focused) => {
-			if (typeof focused === "boolean") this.setFocused(focused);
-			else this.onFocus();
-		});
-	}
-	/**
-	* `setFocused` can be used to manually set the focus state. Set `undefined`
-	* to fall back to the default focus check.
-	* @param focused - The focus state, or `undefined` to use the default focus check.
-	* @example
-	* ```ts
-	* import { focusManager } from '@tanstack/query-core'
-	*
-	* // Set focused
-	* focusManager.setFocused(true)
-	*
-	* // Set unfocused
-	* focusManager.setFocused(false)
-	*
-	* // Fallback to the default focus check
-	* focusManager.setFocused(undefined)
-	* ```
-	*/
-	setFocused(focused) {
-		if (this.#focused !== focused) {
-			this.#focused = focused;
-			this.onFocus();
-		}
-	}
-	/**
-	* `onFocus` notifies all subscribed listeners with the current focus state.
-	*/
-	onFocus() {
-		const isFocused = this.isFocused();
-		this.listeners.forEach((listener) => {
-			listener(isFocused);
-		});
-	}
-	/**
-	* `isFocused` can be used to get the current focus state.
-	* @returns The focus state set with `setFocused`, or otherwise whether the document is visible.
-	*/
-	isFocused() {
-		if (typeof this.#focused === "boolean") return this.#focused;
-		return globalThis.document?.visibilityState !== "hidden";
-	}
-};
+		if (context.options.persister) context.fetchFn = () => {
+			return context.options.persister?.(fetchFn, {
+				client: context.client,
+				queryKey: context.queryKey,
+				meta: context.options.meta,
+				signal: context.signal
+			}, query);
+		};
+		else context.fetchFn = fetchFn;
+	} };
+}
 /**
-* Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
+* Computes the page param of the page after the last one, with the `getNextPageParam` option.
+* @param options - The infinite query options.
+* @param data - The current pages and page params.
+* @returns The next page param, or `undefined` if there are no pages yet.
 */
-var focusManager = new FocusManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/notifyManager.js
+function getNextPageParam(options, { pages, pageParams }) {
+	const lastIndex = pages.length - 1;
+	return pages.length > 0 ? options.getNextPageParam(pages[lastIndex], pages, pageParams[lastIndex], pageParams) : void 0;
+}
+/**
+* Computes the page param of the page before the first one, with the `getPreviousPageParam`
+* option.
+* @param options - The infinite query options.
+* @param data - The current pages and page params.
+* @returns The previous page param, or `undefined` if there are no pages yet or no
+* `getPreviousPageParam` option.
+*/
+function getPreviousPageParam(options, { pages, pageParams }) {
+	return pages.length > 0 ? options.getPreviousPageParam?.(pages[0], pages, pageParams[0], pageParams) : void 0;
+}
+/**
+* Checks if there is a next page.
+* @param options - The infinite query options with `getNextPageParam`.
+* @param data - The current pages and page params.
+* @returns `true` if `getNextPageParam` returns a value other than `null` or `undefined`.
+*/
+function hasNextPage(options, data) {
+	if (!data) return false;
+	return getNextPageParam(options, data) != null;
+}
+/**
+* Checks if there is a previous page.
+* @param options - The infinite query options with `getPreviousPageParam`.
+* @param data - The current pages and page params.
+* @returns `true` if `getPreviousPageParam` is set and returns a value other than `null` or
+* `undefined`.
+*/
+function hasPreviousPage(options, data) {
+	if (!data || !options.getPreviousPageParam) return false;
+	return getPreviousPageParam(options, data) != null;
+}
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/notifyManager.js
 /**
 * Default scheduling function used by the notify manager.
 * Schedules the callback with the system's `setTimeout(callback, 0)`.
@@ -14463,7 +14645,50 @@ function createNotifyManager() {
 * Handles scheduling and batching callbacks in TanStack Query.
 */
 var notifyManager = createNotifyManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/onlineManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/removable.js
+/**
+* The base class for cache entries that are garbage collected once nothing is using them —
+* `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
+*/
+var Removable = class {
+	#gcTimeout;
+	/**
+	* Clears the pending garbage collection timeout, so the entry is no longer scheduled for removal.
+	* A subclass may override this to release what it holds on to as well — `Query` also cancels any
+	* in-flight fetch.
+	*/
+	destroy() {
+		this.clearGcTimeout();
+	}
+	/**
+	* Schedules the entry to be removed from its cache after `gcTime`, replacing any timeout scheduled
+	* before. Nothing is scheduled if `gcTime` is `Infinity`.
+	*/
+	scheduleGc() {
+		this.clearGcTimeout();
+		if (isValidTimeout(this.gcTime)) this.#gcTimeout = timeoutManager.setTimeout(() => {
+			this.optionalRemove();
+		}, this.gcTime);
+	}
+	/**
+	* Updates `gcTime`, keeping the longest one seen so far. Without a value, it defaults to 5 minutes
+	* on the client and `Infinity` on the server.
+	* @param newGcTime - The `gcTime` from the latest options, if any.
+	*/
+	updateGcTime(newGcTime) {
+		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
+	}
+	/**
+	* Cancels the scheduled removal, if there is one.
+	*/
+	clearGcTimeout() {
+		if (this.#gcTimeout !== void 0) {
+			timeoutManager.clearTimeout(this.#gcTimeout);
+			this.#gcTimeout = void 0;
+		}
+	}
+};
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/onlineManager.js
 /**
 * The `OnlineManager` manages the online state within TanStack Query. It can
 * be used to change the default event listeners or to manually change the
@@ -14559,7 +14784,7 @@ var OnlineManager = class extends Subscribable {
 * Singleton instance of {@link OnlineManager}, used to manage and observe the online state within TanStack Query.
 */
 var onlineManager = new OnlineManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/retryer.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/retryer.js
 /**
 * The default `retryDelay`: doubles with every failure, starting at 1 second, up to 30 seconds.
 * @param failureCount - The number of failures so far.
@@ -14710,172 +14935,7 @@ function createRetryer(config) {
 		}
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/removable.js
-/**
-* The base class for cache entries that are garbage collected once nothing is using them —
-* `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
-*/
-var Removable = class {
-	#gcTimeout;
-	/**
-	* Clears the pending garbage collection timeout, so the entry is no longer scheduled for removal.
-	* A subclass may override this to release what it holds on to as well — `Query` also cancels any
-	* in-flight fetch.
-	*/
-	destroy() {
-		this.clearGcTimeout();
-	}
-	/**
-	* Schedules the entry to be removed from its cache after `gcTime`, replacing any timeout scheduled
-	* before. Nothing is scheduled if `gcTime` is `Infinity`.
-	*/
-	scheduleGc() {
-		this.clearGcTimeout();
-		if (isValidTimeout(this.gcTime)) this.#gcTimeout = timeoutManager.setTimeout(() => {
-			this.optionalRemove();
-		}, this.gcTime);
-	}
-	/**
-	* Updates `gcTime`, keeping the longest one seen so far. Without a value, it defaults to 5 minutes
-	* on the client and `Infinity` on the server.
-	* @param newGcTime - The `gcTime` from the latest options, if any.
-	*/
-	updateGcTime(newGcTime) {
-		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
-	}
-	/**
-	* Cancels the scheduled removal, if there is one.
-	*/
-	clearGcTimeout() {
-		if (this.#gcTimeout !== void 0) {
-			timeoutManager.clearTimeout(this.#gcTimeout);
-			this.#gcTimeout = void 0;
-		}
-	}
-};
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
-/**
-* Creates the behavior that fetches the pages of an infinite query: the next or previous page for
-* `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
-* @param pages - The number of pages to fetch from the start when all pages are fetched again,
-* e.g. from the `pages` option of `queryClient.infiniteQuery`. Defaults to the number of cached
-* pages.
-* @returns The query behavior to set on an infinite query.
-*/
-function infiniteQueryBehavior(pages) {
-	return { onFetch: (context, query) => {
-		const options = context.options;
-		const direction = context.fetchOptions?.meta?.fetchMore?.direction;
-		const oldPages = context.state.data?.pages || [];
-		const oldPageParams = context.state.data?.pageParams || [];
-		let result = {
-			pages: [],
-			pageParams: []
-		};
-		let currentPage = 0;
-		const fetchFn = async () => {
-			let cancelled = false;
-			const signalContext = context;
-			const addSignalProperty = (object) => {
-				addConsumeAwareSignal(object, () => context.signal, () => cancelled = true, signalContext[fetchSignal]);
-			};
-			const queryFn = ensureQueryFn(context.options, context.fetchOptions);
-			const fetchPage = async (data, param, previous) => {
-				if (cancelled) return Promise.reject(context.signal.reason);
-				if (param == null && data.pages.length) return Promise.resolve(data);
-				const createQueryFnContext = () => {
-					const queryFnContext = {
-						client: context.client,
-						queryKey: context.queryKey,
-						pageParam: param,
-						direction: previous ? "backward" : "forward",
-						meta: context.options.meta
-					};
-					addSignalProperty(queryFnContext);
-					return queryFnContext;
-				};
-				const queryFnContext = createQueryFnContext();
-				const page = await queryFn(queryFnContext);
-				const { maxPages } = context.options;
-				const addTo = previous ? addToStart : addToEnd;
-				return {
-					pages: addTo(data.pages, page, maxPages),
-					pageParams: addTo(data.pageParams, param, maxPages)
-				};
-			};
-			if (direction && oldPages.length) {
-				const previous = direction === "backward";
-				const pageParamFn = previous ? getPreviousPageParam : getNextPageParam;
-				const oldData = {
-					pages: oldPages,
-					pageParams: oldPageParams
-				};
-				result = await fetchPage(oldData, pageParamFn(options, oldData), previous);
-			} else {
-				const remainingPages = pages ?? oldPages.length;
-				do {
-					const param = currentPage === 0 ? oldPageParams[0] === void 0 ? options.initialPageParam : oldPageParams[0] : getNextPageParam(options, result);
-					if (currentPage > 0 && param == null) break;
-					result = await fetchPage(result, param);
-					currentPage++;
-				} while (currentPage < remainingPages);
-			}
-			return result;
-		};
-		if (context.options.persister) context.fetchFn = () => {
-			return context.options.persister?.(fetchFn, {
-				client: context.client,
-				queryKey: context.queryKey,
-				meta: context.options.meta,
-				signal: context.signal
-			}, query);
-		};
-		else context.fetchFn = fetchFn;
-	} };
-}
-/**
-* Computes the page param of the page after the last one, with the `getNextPageParam` option.
-* @param options - The infinite query options.
-* @param data - The current pages and page params.
-* @returns The next page param, or `undefined` if there are no pages yet.
-*/
-function getNextPageParam(options, { pages, pageParams }) {
-	const lastIndex = pages.length - 1;
-	return pages.length > 0 ? options.getNextPageParam(pages[lastIndex], pages, pageParams[lastIndex], pageParams) : void 0;
-}
-/**
-* Computes the page param of the page before the first one, with the `getPreviousPageParam`
-* option.
-* @param options - The infinite query options.
-* @param data - The current pages and page params.
-* @returns The previous page param, or `undefined` if there are no pages yet or no
-* `getPreviousPageParam` option.
-*/
-function getPreviousPageParam(options, { pages, pageParams }) {
-	return pages.length > 0 ? options.getPreviousPageParam?.(pages[0], pages, pageParams[0], pageParams) : void 0;
-}
-/**
-* Checks if there is a next page.
-* @param options - The infinite query options with `getNextPageParam`.
-* @param data - The current pages and page params.
-* @returns `true` if `getNextPageParam` returns a value other than `null` or `undefined`.
-*/
-function hasNextPage(options, data) {
-	if (!data) return false;
-	return getNextPageParam(options, data) != null;
-}
-/**
-* Checks if there is a previous page.
-* @param options - The infinite query options with `getPreviousPageParam`.
-* @param data - The current pages and page params.
-* @returns `true` if `getPreviousPageParam` is set and returns a value other than `null` or
-* `undefined`.
-*/
-function hasPreviousPage(options, data) {
-	if (!data || !options.getPreviousPageParam) return false;
-	return getPreviousPageParam(options, data) != null;
-}
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/query.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/query.js
 /**
 * Represents a single cached query. A `Query` holds the query's key, options,
 * state (data/error/status), and the observers currently subscribed to it.
@@ -15013,14 +15073,14 @@ var Query = class extends Removable {
 		return promise ? promise.then(noop).catch(noop) : Promise.resolve();
 	}
 	/**
-	* Clears the query's garbage collection timeout and silently cancels any
-	* in-flight fetch. Called by `QueryCache` when the query is removed from
+	* Silently cancels any in-flight fetch, then clears the query's garbage
+	* collection timeout. Called by `QueryCache` when the query is removed from
 	* the cache.
 	* @see {@link Query#cancel}
 	*/
 	destroy() {
-		super.destroy();
 		this.cancel({ silent: true });
+		super.destroy();
 	}
 	/**
 	* The state the query was created with.
@@ -15160,7 +15220,7 @@ var Query = class extends Removable {
 	* @internal
 	* @param observer - The observer to remove. When the last observer is removed, the in-flight
 	* fetch is cancelled if its abort signal was consumed (otherwise only its retries are stopped),
-	* and garbage collection is scheduled.
+	* and garbage collection is scheduled if the query is still in the cache.
 	*/
 	removeObserver(observer) {
 		const index = this.observers.indexOf(observer);
@@ -15171,7 +15231,7 @@ var Query = class extends Removable {
 					if (this.#abortSignalConsumed || this.state.fetchStatus === "paused" && this.state.status === "pending") this.#retryer.cancel({ revert: true });
 					else this.#retryer.cancelRetry();
 				}
-				this.scheduleGc();
+				this.#scheduleGcIfCached();
 			}
 			this.#cache.notify({
 				type: "observerRemoved",
@@ -15344,12 +15404,15 @@ var Query = class extends Removable {
 					this.#retryer = void 0;
 					this.#fetchPromise = void 0;
 				}
-				this.scheduleGc();
+				this.#scheduleGcIfCached();
 			}
 		})();
 		this.#fetchPromise = fetchPromise;
 		retryer.start();
 		return fetchPromise;
+	}
+	#scheduleGcIfCached() {
+		if (this.#cache.get(this.queryHash) === this) this.scheduleGc();
 	}
 	#dispatch(action) {
 		const reducer = (state) => {
@@ -15372,7 +15435,7 @@ var Query = class extends Removable {
 					...fetchState(state.data, this.options),
 					fetchMeta: action.meta ?? null
 				};
-				case "success":
+				case "success": {
 					const newState = {
 						...state,
 						...successState(action.data, action.dataUpdatedAt),
@@ -15385,7 +15448,8 @@ var Query = class extends Removable {
 					};
 					this.#revertState = action.manual ? newState : void 0;
 					return newState;
-				case "error":
+				}
+				case "error": {
 					const error = action.error;
 					return {
 						...state,
@@ -15398,6 +15462,7 @@ var Query = class extends Removable {
 						status: "error",
 						isInvalidated: true
 					};
+				}
 				case "invalidate": return {
 					...state,
 					isInvalidated: true
@@ -15480,7 +15545,7 @@ function getDefaultState$1(options) {
 		fetchStatus: "idle"
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryObserver.js
 /**
 * A `QueryObserver` watches a single query in the `QueryCache` and computes a
 * `QueryObserverResult` from its state, recomputing and notifying subscribers
@@ -15505,10 +15570,10 @@ var QueryObserver = class extends Subscribable {
 	#currentQuery = void 0;
 	#currentQueryInitialState = void 0;
 	#currentResult = void 0;
-	#currentResultState;
 	#currentResultOptions;
 	#selectError;
 	#selectFn;
+	#selectInput;
 	#selectResult;
 	#lastQueryWithDefinedData;
 	#staleTimeoutId;
@@ -15618,8 +15683,7 @@ var QueryObserver = class extends Subscribable {
 		const result = this.createResult(query, options);
 		if (!shallowEqualObjects(this.getCurrentResult(), result)) {
 			this.#currentResult = result;
-			this.#currentResultOptions = this.options;
-			this.#currentResultState = this.#currentQuery.state;
+			this.#currentResultOptions = options;
 		}
 		return result;
 	}
@@ -15796,7 +15860,6 @@ var QueryObserver = class extends Subscribable {
 		const prevQuery = this.#currentQuery;
 		const prevOptions = this.options;
 		const prevResult = this.#currentResult;
-		const prevResultState = this.#currentResultState;
 		const prevResultOptions = this.#currentResultOptions;
 		const queryInitialState = query !== prevQuery ? query.state : this.#currentQueryInitialState;
 		const { state } = query;
@@ -15818,20 +15881,22 @@ var QueryObserver = class extends Subscribable {
 		let skipSelect = false;
 		if (options.placeholderData !== void 0 && data === void 0 && status === "pending") {
 			let placeholderData;
-			if (prevResult?.isPlaceholderData && options.placeholderData === prevResultOptions?.placeholderData) {
+			const isMemoizedPlaceholder = prevResult?.isPlaceholderData && options.placeholderData === prevResultOptions?.placeholderData;
+			if (isMemoizedPlaceholder) {
 				placeholderData = prevResult.data;
 				skipSelect = true;
 			} else placeholderData = typeof options.placeholderData === "function" ? options.placeholderData(this.#lastQueryWithDefinedData?.state.data, this.#lastQueryWithDefinedData) : options.placeholderData;
-			if (placeholderData !== void 0) {
+			if (isMemoizedPlaceholder || placeholderData !== void 0) {
 				status = "success";
-				data = replaceData(prevResult?.data, placeholderData, options);
+				data = replaceData(options.select && !skipSelect ? this.#selectInput : prevResult?.data, placeholderData, options);
 				isPlaceholderData = true;
 			}
 		}
 		if (options.select && data !== void 0 && !skipSelect) {
-			if (prevResult && data === prevResultState?.data && options.select === this.#selectFn) data = this.#selectResult;
+			if (data === this.#selectInput && options.select === this.#selectFn) data = this.#selectResult;
 			else try {
 				this.#selectFn = options.select;
+				this.#selectInput = data;
 				data = options.select(data);
 				data = replaceData(prevResult?.data, data, options);
 				this.#selectResult = data;
@@ -15839,7 +15904,10 @@ var QueryObserver = class extends Subscribable {
 			} catch (selectError) {
 				this.#selectError = selectError;
 			}
-		} else if (data === void 0) this.#selectError = null;
+		} else if (data === void 0) {
+			this.#selectInput = void 0;
+			this.#selectError = null;
+		}
 		if (this.#selectError) {
 			error = this.#selectError;
 			data = this.#selectResult;
@@ -15888,9 +15956,8 @@ var QueryObserver = class extends Subscribable {
 	updateResult() {
 		const prevResult = this.#currentResult;
 		const nextResult = this.createResult(this.#currentQuery, this.options);
-		this.#currentResultState = this.#currentQuery.state;
 		this.#currentResultOptions = this.options;
-		if (this.#currentResultState.data !== void 0) this.#lastQueryWithDefinedData = this.#currentQuery;
+		if (this.#currentQuery.state.data !== void 0) this.#lastQueryWithDefinedData = this.#currentQuery;
 		if (shallowEqualObjects(nextResult, prevResult)) return;
 		this.#currentResult = nextResult;
 		const shouldNotifyListeners = () => {
@@ -15991,7 +16058,7 @@ function shouldFetchOptionally(query, prevQuery, options, prevOptions) {
 function isStale(query, options) {
 	return resolveQueryValue(options.enabled, query) !== false && query.isStaleByTime(resolveQueryValue(options.staleTime, query));
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
 /**
 * An `InfiniteQueryObserver` extends `QueryObserver` to observe and switch
 * between infinite queries. It augments the base `QueryObserverResult` with
@@ -16118,7 +16185,7 @@ var InfiniteQueryObserver = class extends QueryObserver {
 		};
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutation.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutation.js
 /**
 * Represents a single mutation attempt. A `Mutation` holds the mutation's
 * options, state (data/error/status), and the `MutationObserver`s currently
@@ -16186,11 +16253,12 @@ var Mutation = class extends Removable {
 	/**
 	* Unsubscribes an observer from the mutation.
 	* @internal
-	* @param observer - The observer to remove. Garbage collection is scheduled afterwards.
+	* @param observer - The observer to remove. Schedules garbage collection if the mutation
+	* is still in the cache.
 	*/
 	removeObserver(observer) {
 		this.#observers = this.#observers.filter((x) => x !== observer);
-		this.scheduleGc();
+		if (this.#mutationCache.has(this)) this.scheduleGc();
 		this.#mutationCache.notify({
 			type: "observerRemoved",
 			mutation: this,
@@ -16426,7 +16494,7 @@ function getDefaultState() {
 		submittedAt: 0
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutationCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationCache.js
 /**
 * The `MutationCache` is the storage for mutations.
 *
@@ -16490,12 +16558,13 @@ var MutationCache = class extends Subscribable {
 		});
 	}
 	/**
-	* Removes a mutation from the cache.
+	* Removes a mutation from the cache and clears its garbage collection timer.
 	* @internal
 	* @param mutation - The mutation to remove, also from its scope's queue.
 	*/
 	remove(mutation) {
 		if (this.#mutations.delete(mutation)) {
+			mutation.destroy();
 			const scope = scopeFor(mutation);
 			if (typeof scope === "string") {
 				const scopedMutations = this.#scopes.get(scope);
@@ -16511,6 +16580,15 @@ var MutationCache = class extends Subscribable {
 			type: "removed",
 			mutation
 		});
+	}
+	/**
+	* Checks whether this cache still holds the given mutation.
+	* @internal
+	* @param mutation - The mutation to check.
+	* @returns Whether the mutation is in the cache.
+	*/
+	has(mutation) {
+		return this.#mutations.has(mutation);
 	}
 	/**
 	* Checks whether a mutation can run now, given the other mutations in its `scope`.
@@ -16539,7 +16617,8 @@ var MutationCache = class extends Subscribable {
 		else return Promise.resolve();
 	}
 	/**
-	* Removes all mutations from the cache.
+	* Removes all mutations and clears their garbage collection timers.
+	* Mutations that are already running continue to execute.
 	* @example
 	* ```ts
 	* const mutationCache = queryClient.getMutationCache()
@@ -16552,6 +16631,7 @@ var MutationCache = class extends Subscribable {
 			const mutations = this.getAll();
 			this.#mutations.clear();
 			this.#scopes.clear();
+			mutations.forEach((mutation) => mutation.destroy());
 			mutations.forEach((mutation) => {
 				this.notify({
 					type: "removed",
@@ -16648,7 +16728,7 @@ var MutationCache = class extends Subscribable {
 function scopeFor(mutation) {
 	return mutation.options.scope?.id;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
 /**
 * Observes a single mutation and derives a `MutationObserverResult` from it.
 * A framework hook like `useMutation` creates one `MutationObserver` per hook
@@ -16839,7 +16919,7 @@ var MutationObserver$1 = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryCache.js
 /**
 * The `QueryCache` is the storage mechanism for TanStack Query. It stores all the data, meta
 * information, and state of the queries it contains.
@@ -17071,7 +17151,7 @@ var QueryCache = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryClient.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryClient.js
 /**
 * `QueryClient` is used to interact with a cache of queries and mutations. It owns a
 * `QueryCache` and a `MutationCache` (creating default ones if none are passed in) and holds
@@ -17514,20 +17594,24 @@ var QueryClient = class {
 	* Asynchronous method to fetch and cache an infinite query, resolving with an
 	* {@link InfiniteData} object or throwing with the error.
 	*
-	* Behaves like {@link QueryClient#query}, accepting the same options (minus
-	* `initialPageParam`), plus the required `initialPageParam`, and an optional `pages` /
-	* `getNextPageParam` pair used to refetch a fixed number of pages from the start.
+	* Requires `initialPageParam` and `getNextPageParam`. Use `pages` to specify how many
+	* pages to fetch. If you omit `pages`, the client fetches up to the number of cached
+	* pages, or one page if the cache has no pages.
 	*
 	* This method replaces the deprecated `fetchInfiniteQuery`, and — combined with
 	* `{ staleTime: 'static' }` — the deprecated `ensureInfiniteQueryData`.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The query to fetch and the options that control which pages to fetch.
 	* @returns A promise that resolves to the {@link InfiniteData}, or to the result of `select` if
 	* provided. It rejects with the error from the fetch or from `select`.
 	* @example
 	* ```ts
 	* try {
-	*   const data = await queryClient.infiniteQuery({ queryKey, queryFn, initialPageParam: 0 })
+	*   const data = await queryClient.infiniteQuery({
+	*     queryKey,
+	*     queryFn,
+	*     initialPageParam: 0,
+	*     getNextPageParam: (lastPage) => lastPage.nextCursor,
+	*   })
 	*   console.log(data.pages)
 	* } catch (error) {
 	*   console.log(error)
@@ -17540,8 +17624,7 @@ var QueryClient = class {
 	}
 	/**
 	* Fetches and caches an infinite query, or returns its cached data if it isn't stale.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves to the cached or fetched {@link InfiniteData}, or rejects with
 	* the fetch error.
 	* @deprecated Use queryClient.infiniteQuery(options) instead. This method will be removed in the next major version.
@@ -17553,8 +17636,7 @@ var QueryClient = class {
 	/**
 	* Fetches and caches an infinite query like {@link QueryClient#fetchInfiniteQuery}, but ignores
 	* the result and any error.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves once the fetch settles. It never rejects.
 	* @deprecated Use queryClient.infiniteQuery(options) instead. You can swallow errors with `.catch(noop)`. This method will be removed in the next major version.
 	*/
@@ -17564,8 +17646,7 @@ var QueryClient = class {
 	/**
 	* Returns the cached data of an infinite query, or fetches it if there is none. With
 	* `revalidateIfStale`, stale cached data is also refetched in the background.
-	* @param options - The infinite query options. If the query has no cached data yet, it is fetched
-	* with these options.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves to the cached {@link InfiniteData}, or to the fetched data if
 	* nothing was cached yet.
 	* @deprecated Use queryClient.infiniteQuery({ ...options, staleTime: 'static' }) instead. This method will be removed in the next major version.
@@ -17778,6 +17859,8 @@ var QueryClient = class {
 	}
 	/**
 	* Clears both the query cache and the mutation cache this client is connected to.
+	* This clears their garbage collection timers and cancels in-flight query fetches.
+	* Running mutations continue to execute.
 	* @example
 	* ```ts
 	* import { QueryClient } from '@tanstack/query-core'
@@ -17791,77 +17874,7 @@ var QueryClient = class {
 		this.#mutationCache.clear();
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
-var IsRestoringContext = import_react.createContext(false);
-/**
-* If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
-* check if a restore is currently in progress. `useQuery` and friends also check this internally to avoid
-* race conditions between the restore and mounting queries.
-* @returns `true` while a persisted client is being restored, `false` otherwise.
-*/
-var useIsRestoring = () => import_react.useContext(IsRestoringContext);
-IsRestoringContext.Provider;
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
-/**
-* Creates the value shared through the boundary's context, which tracks whether a reset was
-* requested.
-* @returns The `clearReset`, `isReset`, and `reset` functions of the boundary.
-*/
-function createValue() {
-	let isReset = false;
-	return {
-		/**
-		* Clears the reset state, so queries know not to try again until the boundary is reset again.
-		*/
-		clearReset: () => {
-			isReset = false;
-		},
-		/**
-		* Resets any query errors within the boundary, so queries know they can try again.
-		*/
-		reset: () => {
-			isReset = true;
-		},
-		/**
-		* Returns whether the boundary has been reset and not yet cleared.
-		* @returns `true` if the boundary has been reset and not yet cleared.
-		*/
-		isReset: () => {
-			return isReset;
-		}
-	};
-}
-var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
-/**
-* This hook will reset any query errors within the closest `QueryErrorResetBoundary`. If there is no boundary
-* defined it will reset them globally.
-* @returns The boundary's {@link QueryErrorResetBoundaryValue}.
-* @example
-* ```tsx
-* import { ErrorBoundary } from 'react-error-boundary'
-* import { useQueryErrorResetBoundary } from '@tanstack/react-query'
-*
-* function App({ children }: { children: React.ReactNode }) {
-*   const { reset } = useQueryErrorResetBoundary()
-*
-*   return (
-*     <ErrorBoundary
-*       onReset={reset}
-*       fallbackRender={({ resetErrorBoundary }) => (
-*         <div>
-*           There was an error!
-*           <button onClick={() => resetErrorBoundary()}>Try again</button>
-*         </div>
-*       )}
-*     >
-*       {children}
-*     </ErrorBoundary>
-*   )
-* }
-* ```
-*/
-var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
 /**
 * Turns off `retryOnMount` for a query that throws its errors (with `suspense` or `throwOnError`),
 * unless the error boundary has been reset, so a remount doesn't retry the failed query before the
@@ -17897,7 +17910,7 @@ var useClearResetErrorBoundary = (errorResetBoundary) => {
 var getHasError = ({ result, errorResetBoundary, throwOnError, query, suspense }) => {
 	return result.isError && !errorResetBoundary.isReset() && !result.isFetching && query && (suspense && result.data === void 0 || shouldThrowError(throwOnError, [result.error, query]));
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
 /**
 * Raises `staleTime` and a numeric `gcTime` to at least 1000ms when `suspense` is enabled, so a
 * component that remounts after suspending doesn't refetch right away or find the query garbage
@@ -17931,7 +17944,7 @@ var shouldSuspend = (defaultedOptions, result) => defaultedOptions?.suspense && 
 var fetchOptimistic = (defaultedOptions, observer, errorResetBoundary) => observer.fetchOptimistic(defaultedOptions).catch(() => {
 	errorResetBoundary.clearReset();
 });
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
 /**
 * Base implementation shared by `useQuery`, `useInfiniteQuery`, `useSuspenseQuery`, and
 * `useSuspenseInfiniteQuery`.
@@ -17977,11 +17990,11 @@ function useBaseQuery(options, Observer, queryClient) {
 	})) throw result.error;
 	return !defaultedOptions.notifyOnChangeProps ? observer.trackResult(result) : result;
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
 function useQuery(options, queryClient) {
 	return useBaseQuery(options, QueryObserver, queryClient);
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
 /**
 * Unlike queries, mutations are typically used to create/update/delete data or perform server side-effects.
 * `useMutation` is the hook for that.
@@ -18167,7 +18180,7 @@ function useMutation(options, queryClient) {
 		mutateAsync: result.mutate
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
 function useInfiniteQuery(options, queryClient) {
 	return useBaseQuery(options, InfiniteQueryObserver, queryClient);
 }
@@ -18723,7 +18736,7 @@ var AutocompleteInput = (t0) => {
 		if (isBrowseMode) {
 			let t8;
 			if ($[0] !== suggestions) {
-				t8 = suggestions.filter(_temp$126);
+				t8 = suggestions.filter(_temp$125);
 				$[0] = suggestions;
 				$[1] = t8;
 			} else t8 = $[1];
@@ -18849,7 +18862,7 @@ var AutocompleteInput = (t0) => {
 					e_1.stopPropagation();
 					onCommit?.();
 				} else if (e_1.key === "ArrowDown" || e_1.key === "ArrowUp") {
-					const hasOptions = suggestions.some(_temp2$75);
+					const hasOptions = suggestions.some(_temp2$74);
 					if (filteredSuggestions.length > 0 || hasOptions) {
 						e_1.preventDefault();
 						e_1.stopPropagation();
@@ -19077,10 +19090,10 @@ var AutocompleteInput = (t0) => {
 	} else t29 = $[82];
 	return t29;
 };
-function _temp$126(s) {
+function _temp$125(s) {
 	return s !== null;
 }
-function _temp2$75(s_1) {
+function _temp2$74(s_1) {
 	return s_1 !== null;
 }
 function _temp3$52(prev) {
@@ -19128,7 +19141,7 @@ var onDemandModule = (importer) => {
 			let cancelled = false;
 			module.load().then((loaded) => {
 				if (!cancelled) setValue(() => loaded);
-			}).catch(_temp$125);
+			}).catch(_temp$124);
 			return () => {
 				cancelled = true;
 			};
@@ -19150,7 +19163,7 @@ var onDemandModule = (importer) => {
 	(0, import_react.useEffect)(t2, t3);
 	return value;
 };
-function _temp$125(error) {
+function _temp$124(error) {
 	console.error("Unable to load module", error);
 }
 var ContentTrust_module_default = {
@@ -19749,7 +19762,7 @@ var Card$1 = (t0) => {
 				setCopied(true);
 				window.clearTimeout(timer.current);
 				timer.current = window.setTimeout(() => setCopied(false), confirmMs);
-			}).catch(_temp$124);
+			}).catch(_temp$123);
 		};
 		$[1] = confirmMs;
 		$[2] = t2;
@@ -19767,7 +19780,7 @@ var Card$1 = (t0) => {
 	} else t3 = $[5];
 	return t3;
 }
-function _temp$124(error) {
+function _temp$123(error) {
 	console.error("Failed to copy:", error);
 }
 var CopyButton_module_default = { copyButton: "_copyButton_1goi8_1" };
@@ -31615,7 +31628,7 @@ var usePrismHighlight = (containerRef, contentLength) => {
 					if (!cancelled) highlightCodeBlocks(container, highlightElement);
 				});
 				observer = new MutationObserver((mutations) => {
-					if (mutations.some(_temp2$74)) highlightCodeBlocks(container, highlightElement);
+					if (mutations.some(_temp2$73)) highlightCodeBlocks(container, highlightElement);
 				});
 				observer.observe(container, {
 					childList: true,
@@ -31643,12 +31656,12 @@ var usePrismHighlight = (containerRef, contentLength) => {
 	}
 	(0, import_react.useLayoutEffect)(t0, t1);
 };
-function _temp$123(node) {
+function _temp$122(node) {
 	if (node instanceof Element) return node.querySelector("pre code") || node.matches("pre code");
 	return false;
 }
-function _temp2$74(mutation) {
-	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$123);
+function _temp2$73(mutation) {
+	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$122);
 	return false;
 }
 function _temp3$51(error) {
@@ -32020,7 +32033,7 @@ var RichMarkdownDiv = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
 				(0, import_react.startTransition)(() => {
 					setRenderedHtml(applyPostProcess(sanitizedResult));
 				});
-			}).catch(_temp$122);
+			}).catch(_temp$121);
 			return () => {
 				cancel();
 			};
@@ -32135,7 +32148,7 @@ var MarkdownRenderQueue = class {
 	}
 };
 var renderQueue = new MarkdownRenderQueue(10);
-function _temp$122(error) {
+function _temp$121(error) {
 	console.error("Markdown rendering error:", error);
 }
 var NoContentsPanel_module_default = {
@@ -32555,10 +32568,10 @@ var foldCase = (text) => /[^\0-\x7f]/.test(text) ? text.replaceAll("İ", "i").to
 				const scroller_0 = findScrollableParent(container);
 				if (!scroller_0 || anchoredNatively(container, scroller_0)) return;
 				const viewportTop = scroller_0.getBoundingClientRect().top;
-				const grown = changes.reduce(_temp$121, 0);
+				const grown = changes.reduce(_temp$120, 0);
 				const row = container.closest("[data-index]");
 				if (row && row.getBoundingClientRect().bottom - grown <= viewportTop) return;
-				changes.sort(_temp2$73);
+				changes.sort(_temp2$72);
 				let grownAbove = 0;
 				let compensation = 0;
 				for (const { target, delta } of changes) {
@@ -32599,10 +32612,10 @@ var anchoredNatively = (container, scroller) => {
 	}
 	return true;
 };
-function _temp$121(sum, change) {
+function _temp$120(sum, change) {
 	return sum + change.delta;
 }
-function _temp2$73(a, b) {
+function _temp2$72(a, b) {
 	return a.target.getBoundingClientRect().top - b.target.getBoundingClientRect().top;
 }
 // ../../packages/react/src/hooks/useResizeObserver.ts
@@ -32744,11 +32757,11 @@ var lineHeight = (element) => {
 var TextChunks = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(5);
 	const { text } = t0;
-	const ref = useResizeObserver(_temp$120);
+	const ref = useResizeObserver(_temp$119);
 	useChildScrollAnchoring(ref, text);
 	let t1;
 	if ($[0] !== text) {
-		t1 = splitTextChunks(text).map(_temp2$72);
+		t1 = splitTextChunks(text).map(_temp2$71);
 		$[0] = text;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -32793,10 +32806,10 @@ var measureCharsPerLine = (element, width) => {
 	const charWidth = measureContext.measureText("0".repeat(100)).width / 100;
 	return charWidth > 0 ? Math.max(1, Math.floor(width / charWidth)) : kDefaultCharsPerLine;
 };
-function _temp$120(entry) {
+function _temp$119(entry) {
 	if (entry.target instanceof HTMLElement && entry.contentRect.width > 0 && entry.target.style.getPropertyValue(kCharsPerLine) === "") entry.target.style.setProperty(kCharsPerLine, String(measureCharsPerLine(entry.target, entry.contentRect.width)));
 }
-function _temp2$72(chunk, index) {
+function _temp2$71(chunk, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ChunkedText_module_default.chunk,
 		style: chunkSize(chunk.text.length, chunk.lines),
@@ -34177,9 +34190,9 @@ var sameItems = (a, b) => a.length === b.length && a.every((item, i) => item ===
 		}, [engageLock])
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/url.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/url.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34193,9 +34206,9 @@ var PROTOCOL_RELATIVE_URL_REGEX = /^[\\/]{2}/;
 function normalizeProtocolRelativeUrl(url, protocol) {
 	return protocol + url.replace(/\\/g, "/");
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/history.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/history.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34430,8 +34443,65 @@ function createBrowserURLImpl(windowImpl, to, isAbsolute = false) {
 	if (!isAbsolute && PROTOCOL_RELATIVE_URL_REGEX.test(href)) href = base + href;
 	return new URL(href, base);
 }
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/navigation.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
+*
+* Copyright (c) Remix Software Inc.
+*
+* This source code is licensed under the MIT license found in the
+* LICENSE.md file in the root directory of this source tree.
+*
+* @license MIT
+*/
+var DEFAULT_NAVIGATION_URL = new URL("http://localhost");
+function getNavigatorCurrentUrl(navigator) {
+	if (navigator.createURL) return navigator.createURL("/");
+	try {
+		return new URL(navigator.createHref("/"), DEFAULT_NAVIGATION_URL);
+	} catch {
+		return DEFAULT_NAVIGATION_URL;
+	}
+}
+function isSameOrigin(a, b) {
+	return a.origin === b.origin && (a.origin !== "null" || a.protocol === b.protocol && a.host === b.host);
+}
+function isExplicitUrl(destination, target) {
+	if (destination.startsWith("//")) return true;
+	let protocol = target.protocol.toLowerCase();
+	if (!destination.toLowerCase().startsWith(protocol)) return false;
+	return target.host === "" || destination.slice(protocol.length).startsWith("//");
+}
+function validateDocumentNavigationTarget(destination) {
+	let normalized = destination.replace(/[\t\n\r]/g, "");
+	let start = 0;
+	while (normalized.charCodeAt(start) <= 32) start++;
+	normalized = normalized.slice(start);
+	if (!ABSOLUTE_URL_REGEX.test(normalized)) return;
+	let target;
+	try {
+		target = new URL(destination, DEFAULT_NAVIGATION_URL);
+	} catch {
+		return;
+	}
+	if (!isExplicitUrl(destination, target)) throw new Error("External navigation is not allowed");
+}
+function validateNavigationTarget(original, resolved, currentUrl, externalPolicy) {
+	let originalUrl = null;
+	try {
+		originalUrl = original == null ? null : new URL(original, currentUrl);
+	} catch {}
+	let resolvedUrl = new URL(resolved, currentUrl);
+	let originalIsExternal = originalUrl != null && !isSameOrigin(originalUrl, currentUrl);
+	let resolvedIsExternal = !isSameOrigin(resolvedUrl, currentUrl);
+	if (externalPolicy === "reject") {
+		if (originalIsExternal || resolvedIsExternal) throw new Error("External navigation is not allowed");
+	} else if (resolvedIsExternal) {
+		if (originalUrl == null || !isExplicitUrl(original, originalUrl) || !isSameOrigin(originalUrl, resolvedUrl)) throw new Error("External navigation is not allowed");
+	}
+}
+/**
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35007,9 +35077,9 @@ function parseToInfo(_to, basename) {
 		to
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/instrumentation.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/instrumentation.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35265,9 +35335,9 @@ function getReadonlyRequest(request) {
 function getReadonlyContext(context) {
 	return { get: (ctx) => context.get(ctx) };
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/matcher.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/matcher.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35297,7 +35367,7 @@ var V6RegExMatcher = class {
 	}
 };
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35306,52 +35376,9 @@ var V6RegExMatcher = class {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/navigation.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/router.js
 /**
-* react-router v8.5.1
-*
-* Copyright (c) Remix Software Inc.
-*
-* This source code is licensed under the MIT license found in the
-* LICENSE.md file in the root directory of this source tree.
-*
-* @license MIT
-*/
-var DEFAULT_NAVIGATION_URL = new URL("http://localhost");
-function getNavigatorCurrentUrl(navigator) {
-	if (navigator.createURL) return navigator.createURL("/");
-	try {
-		return new URL(navigator.createHref("/"), DEFAULT_NAVIGATION_URL);
-	} catch {
-		return DEFAULT_NAVIGATION_URL;
-	}
-}
-function isSameOrigin(a, b) {
-	return a.origin === b.origin && (a.origin !== "null" || a.protocol === b.protocol && a.host === b.host);
-}
-function isExplicitUrl(destination, target) {
-	if (destination.startsWith("//")) return true;
-	let protocol = target.protocol.toLowerCase();
-	if (!destination.toLowerCase().startsWith(protocol)) return false;
-	return target.host === "" || destination.slice(protocol.length).startsWith("//");
-}
-function validateNavigationTarget(original, resolved, currentUrl, externalPolicy) {
-	let originalUrl = null;
-	try {
-		originalUrl = original == null ? null : new URL(original, currentUrl);
-	} catch {}
-	let resolvedUrl = new URL(resolved, currentUrl);
-	let originalIsExternal = originalUrl != null && !isSameOrigin(originalUrl, currentUrl);
-	let resolvedIsExternal = !isSameOrigin(resolvedUrl, currentUrl);
-	if (externalPolicy === "reject") {
-		if (originalIsExternal || resolvedIsExternal) throw new Error("External navigation is not allowed");
-	} else if (resolvedIsExternal) {
-		if (originalUrl == null || !isExplicitUrl(original, originalUrl) || !isSameOrigin(originalUrl, resolvedUrl)) throw new Error("External navigation is not allowed");
-	}
-}
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/router.js
-/**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35917,6 +35944,7 @@ function createRouter(init) {
 			}
 			matches = actionResult.matches || matches;
 			pendingActionResult = actionResult.pendingActionResult;
+			historyAction = pendingAction;
 			loadingNavigation = getLoadingNavigation(location, matches, historyAction, opts.submission);
 			flushSync = false;
 			fogOfWar.active = false;
@@ -36195,6 +36223,7 @@ function createRouter(init) {
 		let flushSync = (opts && opts.flushSync) === true;
 		let instrumentationResultMetaReceiver = consumeInstrumentationClientResultMetaReceiver(router);
 		let normalizedPath = normalizeTo(state.location, state.matches, basename, href, routeId, opts?.relative);
+		validateNavigationTarget(null, normalizedPath, init.history.createURL("/"), "reject");
 		let matches = dataRouteMatcher.match(normalizedPath);
 		let fogOfWar = checkFogOfWar(matches, normalizedPath);
 		if (fogOfWar.active && fogOfWar.matches) matches = fogOfWar.matches;
@@ -37605,6 +37634,7 @@ async function convertDataStrategyResultToDataResult(dataStrategyResult) {
 function normalizeRelativeRoutingRedirectResponse(response, request, routeId, matches, basename) {
 	let location = response.headers.get("Location");
 	invariant$1(location, "Redirects returned/thrown from loaders/actions must have a Location header");
+	validateNavigationTarget(location, location, new URL(request.url), "allow-explicit");
 	if (!isAbsoluteUrl(location)) {
 		let trimmedMatches = matches.slice(0, matches.findIndex((m) => m.route.id === routeId) + 1);
 		location = normalizeTo(new URL(request.url), trimmedMatches, basename, location);
@@ -38028,9 +38058,9 @@ function createDeferred() {
 		reject
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/context.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/context.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38073,9 +38103,9 @@ var RouteIdContext = import_react.createContext(void 0);
 RouteIdContext.displayName = "RouteId";
 var RouteErrorContext = import_react.createContext(null);
 RouteErrorContext.displayName = "RouteError";
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/errors.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/errors.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38099,9 +38129,9 @@ function decodeRouteErrorResponseDigest(digest) {
 		if (typeof parsed === "object" && parsed && typeof parsed.status === "number" && typeof parsed.statusText === "string") return new ErrorResponseImpl(parsed.status, parsed.statusText, parsed.data);
 	} catch {}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/hooks.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/hooks.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38786,9 +38816,9 @@ function warningOnce(key, cond, message) {
 		warning$2(false, message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38800,9 +38830,9 @@ function warningOnce(key, cond, message) {
 function invariant(value, message) {
 	if (value === false || value === null || typeof value === "undefined") throw new Error(message);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38822,9 +38852,9 @@ var ESCAPE_REGEX = /[&><\u2028\u2029]/g;
 function escapeHtml(html) {
 	return html.replace(ESCAPE_REGEX, (match) => ESCAPE_LOOKUP[match]);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38840,9 +38870,9 @@ function singleFetchUrl(reqUrl, extension, serverOrigin) {
 	else url.pathname = `${url.pathname}.${extension}`;
 	return url;
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38869,9 +38899,9 @@ async function loadRouteModule(route, routeModulesCache) {
 		return new Promise(() => {});
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/links.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/links.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38969,9 +38999,9 @@ function dedupeLinkDescriptors(descriptors, preloads) {
 		return deduped;
 	}, []);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38987,9 +39017,9 @@ function warnOnce(condition, message) {
 		console.warn(message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/components.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/components.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39240,7 +39270,7 @@ function mergeRefs(...refs) {
 	};
 }
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39249,9 +39279,9 @@ function mergeRefs(...refs) {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/components.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/components.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39719,9 +39749,9 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 	}));
 }
 import_react.Component;
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/dom.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/dom.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39812,6 +39842,15 @@ function getFormEncType(encType) {
 	}
 	return encType;
 }
+function stripBasenameFromAction(action, basename) {
+	if (basename === "/") return action;
+	let path = parsePath(action);
+	let pathname = stripBasename(path.pathname || "", basename);
+	return pathname == null ? null : createPath({
+		...path,
+		pathname
+	});
+}
 function getFormSubmissionInfo(target, basename) {
 	let method;
 	let action;
@@ -39820,7 +39859,7 @@ function getFormSubmissionInfo(target, basename) {
 	let body;
 	if (isFormElement(target)) {
 		let attr = target.getAttribute("action");
-		action = attr ? stripBasename(attr, basename) : null;
+		action = attr ? stripBasenameFromAction(attr, basename) : null;
 		method = target.getAttribute("method") || "get";
 		encType = getFormEncType(target.getAttribute("enctype")) || defaultEncType;
 		formData = new FormData(target);
@@ -39828,7 +39867,7 @@ function getFormSubmissionInfo(target, basename) {
 		let form = target.form;
 		if (form == null) throw new Error(`Cannot submit a <button> or <input type="submit"> without a <form>`);
 		let attr = target.getAttribute("formaction") || form.getAttribute("action");
-		action = attr ? stripBasename(attr, basename) : null;
+		action = attr ? stripBasenameFromAction(attr, basename) : null;
 		method = target.getAttribute("formmethod") || form.getAttribute("method") || "get";
 		encType = getFormEncType(target.getAttribute("formenctype")) || getFormEncType(form.getAttribute("enctype")) || defaultEncType;
 		formData = new FormData(form, target);
@@ -39859,9 +39898,9 @@ function getFormSubmissionInfo(target, basename) {
 		body
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/lib.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/lib.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -40043,10 +40082,12 @@ var Link = import_react.forwardRef(function LinkWithRef({ onClick, discover = "r
 		if (!event.defaultPrevented) internalOnClick(event);
 	}
 	let isSpaLink = !(parsed.isExternal || reloadDocument);
+	let renderedHref = (isSpaLink ? maskedHref : void 0) || parsed.absoluteURL || href;
+	validateDocumentNavigationTarget(renderedHref);
 	let link = /* @__PURE__ */ import_react.createElement("a", {
 		...rest,
 		...prefetchHandlers,
-		href: (isSpaLink ? maskedHref : void 0) || parsed.absoluteURL || href,
+		href: renderedHref,
 		onClick: isSpaLink ? handleClick : onClick,
 		ref: mergeRefs(forwardedRef, prefetchRef),
 		target,
@@ -40291,7 +40332,9 @@ function ScrollRestoration({ getKey, storageKey, ...props }) {
 			if (typeof storedY === "number") window.scrollTo(0, storedY);
 		} catch (error) {
 			console.error(error);
-			sessionStorage.removeItem(storageKey);
+			try {
+				sessionStorage.removeItem(storageKey);
+			} catch {}
 		}
 	}).toString();
 	if (props.nonce == null && remixContext?.nonce) props.nonce = remixContext.nonce;
@@ -40601,7 +40644,9 @@ function useFormAction(action, { relative } = {}) {
 	}
 	if ((!action || action === ".") && match.route.index) path.search = path.search ? path.search.replace(/^\?/, "?index&") : "?index";
 	if (basename !== "/") path.pathname = path.pathname === "/" ? basename : joinPaths([basename, path.pathname]);
-	return createPath(path);
+	let formAction = createPath(path);
+	validateDocumentNavigationTarget(formAction);
+	return formAction;
 }
 var SCROLL_RESTORATION_STORAGE_KEY = "react-router-scroll-positions";
 var savedScrollPositions = {};
@@ -41428,7 +41473,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 				testElement.style.margin = "0";
 				testElement.style.padding = "0";
 				container.appendChild(testElement);
-				replaceMeasurementItems(testElement, segments.map(_temp$119));
+				replaceMeasurementItems(testElement, segments.map(_temp$118));
 				if (testElement.scrollWidth <= containerWidth) {
 					container.removeChild(testElement);
 					setTruncatedData({
@@ -41454,7 +41499,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 					replaceMeasurementItems(testElement, [
 						firstSegment.text,
 						"...",
-						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$71),
+						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$70),
 						lastSegment.text
 					]);
 					if (testElement.scrollWidth <= containerWidth) {
@@ -41492,10 +41537,10 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 	(0, import_react.useEffect)(t1, t2);
 	return truncatedData;
 };
-function _temp$119(segment) {
+function _temp$118(segment) {
 	return segment.text;
 }
-function _temp2$71(segment_0) {
+function _temp2$70(segment_0) {
 	return segment_0.text;
 }
 // ../../packages/react/src/hooks/useChromeNavOwnership.ts
@@ -42827,7 +42872,7 @@ var Tab = (t0) => {
 				"aria-controls": tabContentsId,
 				"aria-selected": isActive,
 				onClick: inAppLinkClick(tab.props.onSelected),
-				onKeyDown: _temp$118,
+				onKeyDown: _temp$117,
 				children: content
 			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 				id: tabId,
@@ -42865,7 +42910,7 @@ var TabPanels = (t0) => {
 	const t2 = `${id}-content`;
 	let t3;
 	if ($[2] !== tabs) {
-		t3 = tabs.map(_temp2$70);
+		t3 = tabs.map(_temp2$69);
 		$[2] = tabs;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -42957,13 +43002,13 @@ var flattenChildren$1 = (children) => {
 		return [];
 	});
 };
-function _temp$118(e) {
+function _temp$117(e) {
 	if (e.key === " ") {
 		e.preventDefault();
 		e.currentTarget.click();
 	}
 }
-function _temp2$70(tab, index) {
+function _temp2$69(tab, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 		...tab.props,
 		index
@@ -42993,7 +43038,7 @@ var FindTargetContext = /*#__PURE__*/ (0, import_react.createContext)(null);
 	const ctx = (0, import_react.useContext)(FindTargetContext);
 	let t0;
 	if ($[0] !== ctx?.setTarget) {
-		t0 = ctx?.setTarget ?? _temp$117;
+		t0 = ctx?.setTarget ?? _temp$116;
 		$[0] = ctx?.setTarget;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -43026,7 +43071,7 @@ var FindTargetProvider = (t0) => {
 	} else t2 = $[4];
 	return t2;
 };
-function _temp$117() {}
+function _temp$116() {}
 // ../../packages/react/src/components/ExpandablePanel.tsx
 var kNestedToggleStep = 24;
 var PanelNestingContext = /*#__PURE__*/ (0, import_react.createContext)({
@@ -44826,7 +44871,7 @@ var MarkdownDivWithReferences = /*#__PURE__*/ (0, import_react.forwardRef)((prop
 	const [visibleKey, setVisibleKey, clearVisibleKey] = useProperty("popover", "visibleKey");
 	let t0;
 	if ($[0] !== references) {
-		t0 = new Map(references?.map(_temp$116));
+		t0 = new Map(references?.map(_temp$115));
 		$[0] = references;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -45028,7 +45073,7 @@ var findCiteLink = (target) => {
 	}
 	return emitted === 0 ? html : out + html.slice(emitted);
 }
-function _temp$116(r) {
+function _temp$115(r) {
 	return [r.id, r];
 }
 var NextPreviousNav_module_default = {
@@ -50246,9 +50291,9 @@ var LogLocationRefusal = (t0) => {
 	} else t7 = $[12];
 	return t7;
 };
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -50404,7 +50449,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 	let t4;
 	if ($[4] !== expandable) {
 		t4 = () => {
-			if (expandable) setExpanded(_temp$115);
+			if (expandable) setExpanded(_temp$114);
 		};
 		$[4] = expandable;
 		$[5] = t4;
@@ -50416,7 +50461,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 			Promise.resolve().then(() => navigator.clipboard.writeText(toClipboardJson(value))).then(() => {
 				setCopied(true);
 				setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
-			}).catch(_temp2$69);
+			}).catch(_temp2$68);
 		};
 		$[6] = value;
 		$[7] = t5;
@@ -50518,7 +50563,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 				entries.length > limit && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 					type: "button",
 					className: TreeNode_module_default.showMore,
-					onClick: () => setLimit(_temp4$36),
+					onClick: () => setLimit(_temp4$35),
 					children: [
 						"Show",
 						" ",
@@ -50545,10 +50590,10 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 	return t6;
 });
 TreeNode$1.displayName = "TreeNode";
-function _temp$115(e) {
+function _temp$114(e) {
 	return !e;
 }
-function _temp2$69(error) {
+function _temp2$68(error) {
 	console.error("Failed to copy:", error);
 }
 function _temp3$50(entry) {
@@ -50557,7 +50602,7 @@ function _temp3$50(entry) {
 		value: entry.value
 	}, entry.id);
 }
-function _temp4$36(l) {
+function _temp4$35(l) {
 	return l + CHUNK_SIZE;
 }
 // src/client/storage/index.ts
@@ -58511,7 +58556,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	let t2;
 	if ($[3] !== demand || $[4] !== logDir || $[5] !== logFile) {
 		t1 = () => {
-			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$114);
+			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$113);
 		};
 		t2 = [
 			logDir,
@@ -58600,7 +58645,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	} else t0 = $[1];
 	return t0;
 };
-function _temp$114() {}
+function _temp$113() {}
 // src/log_data/pendingSamples.ts
 var kDefaultRefreshSeconds = 2;
 var pendingSamplesKey = (logDir, logFile) => [
@@ -58704,7 +58749,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 		t4 = {
 			queryKey: t2,
 			queryFn: t3,
-			refetchInterval: _temp$113,
+			refetchInterval: _temp$112,
 			refetchIntervalInBackground: true,
 			staleTime: 0,
 			refetchOnWindowFocus: false,
@@ -58717,7 +58762,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 	const result = useAsyncDataFromQuery(t4);
 	let t5;
 	if ($[14] !== enabled || $[15] !== result) {
-		t5 = enabled ? map(result, _temp2$68) : data(void 0);
+		t5 = enabled ? map(result, _temp2$67) : data(void 0);
 		$[14] = enabled;
 		$[15] = result;
 		$[16] = t5;
@@ -58744,10 +58789,10 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 * finalize decision). Returns
 * `undefined` when there's no resolved dir.
 */ var getPendingSamples = (logDir, logFile) => logDir === void 0 ? void 0 : queryClient.getQueryData(pendingSamplesKey(logDir, logFile)) ?? void 0;
-function _temp$113(query) {
+function _temp$112(query) {
 	return query.state.status === "error" ? false : pendingSamplesIntervalMs(query.state.data);
 }
-function _temp2$68(data) {
+function _temp2$67(data) {
 	return data ?? void 0;
 }
 function _temp3$49(data) {
@@ -60496,7 +60541,7 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 		t3 = rows.data?.some((row_0) => row_0.logFile !== logKey) ? loading$2 : map(compose({
 			rows,
 			pending
-		}), _temp2$67);
+		}), _temp2$66);
 		$[8] = logKey;
 		$[9] = pending;
 		$[10] = rows;
@@ -60508,11 +60553,11 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 * Non-React snapshot of {@link useSampleSummaries} (for the running-sample
 * query's tick decisions). Empty when there's no resolved dir.
 */ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(logDir, resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
-function _temp$112(row) {
+function _temp$111(row) {
 	return row.summary;
 }
-function _temp2$67(settled) {
-	return mergeSampleSummaries(settled.rows.map(_temp$112), settled.pending?.samples ?? []);
+function _temp2$66(settled) {
+	return mergeSampleSummaries(settled.rows.map(_temp$111), settled.pending?.samples ?? []);
 }
 // src/log_data/runningSampleQuery.ts
 var kRunningSampleIntervalMs = 2e3;
@@ -60650,7 +60695,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 			queryKey: t2,
 			queryFn: t3,
 			structuralSharing: false,
-			refetchInterval: _temp$111,
+			refetchInterval: _temp$110,
 			refetchIntervalInBackground: true,
 			gcTime: kSampleGcTimeMs,
 			refetchOnWindowFocus: false,
@@ -60662,7 +60707,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 	} else t4 = $[13];
 	return useAsyncDataFromQuery(t4);
 };
-function _temp$111(query) {
+function _temp$110(query) {
 	return query.state.status === "error" || query.state.data?.finalized === true ? false : query.state.data?.catchup === true ? kCatchupIntervalMs : kRunningSampleIntervalMs;
 }
 // src/log_data/sampleData.ts
@@ -62407,7 +62452,7 @@ var isRenderableImageDocument = (source, declaredMimeType) => {
 	const normalizedDeclared = normalizedImageMimeType(declaredMimeType);
 	return isRasterImageMimeType(normalizedSource) && normalizedSource === normalizedDeclared;
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
 function getMeasurementKey(item) {
 	return typeof item === "object" ? item.key : item;
 }
@@ -62439,7 +62484,7 @@ function createLazyMeasurementsView(cache, flat) {
 		return Reflect.get(target, prop, receiver);
 	} });
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/utils.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/utils.js
 function memo$9(getDeps, fn, opts) {
 	let deps = opts.initialDeps ?? [];
 	let result;
@@ -62472,19 +62517,22 @@ var debounce = (targetWindow, fn, ms) => {
 		targetWindow.clearTimeout(timeoutId);
 	} });
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
-function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite }) {
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
+function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite, ownWriteAt }) {
 	var _a;
 	if (isScrolling && pendingWrite === null && offset === scrollOffset) return "spurious";
 	if (pendingWrite !== null && Math.abs(offset - pendingWrite.target) < 1.5) return "readBack";
 	if (pendingWrite !== null && !pendingWrite.smooth && elementMax !== null && pendingWrite.target > elementMax + holdOffset + .5 && Math.abs(offset - (elementMax + holdOffset)) < 1.5) return "clampedReadBack";
 	if (pendingWrite !== null && !pendingWrite.smooth && ((_a = pendingWrite.lowMaxes) == null ? void 0 : _a.some((max) => Math.abs(offset - max) < 1.5))) return "clampedReadBack";
 	if (clampedMaxAtWrite !== null && Math.abs(offset - clampedMaxAtWrite) < 1.5) return "clampedEcho";
+	if (!isScrolling && ownWriteAt !== null && Math.abs(offset - ownWriteAt) < 1.5) return "restEcho";
 	return "external";
 }
 var isAnimating = (phase) => phase === "smooth" || phase === "smoothFinishing";
 function externalRetiresCommand({ kind, offset, command, target }) {
-	return kind !== "spurious" && kind !== "readBack" && kind !== "clampedReadBack" && (command == null ? void 0 : command.index) != null && command.phase !== "queued" && !isAnimating(command.phase) && !approxEqual(offset, command.lastTargetOffset) && !approxEqual(offset, target()) && kind !== "clampedEcho";
+	let fresh;
+	const freshTarget = () => fresh ?? (fresh = target());
+	return kind !== "spurious" && kind !== "readBack" && kind !== "clampedReadBack" && (command == null ? void 0 : command.index) != null && command.phase !== "queued" && !isAnimating(command.phase) && !approxEqual(offset, command.lastTargetOffset) && !approxEqual(offset, freshTarget()) && (kind !== "restEcho" || freshTarget() === command.lastTargetOffset) && kind !== "clampedEcho";
 }
 var FLING_WINDOW_MS = 40;
 function flingSpedUp(samples) {
@@ -62511,7 +62559,7 @@ function flingCaught(samples) {
 	const from = samples[j];
 	return Math.abs(last.offset - from.offset) / (last.t - from.t) >= .05;
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
 var _isIOSResult;
 var isIOSWebKit = () => {
 	if (_isIOSResult !== void 0) return _isIOSResult;
@@ -62615,7 +62663,7 @@ var IosGesture = class {
 		return this._touch;
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/index.js
 var getRect = (element) => {
 	const { clientWidth, clientHeight } = element;
 	return {
@@ -62763,17 +62811,23 @@ var Virtualizer = class {
 		this._singleLaneMeasurements = null;
 		this.itemSizeCache = /* @__PURE__ */ new Map();
 		this.itemSizeCacheVersion = 0;
+		this.builtMeasurementOptions = null;
+		this.builtItemSizeCacheVersion = -1;
+		this.pendingResizes = [];
 		this.laneAssignments = /* @__PURE__ */ new Map();
 		this.pendingMin = null;
 		this.prevLanes = void 0;
 		this.lanesChangedFlag = false;
 		this.lanesSettling = false;
+		this.initialMeasurementsCacheApplied = false;
 		this.pendingScrollAnchor = null;
 		this.scrollRect = null;
 		this.scrollOffset = null;
 		this.scrollDirection = null;
 		this._holdOffset = 0;
 		this._reportedOverscroll = false;
+		this._trailing = 0;
+		this._drawnListEnd = Infinity;
 		this._iosGesture = new IosGesture({
 			getWindow: () => this.targetWindow,
 			now: () => this.now(),
@@ -62799,6 +62853,7 @@ var Virtualizer = class {
 		});
 		this._lastElementOffset = null;
 		this.pendingWrite = null;
+		this._ownWriteAt = null;
 		this._clampedAdjustment = null;
 		this.elementsCache = /* @__PURE__ */ new Map();
 		this._resizeBatch = null;
@@ -62991,7 +63046,7 @@ var Virtualizer = class {
 				};
 				else {
 					this._holdOffset += anchorDelta;
-					this._followOffsetTarget(anchorDelta);
+					this._followAnchor(anchorDelta);
 				}
 			}
 		};
@@ -63033,8 +63088,10 @@ var Virtualizer = class {
 			this.scrollDirection = null;
 			this._holdOffset = 0;
 			this._reportedOverscroll = false;
+			this._trailing = 0;
 			this._clampedAdjustment = null;
 			this.pendingWrite = null;
+			this._ownWriteAt = null;
 			this.scrollElement = null;
 			this.targetWindow = null;
 		};
@@ -63065,6 +63122,7 @@ var Virtualizer = class {
 				this.unsubs.push(this.options.observeElementOffset(this, (offset, isScrolling) => {
 					var _a2, _b, _c, _d;
 					const elementMax = isScrolling ? this._elementMaxScrollOffset() : null;
+					this._readTrailing(elementMax);
 					const wasOverscrolled = this._reportedOverscroll;
 					this._reportedOverscroll = offset < 0 || elementMax !== null && offset > elementMax + 1;
 					const elementOffset = offset;
@@ -63081,6 +63139,8 @@ var Virtualizer = class {
 						target: () => this.getScrollStateTarget(this.scrollState)
 					})) this.scrollState = null;
 					this.pendingWrite = null;
+					if (kind === "readBack" || kind === "clampedReadBack" || kind === "clampedEcho") this._ownWriteAt = offset;
+					else if (kind !== "restEcho") this._ownWriteAt = null;
 					if (this._clampedAdjustment !== null && Math.abs(offset - this._clampedAdjustment.maxAtWrite) >= 1.5) this._clampedAdjustment = null;
 					const prevOffset = this.getScrollOffset();
 					const prevDirection = this.scrollDirection;
@@ -63111,6 +63171,8 @@ var Virtualizer = class {
 				}));
 				if ("addEventListener" in this.scrollElement) this.unsubs.push(this._iosGesture.listen(this.scrollElement));
 				this._scrollToOffset(this.getScrollOffset());
+				this._readTrailing(this._elementMaxScrollOffset());
+				this.maybeNotify();
 			}
 			this._noteClampMax();
 			const anchor = this.pendingScrollAnchor;
@@ -63119,11 +63181,11 @@ var Virtualizer = class {
 				if (anchor.kind === "anchor") {
 					if (!this._canWriteScroll()) {
 						this._holdOffset += anchor.delta;
-						this._followOffsetTarget(anchor.delta);
+						this._followAnchor(anchor.delta);
 						this.notify(false);
-					} else if (isSmoothScroll(this.scrollState) && !approxEqual(this.getScrollOffset() - anchor.delta, this.scrollState.lastTargetOffset));
+					} else if (isSmoothScroll(this.scrollState) && !this._landedBeforeAnchor(this.scrollState, anchor.delta));
 					else {
-						this._followOffsetTarget(anchor.delta);
+						this._followAnchor(anchor.delta);
 						this._scrollToOffset(this.getScrollOffset());
 					}
 				} else this.scrollToEnd({ behavior: anchor.behavior });
@@ -63140,7 +63202,8 @@ var Virtualizer = class {
 				holdOffset: this._holdOffset,
 				scrollOffset: this.scrollOffset,
 				pendingWrite: this.pendingWrite,
-				clampedMaxAtWrite: ((_a = this._clampedAdjustment) == null ? void 0 : _a.maxAtWrite) ?? null
+				clampedMaxAtWrite: ((_a = this._clampedAdjustment) == null ? void 0 : _a.maxAtWrite) ?? null,
+				ownWriteAt: this._ownWriteAt
 			});
 		};
 		this._retryClampedAdjustment = () => {
@@ -63231,14 +63294,19 @@ var Virtualizer = class {
 			};
 		}, { key: false });
 		this.isIndexInRange = (index) => index >= 0 && index < this.options.count;
-		this.getMeasurements = memo$9(() => [this.getMeasurementOptions(), this.itemSizeCacheVersion], ({ count, paddingStart, scrollMargin, getItemKey, enabled, lanes, laneAssignmentMode, gap }, _itemSizeCacheVersion) => {
+		this.getMeasurements = memo$9(() => [this.getMeasurementOptions(), this.itemSizeCacheVersion], (measurementOptions, itemSizeCacheVersion) => {
 			var _a;
+			const { count, paddingStart, scrollMargin, getItemKey, enabled, lanes, laneAssignmentMode, gap } = measurementOptions;
+			this.builtMeasurementOptions = measurementOptions;
+			this.builtItemSizeCacheVersion = itemSizeCacheVersion;
+			this.pendingResizes = [];
 			const itemSizeCache = this.itemSizeCache;
 			if (!enabled) {
 				this.measurementsCache = [];
 				this._singleLaneMeasurements = null;
 				this.itemSizeCache.clear();
 				this.laneAssignments.clear();
+				this.initialMeasurementsCacheApplied = false;
 				return [];
 			}
 			if (this.laneAssignments.size > count) {
@@ -63253,7 +63321,8 @@ var Virtualizer = class {
 				this.laneAssignments.clear();
 				this.pendingMin = null;
 			}
-			if (this.measurementsCache.length === 0 && !this.lanesSettling) {
+			if (!this.initialMeasurementsCacheApplied && this.measurementsCache.length === 0 && !this.lanesSettling) {
+				this.initialMeasurementsCacheApplied = true;
 				this.measurementsCache = this.options.initialMeasurementsCache;
 				this.measurementsCache.forEach((item) => {
 					this.itemSizeCache.set(item.key, item.size);
@@ -63363,13 +63432,14 @@ var Virtualizer = class {
 			this.getSize(),
 			this.getScrollOffset(),
 			this.options.lanes,
-			this._getLayoutTotalSize() + this.options.scrollMargin
-		], (measurements, outerSize, scrollOffset, lanes, listEnd) => {
+			this._getLayoutTotalSize() + this.options.scrollMargin,
+			this._trailing
+		], (measurements, outerSize, scrollOffset, lanes, listEnd, trailing) => {
 			if (measurements.length === 0 || outerSize === 0) {
 				this.range = null;
 				return null;
 			}
-			const maxScrollOffset = Math.max(listEnd - outerSize, 0);
+			const maxScrollOffset = Math.max(listEnd + trailing - outerSize, 0);
 			this.range = calculateRangeImpl(measurements, outerSize, Math.min(scrollOffset, maxScrollOffset), lanes, lanes === 1 && this._singleLaneMeasurements !== null ? this._singleLaneMeasurements.flat : null);
 			return this.range;
 		}, {
@@ -63451,17 +63521,23 @@ var Virtualizer = class {
 			}
 			if (node.isConnected && (!this.isScrolling || this.scrollState) && this.shouldMeasureDuringScroll(index)) this.resizeItem(index, this.options.measureElement(node, void 0, this));
 		};
+		this.canShiftFromPendingResizes = () => this.options.lanes === 1 && this._singleLaneMeasurements !== null && this.shouldAdjustScrollPositionOnItemSizeChange === void 0 && !this.lanesChangedFlag && !this.lanesSettling && this.getMeasurementOptions() === this.builtMeasurementOptions && this.itemSizeCacheVersion === this.builtItemSizeCacheVersion + this.pendingResizes.length;
 		this.resizeItem = (index, size) => {
 			var _a, _b, _c;
 			if (!this.isIndexInRange(index)) return;
-			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) this.getMeasurements();
+			let startShift = 0;
+			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) {
+				if (this.canShiftFromPendingResizes()) {
+					for (const resize of this.pendingResizes) if (resize.index < index) startShift += resize.delta;
+				} else this.getMeasurements();
+			}
 			let cachedSize;
 			let itemStart;
 			let key;
 			const flat = (_b = this._singleLaneMeasurements) == null ? void 0 : _b.flat;
 			if (this.options.lanes === 1 && flat != null) {
 				key = this.options.getItemKey(index);
-				itemStart = flat[index * 2];
+				itemStart = flat[index * 2] + startShift;
 				cachedSize = flat[index * 2 + 1];
 			} else {
 				const item = this.measurementsCache[index];
@@ -63488,6 +63564,10 @@ var Virtualizer = class {
 				if (this.pendingMin === null || index < this.pendingMin) this.pendingMin = index;
 				this.itemSizeCache.set(key, size);
 				this.itemSizeCacheVersion++;
+				this.pendingResizes.push({
+					index,
+					delta
+				});
 				let adjustedSync = false;
 				if (!this._awaitingCommandReadBack()) {
 					if (wasAtEnd) adjustedSync = this.applyScrollAdjustment(this._getLayoutTotalSize() - prevTotalSize);
@@ -63502,6 +63582,9 @@ var Virtualizer = class {
 				this._noteClampMax();
 				this._flushHoldIfReady(true);
 				this._retryClampedAdjustment();
+			} else if (this.options.lanes > 1 && !this.options.useCachedMeasurements && !this.laneAssignments.has(index)) {
+				const item = this.getMeasurements()[index];
+				if (item) this.laneAssignments.set(index, item.lane);
 			}
 		};
 		this.getVirtualItems = memo$9(() => [
@@ -63547,6 +63630,11 @@ var Virtualizer = class {
 			let offset = elementOffset + this._holdOffset;
 			if (((_a = this.pendingScrollAnchor) == null ? void 0 : _a.kind) === "anchor") offset += this.pendingScrollAnchor.delta;
 			return offset;
+		};
+		this._readTrailing = (elementMax) => {
+			if (elementMax === null) return;
+			const trailing = elementMax + this.getSize() - this._drawnListEnd;
+			this._trailing = trailing > 0 ? trailing : 0;
 		};
 		this._elementMaxScrollOffset = () => {
 			const el = this.scrollElement;
@@ -63683,12 +63771,16 @@ var Virtualizer = class {
 			}
 			this.scrollState = null;
 		};
-		this.getTotalSize = () => Math.max(this._getLayoutTotalSize() - this._holdOffset, 0);
+		this.getTotalSize = () => {
+			const total = Math.max(this._getLayoutTotalSize() - this._holdOffset, 0);
+			this._drawnListEnd = total + this.options.scrollMargin;
+			return total;
+		};
 		this._getLayoutTotalSize = () => {
 			var _a, _b;
 			const measurements = this.getMeasurements();
 			let end;
-			if (measurements.length === 0) end = this.options.paddingStart;
+			if (measurements.length === 0) end = this.options.scrollMargin + this.options.paddingStart;
 			else if (this.options.lanes === 1) {
 				const lastIdx = measurements.length - 1;
 				const flat = (_a = this._singleLaneMeasurements) == null ? void 0 : _a.flat;
@@ -63739,6 +63831,12 @@ var Virtualizer = class {
 		};
 		this._followOffsetTarget = (delta) => {
 			if (this.scrollState !== null && this.scrollState.index == null) this.scrollState.lastTargetOffset += delta;
+		};
+		this._landedBeforeAnchor = (state, delta) => state.phase !== "queued" && (state.stableFrames > 0 || approxEqual(this.getScrollOffset() - delta, state.lastTargetOffset));
+		this._followAnchor = (delta) => {
+			this._followOffsetTarget(delta);
+			const state = this.scrollState;
+			if ((state == null ? void 0 : state.index) != null && !state.toEnd && this._landedBeforeAnchor(state, delta)) this.scrollState = null;
 		};
 		this.measure = () => {
 			this.pendingMin = null;
@@ -63934,10 +64032,11 @@ function calculateRangeImpl(measurements, outerSize, scrollOffset, lanes, flat) 
 		endIndex
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.26_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.28_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
 var useIsomorphicLayoutEffect$1 = typeof document !== "undefined" ? import_react.useLayoutEffect : import_react.useEffect;
 function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, directDomUpdatesMode = "transform", ...options }) {
-	const rerender = import_react.useReducer((x) => x + 1, 0)[1];
+	const [, dispatch] = import_react.useReducer((x) => x + 1, 0);
+	const rerender = import_react.useRef(dispatch).current;
 	const directRef = import_react.useRef({
 		enabled: directDomUpdates,
 		mode: directDomUpdatesMode,
@@ -65025,8 +65124,8 @@ var isNonEmptyObject = (v) => isRecord(v) && Object.keys(v).length > 0;
 	const depth = t1 === void 0 ? 0 : t1;
 	const baseId = id ?? "metadata-grid";
 	const allEntries = entryRecords(entries);
-	const scalars = allEntries.filter(_temp$110);
-	const groups = allEntries.filter(_temp2$66);
+	const scalars = allEntries.filter(_temp$109);
+	const groups = allEntries.filter(_temp2$65);
 	const [expanded, setExpanded] = (0, import_react.useState)(false);
 	const isCollapsible = maxRows != null && scalars.length > maxRows;
 	const visibleScalars = isCollapsible && !expanded ? scalars.slice(0, maxRows) : scalars;
@@ -65152,10 +65251,10 @@ var entryRecords = (entries) => {
 	});
 	else return entries;
 };
-function _temp$110(e) {
+function _temp$109(e) {
 	return !isNonEmptyObject(e.value) || isHtmlEscape(e.value);
 }
-function _temp2$66(e_0) {
+function _temp2$65(e_0) {
 	return isNonEmptyObject(e_0.value) && !isHtmlEscape(e_0.value);
 }
 function _temp3$48(prev) {
@@ -65861,7 +65960,7 @@ var WebSearchResults$1 = (t0) => {
 	}
 	let t3;
 	if ($[2] !== results) {
-		t3 = results.map(_temp$109);
+		t3 = results.map(_temp$108);
 		$[2] = results;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -65876,7 +65975,7 @@ var WebSearchResults$1 = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$109(result, index) {
+function _temp$108(result, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 		className: clsx(WebSearchResults_module_default.result, "text-style-secondary"),
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExternalLink, {
@@ -66189,7 +66288,7 @@ var MessageCitations = (t0) => {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== citations) {
-		t2 = citations.map(_temp$108);
+		t2 = citations.map(_temp$107);
 		$[1] = citations;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -66263,7 +66362,7 @@ var OtherCitation = (t0) => {
 	} else t1 = $[1];
 	return t1;
 };
-function _temp$108(citation, index) {
+function _temp$107(citation, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: index + 1 }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageCitation, { citation })] }, index);
 }
 var MessageContent_module_default = {
@@ -66485,7 +66584,7 @@ var TodoWriteInput = (t0) => {
 			t2 = clsx(TodoWriteInput_module_default.todoList);
 			$[5] = t2;
 		} else t2 = $[5];
-		t3 = todoItems.map(_temp$107);
+		t3 = todoItems.map(_temp$106);
 		$[0] = contents;
 		$[1] = parentRef;
 		$[2] = t1;
@@ -66510,7 +66609,7 @@ var TodoWriteInput = (t0) => {
 	} else t4 = $[9];
 	return t4;
 };
-function _temp$107(todo) {
+function _temp$106(todo) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 		name: todo.status === "completed" ? "checkboxChecked" : "checkboxUnchecked",
 		className: "text-size-smallest"
@@ -66797,7 +66896,7 @@ var WebSearchResults = (t0) => {
 	const t1 = `${id}-output`;
 	let t2;
 	if ($[0] !== results) {
-		t2 = results.map(_temp$106);
+		t2 = results.map(_temp$105);
 		$[0] = results;
 		$[1] = t2;
 	} else t2 = $[1];
@@ -66930,7 +67029,7 @@ var CodeExecutionResult = (t0) => {
 	} else t6 = $[15];
 	return t6;
 };
-function _temp$106(result, index) {
+function _temp$105(result, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExternalLink, {
 		href: result.url,
 		title: result.url,
@@ -67421,7 +67520,7 @@ function asCoordinate(value) {
 	const { contents, annotation } = t0;
 	let t1;
 	if ($[0] !== contents) {
-		t1 = contents.findLastIndex(_temp$105);
+		t1 = contents.findLastIndex(_temp$104);
 		$[0] = contents;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67595,7 +67694,7 @@ function renderHtmlAnnotation(annotation) {
 	}
 	return null;
 }
-function _temp$105(c) {
+function _temp$104(c) {
 	return c.type === "image" && isRenderableImageSource(c.image);
 }
 var customToolRendering_module_default = { submitView: "_submitView_1ru17_1" };
@@ -67619,7 +67718,7 @@ var ToolSearchView_module_default = {
 	const { namespaces } = t0;
 	let t1;
 	if ($[0] !== namespaces) {
-		t1 = namespaces.map(_temp2$65);
+		t1 = namespaces.map(_temp2$64);
 		$[0] = namespaces;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67634,7 +67733,7 @@ var ToolSearchView_module_default = {
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$104(tool, toolIdx) {
+function _temp$103(tool, toolIdx) {
 	return tool.description ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("details", {
 		className: ToolSearchView_module_default.tool,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("summary", {
@@ -67649,7 +67748,7 @@ function _temp$104(tool, toolIdx) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("code", { children: tool.signature })
 	}, `tool-${toolIdx}`);
 }
-function _temp2$65(namespace, nsIdx) {
+function _temp2$64(namespace, nsIdx) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ToolSearchView_module_default.namespace,
 		children: [namespace.name ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -67658,7 +67757,7 @@ function _temp2$65(namespace, nsIdx) {
 		}), namespace.description ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ToolSearchView_module_default.namespaceDescription,
 			children: [" — ", namespace.description]
-		}) : null] }) : null, namespace.tools.map(_temp$104)]
+		}) : null] }) : null, namespace.tools.map(_temp$103)]
 	}, `ns-${nsIdx}`);
 }
 var ToolTitle_module_default = {
@@ -67839,7 +67938,7 @@ var ToolCallView_module_default = { toolCallView: "_toolCallView_x6cus_1" };
 	const normalizedContent = t6;
 	let t7;
 	if ($[8] !== normalizedContent) {
-		t7 = normalizedContent.find(_temp$103);
+		t7 = normalizedContent.find(_temp$102);
 		$[8] = normalizedContent;
 		$[9] = t7;
 	} else t7 = $[9];
@@ -68015,7 +68114,7 @@ var ToolCallView_module_default = { toolCallView: "_toolCallView_x6cus_1" };
 	const { contents } = t0;
 	let t1;
 	if ($[0] !== contents) {
-		t1 = contents.flatMap(_temp2$64).map(_temp3$47);
+		t1 = contents.flatMap(_temp2$63).map(_temp3$47);
 		$[0] = contents;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -68040,7 +68139,7 @@ var normalizeContent = (output) => {
 		}]
 	}];
 };
-function _temp$103(c) {
+function _temp$102(c) {
 	if (c.type === "tool") {
 		for (const t of c.content) if (t.type === "text") {
 			if (t.text) return true;
@@ -68048,7 +68147,7 @@ function _temp$103(c) {
 		return false;
 	} else return true;
 }
-function _temp2$64(c) {
+function _temp2$63(c) {
 	return c.type === "tool" ? c.content : [c];
 }
 function _temp3$47(item, i) {
@@ -68523,7 +68622,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	const t16 = message.role === "tool" ? 30 : message.role === "assistant" ? 25 : 15;
 	let t17;
 	if ($[58] !== id || $[59] !== isNonSubagentTool || $[60] !== message || $[61] !== references || $[62] !== subagentNotifications || $[63] !== toolMarkdown || $[64] !== toolSearchNamespaces) {
-		t17 = isNonSubagentTool ? toolSearchNamespaces ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolSearchView, { namespaces: toolSearchNamespaces }) : toolMarkdown !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: toolMarkdown }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolOutput, { output: typeof message.content === "string" ? message.content : message.content.filter(_temp$102) }) : subagentNotifications !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: subagentNotifications }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContents, {
+		t17 = isNonSubagentTool ? toolSearchNamespaces ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolSearchView, { namespaces: toolSearchNamespaces }) : toolMarkdown !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: toolMarkdown }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolOutput, { output: typeof message.content === "string" ? message.content : message.content.filter(_temp$101) }) : subagentNotifications !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: subagentNotifications }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContents, {
 			message,
 			references
 		}, `${id}-contents`);
@@ -68599,7 +68698,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	}
 	return segments;
 };
-function _temp$102(c) {
+function _temp$101(c) {
 	return c.type === "text" || c.type === "image";
 }
 var RowSelectCheckbox_module_default = {
@@ -68702,7 +68801,7 @@ var RowSelectCheckbox_module_default = {
 			"aria-label": label,
 			title: label,
 			className: t2,
-			onMouseDown: _temp$101,
+			onMouseDown: _temp$100,
 			onClick: t3,
 			children: t4
 		});
@@ -68715,7 +68814,7 @@ var RowSelectCheckbox_module_default = {
 	} else t5 = $[12];
 	return t5;
 };
-function _temp$101(e) {
+function _temp$100(e) {
 	if (e.shiftKey) e.preventDefault();
 }
 var ChatMessageRow_module_default = {
@@ -68966,7 +69065,7 @@ var MessageLabel_module_default = {
 		viewKinds = $[18];
 		views = $[19];
 	}
-	const hasTools = viewKinds.some(_temp$100);
+	const hasTools = viewKinds.some(_temp$99);
 	if (useLabels || hasTools) {
 		let t2;
 		if ($[42] !== hasTools || $[43] !== highlightLabeled || $[44] !== highlightUserMessage || $[45] !== index || $[46] !== messageChip || $[47] !== resolvedMessage || $[48] !== viewChips || $[49] !== viewKinds || $[50] !== views) {
@@ -69129,7 +69228,7 @@ var ToolCallViewCompact = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$100(k) {
+function _temp$99(k) {
 	return k !== "message";
 }
 // ../../packages/inspect-components/src/chat/labelLength.ts
@@ -69552,7 +69651,7 @@ var kLoadMoreMarginRows = 20;
 	useListKeyboardNavigation(t3);
 	let t4;
 	if ($[5] !== rows) {
-		t4 = () => rows.map(_temp$99).filter(_temp2$63);
+		t4 = () => rows.map(_temp$98).filter(_temp2$62);
 		$[5] = rows;
 		$[6] = t4;
 	} else t4 = $[6];
@@ -69733,10 +69832,10 @@ var kLoadMoreMarginRows = 20;
 	} else t15 = $[54];
 	return t15;
 });
-function _temp$99(row) {
+function _temp$98(row) {
 	return row.resolved.message.id;
 }
-function _temp2$63(rowId) {
+function _temp2$62(rowId) {
 	return typeof rowId === "string";
 }
 // src/log_data/messageRows.ts
@@ -70164,7 +70263,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 			queryKey: t4,
 			queryFn: t5,
 			initialPageParam: 0,
-			getNextPageParam: _temp$98,
+			getNextPageParam: _temp$97,
 			gcTime: kSampleGcTimeMs,
 			staleTime: Infinity,
 			retry: false,
@@ -70180,7 +70279,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	const pages = data?.pages;
 	let t7;
 	if ($[14] !== pages) {
-		t7 = pages?.flatMap(_temp2$62);
+		t7 = pages?.flatMap(_temp2$61);
 		$[14] = pages;
 		$[15] = t7;
 	} else t7 = $[15];
@@ -70288,10 +70387,10 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	}
 	return t12;
 };
-function _temp$98(last) {
+function _temp$97(last) {
 	return last.nextCursor?.offset;
 }
-function _temp2$62(page) {
+function _temp2$61(page) {
 	return page.rows;
 }
 function _temp3$46() {}
@@ -70496,7 +70595,7 @@ var useScoreSchema = (logDir, scopeDir) => {
 	if ($[0] !== config) {
 		t0 = () => {
 			activateFetchEngine(config);
-			return _temp$97;
+			return _temp$96;
 		};
 		t1 = [config];
 		$[0] = config;
@@ -70509,7 +70608,7 @@ var useScoreSchema = (logDir, scopeDir) => {
 	(0, import_react.useEffect)(t0, t1);
 	return null;
 };
-function _temp$97() {
+function _temp$96() {
 	return deactivateFetchEngine();
 }
 // ../../node_modules/.pnpm/immer@11.2.10/node_modules/immer/dist/immer.mjs
@@ -71928,72 +72027,13 @@ var immerImpl = (initializer) => (set, get, store) => {
 	return initializer(store.setState, get, store);
 };
 var immer = immerImpl;
-var kLogViewSamplesTabId = "samples";
-var kLogViewJsonTabId = "json";
-var kLogViewInfoTabId = "info";
-var kLogViewModelsTabId = "models";
-var kLogViewSentinelsTabId = "sentinels";
-var kLogViewTaskTabId = "task";
-var kLogViewTimelineTabId = "timeline";
-var kLogViewErrorTabId = "error";
-var kWorkspaceTabs = [
-	kLogViewSamplesTabId,
-	kLogViewJsonTabId,
-	kLogViewInfoTabId,
-	kLogViewModelsTabId,
-	kLogViewSentinelsTabId,
-	kLogViewTaskTabId,
-	kLogViewTimelineTabId,
-	kLogViewErrorTabId
-];
-var kSampleMessagesTabId = `messages`;
-var kSampleTranscriptTabId = `transcript`;
-var kSampleCommunicationTabId = `communication`;
-var kSampleTerminalsTabId = `terminals`;
-var kSampleScoringTabId = `scoring`;
-var kSampleActivityTabId = `activity`;
-var kSampleSentinelsTabId = `sentinels`;
-var kSampleInfoTabId = `info`;
-var kSampleMetdataTabId = `metadata`;
-var kSampleUsageTabId = `usage`;
-var kSampleErrorTabId = `error`;
-var kSampleRetriesTabId = `retries`;
-var kSampleErrorRetriesTabId = `retry-errors`;
-var kSampleJsonTabId = `json`;
-var kSampleEventTabId = `event`;
-/** Resolve a legacy sample tab id to the tab that now shows its content. */ var sampleTabAlias = (tabId) => tabId === "usage" || tabId === "metadata" ? kSampleInfoTabId : tabId;
-var kSampleTabIds = [
-	kSampleMessagesTabId,
-	kSampleTranscriptTabId,
-	kSampleCommunicationTabId,
-	kSampleTerminalsTabId,
-	kSampleScoringTabId,
-	kSampleActivityTabId,
-	kSampleSentinelsTabId,
-	kSampleInfoTabId,
-	kSampleUsageTabId,
-	kSampleMetdataTabId,
-	kSampleErrorTabId,
-	kSampleRetriesTabId,
-	kSampleErrorRetriesTabId,
-	kSampleJsonTabId
-];
-var kScoreTypePassFail = "passfail";
-var kScoreTypeCategorical = "categorical";
-var kScoreTypeNumeric = "numeric";
-var kScoreTypeOther = "other";
-var kScoreTypeObject = "object";
-var kScoreTypeBoolean = "boolean";
-var kScoreTypeList = "list";
 // src/state/appSlice.ts
-var kDefaultSampleTab = kSampleTranscriptTabId;
 var initialState$3 = {
 	showFind: false,
 	dialogs: {
 		transcriptFilter: false,
 		options: false
 	},
-	tabs: { sample: kDefaultSampleTab },
 	scrollPositions: {},
 	listPositions: {},
 	visibleRanges: {},
@@ -72036,16 +72076,6 @@ var createAppSlice = (set, get) => {
 				if (showing === get().app.dialogs.options) return;
 				set((state) => {
 					state.app.dialogs.options = showing;
-				});
-			},
-			setSampleTab: (tab) => {
-				set((state) => {
-					state.app.tabs.sample = tab;
-				});
-			},
-			clearSampleTab: () => {
-				set((state) => {
-					state.app.tabs.sample = kDefaultSampleTab;
 				});
 			},
 			getScrollPosition: (name) => {
@@ -72428,8 +72458,7 @@ var createSampleSlice = (set) => {
 				set((state) => {
 					if (state.sample.collapsedEvents === null) state.sample.collapsedEvents = {};
 					if (!state.sample.collapsedEvents[scope]) state.sample.collapsedEvents[scope] = {};
-					if (collapsed) state.sample.collapsedEvents[scope][id] = true;
-					else delete state.sample.collapsedEvents[scope][id];
+					state.sample.collapsedEvents[scope][id] = collapsed;
 				});
 			},
 			setCollapsedIds: (key, collapsed) => {
@@ -72866,7 +72895,7 @@ var SearchPanel = (t0) => {
 	if ($[8] !== createSearchMutation || $[9] !== setState) {
 		t5 = () => {
 			createSearchMutation.reset();
-			setState(_temp$96);
+			setState(_temp$95);
 		};
 		$[8] = createSearchMutation;
 		$[9] = setState;
@@ -72924,7 +72953,7 @@ var SearchPanel = (t0) => {
 		$[24] = t6;
 	} else t6 = $[24];
 	const handleSubmit = t6;
-	const handleKeyDown = _temp2$61;
+	const handleKeyDown = _temp2$60;
 	let t7;
 	if ($[25] !== createSearchMutation || $[26] !== setState) {
 		t7 = (search) => {
@@ -73093,7 +73122,7 @@ var SearchPanel = (t0) => {
 	} else t21 = $[55];
 	let t22;
 	if ($[56] === Symbol.for("react.memo_cache_sentinel")) {
-		t22 = () => setIsRecentOpen(_temp4$35);
+		t22 = () => setIsRecentOpen(_temp4$34);
 		$[56] = t22;
 	} else t22 = $[56];
 	let t23;
@@ -73792,7 +73821,7 @@ var SearchResult = (t0) => {
 	} else t3 = $[21];
 	return t3;
 };
-function _temp$96(prev) {
+function _temp$95(prev) {
 	return {
 		...prev,
 		searches: {
@@ -73804,7 +73833,7 @@ function _temp$96(prev) {
 		}
 	};
 }
-function _temp2$61(e_0) {
+function _temp2$60(e_0) {
 	if (e_0.key === "Enter" && !e_0.shiftKey) {
 		e_0.preventDefault();
 		e_0.currentTarget.closest("form")?.requestSubmit();
@@ -73813,7 +73842,7 @@ function _temp2$61(e_0) {
 function _temp3$45() {
 	return createInitialSearchPanelState();
 }
-function _temp4$35(prev_6) {
+function _temp4$34(prev_6) {
 	return !prev_6;
 }
 function _temp5$19() {
@@ -74078,6 +74107,63 @@ var isAppPath = (value) => typeof value === "string" && value.startsWith("/") &&
 /** Opens a hash route in a new tab (see `openHrefInNewTab`). */ function openRouteInNewTab(route) {
 	openHrefInNewTab(hashRouteUrl(route));
 }
+var kLogViewSamplesTabId = "samples";
+var kLogViewJsonTabId = "json";
+var kLogViewInfoTabId = "info";
+var kLogViewModelsTabId = "models";
+var kLogViewSentinelsTabId = "sentinels";
+var kLogViewTaskTabId = "task";
+var kLogViewTimelineTabId = "timeline";
+var kLogViewErrorTabId = "error";
+var kWorkspaceTabs = [
+	kLogViewSamplesTabId,
+	kLogViewJsonTabId,
+	kLogViewInfoTabId,
+	kLogViewModelsTabId,
+	kLogViewSentinelsTabId,
+	kLogViewTaskTabId,
+	kLogViewTimelineTabId,
+	kLogViewErrorTabId
+];
+var kSampleMessagesTabId = `messages`;
+var kSampleTranscriptTabId = `transcript`;
+var kSampleCommunicationTabId = `communication`;
+var kSampleTerminalsTabId = `terminals`;
+var kSampleScoringTabId = `scoring`;
+var kSampleActivityTabId = `activity`;
+var kSampleSentinelsTabId = `sentinels`;
+var kSampleInfoTabId = `info`;
+var kSampleMetdataTabId = `metadata`;
+var kSampleUsageTabId = `usage`;
+var kSampleErrorTabId = `error`;
+var kSampleRetriesTabId = `retries`;
+var kSampleErrorRetriesTabId = `retry-errors`;
+var kSampleJsonTabId = `json`;
+var kSampleEventTabId = `event`;
+/** Resolve a legacy sample tab id to the tab that now shows its content. */ var sampleTabAlias = (tabId) => tabId === "usage" || tabId === "metadata" ? kSampleInfoTabId : tabId;
+var kSampleTabIds = [
+	kSampleMessagesTabId,
+	kSampleTranscriptTabId,
+	kSampleCommunicationTabId,
+	kSampleTerminalsTabId,
+	kSampleScoringTabId,
+	kSampleActivityTabId,
+	kSampleSentinelsTabId,
+	kSampleInfoTabId,
+	kSampleUsageTabId,
+	kSampleMetdataTabId,
+	kSampleErrorTabId,
+	kSampleRetriesTabId,
+	kSampleErrorRetriesTabId,
+	kSampleJsonTabId
+];
+var kScoreTypePassFail = "passfail";
+var kScoreTypeCategorical = "categorical";
+var kScoreTypeNumeric = "numeric";
+var kScoreTypeOther = "other";
+var kScoreTypeObject = "object";
+var kScoreTypeBoolean = "boolean";
+var kScoreTypeList = "list";
 var ColumnSelectorPopover_module_default = {
 	checkboxWrapper: "_checkboxWrapper_93mzp_1",
 	label: "_label_93mzp_5",
@@ -74129,7 +74215,7 @@ var ColumnSelectorPopover = (t0) => {
 	const setVisible = t5;
 	let t6;
 	if ($[8] !== columns || $[9] !== scoresHeading) {
-		t6 = scoresHeading ? columns.filter(_temp$95) : columns;
+		t6 = scoresHeading ? columns.filter(_temp$94) : columns;
 		$[8] = columns;
 		$[9] = scoresHeading;
 		$[10] = t6;
@@ -74137,7 +74223,7 @@ var ColumnSelectorPopover = (t0) => {
 	const base = t6;
 	let t7;
 	if ($[11] !== columns || $[12] !== scoresHeading) {
-		t7 = scoresHeading ? columns.filter(_temp2$60) : [];
+		t7 = scoresHeading ? columns.filter(_temp2$59) : [];
 		$[11] = columns;
 		$[12] = scoresHeading;
 		$[13] = t7;
@@ -74359,10 +74445,10 @@ var ColumnSelectorPopover = (t0) => {
 	} else t22 = $[60];
 	return t22;
 };
-function _temp$95(col_1) {
+function _temp$94(col_1) {
 	return !isScoreField(col_1.id);
 }
-function _temp2$60(col_2) {
+function _temp2$59(col_2) {
 	return isScoreField(col_2.id);
 }
 // ../../node_modules/.pnpm/@tanstack+react-table@9.1.2_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-table/dist/FlexRender.js
@@ -80201,7 +80287,7 @@ var isConditionShaped = (value) => {
 	const t3 = `${columnId}-op${idSuffix}`;
 	let t4;
 	if ($[2] !== operatorOptions) {
-		t4 = operatorOptions.map(_temp$94);
+		t4 = operatorOptions.map(_temp$93);
 		$[2] = operatorOptions;
 		$[3] = t4;
 	} else t4 = $[3];
@@ -80459,7 +80545,7 @@ var ColumnFilterEditor = (t0) => {
 	} else t10 = $[32];
 	return t10;
 };
-function _temp$94(option) {
+function _temp$93(option) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("option", {
 		value: option,
 		children: OPERATOR_LABELS[option]
@@ -82620,7 +82706,7 @@ function useRouteSelection(pathname) {
 	const { children } = t0;
 	const { pathname } = useLocation();
 	const { logFile, sample } = useRouteSelection(pathname);
-	useMirrorToStore(sample, _temp$93);
+	useMirrorToStore(sample, _temp$92);
 	let t1;
 	if ($[0] !== logFile || $[1] !== sample) {
 		t1 = {
@@ -82643,7 +82729,7 @@ function useRouteSelection(pathname) {
 	} else t2 = $[5];
 	return t2;
 }
-function _temp$93(handle) {
+function _temp$92(handle) {
 	return highlightSample(handle.id, handle.epoch, handle.logFile);
 }
 function useCurrentSelection() {
@@ -84061,8 +84147,8 @@ var kDefaultScorePanelSort = {
 * own default (typically `chips` for ≤ 6 scores, `grid` for 7+).
 */ var useScorePanelView = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
-	const stored = useStore(_temp$92);
-	const setPropertyValue = useStore(_temp2$59);
+	const stored = useStore(_temp$91);
+	const setPropertyValue = useStore(_temp2$58);
 	let t0;
 	if ($[0] !== setPropertyValue) {
 		t0 = (view) => {
@@ -84093,7 +84179,7 @@ var kDefaultScorePanelSort = {
 */ var useScorePanelSort = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
 	const stored = useStore(_temp3$44);
-	const setPropertyValue = useStore(_temp4$34);
+	const setPropertyValue = useStore(_temp4$33);
 	let t0;
 	if ($[0] !== setPropertyValue) {
 		t0 = (sort) => {
@@ -84517,8 +84603,8 @@ var useMessageVisibility = (id) => {
 };
 var useLogsListing = () => {
 	const $ = (0, import_compiler_runtime.c)(4);
-	const gridStateByScope = useStore(_temp16$5);
-	const patchGridState = useStore(_temp17$4);
+	const gridStateByScope = useStore(_temp16$4);
+	const patchGridState = useStore(_temp17$3);
 	const clearGridState = useStore(_temp18$3);
 	let t0;
 	if ($[0] !== clearGridState || $[1] !== gridStateByScope || $[2] !== patchGridState) {
@@ -84534,18 +84620,18 @@ var useLogsListing = () => {
 	} else t0 = $[3];
 	return t0;
 };
-function _temp$92(state) {
+function _temp$91(state) {
 	const value = state.app.propertyBags[kScorePanelViewBag]?.[kScorePanelViewKey];
 	return isScoreView(value) ? value : void 0;
 }
-function _temp2$59(state_0) {
+function _temp2$58(state_0) {
 	return state_0.appActions.setPropertyValue;
 }
 function _temp3$44(state) {
 	const value = state.app.propertyBags[kScorePanelSortBag]?.[kScorePanelSortKey];
 	return isScorePanelSortState(value) ? value : void 0;
 }
-function _temp4$34(state_0) {
+function _temp4$33(state_0) {
 	return state_0.appActions.setPropertyValue;
 }
 function _temp5$18(state) {
@@ -84566,10 +84652,10 @@ function _temp11$6(state_0) {
 function _temp12$6(state_1) {
 	return state_1.appActions.clearMessageVisible;
 }
-function _temp16$5(state) {
+function _temp16$4(state) {
 	return state.logs.listing.gridStateByScope;
 }
-function _temp17$4(state_0) {
+function _temp17$3(state_0) {
 	return state_0.logsActions.patchLogsGridState;
 }
 function _temp18$3(state_1) {
@@ -84856,7 +84942,7 @@ var FlowButton = () => {
 		t2 = {
 			queryKey: t0,
 			queryFn: t1,
-			select: _temp$91,
+			select: _temp$90,
 			staleTime: Infinity
 		};
 		$[6] = t0;
@@ -84865,7 +84951,7 @@ var FlowButton = () => {
 	} else t2 = $[8];
 	return useAsyncDataFromQuery(t2);
 };
-function _temp$91(flow) {
+function _temp$90(flow) {
 	return flow ?? void 0;
 }
 var ThemeToggle_module_default = {
@@ -85149,9 +85235,9 @@ var subscribe = (onChange) => {
 		$[0] = preference;
 		$[1] = t0;
 	} else t0 = $[1];
-	return (0, import_react.useSyncExternalStore)(subscribe, t0, _temp$90);
+	return (0, import_react.useSyncExternalStore)(subscribe, t0, _temp$89);
 };
-function _temp$90() {
+function _temp$89() {
 	return false;
 }
 // src/state/selectedLogDetails.ts
@@ -85829,12 +85915,12 @@ var ApplicationNavbar = (t0) => {
 	const { currentPath, fnNavigationUrl, backUrl, homeUrl, bordered, children, breadcrumbsEnabled, loading: t1, viewerOptionsError } = t0;
 	const loadingProp = t1 === void 0 ? false : t1;
 	const [optionsEl, setOptionsEl] = (0, import_react.useState)(null);
-	const themePreference = useUserSettings(_temp$89);
-	const setThemePreference = useUserSettings(_temp2$58);
+	const themePreference = useUserSettings(_temp$88);
+	const setThemePreference = useUserSettings(_temp2$57);
 	const isDark = useResolvedIsDark(themePreference);
 	const loading = useSelectedLogLoading() || loadingProp;
 	const isShowing = useStore(_temp3$43);
-	const setShowing = useStore(_temp4$33);
+	const setShowing = useStore(_temp4$32);
 	let t2;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = isVscode();
@@ -85923,16 +86009,16 @@ var ApplicationNavbar = (t0) => {
 	} else t8 = $[29];
 	return t8;
 };
-function _temp$89(s) {
+function _temp$88(s) {
 	return s.themePreference;
 }
-function _temp2$58(s_0) {
+function _temp2$57(s_0) {
 	return s_0.setThemePreference;
 }
 function _temp3$43(state) {
 	return state.app.dialogs.options;
 }
-function _temp4$33(state_0) {
+function _temp4$32(state_0) {
 	return state_0.appActions.setShowingOptionsDialog;
 }
 var NavbarButton_module_default = {
@@ -86118,7 +86204,7 @@ var ViewSegmentedControl = (t0) => {
 		t2 = {
 			queryKey: t0,
 			queryFn: t1,
-			select: _temp$88,
+			select: _temp$87,
 			staleTime: Infinity
 		};
 		$[6] = t0;
@@ -86127,7 +86213,7 @@ var ViewSegmentedControl = (t0) => {
 	} else t2 = $[8];
 	return useAsyncDataFromQuery(t2);
 };
-function _temp$88(evalSet) {
+function _temp$87(evalSet) {
 	return evalSet ?? void 0;
 }
 // src/app/log-list/fileLogItem.ts
@@ -86349,8 +86435,8 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 	const $ = (0, import_compiler_runtime.c)(37);
 	const mode = t0 === void 0 ? "logs" : t0;
 	const viewMode = t1 === void 0 ? "by-metric" : t1;
-	const columnVisibility = useStore(_temp$87);
-	const setColumnVisibility = useStore(_temp2$57);
+	const columnVisibility = useStore(_temp$86);
+	const setColumnVisibility = useStore(_temp2$56);
 	const logDir = useLogDir();
 	const scorerMap = useScoreSchema(logDir, scopeDir).data ?? kNoScorerMap;
 	let allCols;
@@ -86365,7 +86451,7 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				enableResizing: false,
 				meta: { align: "center" },
 				accessorFn: _temp3$42,
-				cell: _temp4$32
+				cell: _temp4$31
 			},
 			{
 				id: "task",
@@ -86403,9 +86489,9 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				size: 80,
 				minSize: 60,
 				maxSize: 100,
-				accessorFn: _temp15$5,
-				titleValue: _temp16$4,
-				cell: _temp17$3
+				accessorFn: _temp15$4,
+				titleValue: _temp16$3,
+				cell: _temp17$2
 			},
 			{
 				id: "completedAt",
@@ -86754,16 +86840,16 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 	} else t8 = $[36];
 	return t8;
 };
-function _temp$87(state) {
+function _temp$86(state) {
 	return state.logs.listing.columnVisibility;
 }
-function _temp2$57(state_0) {
+function _temp2$56(state_0) {
 	return state_0.logsActions.setLogsColumnVisibility;
 }
 function _temp3$42(row) {
 	return row.type;
 }
-function _temp4$32(t0) {
+function _temp4$31(t0) {
 	const { row: row_0 } = t0;
 	const type = row_0.original.type;
 	const icon = type === "file" || type === "pending-task" ? "inspectFile" : "folder";
@@ -86849,14 +86935,14 @@ function _temp14$5(t0) {
 		children: formatPrettyDecimal(item_1.score)
 	});
 }
-function _temp15$5(row_10) {
+function _temp15$4(row_10) {
 	return row_10.status;
 }
-function _temp16$4(row_11) {
+function _temp16$3(row_11) {
 	if (row_11.status === "error" && row_11.errorMessage) return row_11.errorMessage;
 	return row_11.status || void 0;
 }
-function _temp17$3(t0) {
+function _temp17$2(t0) {
 	const { row: row_12 } = t0;
 	const item_2 = row_12.original;
 	const status = item_2.status;
@@ -87715,7 +87801,7 @@ var LogListGrid = (t0) => {
 	const searchColumns = t10;
 	let t11;
 	if ($[26] !== searchColumns) {
-		t11 = searchColumns.map(_temp$86);
+		t11 = searchColumns.map(_temp$85);
 		$[26] = searchColumns;
 		$[27] = t11;
 	} else t11 = $[27];
@@ -87727,7 +87813,7 @@ var LogListGrid = (t0) => {
 		$[29] = t12;
 	} else t12 = $[29];
 	const rowText = t12;
-	const getRowId = _temp2$56;
+	const getRowId = _temp2$55;
 	let t13;
 	if ($[30] !== accessorsKey || $[31] !== filter || $[32] !== findTerm || $[33] !== getComparator || $[34] !== getFilterType || $[35] !== getValue || $[36] !== listing || $[37] !== orderBy || $[38] !== rowText || $[39] !== searchKey || $[40] !== showFind) {
 		t13 = {
@@ -87761,7 +87847,7 @@ var LogListGrid = (t0) => {
 	const { reset: resetMatches } = fileMatches;
 	let t14;
 	if ($[42] !== rows || $[43] !== searchColumns || $[44] !== showFind) {
-		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$41), searchColumns, _temp4$31) : void 0;
+		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$41), searchColumns, _temp4$30) : void 0;
 		$[42] = rows;
 		$[43] = searchColumns;
 		$[44] = showFind;
@@ -88002,16 +88088,16 @@ var LogListGrid = (t0) => {
 	} else t30 = $[108];
 	return t30;
 };
-function _temp$86(col_0) {
+function _temp$85(col_0) {
 	return col_0.id ?? "";
 }
-function _temp2$56(row_2) {
+function _temp2$55(row_2) {
 	return row_2.id;
 }
 function _temp3$41(row_3) {
 	return row_3.type !== "file";
 }
-function _temp4$31(row_4) {
+function _temp4$30(row_4) {
 	return row_4.id;
 }
 function _temp5$16(row_6) {
@@ -88128,7 +88214,7 @@ var kNoRows = [];
 	const $ = (0, import_compiler_runtime.c)(45);
 	const { overlayItems, scopeKey, getValue, getComparator, getFilterType, accessorsKey, listing } = t0;
 	const { gridStateByScope } = useLogsListing();
-	const overlayData = useKeyedMemo(overlayItems, _temp$85, _temp2$55, _temp3$40);
+	const overlayData = useKeyedMemo(overlayItems, _temp$84, _temp2$54, _temp3$40);
 	let t1;
 	if ($[0] !== overlayData) {
 		const folders = [];
@@ -88267,10 +88353,10 @@ var kNoRows = [];
 	} else t12 = $[44];
 	return t12;
 };
-function _temp$85(item) {
+function _temp$84(item) {
 	return item.id;
 }
-function _temp2$55(item_0) {
+function _temp2$54(item_0) {
 	return [
 		item_0.id,
 		item_0.type,
@@ -88441,8 +88527,8 @@ var LogsPanel = (t0) => {
 	const mode = t1 === void 0 ? "logs" : t1;
 	const [showColumnSelector, setShowColumnSelector] = (0, import_react.useState)(false);
 	const [columnButtonEl, setColumnButtonEl] = (0, import_react.useState)(null);
-	const showRetriedLogs = useUserSettings(_temp$84);
-	const setShowRetriedLogs = useUserSettings(_temp2$54);
+	const showRetriedLogs = useUserSettings(_temp$83);
+	const setShowRetriedLogs = useUserSettings(_temp2$53);
 	const logDir = useLogDir();
 	const { gridStateByScope, patchGridState } = useLogsListing();
 	const { logPath } = useLogRouteParams();
@@ -88667,7 +88753,7 @@ var LogsPanel = (t0) => {
 	const handleColumnVisibilityChange = t20;
 	let t21;
 	if ($[62] !== logItems) {
-		t21 = logItems.filter(_temp4$30);
+		t21 = logItems.filter(_temp4$29);
 		$[62] = logItems;
 		$[63] = t21;
 	} else t21 = $[63];
@@ -88901,16 +88987,16 @@ var appendPendingItems = (evalSet, tasksWithLogFiles, items) => {
 	items.push(...pendingTasks);
 	return items;
 };
-function _temp$84(state) {
+function _temp$83(state) {
 	return state.showRetriedLogs;
 }
-function _temp2$54(state_0) {
+function _temp2$53(state_0) {
 	return state_0.setShowRetriedLogs;
 }
 function _temp3$39(state_1) {
 	return state_1.logs.listing.columnVisibility;
 }
-function _temp4$30(item_0) {
+function _temp4$29(item_0) {
 	return item_0.type === "pending-task";
 }
 function _temp5$15(prev) {
@@ -91900,7 +91986,7 @@ var Grid = (t0) => {
 	const { rows } = t0;
 	let t1;
 	if ($[0] !== rows) {
-		t1 = rows.slice(0, 4).map(_temp$83);
+		t1 = rows.slice(0, 4).map(_temp$82);
 		$[0] = rows;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -92295,7 +92381,7 @@ var BurstBody = (t0) => {
 			$[20] = t10;
 		} else t10 = $[20];
 		members = row.spans.filter(t10);
-		const firstUuid = members.find(_temp2$53)?.uuid;
+		const firstUuid = members.find(_temp2$52)?.uuid;
 		T0 = Card;
 		let t11;
 		if ($[21] !== burst.label) {
@@ -92782,7 +92868,7 @@ var MarkerBody = (t0) => {
 		} else t5 = $[11];
 		return t5;
 	}
-	const firstUuid = members.find(_temp4$29)?.uuid;
+	const firstUuid = members.find(_temp4$28)?.uuid;
 	const t1 = `${members.length} events`;
 	let t2;
 	if ($[12] !== head.time) {
@@ -93187,7 +93273,7 @@ var CurveBody = (t0) => {
 	} else t3 = $[43];
 	return t3;
 };
-function _temp$83(row) {
+function _temp$82(row) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ActivityTooltip_module_default.key,
 		children: row.key
@@ -93196,13 +93282,13 @@ function _temp$83(row) {
 		children: row.value
 	})] }, row.key);
 }
-function _temp2$53(m) {
+function _temp2$52(m) {
 	return m.uuid !== void 0;
 }
 function _temp3$38(p) {
 	return p.value;
 }
-function _temp4$29(m) {
+function _temp4$28(m) {
 	return m.uuid !== void 0;
 }
 function _temp5$14(member, i) {
@@ -95052,10 +95138,10 @@ var ModelTokenTable = (t0) => {
 								(() => {
 									const cfg = model_configs?.[modelId];
 									const args = model_args?.[modelId];
-									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$82) : [];
-									const argEntries = args ? Object.entries(args).filter(_temp2$52) : [];
+									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$81) : [];
+									const argEntries = args ? Object.entries(args).filter(_temp2$51) : [];
 									if (cfgEntries.length === 0 && argEntries.length === 0) return null;
-									const renderSection = _temp4$28;
+									const renderSection = _temp4$27;
 									return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 										className: ModelTokenTable_module_default.configSection,
 										children: [cfgEntries.length > 0 && renderSection("config", cfgEntries), argEntries.length > 0 && renderSection("args", argEntries)]
@@ -95167,11 +95253,11 @@ var ModelTokenTable = (t0) => {
 	} else t11 = $[37];
 	return t11;
 };
-function _temp$82(t0) {
+function _temp$81(t0) {
 	const [, v] = t0;
 	return v != null;
 }
-function _temp2$52(t0) {
+function _temp2$51(t0) {
 	const [, v_0] = t0;
 	return v_0 != null;
 }
@@ -95185,7 +95271,7 @@ function _temp3$37(t0) {
 		children: formatConfigValue(v_1, "null")
 	})] }, k_0);
 }
-function _temp4$28(label, entries) {
+function _temp4$27(label, entries) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: ModelTokenTable_module_default.configSectionLabel,
 		children: label
@@ -95343,7 +95429,7 @@ var ModelUsagePanel = (t0) => {
 	let t7;
 	if ($[0] !== className || $[1] !== timing || $[2] !== usage) {
 		const categories = buildCategories(usage);
-		const composeTotal = categories.reduce(_temp$81, 0);
+		const composeTotal = categories.reduce(_temp$80, 0);
 		const total = usage.total_tokens || composeTotal;
 		const inputAll = (usage.input_tokens ?? 0) + (usage.input_tokens_cache_read ?? 0) + (usage.input_tokens_cache_write ?? 0);
 		const denom = inputAll + (visibleOutputTokens(usage) + (usage.reasoning_tokens ?? 0)) || total || 1;
@@ -95420,7 +95506,7 @@ var ModelUsagePanel = (t0) => {
 			}, c_0.key))
 		});
 		t1 = ModelUsagePanel_module_default.breakdown;
-		t2 = categories.map(_temp2$51);
+		t2 = categories.map(_temp2$50);
 		$[0] = className;
 		$[1] = timing;
 		$[2] = usage;
@@ -95531,10 +95617,10 @@ var ModelUsagePanel = (t0) => {
 	} else t11 = $[40];
 	return t11;
 };
-function _temp$81(a, c) {
+function _temp$80(a, c) {
 	return a + c.value;
 }
-function _temp2$51(c_1) {
+function _temp2$50(c_1) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
 		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: clsx(ModelUsagePanel_module_default.swatch, c_1.swatchClass) }),
 		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: formatNumber(c_1.value) }),
@@ -96195,7 +96281,7 @@ var ProvenanceGrid = (t0) => {
 	} else t4 = $[3];
 	let t5;
 	if ($[4] !== changes) {
-		t5 = changes.map(_temp$80);
+		t5 = changes.map(_temp$79);
 		$[4] = changes;
 		$[5] = t5;
 	} else t5 = $[5];
@@ -96242,7 +96328,7 @@ var ProvenanceGrid = (t0) => {
 	} else t9 = $[17];
 	return t9;
 };
-function _temp$80(change) {
+function _temp$79(change) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		change.name,
 		" ",
@@ -96403,7 +96489,7 @@ var ConnectionLogModal = (t0) => {
 			$[3] = retunes;
 			$[4] = t2;
 		} else t2 = $[4];
-		t1 = [...events.map(_temp$79), ...t2.map(_temp2$50)].sort(_temp3$36);
+		t1 = [...events.map(_temp$78), ...t2.map(_temp2$49)].sort(_temp3$36);
 		$[0] = events;
 		$[1] = retunes;
 		$[2] = t1;
@@ -96466,7 +96552,7 @@ var ConnectionLogModal = (t0) => {
 					shared_roles.length > 1 ? "shared" : "used",
 					" by",
 					" ",
-					shared_roles.map(_temp4$27)
+					shared_roles.map(_temp4$26)
 				]
 			}), showFilters && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: ConnectionLogModal_module_default.filters,
@@ -96542,14 +96628,14 @@ var ConnectionLogModal = (t0) => {
 	} else t12 = $[35];
 	return t12;
 };
-function _temp$79(event) {
+function _temp$78(event) {
 	return {
 		kind: "controller",
 		time: event.timestamp,
 		event
 	};
 }
-function _temp2$50(retune) {
+function _temp2$49(retune) {
 	return {
 		kind: "config",
 		time: retune.timestamp,
@@ -96559,7 +96645,7 @@ function _temp2$50(retune) {
 function _temp3$36(a, b) {
 	return a.time - b.time || (a.kind === b.kind ? 0 : a.kind === "config" ? -1 : 1);
 }
-function _temp4$27(role, i) {
+function _temp4$26(role, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [i > 0 ? ", " : "", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: role })] }, role);
 }
 function _temp5$13(row_0, i_0) {
@@ -96695,7 +96781,7 @@ var ConnectionsView_module_default = {
 	if ($[0] !== lanes || $[1] !== onShowLog || $[2] !== onViewTimeline || $[3] !== retunes_by_model || $[4] !== role_aliases || $[5] !== timeWindow || $[6] !== timelineHref) {
 		t2 = Symbol.for("react.early_return_sentinel");
 		bb0: {
-			const entries = Object.entries(lanes).sort(_temp$78);
+			const entries = Object.entries(lanes).sort(_temp$77);
 			if (entries.length === 0) {
 				t2 = null;
 				break bb0;
@@ -96755,7 +96841,7 @@ var ConnectionsView_module_default = {
 									children: model_0
 								}), roles.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 									className: ConnectionsView_module_default.roles,
-									children: [roles.length > 1 ? "shared by" : "used by", roles.map(_temp2$49)]
+									children: [roles.length > 1 ? "shared by" : "used by", roles.map(_temp2$48)]
 								})]
 							}),
 							/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -97033,12 +97119,12 @@ var kBaselineY = 60;
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$78(t0, t1) {
+function _temp$77(t0, t1) {
 	const [a] = t0;
 	const [b] = t1;
 	return a < b ? -1 : a > b ? 1 : 0;
 }
-function _temp2$49(role) {
+function _temp2$48(role) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ConnectionsView_module_default.roleChip,
 		children: role
@@ -97237,7 +97323,7 @@ var UsagePanel = (t0) => {
 	const costItem = t16;
 	let t17;
 	if ($[50] !== costItem || $[51] !== hasUsageData || $[52] !== isConnections || $[53] !== meta) {
-		t17 = hasUsageData || isConnections ? [...costItem, ...meta?.filter(_temp$77) ?? []] : [];
+		t17 = hasUsageData || isConnections ? [...costItem, ...meta?.filter(_temp$76) ?? []] : [];
 		$[50] = costItem;
 		$[51] = hasUsageData;
 		$[52] = isConnections;
@@ -97298,7 +97384,7 @@ var UsagePanel = (t0) => {
 	} else t23 = $[69];
 	let t24;
 	if ($[70] !== metaItems) {
-		t24 = metaItems.map(_temp2$48);
+		t24 = metaItems.map(_temp2$47);
 		$[70] = metaItems;
 		$[71] = t24;
 	} else t24 = $[71];
@@ -97400,10 +97486,10 @@ var UsagePanel = (t0) => {
 	} else t29 = $[105];
 	return t29;
 };
-function _temp$77(m) {
+function _temp$76(m) {
 	return m.value != null && m.value !== "";
 }
-function _temp2$48(m_0, i) {
+function _temp2$47(m_0, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: UsagePanel_module_default.metaSep }), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 		className: UsagePanel_module_default.metaItem,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -98537,7 +98623,7 @@ var evalEntry = (name, stats) => ({
 });
 /** What each sentinel did over a sample or an eval: what it checked and decided, how it was set up, and where to look. */ var SentinelStatsPanel = (props) => {
 	const $ = (0, import_compiler_runtime.c)(47);
-	const entries = props.kind === "eval" ? Object.entries(props.stats ?? {}).map(_temp$76) : Object.entries(props.stats ?? {}).map(_temp2$47);
+	const entries = props.kind === "eval" ? Object.entries(props.stats ?? {}).map(_temp$75) : Object.entries(props.stats ?? {}).map(_temp2$46);
 	let t0;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t0 = { defaultValue: null };
@@ -98724,7 +98810,7 @@ var Meta = (t0) => {
 	if ($[0] !== items) {
 		t1 = items.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SentinelStatsPanel_module_default.meta,
-			children: items.map(_temp4$26)
+			children: items.map(_temp4$25)
 		}) : null;
 		$[0] = items;
 		$[1] = t1;
@@ -99095,7 +99181,7 @@ var Configuration$1 = (t0) => {
 		t1 = "Checks at";
 		t2 = stages.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelStatsPanel_module_default.mono,
-			children: stages.map(_temp15$4).join(", ")
+			children: stages.map(_temp15$3).join(", ")
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelStatsPanel_module_default.sub,
 			children: "not reported"
@@ -99129,7 +99215,7 @@ var Configuration$1 = (t0) => {
 			wide: true,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 				className: SentinelStatsPanel_module_default.stack,
-				children: configured.rows.map(_temp16$3)
+				children: configured.rows.map(_temp16$2)
 			})
 		}) : entry.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
 			label: "Stack",
@@ -99345,11 +99431,11 @@ var notCheckedText = (unjudged) => {
 	return `${formatNumber(total)} (${reasons.map(([r, n]) => `${r} ${formatNumber(n)}`).join(", ")})`;
 };
 var plural = (count, noun) => `${formatNumber(count)} ${noun}${count === 1 ? "" : "s"}`;
-function _temp$76(t0) {
+function _temp$75(t0) {
 	const [n, s] = t0;
 	return evalEntry(n, s);
 }
-function _temp2$47(t0) {
+function _temp2$46(t0) {
 	const [n_0, s_0] = t0;
 	return sampleEntry(n_0, s_0);
 }
@@ -99359,7 +99445,7 @@ function _temp3$34(e_0) {
 		label: `${e_0.name} · ${where(e_0)}`
 	};
 }
-function _temp4$26(item, i) {
+function _temp4$25(item, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: SentinelStatsPanel_module_default.metaSep }) : null, /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 		className: SentinelStatsPanel_module_default.metaItem,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -99425,11 +99511,11 @@ function _temp14$4(t0) {
 		kActionWords[action_0] ?? action_0
 	] }, action_0);
 }
-function _temp15$4(t0) {
+function _temp15$3(t0) {
 	const [stage] = t0;
 	return stageName(stage);
 }
-function _temp16$3(row, i) {
+function _temp16$2(row, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelStatsPanel_module_default.guides,
@@ -99874,6 +99960,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	}
 	return required > 0 && matching === required;
 };
+var findChangeRenderer = (changes, isStore) => [...RenderableChangeTypes, ...isStore ? StoreSpecificRenderableTypes : []].find((changeType) => changeType.signature ? matchesChangeSignature(changes, changeType.signature) : changeType.match?.(changes) ?? false);
 /** Whether a store event's changes match a renderer marked default-visible
 *  (e.g. the human-baseline terminal session view). */ var storeEventHasDefaultVisiblePreview = (changes) => StoreSpecificRenderableTypes.some((changeType) => changeType.defaultVisible && changeType.signature && matchesChangeSignature(changes, changeType.signature));
 /**
@@ -99883,7 +99970,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	const { toolDefinitions } = t0;
 	let t1;
 	if ($[0] !== toolDefinitions) {
-		t1 = toolDefinitions.map(_temp$75);
+		t1 = toolDefinitions.map(_temp$74);
 		$[0] = toolDefinitions;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -99927,7 +100014,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	} else t3 = $[5];
 	return t3;
 };
-function _temp$75(toolDefinition, idx) {
+function _temp$74(toolDefinition, idx) {
 	const name = toolDefinition.name;
 	const toolArgs = toolDefinition.parameters?.properties ? Object.keys(toolDefinition.parameters.properties) : [];
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Tool, {
@@ -100082,6 +100169,55 @@ var createSpanEnd = (name, timestamp) => {
 		metadata: null
 	};
 };
+// ../../packages/inspect-components/src/transcript/transform/collapse.ts
+/**
+* Collapse policy for the transcript event tree: which nodes start collapsed
+* by default, and which nodes are collapsible at all (for bulk collapse).
+* Pure functions over EventNode trees.
+*/ var collapseFilters = [
+	(event) => event.type === "solver" && event.name === "system_message",
+	(event) => {
+		if (event.event === "step" || event.event === "span_begin") return event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "init" || event.name === "sample_init";
+		return false;
+	},
+	(event) => event.event === "tool" && !event.agent && !event.failed,
+	(event) => event.event === "subtask"
+];
+var isDiffOnlyStateChange = (event) => (event.event === "state" || event.event === "store") && findChangeRenderer(event.changes, event.event === "store") === void 0;
+/**
+* Compute the node IDs that start collapsed by default (system messages,
+* init spans, successful non-agent tool calls, subtasks, and state or store
+* changes that only have a JSON diff to show).
+*/ var computeDefaultCollapsedIds = (eventNodes) => {
+	const defaultCollapsedIds = {};
+	const findCollapsibleEvents = (nodes) => {
+		for (const node of nodes) {
+			const event = node.event;
+			if (isCollapsibleEvent(event) && collapseFilters.some((filter) => filter(event)) || isDiffOnlyStateChange(event)) defaultCollapsedIds[node.id] = true;
+			findCollapsibleEvents(node.children);
+		}
+	};
+	findCollapsibleEvents(eventNodes);
+	return defaultCollapsedIds;
+};
+var effectiveCollapsedIds = (defaults, recorded) => recorded ? {
+	...defaults,
+	...recorded
+} : defaults;
+/**
+* Collect every collapsible node ID in the tree (tree-collapsible and
+* content-collapsible), for bulk collapse-all.
+*/ var collectAllCollapsibleIds = (nodes) => {
+	const result = {};
+	const traverse = (nodeList) => {
+		for (const node of nodeList) {
+			if (kCollapsibleEventTypes.includes(node.event.event) || kContentCollapsibleEventTypes.includes(node.event.event)) result[node.id] = true;
+			if (node.children.length > 0) traverse(node.children);
+		}
+	};
+	traverse(nodes);
+	return result;
+};
 // ../../packages/inspect-components/src/transcript/transform/flatten.ts
 /**
 * Find the IDs of all ancestors of `eventId` in the EventNode tree.
@@ -100207,7 +100343,7 @@ var GoToTurnBar_module_default = {
 			} else if (prefillTurn !== void 0) setValue(String(prefillTurn));
 			openRef.current = true;
 			setOpen(true);
-			setFocusEpoch(_temp$74);
+			setFocusEpoch(_temp$73);
 		};
 		$[0] = t2;
 	} else t2 = $[0];
@@ -100393,7 +100529,7 @@ var GoToTurnBar_module_default = {
 	} else t14 = $[29];
 	return t14;
 });
-function _temp$74(epoch) {
+function _temp$73(epoch) {
 	return epoch + 1;
 }
 var TimelineSelector_module_default = {
@@ -100653,7 +100789,7 @@ var ToolCheckInset_module_default = {
 	} else t6 = $[14];
 	let t7;
 	if ($[15] !== scores) {
-		t7 = scores?.map(_temp$73);
+		t7 = scores?.map(_temp$72);
 		$[15] = scores;
 		$[16] = t7;
 	} else t7 = $[16];
@@ -100861,7 +100997,7 @@ var ToolCheckInset_module_default = {
 	label: ToolCheckInset_module_default.label,
 	mono: ToolCheckInset_module_default.mono
 };
-function _temp$73(score, i) {
+function _temp$72(score, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ToolCheckInset_module_default.scores,
 		children: score
@@ -101021,7 +101157,7 @@ var decisionIcon$1 = (decision) => {
 	const [collapsed, setCollapsed] = useCollapsedState(`${first.id}-approval-chain`, true);
 	const event = final.event;
 	const look = decisionLook(event.decision);
-	const escalated = chain.slice(0, -1).some(_temp$72);
+	const escalated = chain.slice(0, -1).some(_temp$71);
 	let t2;
 	if ($[2] !== chain.length || $[3] !== collapsed || $[4] !== setCollapsed) {
 		t2 = chain.length > 1 ? {
@@ -101038,7 +101174,7 @@ var decisionIcon$1 = (decision) => {
 	if ($[6] !== chain || $[7] !== collapsed) {
 		t3 = chain.length > 1 && !collapsed ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: ApprovalEventView_module_default.chain,
-			children: chain.map(_temp2$46)
+			children: chain.map(_temp2$45)
 		}) : null;
 		$[6] = chain;
 		$[7] = collapsed;
@@ -101087,10 +101223,10 @@ var decisionLook = (decision) => {
 		};
 	}
 };
-function _temp$72(n) {
+function _temp$71(n) {
 	return n.event.decision === "escalate";
 }
-function _temp2$46(node, index) {
+function _temp2$45(node, index) {
 	const step = decisionLook(node.event.decision);
 	const explanation = node.event.explanation?.trim();
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
@@ -101279,7 +101415,7 @@ var EventNavsPicker_module_default = {
 	let t3;
 	if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = clsx("nav-link", "active", "text-style-label", "text-size-small", EventNavsPicker_module_default.trigger);
-		t3 = () => setOpen(_temp$71);
+		t3 = () => setOpen(_temp$70);
 		$[3] = t2;
 		$[4] = t3;
 	} else {
@@ -101387,7 +101523,7 @@ var EventNavsPicker_module_default = {
 	} else t12 = $[28];
 	return t12;
 };
-function _temp$71(v) {
+function _temp$70(v) {
 	return !v;
 }
 // ../../packages/inspect-components/src/transcript/event/EventNavs.tsx
@@ -101480,7 +101616,7 @@ var SWITCH_TOLERANCE = 4;
 	} else t5 = $[10];
 	let t6;
 	if ($[11] !== navs) {
-		t6 = navs.map(_temp$70);
+		t6 = navs.map(_temp$69);
 		$[11] = navs;
 		$[12] = t6;
 	} else t6 = $[12];
@@ -101509,7 +101645,7 @@ var SWITCH_TOLERANCE = 4;
 	} else t8 = $[18];
 	return t8;
 };
-function _temp$70(nav_1) {
+function _temp$69(nav_1) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 		className: "nav-item",
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
@@ -101612,7 +101748,7 @@ var EventPanel_module_default = {
 		$[18] = t8;
 	} else t8 = $[18];
 	const filteredArrChildren = t8.filter(Boolean);
-	const defaultPill = filteredArrChildren.findIndex(_temp$69);
+	const defaultPill = filteredArrChildren.findIndex(_temp$68);
 	const defaultPillId = defaultPill !== -1 ? pillId(defaultPill) : pillId(0);
 	const showNavs = !(isCollapsible && collapsibleContent && collapsed) && filteredArrChildren.length > 1;
 	const [storedNav, setStoredNav] = useProperty(eventNodeId, "selectedNav", { defaultValue: defaultPillId });
@@ -101628,7 +101764,7 @@ var EventPanel_module_default = {
 	} else t9 = $[20];
 	let t10;
 	if ($[21] !== t9) {
-		t10 = t9.filter(Boolean).map(_temp2$45);
+		t10 = t9.filter(Boolean).map(_temp2$44);
 		$[21] = t9;
 		$[22] = t10;
 	} else t10 = $[22];
@@ -101773,7 +101909,7 @@ var EventPanel_module_default = {
 					}) : null,
 					url ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 						role: "presentation",
-						onClick: _temp4$25,
+						onClick: _temp4$24,
 						children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyButton, {
 							value: url,
 							icon: "link",
@@ -101972,16 +102108,16 @@ var EventPanel_module_default = {
 function hasDataDefault(node) {
 	return /*#__PURE__*/ (0, import_react.isValidElement)(node) && node.props !== null && typeof node.props === "object" && "data-default" in node.props;
 }
-function _temp$69(node) {
+function _temp$68(node) {
 	return hasDataDefault(node) && node.props["data-default"];
 }
-function _temp2$45(child_0, index_1) {
+function _temp2$44(child_0, index_1) {
 	return /*#__PURE__*/ (0, import_react.isValidElement)(child_0) ? child_0.props["data-name"] ?? `Tab ${index_1}` : `Tab ${index_1}`;
 }
 function _temp3$33(e) {
 	return e.stopPropagation();
 }
-function _temp4$25(e_0) {
+function _temp4$24(e_0) {
 	return e_0.stopPropagation();
 }
 function _temp5$11(e_1) {
@@ -102385,7 +102521,7 @@ var Snapshot = (t0) => {
 	if ($[7] !== details.additional_files || $[8] !== details.files) {
 		t4 = details.files && details.files.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: CheckpointEventView_module_default.files,
-			children: [details.files.map(_temp$68), details.additional_files ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			children: [details.files.map(_temp$67), details.additional_files ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: CheckpointEventView_module_default.fileOverflow,
 				children: [
 					"+",
@@ -102540,7 +102676,7 @@ var CheckpointEventView = (t0) => {
 	} else t19 = $[32];
 	return t19;
 };
-function _temp$68(file) {
+function _temp$67(file) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: CheckpointEventView_module_default.file,
 		children: file
@@ -103015,7 +103151,7 @@ var kMaxPreviewLength = 200;
 	const t12 = expanded ? details : void 0;
 	const t13 = "button";
 	const t14 = CommunicationEventView_module_default;
-	const t15 = parts.map(_temp$67);
+	const t15 = parts.map(_temp$66);
 	let t16;
 	if ($[17] !== expanded || $[18] !== t14.line || $[19] !== t15 || $[20] !== toggle) {
 		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
@@ -103126,7 +103262,7 @@ var firstLine = (text) => {
 	const line = text.slice(skipBlankPrefix(text)).split(/\r?\n/, 1)[0] ?? "";
 	return line.length > kMaxPreviewLength ? `${line.slice(0, kMaxPreviewLength)}…` : line;
 };
-function _temp$67(part, index) {
+function _temp$66(part, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: part.tone === "refused" ? CommunicationEventView_module_default.refused : part.tone === "secondary" ? "text-style-secondary" : void 0,
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ContentText, { text: part.text })
@@ -103735,7 +103871,7 @@ var RetryChip = (t0) => {
 	let t7;
 	let t8;
 	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
-		t7 = () => setOpen(_temp$66);
+		t7 = () => setOpen(_temp$65);
 		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 			name: "retry",
 			className: RetryChip_module_default.chipIcon
@@ -103862,7 +103998,7 @@ function formatAttemptDuration(event) {
 	const sec = attemptDurationSec(event);
 	return sec != null ? formatTime$1(sec) : null;
 }
-function _temp$66(v) {
+function _temp$65(v) {
 	return !v;
 }
 var StopReasonBadge_module_default = {
@@ -104105,7 +104241,7 @@ var ModelEventView = (t0) => {
 	const callTime = event.output.time;
 	let t4;
 	if ($[6] !== event.output.choices) {
-		t4 = event.output.choices.map(_temp$65);
+		t4 = event.output.choices.map(_temp$64);
 		$[6] = event.output.choices;
 		$[7] = t4;
 	} else t4 = $[7];
@@ -104148,7 +104284,7 @@ var ModelEventView = (t0) => {
 	bb0: {
 		let t9;
 		if ($[15] !== event.pending || $[16] !== isCancelled || $[17] !== outputMessages) {
-			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$44) : outputMessages;
+			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$43) : outputMessages;
 			$[15] = event.pending;
 			$[16] = isCancelled;
 			$[17] = outputMessages;
@@ -104564,7 +104700,7 @@ var ProviderIds = (t0) => {
 	} else t4 = $[5];
 	let t5;
 	if ($[6] !== requestIds) {
-		t5 = requestIds.map(_temp4$24);
+		t5 = requestIds.map(_temp4$23);
 		$[6] = requestIds;
 		$[7] = t5;
 	} else t5 = $[7];
@@ -104855,16 +104991,16 @@ var withoutToolCallsIn = (message, toolEventIds) => {
 		tool_calls: toolCalls
 	};
 };
-function _temp$65(choice) {
+function _temp$64(choice) {
 	return choice.message;
 }
-function _temp2$44(m) {
+function _temp2$43(m) {
 	return !isLivePlaceholderMessage(m);
 }
 function _temp3$32(m_2) {
 	return m_2.role === "tool";
 }
-function _temp4$24(requestId, index) {
+function _temp4$23(requestId, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIdRow, {
 		label: requestId.header,
 		id: requestId.id,
@@ -105036,7 +105172,7 @@ var SampleInitEventView = (t0) => {
 			const t3 = `event-${eventNode.id}`;
 			let t4;
 			if ($[8] !== event.sample.files) {
-				t4 = Object.keys(event.sample.files).map(_temp$64);
+				t4 = Object.keys(event.sample.files).map(_temp$63);
 				$[8] = event.sample.files;
 				$[9] = t4;
 			} else t4 = $[9];
@@ -105100,7 +105236,7 @@ var SampleInitEventView = (t0) => {
 	} else t4 = $[21];
 	let t5;
 	if ($[22] !== event.sample.choices) {
-		t5 = event.sample.choices ? event.sample.choices.map(_temp2$43) : "";
+		t5 = event.sample.choices ? event.sample.choices.map(_temp2$42) : "";
 		$[22] = event.sample.choices;
 		$[23] = t5;
 	} else t5 = $[23];
@@ -105175,13 +105311,13 @@ var SampleInitEventView = (t0) => {
 	} else t11 = $[42];
 	return t11;
 };
-function _temp$64(file) {
+function _temp$63(file) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("pre", {
 		className: SampleInitEventView_module_default.noMargin,
 		children: file
 	}, `sample-init-file-${file}`);
 }
-function _temp2$43(choice, index) {
+function _temp2$42(choice, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		String.fromCharCode(65 + index),
 		") ",
@@ -105198,8 +105334,8 @@ function _temp3$31(target) {
 var SampleLimitEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(12);
 	const { eventNode, className } = t0;
-	const resolve_title = _temp$63;
-	const resolve_icon = _temp2$42;
+	const resolve_title = _temp$62;
+	const resolve_icon = _temp2$41;
 	const baseTitle = resolve_title(eventNode.event.type);
 	let t1;
 	if ($[0] !== baseTitle || $[1] !== eventNode.event.timestamp) {
@@ -105243,7 +105379,7 @@ var SampleLimitEventView = (t0) => {
 	} else t5 = $[11];
 	return t5;
 };
-function _temp$63(type) {
+function _temp$62(type) {
 	switch (type) {
 		case "custom": return "Custom Limit Exceeded";
 		case "time": return "Time Limit Exceeded";
@@ -105255,7 +105391,7 @@ function _temp$63(type) {
 		case "cost": return "Cost Limit Exceeded";
 	}
 }
-function _temp2$42(type_0) {
+function _temp2$41(type_0) {
 	switch (type_0) {
 		case "custom": return "limitCustom";
 		case "time": return "limitTime";
@@ -106728,13 +106864,13 @@ var CheckResult = (t0) => {
 	if ($[0] !== facts) {
 		t3 = Symbol.for("react.early_return_sentinel");
 		bb0: {
-			const shown = facts.filter(_temp$62);
+			const shown = facts.filter(_temp$61);
 			if (shown.length === 0) {
 				t3 = null;
 				break bb0;
 			}
 			t1 = SentinelEventView_module_default.facts;
-			t2 = shown.map(_temp2$41);
+			t2 = shown.map(_temp2$40);
 		}
 		$[0] = facts;
 		$[1] = t1;
@@ -107267,10 +107403,10 @@ var decisionClass = (decision) => {
 		case "proceed": return SentinelEventView_module_default.proceed;
 	}
 };
-function _temp$62(fact) {
+function _temp$61(fact) {
 	return fact !== null;
 }
-function _temp2$41(t0) {
+function _temp2$40(t0) {
 	const { label, value } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: clsx(checkClasses.label, SentinelEventView_module_default.factLabel),
@@ -107311,7 +107447,7 @@ function _temp3$30(t0) {
 	const text = t2;
 	let t3;
 	if ($[4] !== childNodes) {
-		t3 = childNodes.map(_temp$61);
+		t3 = childNodes.map(_temp$60);
 		$[4] = childNodes;
 		$[5] = t3;
 	} else t3 = $[5];
@@ -107377,7 +107513,7 @@ var summarize = (children) => {
 	if (children.length === 1) return "1 event";
 	else return `${children.length} events`;
 };
-function _temp$61(child) {
+function _temp$60(child) {
 	return child.id;
 }
 // ../../packages/inspect-components/src/transcript/state/StateDiffView.tsx
@@ -107433,7 +107569,7 @@ var DiffChildren = (t0) => {
 	} else t2 = $[1];
 	let t3;
 	if ($[2] !== entry.children) {
-		t3 = entry.children.map(_temp$60);
+		t3 = entry.children.map(_temp$59);
 		$[2] = entry.children;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -107577,7 +107713,7 @@ var DiffValue = (t0) => {
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$60(child) {
+function _temp$59(child) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(DiffRow, { child }, child.id);
 }
 var StateEventView_module_default = {
@@ -107667,24 +107803,9 @@ var StateEventView_module_default = {
 	} else t10 = $[21];
 	return t10;
 };
-/**
-* Renders the value of a change based on its type.
-*/ var generatePreview = (changes, isStore, eventNodeId) => {
-	const results = [];
-	for (const changeType of [...RenderableChangeTypes, ...isStore ? StoreSpecificRenderableTypes : []]) if (changeType.signature) {
-		if (matchesChangeSignature(changes, changeType.signature)) {
-			const el = changeType.render(changes, eventNodeId);
-			results.push(el);
-			break;
-		}
-	} else if (changeType.match) {
-		if (changeType.match(changes)) {
-			const el = changeType.render(changes, eventNodeId);
-			results.push(el);
-			break;
-		}
-	}
-	return results.length > 0 ? results : void 0;
+var generatePreview = (changes, isStore, eventNodeId) => {
+	const changeType = findChangeRenderer(changes, isStore);
+	return changeType ? [changeType.render(changes, eventNodeId)] : void 0;
 };
 /**
 * Renders the value of a change based on its type.
@@ -107809,7 +107930,7 @@ var SubtaskEventView = (t0) => {
 	} else t4 = $[17];
 	let t5;
 	if ($[18] !== childNodes) {
-		t5 = childNodes.map(_temp$59);
+		t5 = childNodes.map(_temp$58);
 		$[18] = childNodes;
 		$[19] = t5;
 	} else t5 = $[19];
@@ -107922,7 +108043,7 @@ var Rendered = (t0) => {
 	if (Array.isArray(values)) {
 		let t1;
 		if ($[0] !== values) {
-			t1 = values.map(_temp2$40);
+			t1 = values.map(_temp2$39);
 			$[0] = values;
 			$[1] = t1;
 		} else t1 = $[1];
@@ -107958,10 +108079,10 @@ var None = () => {
 	} else t0 = $[0];
 	return t0;
 };
-function _temp$59(child) {
+function _temp$58(child) {
 	return child.id;
 }
-function _temp2$40(val, index) {
+function _temp2$39(val, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Rendered, { values: val }, index);
 }
 var SwarmEventView_module_default = {
@@ -110020,7 +110141,7 @@ var ToolEventView = (t0) => {
 	const notRun = t1;
 	let t2;
 	if ($[13] !== childNodes) {
-		const lastModel = childNodes.findLast(_temp$58);
+		const lastModel = childNodes.findLast(_temp$57);
 		t2 = lastModel ? eventNodeOf(lastModel, "model") : void 0;
 		$[13] = childNodes;
 		$[14] = t2;
@@ -110162,7 +110283,7 @@ var ToolEventView = (t0) => {
 	} else t15 = $[56];
 	let t16;
 	if ($[57] !== childNodes) {
-		t16 = childNodes.map(_temp2$39);
+		t16 = childNodes.map(_temp2$38);
 		$[57] = childNodes;
 		$[58] = t16;
 	} else t16 = $[58];
@@ -110247,10 +110368,10 @@ var ToolEventView = (t0) => {
 	} else t21 = $[81];
 	return t21;
 };
-function _temp$58(e) {
+function _temp$57(e) {
 	return e.event.event === "model";
 }
-function _temp2$39(child) {
+function _temp2$38(child) {
 	return child.id;
 }
 function _temp3$29(m) {
@@ -110410,49 +110531,6 @@ function toolIdsAtLevel(eventNodes, idOf) {
 	}
 	return result ?? events;
 }
-// ../../packages/inspect-components/src/transcript/transform/collapse.ts
-/**
-* Collapse policy for the transcript event tree: which nodes start collapsed
-* by default, and which nodes are collapsible at all (for bulk collapse).
-* Pure functions over EventNode trees; no React.
-*/ var collapseFilters = [
-	(event) => event.type === "solver" && event.name === "system_message",
-	(event) => {
-		if (event.event === "step" || event.event === "span_begin") return event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "init" || event.name === "sample_init";
-		return false;
-	},
-	(event) => event.event === "tool" && !event.agent && !event.failed,
-	(event) => event.event === "subtask"
-];
-/**
-* Compute the node IDs that start collapsed by default (system messages,
-* init spans, successful non-agent tool calls, subtasks).
-*/ var computeDefaultCollapsedIds = (eventNodes) => {
-	const defaultCollapsedIds = {};
-	const findCollapsibleEvents = (nodes) => {
-		for (const node of nodes) {
-			const event = node.event;
-			if (isCollapsibleEvent(event) && collapseFilters.some((filter) => filter(event))) defaultCollapsedIds[node.id] = true;
-			findCollapsibleEvents(node.children);
-		}
-	};
-	findCollapsibleEvents(eventNodes);
-	return defaultCollapsedIds;
-};
-/**
-* Collect every collapsible node ID in the tree (tree-collapsible and
-* content-collapsible), for bulk collapse-all.
-*/ var collectAllCollapsibleIds = (nodes) => {
-	const result = {};
-	const traverse = (nodeList) => {
-		for (const node of nodeList) {
-			if (kCollapsibleEventTypes.includes(node.event.event) || kContentCollapsibleEventTypes.includes(node.event.event)) result[node.id] = true;
-			if (node.children.length > 0) traverse(node.children);
-		}
-	};
-	traverse(nodes);
-	return result;
-};
 // ../../packages/inspect-components/src/transcript/transform/transform.ts
 var transformTree = (roots) => {
 	const treeNodeTransformers = transformers();
@@ -112274,7 +112352,7 @@ var RenderedEventNode = /*#__PURE__*/ (0, import_react.memo)(RenderedEventNodeIn
 					"aria-label": `Select agent (current: ${crumb.label})`,
 					"aria-haspopup": "listbox",
 					"aria-expanded": laneMenuOpen,
-					onClick: () => setLaneMenuOpen(_temp$57),
+					onClick: () => setLaneMenuOpen(_temp$56),
 					children: [crumb.label, /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 						name: "chevronDown",
 						className: TimelineSelector_module_default.chevron
@@ -112531,7 +112609,7 @@ var RenderedEventNode = /*#__PURE__*/ (0, import_react.memo)(RenderedEventNodeIn
 	} else t32 = $[91];
 	return t32;
 };
-function _temp$57(open) {
+function _temp$56(open) {
 	return !open;
 }
 // ../../packages/inspect-components/src/transcript/resolveMessageToEvent.ts
@@ -113538,7 +113616,7 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 			$[94] = goToLane;
 			$[95] = t27;
 		} else t27 = $[95];
-		t26 = lanes.filter(_temp$56).map(t27);
+		t26 = lanes.filter(_temp$55).map(t27);
 		$[91] = goToLane;
 		$[92] = lanes;
 		$[93] = t26;
@@ -113670,7 +113748,7 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 	} else t38 = $[136];
 	return t38;
 }
-function _temp$56(lane_1) {
+function _temp$55(lane_1) {
 	return lane_1.firstAnchorId;
 }
 // ../../packages/inspect-components/src/transcript/timeline/swimlaneLayout.ts
@@ -114790,7 +114868,7 @@ function useTranscriptTimeline(options) {
 		t8 = () => {
 			const top = viewStack.at(-1);
 			if (!top) return;
-			setViewStack(_temp$55);
+			setViewStack(_temp$54);
 			timelineProps?.onSelect(top.priorSelected);
 		};
 		$[18] = timelineProps;
@@ -114801,7 +114879,7 @@ function useTranscriptTimeline(options) {
 	const state = useTimeline(timeline, timelineOptions, timelineProps);
 	let t9;
 	if ($[21] !== state.rows) {
-		t9 = state.rows.filter(_temp2$38);
+		t9 = state.rows.filter(_temp2$37);
 		$[21] = state.rows;
 		$[22] = t9;
 	} else t9 = $[22];
@@ -114973,7 +115051,7 @@ function useTranscriptTimeline(options) {
 	const hasTimeline = t17;
 	let t18;
 	if ($[59] !== visibleRows) {
-		t18 = visibleRows.some(_temp4$23);
+		t18 = visibleRows.some(_temp4$22);
 		$[59] = visibleRows;
 		$[60] = t18;
 	} else t18 = $[60];
@@ -115137,7 +115215,7 @@ function useTranscriptTimeline(options) {
 	} else t28 = $[108];
 	return t28;
 }
-function _temp4$23(row_3) {
+function _temp4$22(row_3) {
 	if (row_3.depth < 1) return false;
 	const rowSpan = row_3.spans[0];
 	if (!rowSpan) return false;
@@ -115147,10 +115225,10 @@ function _temp4$23(row_3) {
 function _temp3$28(item_0) {
 	return item_0.type === "span" || item_0.event.event === "span_begin";
 }
-function _temp2$38(row) {
+function _temp2$37(row) {
 	return row.depth === 0 || rowHasEvents(row);
 }
-function _temp$55(s_0) {
+function _temp$54(s_0) {
 	return s_0.slice(0, -1);
 }
 var kBranchKeyPattern$1 = /\/branch-([^/]*)-(\d+)$/;
@@ -115247,7 +115325,7 @@ var AgentCardView = (t0) => {
 		$[2] = t1;
 	} else t1 = $[2];
 	const handleClick = t1;
-	const stopPropagation = _temp$54;
+	const stopPropagation = _temp$53;
 	let t2;
 	if ($[3] !== span) {
 		t2 = getSpanToolResult(span);
@@ -115465,7 +115543,7 @@ var AgentCardView = (t0) => {
 	} else t23 = $[55];
 	return t23;
 };
-function _temp$54(e) {
+function _temp$53(e) {
 	e.stopPropagation();
 }
 var TimelineMinimap_module_default = {
@@ -115956,7 +116034,7 @@ var TimelineSelector = (t0) => {
 	if (!active) return null;
 	let t2;
 	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-		t2 = () => setIsOpen(_temp$53);
+		t2 = () => setIsOpen(_temp$52);
 		$[2] = t2;
 	} else t2 = $[2];
 	let t3;
@@ -116040,7 +116118,7 @@ var TimelineSelector = (t0) => {
 	} else t8 = $[22];
 	return t8;
 };
-function _temp$53(prev) {
+function _temp$52(prev) {
 	return !prev;
 }
 var TimelineSwimLanes_module_default = {
@@ -116165,7 +116243,7 @@ var TimelineSwimLanes = (t0) => {
 	let keys_0;
 	if ($[6] !== layouts || $[7] !== parentKeys) {
 		keys_0 = new Set(parentKeys);
-		for (const layout_0 of layouts) if (layout_0.markers.some(_temp$52)) keys_0.add(layout_0.key);
+		for (const layout_0 of layouts) if (layout_0.markers.some(_temp$51)) keys_0.add(layout_0.key);
 		$[6] = layouts;
 		$[7] = parentKeys;
 		$[8] = keys_0;
@@ -116215,7 +116293,7 @@ var TimelineSwimLanes = (t0) => {
 		t5 = (rowKey_0) => {
 			const current = isRowCollapsed(rowKey_0);
 			if (current && !header?.timelineConfig?.showBranches) {
-				if (layouts.find((l_0) => l_0.key === rowKey_0)?.markers.some(_temp2$37)) header?.timelineConfig?.setShowBranches(true);
+				if (layouts.find((l_0) => l_0.key === rowKey_0)?.markers.some(_temp2$36)) header?.timelineConfig?.setShowBranches(true);
 			}
 			setRowCollapsedById(rowKey_0, !current);
 		};
@@ -116932,7 +117010,7 @@ var HeaderRow = (t0) => {
 			ref: setOptionsButtonEl,
 			type: "button",
 			className: TimelineSwimLanes_module_default.optionsButton,
-			onClick: () => setOptionsOpen(_temp4$22),
+			onClick: () => setOptionsOpen(_temp4$21),
 			title: "Timeline options",
 			"aria-label": "Timeline options",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "threeDots" })
@@ -117426,16 +117504,16 @@ var MarkerGlyph = (t0) => {
 	} else t6 = $[24];
 	return t6;
 };
-function _temp$52(m) {
+function _temp$51(m) {
 	return m.kind === "branch";
 }
-function _temp2$37(m_0) {
+function _temp2$36(m_0) {
 	return m_0.kind === "branch";
 }
 function _temp3$27(l_1) {
 	return l_1.key;
 }
-function _temp4$22(prev) {
+function _temp4$21(prev) {
 	return !prev;
 }
 // ../../packages/inspect-components/src/transcript/hooks/useFocusLaneScope.ts
@@ -117602,7 +117680,7 @@ function _temp4$22(prev) {
 	if ($[12] !== selected) {
 		t6 = {
 			selected,
-			onSelect: _temp$51
+			onSelect: _temp$50
 		};
 		$[12] = selected;
 		$[13] = t6;
@@ -117611,7 +117689,7 @@ function _temp4$22(prev) {
 	if ($[14] !== activeIndex) {
 		t7 = {
 			activeIndex,
-			onActiveChange: _temp2$36
+			onActiveChange: _temp2$35
 		};
 		$[14] = activeIndex;
 		$[15] = t7;
@@ -117669,8 +117747,8 @@ function _temp4$22(prev) {
 	} else t12 = $[35];
 	return t12;
 }
-function _temp2$36() {}
-function _temp$51() {}
+function _temp2$35() {}
+function _temp$50() {}
 // ../../packages/inspect-components/src/transcript/hooks/useListPositionManager.ts
 /** Strip `/branch-…` segments so all selections within a branch tree share
 *  one list id (in-place VirtualList update, scroll preserved). */ function listIdRoot(selected) {
@@ -118237,7 +118315,7 @@ function _temp$51() {}
 	const sidebarsRef = useLatestRef(sidebars);
 	let t0;
 	if ($[0] !== sidebars) {
-		t0 = sidebars.map(_temp$50).join("|");
+		t0 = sidebars.map(_temp$49).join("|");
 		$[0] = sidebars;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -118319,7 +118397,7 @@ function _temp$51() {}
 	} else t4 = $[13];
 	(0, import_react.useEffect)(t3, t4);
 }
-function _temp$50(s) {
+function _temp$49(s) {
 	return String(s.remountKey);
 }
 // ../../packages/inspect-components/src/transcript/hooks/useSwimlaneHeader.ts
@@ -118403,7 +118481,7 @@ function _temp$50(s) {
 	const timelinesForBranchDetection = useTimelinesArray(eventsForTimeline, serverTimelines);
 	let t2;
 	if ($[5] !== timelinesForBranchDetection) {
-		t2 = timelinesForBranchDetection.some(_temp$49);
+		t2 = timelinesForBranchDetection.some(_temp$48);
 		$[5] = timelinesForBranchDetection;
 		$[6] = t2;
 	} else t2 = $[6];
@@ -118532,7 +118610,7 @@ function _temp$50(s) {
 	} else t11 = $[35];
 	return t11;
 }
-function _temp$49(tl) {
+function _temp$48(tl) {
 	return spanHasBranches(tl.root);
 }
 // ../../packages/inspect-components/src/transcript/hooks/useTranscriptCollapse.ts
@@ -118540,22 +118618,23 @@ function _temp$49(tl) {
 * View-model hook for transcript collapse state.
 *
 * Bridges the app store's collapse callbacks (TranscriptCollapseState) to the
-* event list: bulk collapse/expand, lazy default seeding on the first
-* individual toggle, and batched expansion for deep links.
+* event list: bulk collapse/expand and batched expansion for deep links. The
+* store holds only the user's choices; defaults are applied on read
+* (`effectiveCollapsedIds`), so a node that joins the tree later still gets
+* its default.
 */ function useTranscriptCollapse(options) {
-	const $ = (0, import_compiler_runtime.c)(18);
-	const { eventNodes, defaultCollapsedIds, collapseState, bulkCollapse, eventCount } = options;
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { eventNodes, collapseState, bulkCollapse, eventCount } = options;
 	const onSetTranscriptCollapsed = collapseState?.onSetTranscriptCollapsed;
 	let t0;
 	let t1;
 	if ($[0] !== bulkCollapse || $[1] !== eventCount || $[2] !== eventNodes || $[3] !== onSetTranscriptCollapsed) {
 		t0 = () => {
 			if (eventCount <= 0 || !bulkCollapse || !onSetTranscriptCollapsed) return;
-			if (bulkCollapse === "expand") onSetTranscriptCollapsed({});
-			else {
-				const allCollapsibleIds = collectAllCollapsibleIds(eventNodes);
-				onSetTranscriptCollapsed(allCollapsibleIds);
-			}
+			const collapsed = bulkCollapse === "collapse";
+			const ids = {};
+			for (const id of Object.keys(collectAllCollapsibleIds(eventNodes))) ids[id] = collapsed;
+			onSetTranscriptCollapsed(ids);
 		};
 		t1 = [
 			eventNodes,
@@ -118575,48 +118654,39 @@ function _temp$49(tl) {
 	}
 	(0, import_react.useEffect)(t0, t1);
 	const onCollapseTranscriptRaw = collapseState?.onCollapseTranscript;
-	const transcriptCollapsed = collapseState?.transcript;
 	let t2;
-	if ($[6] !== defaultCollapsedIds || $[7] !== onCollapseTranscriptRaw || $[8] !== onSetTranscriptCollapsed || $[9] !== transcriptCollapsed) {
-		t2 = (nodeId, collapsed) => {
-			if (!onCollapseTranscriptRaw || !onSetTranscriptCollapsed) return;
-			if (!transcriptCollapsed) onSetTranscriptCollapsed({
-				...defaultCollapsedIds,
-				[nodeId]: collapsed
-			});
-			else onCollapseTranscriptRaw(nodeId, collapsed);
+	if ($[6] !== onCollapseTranscriptRaw) {
+		t2 = (nodeId, collapsed_0) => {
+			onCollapseTranscriptRaw?.(nodeId, collapsed_0);
 		};
-		$[6] = defaultCollapsedIds;
-		$[7] = onCollapseTranscriptRaw;
-		$[8] = onSetTranscriptCollapsed;
-		$[9] = transcriptCollapsed;
-		$[10] = t2;
-	} else t2 = $[10];
+		$[6] = onCollapseTranscriptRaw;
+		$[7] = t2;
+	} else t2 = $[7];
 	const onCollapseTranscript = t2;
+	const transcriptCollapsed = collapseState?.transcript;
 	let t3;
-	if ($[11] !== defaultCollapsedIds || $[12] !== onSetTranscriptCollapsed || $[13] !== transcriptCollapsed) {
+	if ($[8] !== onSetTranscriptCollapsed || $[9] !== transcriptCollapsed) {
 		t3 = (nodeIds) => {
 			if (!onSetTranscriptCollapsed) return;
-			const next = { ...transcriptCollapsed ?? defaultCollapsedIds };
-			for (const id of nodeIds) next[id] = false;
+			const next = { ...transcriptCollapsed };
+			for (const id_0 of nodeIds) next[id_0] = false;
 			onSetTranscriptCollapsed(next);
 		};
-		$[11] = defaultCollapsedIds;
-		$[12] = onSetTranscriptCollapsed;
-		$[13] = transcriptCollapsed;
-		$[14] = t3;
-	} else t3 = $[14];
+		$[8] = onSetTranscriptCollapsed;
+		$[9] = transcriptCollapsed;
+		$[10] = t3;
+	} else t3 = $[10];
 	const t4 = onSetTranscriptCollapsed ? t3 : void 0;
 	let t5;
-	if ($[15] !== onCollapseTranscript || $[16] !== t4) {
+	if ($[11] !== onCollapseTranscript || $[12] !== t4) {
 		t5 = {
 			onCollapseTranscript,
 			onExpandNodes: t4
 		};
-		$[15] = onCollapseTranscript;
-		$[16] = t4;
-		$[17] = t5;
-	} else t5 = $[17];
+		$[11] = onCollapseTranscript;
+		$[12] = t4;
+		$[13] = t5;
+	} else t5 = $[13];
 	return t5;
 }
 var OutlineRow_module_default = {
@@ -119073,14 +119143,14 @@ function useOutlineScrollSync(options) {
 	const onOutlineSelect = t1;
 	let t2;
 	if ($[5] !== allNodesList) {
-		t2 = allNodesList.map(_temp$48);
+		t2 = allNodesList.map(_temp$47);
 		$[5] = allNodesList;
 		$[6] = t2;
 	} else t2 = $[6];
 	const elementIds = t2;
 	let t3;
 	if ($[7] !== outlineNodeList) {
-		t3 = new Set(outlineNodeList.map(_temp2$35));
+		t3 = new Set(outlineNodeList.map(_temp2$34));
 		$[7] = outlineNodeList;
 		$[8] = t3;
 	} else t3 = $[8];
@@ -119114,10 +119184,10 @@ function useOutlineScrollSync(options) {
 	} else t6 = $[16];
 	return t6;
 }
-function _temp2$35(node_0) {
+function _temp2$34(node_0) {
 	return node_0.id;
 }
-function _temp$48(node) {
+function _temp$47(node) {
 	return node.id;
 }
 // ../../packages/inspect-components/src/transcript/outline/useOutlineNodes.ts
@@ -119742,7 +119812,7 @@ var SETTLE_LIMIT = 90;
 				if (index_0 === void 0) continue;
 				counts.set(index_0, (counts.get(index_0) ?? 0) + 1);
 			}
-			return [...counts].map(_temp$47).sort(_temp2$34);
+			return [...counts].map(_temp$46).sort(_temp2$33);
 		});
 		$[5] = events;
 		$[6] = recordsExecutionIds;
@@ -119863,10 +119933,10 @@ var SETTLE_LIMIT = 90;
 	}
 	(0, import_react.useEffect)(t8, t9);
 }
-function _temp2$34(a, b) {
+function _temp2$33(a, b) {
 	return a.item - b.item;
 }
-function _temp$47(t0) {
+function _temp$46(t0) {
 	const [item, count] = t0;
 	return {
 		item,
@@ -119941,7 +120011,7 @@ var retryEachFrame = (retry) => {
 	});
 };
 var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function TranscriptViewNodes(t0, ref) {
-	const $ = (0, import_compiler_runtime.c)(212);
+	const $ = (0, import_compiler_runtime.c)(211);
 	const { id, eventNodes, defaultCollapsedIds, running, backfilling, scrollToTopOnFinish, scrollRef, initialEventId, initialMessageId, followRequested, offsetTop: t1, className, renderAgentCard, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, collapsedTranscript, onCollapseTranscript, onExpandNodes, eventNodeContext, onProgrammaticScroll, onHeadroomSetHidden, onPrevAgent, onNextAgent, onNavigatedToEvent, keyboardNavDisabled, selection } = t0;
 	const offsetTop = t1 === void 0 ? 10 : t1;
 	const listHandle = (0, import_react.useRef)(null);
@@ -119961,122 +120031,128 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 	const [transcriptFollow, setTranscriptFollow] = useProperty(id, "follow", t3);
 	let t4;
 	if ($[4] !== collapsedTranscript || $[5] !== defaultCollapsedIds) {
-		t4 = (nodeId) => (collapsedTranscript || defaultCollapsedIds)[nodeId] === true;
+		t4 = effectiveCollapsedIds(defaultCollapsedIds, collapsedTranscript);
 		$[4] = collapsedTranscript;
 		$[5] = defaultCollapsedIds;
 		$[6] = t4;
 	} else t4 = $[6];
-	const getCollapsed = t4;
+	const collapsedIds = t4;
 	let t5;
-	if ($[7] !== eventNodeContext?.recordsExecutionIds || $[8] !== eventNodes) {
-		t5 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
-		$[7] = eventNodeContext?.recordsExecutionIds;
-		$[8] = eventNodes;
-		$[9] = t5;
-	} else t5 = $[9];
-	const recordsExecutions = t5;
+	if ($[7] !== collapsedIds) {
+		t5 = (nodeId) => collapsedIds[nodeId] === true;
+		$[7] = collapsedIds;
+		$[8] = t5;
+	} else t5 = $[8];
+	const getCollapsed = t5;
 	let t6;
-	if ($[10] !== eventNodes || $[11] !== recordsExecutions) {
-		t6 = pairToolApprovals(eventNodes, recordsExecutions);
+	if ($[9] !== eventNodeContext?.recordsExecutionIds || $[10] !== eventNodes) {
+		t6 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
+		$[9] = eventNodeContext?.recordsExecutionIds;
 		$[10] = eventNodes;
-		$[11] = recordsExecutions;
-		$[12] = t6;
-	} else t6 = $[12];
-	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t6;
+		$[11] = t6;
+	} else t6 = $[11];
+	const recordsExecutions = t6;
 	let t7;
-	if ($[13] !== eventNodes || $[14] !== recordsExecutions) {
-		t7 = pairToolSentinels(eventNodes, recordsExecutions);
-		$[13] = eventNodes;
-		$[14] = recordsExecutions;
-		$[15] = t7;
-	} else t7 = $[15];
-	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t7;
+	if ($[12] !== eventNodes || $[13] !== recordsExecutions) {
+		t7 = pairToolApprovals(eventNodes, recordsExecutions);
+		$[12] = eventNodes;
+		$[13] = recordsExecutions;
+		$[14] = t7;
+	} else t7 = $[14];
+	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t7;
 	let t8;
-	if ($[16] !== approvalScrollRedirects || $[17] !== sentinelScrollRedirects) {
-		t8 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
-		$[16] = approvalScrollRedirects;
-		$[17] = sentinelScrollRedirects;
-		$[18] = t8;
-	} else t8 = $[18];
-	const redirectEventId = t8;
+	if ($[15] !== eventNodes || $[16] !== recordsExecutions) {
+		t8 = pairToolSentinels(eventNodes, recordsExecutions);
+		$[15] = eventNodes;
+		$[16] = recordsExecutions;
+		$[17] = t8;
+	} else t8 = $[17];
+	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t8;
 	let t9;
-	if ($[19] !== initialEventId || $[20] !== redirectEventId) {
-		t9 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
-		$[19] = initialEventId;
-		$[20] = redirectEventId;
-		$[21] = t9;
-	} else t9 = $[21];
-	const scrollEventId = t9;
+	if ($[18] !== approvalScrollRedirects || $[19] !== sentinelScrollRedirects) {
+		t9 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
+		$[18] = approvalScrollRedirects;
+		$[19] = sentinelScrollRedirects;
+		$[20] = t9;
+	} else t9 = $[20];
+	const redirectEventId = t9;
 	let t10;
-	if ($[22] !== collapsedTranscript || $[23] !== defaultCollapsedIds || $[24] !== eventNodes || $[25] !== hiddenApprovalIds || $[26] !== hiddenSentinelIds) {
-		const all = flatTree(eventNodes, collapsedTranscript || defaultCollapsedIds);
-		t10 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
-		$[22] = collapsedTranscript;
-		$[23] = defaultCollapsedIds;
-		$[24] = eventNodes;
-		$[25] = hiddenApprovalIds;
-		$[26] = hiddenSentinelIds;
-		$[27] = t10;
-	} else t10 = $[27];
-	const flattenedNodes = t10;
+	if ($[21] !== initialEventId || $[22] !== redirectEventId) {
+		t10 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
+		$[21] = initialEventId;
+		$[22] = redirectEventId;
+		$[23] = t10;
+	} else t10 = $[23];
+	const scrollEventId = t10;
 	let t11;
-	if ($[28] !== eventNodeContext || $[29] !== recordsExecutions || $[30] !== standaloneSentinels || $[31] !== toolApprovals || $[32] !== toolSentinels) {
-		t11 = {
+	if ($[24] !== collapsedIds || $[25] !== eventNodes || $[26] !== hiddenApprovalIds || $[27] !== hiddenSentinelIds) {
+		const all = flatTree(eventNodes, collapsedIds);
+		t11 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
+		$[24] = collapsedIds;
+		$[25] = eventNodes;
+		$[26] = hiddenApprovalIds;
+		$[27] = hiddenSentinelIds;
+		$[28] = t11;
+	} else t11 = $[28];
+	const flattenedNodes = t11;
+	let t12;
+	if ($[29] !== eventNodeContext || $[30] !== recordsExecutions || $[31] !== standaloneSentinels || $[32] !== toolApprovals || $[33] !== toolSentinels) {
+		t12 = {
 			...eventNodeContext,
 			recordsExecutionIds: recordsExecutions,
 			toolApprovals,
 			toolSentinels,
 			standaloneSentinels
 		};
-		$[28] = eventNodeContext;
-		$[29] = recordsExecutions;
-		$[30] = standaloneSentinels;
-		$[31] = toolApprovals;
-		$[32] = toolSentinels;
-		$[33] = t11;
-	} else t11 = $[33];
-	const mergedEventNodeContext = t11;
-	let t12;
-	if ($[34] !== flattenedNodes) {
-		t12 = () => flattenedNodes.filter(_temp$46).map(_temp2$33);
-		$[34] = flattenedNodes;
-		$[35] = t12;
-	} else t12 = $[35];
-	const rowSelection = useListRowSelection(selection, t12);
+		$[29] = eventNodeContext;
+		$[30] = recordsExecutions;
+		$[31] = standaloneSentinels;
+		$[32] = toolApprovals;
+		$[33] = toolSentinels;
+		$[34] = t12;
+	} else t12 = $[34];
+	const mergedEventNodeContext = t12;
 	let t13;
-	if ($[36] !== defaultCollapsedIds || $[37] !== eventNodes || $[38] !== flattenedNodes) {
-		t13 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
-		$[36] = defaultCollapsedIds;
-		$[37] = eventNodes;
-		$[38] = flattenedNodes;
-		$[39] = t13;
-	} else t13 = $[39];
-	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t13;
-	const flattenedNodesRef = useLatestRef(flattenedNodes);
+	if ($[35] !== flattenedNodes) {
+		t13 = () => flattenedNodes.filter(_temp$45).map(_temp2$32);
+		$[35] = flattenedNodes;
+		$[36] = t13;
+	} else t13 = $[36];
+	const rowSelection = useListRowSelection(selection, t13);
 	let t14;
-	if ($[40] !== computedTurnMap || $[41] !== turnAnchorIds) {
-		t14 = {
+	if ($[37] !== defaultCollapsedIds || $[38] !== eventNodes || $[39] !== flattenedNodes) {
+		t14 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
+		$[37] = defaultCollapsedIds;
+		$[38] = eventNodes;
+		$[39] = flattenedNodes;
+		$[40] = t14;
+	} else t14 = $[40];
+	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t14;
+	const flattenedNodesRef = useLatestRef(flattenedNodes);
+	let t15;
+	if ($[41] !== computedTurnMap || $[42] !== turnAnchorIds) {
+		t15 = {
 			turnAnchorIds,
 			computedTurnMap
 		};
-		$[40] = computedTurnMap;
-		$[41] = turnAnchorIds;
-		$[42] = t14;
-	} else t14 = $[42];
-	const turnLookupRef = useLatestRef(t14);
-	let t15;
-	if ($[43] !== computedTurnMap || $[44] !== scrollEventId || $[45] !== turnAnchorIds) {
-		t15 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
-		$[43] = computedTurnMap;
-		$[44] = scrollEventId;
-		$[45] = turnAnchorIds;
-		$[46] = t15;
-	} else t15 = $[46];
-	const [seedTurnIndex] = (0, import_react.useState)(t15);
-	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
+		$[41] = computedTurnMap;
+		$[42] = turnAnchorIds;
+		$[43] = t15;
+	} else t15 = $[43];
+	const turnLookupRef = useLatestRef(t15);
 	let t16;
-	if ($[47] !== flattenedNodesRef || $[48] !== onProgrammaticScroll || $[49] !== turnLookupRef) {
-		t16 = (index, onDone, onAbandon) => {
+	if ($[44] !== computedTurnMap || $[45] !== scrollEventId || $[46] !== turnAnchorIds) {
+		t16 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
+		$[44] = computedTurnMap;
+		$[45] = scrollEventId;
+		$[46] = turnAnchorIds;
+		$[47] = t16;
+	} else t16 = $[47];
+	const [seedTurnIndex] = (0, import_react.useState)(t16);
+	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
+	let t17;
+	if ($[48] !== flattenedNodesRef || $[49] !== onProgrammaticScroll || $[50] !== turnLookupRef) {
+		t17 = (index, onDone, onAbandon) => {
 			onProgrammaticScroll?.(true);
 			const rowId = flattenedNodesRef.current[index]?.id;
 			if (rowId !== void 0) {
@@ -120096,15 +120172,15 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onAbandon
 			});
 		};
-		$[47] = flattenedNodesRef;
-		$[48] = onProgrammaticScroll;
-		$[49] = turnLookupRef;
-		$[50] = t16;
-	} else t16 = $[50];
-	const scrollRowToTop = t16;
-	let t17;
-	if ($[51] !== collapsedTranscript || $[52] !== defaultCollapsedIds || $[53] !== eventNodes || $[54] !== flattenedNodes || $[55] !== flattenedNodesRef || $[56] !== onExpandNodes || $[57] !== onHeadroomSetHidden || $[58] !== onProgrammaticScroll || $[59] !== redirectEventId || $[60] !== scrollRef || $[61] !== scrollRowToTop) {
-		t17 = (targetId, callbacks) => {
+		$[48] = flattenedNodesRef;
+		$[49] = onProgrammaticScroll;
+		$[50] = turnLookupRef;
+		$[51] = t17;
+	} else t17 = $[51];
+	const scrollRowToTop = t17;
+	let t18;
+	if ($[52] !== collapsedIds || $[53] !== eventNodes || $[54] !== flattenedNodes || $[55] !== flattenedNodesRef || $[56] !== onExpandNodes || $[57] !== onHeadroomSetHidden || $[58] !== onProgrammaticScroll || $[59] !== redirectEventId || $[60] !== scrollRef || $[61] !== scrollRowToTop) {
+		t18 = (targetId, callbacks) => {
 			const eventId_0 = redirectEventId(targetId);
 			onHeadroomSetHidden?.(true);
 			const tryScroll = (idx) => {
@@ -120115,11 +120191,11 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 					behavior: "auto"
 				});
 				callbacks?.onDone?.();
-				return _temp4$21;
+				return _temp4$20;
 			};
 			const idx_0 = flattenedNodes.findIndex((e) => e.id === eventId_0);
 			if (idx_0 !== -1) return tryScroll(idx_0);
-			const collapsedAncestors = findCollapsedAncestors(eventNodes, eventId_0, collapsedTranscript ?? defaultCollapsedIds);
+			const collapsedAncestors = findCollapsedAncestors(eventNodes, eventId_0, collapsedIds);
 			if (collapsedAncestors.length > 0 && onExpandNodes) {
 				onExpandNodes(collapsedAncestors);
 				let cancelled = false;
@@ -120153,8 +120229,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			callbacks?.onDone?.();
 			return _temp6$7;
 		};
-		$[51] = collapsedTranscript;
-		$[52] = defaultCollapsedIds;
+		$[52] = collapsedIds;
 		$[53] = eventNodes;
 		$[54] = flattenedNodes;
 		$[55] = flattenedNodesRef;
@@ -120164,20 +120239,20 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[59] = redirectEventId;
 		$[60] = scrollRef;
 		$[61] = scrollRowToTop;
-		$[62] = t17;
-	} else t17 = $[62];
-	const scrollToEvent = t17;
+		$[62] = t18;
+	} else t18 = $[62];
+	const scrollToEvent = t18;
 	const rootRef = (0, import_react.useRef)(null);
-	let t18;
 	let t19;
+	let t20;
 	if ($[63] !== flattenedNodesRef || $[64] !== redirectEventId || $[65] !== scrollToEvent) {
-		t18 = () => ({
+		t19 = () => ({
 			scrollToEvent,
 			getFlattenedNodes: () => flattenedNodesRef.current,
 			getElement: () => rootRef.current,
 			rowEventId: redirectEventId
 		});
-		t19 = [
+		t20 = [
 			scrollToEvent,
 			flattenedNodesRef,
 			redirectEventId
@@ -120185,52 +120260,50 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[63] = flattenedNodesRef;
 		$[64] = redirectEventId;
 		$[65] = scrollToEvent;
-		$[66] = t18;
-		$[67] = t19;
+		$[66] = t19;
+		$[67] = t20;
 	} else {
-		t18 = $[66];
-		t19 = $[67];
+		t19 = $[66];
+		t20 = $[67];
 	}
-	(0, import_react.useImperativeHandle)(ref, t18, t19);
+	(0, import_react.useImperativeHandle)(ref, t19, t20);
 	const expandedForTargetRef = (0, import_react.useRef)(null);
-	let t20;
 	let t21;
-	if ($[68] !== collapsedTranscript || $[69] !== defaultCollapsedIds || $[70] !== eventNodes || $[71] !== flattenedNodes || $[72] !== onExpandNodes || $[73] !== scrollEventId) {
-		t20 = () => {
+	let t22;
+	if ($[68] !== collapsedIds || $[69] !== eventNodes || $[70] !== flattenedNodes || $[71] !== onExpandNodes || $[72] !== scrollEventId) {
+		t21 = () => {
 			if (!scrollEventId || !onExpandNodes) return;
 			if (expandedForTargetRef.current === scrollEventId) return;
 			if (flattenedNodes.some((n_2) => n_2.id === scrollEventId)) return;
-			const collapsedAncestors_0 = findCollapsedAncestors(eventNodes, scrollEventId, collapsedTranscript ?? defaultCollapsedIds);
+			const collapsedAncestors_0 = findCollapsedAncestors(eventNodes, scrollEventId, collapsedIds);
 			if (collapsedAncestors_0.length === 0) return;
 			expandedForTargetRef.current = scrollEventId;
 			onExpandNodes(collapsedAncestors_0);
 		};
-		t21 = [
+		t22 = [
 			scrollEventId,
 			onExpandNodes,
 			flattenedNodes,
 			eventNodes,
-			collapsedTranscript,
-			defaultCollapsedIds
+			collapsedIds
 		];
-		$[68] = collapsedTranscript;
-		$[69] = defaultCollapsedIds;
-		$[70] = eventNodes;
-		$[71] = flattenedNodes;
-		$[72] = onExpandNodes;
-		$[73] = scrollEventId;
-		$[74] = t20;
-		$[75] = t21;
+		$[68] = collapsedIds;
+		$[69] = eventNodes;
+		$[70] = flattenedNodes;
+		$[71] = onExpandNodes;
+		$[72] = scrollEventId;
+		$[73] = t21;
+		$[74] = t22;
 	} else {
-		t20 = $[74];
-		t21 = $[75];
+		t21 = $[73];
+		t22 = $[74];
 	}
-	(0, import_react.useEffect)(t20, t21);
+	(0, import_react.useEffect)(t21, t22);
 	const lastScrolledKeyRef = (0, import_react.useRef)(null);
-	let t22;
 	let t23;
-	if ($[76] !== flattenedNodes || $[77] !== initialMessageId || $[78] !== offsetTop || $[79] !== onHeadroomSetHidden || $[80] !== scrollEventId || $[81] !== scrollRef || $[82] !== scrollRowToTop) {
-		t22 = () => {
+	let t24;
+	if ($[75] !== flattenedNodes || $[76] !== initialMessageId || $[77] !== offsetTop || $[78] !== onHeadroomSetHidden || $[79] !== scrollEventId || $[80] !== scrollRef || $[81] !== scrollRowToTop) {
+		t23 = () => {
 			if (!scrollEventId) {
 				lastScrolledKeyRef.current = null;
 				return;
@@ -120287,7 +120360,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				container.removeEventListener("keydown", abort);
 			};
 		};
-		t23 = [
+		t24 = [
 			scrollEventId,
 			initialMessageId,
 			flattenedNodes,
@@ -120296,23 +120369,23 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			offsetTop,
 			onHeadroomSetHidden
 		];
-		$[76] = flattenedNodes;
-		$[77] = initialMessageId;
-		$[78] = offsetTop;
-		$[79] = onHeadroomSetHidden;
-		$[80] = scrollEventId;
-		$[81] = scrollRef;
-		$[82] = scrollRowToTop;
-		$[83] = t22;
-		$[84] = t23;
+		$[75] = flattenedNodes;
+		$[76] = initialMessageId;
+		$[77] = offsetTop;
+		$[78] = onHeadroomSetHidden;
+		$[79] = scrollEventId;
+		$[80] = scrollRef;
+		$[81] = scrollRowToTop;
+		$[82] = t23;
+		$[83] = t24;
 	} else {
-		t22 = $[83];
-		t23 = $[84];
+		t23 = $[82];
+		t24 = $[83];
 	}
-	(0, import_react.useEffect)(t22, t23);
-	let t24;
-	if ($[85] !== flattenedNodesRef || $[86] !== onHeadroomSetHidden || $[87] !== onNavigatedToEvent || $[88] !== scrollRowToTop || $[89] !== turnAnchorIds) {
-		t24 = (index_0, onDone_0) => {
+	(0, import_react.useEffect)(t23, t24);
+	let t25;
+	if ($[84] !== flattenedNodesRef || $[85] !== onHeadroomSetHidden || $[86] !== onNavigatedToEvent || $[87] !== scrollRowToTop || $[88] !== turnAnchorIds) {
+		t25 = (index_0, onDone_0) => {
 			if (turnAnchorIds.length === 0) {
 				onDone_0?.();
 				return;
@@ -120331,17 +120404,17 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onNavigatedToEvent(anchorId);
 			}
 		};
-		$[85] = flattenedNodesRef;
-		$[86] = onHeadroomSetHidden;
-		$[87] = onNavigatedToEvent;
-		$[88] = scrollRowToTop;
-		$[89] = turnAnchorIds;
-		$[90] = t24;
-	} else t24 = $[90];
-	const goToTurn = t24;
-	let t25;
-	if ($[91] !== onHeadroomSetHidden || $[92] !== onProgrammaticScroll) {
-		t25 = () => {
+		$[84] = flattenedNodesRef;
+		$[85] = onHeadroomSetHidden;
+		$[86] = onNavigatedToEvent;
+		$[87] = scrollRowToTop;
+		$[88] = turnAnchorIds;
+		$[89] = t25;
+	} else t25 = $[89];
+	const goToTurn = t25;
+	let t26;
+	if ($[90] !== onHeadroomSetHidden || $[91] !== onProgrammaticScroll) {
+		t26 = () => {
 			onProgrammaticScroll?.(true);
 			listHandle.current?.scrollTo({
 				top: 0,
@@ -120350,14 +120423,14 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onHeadroomSetHidden?.(false);
 			currentTurnIndexRef.current = -1;
 		};
-		$[91] = onHeadroomSetHidden;
-		$[92] = onProgrammaticScroll;
-		$[93] = t25;
-	} else t25 = $[93];
-	const goToVeryTop = t25;
-	let t26;
-	if ($[94] !== goToTurn || $[95] !== running || $[96] !== setTranscriptFollow || $[97] !== transcriptFollow || $[98] !== turnAnchorIds.length) {
-		t26 = () => {
+		$[90] = onHeadroomSetHidden;
+		$[91] = onProgrammaticScroll;
+		$[92] = t26;
+	} else t26 = $[92];
+	const goToVeryTop = t26;
+	let t27;
+	if ($[93] !== goToTurn || $[94] !== running || $[95] !== setTranscriptFollow || $[96] !== transcriptFollow || $[97] !== turnAnchorIds.length) {
+		t27 = () => {
 			const nextIndex = currentTurnIndexRef.current + 1;
 			if (running && turnAnchorIds.length > 0 && nextIndex >= turnAnchorIds.length) {
 				if (transcriptFollow !== true) setTranscriptFollow(true);
@@ -120365,122 +120438,122 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			}
 			goToTurn(nextIndex);
 		};
-		$[94] = goToTurn;
-		$[95] = running;
-		$[96] = setTranscriptFollow;
-		$[97] = transcriptFollow;
-		$[98] = turnAnchorIds.length;
-		$[99] = t26;
-	} else t26 = $[99];
-	const onNext = t26;
-	let t27;
-	if ($[100] !== goToTurn || $[101] !== goToVeryTop) {
-		t27 = (idx_2) => {
+		$[93] = goToTurn;
+		$[94] = running;
+		$[95] = setTranscriptFollow;
+		$[96] = transcriptFollow;
+		$[97] = turnAnchorIds.length;
+		$[98] = t27;
+	} else t27 = $[98];
+	const onNext = t27;
+	let t28;
+	if ($[99] !== goToTurn || $[100] !== goToVeryTop) {
+		t28 = (idx_2) => {
 			if (idx_2 <= 0) {
 				goToVeryTop();
 				return;
 			}
 			goToTurn(idx_2 - 1);
 		};
-		$[100] = goToTurn;
-		$[101] = goToVeryTop;
-		$[102] = t27;
-	} else t27 = $[102];
-	const goToPrevFrom = t27;
-	let t28;
-	if ($[103] !== goToPrevFrom || $[104] !== running || $[105] !== setTranscriptFollow || $[106] !== transcriptFollow) {
-		t28 = () => {
+		$[99] = goToTurn;
+		$[100] = goToVeryTop;
+		$[101] = t28;
+	} else t28 = $[101];
+	const goToPrevFrom = t28;
+	let t29;
+	if ($[102] !== goToPrevFrom || $[103] !== running || $[104] !== setTranscriptFollow || $[105] !== transcriptFollow) {
+		t29 = () => {
 			if (running && transcriptFollow === true) setTranscriptFollow(false);
 			goToPrevFrom(currentTurnIndexRef.current);
 		};
-		$[103] = goToPrevFrom;
-		$[104] = running;
-		$[105] = setTranscriptFollow;
-		$[106] = transcriptFollow;
-		$[107] = t28;
-	} else t28 = $[107];
-	const onPrev = t28;
+		$[102] = goToPrevFrom;
+		$[103] = running;
+		$[104] = setTranscriptFollow;
+		$[105] = transcriptFollow;
+		$[106] = t29;
+	} else t29 = $[106];
+	const onPrev = t29;
 	const goToTurnBarRef = (0, import_react.useRef)(null);
 	const [jumpTargetId, setJumpTargetId] = (0, import_react.useState)(null);
-	let t29;
-	if ($[108] !== computedTurnMap || $[109] !== goToPrevFrom || $[110] !== turnAnchorIds) {
-		t29 = (turnNumber) => {
+	let t30;
+	if ($[107] !== computedTurnMap || $[108] !== goToPrevFrom || $[109] !== turnAnchorIds) {
+		t30 = (turnNumber) => {
 			goToPrevFrom(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber));
 		};
-		$[108] = computedTurnMap;
-		$[109] = goToPrevFrom;
-		$[110] = turnAnchorIds;
-		$[111] = t29;
-	} else t29 = $[111];
-	const onPrevTurn = t29;
-	let t30;
-	if ($[112] !== computedTurnMap || $[113] !== goToTurn || $[114] !== turnAnchorIds) {
-		t30 = (turnNumber_0) => {
+		$[107] = computedTurnMap;
+		$[108] = goToPrevFrom;
+		$[109] = turnAnchorIds;
+		$[110] = t30;
+	} else t30 = $[110];
+	const onPrevTurn = t30;
+	let t31;
+	if ($[111] !== computedTurnMap || $[112] !== goToTurn || $[113] !== turnAnchorIds) {
+		t31 = (turnNumber_0) => {
 			goToTurn(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber_0) + 1);
 		};
-		$[112] = computedTurnMap;
-		$[113] = goToTurn;
-		$[114] = turnAnchorIds;
-		$[115] = t30;
-	} else t30 = $[115];
-	const onNextTurn = t30;
-	let t31;
-	if ($[116] === Symbol.for("react.memo_cache_sentinel")) {
-		t31 = (turnNumber_1) => {
+		$[111] = computedTurnMap;
+		$[112] = goToTurn;
+		$[113] = turnAnchorIds;
+		$[114] = t31;
+	} else t31 = $[114];
+	const onNextTurn = t31;
+	let t32;
+	if ($[115] === Symbol.for("react.memo_cache_sentinel")) {
+		t32 = (turnNumber_1) => {
 			goToTurnBarRef.current?.open(turnNumber_1);
 		};
-		$[116] = t31;
-	} else t31 = $[116];
-	const onTurnLabelClick = t31;
-	let t32;
-	if ($[117] !== flattenedNodesRef || $[118] !== scrollRowToTop) {
-		t32 = (eventNodeId) => {
+		$[115] = t32;
+	} else t32 = $[115];
+	const onTurnLabelClick = t32;
+	let t33;
+	if ($[116] !== flattenedNodesRef || $[117] !== scrollRowToTop) {
+		t33 = (eventNodeId) => {
 			const idx_3 = flattenedNodesRef.current.findIndex((n_5) => n_5.id === eventNodeId);
 			if (idx_3 !== -1) scrollRowToTop(idx_3);
 		};
-		$[117] = flattenedNodesRef;
-		$[118] = scrollRowToTop;
-		$[119] = t32;
-	} else t32 = $[119];
-	const onTabSelected = t32;
-	let t33;
-	if ($[120] === Symbol.for("react.memo_cache_sentinel")) {
-		t33 = /* @__PURE__ */ new Map();
-		$[120] = t33;
-	} else t33 = $[120];
-	const anchorTabsRef = (0, import_react.useRef)(t33);
+		$[116] = flattenedNodesRef;
+		$[117] = scrollRowToTop;
+		$[118] = t33;
+	} else t33 = $[118];
+	const onTabSelected = t33;
 	let t34;
-	if ($[121] === Symbol.for("react.memo_cache_sentinel")) {
-		t34 = (eventNodeId_0, tabName) => {
+	if ($[119] === Symbol.for("react.memo_cache_sentinel")) {
+		t34 = /* @__PURE__ */ new Map();
+		$[119] = t34;
+	} else t34 = $[119];
+	const anchorTabsRef = (0, import_react.useRef)(t34);
+	let t35;
+	if ($[120] === Symbol.for("react.memo_cache_sentinel")) {
+		t35 = (eventNodeId_0, tabName) => {
 			if (tabName === void 0) anchorTabsRef.current.delete(eventNodeId_0);
 			else anchorTabsRef.current.set(eventNodeId_0, tabName);
 		};
-		$[121] = t34;
-	} else t34 = $[121];
-	const onFocusTabChange = t34;
+		$[120] = t35;
+	} else t35 = $[120];
+	const onFocusTabChange = t35;
 	const followArmed = transcriptFollow === true;
-	let t35;
-	if ($[122] !== followArmed || $[123] !== getEventFocusUrl || $[124] !== running) {
-		t35 = getEventFocusUrl ? (eventId_1, selectedTab) => {
+	let t36;
+	if ($[121] !== followArmed || $[122] !== getEventFocusUrl || $[123] !== running) {
+		t36 = getEventFocusUrl ? (eventId_1, selectedTab) => {
 			const href = getEventFocusUrl(eventId_1, selectedTab);
 			if (!href || !running || !followArmed) return href;
 			return `${href}${href.includes("?") ? "&" : "?"}follow=1`;
 		} : void 0;
-		$[122] = followArmed;
-		$[123] = getEventFocusUrl;
-		$[124] = running;
-		$[125] = t35;
-	} else t35 = $[125];
-	const getEventFocusUrlArmed = t35;
-	let t36;
-	if ($[126] !== jumpTargetId) {
-		t36 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
-		$[126] = jumpTargetId;
-		$[127] = t36;
-	} else t36 = $[127];
+		$[121] = followArmed;
+		$[122] = getEventFocusUrl;
+		$[123] = running;
+		$[124] = t36;
+	} else t36 = $[124];
+	const getEventFocusUrlArmed = t36;
 	let t37;
-	if ($[128] !== getCollapsed || $[129] !== getEventFocusUrlArmed || $[130] !== getEventUrl || $[131] !== linkingEnabled || $[132] !== onCollapseTranscript || $[133] !== onNextTurn || $[134] !== onOpenEventFocus || $[135] !== onPrevTurn || $[136] !== onTabSelected || $[137] !== t36) {
-		t37 = {
+	if ($[125] !== jumpTargetId) {
+		t37 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
+		$[125] = jumpTargetId;
+		$[126] = t37;
+	} else t37 = $[126];
+	let t38;
+	if ($[127] !== getCollapsed || $[128] !== getEventFocusUrlArmed || $[129] !== getEventUrl || $[130] !== linkingEnabled || $[131] !== onCollapseTranscript || $[132] !== onNextTurn || $[133] !== onOpenEventFocus || $[134] !== onPrevTurn || $[135] !== onTabSelected || $[136] !== t37) {
+		t38 = {
 			onCollapse: onCollapseTranscript,
 			getCollapsed,
 			getEventUrl,
@@ -120492,24 +120565,24 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onTurnLabelClick,
 			onTabSelected,
 			onOpenEventFocus,
-			isJumpTarget: t36
+			isJumpTarget: t37
 		};
-		$[128] = getCollapsed;
-		$[129] = getEventFocusUrlArmed;
-		$[130] = getEventUrl;
-		$[131] = linkingEnabled;
-		$[132] = onCollapseTranscript;
-		$[133] = onNextTurn;
-		$[134] = onOpenEventFocus;
-		$[135] = onPrevTurn;
-		$[136] = onTabSelected;
-		$[137] = t36;
-		$[138] = t37;
-	} else t37 = $[138];
-	const eventCallbacks = t37;
-	let t38;
-	if ($[139] !== anchorIdByTurn || $[140] !== computedTurnMap || $[141] !== goToTurn || $[142] !== onNavigatedToEvent || $[143] !== scrollToEvent || $[144] !== turnAnchorIds) {
-		t38 = (n_6) => {
+		$[127] = getCollapsed;
+		$[128] = getEventFocusUrlArmed;
+		$[129] = getEventUrl;
+		$[130] = linkingEnabled;
+		$[131] = onCollapseTranscript;
+		$[132] = onNextTurn;
+		$[133] = onOpenEventFocus;
+		$[134] = onPrevTurn;
+		$[135] = onTabSelected;
+		$[136] = t37;
+		$[137] = t38;
+	} else t38 = $[137];
+	const eventCallbacks = t38;
+	let t39;
+	if ($[138] !== anchorIdByTurn || $[139] !== computedTurnMap || $[140] !== goToTurn || $[141] !== onNavigatedToEvent || $[142] !== scrollToEvent || $[143] !== turnAnchorIds) {
+		t39 = (n_6) => {
 			const anchorId_0 = anchorIdByTurn.get(n_6);
 			if (anchorId_0 !== void 0) {
 				lastScrolledKeyRef.current = `${anchorId_0}:`;
@@ -120522,84 +120595,84 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			goToTurn(idx_4);
 			setJumpTargetId(turnAnchorIds[idx_4] ?? null);
 		};
-		$[139] = anchorIdByTurn;
-		$[140] = computedTurnMap;
-		$[141] = goToTurn;
-		$[142] = onNavigatedToEvent;
-		$[143] = scrollToEvent;
-		$[144] = turnAnchorIds;
-		$[145] = t38;
-	} else t38 = $[145];
-	const onGoToTurnJump = t38;
-	let t39;
-	if ($[146] !== goToTurn) {
-		t39 = () => goToTurn(0);
-		$[146] = goToTurn;
-		$[147] = t39;
-	} else t39 = $[147];
-	const onFirst = t39;
+		$[138] = anchorIdByTurn;
+		$[139] = computedTurnMap;
+		$[140] = goToTurn;
+		$[141] = onNavigatedToEvent;
+		$[142] = scrollToEvent;
+		$[143] = turnAnchorIds;
+		$[144] = t39;
+	} else t39 = $[144];
+	const onGoToTurnJump = t39;
 	let t40;
-	if ($[148] !== goToTurn || $[149] !== turnAnchorIds.length) {
-		t40 = () => goToTurn(turnAnchorIds.length - 1);
-		$[148] = goToTurn;
-		$[149] = turnAnchorIds.length;
-		$[150] = t40;
-	} else t40 = $[150];
-	const onLast = t40;
+	if ($[145] !== goToTurn) {
+		t40 = () => goToTurn(0);
+		$[145] = goToTurn;
+		$[146] = t40;
+	} else t40 = $[146];
+	const onFirst = t40;
 	let t41;
-	if ($[151] !== getEventFocusUrl || $[152] !== getEventFocusUrlArmed || $[153] !== onOpenEventFocus || $[154] !== running || $[155] !== transcriptFollow || $[156] !== turnAnchorIds) {
-		t41 = getEventFocusUrl && onOpenEventFocus ? () => {
+	if ($[147] !== goToTurn || $[148] !== turnAnchorIds.length) {
+		t41 = () => goToTurn(turnAnchorIds.length - 1);
+		$[147] = goToTurn;
+		$[148] = turnAnchorIds.length;
+		$[149] = t41;
+	} else t41 = $[149];
+	const onLast = t41;
+	let t42;
+	if ($[150] !== getEventFocusUrl || $[151] !== getEventFocusUrlArmed || $[152] !== onOpenEventFocus || $[153] !== running || $[154] !== transcriptFollow || $[155] !== turnAnchorIds) {
+		t42 = getEventFocusUrl && onOpenEventFocus ? () => {
 			const anchorId_1 = running && transcriptFollow === true ? turnAnchorIds[turnAnchorIds.length - 1] : turnAnchorIds[Math.max(0, currentTurnIndexRef.current)];
 			if (!anchorId_1) return;
 			const href_0 = getEventFocusUrlArmed?.(anchorId_1, anchorTabsRef.current.get(anchorId_1));
 			if (!href_0) return;
 			onOpenEventFocus(href_0);
 		} : void 0;
-		$[151] = getEventFocusUrl;
-		$[152] = getEventFocusUrlArmed;
-		$[153] = onOpenEventFocus;
-		$[154] = running;
-		$[155] = transcriptFollow;
-		$[156] = turnAnchorIds;
-		$[157] = t41;
-	} else t41 = $[157];
-	const onFocusCurrentTurn = t41;
-	let t42;
-	if ($[158] !== flattenedNodes) {
-		t42 = flattenedNodes.map(_temp7$7);
-		$[158] = flattenedNodes;
-		$[159] = t42;
-	} else t42 = $[159];
-	const trackedEventIds = t42;
-	const userScrolledRef = (0, import_react.useRef)(false);
+		$[150] = getEventFocusUrl;
+		$[151] = getEventFocusUrlArmed;
+		$[152] = onOpenEventFocus;
+		$[153] = running;
+		$[154] = transcriptFollow;
+		$[155] = turnAnchorIds;
+		$[156] = t42;
+	} else t42 = $[156];
+	const onFocusCurrentTurn = t42;
 	let t43;
-	if ($[160] !== computedTurnMap || $[161] !== scrollRef || $[162] !== turnAnchorIds) {
-		t43 = (eventId_2) => {
+	if ($[157] !== flattenedNodes) {
+		t43 = flattenedNodes.map(_temp7$7);
+		$[157] = flattenedNodes;
+		$[158] = t43;
+	} else t43 = $[158];
+	const trackedEventIds = t43;
+	const userScrolledRef = (0, import_react.useRef)(false);
+	let t44;
+	if ($[159] !== computedTurnMap || $[160] !== scrollRef || $[161] !== turnAnchorIds) {
+		t44 = (eventId_2) => {
 			if ((scrollRef?.current?.scrollTop ?? 0) > 0) userScrolledRef.current = true;
 			if (!userScrolledRef.current) return;
 			currentTurnIndexRef.current = anchorIndexForEvent(turnAnchorIds, computedTurnMap, eventId_2);
 		};
-		$[160] = computedTurnMap;
-		$[161] = scrollRef;
-		$[162] = turnAnchorIds;
-		$[163] = t43;
-	} else t43 = $[163];
-	const onTopEvent = t43;
-	let t44;
-	if ($[164] !== offsetTop) {
-		t44 = {
+		$[159] = computedTurnMap;
+		$[160] = scrollRef;
+		$[161] = turnAnchorIds;
+		$[162] = t44;
+	} else t44 = $[162];
+	const onTopEvent = t44;
+	let t45;
+	if ($[163] !== offsetTop) {
+		t45 = {
 			topOffset: offsetTop,
 			advanceDetectionPointAtEnd: false
 		};
-		$[164] = offsetTop;
-		$[165] = t44;
-	} else t44 = $[165];
-	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t44);
-	const t45 = turnAnchorIds.length > 0 ? onFirst : void 0;
-	const t46 = turnAnchorIds.length > 0 ? onLast : void 0;
-	let t47;
-	if ($[166] !== flattenedNodes.length || $[167] !== keyboardNavDisabled || $[168] !== onFocusCurrentTurn || $[169] !== onNext || $[170] !== onNextAgent || $[171] !== onPrev || $[172] !== onPrevAgent || $[173] !== scrollRef || $[174] !== t45 || $[175] !== t46) {
-		t47 = {
+		$[163] = offsetTop;
+		$[164] = t45;
+	} else t45 = $[164];
+	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t45);
+	const t46 = turnAnchorIds.length > 0 ? onFirst : void 0;
+	const t47 = turnAnchorIds.length > 0 ? onLast : void 0;
+	let t48;
+	if ($[165] !== flattenedNodes.length || $[166] !== keyboardNavDisabled || $[167] !== onFocusCurrentTurn || $[168] !== onNext || $[169] !== onNextAgent || $[170] !== onPrev || $[171] !== onPrevAgent || $[172] !== scrollRef || $[173] !== t46 || $[174] !== t47) {
+		t48 = {
 			listHandle,
 			scrollRef,
 			itemCount: flattenedNodes.length,
@@ -120608,63 +120681,63 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onPrevAgent,
 			onNextAgent,
 			onFocusCurrentTurn,
-			onFirst: t45,
-			onLast: t46,
+			onFirst: t46,
+			onLast: t47,
 			disabled: keyboardNavDisabled
 		};
-		$[166] = flattenedNodes.length;
-		$[167] = keyboardNavDisabled;
-		$[168] = onFocusCurrentTurn;
-		$[169] = onNext;
-		$[170] = onNextAgent;
-		$[171] = onPrev;
-		$[172] = onPrevAgent;
-		$[173] = scrollRef;
-		$[174] = t45;
-		$[175] = t46;
-		$[176] = t47;
-	} else t47 = $[176];
-	useTranscriptKeyboardNavigation(t47);
+		$[165] = flattenedNodes.length;
+		$[166] = keyboardNavDisabled;
+		$[167] = onFocusCurrentTurn;
+		$[168] = onNext;
+		$[169] = onNextAgent;
+		$[170] = onPrev;
+		$[171] = onPrevAgent;
+		$[172] = scrollRef;
+		$[173] = t46;
+		$[174] = t47;
+		$[175] = t48;
+	} else t48 = $[175];
+	useTranscriptKeyboardNavigation(t48);
 	const firstAnchorId = turnAnchorIds[0];
-	let t48;
-	if ($[177] !== computedTurnMap || $[178] !== firstAnchorId || $[179] !== turnAnchorIds.length) {
-		t48 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
-		$[177] = computedTurnMap;
-		$[178] = firstAnchorId;
-		$[179] = turnAnchorIds.length;
-		$[180] = t48;
-	} else t48 = $[180];
-	const totalTurns = t48;
 	let t49;
-	if ($[181] !== offsetTop || $[182] !== scrollRef) {
-		t49 = {
+	if ($[176] !== computedTurnMap || $[177] !== firstAnchorId || $[178] !== turnAnchorIds.length) {
+		t49 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
+		$[176] = computedTurnMap;
+		$[177] = firstAnchorId;
+		$[178] = turnAnchorIds.length;
+		$[179] = t49;
+	} else t49 = $[179];
+	const totalTurns = t49;
+	let t50;
+	if ($[180] !== offsetTop || $[181] !== scrollRef) {
+		t50 = {
 			stickyTop: offsetTop,
 			scrollRef
 		};
-		$[181] = offsetTop;
-		$[182] = scrollRef;
-		$[183] = t49;
-	} else t49 = $[183];
-	const stickyScroll = t49;
-	let t50;
-	if ($[184] !== keyboardNavDisabled || $[185] !== offsetTop || $[186] !== onGoToTurnJump || $[187] !== totalTurns || $[188] !== turnAnchorIds.length) {
-		t50 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
+		$[180] = offsetTop;
+		$[181] = scrollRef;
+		$[182] = t50;
+	} else t50 = $[182];
+	const stickyScroll = t50;
+	let t51;
+	if ($[183] !== keyboardNavDisabled || $[184] !== offsetTop || $[185] !== onGoToTurnJump || $[186] !== totalTurns || $[187] !== turnAnchorIds.length) {
+		t51 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
 			ref: goToTurnBarRef,
 			totalTurns,
 			offsetTop,
 			disabled: keyboardNavDisabled,
 			onJump: onGoToTurnJump
 		});
-		$[184] = keyboardNavDisabled;
-		$[185] = offsetTop;
-		$[186] = onGoToTurnJump;
-		$[187] = totalTurns;
-		$[188] = turnAnchorIds.length;
-		$[189] = t50;
-	} else t50 = $[189];
-	let t51;
-	if ($[190] !== backfilling || $[191] !== className || $[192] !== computedTurnMap || $[193] !== eventCallbacks || $[194] !== flattenedNodes || $[195] !== followRequested || $[196] !== id || $[197] !== mergedEventNodeContext || $[198] !== navOwned || $[199] !== renderAgentCard || $[200] !== rowSelection || $[201] !== running || $[202] !== scrollEventId || $[203] !== scrollRef || $[204] !== scrollToTopOnFinish) {
-		t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
+		$[183] = keyboardNavDisabled;
+		$[184] = offsetTop;
+		$[185] = onGoToTurnJump;
+		$[186] = totalTurns;
+		$[187] = turnAnchorIds.length;
+		$[188] = t51;
+	} else t51 = $[188];
+	let t52;
+	if ($[189] !== backfilling || $[190] !== className || $[191] !== computedTurnMap || $[192] !== eventCallbacks || $[193] !== flattenedNodes || $[194] !== followRequested || $[195] !== id || $[196] !== mergedEventNodeContext || $[197] !== navOwned || $[198] !== renderAgentCard || $[199] !== rowSelection || $[200] !== running || $[201] !== scrollEventId || $[202] !== scrollRef || $[203] !== scrollToTopOnFinish) {
+		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
 			id,
 			listHandle,
 			eventNodes: flattenedNodes,
@@ -120682,53 +120755,53 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			eventNodeContext: mergedEventNodeContext,
 			selection: rowSelection
 		});
-		$[190] = backfilling;
-		$[191] = className;
-		$[192] = computedTurnMap;
-		$[193] = eventCallbacks;
-		$[194] = flattenedNodes;
-		$[195] = followRequested;
-		$[196] = id;
-		$[197] = mergedEventNodeContext;
-		$[198] = navOwned;
-		$[199] = renderAgentCard;
-		$[200] = rowSelection;
-		$[201] = running;
-		$[202] = scrollEventId;
-		$[203] = scrollRef;
-		$[204] = scrollToTopOnFinish;
-		$[205] = t51;
-	} else t51 = $[205];
-	let t52;
-	if ($[206] !== t50 || $[207] !== t51) {
-		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			ref: rootRef,
-			children: [t50, t51]
-		});
-		$[206] = t50;
-		$[207] = t51;
-		$[208] = t52;
-	} else t52 = $[208];
+		$[189] = backfilling;
+		$[190] = className;
+		$[191] = computedTurnMap;
+		$[192] = eventCallbacks;
+		$[193] = flattenedNodes;
+		$[194] = followRequested;
+		$[195] = id;
+		$[196] = mergedEventNodeContext;
+		$[197] = navOwned;
+		$[198] = renderAgentCard;
+		$[199] = rowSelection;
+		$[200] = running;
+		$[201] = scrollEventId;
+		$[202] = scrollRef;
+		$[203] = scrollToTopOnFinish;
+		$[204] = t52;
+	} else t52 = $[204];
 	let t53;
-	if ($[209] !== stickyScroll || $[210] !== t52) {
-		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
-			value: stickyScroll,
-			children: t52
+	if ($[205] !== t51 || $[206] !== t52) {
+		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			ref: rootRef,
+			children: [t51, t52]
 		});
-		$[209] = stickyScroll;
-		$[210] = t52;
-		$[211] = t53;
-	} else t53 = $[211];
-	return t53;
+		$[205] = t51;
+		$[206] = t52;
+		$[207] = t53;
+	} else t53 = $[207];
+	let t54;
+	if ($[208] !== stickyScroll || $[209] !== t53) {
+		t54 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
+			value: stickyScroll,
+			children: t53
+		});
+		$[208] = stickyScroll;
+		$[209] = t53;
+		$[210] = t54;
+	} else t54 = $[210];
+	return t54;
 });
-function _temp$46(n_0) {
+function _temp$45(n_0) {
 	return isSelectableEvent(n_0.event);
 }
-function _temp2$33(n_1) {
+function _temp2$32(n_1) {
 	return n_1.id;
 }
 function _temp3$26() {}
-function _temp4$21() {}
+function _temp4$20() {}
 function _temp5$10() {}
 function _temp6$7() {}
 function _temp7$7(n_7) {
@@ -120754,7 +120827,7 @@ function renderAgentCard(node, agentCardClassName) {
 	});
 }
 var TranscriptLayout = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(236);
+	const $ = (0, import_compiler_runtime.c)(235);
 	const { events, hiddenEventTypes, running: t1, backfilling: t2, scrollToTopOnFinish, scrollRef, offsetTop: t3, embedded: t4, timeline, deepLink, headroom, empty, listId, eventsListRef, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, onNavigatedToEvent, keyboardNavDisabled, selection, bulkCollapse, collapseState, outline, rightRail, eventNodeContext, className } = t0;
 	const running = t1 === void 0 ? false : t1;
 	const backfilling = t2 === void 0 ? false : t2;
@@ -120822,7 +120895,7 @@ var TranscriptLayout = (t0) => {
 	const t14 = timelineSelection?.selected ?? null;
 	let t15;
 	if ($[17] !== timelineSelection?.onSelect) {
-		t15 = timelineSelection?.onSelect ?? _temp$45;
+		t15 = timelineSelection?.onSelect ?? _temp$44;
 		$[17] = timelineSelection?.onSelect;
 		$[18] = t15;
 	} else t15 = $[18];
@@ -120893,7 +120966,7 @@ var TranscriptLayout = (t0) => {
 			$[41] = agentLaneKeys;
 			$[42] = t21;
 		} else t21 = $[42];
-		t20 = timelineLayouts.filter(t21).map(_temp4$20);
+		t20 = timelineLayouts.filter(t21).map(_temp4$19);
 		$[38] = agentLaneKeys;
 		$[39] = timelineLayouts;
 		$[40] = t20;
@@ -121107,99 +121180,97 @@ var TranscriptLayout = (t0) => {
 	} else t34 = $[112];
 	const { effectiveInitialEventId } = useDeepLinkResolution(t34);
 	let t35;
-	if ($[113] !== bulkCollapse || $[114] !== collapseState || $[115] !== defaultCollapsedIds || $[116] !== eventNodes || $[117] !== events.length) {
+	if ($[113] !== bulkCollapse || $[114] !== collapseState || $[115] !== eventNodes || $[116] !== events.length) {
 		t35 = {
 			eventNodes,
-			defaultCollapsedIds,
 			collapseState,
 			bulkCollapse,
 			eventCount: events.length
 		};
 		$[113] = bulkCollapse;
 		$[114] = collapseState;
-		$[115] = defaultCollapsedIds;
-		$[116] = eventNodes;
-		$[117] = events.length;
-		$[118] = t35;
-	} else t35 = $[118];
+		$[115] = eventNodes;
+		$[116] = events.length;
+		$[117] = t35;
+	} else t35 = $[117];
 	const { onCollapseTranscript, onExpandNodes } = useTranscriptCollapse(t35);
 	const t36 = !!outline;
 	const t37 = outline?.collapsed;
 	let t38;
-	if ($[119] !== eventNodes || $[120] !== t36 || $[121] !== t37) {
+	if ($[118] !== eventNodes || $[119] !== t36 || $[120] !== t37) {
 		t38 = {
 			eventNodes,
 			hasOutline: t36,
 			outlineCollapsed: t37
 		};
-		$[119] = eventNodes;
-		$[120] = t36;
-		$[121] = t37;
-		$[122] = t38;
-	} else t38 = $[122];
+		$[118] = eventNodes;
+		$[119] = t36;
+		$[120] = t37;
+		$[121] = t38;
+	} else t38 = $[121];
 	const { isOutlineCollapsed, outlineHasNodes, onOutlineHasNodesChange } = useOutlineAutoHide(t38);
 	const hasMatchingEvents = eventNodes.length > 0;
 	let t39;
-	if ($[123] !== onHeadroomResetAnchor) {
+	if ($[122] !== onHeadroomResetAnchor) {
 		t39 = (debounce) => onHeadroomResetAnchor?.(debounce);
-		$[123] = onHeadroomResetAnchor;
-		$[124] = t39;
-	} else t39 = $[124];
+		$[122] = onHeadroomResetAnchor;
+		$[123] = t39;
+	} else t39 = $[123];
 	const handleLayoutShift = t39;
 	const railPanelScrollRef = (0, import_react.useRef)(null);
 	const t40 = outline?.scrollRef;
 	const t41 = outline?.collapsed ?? null;
 	let t42;
-	if ($[125] !== effectiveOffsetTop || $[126] !== t40 || $[127] !== t41) {
+	if ($[124] !== effectiveOffsetTop || $[125] !== t40 || $[126] !== t41) {
 		t42 = {
 			scrollRef: t40,
 			stickyTop: effectiveOffsetTop,
 			remountKey: t41
 		};
-		$[125] = effectiveOffsetTop;
-		$[126] = t40;
-		$[127] = t41;
-		$[128] = t42;
-	} else t42 = $[128];
+		$[124] = effectiveOffsetTop;
+		$[125] = t40;
+		$[126] = t41;
+		$[127] = t42;
+	} else t42 = $[127];
 	const t43 = rightRail?.panel != null;
 	let t44;
-	if ($[129] !== offsetTop || $[130] !== t43) {
+	if ($[128] !== offsetTop || $[129] !== t43) {
 		t44 = {
 			scrollRef: railPanelScrollRef,
 			stickyTop: offsetTop,
 			remountKey: t43
 		};
-		$[129] = offsetTop;
-		$[130] = t43;
-		$[131] = t44;
-	} else t44 = $[131];
+		$[128] = offsetTop;
+		$[129] = t43;
+		$[130] = t44;
+	} else t44 = $[130];
 	let t45;
-	if ($[132] !== t42 || $[133] !== t44) {
+	if ($[131] !== t42 || $[132] !== t44) {
 		t45 = [t42, t44];
-		$[132] = t42;
-		$[133] = t44;
-		$[134] = t45;
-	} else t45 = $[134];
+		$[131] = t42;
+		$[132] = t44;
+		$[133] = t45;
+	} else t45 = $[133];
 	let t46;
-	if ($[135] !== scrollRef || $[136] !== t45) {
+	if ($[134] !== scrollRef || $[135] !== t45) {
 		t46 = {
 			mainScrollRef: scrollRef,
 			sidebars: t45
 		};
-		$[135] = scrollRef;
-		$[136] = t45;
-		$[137] = t46;
-	} else t46 = $[137];
+		$[134] = scrollRef;
+		$[135] = t45;
+		$[136] = t46;
+	} else t46 = $[136];
 	useSidebarScrollCoupling(t46);
 	const scrollerHeight = useElementHeight(scrollRef);
 	let t47;
-	if ($[138] !== className) {
+	if ($[137] !== className) {
 		t47 = clsx(TranscriptLayout_module_default.root, className);
-		$[138] = className;
-		$[139] = t47;
-	} else t47 = $[139];
+		$[137] = className;
+		$[138] = t47;
+	} else t47 = $[138];
 	let t48;
-	if ($[140] !== handleLayoutShift || $[141] !== handleSwimLaneStickyChange || $[142] !== headroomHidden || $[143] !== highlightedKeys || $[144] !== isSwimLaneSticky || $[145] !== offsetTop || $[146] !== onMarkerNavigate || $[147] !== regionCounts || $[148] !== scrollRef || $[149] !== showSwimlanes || $[150] !== swimLaneStickyContentRef || $[151] !== swimlaneHeader || $[152] !== swimlaneNav || $[153] !== swimlanesDefaultCollapsed || $[154] !== timelineLayouts || $[155] !== views) {
+	if ($[139] !== handleLayoutShift || $[140] !== handleSwimLaneStickyChange || $[141] !== headroomHidden || $[142] !== highlightedKeys || $[143] !== isSwimLaneSticky || $[144] !== offsetTop || $[145] !== onMarkerNavigate || $[146] !== regionCounts || $[147] !== scrollRef || $[148] !== showSwimlanes || $[149] !== swimLaneStickyContentRef || $[150] !== swimlaneHeader || $[151] !== swimlaneNav || $[152] !== swimlanesDefaultCollapsed || $[153] !== timelineLayouts || $[154] !== views) {
 		t48 = showSwimlanes && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
 			scrollRef,
 			offsetTop,
@@ -121224,49 +121295,49 @@ var TranscriptLayout = (t0) => {
 				})
 			})
 		});
-		$[140] = handleLayoutShift;
-		$[141] = handleSwimLaneStickyChange;
-		$[142] = headroomHidden;
-		$[143] = highlightedKeys;
-		$[144] = isSwimLaneSticky;
-		$[145] = offsetTop;
-		$[146] = onMarkerNavigate;
-		$[147] = regionCounts;
-		$[148] = scrollRef;
-		$[149] = showSwimlanes;
-		$[150] = swimLaneStickyContentRef;
-		$[151] = swimlaneHeader;
-		$[152] = swimlaneNav;
-		$[153] = swimlanesDefaultCollapsed;
-		$[154] = timelineLayouts;
-		$[155] = views;
-		$[156] = t48;
-	} else t48 = $[156];
+		$[139] = handleLayoutShift;
+		$[140] = handleSwimLaneStickyChange;
+		$[141] = headroomHidden;
+		$[142] = highlightedKeys;
+		$[143] = isSwimLaneSticky;
+		$[144] = offsetTop;
+		$[145] = onMarkerNavigate;
+		$[146] = regionCounts;
+		$[147] = scrollRef;
+		$[148] = showSwimlanes;
+		$[149] = swimLaneStickyContentRef;
+		$[150] = swimlaneHeader;
+		$[151] = swimlaneNav;
+		$[152] = swimlanesDefaultCollapsed;
+		$[153] = timelineLayouts;
+		$[154] = views;
+		$[155] = t48;
+	} else t48 = $[155];
 	const t49 = embedded && TranscriptLayout_module_default.embedded;
 	const t50 = !outline && TranscriptLayout_module_default.noOutline;
 	const t51 = outline && isOutlineCollapsed && TranscriptLayout_module_default.outlineCollapsed;
 	let t52;
-	if ($[157] !== t49 || $[158] !== t50 || $[159] !== t51) {
+	if ($[156] !== t49 || $[157] !== t50 || $[158] !== t51) {
 		t52 = clsx(TranscriptLayout_module_default.container, t49, t50, t51);
-		$[157] = t49;
-		$[158] = t50;
-		$[159] = t51;
-		$[160] = t52;
-	} else t52 = $[160];
+		$[156] = t49;
+		$[157] = t50;
+		$[158] = t51;
+		$[159] = t52;
+	} else t52 = $[159];
 	const t53 = `${effectiveOffsetTop}px`;
 	const t54 = scrollerHeight ? `${scrollerHeight}px` : "100vh";
 	let t55;
-	if ($[161] !== t53 || $[162] !== t54) {
+	if ($[160] !== t53 || $[161] !== t54) {
 		t55 = cssVars$1({
 			"--outline-top": t53,
 			"--scroller-height": t54
 		});
-		$[161] = t53;
-		$[162] = t54;
-		$[163] = t55;
-	} else t55 = $[163];
+		$[160] = t53;
+		$[161] = t54;
+		$[162] = t55;
+	} else t55 = $[162];
 	let t56;
-	if ($[164] !== backfilling || $[165] !== collapseState || $[166] !== defaultCollapsedIds || $[167] !== effectiveOffsetTop || $[168] !== eventNodes || $[169] !== getEventUrl || $[170] !== isOutlineCollapsed || $[171] !== listId || $[172] !== onOutlineHasNodesChange || $[173] !== outline || $[174] !== outlineHasNodes || $[175] !== running || $[176] !== scrollRef || $[177] !== selectedRowName || $[178] !== showSwimlanes) {
+	if ($[163] !== backfilling || $[164] !== collapseState || $[165] !== defaultCollapsedIds || $[166] !== effectiveOffsetTop || $[167] !== eventNodes || $[168] !== getEventUrl || $[169] !== isOutlineCollapsed || $[170] !== listId || $[171] !== onOutlineHasNodesChange || $[172] !== outline || $[173] !== outlineHasNodes || $[174] !== running || $[175] !== scrollRef || $[176] !== selectedRowName || $[177] !== showSwimlanes) {
 		t56 = outline && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OutlineSidebar, {
 			outline,
 			isCollapsed: isOutlineCollapsed,
@@ -121283,25 +121354,25 @@ var TranscriptLayout = (t0) => {
 			collapseState,
 			getEventUrl
 		});
-		$[164] = backfilling;
-		$[165] = collapseState;
-		$[166] = defaultCollapsedIds;
-		$[167] = effectiveOffsetTop;
-		$[168] = eventNodes;
-		$[169] = getEventUrl;
-		$[170] = isOutlineCollapsed;
-		$[171] = listId;
-		$[172] = onOutlineHasNodesChange;
-		$[173] = outline;
-		$[174] = outlineHasNodes;
-		$[175] = running;
-		$[176] = scrollRef;
-		$[177] = selectedRowName;
-		$[178] = showSwimlanes;
-		$[179] = t56;
-	} else t56 = $[179];
+		$[163] = backfilling;
+		$[164] = collapseState;
+		$[165] = defaultCollapsedIds;
+		$[166] = effectiveOffsetTop;
+		$[167] = eventNodes;
+		$[168] = getEventUrl;
+		$[169] = isOutlineCollapsed;
+		$[170] = listId;
+		$[171] = onOutlineHasNodesChange;
+		$[172] = outline;
+		$[173] = outlineHasNodes;
+		$[174] = running;
+		$[175] = scrollRef;
+		$[176] = selectedRowName;
+		$[177] = showSwimlanes;
+		$[178] = t56;
+	} else t56 = $[178];
 	let t57;
-	if ($[180] !== backfilling || $[181] !== collapseState?.transcript || $[182] !== defaultCollapsedIds || $[183] !== effectiveInitialEventId || $[184] !== effectiveListId || $[185] !== effectiveOffsetTop || $[186] !== emptyBusy || $[187] !== emptyText || $[188] !== eventNodes || $[189] !== eventsListRef || $[190] !== getEventFocusUrl || $[191] !== getEventUrl || $[192] !== hasMatchingEvents || $[193] !== initialFollowRequested || $[194] !== initialMessageId || $[195] !== keyboardNavDisabled || $[196] !== linkingEnabled || $[197] !== mergedEventNodeContext || $[198] !== navLanes.lanes || $[199] !== onCollapseTranscript || $[200] !== onExpandNodes || $[201] !== onHeadroomResetAnchor || $[202] !== onHeadroomSetHidden || $[203] !== onLaneNext || $[204] !== onLanePrev || $[205] !== onNavigatedToEvent || $[206] !== onOpenEventFocus || $[207] !== running || $[208] !== scrollRef || $[209] !== scrollToTopOnFinish || $[210] !== selection || $[211] !== showSwimlanes) {
+	if ($[179] !== backfilling || $[180] !== collapseState?.transcript || $[181] !== defaultCollapsedIds || $[182] !== effectiveInitialEventId || $[183] !== effectiveListId || $[184] !== effectiveOffsetTop || $[185] !== emptyBusy || $[186] !== emptyText || $[187] !== eventNodes || $[188] !== eventsListRef || $[189] !== getEventFocusUrl || $[190] !== getEventUrl || $[191] !== hasMatchingEvents || $[192] !== initialFollowRequested || $[193] !== initialMessageId || $[194] !== keyboardNavDisabled || $[195] !== linkingEnabled || $[196] !== mergedEventNodeContext || $[197] !== navLanes.lanes || $[198] !== onCollapseTranscript || $[199] !== onExpandNodes || $[200] !== onHeadroomResetAnchor || $[201] !== onHeadroomSetHidden || $[202] !== onLaneNext || $[203] !== onLanePrev || $[204] !== onNavigatedToEvent || $[205] !== onOpenEventFocus || $[206] !== running || $[207] !== scrollRef || $[208] !== scrollToTopOnFinish || $[209] !== selection || $[210] !== showSwimlanes) {
 		t57 = hasMatchingEvents ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptViewNodes, {
 			ref: eventsListRef,
 			id: effectiveListId,
@@ -121336,65 +121407,65 @@ var TranscriptLayout = (t0) => {
 			text: emptyText,
 			busy: emptyBusy
 		}) : null;
-		$[180] = backfilling;
-		$[181] = collapseState?.transcript;
-		$[182] = defaultCollapsedIds;
-		$[183] = effectiveInitialEventId;
-		$[184] = effectiveListId;
-		$[185] = effectiveOffsetTop;
-		$[186] = emptyBusy;
-		$[187] = emptyText;
-		$[188] = eventNodes;
-		$[189] = eventsListRef;
-		$[190] = getEventFocusUrl;
-		$[191] = getEventUrl;
-		$[192] = hasMatchingEvents;
-		$[193] = initialFollowRequested;
-		$[194] = initialMessageId;
-		$[195] = keyboardNavDisabled;
-		$[196] = linkingEnabled;
-		$[197] = mergedEventNodeContext;
-		$[198] = navLanes.lanes;
-		$[199] = onCollapseTranscript;
-		$[200] = onExpandNodes;
-		$[201] = onHeadroomResetAnchor;
-		$[202] = onHeadroomSetHidden;
-		$[203] = onLaneNext;
-		$[204] = onLanePrev;
-		$[205] = onNavigatedToEvent;
-		$[206] = onOpenEventFocus;
-		$[207] = running;
-		$[208] = scrollRef;
-		$[209] = scrollToTopOnFinish;
-		$[210] = selection;
-		$[211] = showSwimlanes;
-		$[212] = t57;
-	} else t57 = $[212];
+		$[179] = backfilling;
+		$[180] = collapseState?.transcript;
+		$[181] = defaultCollapsedIds;
+		$[182] = effectiveInitialEventId;
+		$[183] = effectiveListId;
+		$[184] = effectiveOffsetTop;
+		$[185] = emptyBusy;
+		$[186] = emptyText;
+		$[187] = eventNodes;
+		$[188] = eventsListRef;
+		$[189] = getEventFocusUrl;
+		$[190] = getEventUrl;
+		$[191] = hasMatchingEvents;
+		$[192] = initialFollowRequested;
+		$[193] = initialMessageId;
+		$[194] = keyboardNavDisabled;
+		$[195] = linkingEnabled;
+		$[196] = mergedEventNodeContext;
+		$[197] = navLanes.lanes;
+		$[198] = onCollapseTranscript;
+		$[199] = onExpandNodes;
+		$[200] = onHeadroomResetAnchor;
+		$[201] = onHeadroomSetHidden;
+		$[202] = onLaneNext;
+		$[203] = onLanePrev;
+		$[204] = onNavigatedToEvent;
+		$[205] = onOpenEventFocus;
+		$[206] = running;
+		$[207] = scrollRef;
+		$[208] = scrollToTopOnFinish;
+		$[209] = selection;
+		$[210] = showSwimlanes;
+		$[211] = t57;
+	} else t57 = $[211];
 	let t58;
-	if ($[213] !== t52 || $[214] !== t55 || $[215] !== t56 || $[216] !== t57) {
+	if ($[212] !== t52 || $[213] !== t55 || $[214] !== t56 || $[215] !== t57) {
 		t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t52,
 			style: t55,
 			children: [t56, t57]
 		});
-		$[213] = t52;
-		$[214] = t55;
-		$[215] = t56;
-		$[216] = t57;
-		$[217] = t58;
-	} else t58 = $[217];
+		$[212] = t52;
+		$[213] = t55;
+		$[214] = t56;
+		$[215] = t57;
+		$[216] = t58;
+	} else t58 = $[216];
 	let t59;
-	if ($[218] !== t48 || $[219] !== t58) {
+	if ($[217] !== t48 || $[218] !== t58) {
 		t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: TranscriptLayout_module_default.main,
 			children: [t48, t58]
 		});
-		$[218] = t48;
-		$[219] = t58;
-		$[220] = t59;
-	} else t59 = $[220];
+		$[217] = t48;
+		$[218] = t58;
+		$[219] = t59;
+	} else t59 = $[219];
 	let t60;
-	if ($[221] !== offsetTop || $[222] !== rightRail || $[223] !== scrollRef || $[224] !== scrollerHeight) {
+	if ($[220] !== offsetTop || $[221] !== rightRail || $[222] !== scrollRef || $[223] !== scrollerHeight) {
 		t60 = rightRail && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailDock, {
 			rail: rightRail.rail,
 			panel: rightRail.panel,
@@ -121409,53 +121480,53 @@ var TranscriptLayout = (t0) => {
 			panelMaxWidth: rightRail.panelMaxWidth,
 			label: rightRail.label
 		});
-		$[221] = offsetTop;
-		$[222] = rightRail;
-		$[223] = scrollRef;
-		$[224] = scrollerHeight;
-		$[225] = t60;
-	} else t60 = $[225];
+		$[220] = offsetTop;
+		$[221] = rightRail;
+		$[222] = scrollRef;
+		$[223] = scrollerHeight;
+		$[224] = t60;
+	} else t60 = $[224];
 	let t61;
-	if ($[226] !== t47 || $[227] !== t59 || $[228] !== t60) {
+	if ($[225] !== t47 || $[226] !== t59 || $[227] !== t60) {
 		t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t47,
 			children: [t59, t60]
 		});
-		$[226] = t47;
-		$[227] = t59;
-		$[228] = t60;
-		$[229] = t61;
-	} else t61 = $[229];
+		$[225] = t47;
+		$[226] = t59;
+		$[227] = t60;
+		$[228] = t61;
+	} else t61 = $[228];
 	let t62;
-	if ($[230] !== selectByRowKey || $[231] !== t61) {
+	if ($[229] !== selectByRowKey || $[230] !== t61) {
 		t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineRowSelectContext.Provider, {
 			value: selectByRowKey,
 			children: t61
 		});
-		$[230] = selectByRowKey;
-		$[231] = t61;
-		$[232] = t62;
-	} else t62 = $[232];
+		$[229] = selectByRowKey;
+		$[230] = t61;
+		$[231] = t62;
+	} else t62 = $[231];
 	let t63;
-	if ($[233] !== selectBySpanId || $[234] !== t62) {
+	if ($[232] !== selectBySpanId || $[233] !== t62) {
 		t63 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineSelectContext.Provider, {
 			value: selectBySpanId,
 			children: t62
 		});
-		$[233] = selectBySpanId;
-		$[234] = t62;
-		$[235] = t63;
-	} else t63 = $[235];
+		$[232] = selectBySpanId;
+		$[233] = t62;
+		$[234] = t63;
+	} else t63 = $[234];
 	return t63;
 };
-function _temp$45() {}
-function _temp2$32(a) {
+function _temp$44() {}
+function _temp2$31(a) {
 	return a.spanType === "agent";
 }
 function _temp3$25(s) {
-	return getAgents(s).some(_temp2$32);
+	return getAgents(s).some(_temp2$31);
 }
-function _temp4$20(l_0) {
+function _temp4$19(l_0) {
 	return l_0.key;
 }
 // src/utils/cssVars.ts
@@ -121464,88 +121535,6 @@ function _temp4$20(l_0) {
 * `--*` index signature, so a custom-property literal can't be written inline;
 * React passes these straight through to the DOM.
 */ var cssVars = (vars) => vars;
-// src/app/samples/communication/communicationEntries.ts
-var isCommunicationEvent = (event) => event.event === "communication";
-var hasCommunicationEvents = (events) => events.some(isCommunicationEvent);
-/** The sample's communication events as rows, in time order. */ var communicationEntries = (events) => {
-	const ordered = events.filter(isCommunicationEvent).map((event, index) => ({
-		event,
-		index,
-		time: Date.parse(event.timestamp)
-	})).sort((a, b) => a.time - b.time || 0);
-	const keyOf = (event, index) => event.uuid ?? `communication-${index}`;
-	const starts = /* @__PURE__ */ new Map();
-	const runs = /* @__PURE__ */ new Map();
-	for (const event of events) if (event.event === "swarm" && event.kind === "swarm_start") {
-		const span = event.span_id ?? "";
-		starts.set(span, (starts.get(span) ?? 0) + 1);
-	} else if (event.event === "span_begin") {
-		const parent = event.parent_id ?? "";
-		runs.set(event.id, `${parent}#${starts.get(parent) ?? 0}`);
-	}
-	const recordKey = (event, id) => {
-		const member = event.agent_span_id;
-		return `${member ? runs.get(member) ?? "" : ""}\u0000${id}`;
-	};
-	const sends = /* @__PURE__ */ new Map();
-	const sendsByRecord = /* @__PURE__ */ new Map();
-	for (const { event, index } of ordered) {
-		if (event.kind !== "sent" || !event.send) continue;
-		const entry = {
-			type: "send",
-			key: keyOf(event, index),
-			event,
-			send: event.send,
-			deliveries: []
-		};
-		sends.set(event, entry);
-		for (const id of event.record_ids) {
-			const key = recordKey(event, id);
-			if (!sendsByRecord.has(key)) sendsByRecord.set(key, entry);
-		}
-	}
-	for (const entry of sends.values()) {
-		const replyTo = entry.send.record.reply_to;
-		if (replyTo) entry.replyTo = sendsByRecord.get(recordKey(entry.event, replyTo));
-	}
-	const entries = [];
-	for (const { event, index } of ordered) {
-		const send = sends.get(event);
-		if (send) {
-			entries.push(send);
-			continue;
-		}
-		const joined = event.kind === "delivered" ? event.record_ids.map((id) => sendsByRecord.get(recordKey(event, id))).find((entry) => entry !== void 0) : void 0;
-		if (joined) joined.deliveries.push(event);
-		else entries.push({
-			type: "line",
-			key: keyOf(event, index),
-			event
-		});
-	}
-	return entries;
-};
-/** The channels a row went through; a wait's are the ones it waited on. */ var entryChannels = (entry) => {
-	const { event } = entry;
-	if (event.channel !== null && event.channel !== void 0) return [event.channel];
-	return event.wait?.channels ?? [];
-};
-/** A row's deliveries: a send's joined ones, or a delivery row itself. */ var entryDeliveries = (entry) => {
-	if (entry.type === "send") return entry.deliveries;
-	return entry.event.kind === "delivered" ? [entry.event] : [];
-};
-/**
-* The members a delivery was news to when it was committed (inspect_swarm's
-* `notify`): a message's recipients, or for a shared-memory write the
-* members that had not seen the written files' current versions.
-*/ var deliveryNotify = (delivery) => {
-	const notify = delivery.data["notify"];
-	return Array.isArray(notify) ? notify.filter((name) => typeof name === "string") : [];
-};
-/** The delivery numbers that ended a wait (inspect_swarm's `woken_by`). */ var waitWokenBy = (wait) => {
-	const wokenBy = wait.data["woken_by"];
-	return Array.isArray(wokenBy) ? wokenBy.filter((seq) => typeof seq === "number") : [];
-};
 /**
 * Shared samples grid: a `DataGrid` wrapper that runs client-side sort over
 * its rows via the same listing query the log list uses. Generic over the
@@ -121910,6 +121899,88 @@ var hasCommunicationEvents = (events) => events.some(isCommunicationEvent);
 	return t28;
 };
 var communicationColumns_module_default = { contentLines: "_contentLines_1rjek_2" };
+// src/app/samples/communication/communicationEntries.ts
+var isCommunicationEvent = (event) => event.event === "communication";
+var hasCommunicationEvents = (events) => events.some(isCommunicationEvent);
+/** The sample's communication events as rows, in time order. */ var communicationEntries = (events) => {
+	const ordered = events.filter(isCommunicationEvent).map((event, index) => ({
+		event,
+		index,
+		time: Date.parse(event.timestamp)
+	})).sort((a, b) => a.time - b.time || 0);
+	const keyOf = (event, index) => event.uuid ?? `communication-${index}`;
+	const starts = /* @__PURE__ */ new Map();
+	const runs = /* @__PURE__ */ new Map();
+	for (const event of events) if (event.event === "swarm" && event.kind === "swarm_start") {
+		const span = event.span_id ?? "";
+		starts.set(span, (starts.get(span) ?? 0) + 1);
+	} else if (event.event === "span_begin") {
+		const parent = event.parent_id ?? "";
+		runs.set(event.id, `${parent}#${starts.get(parent) ?? 0}`);
+	}
+	const recordKey = (event, id) => {
+		const member = event.agent_span_id;
+		return `${member ? runs.get(member) ?? "" : ""}\u0000${id}`;
+	};
+	const sends = /* @__PURE__ */ new Map();
+	const sendsByRecord = /* @__PURE__ */ new Map();
+	for (const { event, index } of ordered) {
+		if (event.kind !== "sent" || !event.send) continue;
+		const entry = {
+			type: "send",
+			key: keyOf(event, index),
+			event,
+			send: event.send,
+			deliveries: []
+		};
+		sends.set(event, entry);
+		for (const id of event.record_ids) {
+			const key = recordKey(event, id);
+			if (!sendsByRecord.has(key)) sendsByRecord.set(key, entry);
+		}
+	}
+	for (const entry of sends.values()) {
+		const replyTo = entry.send.record.reply_to;
+		if (replyTo) entry.replyTo = sendsByRecord.get(recordKey(entry.event, replyTo));
+	}
+	const entries = [];
+	for (const { event, index } of ordered) {
+		const send = sends.get(event);
+		if (send) {
+			entries.push(send);
+			continue;
+		}
+		const joined = event.kind === "delivered" ? event.record_ids.map((id) => sendsByRecord.get(recordKey(event, id))).find((entry) => entry !== void 0) : void 0;
+		if (joined) joined.deliveries.push(event);
+		else entries.push({
+			type: "line",
+			key: keyOf(event, index),
+			event
+		});
+	}
+	return entries;
+};
+/** The channels a row went through; a wait's are the ones it waited on. */ var entryChannels = (entry) => {
+	const { event } = entry;
+	if (event.channel !== null && event.channel !== void 0) return [event.channel];
+	return event.wait?.channels ?? [];
+};
+/** A row's deliveries: a send's joined ones, or a delivery row itself. */ var entryDeliveries = (entry) => {
+	if (entry.type === "send") return entry.deliveries;
+	return entry.event.kind === "delivered" ? [entry.event] : [];
+};
+/**
+* The members a delivery was news to when it was committed (inspect_swarm's
+* `notify`): a message's recipients, or for a shared-memory write the
+* members that had not seen the written files' current versions.
+*/ var deliveryNotify = (delivery) => {
+	const notify = delivery.data["notify"];
+	return Array.isArray(notify) ? notify.filter((name) => typeof name === "string") : [];
+};
+/** The delivery numbers that ended a wait (inspect_swarm's `woken_by`). */ var waitWokenBy = (wait) => {
+	const wokenBy = wait.data["woken_by"];
+	return Array.isArray(wokenBy) ? wokenBy.filter((seq) => typeof seq === "number") : [];
+};
 var CommunicationView_module_default = {
 	view: "_view_1pobl_1",
 	grid: "_grid_1pobl_9",
@@ -122072,7 +122143,7 @@ var kGridSlack = 20;
 			rowData: entries,
 			columnDefs: t8,
 			multiline,
-			getRowId: _temp$44,
+			getRowId: _temp$43,
 			selectedRowId: selectedKey,
 			onRowSelect: select,
 			onRowOpen: select,
@@ -122285,7 +122356,7 @@ var SendRow = (t0) => {
 	} else t19 = $[38];
 	let t20;
 	if ($[39] !== deliveries) {
-		t20 = deliveries.map(_temp2$31);
+		t20 = deliveries.map(_temp2$30);
 		$[39] = deliveries;
 		$[40] = t20;
 	} else t20 = $[40];
@@ -122367,7 +122438,7 @@ var LineEntry = (t0) => {
 				t5,
 				wokenBy.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: "text-style-secondary",
-					children: `woken by ${wokenBy.map(_temp4$19).join(", ")}`
+					children: `woken by ${wokenBy.map(_temp4$18).join(", ")}`
 				}) : null
 			]
 		});
@@ -122404,10 +122475,10 @@ var Time = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$44(entry_1) {
+function _temp$43(entry_1) {
 	return entry_1.key;
 }
-function _temp2$31(delivery, index) {
+function _temp2$30(delivery, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: clsx("text-style-secondary", CommunicationView_module_default.detail),
 		children: [
@@ -122425,7 +122496,7 @@ function _temp3$24(part, index) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ContentText, { text: part.text })
 	}, index);
 }
-function _temp4$19(seq) {
+function _temp4$18(seq) {
 	return `#${seq}`;
 }
 var SamplesViewOptionsPopover_module_default = {
@@ -123375,7 +123446,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	const evalDefault = useEvalDefaultSamplesView();
 	const view = useResolvedSamplesView();
 	const logFile = useCurrentLogFile();
-	const setSampleListViewAction = useStore(_temp$43);
+	const setSampleListViewAction = useStore(_temp$42);
 	let t1;
 	if ($[2] !== logFile || $[3] !== setSampleListViewAction) {
 		t1 = (next) => {
@@ -123400,7 +123471,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	if ($[7] !== allColumns || $[8] !== seedDefaultVisibility || $[9] !== setSampleListView || $[10] !== view) {
 		t2 = () => {
 			if (!allColumns || !seedDefaultVisibility) return;
-			const known = new Set(view.columns.map(_temp2$30));
+			const known = new Set(view.columns.map(_temp2$29));
 			const additions = [];
 			for (const col_0 of allColumns) {
 				const id = col_0.id;
@@ -123525,7 +123596,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 		t10 = () => {
 			if (!allColumns) return;
 			const evalCols = liftEvalView(evalDefault).columns;
-			const evalMap = new Map(evalCols.map(_temp4$18));
+			const evalMap = new Map(evalCols.map(_temp4$17));
 			const nextColumns_0 = allColumns.map((col_1) => {
 				const id_2 = col_1.id;
 				const evalVisible = evalMap.get(id_2);
@@ -123573,17 +123644,17 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	} else t11 = $[45];
 	return t11;
 }
-function _temp4$18(c_1) {
+function _temp4$17(c_1) {
 	return [c_1.id, c_1.visible];
 }
 function _temp3$23(t0) {
 	const [id_1] = t0;
 	return !id_1.startsWith(SCORE_FIELD_RAW_PREFIX);
 }
-function _temp2$30(c) {
+function _temp2$29(c) {
 	return c.id;
 }
-function _temp$43(state) {
+function _temp$42(state) {
 	return state.logsActions.setSampleListView;
 }
 // src/app/samples/list/SamplesViewOptionsPopover.tsx
@@ -123597,7 +123668,7 @@ function _temp$43(state) {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== options) {
-		t2 = options.map(_temp$42);
+		t2 = options.map(_temp$41);
 		$[1] = options;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -123722,7 +123793,7 @@ var SamplesViewOptionsPopover = (t0) => {
 	} else t8 = $[26];
 	return t8;
 };
-function _temp$42(option) {
+function _temp$41(option) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("label", {
 		className: SamplesViewOptionsPopover_module_default.row,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
@@ -123747,7 +123818,7 @@ function _temp$42(option) {
 			icon: "options",
 			onClick: (e) => {
 				e.stopPropagation();
-				setShowing(_temp$41);
+				setShowing(_temp$40);
 			},
 			subtle: true
 		});
@@ -123787,7 +123858,7 @@ function _temp$42(option) {
 	} else t4 = $[10];
 	return t4;
 };
-function _temp$41(prev) {
+function _temp$40(prev) {
 	return !prev;
 }
 var SampleDisplay_module_default = {
@@ -124057,7 +124128,7 @@ var RetryAttemptCard = (t0) => {
 	return t15;
 };
 var RetryEventsView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(19);
+	const $ = (0, import_compiler_runtime.c)(21);
 	const { retry, listId, scrollRef } = t0;
 	let ids;
 	if ($[0] !== retry.events) {
@@ -124069,63 +124140,60 @@ var RetryEventsView = (t0) => {
 	const initialCollapsed = ids;
 	const [transcriptCollapsed, setTranscriptCollapsed] = (0, import_react.useState)(void 0);
 	const [bulkCollapse, setBulkCollapse] = (0, import_react.useState)("expand");
-	let t1;
-	if ($[2] !== initialCollapsed || $[3] !== transcriptCollapsed) {
-		t1 = transcriptCollapsed ? {
-			...initialCollapsed,
-			...transcriptCollapsed
-		} : Object.keys(initialCollapsed).length > 0 ? initialCollapsed : void 0;
-		$[2] = initialCollapsed;
-		$[3] = transcriptCollapsed;
-		$[4] = t1;
-	} else t1 = $[4];
-	const effectiveCollapsed = t1;
+	const t1 = transcriptCollapsed ?? initialCollapsed;
 	let t2;
-	let t3;
-	if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[2] !== initialCollapsed) {
 		t2 = (nodeId, collapsed) => setTranscriptCollapsed((prev) => ({
-			...prev,
+			...prev ?? initialCollapsed,
 			[nodeId]: collapsed
 		}));
+		$[2] = initialCollapsed;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== bulkCollapse || $[5] !== initialCollapsed) {
 		t3 = (ids_0) => {
-			setTranscriptCollapsed(ids_0);
+			setTranscriptCollapsed(bulkCollapse === "expand" ? {
+				...ids_0,
+				...initialCollapsed
+			} : ids_0);
 			setBulkCollapse(void 0);
 		};
-		$[5] = t2;
+		$[4] = bulkCollapse;
+		$[5] = initialCollapsed;
 		$[6] = t3;
-	} else {
-		t2 = $[5];
-		t3 = $[6];
-	}
+	} else t3 = $[6];
 	let t4;
-	if ($[7] !== effectiveCollapsed) {
+	if ($[7] !== t1 || $[8] !== t2 || $[9] !== t3) {
 		t4 = {
-			transcript: effectiveCollapsed,
+			transcript: t1,
 			onCollapseTranscript: t2,
 			onSetTranscriptCollapsed: t3
 		};
-		$[7] = effectiveCollapsed;
-		$[8] = t4;
-	} else t4 = $[8];
+		$[7] = t1;
+		$[8] = t2;
+		$[9] = t3;
+		$[10] = t4;
+	} else t4 = $[10];
 	const collapseState = t4;
 	let t5;
-	if ($[9] !== retry.events) {
+	if ($[11] !== retry.events) {
 		t5 = retry.events || [];
-		$[9] = retry.events;
-		$[10] = t5;
-	} else t5 = $[10];
+		$[11] = retry.events;
+		$[12] = t5;
+	} else t5 = $[12];
 	let t6;
-	if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
 		t6 = { showSwimlanes: false };
-		$[11] = t6;
-	} else t6 = $[11];
+		$[13] = t6;
+	} else t6 = $[13];
 	let t7;
-	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[14] === Symbol.for("react.memo_cache_sentinel")) {
 		t7 = { inlineExpansionUX: true };
-		$[12] = t7;
-	} else t7 = $[12];
+		$[14] = t7;
+	} else t7 = $[14];
 	let t8;
-	if ($[13] !== bulkCollapse || $[14] !== collapseState || $[15] !== listId || $[16] !== scrollRef || $[17] !== t5) {
+	if ($[15] !== bulkCollapse || $[16] !== collapseState || $[17] !== listId || $[18] !== scrollRef || $[19] !== t5) {
 		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: "text-size-small",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
@@ -124140,13 +124208,13 @@ var RetryEventsView = (t0) => {
 				keyboardNavDisabled: true
 			})
 		});
-		$[13] = bulkCollapse;
-		$[14] = collapseState;
-		$[15] = listId;
-		$[16] = scrollRef;
-		$[17] = t5;
-		$[18] = t8;
-	} else t8 = $[18];
+		$[15] = bulkCollapse;
+		$[16] = collapseState;
+		$[17] = listId;
+		$[18] = scrollRef;
+		$[19] = t5;
+		$[20] = t8;
+	} else t8 = $[20];
 	return t8;
 };
 var RetryTerminalAnchor_module_default = {
@@ -124839,7 +124907,7 @@ function formatPlainValue(v) {
 			$[10] = t2;
 		} else t2 = $[10];
 		const initial = scores.map(t2);
-		const numbers = initial.map(_temp$40).filter(_temp2$29);
+		const numbers = initial.map(_temp$39).filter(_temp2$28);
 		const min = numbers.length ? Math.min(...numbers) : 0;
 		const range = (numbers.length ? Math.max(...numbers) : 0) - min;
 		t1 = initial.map((s_0) => {
@@ -125190,10 +125258,10 @@ function makeCompare(column) {
 		return as.localeCompare(bs, void 0, { numeric: true });
 	};
 }
-function _temp$40(s) {
+function _temp$39(s) {
 	return typeof s.value === "number" ? s.value : null;
 }
-function _temp2$29(v) {
+function _temp2$28(v) {
 	return v !== null;
 }
 function _temp3$22(s_2) {
@@ -125248,7 +125316,7 @@ var MetaLine = (t0) => {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== items) {
-		t2 = items.map(_temp$39);
+		t2 = items.map(_temp$38);
 		$[1] = items;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -125365,7 +125433,7 @@ var FieldLabel = (t0) => {
 				key: "task",
 				content: taskName
 			});
-			const fallbackModels = [...new Set((fields.model_fallbacks ?? []).map(_temp2$28))];
+			const fallbackModels = [...new Set((fields.model_fallbacks ?? []).map(_temp2$27))];
 			if (modelText || fallbackModels.length > 0) {
 				const t20 = fallbackModels.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("em", { children: ` (fallback → ${fallbackModels.join(", ")})` });
 				let t21;
@@ -125653,7 +125721,7 @@ var FieldLabel = (t0) => {
 	} else t22 = $[78];
 	return t22;
 };
-function _temp$39(item, idx) {
+function _temp$38(item, idx) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [idx > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: SampleSummaryView_module_default.metaSep,
 		children: "·"
@@ -125662,7 +125730,7 @@ function _temp$39(item, idx) {
 		children: item.content
 	})] }, item.key);
 }
-function _temp2$28(f) {
+function _temp2$27(f) {
 	return f.fallback_model;
 }
 function _temp3$21(acc, s) {
@@ -126803,7 +126871,7 @@ var SampleScannerPicker = (t0) => {
 	const handleChange = t1;
 	let t2;
 	if ($[2] !== scanners) {
-		t2 = scanners.map(_temp$38);
+		t2 = scanners.map(_temp$37);
 		$[2] = scanners;
 		$[3] = t2;
 	} else t2 = $[3];
@@ -126827,7 +126895,7 @@ var SampleScannerPicker = (t0) => {
 	} else t3 = $[7];
 	return t3;
 };
-function _temp$38(scanner) {
+function _temp$37(scanner) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VscodeOption, {
 		value: scanner,
 		children: scanner
@@ -126841,24 +126909,23 @@ var SampleScansSidebar_module_default = {
 var EMPTY_COLLAPSE = {};
 var noopCollapse = () => {};
 var TranscriptPreview = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(4);
+	const $ = (0, import_compiler_runtime.c)(3);
 	const { id, events } = t0;
-	const { eventNodes, defaultCollapsedIds } = useEventNodes(events, false);
+	const { eventNodes } = useEventNodes(events, false);
 	let t1;
-	if ($[0] !== defaultCollapsedIds || $[1] !== eventNodes || $[2] !== id) {
+	if ($[0] !== eventNodes || $[1] !== id) {
 		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptViewNodes, {
 			id,
 			eventNodes,
-			defaultCollapsedIds,
+			defaultCollapsedIds: EMPTY_COLLAPSE,
 			collapsedTranscript: EMPTY_COLLAPSE,
 			onCollapseTranscript: noopCollapse,
 			keyboardNavDisabled: true
 		});
-		$[0] = defaultCollapsedIds;
-		$[1] = eventNodes;
-		$[2] = id;
-		$[3] = t1;
-	} else t1 = $[3];
+		$[0] = eventNodes;
+		$[1] = id;
+		$[2] = t1;
+	} else t1 = $[2];
 	return t1;
 };
 /**
@@ -127404,7 +127471,7 @@ var SampleScoresView = (t0) => {
 		const scoreInput = inputString(sample.input);
 		if (sample.choices && sample.choices.length > 0) {
 			scoreInput.push("");
-			scoreInput.push(...sample.choices.map(_temp$37));
+			scoreInput.push(...sample.choices.map(_temp$36));
 		}
 		if ($[17] !== className) {
 			t7 = clsx("container-fluid", className, "font-size-base");
@@ -127541,7 +127608,7 @@ var SampleScoresView = (t0) => {
 	} else t15 = $[46];
 	return t15;
 };
-function _temp$37(choice, index) {
+function _temp$36(choice, index) {
 	return `${String.fromCharCode(65 + index)}) ${choice}`;
 }
 var Terminals_module_default = {
@@ -129166,7 +129233,7 @@ var kRulerMinGap = .05;
 	} else t5 = $[16];
 	let t6;
 	if ($[17] !== sample) {
-		t6 = rulerMarks(sample).map(_temp$36);
+		t6 = rulerMarks(sample).map(_temp$35);
 		$[17] = sample;
 		$[18] = t6;
 	} else t6 = $[18];
@@ -129626,7 +129693,7 @@ var useScrub = (playbackDuration, onScrub, onScrubStart) => {
 	} else t5 = $[12];
 	return t5;
 };
-function _temp$36(t0) {
+function _temp$35(t0) {
 	const { time: time_0, at, end } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: clsx(Terminals_module_default.rulerLabel, end && Terminals_module_default.rulerLabelEnd),
@@ -129674,7 +129741,7 @@ var SharedTerminals = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(92);
 	const { id, sample, agent, scrollRef, fill, onFullscreen, resume, onSuspend } = t0;
 	const rootRef = (0, import_react.useRef)(null);
-	const setTerminalsViewOpen = useStore(_temp$35);
+	const setTerminalsViewOpen = useStore(_temp$34);
 	let t1;
 	if ($[0] !== setTerminalsViewOpen) {
 		t1 = () => {
@@ -129939,7 +130006,7 @@ var SharedTerminals = (t0) => {
 		focusSession ? `${focusSession.name} focused` : void 0,
 		focusCommand ? `$ ${commandLabel(focusCommand.command)}` : void 0,
 		`${agent.sessions.filter((session_7) => sessionPhase(session_7, real) === "open").length} open`
-	].filter(_temp2$27).join(" · ") : void 0;
+	].filter(_temp2$26).join(" · ") : void 0;
 	let t14;
 	if ($[30] !== allocation || $[31] !== states) {
 		t14 = () => {
@@ -130146,10 +130213,10 @@ var SharedTerminals = (t0) => {
 	return t32;
 };
 var isEditable = (target) => target instanceof HTMLElement && (target.isContentEditable || target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement);
-function _temp$35(state) {
+function _temp$34(state) {
 	return state.sampleActions.setTerminalsViewOpen;
 }
-function _temp2$27(part) {
+function _temp2$26(part) {
 	return part !== void 0;
 }
 // src/app/samples/transcript/chunked/ChunkedRowView.tsx
@@ -130170,8 +130237,8 @@ var summarizeChildren = (span) => {
 * may be unfetched — collapsing a span covering a million events costs
 * nothing); runs render as one merged row.
 */ var ChunkedRowView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(25);
-	const { row, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(29);
+	const { row, eventCallbacks, collapsedOverrides } = t0;
 	let t1;
 	if ($[0] !== row) {
 		t1 = row.kind === "event" ? eventNode(row.ev, rowNodeId(row), row.depth) : void 0;
@@ -130248,17 +130315,30 @@ var summarizeChildren = (span) => {
 		} else t4 = $[21];
 		return t4;
 	}
+	if (!node) return null;
 	let t2;
-	if ($[22] !== eventCallbacks || $[23] !== node) {
-		t2 = node ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedEventNode, {
+	if ($[22] !== collapsedOverrides || $[23] !== eventCallbacks || $[24] !== node) {
+		t2 = eventCallbacks && isDiffOnlyStateChange(node.event) ? {
+			...eventCallbacks,
+			getCollapsed: (id) => id === node.id ? collapsedOverrides?.[id] ?? true : eventCallbacks.getCollapsed?.(id) ?? false
+		} : eventCallbacks;
+		$[22] = collapsedOverrides;
+		$[23] = eventCallbacks;
+		$[24] = node;
+		$[25] = t2;
+	} else t2 = $[25];
+	const callbacks = t2;
+	let t3;
+	if ($[26] !== callbacks || $[27] !== node) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedEventNode, {
 			node,
-			eventCallbacks
-		}) : null;
-		$[22] = eventCallbacks;
-		$[23] = node;
-		$[24] = t2;
-	} else t2 = $[24];
-	return t2;
+			eventCallbacks: callbacks
+		});
+		$[26] = callbacks;
+		$[27] = node;
+		$[28] = t3;
+	} else t3 = $[28];
+	return t3;
 };
 var ChunkedTranscriptPanel_module_default = {
 	layout: "_layout_6xi98_1",
@@ -130628,7 +130708,8 @@ var ChunkedTranscriptPanel_module_default = {
 							style: { paddingLeft: `${slot.row.depth <= 1 ? slot.row.depth * .7 : (.7 + slot.row.depth - 1) * 1}em` },
 							children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChunkedRowView, {
 								row: slot.row,
-								eventCallbacks
+								eventCallbacks,
+								collapsedOverrides
 							})
 						}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { className: ChunkedTranscriptPanel_module_default.placeholder })
 					}, item.key);
@@ -130668,7 +130749,7 @@ var eventTypes = {
 var useTranscriptFilter = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(26);
 	const defaultExcludeEvents = t0 === void 0 ? kDefaultExcludeEvents : t0;
-	const stored = useStore(_temp$34);
+	const stored = useStore(_temp$33);
 	let t1;
 	if ($[0] !== defaultExcludeEvents || $[1] !== stored) {
 		t1 = stored ?? [...defaultExcludeEvents];
@@ -130677,7 +130758,7 @@ var useTranscriptFilter = (t0) => {
 		$[2] = t1;
 	} else t1 = $[2];
 	const filtered = t1;
-	const setFilteredEventTypes = useStore(_temp2$26);
+	const setFilteredEventTypes = useStore(_temp2$25);
 	let t2;
 	if ($[3] !== filtered || $[4] !== setFilteredEventTypes) {
 		t2 = (type, isFiltered) => {
@@ -130786,10 +130867,10 @@ var useTranscriptFilter = (t0) => {
 	} else t8 = $[25];
 	return t8;
 };
-function _temp$34(state) {
+function _temp$33(state) {
 	return state.sample.eventFilter.filteredTypes;
 }
-function _temp2$26(state_0) {
+function _temp2$25(state_0) {
 	return state_0.sampleActions.setFilteredEventTypes;
 }
 function _temp3$20(col_0) {
@@ -130953,7 +131034,7 @@ var useInspectSearchPanelState = (t0) => {
 		$[5] = t2;
 	} else t2 = $[5];
 	const stored = useStore(t2);
-	const setSearchPanelState = useStore(_temp$33);
+	const setSearchPanelState = useStore(_temp$32);
 	let t3;
 	if ($[6] !== stored) {
 		t3 = normalizeSearchPanelState(stored);
@@ -130983,7 +131064,7 @@ var useInspectSearchPanelState = (t0) => {
 };
 var useInspectSearchModelHistory = () => {
 	const $ = (0, import_compiler_runtime.c)(3);
-	const history = useUserSettings(_temp2$25);
+	const history = useUserSettings(_temp2$24);
 	const record = useUserSettings(_temp3$19);
 	let t0;
 	if ($[0] !== history || $[1] !== record) {
@@ -131016,10 +131097,10 @@ var useInspectSearchNavigation = (t0) => {
 	} else t1 = $[4];
 	return t1;
 };
-function _temp$33(s_0) {
+function _temp$32(s_0) {
 	return s_0.searchActions.setSearchPanelState;
 }
-function _temp2$25(s) {
+function _temp2$24(s) {
 	return s.searchModelHistory;
 }
 function _temp3$19(s_0) {
@@ -131408,9 +131489,9 @@ var TranscriptFilterPopover = (t0) => {
 * Renders the Transcript Virtual List, with optional timeline swimlanes
 * when the sample provides timeline data.
 */ var TranscriptPanel = /*#__PURE__*/ (0, import_react.memo)((props) => {
-	const $ = (0, import_compiler_runtime.c)(113);
+	const $ = (0, import_compiler_runtime.c)(109);
 	const { id, scrollRef, onHeaderResetAnchor, onHeaderSetHidden, chromeNavOwnsRef, events, running, backfilling, scrollToTopOnFinish, initialEventId, initialMessageId, followRequested, offsetTop, timelines: serverTimelines, eventNodeContext, rightRail, defaultExcludeEvents: defaultExcludeEventsProp, selection } = props;
-	const storedEventTypes = useStore(_temp$32);
+	const storedEventTypes = useStore(_temp$31);
 	let t0;
 	if ($[0] !== defaultExcludeEventsProp || $[1] !== events) {
 		t0 = defaultExcludeEventsProp ?? dynamicDefaultExcludeEvents(events);
@@ -131421,9 +131502,9 @@ var TranscriptFilterPopover = (t0) => {
 	const defaultExcludeEvents = t0;
 	const filteredEventTypes = storedEventTypes ?? defaultExcludeEvents;
 	const { isDefaultFilter } = useTranscriptFilter(defaultExcludeEvents);
-	const timelineSelected = useStore(_temp2$24);
+	const timelineSelected = useStore(_temp2$23);
 	const setTimelineSelectedStore = useStore(_temp3$18);
-	const activeTimelineIndex = useStore(_temp4$17);
+	const activeTimelineIndex = useStore(_temp4$16);
 	const setActiveTimelineIndex = useStore(_temp5$9);
 	const [, setSearchParams] = useSearchParams();
 	let t1;
@@ -131608,157 +131689,142 @@ var TranscriptFilterPopover = (t0) => {
 	const outlineCollapsed = outlineCollapsedRaw ?? false;
 	const selectedOutlineId = useStore(_temp13$3);
 	const setSelectedOutlineId = useStore(_temp14$3);
-	let t19;
-	let t20;
-	if ($[48] !== initialEventId || $[49] !== setSelectedOutlineId) {
-		t19 = () => {
-			if (initialEventId) setSelectedOutlineId(initialEventId);
-		};
-		t20 = [initialEventId, setSelectedOutlineId];
-		$[48] = initialEventId;
-		$[49] = setSelectedOutlineId;
-		$[50] = t19;
-		$[51] = t20;
-	} else {
-		t19 = $[50];
-		t20 = $[51];
-	}
-	(0, import_react.useEffect)(t19, t20);
+	useMirrorToStore(initialEventId || void 0, setSelectedOutlineId);
 	const builder = useSampleUrlBuilder();
 	const { logPath: urlLogPath, id: urlSampleId, epoch: urlEpoch } = useLogOrSampleRouteParams();
 	const logFile = useCurrentLogFile();
 	const logDir = useLogDir();
-	let t21;
-	if ($[52] !== builder || $[53] !== logDir || $[54] !== logFile || $[55] !== urlEpoch || $[56] !== urlLogPath || $[57] !== urlSampleId) {
-		t21 = (eventId) => {
+	let t19;
+	if ($[48] !== builder || $[49] !== logDir || $[50] !== logFile || $[51] !== urlEpoch || $[52] !== urlLogPath || $[53] !== urlSampleId) {
+		t19 = (eventId) => {
 			let targetLogPath = urlLogPath;
 			if (!targetLogPath && logFile) targetLogPath = makeLogsPath(logFile, logDir);
 			if (!targetLogPath) return;
 			return sampleEventUrl(builder, eventId, targetLogPath, urlSampleId, urlEpoch);
 		};
-		$[52] = builder;
-		$[53] = logDir;
-		$[54] = logFile;
-		$[55] = urlEpoch;
-		$[56] = urlLogPath;
-		$[57] = urlSampleId;
-		$[58] = t21;
-	} else t21 = $[58];
-	const getEventUrl = t21;
-	let t22;
-	if ($[59] !== getEventUrl) {
-		t22 = (eventId_0) => toFullUrlMaybe(getEventUrl(eventId_0));
-		$[59] = getEventUrl;
-		$[60] = t22;
-	} else t22 = $[60];
-	const getFullEventUrl = t22;
+		$[48] = builder;
+		$[49] = logDir;
+		$[50] = logFile;
+		$[51] = urlEpoch;
+		$[52] = urlLogPath;
+		$[53] = urlSampleId;
+		$[54] = t19;
+	} else t19 = $[54];
+	const getEventUrl = t19;
+	let t20;
+	if ($[55] !== getEventUrl) {
+		t20 = (eventId_0) => toFullUrlMaybe(getEventUrl(eventId_0));
+		$[55] = getEventUrl;
+		$[56] = t20;
+	} else t20 = $[56];
+	const getFullEventUrl = t20;
 	const getEventFocusUrl = useSampleEventFocusUrlBuilder();
 	const onNavigatedToEvent = useReflectEventNavigationInUrl(setSearchParams);
-	const renderLink = _temp15$3;
+	const renderLink = _temp15$2;
 	const navigate = useNavigate();
 	const onOpenEventFocus = useOpenEventFocus();
-	let t23;
-	if ($[61] !== getEventUrl || $[62] !== navigate || $[63] !== setTimelineSelected) {
-		t23 = (eventId_1, selectedKey) => {
+	let t21;
+	if ($[57] !== getEventUrl || $[58] !== navigate || $[59] !== setTimelineSelected) {
+		t21 = (eventId_1, selectedKey) => {
 			const url_0 = getEventUrl(eventId_1);
 			if (!url_0) return;
 			if (selectedKey) setTimelineSelected(selectedKey);
 			navigate(url_0, { replace: true });
 		};
-		$[61] = getEventUrl;
-		$[62] = navigate;
-		$[63] = setTimelineSelected;
-		$[64] = t23;
-	} else t23 = $[64];
-	const onMarkerNavigate = t23;
+		$[57] = getEventUrl;
+		$[58] = navigate;
+		$[59] = setTimelineSelected;
+		$[60] = t21;
+	} else t21 = $[60];
+	const onMarkerNavigate = t21;
 	const eventsListRef = (0, import_react.useRef)(null);
-	let t24;
-	if ($[65] === Symbol.for("react.memo_cache_sentinel")) {
-		t24 = (eventId_2) => {
+	let t22;
+	if ($[61] === Symbol.for("react.memo_cache_sentinel")) {
+		t22 = (eventId_2) => {
 			eventsListRef.current?.scrollToEvent(eventId_2);
 		};
-		$[65] = t24;
-	} else t24 = $[65];
-	const onOutlineNavigate = t24;
-	let t25;
-	if ($[66] !== activeTimeline || $[67] !== onMarkerNavigate || $[68] !== serverTimelines || $[69] !== timelineSelection) {
-		t25 = {
+		$[61] = t22;
+	} else t22 = $[61];
+	const onOutlineNavigate = t22;
+	let t23;
+	if ($[62] !== activeTimeline || $[63] !== onMarkerNavigate || $[64] !== serverTimelines || $[65] !== timelineSelection) {
+		t23 = {
 			selection: timelineSelection,
 			active: activeTimeline,
 			serverTimelines,
 			showSwimlanes: "auto",
 			onMarkerNavigate
 		};
-		$[66] = activeTimeline;
-		$[67] = onMarkerNavigate;
-		$[68] = serverTimelines;
-		$[69] = timelineSelection;
-		$[70] = t25;
-	} else t25 = $[70];
-	let t26;
-	if ($[71] !== headroomHidden || $[72] !== onHeadroomResetAnchor || $[73] !== onHeadroomSetHidden) {
-		t26 = {
+		$[62] = activeTimeline;
+		$[63] = onMarkerNavigate;
+		$[64] = serverTimelines;
+		$[65] = timelineSelection;
+		$[66] = t23;
+	} else t23 = $[66];
+	let t24;
+	if ($[67] !== headroomHidden || $[68] !== onHeadroomResetAnchor || $[69] !== onHeadroomSetHidden) {
+		t24 = {
 			hidden: headroomHidden,
 			onSetHidden: onHeadroomSetHidden,
 			onResetAnchor: onHeadroomResetAnchor
 		};
-		$[71] = headroomHidden;
-		$[72] = onHeadroomResetAnchor;
-		$[73] = onHeadroomSetHidden;
-		$[74] = t26;
-	} else t26 = $[74];
-	let t27;
-	if ($[75] !== followRequested || $[76] !== initialEventId || $[77] !== initialMessageId) {
-		t27 = {
+		$[67] = headroomHidden;
+		$[68] = onHeadroomResetAnchor;
+		$[69] = onHeadroomSetHidden;
+		$[70] = t24;
+	} else t24 = $[70];
+	let t25;
+	if ($[71] !== followRequested || $[72] !== initialEventId || $[73] !== initialMessageId) {
+		t25 = {
 			eventId: initialEventId,
 			messageId: initialMessageId,
 			follow: followRequested
 		};
-		$[75] = followRequested;
-		$[76] = initialEventId;
-		$[77] = initialMessageId;
-		$[78] = t27;
-	} else t27 = $[78];
+		$[71] = followRequested;
+		$[72] = initialEventId;
+		$[73] = initialMessageId;
+		$[74] = t25;
+	} else t25 = $[74];
+	let t26;
+	if ($[75] === Symbol.for("react.memo_cache_sentinel")) {
+		t26 = isHostedEnvironment();
+		$[75] = t26;
+	} else t26 = $[75];
+	const t27 = outlineCollapsed ? "Show transcript outline" : "Hide transcript outline";
 	let t28;
-	if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
-		t28 = isHostedEnvironment();
-		$[79] = t28;
-	} else t28 = $[79];
-	const t29 = outlineCollapsed ? "Show transcript outline" : "Hide transcript outline";
-	let t30;
-	if ($[80] !== outlineCollapsed || $[81] !== selectedOutlineId || $[82] !== setOutlineCollapsed || $[83] !== setSelectedOutlineId || $[84] !== t29) {
-		t30 = {
+	if ($[76] !== outlineCollapsed || $[77] !== selectedOutlineId || $[78] !== setOutlineCollapsed || $[79] !== setSelectedOutlineId || $[80] !== t27) {
+		t28 = {
 			collapsed: outlineCollapsed,
 			onCollapsedChange: setOutlineCollapsed,
-			toggleTitle: t29,
+			toggleTitle: t27,
 			renderLink,
 			onNavigateToEvent: onOutlineNavigate,
 			selectedId: selectedOutlineId,
 			setSelectedId: setSelectedOutlineId,
 			scrollRef: outlineScrollRef
 		};
-		$[80] = outlineCollapsed;
-		$[81] = selectedOutlineId;
-		$[82] = setOutlineCollapsed;
-		$[83] = setSelectedOutlineId;
-		$[84] = t29;
-		$[85] = t30;
-	} else t30 = $[85];
-	const t31 = backfilling && isDefaultFilter ? "Loading events" : running && isDefaultFilter ? "Sample is starting" : filteredEventTypes.length > 0 ? "The currently applied filter hides all events." : void 0;
-	const t32 = (running || backfilling) && isDefaultFilter;
-	let t33;
-	if ($[86] !== t31 || $[87] !== t32) {
-		t33 = {
-			text: t31,
-			busy: t32
+		$[76] = outlineCollapsed;
+		$[77] = selectedOutlineId;
+		$[78] = setOutlineCollapsed;
+		$[79] = setSelectedOutlineId;
+		$[80] = t27;
+		$[81] = t28;
+	} else t28 = $[81];
+	const t29 = backfilling && isDefaultFilter ? "Loading events" : running && isDefaultFilter ? "Sample is starting" : filteredEventTypes.length > 0 ? "The currently applied filter hides all events." : void 0;
+	const t30 = (running || backfilling) && isDefaultFilter;
+	let t31;
+	if ($[82] !== t29 || $[83] !== t30) {
+		t31 = {
+			text: t29,
+			busy: t30
 		};
-		$[86] = t31;
-		$[87] = t32;
-		$[88] = t33;
-	} else t33 = $[88];
-	let t34;
-	if ($[89] !== backfilling || $[90] !== bulkCollapse || $[91] !== collapseState || $[92] !== eventNodeContext || $[93] !== events || $[94] !== filteredEventTypes || $[95] !== getEventFocusUrl || $[96] !== getFullEventUrl || $[97] !== id || $[98] !== offsetTop || $[99] !== onNavigatedToEvent || $[100] !== onOpenEventFocus || $[101] !== rightRail || $[102] !== running || $[103] !== scrollRef || $[104] !== scrollToTopOnFinish || $[105] !== selection || $[106] !== showFind || $[107] !== t25 || $[108] !== t26 || $[109] !== t27 || $[110] !== t30 || $[111] !== t33) {
-		t34 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
+		$[82] = t29;
+		$[83] = t30;
+		$[84] = t31;
+	} else t31 = $[84];
+	let t32;
+	if ($[85] !== backfilling || $[86] !== bulkCollapse || $[87] !== collapseState || $[88] !== eventNodeContext || $[89] !== events || $[90] !== filteredEventTypes || $[91] !== getEventFocusUrl || $[92] !== getFullEventUrl || $[93] !== id || $[94] !== offsetTop || $[95] !== onNavigatedToEvent || $[96] !== onOpenEventFocus || $[97] !== rightRail || $[98] !== running || $[99] !== scrollRef || $[100] !== scrollToTopOnFinish || $[101] !== selection || $[102] !== showFind || $[103] !== t23 || $[104] !== t24 || $[105] !== t25 || $[106] !== t28 || $[107] !== t31) {
+		t32 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
 			events,
 			hiddenEventTypes: filteredEventTypes,
 			running,
@@ -131766,63 +131832,63 @@ var TranscriptFilterPopover = (t0) => {
 			scrollToTopOnFinish,
 			scrollRef,
 			offsetTop,
-			timeline: t25,
-			headroom: t26,
+			timeline: t23,
+			headroom: t24,
 			eventNodeContext,
 			listId: id,
-			deepLink: t27,
+			deepLink: t25,
 			getEventUrl: getFullEventUrl,
 			getEventFocusUrl,
 			onOpenEventFocus,
 			onNavigatedToEvent,
 			keyboardNavDisabled: showFind,
 			selection,
-			linkingEnabled: t28,
+			linkingEnabled: t26,
 			bulkCollapse,
 			collapseState,
 			eventsListRef,
 			rightRail,
-			outline: t30,
-			empty: t33
+			outline: t28,
+			empty: t31
 		});
-		$[89] = backfilling;
-		$[90] = bulkCollapse;
-		$[91] = collapseState;
-		$[92] = eventNodeContext;
-		$[93] = events;
-		$[94] = filteredEventTypes;
-		$[95] = getEventFocusUrl;
-		$[96] = getFullEventUrl;
-		$[97] = id;
-		$[98] = offsetTop;
-		$[99] = onNavigatedToEvent;
-		$[100] = onOpenEventFocus;
-		$[101] = rightRail;
-		$[102] = running;
-		$[103] = scrollRef;
-		$[104] = scrollToTopOnFinish;
-		$[105] = selection;
-		$[106] = showFind;
-		$[107] = t25;
-		$[108] = t26;
-		$[109] = t27;
-		$[110] = t30;
-		$[111] = t33;
-		$[112] = t34;
-	} else t34 = $[112];
-	return t34;
+		$[85] = backfilling;
+		$[86] = bulkCollapse;
+		$[87] = collapseState;
+		$[88] = eventNodeContext;
+		$[89] = events;
+		$[90] = filteredEventTypes;
+		$[91] = getEventFocusUrl;
+		$[92] = getFullEventUrl;
+		$[93] = id;
+		$[94] = offsetTop;
+		$[95] = onNavigatedToEvent;
+		$[96] = onOpenEventFocus;
+		$[97] = rightRail;
+		$[98] = running;
+		$[99] = scrollRef;
+		$[100] = scrollToTopOnFinish;
+		$[101] = selection;
+		$[102] = showFind;
+		$[103] = t23;
+		$[104] = t24;
+		$[105] = t25;
+		$[106] = t28;
+		$[107] = t31;
+		$[108] = t32;
+	} else t32 = $[108];
+	return t32;
 });
 TranscriptPanel.displayName = "TranscriptPanel";
-function _temp$32(state) {
+function _temp$31(state) {
 	return state.sample.eventFilter.filteredTypes;
 }
-function _temp2$24(state_0) {
+function _temp2$23(state_0) {
 	return state_0.sample.timelineSelected;
 }
 function _temp3$18(state_1) {
 	return state_1.sampleActions.setTimelineSelected;
 }
-function _temp4$17(state_2) {
+function _temp4$16(state_2) {
 	return state_2.sample.activeTimelineIndex;
 }
 function _temp5$9(state_3) {
@@ -131855,7 +131921,7 @@ function _temp13$3(state_11) {
 function _temp14$3(state_12) {
 	return state_12.sampleActions.setSelectedOutlineId;
 }
-function _temp15$3(url, children) {
+function _temp15$2(url, children) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Link, {
 		to: routeFromFullUrl(url),
 		replace: true,
@@ -131881,10 +131947,10 @@ function _temp15$3(url, children) {
 		$[2] = t2;
 	} else t2 = $[2];
 	const key = useVisitId(t2);
-	const stored = useStore(_temp$31);
-	const setActive = useStore(_temp2$23);
+	const stored = useStore(_temp$30);
+	const setActive = useStore(_temp2$22);
 	const setSelection = useStore(_temp3$17);
-	const clear = useStore(_temp4$16);
+	const clear = useStore(_temp4$15);
 	const reset = useStore(_temp5$8);
 	const current = item !== void 0 && stored.key === key ? stored : void 0;
 	const active = current?.active ?? false;
@@ -131984,27 +132050,66 @@ function _temp15$3(url, children) {
 	} else t6 = $[26];
 	return t6;
 };
-function _temp$31(state) {
+function _temp$30(state) {
 	return state.sample.evidenceSelection;
 }
-function _temp2$23(state_0) {
+function _temp2$22(state_0) {
 	return state_0.sampleActions.setEvidenceSelectionActive;
 }
 function _temp3$17(state_1) {
 	return state_1.sampleActions.setEvidenceSelection;
 }
-function _temp4$16(state_2) {
+function _temp4$15(state_2) {
 	return state_2.sampleActions.clearEvidenceSelection;
 }
 function _temp5$8(state_3) {
 	return state_3.sampleActions.resetEvidenceSelection;
 }
+// src/app/samples/useSampleTabs.ts
+var useSampleTabs = (sampleData) => {
+	const $ = (0, import_compiler_runtime.c)(7);
+	const { sampleTabId } = useLogOrSampleRouteParams();
+	const { sample } = sampleData;
+	const events = sample?.events || sampleData.running;
+	const hasNoTranscript = sample !== void 0 && sample.events.length < 1 && sampleData.chunked === void 0;
+	let t0;
+	if ($[0] !== events || $[1] !== hasNoTranscript || $[2] !== sample || $[3] !== sampleTabId) {
+		const hasCommunicationTab = hasCommunicationEvents(events);
+		let t1;
+		if ($[5] !== sample) {
+			t1 = !!sample?.sentinel_stats && Object.keys(sample.sentinel_stats).length > 0;
+			$[5] = sample;
+			$[6] = t1;
+		} else t1 = $[6];
+		const tabs = {
+			hasCommunicationTab,
+			hasSentinelsTab: t1,
+			hasActivityTab: hasEventTimestamps(events)
+		};
+		t0 = {
+			selectedTab: selectSampleTab(sampleTabId, hasNoTranscript, tabs),
+			...tabs
+		};
+		$[0] = events;
+		$[1] = hasNoTranscript;
+		$[2] = sample;
+		$[3] = sampleTabId;
+		$[4] = t0;
+	} else t0 = $[4];
+	return t0;
+};
+var selectSampleTab = (urlTab, hasNoTranscript, tabs) => {
+	const tab = sampleTabAlias(urlTab || (hasNoTranscript ? "messages" : "transcript"));
+	if (tab === "communication" && !tabs.hasCommunicationTab || tab === "activity" && !tabs.hasActivityTab) return kSampleTranscriptTabId;
+	if (tab === "sentinels" && !tabs.hasSentinelsTab) return kSampleInfoTabId;
+	return tab;
+};
 // src/app/samples/SampleDisplay.tsx
 var kNoMessageRows = [];
 /**
 * Component to display a sample with relevant context and visibility control.
 */ var SampleDisplay = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(448);
+	const $ = (0, import_compiler_runtime.c)(431);
 	const { id, scrollRef, showActivity } = t0;
 	const prefix = useRoutePrefix();
 	const sampleData = useSelectedEvalSampleData();
@@ -132025,23 +132130,30 @@ var kNoMessageRows = [];
 		$[2] = t1;
 	} else t1 = $[2];
 	useDocumentTitleText(t1);
-	const selectedTab = useStore(_temp$30);
-	const setSelectedTab = useStore(_temp2$22);
+	const { selectedTab: effectiveSelectedTab, hasCommunicationTab, hasSentinelsTab, hasActivityTab } = useSampleTabs(sampleData);
 	const isChunked = sampleData.chunked !== void 0;
+	const visitHandle = useCurrentSampleHandle();
+	const visitId = useVisitId(`${visitHandle?.logFile}-${visitHandle?.id}-${visitHandle?.epoch}`);
+	const transcriptListId = `sample-display-transcript-display-${id}-${visitId}`;
+	const chatListId = `sample-display-chat-${id}-${visitId}`;
+	const removeBagsByPrefix = useStore(_temp$29);
 	let t2;
 	let t3;
-	if ($[3] !== isChunked || $[4] !== sample || $[5] !== setSelectedTab) {
+	if ($[3] !== chatListId || $[4] !== removeBagsByPrefix || $[5] !== transcriptListId) {
 		t2 = () => {
-			if (sample !== void 0 && sample.events.length < 1 && !isChunked) setSelectedTab(kSampleMessagesTabId);
+			const snapshotBagPrefixes = [`chat-${chatListId}`, transcriptListId];
+			return () => {
+				for (const prefix_0 of snapshotBagPrefixes) removeBagsByPrefix(prefix_0);
+			};
 		};
 		t3 = [
-			sample,
-			isChunked,
-			setSelectedTab
+			chatListId,
+			transcriptListId,
+			removeBagsByPrefix
 		];
-		$[3] = isChunked;
-		$[4] = sample;
-		$[5] = setSelectedTab;
+		$[3] = chatListId;
+		$[4] = removeBagsByPrefix;
+		$[5] = transcriptListId;
 		$[6] = t2;
 		$[7] = t3;
 	} else {
@@ -132049,335 +132161,264 @@ var kNoMessageRows = [];
 		t3 = $[7];
 	}
 	(0, import_react.useEffect)(t2, t3);
-	const visitHandle = useCurrentSampleHandle();
-	const visitId = useVisitId(`${visitHandle?.logFile}-${visitHandle?.id}-${visitHandle?.epoch}`);
-	const transcriptListId = `sample-display-transcript-display-${id}-${visitId}`;
-	const chatListId = `sample-display-chat-${id}-${visitId}`;
-	const removeBagsByPrefix = useStore(_temp3$16);
-	let t4;
-	let t5;
-	if ($[8] !== chatListId || $[9] !== removeBagsByPrefix || $[10] !== transcriptListId) {
-		t4 = () => {
-			const snapshotBagPrefixes = [`chat-${chatListId}`, transcriptListId];
-			return () => {
-				for (const prefix_0 of snapshotBagPrefixes) removeBagsByPrefix(prefix_0);
-			};
-		};
-		t5 = [
-			chatListId,
-			transcriptListId,
-			removeBagsByPrefix
-		];
-		$[8] = chatListId;
-		$[9] = removeBagsByPrefix;
-		$[10] = transcriptListId;
-		$[11] = t4;
-		$[12] = t5;
-	} else {
-		t4 = $[11];
-		t5 = $[12];
-	}
-	(0, import_react.useEffect)(t4, t5);
 	const navigate = useNavigate();
 	const tabsRef = (0, import_react.useRef)(null);
 	const tabsHeight = useElementHeight(tabsRef);
 	const selectedSampleSummary = useSelectedSampleSummary();
 	const sampleEvents = sample?.events || runningSampleData;
-	let t6;
-	if ($[13] !== runningSampleData || $[14] !== sampleData.status || $[15] !== selectedSampleSummary) {
-		t6 = isRunning(selectedSampleSummary, runningSampleData, sampleData.status);
-		$[13] = runningSampleData;
-		$[14] = sampleData.status;
-		$[15] = selectedSampleSummary;
-		$[16] = t6;
-	} else t6 = $[16];
-	const running = t6;
+	let t4;
+	if ($[8] !== runningSampleData || $[9] !== sampleData.status || $[10] !== selectedSampleSummary) {
+		t4 = isRunning(selectedSampleSummary, runningSampleData, sampleData.status);
+		$[8] = runningSampleData;
+		$[9] = sampleData.status;
+		$[10] = selectedSampleSummary;
+		$[11] = t4;
+	} else t4 = $[11];
+	const running = t4;
 	const { logPath: urlLogPath, id: urlSampleId, epoch: urlEpoch, sampleTabId } = useLogOrSampleRouteParams();
-	const clearSampleTab = useStore(_temp4$15);
-	const hideFind = useStore(_temp5$7);
-	let t7;
-	if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
-		t7 = { defaultValue: false };
-		$[17] = t7;
-	} else t7 = $[17];
-	const [communicationMultiline, setCommunicationMultiline] = useProperty("sample-communication", "multiline", t7);
-	let t8;
-	if ($[18] !== clearSampleTab) {
-		t8 = () => {
-			clearSampleTab();
-		};
-		$[18] = clearSampleTab;
-		$[19] = t8;
-	} else t8 = $[19];
-	useUnmount(t8);
-	const routedTab = sampleTabId || selectedTab;
-	let t9;
-	if ($[20] !== sampleEvents) {
-		t9 = hasCommunicationEvents(sampleEvents);
-		$[20] = sampleEvents;
-		$[21] = t9;
-	} else t9 = $[21];
-	const hasCommunicationTab = t9;
-	let t10;
-	if ($[22] !== routedTab) {
-		t10 = routedTab ? sampleTabAlias(routedTab) : routedTab;
-		$[22] = routedTab;
-		$[23] = t10;
-	} else t10 = $[23];
-	const aliasedTab = t10;
-	let t11;
-	if ($[24] !== sample) {
-		t11 = !!sample?.sentinel_stats && Object.keys(sample.sentinel_stats).length > 0;
-		$[24] = sample;
-		$[25] = t11;
-	} else t11 = $[25];
-	const hasSentinelsTab = t11;
-	const effectiveSelectedTab = aliasedTab === "communication" && !hasCommunicationTab ? kSampleTranscriptTabId : aliasedTab === "sentinels" && !hasSentinelsTab ? kSampleInfoTabId : aliasedTab;
+	const hideFind = useStore(_temp2$21);
+	let t5;
+	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+		t5 = { defaultValue: false };
+		$[12] = t5;
+	} else t5 = $[12];
+	const [communicationMultiline, setCommunicationMultiline] = useProperty("sample-communication", "multiline", t5);
 	const sampleHandle = useCurrentSampleHandle();
-	let t12;
-	if ($[26] !== sampleEvents) {
-		t12 = dynamicDefaultExcludeEvents(sampleEvents);
-		$[26] = sampleEvents;
-		$[27] = t12;
-	} else t12 = $[27];
-	const defaultExcludeEvents = t12;
+	let t6;
+	if ($[13] !== sampleEvents) {
+		t6 = dynamicDefaultExcludeEvents(sampleEvents);
+		$[13] = sampleEvents;
+		$[14] = t6;
+	} else t6 = $[14];
+	const defaultExcludeEvents = t6;
 	const messagesTabOpen = effectiveSelectedTab === kSampleMessagesTabId;
 	const sampleDetailNavigation = useSampleDetailNavigation();
 	const sampleMessages = useSampleMessages(sampleHandle, sampleData, messagesTabOpen, running, messagesTabOpen ? sampleDetailNavigation.message : null);
 	const exportMessages = useMessagesExport(sampleData);
 	const sampleUrlBuilder = useSampleUrlBuilder();
-	let t13;
-	if ($[28] !== sampleUrlBuilder || $[29] !== urlEpoch || $[30] !== urlLogPath || $[31] !== urlSampleId) {
-		t13 = (tabId) => urlLogPath ? toFullUrl(sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, tabId)) : void 0;
-		$[28] = sampleUrlBuilder;
-		$[29] = urlEpoch;
-		$[30] = urlLogPath;
-		$[31] = urlSampleId;
-		$[32] = t13;
-	} else t13 = $[32];
-	const sampleTabHref = t13;
-	let t14;
-	if ($[33] !== navigate || $[34] !== sampleTabId || $[35] !== sampleUrlBuilder || $[36] !== setSelectedTab || $[37] !== urlEpoch || $[38] !== urlLogPath || $[39] !== urlSampleId) {
-		t14 = (e) => {
+	let t7;
+	if ($[15] !== sampleUrlBuilder || $[16] !== urlEpoch || $[17] !== urlLogPath || $[18] !== urlSampleId) {
+		t7 = (tabId) => urlLogPath ? toFullUrl(sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, tabId)) : void 0;
+		$[15] = sampleUrlBuilder;
+		$[16] = urlEpoch;
+		$[17] = urlLogPath;
+		$[18] = urlSampleId;
+		$[19] = t7;
+	} else t7 = $[19];
+	const sampleTabHref = t7;
+	let t8;
+	if ($[20] !== navigate || $[21] !== sampleTabId || $[22] !== sampleUrlBuilder || $[23] !== urlEpoch || $[24] !== urlLogPath || $[25] !== urlSampleId) {
+		t8 = (e) => {
 			const id_0 = e.currentTarget.id;
-			setSelectedTab(id_0);
 			if (id_0 !== sampleTabId && urlLogPath) {
 				const url = sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, id_0);
 				navigate(url);
 			}
 		};
-		$[33] = navigate;
-		$[34] = sampleTabId;
-		$[35] = sampleUrlBuilder;
-		$[36] = setSelectedTab;
-		$[37] = urlEpoch;
-		$[38] = urlLogPath;
-		$[39] = urlSampleId;
-		$[40] = t14;
-	} else t14 = $[40];
-	const onSelectedTab = t14;
+		$[20] = navigate;
+		$[21] = sampleTabId;
+		$[22] = sampleUrlBuilder;
+		$[23] = urlEpoch;
+		$[24] = urlLogPath;
+		$[25] = urlSampleId;
+		$[26] = t8;
+	} else t8 = $[26];
+	const onSelectedTab = t8;
 	const getMessageUrl = useFullSampleMessageUrlBuilder();
-	let t15;
-	if ($[41] === Symbol.for("react.memo_cache_sentinel")) {
-		t15 = {
+	let t9;
+	if ($[27] === Symbol.for("react.memo_cache_sentinel")) {
+		t9 = {
 			indented: true,
 			formatDateTime
 		};
-		$[41] = t15;
-	} else t15 = $[41];
-	const chatDisplay = t15;
-	let t16;
-	if ($[42] === Symbol.for("react.memo_cache_sentinel")) {
-		t16 = isHostedEnvironment();
-		$[42] = t16;
-	} else t16 = $[42];
-	let t17;
-	if ($[43] !== getMessageUrl) {
-		t17 = {
-			enabled: t16,
+		$[27] = t9;
+	} else t9 = $[27];
+	const chatDisplay = t9;
+	let t10;
+	if ($[28] === Symbol.for("react.memo_cache_sentinel")) {
+		t10 = isHostedEnvironment();
+		$[28] = t10;
+	} else t10 = $[28];
+	let t11;
+	if ($[29] !== getMessageUrl) {
+		t11 = {
+			enabled: t10,
 			getMessageUrl
 		};
-		$[43] = getMessageUrl;
-		$[44] = t17;
-	} else t17 = $[44];
-	const chatLinking = t17;
-	let t18;
-	if ($[45] === Symbol.for("react.memo_cache_sentinel")) {
-		t18 = { callStyle: kDefaultMessageRowOptions.toolCallStyle };
-		$[45] = t18;
-	} else t18 = $[45];
-	const chatTools = t18;
+		$[29] = getMessageUrl;
+		$[30] = t11;
+	} else t11 = $[30];
+	const chatLinking = t11;
+	let t12;
+	if ($[31] === Symbol.for("react.memo_cache_sentinel")) {
+		t12 = { callStyle: kDefaultMessageRowOptions.toolCallStyle };
+		$[31] = t12;
+	} else t12 = $[31];
+	const chatTools = t12;
 	const sampleStore = sample?.store;
-	let t19;
-	if ($[46] !== sampleStore) {
+	let t13;
+	if ($[32] !== sampleStore) {
 		const casts = sampleStore ? storeCasts(sampleStore) : [];
-		t19 = casts.length > 0 ? parseTerminalCasts(casts) : void 0;
-		$[46] = sampleStore;
-		$[47] = t19;
-	} else t19 = $[47];
-	const terminalCasts = t19;
-	let t20;
-	if ($[48] !== sampleEvents || $[49] !== terminalCasts) {
-		t20 = terminalCasts ? buildTerminalSample(terminalCasts, sampleEvents) : void 0;
-		$[48] = sampleEvents;
-		$[49] = terminalCasts;
-		$[50] = t20;
-	} else t20 = $[50];
-	const terminalSample = t20;
+		t13 = casts.length > 0 ? parseTerminalCasts(casts) : void 0;
+		$[32] = sampleStore;
+		$[33] = t13;
+	} else t13 = $[33];
+	const terminalCasts = t13;
+	let t14;
+	if ($[34] !== sampleEvents || $[35] !== terminalCasts) {
+		t14 = terminalCasts ? buildTerminalSample(terminalCasts, sampleEvents) : void 0;
+		$[34] = sampleEvents;
+		$[35] = terminalCasts;
+		$[36] = t14;
+	} else t14 = $[36];
+	const terminalSample = t14;
 	const [pickedTerminalAgent, setPickedTerminalAgent] = (0, import_react.useState)();
 	const [terminalsFill, setTerminalsFill] = (0, import_react.useState)(false);
 	const terminalsKey = sample ? sample.uuid || `${sample.id}:${sample.epoch}` : void 0;
 	const [terminalsResume, setTerminalsResume] = (0, import_react.useState)();
-	let t21;
-	if ($[51] !== pickedTerminalAgent || $[52] !== terminalSample) {
-		t21 = terminalSample ? terminalSample.agents.find((agent) => agent.id === pickedTerminalAgent) ?? terminalSample.agents[0] : void 0;
-		$[51] = pickedTerminalAgent;
-		$[52] = terminalSample;
-		$[53] = t21;
-	} else t21 = $[53];
-	const terminalAgent = t21;
+	let t15;
+	if ($[37] !== pickedTerminalAgent || $[38] !== terminalSample) {
+		t15 = terminalSample ? terminalSample.agents.find((agent) => agent.id === pickedTerminalAgent) ?? terminalSample.agents[0] : void 0;
+		$[37] = pickedTerminalAgent;
+		$[38] = terminalSample;
+		$[39] = t15;
+	} else t15 = $[39];
+	const terminalAgent = t15;
 	const sampleMetadatas = metadataRecordsForSample(sample);
 	const tabsetId = `task-sample-details-tab-${id}`;
-	const isShowing = useStore(_temp6$5);
-	const setShowing = useStore(_temp7$5);
-	const displayMode = useStore(_temp8$4);
-	const setDisplayMode = useStore(_temp9$3);
+	const isShowing = useStore(_temp3$16);
+	const setShowing = useStore(_temp4$14);
+	const displayMode = useStore(_temp5$7);
+	const setDisplayMode = useStore(_temp6$5);
 	const [filterButtonEl, setFilterButtonEl] = (0, import_react.useState)(null);
 	const optionsRef = (0, import_react.useRef)(null);
 	const printLogPath = urlLogPath;
-	let t22;
-	if ($[54] !== sampleHandle?.id || $[55] !== urlSampleId) {
-		t22 = urlSampleId ?? sampleHandle?.id.toString();
-		$[54] = sampleHandle?.id;
-		$[55] = urlSampleId;
-		$[56] = t22;
-	} else t22 = $[56];
-	const printSampleId = t22;
-	let t23;
-	if ($[57] !== sampleHandle?.epoch || $[58] !== urlEpoch) {
-		t23 = urlEpoch ?? sampleHandle?.epoch.toString();
-		$[57] = sampleHandle?.epoch;
-		$[58] = urlEpoch;
-		$[59] = t23;
-	} else t23 = $[59];
-	const printEpoch = t23;
-	const t24 = !isChunked && (effectiveSelectedTab === "transcript" ? sampleEvents.length > 0 : (sampleMessages.rows.data?.length ?? 0) > 0);
-	let t25;
-	if ($[60] !== runningSampleData || $[61] !== sample?.messages) {
-		t25 = () => sample?.messages ?? messagesFromEvents(runningSampleData);
-		$[60] = runningSampleData;
-		$[61] = sample?.messages;
-		$[62] = t25;
-	} else t25 = $[62];
-	let t26;
-	if ($[63] !== effectiveSelectedTab || $[64] !== running || $[65] !== sampleEvents || $[66] !== t24 || $[67] !== t25 || $[68] !== visitHandle) {
-		t26 = {
+	let t16;
+	if ($[40] !== sampleHandle?.id || $[41] !== urlSampleId) {
+		t16 = urlSampleId ?? sampleHandle?.id.toString();
+		$[40] = sampleHandle?.id;
+		$[41] = urlSampleId;
+		$[42] = t16;
+	} else t16 = $[42];
+	const printSampleId = t16;
+	let t17;
+	if ($[43] !== sampleHandle?.epoch || $[44] !== urlEpoch) {
+		t17 = urlEpoch ?? sampleHandle?.epoch.toString();
+		$[43] = sampleHandle?.epoch;
+		$[44] = urlEpoch;
+		$[45] = t17;
+	} else t17 = $[45];
+	const printEpoch = t17;
+	const t18 = !isChunked && (effectiveSelectedTab === "transcript" ? sampleEvents.length > 0 : (sampleMessages.rows.data?.length ?? 0) > 0);
+	let t19;
+	if ($[46] !== runningSampleData || $[47] !== sample?.messages) {
+		t19 = () => sample?.messages ?? messagesFromEvents(runningSampleData);
+		$[46] = runningSampleData;
+		$[47] = sample?.messages;
+		$[48] = t19;
+	} else t19 = $[48];
+	let t20;
+	if ($[49] !== effectiveSelectedTab || $[50] !== running || $[51] !== sampleEvents || $[52] !== t18 || $[53] !== t19 || $[54] !== visitHandle) {
+		t20 = {
 			handle: visitHandle,
 			tab: effectiveSelectedTab,
-			selectable: t24,
+			selectable: t18,
 			events: sampleEvents,
 			running,
-			messages: t25
+			messages: t19
 		};
-		$[63] = effectiveSelectedTab;
-		$[64] = running;
-		$[65] = sampleEvents;
-		$[66] = t24;
-		$[67] = t25;
-		$[68] = visitHandle;
-		$[69] = t26;
-	} else t26 = $[69];
-	const evidence = useEvidenceSelection(t26);
+		$[49] = effectiveSelectedTab;
+		$[50] = running;
+		$[51] = sampleEvents;
+		$[52] = t18;
+		$[53] = t19;
+		$[54] = visitHandle;
+		$[55] = t20;
+	} else t20 = $[55];
+	const evidence = useEvidenceSelection(t20);
 	const selected = evidence.selected;
-	let t27;
-	if ($[70] !== effectiveSelectedTab || $[71] !== prefix || $[72] !== printEpoch || $[73] !== printLogPath || $[74] !== printSampleId || $[75] !== selected) {
-		t27 = () => {
+	let t21;
+	if ($[56] !== effectiveSelectedTab || $[57] !== prefix || $[58] !== printEpoch || $[59] !== printLogPath || $[60] !== printSampleId || $[61] !== selected) {
+		t21 = () => {
 			if (printLogPath && printSampleId && printEpoch) openRouteInNewTab(printSampleUrl(printLogPath, printSampleId, printEpoch, effectiveSelectedTab, prefix, selected ? {
 				item: selected.item,
 				ids: selected.printIds()
 			} : void 0));
 		};
-		$[70] = effectiveSelectedTab;
-		$[71] = prefix;
-		$[72] = printEpoch;
-		$[73] = printLogPath;
-		$[74] = printSampleId;
-		$[75] = selected;
-		$[76] = t27;
-	} else t27 = $[76];
-	const handlePrintClick = t27;
-	let t28;
-	if ($[77] !== effectiveSelectedTab || $[78] !== printEpoch || $[79] !== printLogPath || $[80] !== printSampleId) {
-		t28 = !isVscode() && effectiveSelectedTab !== "communication" && !!printLogPath && !!printSampleId && !!printEpoch;
-		$[77] = effectiveSelectedTab;
-		$[78] = printEpoch;
-		$[79] = printLogPath;
-		$[80] = printSampleId;
-		$[81] = t28;
-	} else t28 = $[81];
-	const printable = t28;
-	let t29;
-	if ($[82] !== handlePrintClick) {
-		t29 = (e_0) => {
+		$[56] = effectiveSelectedTab;
+		$[57] = prefix;
+		$[58] = printEpoch;
+		$[59] = printLogPath;
+		$[60] = printSampleId;
+		$[61] = selected;
+		$[62] = t21;
+	} else t21 = $[62];
+	const handlePrintClick = t21;
+	let t22;
+	if ($[63] !== effectiveSelectedTab || $[64] !== printEpoch || $[65] !== printLogPath || $[66] !== printSampleId) {
+		t22 = !isVscode() && effectiveSelectedTab !== "communication" && !!printLogPath && !!printSampleId && !!printEpoch;
+		$[63] = effectiveSelectedTab;
+		$[64] = printEpoch;
+		$[65] = printLogPath;
+		$[66] = printSampleId;
+		$[67] = t22;
+	} else t22 = $[67];
+	const printable = t22;
+	let t23;
+	if ($[68] !== handlePrintClick) {
+		t23 = (e_0) => {
 			if ((e_0.metaKey || e_0.ctrlKey) && e_0.key === "p") {
 				e_0.preventDefault();
 				e_0.stopPropagation();
 				handlePrintClick();
 			}
 		};
-		$[82] = handlePrintClick;
-		$[83] = t29;
-	} else t29 = $[83];
-	let t30;
-	if ($[84] === Symbol.for("react.memo_cache_sentinel")) {
-		t30 = { capture: true };
-		$[84] = t30;
-	} else t30 = $[84];
-	useEventListener(printable ? document : null, "keydown", t29, t30);
-	let t31;
-	if ($[85] !== isShowing || $[86] !== setShowing) {
-		t31 = () => {
+		$[68] = handlePrintClick;
+		$[69] = t23;
+	} else t23 = $[69];
+	let t24;
+	if ($[70] === Symbol.for("react.memo_cache_sentinel")) {
+		t24 = { capture: true };
+		$[70] = t24;
+	} else t24 = $[70];
+	useEventListener(printable ? document : null, "keydown", t23, t24);
+	let t25;
+	if ($[71] !== isShowing || $[72] !== setShowing) {
+		t25 = () => {
 			setShowing(!isShowing);
 		};
-		$[85] = isShowing;
-		$[86] = setShowing;
-		$[87] = t31;
-	} else t31 = $[87];
-	const toggleFilter = t31;
-	let t32;
-	if ($[88] !== displayMode || $[89] !== setDisplayMode) {
-		t32 = () => {
+		$[71] = isShowing;
+		$[72] = setShowing;
+		$[73] = t25;
+	} else t25 = $[73];
+	const toggleFilter = t25;
+	let t26;
+	if ($[74] !== displayMode || $[75] !== setDisplayMode) {
+		t26 = () => {
 			setDisplayMode(displayMode === "rendered" ? "raw" : "rendered");
 		};
-		$[88] = displayMode;
-		$[89] = setDisplayMode;
-		$[90] = t32;
-	} else t32 = $[90];
-	const toggleDisplayMode = t32;
-	const collapsedMode = useStore(_temp10$2);
-	const setCollapsedMode = useStore(_temp11$2);
-	let t33;
-	if ($[91] !== collapsedMode || $[92] !== setCollapsedMode) {
-		t33 = () => {
+		$[74] = displayMode;
+		$[75] = setDisplayMode;
+		$[76] = t26;
+	} else t26 = $[76];
+	const toggleDisplayMode = t26;
+	const collapsedMode = useStore(_temp7$5);
+	const setCollapsedMode = useStore(_temp8$4);
+	let t27;
+	if ($[77] !== collapsedMode || $[78] !== setCollapsedMode) {
+		t27 = () => {
 			setCollapsedMode(isCollapsed(collapsedMode) ? "expanded" : "collapsed");
 		};
-		$[91] = collapsedMode;
-		$[92] = setCollapsedMode;
-		$[93] = t33;
-	} else t33 = $[93];
-	const toggleCollapsedMode = t33;
+		$[77] = collapsedMode;
+		$[78] = setCollapsedMode;
+		$[79] = t27;
+	} else t27 = $[79];
+	const toggleCollapsedMode = t27;
 	const { isDebugFilter, isDefaultFilter, isNoneFilter } = useTranscriptFilter(defaultExcludeEvents);
-	let t34;
-	if ($[94] !== sampleEvents) {
-		t34 = hasEventTimestamps(sampleEvents);
-		$[94] = sampleEvents;
-		$[95] = t34;
-	} else t34 = $[95];
-	const hasActivityTab = t34;
 	const activityPersistScope = `${sampleHandle?.logFile ?? ""}:${String(sampleHandle?.id ?? id)}:${sampleHandle?.epoch ?? 1}`;
-	let t35;
-	if ($[96] !== navigate || $[97] !== sampleHandle?.epoch || $[98] !== sampleHandle?.id || $[99] !== sampleUrlBuilder || $[100] !== setSelectedTab || $[101] !== urlEpoch || $[102] !== urlLogPath || $[103] !== urlSampleId) {
-		t35 = (uuid, event) => {
+	let t28;
+	if ($[80] !== navigate || $[81] !== sampleHandle?.epoch || $[82] !== sampleHandle?.id || $[83] !== sampleUrlBuilder || $[84] !== urlEpoch || $[85] !== urlLogPath || $[86] !== urlSampleId) {
+		t28 = (uuid, event) => {
 			const sampleId = urlSampleId ?? sampleHandle?.id;
 			const sampleEpoch = urlEpoch ?? sampleHandle?.epoch;
 			if (!urlLogPath || sampleId === void 0 || sampleEpoch === void 0) return;
@@ -132386,25 +132427,23 @@ var kNoMessageRows = [];
 				openRouteInNewTab(url_0);
 				return;
 			}
-			setSelectedTab(kSampleTranscriptTabId);
 			navigate(url_0);
 		};
-		$[96] = navigate;
-		$[97] = sampleHandle?.epoch;
-		$[98] = sampleHandle?.id;
-		$[99] = sampleUrlBuilder;
-		$[100] = setSelectedTab;
-		$[101] = urlEpoch;
-		$[102] = urlLogPath;
-		$[103] = urlSampleId;
-		$[104] = t35;
-	} else t35 = $[104];
-	const openEventInTranscript = t35;
+		$[80] = navigate;
+		$[81] = sampleHandle?.epoch;
+		$[82] = sampleHandle?.id;
+		$[83] = sampleUrlBuilder;
+		$[84] = urlEpoch;
+		$[85] = urlLogPath;
+		$[86] = urlSampleId;
+		$[87] = t28;
+	} else t28 = $[87];
+	const openEventInTranscript = t28;
 	const getEventFocusUrl = useSampleEventFocusUrlBuilder();
 	const openEventFocus = useOpenEventFocus();
-	let t36;
-	if ($[105] !== getEventFocusUrl || $[106] !== openEventFocus) {
-		t36 = (uuid_0, event_0) => {
+	let t29;
+	if ($[88] !== getEventFocusUrl || $[89] !== openEventFocus) {
+		t29 = (uuid_0, event_0) => {
 			const href = getEventFocusUrl(uuid_0);
 			if (!href) return;
 			if (event_0.metaKey || event_0.ctrlKey || event_0.shiftKey) {
@@ -132413,181 +132452,181 @@ var kNoMessageRows = [];
 			}
 			openEventFocus(href);
 		};
-		$[105] = getEventFocusUrl;
-		$[106] = openEventFocus;
-		$[107] = t36;
-	} else t36 = $[107];
-	const openStepInFocus = t36;
-	const t37 = `sample-display-${id}`;
-	let t38;
-	if ($[108] !== evalSpec || $[109] !== sample || $[110] !== t37) {
-		t38 = usageViewsForSample(t37, sample, evalSpec);
-		$[108] = evalSpec;
-		$[109] = sample;
-		$[110] = t37;
-		$[111] = t38;
-	} else t38 = $[111];
-	const sampleUsages = t38;
-	let t39;
-	if ($[112] === Symbol.for("react.memo_cache_sentinel")) {
-		t39 = getApi();
-		$[112] = t39;
-	} else t39 = $[112];
-	const api = t39;
-	const downloadFiles = useStore(_temp12$2);
+		$[88] = getEventFocusUrl;
+		$[89] = openEventFocus;
+		$[90] = t29;
+	} else t29 = $[90];
+	const openStepInFocus = t29;
+	const t30 = `sample-display-${id}`;
+	let t31;
+	if ($[91] !== evalSpec || $[92] !== sample || $[93] !== t30) {
+		t31 = usageViewsForSample(t30, sample, evalSpec);
+		$[91] = evalSpec;
+		$[92] = sample;
+		$[93] = t30;
+		$[94] = t31;
+	} else t31 = $[94];
+	const sampleUsages = t31;
+	let t32;
+	if ($[95] === Symbol.for("react.memo_cache_sentinel")) {
+		t32 = getApi();
+		$[95] = t32;
+	} else t32 = $[95];
+	const api = t32;
+	const downloadFiles = useStore(_temp9$3);
 	const { copied, copy: copyText } = useCopyToClipboard();
 	const icon = copied ? "confirm" : "copy";
-	let t40;
-	if ($[113] === Symbol.for("react.memo_cache_sentinel")) {
-		t40 = (name, content) => {
-			api.download_file(name, content).catch(_temp13$2);
+	let t33;
+	if ($[96] === Symbol.for("react.memo_cache_sentinel")) {
+		t33 = (name, content) => {
+			api.download_file(name, content).catch(_temp10$2);
 		};
-		$[113] = t40;
-	} else t40 = $[113];
-	const downloadFile = t40;
-	let t41;
-	if ($[114] !== copyText || $[115] !== selected) {
-		t41 = (format) => {
+		$[96] = t33;
+	} else t33 = $[96];
+	const downloadFile = t33;
+	let t34;
+	if ($[97] !== copyText || $[98] !== selected) {
+		t34 = (format) => {
 			const content_0 = selected?.render(format);
 			if (content_0 !== void 0) copyText(content_0);
 		};
-		$[114] = copyText;
-		$[115] = selected;
-		$[116] = t41;
-	} else t41 = $[116];
-	const copySelected = t41;
-	let t42;
-	if ($[117] !== selected) {
-		t42 = (format_0, sampleId_0) => {
+		$[97] = copyText;
+		$[98] = selected;
+		$[99] = t34;
+	} else t34 = $[99];
+	const copySelected = t34;
+	let t35;
+	if ($[100] !== selected) {
+		t35 = (format_0, sampleId_0) => {
 			const content_1 = selected?.render(format_0);
 			if (selected && content_1 !== void 0) {
 				const ext = format_0 === "markdown" ? "md" : format_0 === "text" ? "txt" : "json";
 				downloadFile(`${sampleId_0}-${selected.item}s.${ext}`, content_1);
 			}
 		};
-		$[117] = selected;
-		$[118] = t42;
-	} else t42 = $[118];
-	const downloadSelected = t42;
-	const setPropertyValue = useStore(_temp14$2);
+		$[100] = selected;
+		$[101] = t35;
+	} else t35 = $[101];
+	const downloadSelected = t35;
+	const setPropertyValue = useStore(_temp11$2);
 	const dockKey = urlLogPath || "na";
-	let t43;
-	if ($[119] !== dockKey) {
-		t43 = (state_12) => {
-			const value = state_12.app.propertyBags["rail-dock"]?.[dockKey];
+	let t36;
+	if ($[102] !== dockKey) {
+		t36 = (state_9) => {
+			const value = state_9.app.propertyBags["rail-dock"]?.[dockKey];
 			return value === "none" || value === "search" || value === "scans" ? value : void 0;
 		};
-		$[119] = dockKey;
-		$[120] = t43;
-	} else t43 = $[120];
-	const storedDock = useStore(t43);
-	const t44 = sample?.scores ?? null;
-	const t45 = sample?.id ?? void 0;
-	const t46 = sample?.epoch ?? void 0;
-	const t47 = storedDock === void 0 || storedDock === "scans";
-	let t48;
-	if ($[121] !== t44 || $[122] !== t45 || $[123] !== t46 || $[124] !== t47) {
-		t48 = {
-			allScores: t44,
-			sampleId: t45,
-			sampleEpoch: t46,
-			open: t47
+		$[102] = dockKey;
+		$[103] = t36;
+	} else t36 = $[103];
+	const storedDock = useStore(t36);
+	const t37 = sample?.scores ?? null;
+	const t38 = sample?.id ?? void 0;
+	const t39 = sample?.epoch ?? void 0;
+	const t40 = storedDock === void 0 || storedDock === "scans";
+	let t41;
+	if ($[104] !== t37 || $[105] !== t38 || $[106] !== t39 || $[107] !== t40) {
+		t41 = {
+			allScores: t37,
+			sampleId: t38,
+			sampleEpoch: t39,
+			open: t40
 		};
-		$[121] = t44;
-		$[122] = t45;
-		$[123] = t46;
-		$[124] = t47;
-		$[125] = t48;
-	} else t48 = $[125];
-	const scans = useSampleScans(t48);
+		$[104] = t37;
+		$[105] = t38;
+		$[106] = t39;
+		$[107] = t40;
+		$[108] = t41;
+	} else t41 = $[108];
+	const scans = useSampleScans(t41);
 	const rightDock = storedDock ?? (scans.hasResults ? "scans" : "none");
-	let t49;
-	if ($[126] !== dockKey || $[127] !== setPropertyValue) {
-		t49 = (value_0) => setPropertyValue("rail-dock", dockKey, value_0);
-		$[126] = dockKey;
-		$[127] = setPropertyValue;
-		$[128] = t49;
-	} else t49 = $[128];
-	const setRightDock = t49;
+	let t42;
+	if ($[109] !== dockKey || $[110] !== setPropertyValue) {
+		t42 = (value_0) => setPropertyValue("rail-dock", dockKey, value_0);
+		$[109] = dockKey;
+		$[110] = setPropertyValue;
+		$[111] = t42;
+	} else t42 = $[111];
+	const setRightDock = t42;
 	const searchScope = effectiveSelectedTab === "transcript" ? "events" : effectiveSelectedTab === "messages" ? "messages" : void 0;
 	const searchContext = useInspectSearchContext(sample);
 	const canSearch = searchContext !== null && searchScope !== void 0;
-	let t50;
-	if ($[129] !== setRightDock) {
-		t50 = () => setRightDock("none");
-		$[129] = setRightDock;
-		$[130] = t50;
-	} else t50 = $[130];
-	const closeDock = t50;
-	let t51;
-	if ($[131] !== rightDock || $[132] !== setRightDock) {
-		t51 = (id_1) => setRightDock(rightDock === id_1 ? "none" : id_1);
-		$[131] = rightDock;
-		$[132] = setRightDock;
-		$[133] = t51;
-	} else t51 = $[133];
-	const onRailSelect = t51;
-	const railPanelWidth = useStore(_temp15$2);
-	let t52;
-	if ($[134] !== setPropertyValue) {
-		t52 = (value_2) => setPropertyValue("sidebar-widths", "rail-panel", value_2);
-		$[134] = setPropertyValue;
-		$[135] = t52;
-	} else t52 = $[135];
-	const setRailPanelWidth = t52;
-	const t53 = searchScope ?? "events";
-	let t54;
-	if ($[136] !== searchContext || $[137] !== t53) {
-		t54 = {
-			scope: t53,
+	let t43;
+	if ($[112] !== setRightDock) {
+		t43 = () => setRightDock("none");
+		$[112] = setRightDock;
+		$[113] = t43;
+	} else t43 = $[113];
+	const closeDock = t43;
+	let t44;
+	if ($[114] !== rightDock || $[115] !== setRightDock) {
+		t44 = (id_1) => setRightDock(rightDock === id_1 ? "none" : id_1);
+		$[114] = rightDock;
+		$[115] = setRightDock;
+		$[116] = t44;
+	} else t44 = $[116];
+	const onRailSelect = t44;
+	const railPanelWidth = useStore(_temp12$2);
+	let t45;
+	if ($[117] !== setPropertyValue) {
+		t45 = (value_2) => setPropertyValue("sidebar-widths", "rail-panel", value_2);
+		$[117] = setPropertyValue;
+		$[118] = t45;
+	} else t45 = $[118];
+	const setRailPanelWidth = t45;
+	const t46 = searchScope ?? "events";
+	let t47;
+	if ($[119] !== searchContext || $[120] !== t46) {
+		t47 = {
+			scope: t46,
 			context: searchContext
 		};
-		$[136] = searchContext;
-		$[137] = t53;
-		$[138] = t54;
-	} else t54 = $[138];
-	const searchReferenceLabels = useInspectSearchReferenceLabels(t54);
+		$[119] = searchContext;
+		$[120] = t46;
+		$[121] = t47;
+	} else t47 = $[121];
+	const searchReferenceLabels = useInspectSearchReferenceLabels(t47);
 	const transcriptSearchLabels = searchScope === "events" ? searchReferenceLabels : void 0;
 	const messagesSearchLabels = searchScope === "messages" ? searchReferenceLabels : void 0;
-	let t55;
-	if ($[139] !== scans.eventNodeContext || $[140] !== transcriptSearchLabels) {
-		t55 = mergeTranscriptLabelContext(scans.eventNodeContext, transcriptSearchLabels);
-		$[139] = scans.eventNodeContext;
-		$[140] = transcriptSearchLabels;
-		$[141] = t55;
-	} else t55 = $[141];
-	let t56;
-	if ($[142] !== scans.makeCiteUrl || $[143] !== t55) {
-		t56 = {
-			...t55,
+	let t48;
+	if ($[122] !== scans.eventNodeContext || $[123] !== transcriptSearchLabels) {
+		t48 = mergeTranscriptLabelContext(scans.eventNodeContext, transcriptSearchLabels);
+		$[122] = scans.eventNodeContext;
+		$[123] = transcriptSearchLabels;
+		$[124] = t48;
+	} else t48 = $[124];
+	let t49;
+	if ($[125] !== scans.makeCiteUrl || $[126] !== t48) {
+		t49 = {
+			...t48,
 			makeCiteUrl: scans.makeCiteUrl
 		};
-		$[142] = scans.makeCiteUrl;
-		$[143] = t55;
-		$[144] = t56;
-	} else t56 = $[144];
-	const transcriptEventNodeContext = t56;
+		$[125] = scans.makeCiteUrl;
+		$[126] = t48;
+		$[127] = t49;
+	} else t49 = $[127];
+	const transcriptEventNodeContext = t49;
 	let terminalAgentPicker;
 	let tools;
-	if ($[145] !== collapsedMode || $[146] !== communicationMultiline || $[147] !== copySelected || $[148] !== copyText || $[149] !== displayMode || $[150] !== downloadFiles || $[151] !== downloadSelected || $[152] !== effectiveSelectedTab || $[153] !== evidence.tool || $[154] !== exportMessages || $[155] !== handlePrintClick || $[156] !== icon || $[157] !== isDebugFilter || $[158] !== isDefaultFilter || $[159] !== isNoneFilter || $[160] !== printable || $[161] !== sample || $[162] !== sampleEvents || $[163] !== selected || $[164] !== setCommunicationMultiline || $[165] !== terminalAgent || $[166] !== terminalSample || $[167] !== toggleCollapsedMode || $[168] !== toggleDisplayMode || $[169] !== toggleFilter) {
+	if ($[128] !== collapsedMode || $[129] !== communicationMultiline || $[130] !== copySelected || $[131] !== copyText || $[132] !== displayMode || $[133] !== downloadFiles || $[134] !== downloadSelected || $[135] !== effectiveSelectedTab || $[136] !== evidence.tool || $[137] !== exportMessages || $[138] !== handlePrintClick || $[139] !== icon || $[140] !== isDebugFilter || $[141] !== isDefaultFilter || $[142] !== isNoneFilter || $[143] !== printable || $[144] !== sample || $[145] !== sampleEvents || $[146] !== selected || $[147] !== setCommunicationMultiline || $[148] !== terminalAgent || $[149] !== terminalSample || $[150] !== toggleCollapsedMode || $[151] !== toggleDisplayMode || $[152] !== toggleFilter) {
 		tools = [];
-		let t57;
-		if ($[172] !== terminalAgent || $[173] !== terminalSample) {
-			t57 = terminalSample && terminalAgent && terminalSample.agents.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AgentPicker, {
+		let t50;
+		if ($[155] !== terminalAgent || $[156] !== terminalSample) {
+			t50 = terminalSample && terminalAgent && terminalSample.agents.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AgentPicker, {
 				agents: terminalSample.agents,
 				selected: terminalAgent,
 				onSelect: setPickedTerminalAgent
 			}, "sample-terminals-agent") : null;
-			$[172] = terminalAgent;
-			$[173] = terminalSample;
-			$[174] = t57;
-		} else t57 = $[174];
-		terminalAgentPicker = t57;
+			$[155] = terminalAgent;
+			$[156] = terminalSample;
+			$[157] = t50;
+		} else t50 = $[157];
+		terminalAgentPicker = t50;
 		if (effectiveSelectedTab === "terminals" && terminalSample) {
 			if (terminalAgentPicker) tools.push(terminalAgentPicker);
-			let t58;
-			if ($[175] === Symbol.for("react.memo_cache_sentinel")) {
-				t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+			let t51;
+			if ($[158] === Symbol.for("react.memo_cache_sentinel")) {
+				t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 					className: SampleDisplay_module_default.fullscreenTool,
 					label: "Fullscreen",
 					icon: "fullscreen",
@@ -132595,99 +132634,99 @@ var kNoMessageRows = [];
 					subtle: true,
 					collapseLabel: true
 				}, "sample-terminals-fill");
-				$[175] = t58;
-			} else t58 = $[175];
-			tools.push(t58);
+				$[158] = t51;
+			} else t51 = $[158];
+			tools.push(t51);
 		}
 		if (effectiveSelectedTab === "communication") {
-			let t58;
-			if ($[176] !== communicationMultiline || $[177] !== setCommunicationMultiline) {
-				t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationViewOptions, {
+			let t51;
+			if ($[159] !== communicationMultiline || $[160] !== setCommunicationMultiline) {
+				t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationViewOptions, {
 					multiline: communicationMultiline,
 					setMultiline: setCommunicationMultiline
 				}, "sample-communication-view");
-				$[176] = communicationMultiline;
-				$[177] = setCommunicationMultiline;
-				$[178] = t58;
-			} else t58 = $[178];
-			tools.push(t58);
+				$[159] = communicationMultiline;
+				$[160] = setCommunicationMultiline;
+				$[161] = t51;
+			} else t51 = $[161];
+			tools.push(t51);
 		}
 		if (effectiveSelectedTab === "transcript") {
-			const t58 = `Events: ${isNoneFilter ? "None" : isDebugFilter ? "Debug" : isDefaultFilter ? "Default" : "Custom"}`;
-			let t59;
-			if ($[179] !== t58 || $[180] !== toggleFilter) {
-				t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
-					label: t58,
+			const t51 = `Events: ${isNoneFilter ? "None" : isDebugFilter ? "Debug" : isDefaultFilter ? "Default" : "Custom"}`;
+			let t52;
+			if ($[162] !== t51 || $[163] !== toggleFilter) {
+				t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+					label: t51,
 					icon: "filter",
 					onClick: toggleFilter,
 					ref: setFilterButtonEl,
 					subtle: true
 				}, "sample-filter-transcript");
-				$[179] = t58;
-				$[180] = toggleFilter;
-				$[181] = t59;
-			} else t59 = $[181];
-			const t60 = isCollapsed(collapsedMode) ? "Expand" : "Collapse";
-			const t61 = isCollapsed(collapsedMode) ? "expandAll" : "collapseAll";
-			let t62;
-			if ($[182] !== t60 || $[183] !== t61 || $[184] !== toggleCollapsedMode) {
-				t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
-					label: t60,
-					icon: t61,
+				$[162] = t51;
+				$[163] = toggleFilter;
+				$[164] = t52;
+			} else t52 = $[164];
+			const t53 = isCollapsed(collapsedMode) ? "Expand" : "Collapse";
+			const t54 = isCollapsed(collapsedMode) ? "expandAll" : "collapseAll";
+			let t55;
+			if ($[165] !== t53 || $[166] !== t54 || $[167] !== toggleCollapsedMode) {
+				t55 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+					label: t53,
+					icon: t54,
 					onClick: toggleCollapsedMode,
 					subtle: true,
 					collapseLabel: true
 				}, "sample-collapse-transcript");
-				$[182] = t60;
-				$[183] = t61;
-				$[184] = toggleCollapsedMode;
-				$[185] = t62;
-			} else t62 = $[185];
-			tools.push(t59, t62);
+				$[165] = t53;
+				$[166] = t54;
+				$[167] = toggleCollapsedMode;
+				$[168] = t55;
+			} else t55 = $[168];
+			tools.push(t52, t55);
 		}
-		const t58 = displayMode === "raw";
-		let t59;
-		if ($[186] !== t58 || $[187] !== toggleDisplayMode) {
-			t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+		const t51 = displayMode === "raw";
+		let t52;
+		if ($[169] !== t51 || $[170] !== toggleDisplayMode) {
+			t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 				label: "Raw",
 				icon: "display",
 				onClick: toggleDisplayMode,
 				ref: optionsRef,
-				latched: t58,
+				latched: t51,
 				subtle: true,
 				collapseLabel: true
 			}, "options-button");
-			$[186] = t58;
-			$[187] = toggleDisplayMode;
-			$[188] = t59;
-		} else t59 = $[188];
-		tools.push(t59);
-		let t60;
-		if ($[189] === Symbol.for("react.memo_cache_sentinel")) {
-			t60 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			$[169] = t51;
+			$[170] = toggleDisplayMode;
+			$[171] = t52;
+		} else t52 = $[171];
+		tools.push(t52);
+		let t53;
+		if ($[172] === Symbol.for("react.memo_cache_sentinel")) {
+			t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: SampleDisplay_module_default.toolSeparator,
 				"aria-hidden": "true"
 			}, "actions-separator");
-			$[189] = t60;
-		} else t60 = $[189];
-		tools.push(t60);
+			$[172] = t53;
+		} else t53 = $[172];
+		tools.push(t53);
 		if (evidence.tool) {
-			let t61;
-			if ($[190] !== evidence.tool) {
-				t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SelectTool, {
+			let t54;
+			if ($[173] !== evidence.tool) {
+				t54 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SelectTool, {
 					...evidence.tool,
 					collapseLabel: true
 				}, "sample-select");
-				$[190] = evidence.tool;
-				$[191] = t61;
-			} else t61 = $[191];
-			tools.push(t61);
+				$[173] = evidence.tool;
+				$[174] = t54;
+			} else t54 = $[174];
+			tools.push(t54);
 		}
-		const t61 = selected?.menu.heading;
-		const t62 = selected?.menu.footer;
-		let t63;
-		if ($[192] !== copySelected || $[193] !== copyText || $[194] !== exportMessages || $[195] !== sample || $[196] !== sampleEvents || $[197] !== selected) {
-			t63 = selected ? {
+		const t54 = selected?.menu.heading;
+		const t55 = selected?.menu.footer;
+		let t56;
+		if ($[175] !== copySelected || $[176] !== copyText || $[177] !== exportMessages || $[178] !== sample || $[179] !== sampleEvents || $[180] !== selected) {
+			t56 = selected ? {
 				Markdown: () => copySelected("markdown"),
 				Text: () => copySelected("text")
 			} : {
@@ -132695,46 +132734,46 @@ var kNoMessageRows = [];
 					if (sample?.uuid) copyText(sample.uuid);
 				},
 				...exportMessages ? { Messages: () => {
-					exportMessages().then((parts) => copyText(parts.join(""))).catch(_temp16$2);
+					exportMessages().then((parts) => copyText(parts.join(""))).catch(_temp13$2);
 				} } : {},
 				Transcript: () => {
 					if (sampleEvents.length > 0) copyText(eventsToStr(sampleEvents));
 				}
 			};
-			$[192] = copySelected;
-			$[193] = copyText;
-			$[194] = exportMessages;
-			$[195] = sample;
-			$[196] = sampleEvents;
-			$[197] = selected;
-			$[198] = t63;
-		} else t63 = $[198];
-		let t64;
-		if ($[199] !== icon || $[200] !== t61 || $[201] !== t62 || $[202] !== t63) {
-			t64 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
+			$[175] = copySelected;
+			$[176] = copyText;
+			$[177] = exportMessages;
+			$[178] = sample;
+			$[179] = sampleEvents;
+			$[180] = selected;
+			$[181] = t56;
+		} else t56 = $[181];
+		let t57;
+		if ($[182] !== icon || $[183] !== t54 || $[184] !== t55 || $[185] !== t56) {
+			t57 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
 				label: "Copy",
 				icon,
 				subtle: true,
 				collapseLabel: true,
 				dropdownClassName: "text-size-smallest",
-				heading: t61,
-				footer: t62,
-				items: t63
+				heading: t54,
+				footer: t55,
+				items: t56
 			}, "sample-copy");
-			$[199] = icon;
-			$[200] = t61;
-			$[201] = t62;
-			$[202] = t63;
-			$[203] = t64;
-		} else t64 = $[203];
-		tools.push(t64);
+			$[182] = icon;
+			$[183] = t54;
+			$[184] = t55;
+			$[185] = t56;
+			$[186] = t57;
+		} else t57 = $[186];
+		tools.push(t57);
 		if (downloadFiles && sample) {
 			const sampleId_1 = sample.id;
-			const t65 = selected?.menu.heading;
-			const t66 = selected?.menu.footer;
-			let t67;
-			if ($[204] !== downloadSelected || $[205] !== exportMessages || $[206] !== sample || $[207] !== sampleEvents || $[208] !== sampleId_1 || $[209] !== selected) {
-				t67 = selected ? {
+			const t58 = selected?.menu.heading;
+			const t59 = selected?.menu.footer;
+			let t60;
+			if ($[187] !== downloadSelected || $[188] !== exportMessages || $[189] !== sample || $[190] !== sampleEvents || $[191] !== sampleId_1 || $[192] !== selected) {
+				t60 = selected ? {
 					Markdown: () => downloadSelected("markdown", sampleId_1),
 					Text: () => downloadSelected("text", sampleId_1),
 					JSON: () => downloadSelected("json", sampleId_1)
@@ -132743,191 +132782,191 @@ var kNoMessageRows = [];
 						downloadFile(`${sampleId_1}.json`, JSON.stringify(sample, null, 2));
 					},
 					...exportMessages ? { Messages: () => {
-						exportMessages().then((parts_0) => downloadFile(`${sampleId_1}-messages.txt`, new Blob(parts_0, { type: "text/plain" }))).catch(_temp17$2);
+						exportMessages().then((parts_0) => downloadFile(`${sampleId_1}-messages.txt`, new Blob(parts_0, { type: "text/plain" }))).catch(_temp14$2);
 					} } : {},
 					Transcript: () => {
 						if (sampleEvents.length > 0) downloadFile(`${sampleId_1}-transcript.txt`, eventsToStr(sampleEvents));
 					}
 				};
-				$[204] = downloadSelected;
-				$[205] = exportMessages;
-				$[206] = sample;
-				$[207] = sampleEvents;
-				$[208] = sampleId_1;
-				$[209] = selected;
-				$[210] = t67;
-			} else t67 = $[210];
-			let t68;
-			if ($[211] !== t65 || $[212] !== t66 || $[213] !== t67) {
-				t68 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
+				$[187] = downloadSelected;
+				$[188] = exportMessages;
+				$[189] = sample;
+				$[190] = sampleEvents;
+				$[191] = sampleId_1;
+				$[192] = selected;
+				$[193] = t60;
+			} else t60 = $[193];
+			let t61;
+			if ($[194] !== t58 || $[195] !== t59 || $[196] !== t60) {
+				t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
 					label: "Download",
 					icon: "download",
 					subtle: true,
 					collapseLabel: true,
 					dropdownClassName: "text-size-smallest",
-					heading: t65,
-					footer: t66,
-					items: t67
+					heading: t58,
+					footer: t59,
+					items: t60
 				}, "sample-download");
-				$[211] = t65;
-				$[212] = t66;
-				$[213] = t67;
-				$[214] = t68;
-			} else t68 = $[214];
-			tools.push(t68);
+				$[194] = t58;
+				$[195] = t59;
+				$[196] = t60;
+				$[197] = t61;
+			} else t61 = $[197];
+			tools.push(t61);
 		}
 		if (printable) {
-			const t65 = selected ? `Print · ${selected.count}` : "Print";
-			const t66 = selected ? `Print ${selected.count} selected ${selected.item}${selected.count === 1 ? "" : "s"}` : void 0;
-			let t67;
-			if ($[215] !== handlePrintClick || $[216] !== t65 || $[217] !== t66) {
-				t67 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
-					label: t65,
-					title: t66,
+			const t58 = selected ? `Print · ${selected.count}` : "Print";
+			const t59 = selected ? `Print ${selected.count} selected ${selected.item}${selected.count === 1 ? "" : "s"}` : void 0;
+			let t60;
+			if ($[198] !== handlePrintClick || $[199] !== t58 || $[200] !== t59) {
+				t60 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+					label: t58,
+					title: t59,
 					icon: "print",
 					onClick: handlePrintClick,
 					subtle: true,
 					collapseLabel: true
 				}, "sample-print-tool");
-				$[215] = handlePrintClick;
-				$[216] = t65;
-				$[217] = t66;
-				$[218] = t67;
-			} else t67 = $[218];
-			tools.push(t67);
+				$[198] = handlePrintClick;
+				$[199] = t58;
+				$[200] = t59;
+				$[201] = t60;
+			} else t60 = $[201];
+			tools.push(t60);
 		}
-		$[145] = collapsedMode;
-		$[146] = communicationMultiline;
-		$[147] = copySelected;
-		$[148] = copyText;
-		$[149] = displayMode;
-		$[150] = downloadFiles;
-		$[151] = downloadSelected;
-		$[152] = effectiveSelectedTab;
-		$[153] = evidence.tool;
-		$[154] = exportMessages;
-		$[155] = handlePrintClick;
-		$[156] = icon;
-		$[157] = isDebugFilter;
-		$[158] = isDefaultFilter;
-		$[159] = isNoneFilter;
-		$[160] = printable;
-		$[161] = sample;
-		$[162] = sampleEvents;
-		$[163] = selected;
-		$[164] = setCommunicationMultiline;
-		$[165] = terminalAgent;
-		$[166] = terminalSample;
-		$[167] = toggleCollapsedMode;
-		$[168] = toggleDisplayMode;
-		$[169] = toggleFilter;
-		$[170] = terminalAgentPicker;
-		$[171] = tools;
+		$[128] = collapsedMode;
+		$[129] = communicationMultiline;
+		$[130] = copySelected;
+		$[131] = copyText;
+		$[132] = displayMode;
+		$[133] = downloadFiles;
+		$[134] = downloadSelected;
+		$[135] = effectiveSelectedTab;
+		$[136] = evidence.tool;
+		$[137] = exportMessages;
+		$[138] = handlePrintClick;
+		$[139] = icon;
+		$[140] = isDebugFilter;
+		$[141] = isDefaultFilter;
+		$[142] = isNoneFilter;
+		$[143] = printable;
+		$[144] = sample;
+		$[145] = sampleEvents;
+		$[146] = selected;
+		$[147] = setCommunicationMultiline;
+		$[148] = terminalAgent;
+		$[149] = terminalSample;
+		$[150] = toggleCollapsedMode;
+		$[151] = toggleDisplayMode;
+		$[152] = toggleFilter;
+		$[153] = terminalAgentPicker;
+		$[154] = tools;
 	} else {
-		terminalAgentPicker = $[170];
-		tools = $[171];
+		terminalAgentPicker = $[153];
+		tools = $[154];
 	}
 	const scrollToTopOnFinish = !sample?.error && !selectedSampleSummary?.error && logDetails?.status !== "error" && logDetails?.status !== "cancelled";
-	const t57 = displayMode ?? "rendered";
-	let t58;
-	if ($[219] !== t57) {
-		t58 = { displayMode: t57 };
-		$[219] = t57;
-		$[220] = t58;
-	} else t58 = $[220];
-	const displayModeContext = t58;
+	const t50 = displayMode ?? "rendered";
+	let t51;
+	if ($[202] !== t50) {
+		t51 = { displayMode: t50 };
+		$[202] = t50;
+		$[203] = t51;
+	} else t51 = $[203];
+	const displayModeContext = t51;
 	const mountsAtDeepLink = !!(sampleDetailNavigation.event || sampleDetailNavigation.message);
 	const onTerminalsTab = effectiveSelectedTab === "terminals" && !!terminalSample;
-	let t59;
-	if ($[221] !== mountsAtDeepLink) {
-		t59 = () => mountsAtDeepLink;
-		$[221] = mountsAtDeepLink;
-		$[222] = t59;
-	} else t59 = $[222];
-	let t60;
-	if ($[223] === Symbol.for("react.memo_cache_sentinel")) {
-		t60 = {
+	let t52;
+	if ($[204] !== mountsAtDeepLink) {
+		t52 = () => mountsAtDeepLink;
+		$[204] = mountsAtDeepLink;
+		$[205] = t52;
+	} else t52 = $[205];
+	let t53;
+	if ($[206] === Symbol.for("react.memo_cache_sentinel")) {
+		t53 = {
 			threshold: 80,
 			stayHiddenOnUpScroll: true
 		};
-		$[223] = t60;
-	} else t60 = $[223];
-	let t61;
-	if ($[224] !== t59 || $[225] !== visitId) {
-		t61 = {
-			ownedForKey: t59,
+		$[206] = t53;
+	} else t53 = $[206];
+	let t54;
+	if ($[207] !== t52 || $[208] !== visitId) {
+		t54 = {
+			ownedForKey: t52,
 			resetKey: visitId,
-			scrollDirection: t60
+			scrollDirection: t53
 		};
-		$[224] = t59;
-		$[225] = visitId;
-		$[226] = t61;
-	} else t61 = $[226];
-	const { hidden: headerCollapsed, resetAnchor: headerResetAnchor, setHidden: headerSetHidden, navOwnsRef: chromeNavOwnsRef } = useChromeNavOwnership(scrollRef, t61);
+		$[207] = t52;
+		$[208] = visitId;
+		$[209] = t54;
+	} else t54 = $[209];
+	const { hidden: headerCollapsed, resetAnchor: headerResetAnchor, setHidden: headerSetHidden, navOwnsRef: chromeNavOwnsRef } = useChromeNavOwnership(scrollRef, t54);
 	const sampleHeaderCollapsed = headerCollapsed || onTerminalsTab;
 	if (!onTerminalsTab && terminalsFill) setTerminalsFill(false);
 	const headerWrapperRef = (0, import_react.useRef)(null);
 	const headerHeight = useElementHeight(headerWrapperRef, !!selectedSampleSummary);
 	const effectiveHeaderHeight = selectedSampleSummary ? headerHeight : 0;
 	const stickyOffsetTop = tabsHeight + effectiveHeaderHeight;
-	const t62 = `${effectiveHeaderHeight}px`;
-	let t63;
-	if ($[227] !== t62) {
-		t63 = cssVars({ "--inspect-sample-header-height": t62 });
-		$[227] = t62;
-		$[228] = t63;
-	} else t63 = $[228];
-	const tabsContainerStyle = t63;
+	const t55 = `${effectiveHeaderHeight}px`;
+	let t56;
+	if ($[210] !== t55) {
+		t56 = cssVars({ "--inspect-sample-header-height": t55 });
+		$[210] = t55;
+		$[211] = t56;
+	} else t56 = $[211];
+	const tabsContainerStyle = t56;
 	const activeRailId = rightDock === "scans" && scans.hasScans ? "scans" : rightDock === "search" && searchContext ? "search" : null;
 	let items;
-	if ($[229] !== canSearch || $[230] !== scans.hasScans) {
+	if ($[212] !== canSearch || $[213] !== scans.hasScans) {
 		items = [];
 		if (canSearch) {
-			let t64;
-			if ($[232] === Symbol.for("react.memo_cache_sentinel")) {
-				t64 = {
+			let t57;
+			if ($[215] === Symbol.for("react.memo_cache_sentinel")) {
+				t57 = {
 					id: "search",
 					label: "Search",
 					icon: "search"
 				};
-				$[232] = t64;
-			} else t64 = $[232];
-			items.push(t64);
+				$[215] = t57;
+			} else t57 = $[215];
+			items.push(t57);
 		}
 		if (scans.hasScans) {
-			let t64;
-			if ($[233] === Symbol.for("react.memo_cache_sentinel")) {
-				t64 = {
+			let t57;
+			if ($[216] === Symbol.for("react.memo_cache_sentinel")) {
+				t57 = {
 					id: "scans",
 					label: "Scans",
 					icon: "scanner"
 				};
-				$[233] = t64;
-			} else t64 = $[233];
-			items.push(t64);
+				$[216] = t57;
+			} else t57 = $[216];
+			items.push(t57);
 		}
-		$[229] = canSearch;
-		$[230] = scans.hasScans;
-		$[231] = items;
-	} else items = $[231];
+		$[212] = canSearch;
+		$[213] = scans.hasScans;
+		$[214] = items;
+	} else items = $[214];
 	const railItems = items;
 	const hasRail = railItems.length > 0;
-	let t64;
-	if ($[234] !== activeRailId || $[235] !== onRailSelect || $[236] !== railItems) {
-		t64 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ActivityRail, {
+	let t57;
+	if ($[217] !== activeRailId || $[218] !== onRailSelect || $[219] !== railItems) {
+		t57 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ActivityRail, {
 			items: railItems,
 			active: activeRailId,
 			onSelect: onRailSelect
 		});
-		$[234] = activeRailId;
-		$[235] = onRailSelect;
-		$[236] = railItems;
-		$[237] = t64;
-	} else t64 = $[237];
-	const railNode = t64;
-	let t65;
-	if ($[238] !== activeRailId || $[239] !== closeDock || $[240] !== sampleEvents || $[241] !== scans.makeCiteUrl || $[242] !== scans.scores || $[243] !== scans.selected || $[244] !== scans.setSelected || $[245] !== searchContext || $[246] !== searchScope) {
-		t65 = activeRailId === "scans" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScansSidebarPanel, {
+		$[217] = activeRailId;
+		$[218] = onRailSelect;
+		$[219] = railItems;
+		$[220] = t57;
+	} else t57 = $[220];
+	const railNode = t57;
+	let t58;
+	if ($[221] !== activeRailId || $[222] !== closeDock || $[223] !== sampleEvents || $[224] !== scans.makeCiteUrl || $[225] !== scans.scores || $[226] !== scans.selected || $[227] !== scans.setSelected || $[228] !== searchContext || $[229] !== searchScope) {
+		t58 = activeRailId === "scans" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScansSidebarPanel, {
 			scores: scans.scores,
 			events: sampleEvents,
 			makeCiteUrl: scans.makeCiteUrl,
@@ -132939,41 +132978,41 @@ var kNoMessageRows = [];
 			context: searchContext,
 			onClose: closeDock
 		}) : null;
-		$[238] = activeRailId;
-		$[239] = closeDock;
-		$[240] = sampleEvents;
-		$[241] = scans.makeCiteUrl;
-		$[242] = scans.scores;
-		$[243] = scans.selected;
-		$[244] = scans.setSelected;
-		$[245] = searchContext;
-		$[246] = searchScope;
-		$[247] = t65;
-	} else t65 = $[247];
-	const railPanel = t65;
+		$[221] = activeRailId;
+		$[222] = closeDock;
+		$[223] = sampleEvents;
+		$[224] = scans.makeCiteUrl;
+		$[225] = scans.scores;
+		$[226] = scans.selected;
+		$[227] = scans.setSelected;
+		$[228] = searchContext;
+		$[229] = searchScope;
+		$[230] = t58;
+	} else t58 = $[230];
+	const railPanel = t58;
 	const railLabel = activeRailId === "scans" ? "Scans" : "Search";
-	let t66;
-	if ($[248] !== railLabel || $[249] !== railNode || $[250] !== railPanel || $[251] !== railPanelWidth || $[252] !== setRailPanelWidth) {
-		t66 = {
+	let t59;
+	if ($[231] !== railLabel || $[232] !== railNode || $[233] !== railPanel || $[234] !== railPanelWidth || $[235] !== setRailPanelWidth) {
+		t59 = {
 			rail: railNode,
 			panel: railPanel,
 			label: railLabel,
 			panelWidth: railPanelWidth,
 			onPanelWidthChange: setRailPanelWidth
 		};
-		$[248] = railLabel;
-		$[249] = railNode;
-		$[250] = railPanel;
-		$[251] = railPanelWidth;
-		$[252] = setRailPanelWidth;
-		$[253] = t66;
-	} else t66 = $[253];
-	const transcriptRail = t66;
-	const t67 = DisplayModeContext;
+		$[231] = railLabel;
+		$[232] = railNode;
+		$[233] = railPanel;
+		$[234] = railPanelWidth;
+		$[235] = setRailPanelWidth;
+		$[236] = t59;
+	} else t59 = $[236];
+	const transcriptRail = t59;
+	const t60 = DisplayModeContext;
 	const T0 = import_react.Fragment;
-	let t68;
-	if ($[254] !== id || $[255] !== sampleHeaderCollapsed || $[256] !== scrollRef || $[257] !== selectedSampleSummary) {
-		t68 = selectedSampleSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
+	let t61;
+	if ($[237] !== id || $[238] !== sampleHeaderCollapsed || $[239] !== scrollRef || $[240] !== selectedSampleSummary) {
+		t61 = selectedSampleSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
 			scrollRef,
 			offsetTop: 0,
 			zIndex: 1002,
@@ -132986,60 +133025,60 @@ var kNoMessageRows = [];
 				})
 			})
 		}) : void 0;
-		$[254] = id;
-		$[255] = sampleHeaderCollapsed;
-		$[256] = scrollRef;
-		$[257] = selectedSampleSummary;
-		$[258] = t68;
-	} else t68 = $[258];
-	let t69;
-	if ($[259] !== showActivity) {
-		t69 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: showActivity });
-		$[259] = showActivity;
-		$[260] = t69;
-	} else t69 = $[260];
+		$[237] = id;
+		$[238] = sampleHeaderCollapsed;
+		$[239] = scrollRef;
+		$[240] = selectedSampleSummary;
+		$[241] = t61;
+	} else t61 = $[241];
+	let t62;
+	if ($[242] !== showActivity) {
+		t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: showActivity });
+		$[242] = showActivity;
+		$[243] = t62;
+	} else t62 = $[243];
 	const T1 = TabSet;
-	let t70;
-	let t71;
-	if ($[261] === Symbol.for("react.memo_cache_sentinel")) {
-		t70 = clsx(SampleDisplay_module_default.tabControls);
-		t71 = clsx("text-size-base");
-		$[261] = t70;
-		$[262] = t71;
+	let t63;
+	let t64;
+	if ($[244] === Symbol.for("react.memo_cache_sentinel")) {
+		t63 = clsx(SampleDisplay_module_default.tabControls);
+		t64 = clsx("text-size-base");
+		$[244] = t63;
+		$[245] = t64;
 	} else {
-		t70 = $[261];
-		t71 = $[262];
+		t63 = $[244];
+		t64 = $[245];
 	}
-	const t72 = "pills-small";
-	let t73;
-	if ($[263] === Symbol.for("react.memo_cache_sentinel")) {
-		t73 = clsx("sample-tab", SampleDisplay_module_default.overflowVisible);
-		$[263] = t73;
-	} else t73 = $[263];
-	let t74;
-	if ($[264] !== sampleTabHref) {
-		t74 = sampleTabHref(kSampleTranscriptTabId);
-		$[264] = sampleTabHref;
-		$[265] = t74;
-	} else t74 = $[265];
-	const t75 = effectiveSelectedTab === "transcript" || effectiveSelectedTab === "activity" && !hasActivityTab;
-	let t76;
-	if ($[266] !== defaultExcludeEvents || $[267] !== filterButtonEl || $[268] !== isShowing || $[269] !== setShowing) {
-		t76 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptFilterPopover, {
+	const t65 = "pills-small";
+	let t66;
+	if ($[246] === Symbol.for("react.memo_cache_sentinel")) {
+		t66 = clsx("sample-tab", SampleDisplay_module_default.overflowVisible);
+		$[246] = t66;
+	} else t66 = $[246];
+	let t67;
+	if ($[247] !== sampleTabHref) {
+		t67 = sampleTabHref(kSampleTranscriptTabId);
+		$[247] = sampleTabHref;
+		$[248] = t67;
+	} else t67 = $[248];
+	const t68 = effectiveSelectedTab === kSampleTranscriptTabId;
+	let t69;
+	if ($[249] !== defaultExcludeEvents || $[250] !== filterButtonEl || $[251] !== isShowing || $[252] !== setShowing) {
+		t69 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptFilterPopover, {
 			showing: isShowing,
 			setShowing,
 			positionEl: filterButtonEl,
 			defaultExcludeEvents
 		});
-		$[266] = defaultExcludeEvents;
-		$[267] = filterButtonEl;
-		$[268] = isShowing;
-		$[269] = setShowing;
-		$[270] = t76;
-	} else t76 = $[270];
-	let t77;
-	if ($[271] !== backfilling || $[272] !== chromeNavOwnsRef || $[273] !== defaultExcludeEvents || $[274] !== eventsCleared || $[275] !== evidence.listSelection || $[276] !== hasRail || $[277] !== headerResetAnchor || $[278] !== headerSetHidden || $[279] !== id || $[280] !== running || $[281] !== sample?.timelines || $[282] !== sampleData.chunked || $[283] !== sampleData.status || $[284] !== sampleDetailNavigation.event || $[285] !== sampleDetailNavigation.follow || $[286] !== sampleDetailNavigation.message || $[287] !== sampleEvents || $[288] !== scrollRef || $[289] !== scrollToTopOnFinish || $[290] !== stickyOffsetTop || $[291] !== transcriptEventNodeContext || $[292] !== transcriptListId || $[293] !== transcriptRail) {
-		t77 = sampleData.chunked ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[249] = defaultExcludeEvents;
+		$[250] = filterButtonEl;
+		$[251] = isShowing;
+		$[252] = setShowing;
+		$[253] = t69;
+	} else t69 = $[253];
+	let t70;
+	if ($[254] !== backfilling || $[255] !== chromeNavOwnsRef || $[256] !== defaultExcludeEvents || $[257] !== eventsCleared || $[258] !== evidence.listSelection || $[259] !== hasRail || $[260] !== headerResetAnchor || $[261] !== headerSetHidden || $[262] !== id || $[263] !== running || $[264] !== sample?.timelines || $[265] !== sampleData.chunked || $[266] !== sampleData.status || $[267] !== sampleDetailNavigation.event || $[268] !== sampleDetailNavigation.follow || $[269] !== sampleDetailNavigation.message || $[270] !== sampleEvents || $[271] !== scrollRef || $[272] !== scrollToTopOnFinish || $[273] !== stickyOffsetTop || $[274] !== transcriptEventNodeContext || $[275] !== transcriptListId || $[276] !== transcriptRail) {
+		t70 = sampleData.chunked ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SampleDisplay_module_default.tabContent,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChunkedTranscriptPanel, {
 				id: `sample-display-transcript-display-${id}`,
@@ -133070,67 +133109,67 @@ var kNoMessageRows = [];
 				selection: evidence.listSelection
 			}, transcriptListId)
 		});
-		$[271] = backfilling;
-		$[272] = chromeNavOwnsRef;
-		$[273] = defaultExcludeEvents;
-		$[274] = eventsCleared;
-		$[275] = evidence.listSelection;
-		$[276] = hasRail;
-		$[277] = headerResetAnchor;
-		$[278] = headerSetHidden;
-		$[279] = id;
-		$[280] = running;
-		$[281] = sample?.timelines;
-		$[282] = sampleData.chunked;
-		$[283] = sampleData.status;
-		$[284] = sampleDetailNavigation.event;
-		$[285] = sampleDetailNavigation.follow;
-		$[286] = sampleDetailNavigation.message;
-		$[287] = sampleEvents;
-		$[288] = scrollRef;
-		$[289] = scrollToTopOnFinish;
-		$[290] = stickyOffsetTop;
-		$[291] = transcriptEventNodeContext;
-		$[292] = transcriptListId;
-		$[293] = transcriptRail;
-		$[294] = t77;
-	} else t77 = $[294];
-	let t78;
-	if ($[295] !== onSelectedTab || $[296] !== t74 || $[297] !== t75 || $[298] !== t76 || $[299] !== t77) {
-		t78 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(TabPanel, {
+		$[254] = backfilling;
+		$[255] = chromeNavOwnsRef;
+		$[256] = defaultExcludeEvents;
+		$[257] = eventsCleared;
+		$[258] = evidence.listSelection;
+		$[259] = hasRail;
+		$[260] = headerResetAnchor;
+		$[261] = headerSetHidden;
+		$[262] = id;
+		$[263] = running;
+		$[264] = sample?.timelines;
+		$[265] = sampleData.chunked;
+		$[266] = sampleData.status;
+		$[267] = sampleDetailNavigation.event;
+		$[268] = sampleDetailNavigation.follow;
+		$[269] = sampleDetailNavigation.message;
+		$[270] = sampleEvents;
+		$[271] = scrollRef;
+		$[272] = scrollToTopOnFinish;
+		$[273] = stickyOffsetTop;
+		$[274] = transcriptEventNodeContext;
+		$[275] = transcriptListId;
+		$[276] = transcriptRail;
+		$[277] = t70;
+	} else t70 = $[277];
+	let t71;
+	if ($[278] !== onSelectedTab || $[279] !== t67 || $[280] !== t68 || $[281] !== t69 || $[282] !== t70) {
+		t71 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(TabPanel, {
 			id: kSampleTranscriptTabId,
-			className: t73,
+			className: t66,
 			title: "Transcript",
 			onSelected: onSelectedTab,
-			href: t74,
-			selected: t75,
+			href: t67,
+			selected: t68,
 			scrollable: false,
-			children: [t76, t77]
+			children: [t69, t70]
 		}, kSampleTranscriptTabId);
-		$[295] = onSelectedTab;
-		$[296] = t74;
-		$[297] = t75;
-		$[298] = t76;
-		$[299] = t77;
-		$[300] = t78;
-	} else t78 = $[300];
-	let t79;
-	if ($[301] === Symbol.for("react.memo_cache_sentinel")) {
-		t79 = clsx("sample-tab", SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.overflowVisible);
-		$[301] = t79;
-	} else t79 = $[301];
-	let t80;
-	if ($[302] !== sampleTabHref) {
-		t80 = sampleTabHref(kSampleMessagesTabId);
-		$[302] = sampleTabHref;
-		$[303] = t80;
-	} else t80 = $[303];
-	const t81 = effectiveSelectedTab === kSampleMessagesTabId;
-	const t82 = hasRail ? railNode : void 0;
-	const t83 = hasRail ? railPanel : void 0;
-	let t84;
-	if ($[304] !== backfilling || $[305] !== chatLinking || $[306] !== chatListId || $[307] !== evidence.listSelection || $[308] !== messagesSearchLabels || $[309] !== running || $[310] !== sampleDetailNavigation.follow || $[311] !== sampleDetailNavigation.message || $[312] !== sampleMessages.hasMore || $[313] !== sampleMessages.loadMore || $[314] !== sampleMessages.rows.data || $[315] !== sampleMessages.rows.error || $[316] !== sampleMessages.rows.loading || $[317] !== scrollRef || $[318] !== scrollToTopOnFinish) {
-		t84 = sampleMessages.rows.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
+		$[278] = onSelectedTab;
+		$[279] = t67;
+		$[280] = t68;
+		$[281] = t69;
+		$[282] = t70;
+		$[283] = t71;
+	} else t71 = $[283];
+	let t72;
+	if ($[284] === Symbol.for("react.memo_cache_sentinel")) {
+		t72 = clsx("sample-tab", SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.overflowVisible);
+		$[284] = t72;
+	} else t72 = $[284];
+	let t73;
+	if ($[285] !== sampleTabHref) {
+		t73 = sampleTabHref(kSampleMessagesTabId);
+		$[285] = sampleTabHref;
+		$[286] = t73;
+	} else t73 = $[286];
+	const t74 = effectiveSelectedTab === kSampleMessagesTabId;
+	const t75 = hasRail ? railNode : void 0;
+	const t76 = hasRail ? railPanel : void 0;
+	let t77;
+	if ($[287] !== backfilling || $[288] !== chatLinking || $[289] !== chatListId || $[290] !== evidence.listSelection || $[291] !== messagesSearchLabels || $[292] !== running || $[293] !== sampleDetailNavigation.follow || $[294] !== sampleDetailNavigation.message || $[295] !== sampleMessages.hasMore || $[296] !== sampleMessages.loadMore || $[297] !== sampleMessages.rows.data || $[298] !== sampleMessages.rows.error || $[299] !== sampleMessages.rows.loading || $[300] !== scrollRef || $[301] !== scrollToTopOnFinish) {
+		t77 = sampleMessages.rows.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "An error occurred while loading messages.",
 			error: sampleMessages.rows.error
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatViewRowsVirtualList, {
@@ -133151,67 +133190,67 @@ var kNoMessageRows = [];
 			className: SampleDisplay_module_default.fullWidth,
 			selection: evidence.listSelection
 		}, chatListId);
-		$[304] = backfilling;
-		$[305] = chatLinking;
-		$[306] = chatListId;
-		$[307] = evidence.listSelection;
-		$[308] = messagesSearchLabels;
-		$[309] = running;
-		$[310] = sampleDetailNavigation.follow;
-		$[311] = sampleDetailNavigation.message;
-		$[312] = sampleMessages.hasMore;
-		$[313] = sampleMessages.loadMore;
-		$[314] = sampleMessages.rows.data;
-		$[315] = sampleMessages.rows.error;
-		$[316] = sampleMessages.rows.loading;
-		$[317] = scrollRef;
-		$[318] = scrollToTopOnFinish;
-		$[319] = t84;
-	} else t84 = $[319];
-	let t85;
-	if ($[320] !== railLabel || $[321] !== railPanelWidth || $[322] !== scrollRef || $[323] !== setRailPanelWidth || $[324] !== stickyOffsetTop || $[325] !== t82 || $[326] !== t83 || $[327] !== t84) {
-		t85 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailSidebarHost, {
+		$[287] = backfilling;
+		$[288] = chatLinking;
+		$[289] = chatListId;
+		$[290] = evidence.listSelection;
+		$[291] = messagesSearchLabels;
+		$[292] = running;
+		$[293] = sampleDetailNavigation.follow;
+		$[294] = sampleDetailNavigation.message;
+		$[295] = sampleMessages.hasMore;
+		$[296] = sampleMessages.loadMore;
+		$[297] = sampleMessages.rows.data;
+		$[298] = sampleMessages.rows.error;
+		$[299] = sampleMessages.rows.loading;
+		$[300] = scrollRef;
+		$[301] = scrollToTopOnFinish;
+		$[302] = t77;
+	} else t77 = $[302];
+	let t78;
+	if ($[303] !== railLabel || $[304] !== railPanelWidth || $[305] !== scrollRef || $[306] !== setRailPanelWidth || $[307] !== stickyOffsetTop || $[308] !== t75 || $[309] !== t76 || $[310] !== t77) {
+		t78 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailSidebarHost, {
 			contentClassName: SampleDisplay_module_default.chat,
 			scrollRef,
 			panelTop: stickyOffsetTop,
 			panelWidth: railPanelWidth,
 			onPanelWidthChange: setRailPanelWidth,
-			rail: t82,
-			panel: t83,
+			rail: t75,
+			panel: t76,
 			label: railLabel,
-			children: t84
+			children: t77
 		});
-		$[320] = railLabel;
-		$[321] = railPanelWidth;
-		$[322] = scrollRef;
-		$[323] = setRailPanelWidth;
-		$[324] = stickyOffsetTop;
-		$[325] = t82;
-		$[326] = t83;
-		$[327] = t84;
-		$[328] = t85;
-	} else t85 = $[328];
-	let t86;
-	if ($[329] !== onSelectedTab || $[330] !== t80 || $[331] !== t81 || $[332] !== t85) {
-		t86 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[303] = railLabel;
+		$[304] = railPanelWidth;
+		$[305] = scrollRef;
+		$[306] = setRailPanelWidth;
+		$[307] = stickyOffsetTop;
+		$[308] = t75;
+		$[309] = t76;
+		$[310] = t77;
+		$[311] = t78;
+	} else t78 = $[311];
+	let t79;
+	if ($[312] !== onSelectedTab || $[313] !== t73 || $[314] !== t74 || $[315] !== t78) {
+		t79 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleMessagesTabId,
-			className: t79,
+			className: t72,
 			title: "Messages",
 			onSelected: onSelectedTab,
-			href: t80,
-			selected: t81,
+			href: t73,
+			selected: t74,
 			scrollable: false,
-			children: t85
+			children: t78
 		}, kSampleMessagesTabId);
-		$[329] = onSelectedTab;
-		$[330] = t80;
-		$[331] = t81;
-		$[332] = t85;
-		$[333] = t86;
-	} else t86 = $[333];
-	let t87;
-	if ($[334] !== communicationMultiline || $[335] !== effectiveSelectedTab || $[336] !== hasCommunicationTab || $[337] !== hideFind || $[338] !== onSelectedTab || $[339] !== sampleEvents || $[340] !== sampleTabHref || $[341] !== visitId) {
-		t87 = hasCommunicationTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[312] = onSelectedTab;
+		$[313] = t73;
+		$[314] = t74;
+		$[315] = t78;
+		$[316] = t79;
+	} else t79 = $[316];
+	let t80;
+	if ($[317] !== communicationMultiline || $[318] !== effectiveSelectedTab || $[319] !== hasCommunicationTab || $[320] !== hideFind || $[321] !== onSelectedTab || $[322] !== sampleEvents || $[323] !== sampleTabHref || $[324] !== visitId) {
+		t80 = hasCommunicationTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleCommunicationTabId,
 			className: "sample-tab",
 			title: "Communication",
@@ -133224,19 +133263,19 @@ var kNoMessageRows = [];
 				onShown: hideFind
 			}, visitId)
 		}, kSampleCommunicationTabId) : null;
-		$[334] = communicationMultiline;
-		$[335] = effectiveSelectedTab;
-		$[336] = hasCommunicationTab;
-		$[337] = hideFind;
-		$[338] = onSelectedTab;
-		$[339] = sampleEvents;
-		$[340] = sampleTabHref;
-		$[341] = visitId;
-		$[342] = t87;
-	} else t87 = $[342];
-	let t88;
-	if ($[343] !== effectiveSelectedTab || $[344] !== id || $[345] !== onSelectedTab || $[346] !== sampleTabHref || $[347] !== scrollRef || $[348] !== terminalAgent?.id || $[349] !== terminalAgentPicker || $[350] !== terminalSample || $[351] !== terminalsFill || $[352] !== terminalsKey || $[353] !== terminalsResume?.key || $[354] !== terminalsResume?.resume) {
-		t88 = terminalSample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[317] = communicationMultiline;
+		$[318] = effectiveSelectedTab;
+		$[319] = hasCommunicationTab;
+		$[320] = hideFind;
+		$[321] = onSelectedTab;
+		$[322] = sampleEvents;
+		$[323] = sampleTabHref;
+		$[324] = visitId;
+		$[325] = t80;
+	} else t80 = $[325];
+	let t81;
+	if ($[326] !== effectiveSelectedTab || $[327] !== id || $[328] !== onSelectedTab || $[329] !== sampleTabHref || $[330] !== scrollRef || $[331] !== terminalAgent?.id || $[332] !== terminalAgentPicker || $[333] !== terminalSample || $[334] !== terminalsFill || $[335] !== terminalsKey || $[336] !== terminalsResume?.key || $[337] !== terminalsResume?.resume) {
+		t81 = terminalSample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleTerminalsTabId,
 			className: "sample-tab",
 			title: "Terminals",
@@ -133260,58 +133299,58 @@ var kNoMessageRows = [];
 				})
 			}, terminalsKey)
 		}, kSampleTerminalsTabId) : null;
-		$[343] = effectiveSelectedTab;
-		$[344] = id;
-		$[345] = onSelectedTab;
-		$[346] = sampleTabHref;
-		$[347] = scrollRef;
-		$[348] = terminalAgent?.id;
-		$[349] = terminalAgentPicker;
-		$[350] = terminalSample;
-		$[351] = terminalsFill;
-		$[352] = terminalsKey;
-		$[353] = terminalsResume?.key;
-		$[354] = terminalsResume?.resume;
-		$[355] = t88;
-	} else t88 = $[355];
-	let t89;
-	if ($[356] !== sampleTabHref) {
-		t89 = sampleTabHref(kSampleScoringTabId);
-		$[356] = sampleTabHref;
-		$[357] = t89;
-	} else t89 = $[357];
-	const t90 = effectiveSelectedTab === kSampleScoringTabId;
-	let t91;
-	if ($[358] !== sample || $[359] !== scrollRef) {
-		t91 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleScoresView, {
+		$[326] = effectiveSelectedTab;
+		$[327] = id;
+		$[328] = onSelectedTab;
+		$[329] = sampleTabHref;
+		$[330] = scrollRef;
+		$[331] = terminalAgent?.id;
+		$[332] = terminalAgentPicker;
+		$[333] = terminalSample;
+		$[334] = terminalsFill;
+		$[335] = terminalsKey;
+		$[336] = terminalsResume?.key;
+		$[337] = terminalsResume?.resume;
+		$[338] = t81;
+	} else t81 = $[338];
+	let t82;
+	if ($[339] !== sampleTabHref) {
+		t82 = sampleTabHref(kSampleScoringTabId);
+		$[339] = sampleTabHref;
+		$[340] = t82;
+	} else t82 = $[340];
+	const t83 = effectiveSelectedTab === kSampleScoringTabId;
+	let t84;
+	if ($[341] !== sample || $[342] !== scrollRef) {
+		t84 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleScoresView, {
 			sample,
 			className: SampleDisplay_module_default.padded,
 			scrollRef
 		});
-		$[358] = sample;
-		$[359] = scrollRef;
-		$[360] = t91;
-	} else t91 = $[360];
-	let t92;
-	if ($[361] !== onSelectedTab || $[362] !== t89 || $[363] !== t90 || $[364] !== t91) {
-		t92 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[341] = sample;
+		$[342] = scrollRef;
+		$[343] = t84;
+	} else t84 = $[343];
+	let t85;
+	if ($[344] !== onSelectedTab || $[345] !== t82 || $[346] !== t83 || $[347] !== t84) {
+		t85 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleScoringTabId,
 			className: "sample-tab",
 			title: "Scoring",
 			onSelected: onSelectedTab,
-			href: t89,
-			selected: t90,
-			children: t91
+			href: t82,
+			selected: t83,
+			children: t84
 		}, kSampleScoringTabId);
-		$[361] = onSelectedTab;
-		$[362] = t89;
-		$[363] = t90;
-		$[364] = t91;
-		$[365] = t92;
-	} else t92 = $[365];
-	let t93;
-	if ($[366] !== activityPersistScope || $[367] !== effectiveSelectedTab || $[368] !== hasActivityTab || $[369] !== onSelectedTab || $[370] !== openEventInTranscript || $[371] !== running || $[372] !== sample?.completed_at || $[373] !== sample?.started_at || $[374] !== sample?.total_time || $[375] !== sample?.working_time || $[376] !== sampleEvents || $[377] !== scrollRef) {
-		t93 = hasActivityTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[344] = onSelectedTab;
+		$[345] = t82;
+		$[346] = t83;
+		$[347] = t84;
+		$[348] = t85;
+	} else t85 = $[348];
+	let t86;
+	if ($[349] !== activityPersistScope || $[350] !== effectiveSelectedTab || $[351] !== hasActivityTab || $[352] !== onSelectedTab || $[353] !== openEventInTranscript || $[354] !== running || $[355] !== sample?.completed_at || $[356] !== sample?.started_at || $[357] !== sample?.total_time || $[358] !== sample?.working_time || $[359] !== sampleEvents || $[360] !== scrollRef) {
+		t86 = hasActivityTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleActivityTabId,
 			className: clsx("sample-tab", SampleDisplay_module_default.fullWidth),
 			title: "Activity",
@@ -133333,23 +133372,23 @@ var kNoMessageRows = [];
 				})
 			})
 		}, kSampleActivityTabId) : null;
-		$[366] = activityPersistScope;
-		$[367] = effectiveSelectedTab;
-		$[368] = hasActivityTab;
-		$[369] = onSelectedTab;
-		$[370] = openEventInTranscript;
-		$[371] = running;
-		$[372] = sample?.completed_at;
-		$[373] = sample?.started_at;
-		$[374] = sample?.total_time;
-		$[375] = sample?.working_time;
-		$[376] = sampleEvents;
-		$[377] = scrollRef;
-		$[378] = t93;
-	} else t93 = $[378];
-	let t94;
-	if ($[379] !== effectiveSelectedTab || $[380] !== evalSpec?.config || $[381] !== hasSentinelsTab || $[382] !== onSelectedTab || $[383] !== openStepInFocus || $[384] !== sample || $[385] !== sampleEvents || $[386] !== sampleTabHref) {
-		t94 = hasSentinelsTab && sample.sentinel_stats ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[349] = activityPersistScope;
+		$[350] = effectiveSelectedTab;
+		$[351] = hasActivityTab;
+		$[352] = onSelectedTab;
+		$[353] = openEventInTranscript;
+		$[354] = running;
+		$[355] = sample?.completed_at;
+		$[356] = sample?.started_at;
+		$[357] = sample?.total_time;
+		$[358] = sample?.working_time;
+		$[359] = sampleEvents;
+		$[360] = scrollRef;
+		$[361] = t86;
+	} else t86 = $[361];
+	let t87;
+	if ($[362] !== effectiveSelectedTab || $[363] !== evalSpec?.config || $[364] !== hasSentinelsTab || $[365] !== onSelectedTab || $[366] !== openStepInFocus || $[367] !== sample || $[368] !== sampleEvents || $[369] !== sampleTabHref) {
+		t87 = hasSentinelsTab && sample?.sentinel_stats ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleSentinelsTabId,
 			className: clsx("sample-tab"),
 			title: "Sentinels",
@@ -133367,35 +133406,35 @@ var kNoMessageRows = [];
 				})
 			})
 		}, kSampleSentinelsTabId) : null;
-		$[379] = effectiveSelectedTab;
-		$[380] = evalSpec?.config;
-		$[381] = hasSentinelsTab;
-		$[382] = onSelectedTab;
-		$[383] = openStepInFocus;
-		$[384] = sample;
-		$[385] = sampleEvents;
-		$[386] = sampleTabHref;
-		$[387] = t94;
-	} else t94 = $[387];
+		$[362] = effectiveSelectedTab;
+		$[363] = evalSpec?.config;
+		$[364] = hasSentinelsTab;
+		$[365] = onSelectedTab;
+		$[366] = openStepInFocus;
+		$[367] = sample;
+		$[368] = sampleEvents;
+		$[369] = sampleTabHref;
+		$[370] = t87;
+	} else t87 = $[370];
 	const T2 = TabPanel;
-	const t95 = kSampleInfoTabId;
-	let t96;
-	if ($[388] === Symbol.for("react.memo_cache_sentinel")) {
-		t96 = clsx("sample-tab");
-		$[388] = t96;
-	} else t96 = $[388];
-	const t97 = "Info";
-	let t98;
-	if ($[389] !== sampleTabHref) {
-		t98 = sampleTabHref(kSampleInfoTabId);
-		$[389] = sampleTabHref;
-		$[390] = t98;
-	} else t98 = $[390];
-	const t99 = effectiveSelectedTab === kSampleInfoTabId;
-	const t100 = sampleUsages.length > 0 || sampleMetadatas.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	const t88 = kSampleInfoTabId;
+	let t89;
+	if ($[371] === Symbol.for("react.memo_cache_sentinel")) {
+		t89 = clsx("sample-tab");
+		$[371] = t89;
+	} else t89 = $[371];
+	const t90 = "Info";
+	let t91;
+	if ($[372] !== sampleTabHref) {
+		t91 = sampleTabHref(kSampleInfoTabId);
+		$[372] = sampleTabHref;
+		$[373] = t91;
+	} else t91 = $[373];
+	const t92 = effectiveSelectedTab === kSampleInfoTabId;
+	const t93 = sampleUsages.length > 0 || sampleMetadatas.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.metadataPanel),
-		children: [sampleUsages, sampleMetadatas.map((t101) => {
-			const { key, label: label_0, record, processStore } = t101;
+		children: [sampleUsages, sampleMetadatas.map((t94) => {
+			const { key, label: label_0, record, processStore } = t94;
 			return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: label_0 }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RecordTree, {
 				id: `task-sample-${key}-sample-display-${id}`,
 				record,
@@ -133406,29 +133445,29 @@ var kNoMessageRows = [];
 			}) })] }, `sample-${key}-sample-display-${id}`);
 		})]
 	}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "No sample usage or metadata available" });
-	let t102;
-	if ($[391] !== T2 || $[392] !== onSelectedTab || $[393] !== t100 || $[394] !== t95 || $[395] !== t96 || $[396] !== t98 || $[397] !== t99) {
-		t102 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T2, {
-			id: t95,
-			className: t96,
-			title: t97,
+	let t95;
+	if ($[374] !== T2 || $[375] !== onSelectedTab || $[376] !== t88 || $[377] !== t89 || $[378] !== t91 || $[379] !== t92 || $[380] !== t93) {
+		t95 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T2, {
+			id: t88,
+			className: t89,
+			title: t90,
 			onSelected: onSelectedTab,
-			href: t98,
-			selected: t99,
-			children: t100
+			href: t91,
+			selected: t92,
+			children: t93
 		});
-		$[391] = T2;
-		$[392] = onSelectedTab;
-		$[393] = t100;
-		$[394] = t95;
-		$[395] = t96;
-		$[396] = t98;
-		$[397] = t99;
-		$[398] = t102;
-	} else t102 = $[398];
-	let t103;
-	if ($[399] !== effectiveSelectedTab || $[400] !== onSelectedTab || $[401] !== sample || $[402] !== sampleTabHref) {
-		t103 = sample?.error && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[374] = T2;
+		$[375] = onSelectedTab;
+		$[376] = t88;
+		$[377] = t89;
+		$[378] = t91;
+		$[379] = t92;
+		$[380] = t93;
+		$[381] = t95;
+	} else t95 = $[381];
+	let t96;
+	if ($[382] !== effectiveSelectedTab || $[383] !== onSelectedTab || $[384] !== sample || $[385] !== sampleTabHref) {
+		t96 = sample?.error && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: "error",
 			className: "sample-tab",
 			title: "Error",
@@ -133447,15 +133486,15 @@ var kNoMessageRows = [];
 				}) })] }, "sample-error}")
 			})
 		});
-		$[399] = effectiveSelectedTab;
-		$[400] = onSelectedTab;
-		$[401] = sample;
-		$[402] = sampleTabHref;
-		$[403] = t103;
-	} else t103 = $[403];
-	let t104;
-	if ($[404] !== effectiveSelectedTab || $[405] !== onSelectedTab || $[406] !== sample || $[407] !== sampleTabHref || $[408] !== scrollRef) {
-		t104 = sample?.error_retries && sample.error_retries.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[382] = effectiveSelectedTab;
+		$[383] = onSelectedTab;
+		$[384] = sample;
+		$[385] = sampleTabHref;
+		$[386] = t96;
+	} else t96 = $[386];
+	let t97;
+	if ($[387] !== effectiveSelectedTab || $[388] !== onSelectedTab || $[389] !== sample || $[390] !== sampleTabHref || $[391] !== scrollRef) {
+		t97 = sample?.error_retries && sample.error_retries.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleRetriesTabId,
 			className: "sample-tab",
 			title: "Retries",
@@ -133473,125 +133512,125 @@ var kNoMessageRows = [];
 				}, sample.uuid || String(sample.id))
 			})
 		}) : null;
-		$[404] = effectiveSelectedTab;
-		$[405] = onSelectedTab;
-		$[406] = sample;
-		$[407] = sampleTabHref;
-		$[408] = scrollRef;
-		$[409] = t104;
-	} else t104 = $[409];
-	let t105;
-	if ($[410] !== sampleTabHref) {
-		t105 = sampleTabHref(kSampleJsonTabId);
-		$[410] = sampleTabHref;
-		$[411] = t105;
-	} else t105 = $[411];
-	const t106 = effectiveSelectedTab === kSampleJsonTabId;
-	let t107;
-	if ($[412] !== sample) {
-		t107 = !sample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "JSON not available" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[387] = effectiveSelectedTab;
+		$[388] = onSelectedTab;
+		$[389] = sample;
+		$[390] = sampleTabHref;
+		$[391] = scrollRef;
+		$[392] = t97;
+	} else t97 = $[392];
+	let t98;
+	if ($[393] !== sampleTabHref) {
+		t98 = sampleTabHref(kSampleJsonTabId);
+		$[393] = sampleTabHref;
+		$[394] = t98;
+	} else t98 = $[394];
+	const t99 = effectiveSelectedTab === kSampleJsonTabId;
+	let t100;
+	if ($[395] !== sample) {
+		t100 = !sample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "JSON not available" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleJSONView, {
 				sample,
 				className: clsx("text-size-small")
 			})
 		});
-		$[412] = sample;
-		$[413] = t107;
-	} else t107 = $[413];
-	let t108;
-	if ($[414] !== onSelectedTab || $[415] !== t105 || $[416] !== t106 || $[417] !== t107) {
-		t108 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[395] = sample;
+		$[396] = t100;
+	} else t100 = $[396];
+	let t101;
+	if ($[397] !== onSelectedTab || $[398] !== t100 || $[399] !== t98 || $[400] !== t99) {
+		t101 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleJsonTabId,
 			className: "sample-tab",
 			title: "JSON",
 			onSelected: onSelectedTab,
-			href: t105,
-			selected: t106,
-			children: t107
+			href: t98,
+			selected: t99,
+			children: t100
 		});
-		$[414] = onSelectedTab;
-		$[415] = t105;
-		$[416] = t106;
-		$[417] = t107;
-		$[418] = t108;
-	} else t108 = $[418];
-	let t109;
-	if ($[419] !== T1 || $[420] !== t102 || $[421] !== t103 || $[422] !== t104 || $[423] !== t108 || $[424] !== t70 || $[425] !== t71 || $[426] !== t78 || $[427] !== t86 || $[428] !== t87 || $[429] !== t88 || $[430] !== t92 || $[431] !== t93 || $[432] !== t94 || $[433] !== tabsetId || $[434] !== tools) {
-		t109 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T1, {
+		$[397] = onSelectedTab;
+		$[398] = t100;
+		$[399] = t98;
+		$[400] = t99;
+		$[401] = t101;
+	} else t101 = $[401];
+	let t102;
+	if ($[402] !== T1 || $[403] !== t101 || $[404] !== t63 || $[405] !== t64 || $[406] !== t71 || $[407] !== t79 || $[408] !== t80 || $[409] !== t81 || $[410] !== t85 || $[411] !== t86 || $[412] !== t87 || $[413] !== t95 || $[414] !== t96 || $[415] !== t97 || $[416] !== tabsetId || $[417] !== tools) {
+		t102 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T1, {
 			id: tabsetId,
 			tabsRef,
-			className: t70,
-			tabControlsClassName: t71,
+			className: t63,
+			tabControlsClassName: t64,
 			tools,
-			type: t72,
+			type: t65,
 			children: [
-				t78,
+				t71,
+				t79,
+				t80,
+				t81,
+				t85,
 				t86,
 				t87,
-				t88,
-				t92,
-				t93,
-				t94,
-				t102,
-				t103,
-				t104,
-				t108
+				t95,
+				t96,
+				t97,
+				t101
 			]
 		});
-		$[419] = T1;
-		$[420] = t102;
-		$[421] = t103;
-		$[422] = t104;
-		$[423] = t108;
-		$[424] = t70;
-		$[425] = t71;
-		$[426] = t78;
-		$[427] = t86;
-		$[428] = t87;
-		$[429] = t88;
-		$[430] = t92;
-		$[431] = t93;
-		$[432] = t94;
-		$[433] = tabsetId;
-		$[434] = tools;
-		$[435] = t109;
-	} else t109 = $[435];
-	let t110;
-	if ($[436] !== t109 || $[437] !== tabsContainerStyle) {
-		t110 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[402] = T1;
+		$[403] = t101;
+		$[404] = t63;
+		$[405] = t64;
+		$[406] = t71;
+		$[407] = t79;
+		$[408] = t80;
+		$[409] = t81;
+		$[410] = t85;
+		$[411] = t86;
+		$[412] = t87;
+		$[413] = t95;
+		$[414] = t96;
+		$[415] = t97;
+		$[416] = tabsetId;
+		$[417] = tools;
+		$[418] = t102;
+	} else t102 = $[418];
+	let t103;
+	if ($[419] !== t102 || $[420] !== tabsContainerStyle) {
+		t103 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			style: tabsContainerStyle,
-			children: t109
+			children: t102
 		});
-		$[436] = t109;
-		$[437] = tabsContainerStyle;
-		$[438] = t110;
-	} else t110 = $[438];
-	let t111;
-	if ($[439] !== T0 || $[440] !== t110 || $[441] !== t68 || $[442] !== t69) {
-		t111 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, { children: [
-			t68,
-			t69,
-			t110
+		$[419] = t102;
+		$[420] = tabsContainerStyle;
+		$[421] = t103;
+	} else t103 = $[421];
+	let t104;
+	if ($[422] !== T0 || $[423] !== t103 || $[424] !== t61 || $[425] !== t62) {
+		t104 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, { children: [
+			t61,
+			t62,
+			t103
 		] });
-		$[439] = T0;
-		$[440] = t110;
-		$[441] = t68;
-		$[442] = t69;
-		$[443] = t111;
-	} else t111 = $[443];
-	let t112;
-	if ($[444] !== displayModeContext || $[445] !== t111 || $[446] !== t67.Provider) {
-		t112 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(t67.Provider, {
+		$[422] = T0;
+		$[423] = t103;
+		$[424] = t61;
+		$[425] = t62;
+		$[426] = t104;
+	} else t104 = $[426];
+	let t105;
+	if ($[427] !== displayModeContext || $[428] !== t104 || $[429] !== t60.Provider) {
+		t105 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(t60.Provider, {
 			value: displayModeContext,
-			children: t111
+			children: t104
 		});
-		$[444] = displayModeContext;
-		$[445] = t111;
-		$[446] = t67.Provider;
-		$[447] = t112;
-	} else t112 = $[447];
-	return t112;
+		$[427] = displayModeContext;
+		$[428] = t104;
+		$[429] = t60.Provider;
+		$[430] = t105;
+	} else t105 = $[430];
+	return t105;
 };
 /**
 * Flex host for tabs without a swimlane timeline (Messages): main content,
@@ -133851,56 +133890,47 @@ var isRunning = (sampleSummary, runningSampleData, status) => {
 	if (runningSampleData && runningSampleData.length > 0) return true;
 	return false;
 };
-function _temp$30(state) {
-	return state.app.tabs.sample;
+function _temp$29(state) {
+	return state.appActions.removeBagsByPrefix;
 }
-function _temp2$22(state_0) {
-	return state_0.appActions.setSampleTab;
+function _temp2$21(state_0) {
+	return state_0.appActions.hideFind;
 }
 function _temp3$16(state_1) {
-	return state_1.appActions.removeBagsByPrefix;
+	return state_1.app.dialogs.transcriptFilter;
 }
-function _temp4$15(state_2) {
-	return state_2.appActions.clearSampleTab;
+function _temp4$14(state_2) {
+	return state_2.appActions.setShowingTranscriptFilterDialog;
 }
 function _temp5$7(state_3) {
-	return state_3.appActions.hideFind;
+	return state_3.app.displayMode;
 }
 function _temp6$5(state_4) {
-	return state_4.app.dialogs.transcriptFilter;
+	return state_4.appActions.setDisplayMode;
 }
 function _temp7$5(state_5) {
-	return state_5.appActions.setShowingTranscriptFilterDialog;
+	return state_5.sample.collapsedMode;
 }
 function _temp8$4(state_6) {
-	return state_6.app.displayMode;
+	return state_6.sampleActions.setCollapsedMode;
 }
 function _temp9$3(state_7) {
-	return state_7.appActions.setDisplayMode;
+	return state_7.capabilities.downloadFiles;
 }
-function _temp10$2(state_8) {
-	return state_8.sample.collapsedMode;
-}
-function _temp11$2(state_9) {
-	return state_9.sampleActions.setCollapsedMode;
-}
-function _temp12$2(state_10) {
-	return state_10.capabilities.downloadFiles;
-}
-function _temp13$2(error) {
+function _temp10$2(error) {
 	console.error("Failed to download:", error);
 }
-function _temp14$2(state_11) {
-	return state_11.appActions.setPropertyValue;
+function _temp11$2(state_8) {
+	return state_8.appActions.setPropertyValue;
 }
-function _temp15$2(state_13) {
-	const value_1 = state_13.app.propertyBags["sidebar-widths"]?.["rail-panel"];
+function _temp12$2(state_10) {
+	const value_1 = state_10.app.propertyBags["sidebar-widths"]?.["rail-panel"];
 	return typeof value_1 === "number" ? value_1 : void 0;
 }
-function _temp16$2(error_0) {
+function _temp13$2(error_0) {
 	console.error("Failed to copy messages:", error_0);
 }
-function _temp17$2(error_1) {
+function _temp14$2(error_1) {
 	console.error("Failed to download messages:", error_1);
 }
 // src/app/samples/InlineSampleDisplay.tsx
@@ -133913,13 +133943,12 @@ function _temp17$2(error_1) {
 	const showActivity = sampleData.status === "loading" || sampleData.status === "streaming";
 	const localScrollRef = (0, import_react.useRef)(null);
 	const scrollRef = externalScrollRef ?? localScrollRef;
-	const sampleTab = useStore(_temp$29);
+	const sampleTab = useSampleTabs(sampleData).selectedTab;
 	const sampleDetailNavigation = useSampleDetailNavigation();
 	const isVirtualizedTab = sampleTab === "transcript" || sampleTab === "messages";
 	const logFile = useCurrentLogFile();
 	const sampleHandle = useCurrentSampleHandle();
 	const visitId = useVisitId(`${logFile}-${sampleHandle?.id}-${sampleHandle?.epoch}`);
-	useStatefulScrollPosition(scrollRef, `inline-sample-scroller-${visitId}-${sampleTab}`, 1e3, !isVirtualizedTab);
 	const mountsAtDeepLink = !!(sampleDetailNavigation.event || sampleDetailNavigation.message);
 	const deepLinkRef = useLatestRef(mountsAtDeepLink);
 	let t1;
@@ -133947,6 +133976,7 @@ function _temp17$2(error_1) {
 		$[8] = t2;
 	} else t2 = $[8];
 	(0, import_react.useEffect)(t1, t2);
+	useStatefulScrollPosition(scrollRef, `inline-sample-scroller-${visitId}-${sampleTab}`, 1e3, !isVirtualizedTab);
 	let t3;
 	if ($[9] !== className) {
 		t3 = clsx(className, InlineSampleDisplay_module_default.container);
@@ -133996,9 +134026,6 @@ function _temp17$2(error_1) {
 	} else t7 = $[21];
 	return t7;
 };
-function _temp$29(state) {
-	return state.app.tabs.sample;
-}
 var SampleDetailComponent_module_default = {
 	detail: "_detail_s5t7t_1",
 	panel: "_panel_s5t7t_7"
@@ -134091,7 +134118,6 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 * - Keyboard shortcuts (Ctrl+F for find; arrow-key sample nav lives in
 *   SampleNavbar)
 * - Find band integration
-* - Sample tab synchronization (URL → state)
 * - Navigation controls UI (prev/next buttons + sample info)
 * - Sample content rendering via InlineSampleDisplay
 *
@@ -134101,7 +134127,7 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 * - Cleanup on unmount
 */ var SampleDetailComponent = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(21);
-	const { sampleId, epoch, tabId, navigation, navbarConfig } = t0;
+	const { sampleId, epoch, navigation, navbarConfig } = t0;
 	const sample = useSelectedEvalSampleData().sample;
 	let t1;
 	bb0: {
@@ -134117,10 +134143,8 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 	}
 	const sampleMatchesRequest = t1;
 	const showFind = useStore(_temp$28);
-	const setShowFind = useStore(_temp2$21);
+	const setShowFind = useStore(_temp2$20);
 	const hideFind = useStore(_temp3$15);
-	const setSampleTab = useStore(_temp4$14);
-	useMirrorToStore(tabId || void 0, setSampleTab);
 	let t2;
 	if ($[0] !== setShowFind) {
 		t2 = () => setShowFind(true);
@@ -134188,18 +134212,15 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 function _temp$28(state) {
 	return state.app.showFind;
 }
-function _temp2$21(state_0) {
+function _temp2$20(state_0) {
 	return state_0.appActions.setShowFind;
 }
 function _temp3$15(state_1) {
 	return state_1.appActions.hideFind;
 }
-function _temp4$14(state_2) {
-	return state_2.appActions.setSampleTab;
-}
 // src/app/log-view/LogSampleDetailView.tsx
 /** Log-relative sample navigation, preserving the current log's filters. */ var LogSampleDetailView = () => {
-	const $ = (0, import_compiler_runtime.c)(20);
+	const $ = (0, import_compiler_runtime.c)(19);
 	const { logPath: routeLogPath, sampleId: routeSampleId, epoch: routeEpoch, sampleTabId, sampleUuid } = useLogRouteParams();
 	const { singleFileMode } = useAppConfig();
 	const prefix = useRoutePrefix();
@@ -134263,21 +134284,19 @@ function _temp4$14(state_2) {
 		$[13] = t4;
 	} else t4 = $[13];
 	let t5;
-	if ($[14] !== epoch || $[15] !== navigation || $[16] !== sampleId || $[17] !== sampleTabId || $[18] !== t4) {
+	if ($[14] !== epoch || $[15] !== navigation || $[16] !== sampleId || $[17] !== t4) {
 		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleDetailComponent, {
 			sampleId,
 			epoch,
-			tabId: sampleTabId,
 			navigation,
 			navbarConfig: t4
 		});
 		$[14] = epoch;
 		$[15] = navigation;
 		$[16] = sampleId;
-		$[17] = sampleTabId;
-		$[18] = t4;
-		$[19] = t5;
-	} else t5 = $[19];
+		$[17] = t4;
+		$[18] = t5;
+	} else t5 = $[18];
 	return t5;
 };
 // src/app/routing/logNavigation.ts
@@ -135237,7 +135256,7 @@ var EditMetadataDialog = (t0) => {
 	}
 	let t4;
 	if ($[6] !== entries) {
-		t4 = new Set(entries.map(_temp2$20));
+		t4 = new Set(entries.map(_temp2$19));
 		$[6] = entries;
 		$[7] = t4;
 	} else t4 = $[7];
@@ -135584,7 +135603,7 @@ function _temp$27(t0) {
 		isString: typeof value === "string"
 	};
 }
-function _temp2$20(e) {
+function _temp2$19(e) {
 	return e.key;
 }
 function _temp3$14(e_0) {
@@ -135896,7 +135915,7 @@ var PlanDetailView = (t0) => {
 	} else t2 = $[16];
 	let t3;
 	if ($[17] !== taskColumns) {
-		t3 = taskColumns.map(_temp2$19);
+		t3 = taskColumns.map(_temp2$18);
 		$[17] = taskColumns;
 		$[18] = t3;
 	} else t3 = $[18];
@@ -135960,7 +135979,7 @@ function _temp$25(t0) {
 		params: scorer.params
 	}, key);
 }
-function _temp2$19(col) {
+function _temp2$18(col) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(PlanColumn, {
 		title: col.title,
 		className: col.className,
@@ -136742,7 +136761,7 @@ var SampleList = /*#__PURE__*/ (0, import_react.memo)((props) => {
 		$[7] = t2;
 	} else t2 = $[7];
 	const getRowHref = t2;
-	const getRowId = _temp2$18;
+	const getRowId = _temp2$17;
 	const handleRowSelect = _temp3$13;
 	const logFile = useCurrentLogFile();
 	let t3;
@@ -136914,7 +136933,7 @@ SampleList.displayName = "SampleList";
 function _temp$21(state) {
 	return state.log.highlightedSample;
 }
-function _temp2$18(row_1) {
+function _temp2$17(row_1) {
 	return makeSampleRowId(row_1.sampleId, row_1.epoch);
 }
 function _temp3$13(row_2) {
@@ -158624,7 +158643,7 @@ var SampleFilter = () => {
 	} else t3 = $[4];
 	const filterItems = t3;
 	const filter = useStore(_temp$20);
-	const filterError = useStore(_temp2$17);
+	const filterError = useStore(_temp2$16);
 	const samples = useSelectedSampleSummaries().data ?? kNoSamples;
 	const setFilter = useStore(_temp3$12);
 	const handleFocus = _temp4$11;
@@ -158826,7 +158845,7 @@ var SampleFilter = () => {
 function _temp$20(state) {
 	return state.log.filter;
 }
-function _temp2$17(state_0) {
+function _temp2$16(state_0) {
 	return state_0.log.filterError;
 }
 function _temp3$12(state_1) {
@@ -159166,7 +159185,7 @@ var ScoreFilterTools = () => {
 	const $ = (0, import_compiler_runtime.c)(4);
 	const scores = useScores();
 	const selectedScores = useSelectedScores();
-	const setSelectedScores = useStore(_temp2$16);
+	const setSelectedScores = useStore(_temp2$15);
 	if (scores.length <= 1) return;
 	let t0;
 	if ($[0] !== scores || $[1] !== selectedScores || $[2] !== setSelectedScores) {
@@ -159185,7 +159204,7 @@ var ScoreFilterTools = () => {
 function _temp$18(prev) {
 	return !prev;
 }
-function _temp2$16(state) {
+function _temp2$15(state) {
 	return state.logActions.setSelectedScores;
 }
 var RunningNoSamples_module_default = {
@@ -159250,7 +159269,7 @@ var useSamplesTabConfig = (evalStatus, refreshLog) => {
 	let t0;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t0 = () => {
-			setShowColumnSelector(_temp2$15);
+			setShowColumnSelector(_temp2$14);
 		};
 		$[0] = t0;
 	} else t0 = $[0];
@@ -159704,7 +159723,7 @@ var SamplesTab = (t0) => {
 function _temp$17(state) {
 	return state.capabilities.streamSamples;
 }
-function _temp2$15(p) {
+function _temp2$14(p) {
 	return !p;
 }
 function _temp3$11(state) {
@@ -160245,7 +160264,7 @@ var MAX_ROWS = 2;
 			const el = rowRef.current;
 			const kids = Array.from(el.children).filter(_temp$16);
 			if (kids.length < 2) return;
-			const next = nextVisibleCount(kids.map(_temp2$14), Math.min(visibleCount, tags.length), MAX_ROWS);
+			const next = nextVisibleCount(kids.map(_temp2$13), Math.min(visibleCount, tags.length), MAX_ROWS);
 			if (next !== null) setVisibleCount(next);
 		};
 		$[0] = enableCollapse;
@@ -160412,7 +160431,7 @@ var MAX_ROWS = 2;
 function _temp$16(kid) {
 	return kid instanceof HTMLElement;
 }
-function _temp2$14(k) {
+function _temp2$13(k) {
 	return k.offsetTop;
 }
 // src/app/log-view/title-view/TagsField.tsx
@@ -162061,7 +162080,7 @@ var TimelineChartBody = (t0) => {
 	}
 	let maxBinCount = 1;
 	for (const items of termBins.values()) maxBinCount = Math.max(maxBinCount, items.length);
-	const termBottomFor = _temp2$13;
+	const termBottomFor = _temp2$12;
 	const binKey = `${timeWindow.start}:${width}`;
 	if (binHighWater.key !== binKey) setBinHighWater({
 		key: binKey,
@@ -163121,7 +163140,7 @@ var SamplePopover = (t0) => {
 function _temp$15(m) {
 	return m.postRun;
 }
-function _temp2$13(bins) {
+function _temp2$12(bins) {
 	return Math.max(kPlotBottom, 38 + bins * dotLadderStep(bins).pitch);
 }
 function _temp3$10(band_0, hover, dotClass) {
@@ -163768,7 +163787,7 @@ var TimelineTabBody = (t0) => {
 			/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 				className: TimelineTab_module_default.legend,
 				children: [showTerminations && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-					dots.some(_temp2$12) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+					dots.some(_temp2$11) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 						className: TimelineTab_module_default.legendItem,
 						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 							className: TimelineTab_module_default.legendDot,
@@ -163974,7 +163993,7 @@ var BandChip = (t0) => {
 function _temp$14(a, b) {
 	return a.time - b.time;
 }
-function _temp2$12(dot_0) {
+function _temp2$11(dot_0) {
 	return dot_0.status === "completed";
 }
 function _temp3$9(dot_1) {
@@ -164377,7 +164396,7 @@ var ScoreGroupTable = (t0) => {
 			header: name,
 			accessorFn: (row) => row.metrics[i],
 			enableSorting: sortable,
-			cell: _temp2$11
+			cell: _temp2$10
 		});
 		$[8] = sortable;
 		$[9] = t4;
@@ -164705,7 +164724,7 @@ var LeafHeader = (t0) => {
 function _temp$13(m) {
 	return m.value;
 }
-function _temp2$11(t0) {
+function _temp2$10(t0) {
 	const { getValue } = t0;
 	const value = getValue();
 	return value == null ? "" : formatPrettyDecimal(value);
@@ -164804,7 +164823,7 @@ var ResultsPanel = (t0) => {
 				}) : metricsRow;
 				break bb0;
 			} else {
-				const showReducer_0 = expandedScorers.findIndex(_temp2$10) !== -1;
+				const showReducer_0 = expandedScorers.findIndex(_temp2$9) !== -1;
 				const grouped = groupScorers(expandedScorers);
 				if (grouped.length < 1) {
 					t2 = void 0;
@@ -165052,7 +165071,7 @@ var ScoringDetail = (t0) => {
 function _temp$12(metric) {
 	return metric.headline;
 }
-function _temp2$10(score) {
+function _temp2$9(score) {
 	return !!score.reducer;
 }
 function _temp3$7(m) {
@@ -165206,7 +165225,7 @@ var InlineMetrics = (t0) => {
 				});
 			});
 		});
-		const ordered = leadWith(items, items.findIndex(_temp2$9));
+		const ordered = leadWith(items, items.findIndex(_temp2$8));
 		t1 = CollapsedTitleBar_module_default.inlineMetrics;
 		t2 = ordered.map(_temp3$6);
 		$[0] = scorers;
@@ -165381,7 +165400,7 @@ var MetricsLink = (t0) => {
 function _temp$11(n, s) {
 	return n + s.metrics.length;
 }
-function _temp2$9(item) {
+function _temp2$8(item) {
 	return item.headline;
 }
 function _temp3$6(item_0) {
@@ -165695,7 +165714,7 @@ var PrimaryBar = (t0) => {
 	const { status, evalResults, runningMetrics, evalSpec, sampleCount, tags } = t0;
 	const streamSamples = useStore(_temp$10);
 	const effectiveConfig = useEffectiveEvalConfig();
-	const downloadLogs = useStore(_temp2$8);
+	const downloadLogs = useStore(_temp2$7);
 	const absLogDir = useAbsLogDir();
 	const selectedLogFile = useCurrentLogFile();
 	const logDir = useLogDir();
@@ -165984,7 +166003,7 @@ var PrimaryBar = (t0) => {
 function _temp$10(state) {
 	return state.capabilities.streamSamples;
 }
-function _temp2$8(state_0) {
+function _temp2$7(state_0) {
 	return state_0.capabilities.downloadLogs;
 }
 var SecondaryBar_module_default = {
@@ -166232,7 +166251,7 @@ var SecondaryBar_module_default = {
 	} else t10 = $[64];
 	let t11;
 	if ($[65] !== values) {
-		t11 = values.map(_temp2$7);
+		t11 = values.map(_temp2$6);
 		$[65] = values;
 		$[66] = t11;
 	} else t11 = $[66];
@@ -166397,7 +166416,7 @@ var SecondaryBar_module_default = {
 function _temp$9(val) {
 	return val.size;
 }
-function _temp2$7(val_0) {
+function _temp2$6(val_0) {
 	return val_0.value;
 }
 function _temp3$5(item, index, array) {
@@ -166596,7 +166615,7 @@ var LogView = () => {
 		$[2] = t1;
 	} else t1 = $[2];
 	const { hidden: titleCollapsed } = useScrollDirection(scrollRefs, t1);
-	const selectedTab = useWorkspaceTab(Object.values(tabs).map(_temp2$6));
+	const selectedTab = useWorkspaceTab(Object.values(tabs).map(_temp2$5));
 	const onSampleTerminals = useStore(_temp3$4);
 	const onSelected = (e) => {
 		const id = e.currentTarget.id;
@@ -166711,7 +166730,7 @@ var LogView = () => {
 function _temp$8(tab) {
 	return tab.scrollRef ? [tab.scrollRef] : [];
 }
-function _temp2$6(tab_0) {
+function _temp2$5(tab_0) {
 	return tab_0.id;
 }
 function _temp3$4(state) {
@@ -166728,7 +166747,7 @@ function _temp4$3(tab_2) {
 	const $ = (0, import_compiler_runtime.c)(24);
 	const { loading: logLoading, error: logError } = useSelectedLogDetail();
 	const showFind = useStore(_temp$7);
-	const setShowFind = useStore(_temp2$5);
+	const setShowFind = useStore(_temp2$4);
 	const hideFind = useStore(_temp3$3);
 	const { singleFileMode } = useAppConfig();
 	const { logPath } = useLogRouteParams();
@@ -166817,7 +166836,7 @@ function _temp4$3(tab_2) {
 function _temp$7(state) {
 	return state.app.showFind;
 }
-function _temp2$5(state_0) {
+function _temp2$4(state_0) {
 	return state_0.appActions.setShowFind;
 }
 function _temp3$3(state_1) {
@@ -167290,7 +167309,7 @@ var kSampleBagKeys = [
 	const handle = useCurrentSampleHandle();
 	const identity = handle ? `${handle.logFile}:${handle.id}:${handle.epoch}` : void 0;
 	const removeBagsByPrefix = useStore(_temp$5);
-	const clearCollapsedEvents = useStore(_temp2$4);
+	const clearCollapsedEvents = useStore(_temp2$3);
 	const resetEvidenceSelection = useStore(_temp3$2);
 	const setTimelineSelected = useStore(_temp4$2);
 	const setActiveTimelineIndex = useStore(_temp5$1);
@@ -167331,7 +167350,7 @@ var kSampleBagKeys = [
 function _temp$5(state) {
 	return state.appActions.removeBagsByPrefix;
 }
-function _temp2$4(state_0) {
+function _temp2$3(state_0) {
 	return state_0.sampleActions.clearCollapsedEvents;
 }
 function _temp3$2(state_1) {
@@ -168042,14 +168061,13 @@ function _temp$4(timestamp) {
 *
 * Rendering is delegated to SampleDetailComponent.
 */ var SampleDetailView = () => {
-	const $ = (0, import_compiler_runtime.c)(32);
+	const $ = (0, import_compiler_runtime.c)(46);
 	const { singleFileMode } = useAppConfig();
 	const { samplesPath: routeLogPath, sampleId, epoch, tabId } = useSamplesRouteParams();
 	const navigate = useNavigate();
 	const selectedLogFile = useCurrentLogFile();
 	const logDir = useLogDir();
 	const displayedSamples = useStore(_temp$3);
-	const clearSampleTab = useStore(_temp2$3);
 	let t0;
 	bb0: {
 		if (!displayedSamples || !selectedLogFile || !sampleId || !epoch) {
@@ -168096,75 +168114,109 @@ function _temp$4(timestamp) {
 		$[14] = t1;
 	} else t1 = $[14];
 	const siblingRoute = t1;
-	const previousRoute = siblingRoute(-1);
-	const nextRoute = siblingRoute(1);
-	const handlePrevious = () => {
-		if (previousRoute) navigate(previousRoute);
-	};
-	const handleNext = () => {
-		if (nextRoute) navigate(nextRoute);
-	};
-	useUnmount(clearSampleTab);
-	const T0 = SampleDetailComponent;
-	const t2 = !!hasPrevious;
-	const t3 = !!hasNext;
-	const t4 = toFullUrlMaybe(previousRoute);
-	const t5 = toFullUrlMaybe(nextRoute);
+	let T0;
+	let t2;
+	let t3;
+	let t4;
+	let t5;
 	let t6;
-	if ($[15] !== handleNext || $[16] !== handlePrevious || $[17] !== t2 || $[18] !== t3 || $[19] !== t4 || $[20] !== t5) {
-		t6 = {
-			onPrevious: handlePrevious,
-			onNext: handleNext,
-			hasPrevious: t2,
-			hasNext: t3,
-			previousHref: t4,
-			nextHref: t5
-		};
-		$[15] = handleNext;
-		$[16] = handlePrevious;
-		$[17] = t2;
-		$[18] = t3;
-		$[19] = t4;
-		$[20] = t5;
-		$[21] = t6;
-	} else t6 = $[21];
-	const t7 = !singleFileMode;
+	let t7;
 	let t8;
-	if ($[22] !== routeLogPath || $[23] !== t7) {
-		t8 = {
+	let t9;
+	if ($[15] !== epoch || $[16] !== hasNext || $[17] !== hasPrevious || $[18] !== navigate || $[19] !== sampleId || $[20] !== siblingRoute) {
+		const previousRoute = siblingRoute(-1);
+		const nextRoute = siblingRoute(1);
+		const handlePrevious = () => {
+			if (previousRoute) navigate(previousRoute);
+		};
+		const handleNext = () => {
+			if (nextRoute) navigate(nextRoute);
+		};
+		T0 = SampleDetailComponent;
+		t8 = sampleId;
+		t9 = epoch;
+		t2 = handlePrevious;
+		t3 = handleNext;
+		t4 = !!hasPrevious;
+		t5 = !!hasNext;
+		t6 = toFullUrlMaybe(previousRoute);
+		t7 = toFullUrlMaybe(nextRoute);
+		$[15] = epoch;
+		$[16] = hasNext;
+		$[17] = hasPrevious;
+		$[18] = navigate;
+		$[19] = sampleId;
+		$[20] = siblingRoute;
+		$[21] = T0;
+		$[22] = t2;
+		$[23] = t3;
+		$[24] = t4;
+		$[25] = t5;
+		$[26] = t6;
+		$[27] = t7;
+		$[28] = t8;
+		$[29] = t9;
+	} else {
+		T0 = $[21];
+		t2 = $[22];
+		t3 = $[23];
+		t4 = $[24];
+		t5 = $[25];
+		t6 = $[26];
+		t7 = $[27];
+		t8 = $[28];
+		t9 = $[29];
+	}
+	let t10;
+	if ($[30] !== t2 || $[31] !== t3 || $[32] !== t4 || $[33] !== t5 || $[34] !== t6 || $[35] !== t7) {
+		t10 = {
+			onPrevious: t2,
+			onNext: t3,
+			hasPrevious: t4,
+			hasNext: t5,
+			previousHref: t6,
+			nextHref: t7
+		};
+		$[30] = t2;
+		$[31] = t3;
+		$[32] = t4;
+		$[33] = t5;
+		$[34] = t6;
+		$[35] = t7;
+		$[36] = t10;
+	} else t10 = $[36];
+	const t11 = !singleFileMode;
+	let t12;
+	if ($[37] !== routeLogPath || $[38] !== t11) {
+		t12 = {
 			currentPath: routeLogPath,
 			fnNavigationUrl: samplesUrl,
 			bordered: true,
-			breadcrumbsEnabled: t7
+			breadcrumbsEnabled: t11
 		};
-		$[22] = routeLogPath;
-		$[23] = t7;
-		$[24] = t8;
-	} else t8 = $[24];
-	let t9;
-	if ($[25] !== T0 || $[26] !== epoch || $[27] !== sampleId || $[28] !== t6 || $[29] !== t8 || $[30] !== tabId) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T0, {
-			sampleId,
-			epoch,
-			tabId,
-			navigation: t6,
-			navbarConfig: t8
+		$[37] = routeLogPath;
+		$[38] = t11;
+		$[39] = t12;
+	} else t12 = $[39];
+	let t13;
+	if ($[40] !== T0 || $[41] !== t10 || $[42] !== t12 || $[43] !== t8 || $[44] !== t9) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T0, {
+			sampleId: t8,
+			epoch: t9,
+			navigation: t10,
+			navbarConfig: t12
 		});
-		$[25] = T0;
-		$[26] = epoch;
-		$[27] = sampleId;
-		$[28] = t6;
-		$[29] = t8;
-		$[30] = tabId;
-		$[31] = t9;
-	} else t9 = $[31];
-	return t9;
+		$[40] = T0;
+		$[41] = t10;
+		$[42] = t12;
+		$[43] = t8;
+		$[44] = t9;
+		$[45] = t13;
+	} else t13 = $[45];
+	return t13;
 };
 function _temp$3(state) {
 	return state.logs.samplesListState.displayedSamples;
-}
-function _temp2$3(state_0) {
-	return state_0.appActions.clearSampleTab;
 }
 // src/app/shared/samples-grid/useSampleGridState.ts
 /**

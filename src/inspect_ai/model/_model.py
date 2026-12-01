@@ -807,8 +807,7 @@ async def ensure_model_controller(model: "Model", config: GenerateConfig) -> Non
     The controller is normally created lazily inside the model's first
     generate; the run startup calls this ahead of time (before sandbox
     startup, whose image pulls can take minutes) so the control channel can
-    observe and retune ``max_connections`` from the start of the run rather
-    than dropping a retune with a "not using adaptive connections" warning.
+    observe its controller from the start of the run.
 
     ``config`` is the task's would-be active generate config; it is composed
     with the model's own config here exactly as ``_resolve_config`` does for
