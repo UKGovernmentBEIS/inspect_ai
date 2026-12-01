@@ -62,6 +62,9 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
+_QUEUED_RECORD_BATCH = 1
+"""Most queued worker-thread records that one scheduled drain runs."""
+
 
 ET = TypeVar("ET", bound=Event)
 
@@ -577,6 +580,7 @@ class Transcript:
     _context: WalkContext
     _loop_thread: LoopThread | None
     _queued_records: deque[Callable[[], None]]
+    _drain_scheduled: bool
 
     @overload
     def __init__(
@@ -608,6 +612,7 @@ class Transcript:
     ) -> None:
         self._loop_thread = current_loop_thread()
         self._queued_records = deque()
+        self._drain_scheduled = False
         self._event_logger = None
         self._event_loggers = []
         self._next_event_logger_id = 0
@@ -874,13 +879,13 @@ class Transcript:
         The transcript and its subscribers are not thread-safe. On another
         thread (for example in `to_thread`, which copies the context and so
         the transcript), this function adds `record` to this transcript's
-        queue, schedules `_flush_queued_events` on the loop thread, and
-        returns. The queued record runs in a copy of the caller's context,
-        because trio does not copy it. If the record raises, the error is
-        logged, not raised. The loop runs the queued records in the order of
-        the calls. A call on the loop thread runs at once, so an update made
-        there can reach subscribers before the queued add of the same event
-        from a worker thread.
+        queue, schedules `_drain_queued_events` on the loop thread if no
+        drain is pending, and returns. The queued record runs in a copy of
+        the caller's context, because trio does not copy it. If the record
+        raises, the error is logged, not raised. The loop runs the queued
+        records in the order of the calls. A call on the loop thread runs at
+        once, so an update made there can reach subscribers before the queued
+        add of the same event from a worker thread.
 
         Until the record runs, the transcript does not contain the event,
         even for the worker thread that recorded it. The record reads the
@@ -895,9 +900,9 @@ class Transcript:
         If the loop is closed, the record is dropped, the transcript does not
         get the event, and no error goes to the caller. With `asyncio.run` or
         `anyio.run`, the eval log is written before the loop closes. If the
-        loop is stopped but not closed, the record stays in the queue. A
-        transcript that was created where no loop runs records on the calling
-        thread.
+        loop is stopped but not closed, or an asyncio loop closes with a drain
+        still pending, the record stays in the queue. A transcript that was
+        created where no loop runs records on the calling thread.
         """
         loop_thread = self._loop_thread
         if loop_thread is None or loop_thread.ident == threading.get_ident():
@@ -916,13 +921,34 @@ class Transcript:
 
             queued = functools.partial(contextvars.copy_context().run, record_or_log)
             self._queued_records.append(queued)
-            try:
-                loop_thread.call_soon(self._flush_queued_events)
-            except RuntimeError:
-                with contextlib.suppress(ValueError):
-                    self._queued_records.remove(queued)
+            if not self._drain_scheduled:
+                self._drain_scheduled = True
+                try:
+                    loop_thread.call_soon(self._drain_queued_events)
+                except RuntimeError:
+                    self._drain_scheduled = False
+                    with contextlib.suppress(ValueError):
+                        self._queued_records.remove(queued)
 
-    def _flush_queued_events(self) -> None:
+    def _drain_queued_events(self) -> None:
+        """Record up to `_QUEUED_RECORD_BATCH` queued events, then schedule another drain if more remain.
+
+        The loop has one drain pending at a time (two threads that record at
+        the same moment may each schedule one), so it runs at most one batch
+        per loop turn and gives other tasks a turn between batches. The drain
+        clears `_drain_scheduled` before it counts the queue, so a record
+        queued during the drain schedules the next one. A worker that records
+        faster than the subscribers run builds a backlog that the loop works
+        off in batches; nothing slows the worker down.
+        """
+        self._drain_scheduled = False
+        self._flush_queued_events(_QUEUED_RECORD_BATCH)
+        if self._queued_records and not self._drain_scheduled:
+            assert self._loop_thread is not None
+            self._drain_scheduled = True
+            self._loop_thread.call_soon(self._drain_queued_events)
+
+    def _flush_queued_events(self, limit: int | None = None) -> None:
         """Record the events that other threads queued before this call, without yielding to the loop.
 
         A worker thread that has returned may still have events in the queue
@@ -931,16 +957,20 @@ class Transcript:
         re-scored sample, and the checkpoint snapshot. Because it does not
         yield, no other task can change state between a caller's state
         capture and its transcript export. Other readers see a worker-thread
-        event once the loop has run `_flush_queued_events` from its callback.
-        Records queued during this call wait for the call that their own
-        append scheduled, so a worker that keeps recording cannot hold the
-        loop. A record may run a nested call that takes records counted here.
-        Must be called on the loop thread.
+        event once a scheduled drain has recorded it. An event that a
+        subscriber's own joined worker thread records during this call
+        misses that saved result, and a later drain records it. Must be
+        called on the loop thread.
+
+        Args:
+            limit: Record at most this many queued events.
         """
         assert self._loop_thread is None or (
             self._loop_thread.ident == threading.get_ident()
         )
-        for _ in range(len(self._queued_records)):
+        count = len(self._queued_records)
+        for _ in range(count if limit is None else min(count, limit)):
+            # a record may run a nested call that takes records counted here
             if not self._queued_records:
                 return
             self._queued_records.popleft()()

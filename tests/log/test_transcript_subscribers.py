@@ -20,7 +20,7 @@ from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._logger import LoggerEvent, LoggingMessage
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.types import SampleEvent
-from inspect_ai.log._transcript import Transcript, _transcript
+from inspect_ai.log._transcript import _QUEUED_RECORD_BATCH, Transcript, _transcript
 
 
 def _info(data: str) -> InfoEvent:
@@ -413,45 +413,51 @@ async def test_flush_queued_events_records_events_of_a_joined_thread() -> None:
     assert [_label(event) for event in tr.events] == labels
 
 
-async def test_active_worker_thread_cannot_hold_the_loop_in_one_flush() -> None:
-    """A worker that queues events while the loop records them does not stop a loop task from running."""
+async def test_active_worker_thread_cannot_hold_the_loop() -> None:
+    """A worker that queues two events for each event the loop records still lets a loop task run between batches."""
     tr = Transcript()
-    limit = 100
+    limit = 500
+    recorded = 0
     delivered: queue.Queue[None] = queue.Queue()
     worker_stepped: queue.Queue[None] = queue.Queue()
-    stop = threading.Event()
-    first_delivered = anyio.Event()
 
     def subscriber(event: Event) -> None:
-        first_delivered.set()
+        nonlocal recorded
+        recorded += 1
         delivered.put(None)
-        # the worker queues its next event (or stops) before this returns
+        # the worker queues its next events before this returns
         worker_stepped.get(timeout=10)
 
     def worker() -> None:
+        queued = 1
         tr.info("0")
-        for i in range(1, limit):
+        for _ in range(limit):
             delivered.get(timeout=10)
-            more = not stop.is_set()
-            if more:
-                tr.info(str(i))
+            for _ in range(min(2, limit - queued)):
+                tr.info(str(queued))
+                queued += 1
             worker_stepped.put(None)
-            if not more:
-                return
-        delivered.get(timeout=10)
-        worker_stepped.put(None)
 
-    async def stopper() -> None:
-        await first_delivered.wait()
-        stop.set()
+    per_tick: list[int] = []
+    done = False
+
+    async def ticker() -> None:
+        last = 0
+        while not done:
+            await anyio.sleep(0)
+            per_tick.append(recorded - last)
+            last = recorded
 
     tr._subscribe(subscriber)
     async with anyio.create_task_group() as tg:
-        tg.start_soon(stopper)
+        tg.start_soon(ticker)
         await anyio.to_thread.run_sync(worker)
-    tr._flush_queued_events()
+        done = True
 
-    assert 0 < len(tr.events) < limit
+    assert recorded == limit
+    # trio may run the ticker before or after the loop's callbacks in one
+    # scheduling batch, so two batches can fall between ticks
+    assert max(per_tick) <= 2 * _QUEUED_RECORD_BATCH
 
 
 async def test_worker_thread_event_error_is_logged_and_later_events_record(
