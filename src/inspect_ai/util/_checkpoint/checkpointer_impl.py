@@ -631,7 +631,7 @@ class _EnteredCheckpointer:
             context_path / SAMPLE_RUNTIME,
             to_json_str_safe(sample_runtime),
         )
-        await transcript()._wait_for_queued_events()
+        transcript()._flush_queued_events()
         self._transcript_store.write_transcript_files(
             events_path=context_path / EVENTS,
             events_data_path=context_path / EVENTS_DATA,

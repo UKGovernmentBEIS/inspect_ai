@@ -627,7 +627,7 @@ async def _run_score_task(
     # calls (scoring keeps error calls), which the scoring transcript condensed
     # into its own attachments; bring both to the state of the sample they join
     scoring_transcript = transcript()
-    await scoring_transcript._wait_for_queued_events()
+    scoring_transcript._flush_queued_events()
     new_events = list(scoring_transcript.events[len(resolved_sample.events) :])
     if attachment_state(sample) == "full":
         new_events = resolve_event_calls(new_events, scoring_transcript.attachments)

@@ -20,7 +20,6 @@ from typing import (
     overload,
 )
 
-import anyio
 from pydantic import (
     JsonValue,
 )
@@ -577,6 +576,7 @@ class Transcript:
     _notifying_subscribers: set[int]
     _context: WalkContext
     _loop_thread: LoopThread | None
+    _queued_records: deque[Callable[[], None]]
 
     @overload
     def __init__(
@@ -607,6 +607,7 @@ class Transcript:
         history_provider: TranscriptHistoryProvider | None = None,
     ) -> None:
         self._loop_thread = current_loop_thread()
+        self._queued_records = deque()
         self._event_logger = None
         self._event_loggers = []
         self._next_event_logger_id = 0
@@ -872,16 +873,17 @@ class Transcript:
 
         The transcript and its subscribers are not thread-safe. On another
         thread (for example in `to_thread`, which copies the context and so
-        the transcript), this function schedules `record` on the loop thread
-        and returns. The callback runs in a copy of the caller's context,
-        because trio does not copy it. If the callback raises, the error is
-        logged, not raised. The loop runs the callbacks from one
-        thread in the order of the calls. A call on the loop thread runs at
-        once, so an update made there can reach subscribers before the
-        queued add of the same event from a worker thread.
+        the transcript), this function adds `record` to this transcript's
+        queue, schedules `_flush_queued_events` on the loop thread, and
+        returns. The queued record runs in a copy of the caller's context,
+        because trio does not copy it. If the record raises, the error is
+        logged, not raised. The loop runs the queued records in the order of
+        the calls. A call on the loop thread runs at once, so an update made
+        there can reach subscribers before the queued add of the same event
+        from a worker thread.
 
-        Until the callback runs, the transcript does not contain the event,
-        even for the worker thread that recorded it. The callback reads the
+        Until the record runs, the transcript does not contain the event,
+        even for the worker thread that recorded it. The record reads the
         event when it runs, so after recording an event a worker thread may
         change it only to complete it and then call `_event_updated`. It must
         not change fields the loop writes (`ModelEvent.call`), because the
@@ -890,11 +892,12 @@ class Transcript:
         hooks may get it twice.
 
         The caller creates the event, so the event keeps its time and span.
-        If the loop is closed, the transcript does not get the event, and no
-        error goes to the caller. With `asyncio.run` or `anyio.run`, the eval
-        log is written before the loop closes. If the loop is stopped but not
-        closed, the callback stays in the queue. A transcript that was created
-        where no loop runs records on the calling thread.
+        If the loop is closed, the record is dropped, the transcript does not
+        get the event, and no error goes to the caller. With `asyncio.run` or
+        `anyio.run`, the eval log is written before the loop closes. If the
+        loop is stopped but not closed, the record stays in the queue. A
+        transcript that was created where no loop runs records on the calling
+        thread.
         """
         loop_thread = self._loop_thread
         if loop_thread is None or loop_thread.ident == threading.get_ident():
@@ -911,26 +914,31 @@ class Transcript:
                         extra={SKIP_TRANSCRIPT_DISPATCH: True},
                     )
 
-            with contextlib.suppress(RuntimeError):
-                loop_thread.call_soon(
-                    functools.partial(contextvars.copy_context().run, record_or_log)
-                )
+            queued = functools.partial(contextvars.copy_context().run, record_or_log)
+            self._queued_records.append(queued)
+            try:
+                loop_thread.call_soon(self._flush_queued_events)
+            except RuntimeError:
+                with contextlib.suppress(ValueError):
+                    self._queued_records.remove(queued)
 
-    async def _wait_for_queued_events(self) -> None:
-        """Wait until the loop has recorded the events that other threads queued before this call.
+    def _flush_queued_events(self) -> None:
+        """Record the events that other threads queued before this call, without yielding to the loop.
 
         A worker thread that has returned may still have events in the queue
         (see `_on_loop_thread`). The places that write a transcript into a
         saved result call this first: the sample in the eval log, the
-        re-scored sample, and the checkpoint snapshot. Other readers see a
-        worker-thread event once the loop has run its callback. Must be
-        called on the loop thread.
+        re-scored sample, and the checkpoint snapshot. Because it does not
+        yield, no other task can change state between a caller's state
+        capture and its transcript export. Other readers see a worker-thread
+        event once the loop has run `_flush_queued_events` from its callback.
+        Must be called on the loop thread.
         """
-        if self._loop_thread is not None:
-            assert self._loop_thread.ident == threading.get_ident()
-            done = anyio.Event()
-            self._loop_thread.call_soon(done.set)
-            await done.wait()
+        assert self._loop_thread is None or (
+            self._loop_thread.ident == threading.get_ident()
+        )
+        while self._queued_records:
+            self._queued_records.popleft()()
 
     def _update_pending(self, event: Event) -> None:
         """Reflect ``event``'s current pending state in the sidecar."""

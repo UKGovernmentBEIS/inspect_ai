@@ -21,9 +21,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
+import anyio.abc
 import pytest
 from pydantic import JsonValue
 from test_helpers.checkpoint import RecordingCheckpointer
@@ -37,6 +40,7 @@ from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
+from inspect_ai.event._store import StoreEvent
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log import Transcript, expand_events
 from inspect_ai.log._transcript import init_transcript
@@ -79,7 +83,7 @@ from inspect_ai.util._checkpoint.report import ResumeReport
 from inspect_ai.util._checkpoint.sandbox_paths import SandboxBackupPaths
 from inspect_ai.util._restic import ResticBackupSummary
 from inspect_ai.util._sandbox._privileged import pinned_command, pinned_shell_command
-from inspect_ai.util._store import Store
+from inspect_ai.util._store import Store, store_changes, store_jsonable
 from inspect_ai.util._subprocess import ExecResult
 
 
@@ -1234,6 +1238,59 @@ async def test_tracked_callback_worker_thread_event_is_in_snapshot(
     assert json.loads((context / "agent_state.json").read_text()) == {"captured": 42}
     events = json.loads((context / "events.json").read_text())
     assert [e["data"] for e in events if e["event"] == "info"] == ["tracked callback"]
+
+
+async def test_sibling_state_change_during_capture_matches_saved_events(
+    dirs: _Dirs,
+) -> None:
+    """A sibling task's state change during checkpoint capture is in both saved state and saved events, or in neither.
+
+    Resume restores the saved store and tracked state directly, so they must
+    agree with the saved events.
+    """
+    store = Store({"step": 0})
+    step = 0
+    capturing = anyio.Event()
+
+    def capture() -> int:
+        capturing.set()
+        return step
+
+    async def sibling(*, task_status: anyio.abc.TaskStatus[None]) -> None:
+        nonlocal step
+        task_status.started()
+        await capturing.wait()
+        before = store_jsonable(store)
+        store.set("step", 1)
+        step = 1
+        active_transcript._event(StoreEvent(changes=store_changes(before, store) or []))
+
+    # created on the loop thread, as a sample's transcript is
+    active_transcript = Transcript(bounded=False)
+    with (
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=SimpleNamespace(store=store),
+        ),
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.transcript",
+            return_value=active_transcript,
+        ),
+    ):
+        cp = _counting(ResolvedCheckpointConfig(trigger=Manual()), dirs)
+        cp.track("step", capture, 0)
+        async with anyio.create_task_group() as tg:
+            # the sibling waits before the checkpoint starts, so it is
+            # runnable as soon as the tracked callback runs
+            await tg.start(sibling)
+            await cp.checkpoint()
+
+    context = Path(dirs.context)
+    saved_store = json.loads((context / "store.json").read_text())
+    saved_agent_state = json.loads((context / "agent_state.json").read_text())
+    events = json.loads((context / "events.json").read_text())
+    has_change = any(e["event"] == "store" for e in events)
+    assert saved_store["step"] == saved_agent_state["step"] == (1 if has_change else 0)
 
 
 # === Outer-facade tests =====================================================
