@@ -3682,6 +3682,51 @@ def test_config_set_buffer_error_does_not_claim_unapplied_knobs(
     assert "! log_buffer" not in result.stderr
 
 
+def test_config_buffer_error_max_connections_applied_only_when_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--max-connections is claimed applied unless an older server rejected it.
+
+    A current server stores a retune with no matching controller; an older
+    one rejects it as not adjustable.
+    """
+    _patch_surface(monkeypatch, [_full_summary("aaa111", "t1")])
+
+    def stub_warning(warning: str) -> None:
+        monkeypatch.setattr(
+            "inspect_ai._cli.ctl._config._exec_limits",
+            lambda *a, **k: _ConfigResult(
+                view={
+                    "max_samples": {"adjustable": False, "tracks_adaptive": False},
+                    "max_sandboxes": [],
+                    "adaptive": [],
+                    "buffer": None,
+                    "requested": {"max_connections": 5, "log_buffer": 2},
+                    "warnings": [warning],
+                    "dry_run": False,
+                },
+                mutated=True,
+            ),
+        )
+
+    args = ["config", "--log-buffer", "2", "--max-connections", "5"]
+    stub_warning(
+        "max_connections is not adjustable (this process isn't using "
+        "adaptive connections)."
+    )
+    result = cli_runner().invoke(ctl_command, args)
+    assert result.exit_code == 1
+    assert "still applied" not in result.stderr
+
+    stub_warning(
+        "max_connections is stored; it applies to adaptive controllers "
+        "created later (no adaptive controller matches now)."
+    )
+    result = cli_runner().invoke(ctl_command, args)
+    assert result.exit_code == 1
+    assert "(--max-connections) were still applied" in result.stderr
+
+
 def test_config_buffer_error_static_clear_not_claimed_applied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

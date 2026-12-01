@@ -799,14 +799,33 @@ def store_connection_ceiling(model: str | None, max: int) -> bool:
        max: The new scaling ceiling.
 
     Returns:
-       ``False`` (storing nothing) when the retune repeats the last stored
-       one, so a re-send of the current setting is a no-op.
+       ``False`` (storing nothing) when the retune changes no controller's
+       ceiling: the last stored retune with the same selector set the same
+       value, and no retune stored since can select a controller it selects.
     """
     retune = ConnectionCeilingRetune(model, max)
-    if _connection_ceilings and _connection_ceilings[-1] == retune:
-        return False
+    for stored in reversed(_connection_ceilings):
+        if stored.model == model:
+            if stored.max == max:
+                return False
+            break
+        if not _selectors_disjoint(stored.model, model):
+            break
     _connection_ceilings.append(retune)
     return True
+
+
+def _selectors_disjoint(a: str | None, b: str | None) -> bool:
+    """Whether no controller name can be selected by both ``--model`` selectors.
+
+    A selector matches a name's start or its leaf (the part after the last
+    ``/``). A selector containing ``/`` can only match a name's start, so two
+    such selectors are disjoint when neither is a prefix of the other. Any
+    other pair can match a common name (``None`` matches every name).
+    """
+    if a is None or b is None or "/" not in a or "/" not in b:
+        return False
+    return not (a.startswith(b) or b.startswith(a))
 
 
 def reset_connection_ceilings() -> None:

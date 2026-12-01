@@ -910,8 +910,11 @@ def _apply_process_knobs(
         requested["max_connections"] = max_connections
         if not controllers:
             warnings.append(
-                "max_connections is stored; it applies to adaptive controllers "
-                "created later (no adaptive controller matches now)."
+                "max_connections would be stored; it would apply to adaptive "
+                "controllers created later (no adaptive controller matches now)."
+                if dry_run
+                else "max_connections is stored; it applies to adaptive "
+                "controllers created later (no adaptive controller matches now)."
             )
         if not dry_run:
             stored = store_connection_ceiling(model, max_connections)

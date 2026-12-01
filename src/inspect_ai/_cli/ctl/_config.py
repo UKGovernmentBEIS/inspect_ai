@@ -392,8 +392,12 @@ def _applied_knob_names(
             (
                 "--max-connections",
                 max_connections,
-                # stored for controllers created later even when none is live
-                True,
+                # stored for controllers created later even when none is
+                # live; an older server instead rejects it with a warning
+                not any(
+                    warning.startswith("max_connections is not adjustable")
+                    for warning in limits_view.get("warnings") or []
+                ),
             ),
             (
                 "--key",

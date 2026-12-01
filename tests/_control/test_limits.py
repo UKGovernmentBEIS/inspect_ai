@@ -439,6 +439,19 @@ async def test_limits_max_connections_stored_without_controllers() -> None:
     )
 
 
+async def test_max_connections_dry_run_without_controllers_stores_nothing() -> None:
+    from inspect_ai._control.limits import process_limits
+
+    result = await process_limits(max_connections=30, dry_run=True)
+    assert any(
+        "max_connections would be stored; it would apply to adaptive controllers "
+        "created later" in w
+        for w in result["warnings"]
+    )
+    ctrl = await _register_controller(max=100, start=50)
+    assert ctrl.max == 100  # keeps its launch ceiling
+
+
 async def test_max_connections_retune_reaches_controller_created_later() -> None:
     """A retune made before a model's first generate reaches its new controller."""
     from inspect_ai._control.eval_state import reset_run_registries
@@ -2475,6 +2488,30 @@ async def test_config_update_max_connections_recorded_without_controllers() -> N
     result = await process_limits(max_connections=30, model="claude")
     assert result["persisted"] is None
     assert live.updates == []
+
+
+async def test_config_update_max_connections_resend_after_other_model() -> None:
+    """A re-send records nothing unless a retune since could select its models."""
+    from inspect_ai._control.limits import process_limits
+
+    live = _RecordingLive()
+    _register_with_live("e1", "t1", live)
+    a = await _register_controller(name="openai/a", max=100, start=50)
+    b = await _register_controller(name="openai/b", max=100, start=50)
+
+    await process_limits(max_connections=30, model="openai/a")
+    await process_limits(max_connections=40, model="openai/b")
+    live.updates.clear()
+    result = await process_limits(max_connections=30, model="openai/a")
+    assert result["persisted"] is None
+    assert live.updates == []
+
+    # a global retune since then also set `openai/a`: the re-send changes it
+    await process_limits(max_connections=50)
+    live.updates.clear()
+    result = await process_limits(max_connections=30, model="openai/a")
+    assert result["persisted"] == {"max_connections": True}
+    assert (a.max, b.max) == (30, 50)
 
 
 async def test_config_update_mixed_scopes_split_by_scope() -> None:
