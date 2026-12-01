@@ -129,6 +129,8 @@ class Sidecar:
     """The name of the sentinel the sidecar runs, the instance name of its root, which keys the sample's stats; None where its probe doesn't say, as an older sidecar's or one that withholds its results doesn't."""
     results_withheld: bool | None = None
     """Whether the sidecar withholds its results from the eval (`--no-eval-results`), as its probe says; None where it doesn't say, as an older sidecar's doesn't."""
+    number: int = 1
+    """Which of the sidecars at its proxy's address it is to the task, from 1 in the order the task found them, as models with other credentials in their URLs can reach others there. Its stats' key has it past the first, so a sidecar has one key in every sample of the task. It isn't taken from the credentials, which a key derived from them could give away."""
     access: EvalAccess | None = field(default=None, repr=False)
     base_url: str | None = field(default=None, repr=False)
     """The model's base URL, whose query and fragment, which the origin drops, an error may still repeat. Where it isn't given, the origin's credentials are the only secrets the URL holds."""

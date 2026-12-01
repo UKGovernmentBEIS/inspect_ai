@@ -106,6 +106,8 @@ class TaskSidecars:
         self._access: dict[str, EvalAccess] = {}
         # the name of each sidecar's sentinel, by its origin, for its stats' key
         self._sentinels: dict[str, str | None] = {}
+        # each sidecar's number among those at its proxy's address, by origin
+        self._numbers: dict[str, int] = {}
         # the models each attempt at a sample called with no sidecar behind
         # them, by the sample's uuid, so each is noted in its transcript once
         self._unjudged: dict[str, set[tuple[int, str]]] = {}
@@ -545,6 +547,12 @@ class TaskSidecars:
                 named = self._sentinels.setdefault(found.origin, found.sentinel)
                 if named is not None and found.sentinel is None:
                     self._sentinels[found.origin] = None
+                if found.origin not in self._numbers:
+                    self._numbers[found.origin] = 1 + sum(
+                        without_credentials(origin) == found.proxy_url
+                        for origin in self._numbers
+                    )
+                found.number = self._numbers[found.origin]
                 found.access = self._access.setdefault(
                     found.origin, EvalAccess(self.facts.eval_id)
                 )

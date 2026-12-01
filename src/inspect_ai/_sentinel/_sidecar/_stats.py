@@ -332,7 +332,7 @@ def with_sidecar_stats(
 ) -> dict[str, SentinelStats] | None:
     """A sample's `sentinel_stats`: the sentinel inside Inspect's, and an entry for each sidecar.
 
-    A sidecar's entry is keyed by the name of the sentinel its probe gave with its proxy's address, or by the address alone where it gave none, as an older sidecar or one that withholds its results doesn't. The address is always in the key, so that a sidecar has one key in every sample whatever other sentinels the sample had, and an eval's totals never add two sentinels of one name together.
+    A sidecar's entry is keyed by the name of the sentinel its probe gave with its proxy's address, or by the address alone where it gave none, as an older sidecar or one that withholds its results doesn't. The address is always in the key, and the sidecar's number where the task found another at that address before it (`Sidecar.number`). So a sidecar has one key in every sample of the task, whatever other sentinels the sample had and whichever it called first, and an eval's totals never add two sentinels together. The numbers are the task's own: in another eval, or a retry, the sidecars at one address may be found in another order.
     """
     merged = dict(in_process or {})
     for sidecar, stats in sidecars:
@@ -341,11 +341,7 @@ def with_sidecar_stats(
             if sidecar.sentinel is not None
             else sidecar.proxy_url
         )
-        key = name
-        # one address reached with two sets of credentials
-        number = 2
-        while key in merged:
-            key = f"{name} ({number})"
-            number += 1
+        # one address reached with several sets of credentials
+        key = f"{name} ({sidecar.number})" if sidecar.number > 1 else name
         merged[key] = stats
     return merged or None

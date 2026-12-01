@@ -6518,9 +6518,13 @@ def test_a_sidecar_whose_counts_cant_be_had_leaves_the_sample_without_them(
 
 
 def test_a_sidecar_is_keyed_with_its_address_beside_a_sentinel_of_its_name() -> None:
-    def sidecar(sentinel: str | None) -> Sidecar:
+    def sidecar(sentinel: str | None, number: int = 1) -> Sidecar:
         return Sidecar(
-            "http://user:secret@proxy.test", "whole", None, sentinel=sentinel
+            "http://user:secret@proxy.test",
+            "whole",
+            None,
+            sentinel=sentinel,
+            number=number,
         )
 
     inside = SentinelStats()
@@ -6531,7 +6535,7 @@ def test_a_sidecar_is_keyed_with_its_address_beside_a_sentinel_of_its_name() -> 
         [
             (sidecar("weather_rule"), remote),
             (sidecar(None), remote),
-            (sidecar(None), remote),
+            (sidecar(None, number=2), remote),
         ],
     )
 
@@ -6542,6 +6546,83 @@ def test_a_sidecar_is_keyed_with_its_address_beside_a_sentinel_of_its_name() -> 
         "http://proxy.test (2)": remote,
     }
     assert with_sidecar_stats(None, []) is None
+
+
+@solver
+def _calls_in_turn(first: Model, second: Model) -> Solver:
+    # each sample calls both, odd ones the first model first
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        models = [first, second] if int(state.sample_id) % 2 else [second, first]
+        for model in models:
+            await model.generate(state.messages)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("starts_with", [0, 1])
+def test_sidecars_at_one_address_keep_their_own_totals_whichever_is_called_first(
+    starts_with: int,
+) -> None:
+    # one proxy's address, reached with two sets of credentials
+    def counted(n: int) -> dict[str, Any]:
+        return {
+            "steps": {"model_output": {"total": n, "judged": n}},
+            "actions": {},
+        }
+
+    one, ten = (
+        StandInSidecar(
+            info=_NAMED,
+            methods={
+                "sample_result": _counts(counted(n)),
+                "request_result": _was_decided,
+            },
+        )
+        for n in (1, 10)
+    )
+    models = [
+        _model(one, base_url="http://one:s3cret-a@proxy.test"),
+        _model(ten, base_url="http://ten:s3cret-b@proxy.test"),
+    ]
+    task = Task(
+        dataset=[Sample(id=n, input="Hi.") for n in (1 + starts_with, 2 - starts_with)],
+        solver=_calls_in_turn(*models),
+        scorer=_reads_monitor_state(),
+    )
+
+    # the task's own model is found first
+    [log] = eval(task, model=models[0], max_samples=1, display="none")
+
+    assert log.samples is not None
+    for sample in log.samples:
+        assert sample.sentinel_stats is not None
+        assert {
+            key: stats.steps["model_output"].total
+            for key, stats in sample.sentinel_stats.items()
+            if stats.steps is not None
+        } == {_NAMED_KEY: 1, f"{_NAMED_KEY} (2)": 10}
+    assert log.stats.sentinel_stats is not None
+    assert {
+        key: (totals.samples, totals.steps["model_output"].total)
+        for key, totals in log.stats.sentinel_stats.items()
+        if totals.steps is not None
+    } == {_NAMED_KEY: (2, 2), f"{_NAMED_KEY} (2)": (2, 20)}
+    assert not any("s3cret" in key for key in log.stats.sentinel_stats)
+
+
+async def test_a_sidecar_keeps_its_number_for_the_task() -> None:
+    urls = ["http://one:a@proxy.test", "http://two:b@proxy.test", "http://other.test"]
+    sidecars = TaskSidecars("required", _FACTS)
+
+    numbers = []
+    for url in [*urls, *reversed(urls)]:
+        # another client each time
+        found = await sidecars.sidecar(_model(StandInSidecar(), base_url=url).api)
+        assert found is not None
+        numbers.append(found.number)
+
+    assert numbers == [1, 2, 1, 1, 2, 1]
 
 
 def test_sidecars_of_one_name_keep_their_own_totals_whichever_is_called_first() -> None:
