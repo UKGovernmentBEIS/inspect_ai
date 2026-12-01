@@ -506,7 +506,9 @@ A stream that ends without reported usage fails under a cost limit like
 any other unreported call: a Chat Completions stream whose server ignores
 `include_usage`, a Responses stream whose terminal response carries none,
 or a provider that fabricates zeros or requests no usage. Each provider's
-documentation gives its opt-out ([Model Providers](../docs/providers.qmd)).
+documentation gives its opt-out ([Model Providers](../docs/providers.qmd)),
+including, for a provider that takes no streaming argument, how to avoid
+streaming; step 6 adds that guidance where it is missing.
 Azure AI's usage opt-in is the pass-through `stream_options`, which goes on
 every request, so it is documented as a pair: `-M streaming=true` with
 `-M stream_options='{"include_usage": true}'`.
@@ -720,7 +722,10 @@ heads.
    pointing to each provider's documentation for turning streaming off and
    to Azure AI's `-M streaming=true` with
    `-M stream_options='{"include_usage": true}'` for deployments that
-   honour it.
+   honour it. `docs/providers.qmd`: wherever a provider that can stream has
+   no guidance on turning streaming off or avoiding it, add it; this
+   includes providers whose constructors take no `stream` argument, where
+   the guidance is how to avoid streaming instead of a flag.
 
 ## Not this design
 
