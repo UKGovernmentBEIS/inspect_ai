@@ -467,7 +467,8 @@ It always ends with one fixed sentence:
 
 > If the model streams its responses, its provider may not report usage
 > for streams; turn streaming off with -M streaming=false (-M stream=false
-> for OpenAI-compatible providers and SageMaker).
+> for OpenAI-compatible providers and SageMaker) where the provider accepts
+> it, or see the cost limit documentation for providers that do not.
 
 The message is the same for every provider and never quotes the
 provider's response.
@@ -566,11 +567,16 @@ most one native call each time compaction triggers.
   `stream_idle_timeout`); SageMaker already requests usage. Azure AI's
   `HttpResponseError` context overflow is a rejection.
 - **OpenAI-compatible servers that ignore `include_usage`** fail the same
-  way, and `-M stream=false` turns streaming off. This includes providers
-  that stream when no caller asked for chunks (the LiteLLM proxy, Meta and
-  HF Inference Providers by default, Fireworks above its output-token
-  threshold), which request `include_usage` like any OpenAI-compatible
-  provider.
+  way. This includes providers that stream when no caller asked for chunks
+  (the LiteLLM proxy, Meta and HF Inference Providers by default, Fireworks
+  above its output-token threshold), which request `include_usage` like
+  any OpenAI-compatible provider. `-M stream=false` turns streaming off
+  where the provider accepts a `stream` argument. Fireworks, SambaNova,
+  Ollama and llama-cpp-python accept none (their constructors take no
+  extra model arguments): they stream only when the call asks for chunks
+  (an `on_stream` consumer or `stream_idle_timeout`), and Fireworks also
+  when `max_tokens` is above 16,000, so the way out is to stop asking for
+  chunks or, on Fireworks, to lower `max_tokens`.
 
 ### What a cost limit still does not see
 
@@ -678,9 +684,11 @@ Users who run under a cost limit:
 - A multi-request call passes when its total is metered, even if one of
   its requests reported no usage ("What a cost limit still does not see").
   It is exempt as a rejection only when none of its requests produced
-  output or usage, so a LiteLLM proxy Gemini call whose discarded
-  malformed function call reported no usage and whose retry is rejected
-  now fails the sample, and ReAct's overflow recovery does not run for it.
+  output or usage, so a LiteLLM proxy Gemini call with a discarded
+  malformed-function attempt that produced output but reported no usage,
+  and whose retry is rejected, now fails the sample (an attempt the loop
+  retries because it returned no choices produced nothing, so the final
+  rejection stays exempt), and ReAct's overflow recovery does not run for it.
 - Converted errors delivered in a stream before any output or usage are
   rejections, as status responses are, so ReAct's overflow recovery and
   refusal handling work for them under a cost limit.
@@ -789,7 +797,9 @@ heads.
    cache hits exempt) and in `Model.compact()`. `docs/setting-limits.qmd`
    and `docs/_cost_limits.md`: a cost limit requires reported usage, which
    responses are exempt, how to turn off streaming for providers whose
-   streams do not report it, and Azure AI's `-M streaming=true` with
+   streams do not report it (and, for Fireworks, SambaNova, Ollama and
+   llama-cpp-python, which take no `stream` argument, how to avoid
+   streaming), and Azure AI's `-M streaming=true` with
    `-M stream_options='{"include_usage": true}'` for deployments that
    honour it.
 
