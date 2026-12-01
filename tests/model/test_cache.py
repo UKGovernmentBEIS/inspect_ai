@@ -35,6 +35,7 @@ from inspect_ai.model import (
     CachePolicy,
     ChatCompletionChoice,
     ChatMessageAssistant,
+    ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
     Logprob,
@@ -542,6 +543,49 @@ def test_cache_key_excludes_content_cache_breakpoint():
 
     # still sensitive to the actual text
     assert _key_for_content(ContentText(text="goodbye")) != base_key
+
+
+def _key_for_tool_loop(**tool_fields: Any) -> str:
+    return CacheEntry(
+        base_url=None,
+        config=GenerateConfig(),
+        input=[
+            ChatMessageUser(content="Add 1 and 2.", id="u1"),
+            ChatMessageAssistant(
+                content="",
+                id="a1",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1", function="addition", arguments={"x": 1, "y": 2}
+                    )
+                ],
+            ),
+            ChatMessageTool(
+                content="3",
+                id="t1",
+                tool_call_id="call_1",
+                function="addition",
+                **tool_fields,
+            ),
+        ],
+        model="mockllm/model",
+        policy=CachePolicy(),
+        tool_choice=None,
+        tools=[],
+    ).key
+
+
+def test_cache_key_excludes_tool_execution_id():
+    # which execution a tool result came from is never sent to the provider,
+    # so it mustn't change the key: each run of a tool loop under a sentinel
+    # gets new execution ids, and would otherwise always miss. Pinned to the
+    # key main computes without the field (which includes the model since
+    # #6839), so existing cache entries still hit.
+    key = "955b128775c12623bedb957dfe6d6cd5"
+    assert _key_for_tool_loop() == key
+    assert _key_for_tool_loop(execution_id=None) == key
+    assert _key_for_tool_loop(execution_id="exec-1") == key
+    assert _key_for_tool_loop(execution_id="exec-2") == key
 
 
 def test_cache_key_excludes_fail_on_refusal():
