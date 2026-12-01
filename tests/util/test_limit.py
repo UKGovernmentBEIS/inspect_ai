@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Callable, Literal
 
 import anyio
 import pytest
@@ -6,6 +6,7 @@ from test_helpers.limits import priced_models
 
 from inspect_ai._eval.eval import eval
 from inspect_ai._eval.task.task import Task
+from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._sample_limit import SampleLimitEvent
 from inspect_ai.log._transcript import Transcript, init_transcript
@@ -40,6 +41,7 @@ from inspect_ai.util._limit import (
     turn_limit,
     working_limit,
 )
+from inspect_ai.util._sandbox.service import find_control_flow
 
 
 def test_can_use_deprecated_sample_limit_exceeded_error() -> None:
@@ -390,7 +392,45 @@ def test_combined_error_of_no_limits_one_limit_or_a_limit_error() -> None:
     assert combined is not None
     # a combined error is returned unchanged
     assert combined_limit_error(combined) is combined
-    assert combined_limit_error(ExceptionGroup("g", [error, ValueError()])) is error
+    group = ExceptionGroup("g", [error, ValueError()])
+    single = combined_limit_error(group)
+    assert single is not None
+    assert single.limits == [error]
+    assert (single.type, single.value, single.limit, single.source) == (
+        "token",
+        2,
+        1,
+        token,
+    )
+    assert single.__cause__ is group
+
+
+@pytest.mark.parametrize("reducer", [combined_limit_error, first_or_combined_limit])
+@pytest.mark.parametrize("history", ["group", "duplicate"])
+def test_reducing_to_one_limit_keeps_a_termination_in_the_history(
+    reducer: Callable[[BaseException], BaseException | None], history: str
+) -> None:
+    with token_limit(1) as token:
+        pass
+    first = _error(token)
+    termination = TerminateSampleError("stop")
+    if history == "group":
+        # the termination is the group wrapper's context, not a leaf's
+        group = ExceptionGroup("limits", [first])
+        group.__context__ = termination
+    else:
+        # it is the cause of a second error from the same limit, which the
+        # reduction drops
+        second = _error(token)
+        second.__cause__ = termination
+        group = ExceptionGroup("limits", [first, second])
+    assert find_control_flow(group) is termination
+
+    reduced = reducer(group)
+
+    assert isinstance(reduced, LimitExceededError)
+    assert reduced.limits == [first]
+    assert find_control_flow(reduced) is termination
 
 
 def test_entry_numbers_survive_exit() -> None:

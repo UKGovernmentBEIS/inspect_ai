@@ -139,6 +139,11 @@ def _combine_limit_errors(
         return None
     if len(ordered) == 1:
         return ordered[0]
+    return _error_for_limits(ordered)
+
+
+def _error_for_limits(ordered: list[LimitExceededError]) -> LimitExceededError:
+    """A new error for the ordered limits, with the first one's fields."""
     primary = ordered[0]
     return LimitExceededError(
         primary.type,
@@ -160,19 +165,21 @@ def combined_limit_error(error: BaseException) -> LimitExceededError | None:
     """The limit errors in an error, as one error.
 
     Returns a limit error (bare or combined) unchanged. For an exception
-    group, returns `None` when it holds no limit error, the limit's own error
-    when it holds one limit, and otherwise their combined error, whose
-    `__cause__` is the group so that the members' histories stay reachable
-    from it. Combined members are flattened.
+    group, returns `None` when it holds no limit error, and otherwise a new
+    error for its limits (one or several), whose `__cause__` is the group so
+    that the group's history, and each member's, stays reachable from it.
+    Combined members are flattened.
 
     Args:
       error: A limit error, a combined error, or an exception group.
     """
     if isinstance(error, LimitExceededError):
         return error
-    combined = _combine_limit_errors(_limit_error_leaves(error))
-    if combined is not None and len(combined.limits) > 1:
-        combined.__cause__ = error
+    ordered = _ordered_limit_errors(_limit_error_leaves(error))
+    if not ordered:
+        return None
+    combined = _error_for_limits(ordered)
+    combined.__cause__ = error
     return combined
 
 
