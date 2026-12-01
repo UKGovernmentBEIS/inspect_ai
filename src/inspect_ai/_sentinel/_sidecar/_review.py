@@ -900,7 +900,7 @@ def _expiry_notice(offered: list[ApprovalDecision], closes: object) -> str | Non
     answer = "reject" if "reject" in offered else "terminate"
     return (
         f"This question expires at {expires:%Y-%m-%d %H:%M:%S} UTC. "
-        f"If nobody answers by then, the answer is {answer}."
+        f"If nobody answers by then, the answer is '{answer}'."
     )
 
 

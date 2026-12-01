@@ -1210,12 +1210,12 @@ _EXPIRES = 1893456000.0
         (
             ["approve", "reject", "terminate"],
             _EXPIRES,
-            "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is reject.",
+            "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is 'reject'.",
         ),
         (
             ["approve", "terminate"],
             int(_EXPIRES),
-            "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is terminate.",
+            "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is 'terminate'.",
         ),
         # no expiry, or one Inspect can't read: the question is shown without it
         (["approve", "reject"], None, None),
@@ -1275,7 +1275,7 @@ def test_a_person_is_shown_when_a_sidecars_question_expires(
     [(_, _, view, _)] = person.asked
     assert view.context == ToolCallContent(
         format="markdown",
-        content="**This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is reject.**",
+        content="**This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is 'reject'.**",
     )
     # the person's answer still reaches the sidecar
     [answer] = _called(stand_in, "answer_question")
