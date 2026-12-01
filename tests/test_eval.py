@@ -3307,66 +3307,132 @@ def _key_missing_in_first_epoch() -> Scorer:
     return score
 
 
-def test_progress_metrics_failing_on_partial_epochs_do_not_abort() -> None:
-    from inspect_ai._eval.task.run import update_metrics_display_fn
+def test_progress_metrics_failing_on_partial_epochs_do_not_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from inspect_ai._eval.task import run as run_module
     from inspect_ai.scorer._metric import SampleScore
 
-    def epoch_scores(k: int | None) -> list[dict[str, SampleScore]]:
+    now = 0.0
+    monkeypatch.setattr(run_module, "time", SimpleNamespace(perf_counter=lambda: now))
+
+    def scores(*epochs: int | None) -> list[dict[str, SampleScore]]:
         return [
             {
                 "_key_missing_in_first_epoch": SampleScore(
                     score=Score(value={"k": k}), sample_id=1
                 )
             }
+            for k in epochs
         ]
 
     displayed: list[list[Any]] = []
     scorer = _key_missing_in_first_epoch()
-    compute = update_metrics_display_fn(displayed.append, min_interval=3600)
+    compute = run_module.update_metrics_display_fn(displayed.append, min_interval=1)
 
-    # epoch 1 alone reduces `k` to None, which aggregate() rejects
-    compute(1, epoch_scores(None), [scorer], None, None, None)
-    assert displayed == []
+    compute(1, scores(1), [scorer], None, None, None)
+    assert [metrics[0].value for metrics in displayed] == [1.0]
+
+    # epoch 1 alone reduces `k` to None, which aggregate() rejects: the
+    # display keeps its last metrics
+    now = 1.0
+    compute(1, scores(None), [scorer], None, None, None)
+    assert len(displayed) == 1
 
     # the failed refresh still waits out the interval
-    compute(1, epoch_scores(1), [scorer], None, None, None)
-    assert displayed == []
+    now = 1.5
+    compute(2, scores(None, 1), [scorer], None, None, None)
+    assert len(displayed) == 1
 
-    # a refresh that can compute shows the metrics
-    compute = update_metrics_display_fn(displayed.append)
-    compute(1, epoch_scores(1), [scorer], None, None, None)
-    assert len(displayed) == 1 and displayed[0][0].value == 1.0
+    # the same callback recovers once both epochs reduce to a valid value
+    now = 2.0
+    compute(2, scores(None, 1), [scorer], None, None, None)
+    assert [metrics[0].value for metrics in displayed] == [1.0, 1.0]
 
 
-async def test_cancel_between_epochs_writes_log(tmp_path: Path) -> None:
+async def test_cancel_between_epochs_writes_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._eval.task import run as run_module
+    from inspect_ai._eval.task.results import eval_results as real_eval_results
     from inspect_ai.log import list_eval_logs_async, read_eval_log_async
+    from inspect_ai.log._log import EvalSpec
+    from inspect_ai.scorer._metric import SampleScore
+    from inspect_ai.util import EarlyStop
 
-    second_epoch = anyio.Event()
+    # the scheduler does not fix which epoch runs first, so the first sample
+    # to finish (whichever epoch) scores `k` as None and the next one blocks
+    solved = 0
+    scored = 0
+    first_published = anyio.Event()
 
     @solver
-    def wait_in_second_epoch() -> Solver:
+    def block_after_first() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
-            if state.epoch == 2:
-                second_epoch.set()
+            nonlocal solved
+            solved += 1
+            if solved > 1:
                 await anyio.sleep_forever()
             return state
 
         return solve
 
+    @scorer(metrics=[aggregate("k", mean())])
+    def key_missing_first() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            nonlocal scored
+            scored += 1
+            return Score(value={"k": None if scored == 1 else 1})
+
+        return score
+
+    class FirstPublished:
+        """Signals once the first score has reached the task's partial results."""
+
+        async def start_task(
+            self, task: EvalSpec, samples: list[Sample], epochs: int
+        ) -> str:
+            return "first_published"
+
+        async def schedule_sample(self, id: str | int, epoch: int) -> EarlyStop | None:
+            return None
+
+        async def complete_sample(
+            self, id: str | int, epoch: int, scores: dict[str, SampleScore]
+        ) -> None:
+            first_published.set()
+
+        async def complete_task(self) -> dict[str, Any]:
+            return {}
+
+    metric_errors: list[Exception] = []
+
+    def recording_eval_results(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return real_eval_results(*args, **kwargs)
+        except Exception as ex:
+            metric_errors.append(ex)
+            raise
+
+    monkeypatch.setattr(run_module, "eval_results", recording_eval_results)
+
     with anyio.CancelScope() as scope:
         async with anyio.create_task_group() as tg:
 
-            async def cancel_in_second_epoch() -> None:
-                await second_epoch.wait()
+            async def cancel_after_first_score() -> None:
+                await first_published.wait()
                 scope.cancel()
 
-            tg.start_soon(cancel_in_second_epoch)
+            tg.start_soon(cancel_after_first_score)
             await eval_async(
                 Task(
                     dataset=[Sample(input="q", id=1)],
-                    solver=wait_in_second_epoch(),
-                    scorer=_key_missing_in_first_epoch(),
+                    solver=block_after_first(),
+                    scorer=key_missing_first(),
                     epochs=2,
+                    early_stopping=FirstPublished(),
                 ),
                 model="mockllm/model",
                 log_dir=str(tmp_path),
@@ -3376,8 +3442,13 @@ async def test_cancel_between_epochs_writes_log(tmp_path: Path) -> None:
             )
     assert scope.cancel_called
 
+    # the cancel handler computed metrics over the partial epochs, and they failed
+    assert len(metric_errors) == 1
+    assert "score key 'k' is None" in str(metric_errors[0])
+
     logs = await list_eval_logs_async(str(tmp_path))
     assert len(logs) == 1
     log = await read_eval_log_async(logs[0])
     assert log.status == "cancelled"
     assert log.results is None
+    assert log.reductions is None
