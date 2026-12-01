@@ -903,6 +903,34 @@ async def _held_connection_slot(
         await slot.release()
 
 
+class _RetryCredentialRefresh:
+    """Refresh immediately before a retry dispatch, using call-local state."""
+
+    def __init__(self, model: "Model") -> None:
+        self._model = model
+        self._retry_error: BaseException | None = None
+        self._refresh_error: Exception | None = None
+
+    def defer(self, ex: BaseException) -> None:
+        self._retry_error = ex
+
+    def failed(self, ex: BaseException) -> bool:
+        return ex is self._refresh_error
+
+    def should_retry(self, ex: BaseException) -> bool:
+        return not self.failed(ex) and self._model.should_retry(ex)
+
+    async def refresh(self) -> None:
+        error, self._retry_error = self._retry_error, None
+        if error is not None:
+            try:
+                await self._model.before_retry(error)
+            except Exception as ex:
+                # Refresh errors used to escape the retry loop from before_sleep.
+                self._refresh_error = ex
+                raise
+
+
 class Model:
     """Model interface.
 
@@ -1396,6 +1424,7 @@ class Model:
         config = self._resolve_config(config)
 
         attempts = ModelAttempts()
+        retry_refresh = _RetryCredentialRefresh(self)
 
         # Retry handler for token counting (429/timeouts retried with the
         # same backoff as `generate`). Count-token calls still need a
@@ -1408,8 +1437,8 @@ class Model:
                 self.api.model_name,
                 self.config.max_retries,
                 self.config.timeout,
-                self.should_retry,
-                self.before_retry,
+                retry_refresh.should_retry,
+                retry_refresh.defer,
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
@@ -1423,6 +1452,7 @@ class Model:
         async def _count_tokens_retried(
             input: str | list[ChatMessage], config: GenerateConfig | None
         ) -> int:
+            await retry_refresh.refresh()
             with attempts.attempt():
                 return await self.api.count_tokens(input, config)
 
@@ -1556,14 +1586,15 @@ class Model:
         )
         async with _held_connection_slot(compact_sem.semaphore) as slot:
             attempts = ModelAttempts()
+            retry_refresh = _RetryCredentialRefresh(self)
 
             @retry(
                 **model_retry_config(
                     self.api.model_name,
                     self.config.max_retries,
                     self.config.timeout,
-                    self.should_retry,
-                    self.before_retry,
+                    retry_refresh.should_retry,
+                    retry_refresh.defer,
                     functools.partial(
                         log_model_retry,
                         qualified_model_name=self.api.qualified_model_name,
@@ -1578,6 +1609,7 @@ class Model:
                 messages: list[ChatMessage],
             ) -> tuple[list[ChatMessage], ModelUsage | None]:
                 await wait_generate_dispatch(self, slot)
+                await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
                 _check_limits_before_dispatch()
@@ -1733,13 +1765,15 @@ class Model:
             minted, first_uuid[0] = first_uuid[0], None
             return minted
 
+        retry_refresh = _RetryCredentialRefresh(self)
+
         @retry(
             **model_retry_config(
                 self.api.model_name,
                 config.max_retries,
                 config.timeout,
-                self.should_retry,
-                self.before_retry,
+                retry_refresh.should_retry,
+                retry_refresh.defer,
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
@@ -1902,8 +1936,9 @@ class Model:
                 )
 
                 await stream_observer.begin_attempt(event)
-                # begin_attempt may await the on_stream retry boundary,
-                # during which a concurrent call can reach a limit
+                await retry_refresh.refresh()
+                # Another call may reach a limit while this attempt waits for
+                # the stream retry boundary or for credentials.
                 _check_limits_before_dispatch()
                 if idle_scope is not None:
                     assert stream_idle_timeout is not None
@@ -1998,6 +2033,10 @@ class Model:
 
                     result = await send(timeout_cm, idle_scope)
                 except Exception as ex:
+                    if retry_refresh.failed(ex):
+                        stream_observer.discard_partial_output()
+                        complete(ex, None)
+                        raise
                     # A sidecar's refusal of an agent call is acted on as the
                     # model's turn, as an in-process sentinel's decision is.
                     # If the sidecar paused the call for a person, the paused
