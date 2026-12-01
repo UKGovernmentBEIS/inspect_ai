@@ -461,6 +461,26 @@ def _key_for(config: GenerateConfig) -> str:
     ).key
 
 
+def test_cache_key_includes_case_sensitive_model_name() -> None:
+    assert _entry("mockllm/BenchmarkA").key != _entry("mockllm/benchmarka").key
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_cache_fetch_distinguishes_model_names_in_shared_directory(cache_root: Path):
+    upper = _entry("mockllm/BenchmarkA")
+    lower = _entry("mockllm/benchmarka")
+    output = ModelOutput.from_content(model=upper.model, content="Hi")
+    assert cache_store(entry=upper, output=output)
+
+    # On case-sensitive filesystems, make both spellings resolve to one directory.
+    lower_dir = cache_root / lower.model
+    if not lower_dir.exists():
+        lower_dir.symlink_to(cache_root / upper.model, target_is_directory=True)
+
+    assert cache_fetch(lower) is None
+    assert cache_fetch(upper) == output
+
+
 def test_cache_key_excludes_stream_idle_timeout():
     # stream_idle_timeout doesn't affect model output, so toggling it (or
     # setting it at all — keys written before the field existed must still
