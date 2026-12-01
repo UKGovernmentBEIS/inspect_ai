@@ -92,12 +92,14 @@ from inspect_ai.util import CheckpointConfig, CheckpointSource
 
 eval(
     "ctf.py",
-    model="openai/gpt-5",
+    model="openai/gpt-6-luna",
+    # optional: run only the sample that starts from the checkpoint
+    # (the same id as the source's sample_id below)
     sample_id=3,
     checkpoint=CheckpointConfig(
         source=CheckpointSource(
             log="logs/2026-12-01T10-00-00_ctf_abc123.eval",
-            sample_id=3,
+            sample_id=3,  # the sample in the source log, and in this eval
             epoch=1,
             checkpoint_id=None,  # None = the latest committed checkpoint
         )
@@ -105,13 +107,15 @@ eval(
 )
 ```
 
--   At task start, before the log is first written, Inspect copies the source sample's checkpoints (those up to and including `checkpoint_id`) into the new eval's own checkpoint directory, once per epoch. The source is never written, and every epoch starts from the same checkpoint.
+-   Only the sample whose id equals the source's `sample_id` starts from the checkpoint. Every other sample in the eval runs normally, from the start.
+-   The source eval must have kept its checkpoints. With the default `retention="delete"` they are removed once the source eval completes successfully, so run the source eval with `retention="retain"`.
+-   At task start, before the log is first written, Inspect copies the source sample's checkpoints (those up to and including `checkpoint_id`) into the new eval's own checkpoint directory, once per epoch. The source is never written, and every epoch starts from the same checkpoint. The copy also carries the snapshot data of the checkpoints after the chosen one; it stays unreferenced in the new eval's checkpoint storage.
 -   `sample_id` must equal a dataset sample's id exactly, including its type (`1` is not `"1"`), and that sample must be part of the run as selected. Samples produced only by a dynamic sample source are not supported.
--   The eval fails before any log is written if the chosen checkpoint is missing or unreadable, the source has no committed checkpoint, the sample id is not in the dataset, or the task sets `checkpoint=False`.
+-   The eval fails before any log is written if the chosen checkpoint is missing or unreadable, the source has no committed checkpoint, the sample id is not among the samples the eval runs, or the task sets `checkpoint=False`.
 -   The model may differ. The set of sandboxes, `sandbox_paths` and the snapshot strategy must match the source, as for any resume (see [What can be restored](#restore-constraints)).
 -   Usage and limits are restored with the checkpoint, so a source that spent its budget needs higher limits. Choosing the final checkpoint of a sample whose agent had finished only re-runs scoring.
--   A sample given a source never starts from an empty conversation: if its agent never enters `checkpointer()`, or it has no committed checkpoint to restore (including a retry after the sample was invalidated), the sample ends in an error.
--   A retry of the new eval ignores the source and resumes from the new eval's own checkpoints.
+-   A sample given a source never starts from an empty conversation: if its agent never enters `checkpointer()` (however the agent ends, including on a limit), or it has no committed checkpoint to restore (including a retry after the sample was invalidated), the sample ends in an error. This holds on a retry whether or not the retry passes the source again.
+-   A retry of the new eval does not copy from the source again: it resumes from the new eval's own checkpoints. Raising `epochs` on a retry of a sourced eval is not supported: the added epochs have nothing to restore and end in an error.
 -   `Checkpointer.resume_origin` tells an agent which kind of resume it is: `"source"` while nothing has been committed since the copy, `"retry"` once the new eval has committed a checkpoint of its own (or when there is no source), and `None` on an initial attempt.
 -   A source eval that set `checkpoints_location` is not supported: the source's checkpoints are looked for beside its log.
 
@@ -148,7 +152,7 @@ Note that time and token intervals effectively checkpoint at `≥ N` because fir
 
 ## Configuration
 
-`CheckpointConfig` is the full configuration object passed to the Python API (it can equivalently be passed as YAML to the CLI). All fields default to `None` so that partial configurations can be layered (see [Configuration Layers](#configuration-layers) below).
+`CheckpointConfig` is the full configuration object passed to the Python API. Every field except `source`, which the Python API alone accepts, can equivalently be passed as YAML to the CLI. All fields default to `None` so that partial configurations can be layered (see [Configuration Layers](#configuration-layers) below).
 
 | Field | Description |
 |------------------------------------|------------------------------------|
@@ -158,6 +162,7 @@ Note that time and token intervals effectively checkpoint at `≥ N` because fir
 | `max_consecutive_failures` | If set, fail the sample after N consecutive failed checkpoint attempts. Defaults to `None` (unlimited tolerance). Specify `0` to make any single failure fatal. |
 | `max_sandbox_snapshot_bytes` | Upper bound on the data one sandbox snapshot may transfer out of the sandbox per checkpoint (the restic strategy's per-checkpoint delta, which is the full captured tree on the first checkpoint; or the archive strategy's complete compressed archive). A snapshot exceeding it fails that checkpoint attempt. Unshipped restic data accumulates, so later attempts can keep failing; an archive attempt can recover if the archive shrinks below the cap. Repeated failures count toward `max_consecutive_failures`. Defaults to 4 GiB per transfer; this is not a total repository storage budget. |
 | `retention` | `"delete"` or `"retain"`. `"delete"` (default) removes the checkpoint directory on successful eval completion; `"retain"` keeps it. |
+| `source` | A `CheckpointSource` naming a checkpoint of a sample in another eval's log to start that sample from (see [Starting from a Checkpoint](#checkpoint-source)). Python API only; task or eval layer. |
 
 : A full Python example:
 
@@ -378,6 +383,7 @@ The `Checkpointer` context has the following members:
 | `await cp.checkpoint()` | Force a checkpoint regardless of trigger. |
 | `cp.track(key, callback, initial_value, *, value_type=None)` | Declare a piece of persisted agent state. `callback` is invoked at every checkpoint fire to capture the current value; the method returns the value captured at the most recent prior checkpoint on a retry, or `initial_value` on a fresh run. |
 | `cp.attempt` | `"initial"` (fresh), `"resume"` (mid-agent resume), or `"resume_for_scoring"` (agent completed in the prior attempt — restore tracked state and return). |
+| `cp.resume_origin` | `"source"` (resuming from a checkpoint copied from another eval, with nothing committed since), `"retry"` (resuming from this eval's own checkpoints), or `None` (`attempt` is `"initial"`). See [Starting from a Checkpoint](#checkpoint-source). |
 
 `cp.track()` is generic over the value type. Pydantic models and JSON primitive values are handled automatically; for other shapes (collections, generics, dataclasses, lists of models) pass `value_type=...`.
 
