@@ -171,6 +171,33 @@ def test_reactive_token_refresh_on_401(mock_refresh_token_hook: MockRefreshToken
         del _registry["modelapi:mock401"]
 
 
+async def test_credential_refresh_does_not_consume_attempt_timeout() -> None:
+    class SlowRefreshAPI(Mock401API):
+        async def refresh_credentials(self) -> None:
+            await anyio.sleep(1.1)
+            await super().refresh_credentials()
+
+    @modelapi(name="slow_refresh_test")
+    def slow_refresh() -> type[ModelAPI]:
+        return SlowRefreshAPI
+
+    try:
+        model = get_model(
+            "slow_refresh_test/test",
+            api_key="initial-token",
+            config=GenerateConfig(max_retries=1, attempt_timeout=1),
+            fail_count=1,
+            memoize=False,
+        )
+        output = await model.generate("hi")
+        assert output.completion == "Success after token refresh"
+        assert isinstance(model.api, SlowRefreshAPI)
+        assert model.api.call_count == 2
+        assert model.api.initialize_count == 1
+    finally:
+        del _registry["modelapi:slow_refresh_test"]
+
+
 @pytest.mark.real_retry_wait
 @pytest.mark.parametrize("operation", ["generate", "count_tokens", "compact"])
 @pytest.mark.parametrize("fail_refresh", [False, True])

@@ -1928,14 +1928,8 @@ class Model:
             if call_event is not None:
                 call_event.event = event
 
-            # create timeout context manager if we have an attempt timeout
             attempt_timeout = generate_config_override_for_attempt(
                 "attempt_timeout", config
-            )
-            timeout_cm = (
-                anyio.move_on_after(attempt_timeout)
-                if attempt_timeout is not None
-                else contextlib.nullcontext()
             )
 
             # stall-detection scope (see design/stream-idle-timeout.md): the
@@ -1952,7 +1946,6 @@ class Model:
 
             async def send(
                 attempt_scope: contextlib.ExitStack,
-                timeout_cm: anyio.CancelScope | contextlib.nullcontext[None],
                 idle_scope: anyio.CancelScope | None,
             ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
                 # Send the attempt's request once, under the timeouts given.
@@ -1987,6 +1980,13 @@ class Model:
                     # stopped as its request is sent ends there, on the error
                     # that stopped it, and the attempt's timeout stops while
                     # the request registers its sample with the sidecar
+                    # move_on_after sets its deadline on creation. Give each
+                    # send its full timeout after credential refresh.
+                    timeout_cm = (
+                        anyio.move_on_after(attempt_timeout)
+                        if attempt_timeout is not None
+                        else contextlib.nullcontext()
+                    )
                     with timeout_cm, idle_cm, sending(timeout_cm):
                         sent = await self.api.generate(
                             input=input,
@@ -2032,9 +2032,6 @@ class Model:
                     with contextlib.ExitStack() as resend_scope:
                         return await send(
                             resend_scope,
-                            anyio.move_on_after(attempt_timeout)
-                            if attempt_timeout is not None
-                            else contextlib.nullcontext(),
                             anyio.CancelScope()
                             if stream_idle_timeout is not None
                             else None,
@@ -2065,7 +2062,7 @@ class Model:
                         else null_execution_observer()
                     )
 
-                    result = await send(attempt_scope, timeout_cm, idle_scope)
+                    result = await send(attempt_scope, idle_scope)
                 except Exception as ex:
                     if retry_refresh.failed(ex):
                         stream_observer.discard_partial_output()
