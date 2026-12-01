@@ -345,6 +345,56 @@ class RetryDecision:
         return cls(retry=True, kind="rate_limit", retry_after=retry_after)
 
 
+class _ModelClientRequests:
+    """Keep a provider's default close/reinitialize out of active requests."""
+
+    def __init__(self) -> None:
+        self._active = 0
+        self._rebuilds = 0
+        self._available: anyio.Event | None = None
+        self._drained: anyio.Event | None = None
+
+    @property
+    def rebuilding(self) -> bool:
+        return self._available is not None
+
+    async def wait_available(self) -> None:
+        while self._available is not None:
+            with sample_wait():
+                await self._available.wait()
+
+    @contextlib.contextmanager
+    def request(self) -> Iterator[None]:
+        self._active += 1
+        try:
+            yield
+        finally:
+            self._active -= 1
+            if self._active == 0 and self._drained is not None:
+                self._drained.set()
+
+    @contextlib.asynccontextmanager
+    async def rebuild(self) -> AsyncIterator[None]:
+        # Stop admitting requests until all queued rebuilds have finished.
+        if self._rebuilds == 0:
+            self._available = anyio.Event()
+            self._drained = anyio.Event() if self._active else None
+            self._lock = anyio.Lock()
+        self._rebuilds += 1
+        try:
+            if self._drained is not None:
+                with sample_wait():
+                    await self._drained.wait()
+            async with self._lock:
+                yield
+        finally:
+            self._rebuilds -= 1
+            if self._rebuilds == 0:
+                assert self._available is not None
+                self._available.set()
+                self._available = self._drained = None
+
+
 class ModelAPI(abc.ABC):
     """Model API provider.
 
@@ -389,6 +439,7 @@ class ModelAPI(abc.ABC):
         self.base_url = base_url
         self.api_key = api_key
         self.api_key_vars = api_key_vars
+        self._client_requests = _ModelClientRequests()
         # Stable pooling identity for connection_key(). Captured from the
         # constructor before _apply_api_key_overrides() runs and never mutated
         # afterwards, so it survives api_key rotation (e.g. a credential hook
@@ -437,11 +488,16 @@ class ModelAPI(abc.ABC):
     async def refresh_credentials(self) -> None:
         """Refresh credentials after an authentication failure.
 
-        Providers that can update credentials in place should override this
-        method to avoid interrupting concurrent requests using their client.
+        The default waits for ongoing provider requests before rebuilding.
+        Providers that can update credentials in place can avoid this wait.
         """
-        await self.aclose()
-        self.initialize()
+        async with self._client_requests.rebuild():
+            # Waiting for the client is cancellable. Once closing starts,
+            # finish installing its replacement before admitting other calls.
+            with anyio.CancelScope(shield=True):
+                await self.aclose()
+                self.initialize()
+        await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def aclose(self) -> None:
         """Async close method for closing any client allocated for the model."""
@@ -914,7 +970,9 @@ class _RetryCredentialRefresh:
 
     @property
     def pending(self) -> bool:
-        return self._retry_error is not None
+        return (
+            self._retry_error is not None or self._model.api._client_requests.rebuilding
+        )
 
     @property
     def duration(self) -> float:
@@ -943,10 +1001,13 @@ class _RetryCredentialRefresh:
 
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None
-        if error is not None:
+        requests = self._model.api._client_requests
+        if error is not None or requests.rebuilding:
             start = sample_clock()
             try:
-                await self._model.before_retry(error)
+                if error is not None:
+                    await self._model.before_retry(error)
+                await requests.wait_available()
             except Exception as ex:
                 # Refresh errors used to escape the retry loop from before_sleep.
                 self._refresh_error = ex
@@ -1478,7 +1539,7 @@ class Model:
             input: str | list[ChatMessage], config: GenerateConfig | None
         ) -> int:
             await retry_refresh.refresh()
-            with attempts.attempt():
+            with self.api._client_requests.request(), attempts.attempt():
                 return await self.api.count_tokens(input, config)
 
         async def _count_tokens(
@@ -1639,7 +1700,7 @@ class Model:
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
                 _check_limits_before_dispatch()
-                with attempts.attempt():
+                with self.api._client_requests.request(), attempts.attempt():
                     return await self.api.compact(messages, tools, config, instructions)
 
             from inspect_ai.log._samples import cleared_retry_wait
@@ -1971,6 +2032,7 @@ class Model:
                     stream_observer.arm_stall_scope(idle_scope, stream_idle_timeout)
 
                 with (
+                    self.api._client_requests.request(),
                     track_active_model_event(event),
                     track_response_headers(response_headers),
                     _observer.track_model_event(event),

@@ -171,6 +171,118 @@ def test_reactive_token_refresh_on_401(mock_refresh_token_hook: MockRefreshToken
         del _registry["modelapi:mock401"]
 
 
+@pytest.mark.parametrize("operation", ["generate", "count_tokens", "compact"])
+async def test_rebuild_preserves_inflight_retry(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    first_backoff = anyio.Event()
+    second_backoff = anyio.Event()
+    retry_in_flight = anyio.Event()
+    second_refresh = anyio.Event()
+
+    async def stagger_backoffs(seconds: float) -> None:
+        if not first_backoff.is_set():
+            first_backoff.set()
+            await second_backoff.wait()
+        else:
+            second_backoff.set()
+            await retry_in_flight.wait()
+
+    class SharedClientAPI(Mock401API):
+        refreshes = 0
+
+        async def refresh_credentials(self) -> None:
+            self.refreshes += 1
+            if self.refreshes == 2:
+                second_refresh.set()
+            await super().refresh_credentials()
+
+        async def request(self) -> None:
+            self.call_count += 1
+            if self.call_count <= 2:
+                raise Mock401Exception("expired credential")
+            if self.call_count == 3:
+                generation = self.initialize_count
+                retry_in_flight.set()
+                await second_refresh.wait()
+                assert self.initialize_count == generation, (
+                    "client rebuilt during request"
+                )
+
+        async def generate(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            await self.request()
+            return ModelOutput.from_content(self.model_name, "ok")
+
+        async def count_tokens(
+            self, input: str | list[ChatMessage], config: GenerateConfig | None = None
+        ) -> int:
+            await self.request()
+            return 1
+
+        async def compact(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            config: GenerateConfig,
+            instructions: str | None = None,
+        ) -> tuple[list[ChatMessage], ModelUsage | None]:
+            await self.request()
+            return input, None
+
+    @modelapi(name="shared_refresh_test")
+    def shared_refresh_test() -> type[ModelAPI]:
+        return SharedClientAPI
+
+    monkeypatch.setattr("inspect_ai.model._retry._sleep", stagger_backoffs)
+    try:
+        config = GenerateConfig(max_retries=1)
+        first = get_model(
+            "shared_refresh_test/test", api_key="old", config=config, memoize=False
+        )
+        second = Model(first.api, config)
+        messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+
+        async def first_call() -> None:
+            if operation == "generate":
+                assert (await first.generate(messages)).completion == "ok"
+            elif operation == "count_tokens":
+                assert await first.count_tokens(messages) == 1
+            else:
+                assert (await first.compact(messages, tools=[]))[0] == messages
+
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(first_call)
+                await first_backoff.wait()
+                assert (await second.generate(messages)).completion == "ok"
+        assert isinstance(first.api, SharedClientAPI)
+        assert first.api.call_count == 4
+    finally:
+        del _registry["modelapi:shared_refresh_test"]
+
+
+async def test_cancelled_client_rebuild_finishes_reinitializing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = Mock401API("test", api_key="old")
+    with anyio.CancelScope() as scope:
+
+        async def close() -> None:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+
+        monkeypatch.setattr(api, "aclose", close)
+        await api.refresh_credentials()
+        pytest.fail("refresh should propagate cancellation")
+    assert api.initialize_count == 1
+
+
 async def test_credential_refresh_does_not_consume_attempt_timeout() -> None:
     class SlowRefreshAPI(Mock401API):
         async def refresh_credentials(self) -> None:
