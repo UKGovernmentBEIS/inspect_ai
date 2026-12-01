@@ -245,8 +245,8 @@ providers stream by default and how each turns streaming off are in
    they label rejections and carry usage, with or without a cost limit.
 5. **Reported usage reaches the output.** A converted error carries the
    usage its own request reported before the error, where the provider's
-   code holds it (an Anthropic stream, a Chat Completions stream, an OpenAI
-   terminal response), and, in
+   code holds it (an Anthropic stream, a Chat Completions stream, a
+   provider's own stream accumulator, an OpenAI terminal response), and, in
    a provider that sums requests, the usage of every request that completed
    before it. Usage carried this way is priced at the rates of the model
    that served its request, like the usage of a completed request. Usage
@@ -255,8 +255,12 @@ providers stream by default and how each turns streaming off are in
    multi-request call whose other requests reported usage passes ("What a
    cost limit still does not see"). Usage a stream reported is kept when
    later chunks carry none. Recovering a chain's usage keeps the call's
-   original input-context size; it is never derived from the summed
-   continuation prompts.
+   original input-context size when the first request reported usage.
+   When it did not (a first Google leg cut off before reporting usage and
+   resumed by the SDK), the size stays unset and the model layer derives it
+   from the summed usage, as it already does when such a chain succeeds: an
+   overestimate, which can only make compaction trigger early (decision:
+   Ransom, 2026-12-01).
 6. **No mark.** A failed check marks nothing. The next call is dispatched
    and checked like any other.
 
@@ -368,7 +372,7 @@ request's reported usage to the output (rule 5):
   converted output is a rejection only when no leg of the call, the failing
   leg included, produced output or usage (rule 3). The converted output
   keeps the call's original input-context size, the head request's, as a
-  completed chain's output does (rule 5).
+  completed chain's output does, when the head reported usage (rule 5).
 - **LiteLLM proxy.** The final output carries the discarded attempts'
   usage, as today, whatever that output is. A final rejection keeps its
   label only when no earlier attempt produced output or usage
@@ -480,10 +484,16 @@ provider is also subject to the check itself (step 6).
 | OpenAI-compatible and its subclasses | The label and Chat Completions usage through the shared `generate()` and stream helper, including errors converted in a subclass's own handler | 2 |
 | LiteLLM proxy | As OpenAI-compatible; its malformed-function-call loop sums every attempt's usage and keeps the label only when no attempt produced output or usage | 2 |
 | Anthropic | The label where `generate()` catches the error, across its three conversion sites. A stream error carries the usage the stream reported; `chain.report()` adds the converted request's usage to the chain's total, priced at its serving model's rates | 3 |
-| Google | The label, judged over the whole call, the failing leg included. The converted output carries the chain's total and the failing leg's usage where the stream code holds it, and the call's original input-context size | 4 |
-| Grok | The label; the last reported stream usage instead of the accumulator's last chunk | 5 |
-| Groq, Bedrock, Mistral, Azure AI | The label where `generate()` catches the error | 5 |
+| Google | The label, judged over the whole call, the failing leg included. The converted output carries the chain's total and the failing leg's usage where the stream code holds it, and the call's original input-context size when the head was measured | 4 |
+| Grok | The label and held usage, as below; the last reported stream usage instead of the accumulator's last chunk | 5 |
+| Groq, Bedrock, Mistral, Azure AI | The label where `generate()` catches the error, and held usage, as below | 5 |
 | SageMaker, and any provider that converts no errors | Nothing; the check alone | 6 |
+
+A provider with its own stream accumulator (Groq, and Bedrock and Grok
+where they hold counts) carries the usage that accumulator holds to an
+output it converts from a later stream error, as well as labelling it
+(rule 5). Labelling alone would fail such a call under a cost limit
+despite the usage it reported.
 
 Safety blocks and context overflows follow the rules whatever the
 provider: one that arrives before any output or usage is a rejection, and
@@ -615,7 +625,8 @@ Everyone (with or without a cost limit):
 - Usage that providers drop today reaches the output (rule 5 and the
   "Provider settlements" table), so sample and eval usage, token limits and
   cost increase by usage that was billed but dropped. Google's converted
-  output keeps the call's original input-context size.
+  output keeps the call's original input-context size when its first leg
+  reported usage.
 
 Stored data, public API and downstream consumers:
 
@@ -692,13 +703,15 @@ heads.
 4. **Google.** `src/inspect_ai/model/_providers/google.py`: the
    converted-error branch uses the chain's total plus the failing leg's
    usage where the stream code holds it, keeps the call's original
-   input-context size, and labels a converted
+   input-context size when the head reported usage, and labels a converted
    `ClientError` a rejection only when no leg of the call, the failing leg
    included, produced output or usage.
 5. **Other providers.** `grok.py`: the last reported stream usage. In
    `grok.py`, `groq.py`, `bedrock.py`, `mistral.py`,
    `mistral_conversation.py` and `azureai.py`: the rejection label where
-   each `generate()` catches an error.
+   each `generate()` catches an error, and the usage a provider's own
+   stream accumulator holds carried to an output converted from a later
+   stream error.
 6. **Enforcement.** `src/inspect_ai/model/_model.py`: the check in
    `Model._generate()` (provider outputs only; sidecar-produced outputs and
    cache hits exempt) and in `Model.compact()`. `docs/setting-limits.qmd`
