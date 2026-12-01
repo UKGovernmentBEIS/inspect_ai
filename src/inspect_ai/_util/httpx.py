@@ -75,7 +75,9 @@ def httpx_raise_for_status(response: httpx.Response) -> None:
     httpx's message holds the final request's whole URL: its userinfo and
     query, and after a redirect a URL the caller never supplied. This message
     has the same form, but names the requested URL through `url_for_display()`
-    and only the scheme and host of a redirect target.
+    and only the scheme and host of a redirect target. It gives the standard
+    reason phrase for the status code, because a server's own phrase can
+    repeat the request target.
 
     The error is built here rather than rewritten from httpx's, which would
     stay on the traceback with its message.
@@ -86,7 +88,7 @@ def httpx_raise_for_status(response: httpx.Response) -> None:
     error_type = _STATUS_ERROR_TYPES.get(status // 100, "Invalid status code")
     requested = response.history[0].url if response.history else response.url
     message = (
-        f"{error_type} '{status} {response.reason_phrase}' "
+        f"{error_type} '{status} {httpx.codes.get_reason_phrase(status)}' "
         f"for url '{url_for_display(str(requested))}'"
     )
     if response.history:

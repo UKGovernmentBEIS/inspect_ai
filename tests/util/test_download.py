@@ -416,7 +416,12 @@ def test_retry_log_omits_url_credentials(
     retries = [r.getMessage() for r in caplog.records if "retry" in r.getMessage()]
     assert len(retries) == 1
     assert f"download {_SHOWN_URL} connection retry 1" in retries[0]
-    _assert_no_secrets(caplog.text)
+    # httpx logs the request URL itself at INFO, so check only Inspect's records
+    _assert_no_secrets(
+        "\n".join(
+            r.getMessage() for r in caplog.records if r.name.startswith("inspect_ai")
+        )
+    )
 
 
 def test_checksum_mismatch_omits_url_credentials(tmp_path: Path) -> None:
@@ -441,6 +446,20 @@ def test_status_error_omits_url_credentials(tmp_path: Path) -> None:
 
     assert excinfo.value.response.status_code == 403
     assert f"Client error '403 Forbidden' for url '{_SHOWN_URL}'" in str(excinfo.value)
+    _assert_no_secrets(_error_text(excinfo.value))
+
+
+def test_status_error_omits_server_reason_phrase(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        reason = b"No object at " + request.url.raw_path
+        return httpx.Response(404, extensions={"reason_phrase": reason})
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            download(_SECRET_URL, "0" * 64, tmp_path / "f.bin")
+
+    assert b"QUERYSECRET" in excinfo.value.response.extensions["reason_phrase"]
+    assert f"Client error '404 Not Found' for url '{_SHOWN_URL}'" in str(excinfo.value)
     _assert_no_secrets(_error_text(excinfo.value))
 
 

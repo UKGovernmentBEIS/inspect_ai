@@ -175,7 +175,12 @@ async def test_file_url_retry_log_omits_url_credentials(
     retries = [r.getMessage() for r in caplog.records if "retry" in r.getMessage()]
     assert len(retries) == 1
     assert f"{_SHOWN_URL} connection retry 1" in retries[0]
-    _assert_no_secrets(caplog.text)
+    # httpx logs the request URL itself at INFO, so check only Inspect's records
+    _assert_no_secrets(
+        "\n".join(
+            r.getMessage() for r in caplog.records if r.name.startswith("inspect_ai")
+        )
+    )
 
 
 async def test_file_url_status_error_omits_url_credentials() -> None:
@@ -233,6 +238,8 @@ def test_file_url_failure_keeps_url_credentials_out_of_eval_log(
         return await _retrying_httpx_get(url, _client(handler))
 
     monkeypatch.setattr(task_sandbox, "_retrying_httpx_get", get)
+    # traceback locals are opt-in and record the URL as a local variable
+    monkeypatch.delenv("INSPECT_TRACEBACK_LOCALS", raising=False)
 
     log = eval(
         Task(
