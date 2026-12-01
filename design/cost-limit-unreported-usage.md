@@ -85,7 +85,7 @@ call's total is checked ("Requests summed into one call" says why).
   and Anthropic safety blocks (streamed or terminal), Groq's mid-stream
   context overflow, converted errors that attach earlier requests' usage
   (Anthropic, Google), the LiteLLM proxy's malformed-function-call loop and
-  its two converter entries, Grok streams, and Mistral and SageMaker
+  its two converter entries, Grok streams, and Groq, Mistral and SageMaker
   streams.
 - ReAct's overflow recovery and refusal handling keep working under a cost
   limit for rejections.
@@ -227,10 +227,13 @@ Usage reported before an error is dropped:
 - **Groq.** Usage arrives on the final chunk; a stream without it warns
   once and returns `usage=None`.
 
-The LiteLLM proxy streams by default (`should_stream()`); Anthropic
-streams by default when thinking is on or `max_tokens` is large
-(`auto_streaming()`). Every other provider listed streams only when asked
-for chunks or configured to.
+Default streaming depends on the provider (see
+[Model Providers](../docs/providers.qmd)). Some stream when no caller asked
+for chunks: the LiteLLM proxy, Meta and HF Inference Providers by default
+(`should_stream()`, or an unset `stream` argument), Fireworks when
+`max_tokens` is above 16,000, and Anthropic when thinking is on or
+`max_tokens` is large (`auto_streaming()`). An explicit `streaming` or
+`stream` model argument overrides the default.
 
 ### Who relies on this
 
@@ -263,8 +266,10 @@ for chunks or configured to.
    2026-11-17).
 3. **Rejections are exempt.** A *rejection* is an output a provider
    converts from an error when Inspect received no output and no usage from
-   that request before the error. The provider that converts the error
-   labels it. A call that sends several requests returns a rejection only
+   that request before the error. Every converted error from a provider in
+   this repository is labelled by that one test, applied once where the
+   provider's `generate()` catches the error; the conversion handlers stay
+   as they are. A call that sends several requests returns a rejection only
    when none of its requests produced output or usage (decision: Ransom,
    2026-11-30). Every other converted error is checked like a reply. A
    rejection's usage, if it has any, is still charged.
@@ -298,8 +303,12 @@ priced at zero under a cost limit, and the error says what is missing.
 
 A converted error is a rejection when Inspect received no output and no
 usage from that request before the error. That is the whole test; how the
-error arrived does not matter. Each converting provider applies it where it
-catches the error, from what its own request or stream code has seen.
+error arrived does not matter. Each provider applies it once, where its
+`generate()` catches the error, from what its own request or stream code
+has seen. The conversion handlers receive only the exception and are
+unchanged, so the OpenAI-compatible subclasses that build their own
+`model_length` output (Together, DeepSeek, Moonshot, SGLang, vLLM,
+Cloudflare) are labelled where the shared `generate()` catches the error.
 
 *Received output* means any output the request delivered: a delta or
 chunk of text, reasoning or tool-call arguments, or an output item or
@@ -388,10 +397,12 @@ request's reported usage to the output (rule 5):
 - **Google.** The converted-error branch gives the output the usage of
   every leg that completed, in every attempt of the malformed-function-call
   loop (the chain's total, not the completed attempts' total) (decision:
-  Ransom, 2026-11-17). A leg cut off mid-stream and resumed by the SDK adds
-  its usage when it reported some, as today. The failing leg's own partial
-  usage is not captured: the errors Google's branch converts (input too
-  large) arrive before generation.
+  Ransom, 2026-11-17), and the failing leg's own usage where Google's
+  stream code holds it (rule 5). A leg cut off mid-stream and resumed by the
+  SDK adds its usage when it reported some, as today. A leg can stream
+  partial output and then fail with an error the branch converts, so the
+  converted output is a rejection only when no leg of the call, the failing
+  leg included, produced output or usage (rule 3).
 - **LiteLLM proxy.** The final output carries the discarded attempts'
   usage, as today, whatever that output is. A final rejection keeps its
   label only when no earlier attempt produced output or usage
@@ -402,9 +413,8 @@ summed (2026-11-17), which guarded against an unreported request hidden in
 a metered total. The cases it rested on have closed: a successful
 Anthropic message carries usage, and a converted Anthropic error carries
 its own usage once `message_start` has arrived (before it, the error is a
-rejection); a Google leg cut off mid-stream was exempted from the check
-(decision: Ransom, 2026-11-30); and Google's converted errors arrive
-before generation. One path remains, stated under "What a cost limit still
+rejection); and a Google leg cut off mid-stream was exempted from the
+check (decision: Ransom, 2026-11-30). One path remains, stated under "What a cost limit still
 does not see". Checking the total keeps cost-limit state out of providers
 and leaves one place that enforces the rule.
 
@@ -512,6 +522,7 @@ most one native call each time compaction triggers.
   (rule 5), so it is metered and does not fail the call.
 - **Groq's mid-stream context overflow** arrives before any output and is
   a rejection, so ReAct's overflow recovery works for streamed Groq calls.
+  A Groq stream that ends without usage fails under a cost limit (below).
 - **Converted errors after earlier requests** (Anthropic's
   `chain.report()`, Google's converted-error branch) follow "Requests
   summed into one call": they carry every completed request's usage, and
@@ -519,30 +530,33 @@ most one native call each time compaction triggers.
 - **The LiteLLM proxy.** Its malformed-function-call loop sums every
   attempt's usage into the final output, and the total is checked; a final
   rejection after an attempt that produced output is not a rejection of
-  the call ("Rejections"). Both converter entries
-  apply the one test: a 403 xAI refusal that `handle_stream_error()`
-  receives as a status response is a rejection, and so is a stream-body
-  error before any output or usage; a stream-body error after output is
-  not.
+  the call ("Rejections"). Its errors are labelled by the one test where
+  the shared `generate()` catches them: a 403 xAI refusal that
+  `handle_stream_error()` receives as a status response is a rejection,
+  and so is a stream-body error before any output or usage; a stream-body
+  error after output is not.
 - **Grok streams.** The Grok provider keeps the most recent chunk usage
   that is reported (rule 2) and uses it for the response, instead of the
   accumulator's last chunk. A stream with no reported usage, or a
   non-streamed response whose usage is all zeros, fails under a cost
   limit.
-- **Azure AI, Mistral and SageMaker streams without usage.** Azure AI's
-  streams carry usage only when the user's deployment honours
+- **Azure AI, Groq, Mistral and SageMaker streams without usage.** Azure
+  AI's streams carry usage only when the user's deployment honours
   `-M stream_options='{"include_usage": true}'`, which reaches it as a
-  pass-through parameter; Inspect does not send it. Mistral and SageMaker
+  pass-through parameter; Inspect does not send it. Groq returns
+  `usage=None` for a stream without a usage chunk. Mistral and SageMaker
   keep their fabricated zeros, which are unreported (rule 2). Under a cost
   limit each such call fails, and the error names `-M streaming=false`
-  (`-M stream=false` for SageMaker). All three stream only when configured
+  (`-M stream=false` for SageMaker). All four stream only when configured
   to or when the call asks for chunks (an `on_stream` consumer or
   `stream_idle_timeout`); SageMaker already requests usage. Azure AI's
   `HttpResponseError` context overflow is a rejection.
 - **OpenAI-compatible servers that ignore `include_usage`** fail the same
-  way. This includes the LiteLLM proxy, which
-  streams by default and requests `include_usage` like any
-  OpenAI-compatible provider.
+  way, and `-M stream=false` turns streaming off. This includes providers
+  that stream when no caller asked for chunks (the LiteLLM proxy, Meta and
+  HF Inference Providers by default, Fireworks above its output-token
+  threshold), which request `include_usage` like any OpenAI-compatible
+  provider.
 
 ### What a cost limit still does not see
 
@@ -638,9 +652,11 @@ Users who run under a cost limit:
 
 - A call whose response has no reported usage now fails the sample with
   `UnmeteredCallError`, where it was charged nothing. Configurations that
-  meet it: Azure AI, Mistral, SageMaker or OpenAI-compatible streams
-  whose deployment or server sends no usage (Azure AI, Mistral and
-  SageMaker also stream in auto mode when the call asks for chunks); Grok or any
+  meet it: Azure AI, Groq, Mistral, SageMaker or OpenAI-compatible
+  streams whose deployment or server sends no usage (these also stream in
+  auto mode when the call asks for chunks, and the LiteLLM proxy, Meta, HF
+  Inference Providers and large-output Fireworks calls stream even when no
+  caller asked, so their calls can fail when the server omits usage); Grok or any
   provider returning all-zero usage; a streamed OpenAI policy block after
   output; an extension provider that returns usage-less output, its
   converted errors included. The message says how to turn streaming off.
@@ -722,14 +738,17 @@ heads.
    the in-memory rejection label on `ModelOutput`.
 2. **OpenAI family.** `src/inspect_ai/model/_providers/openai_completions.py`,
    `openai_responses.py`, `openai_compatible.py`, `src/inspect_ai/model/_openai.py`:
-   the rejection label at each conversion site, from whether the request
-   delivered output or usage before the error, and terminal response usage
-   on the converted output. `litellm_proxy.py`: the label at both converter
-   entries, kept on the final output only when no attempt of the
-   malformed-function-call loop produced output or usage.
+   the rejection label where each `generate()` catches an error, from
+   whether the request delivered output or usage before it, which covers
+   every OpenAI-compatible subclass that inherits `generate()`, its own
+   `handle_bad_request()` conversions included; and terminal response usage
+   on the converted output. `litellm_proxy.py`: the label kept on the final
+   output only when no attempt of the malformed-function-call loop produced
+   output or usage.
 3. **Anthropic.** `src/inspect_ai/model/_providers/anthropic.py`: the
-   rejection label at all three conversion sites in `AnthropicAPI.generate()`
-   (a `BadRequestError` to `handle_bad_request()`, the 413 output built with
+   rejection label where `AnthropicAPI.generate()` catches an error, which
+   covers its three conversion sites (a `BadRequestError` to
+   `handle_bad_request()`, the 413 output built with
    `ModelOutput.from_content()`, and any other `APIStatusError`, normalized
    stream errors included, to `handle_bad_request()`); on converted stream
    errors the usage a successful stream would report from the events
@@ -739,13 +758,14 @@ heads.
    back. A converted error after a request of the chain that returned a
    message is not labelled.
 4. **Google.** `src/inspect_ai/model/_providers/google.py`: the
-   converted-error branch uses the chain's total, and the rejection label
-   on converted `ClientError`s, only when no earlier leg or attempt of the
-   call produced output or usage.
-5. **Other providers.** `grok.py`: the last reported stream usage and the
-   rejection label. `groq.py`, `bedrock.py`, `mistral.py`,
-   `mistral_conversation.py`, `azureai.py` (on `handle_azure_error()`):
-   the rejection label.
+   converted-error branch uses the chain's total plus the failing leg's
+   usage where the stream code holds it, and labels a converted
+   `ClientError` a rejection only when no leg of the call, the failing leg
+   included, produced output or usage.
+5. **Other providers.** `grok.py`: the last reported stream usage. In
+   `grok.py`, `groq.py`, `bedrock.py`, `mistral.py`,
+   `mistral_conversation.py` and `azureai.py`: the rejection label where
+   each `generate()` catches an error.
 6. **Enforcement.** `src/inspect_ai/model/_model.py`: the check in
    `Model._generate()` (provider outputs only; sidecar-produced outputs and
    cache hits exempt) and in `Model.compact()`. `docs/setting-limits.qmd`
