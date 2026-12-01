@@ -134,16 +134,21 @@ Non-goals:
   handling in `anthropic.py`, the mid-stream classifier in `groq.py`,
   `ClientPayloadError` handling in `google.py`, exception frames in
   `bedrock.py`).
-- **Idea 2a (credential refresh in place) has partly landed.**
-  `OpenAIAPI`, `AnthropicAPI`, `GrokAPI`, `GroqAPI`, `OpenAICompatibleAPI`
-  (and so its subclasses) and `VLLMAPI` override `refresh_credentials` to
-  update the key without closing their client. The `ModelAPI` default still
-  closes and re-initializes, and Google, Mistral and Azure AI inherit it.
-  Bedrock and SageMaker inherit it too but take no API key
-  (`api_key_vars=[]`): their AWS credentials come from model arguments
-  or botocore's credential chain, which no API-key override hook reaches, so for them
-  the inherited refresh changes no credential. Bedrock still recognizes an
-  expired AWS token as an auth failure (`BedrockAPI.is_auth_failure`).
+- **Idea 2a (credential refresh without disturbing other requests) has
+  landed for every provider that shares a client.** `OpenAIAPI`,
+  `AnthropicAPI`, `GrokAPI`, `GroqAPI`, `OpenAICompatibleAPI` (and so its
+  subclasses) and `VLLMAPI` hold a client across requests and override
+  `refresh_credentials` to update the key without closing it. The
+  `ModelAPI` default still closes and re-initializes, but its providers
+  hold no shared client: Google, Mistral and Azure AI create their SDK
+  client inside each generate call and inherit the no-op close, so the
+  default only reapplies the API-key override (Google's re-initialization
+  also drops its cached OAuth token). Bedrock and SageMaker inherit it too
+  but take no API key (`api_key_vars=[]`): their AWS credentials come from
+  model arguments or botocore's credential chain, which no API-key
+  override hook reaches, so for them the inherited refresh changes no
+  credential. Bedrock still recognizes an expired AWS token as an auth
+  failure (`BedrockAPI.is_auth_failure`).
 - **Idea 2b (one wrapper for streamed responses) has not landed.** There is
   no shared stream reader; each provider's loop raises and classifies its
   own mid-stream errors.
@@ -250,15 +255,33 @@ credentials come from model arguments or botocore's own credential chain,
 and no hook reaches them. The suite does not ask for a Bedrock credential
 driver; botocore's credential refresh stays outside it.
 
+Rows 3 and 4 test the retry path, so their fault comes before any point a
+provider can resume from natively. Google's streaming protocol marks
+checkpoints, and a stream that drops after one is continued from the
+checkpoint with the content so far kept and no retry reported; that is
+correct behaviour, not a retry. Where a wire has such a protocol, the
+mid-stream error and the dropped connection are placed before its first
+checkpoint, and resumption after a checkpoint stays with the provider's
+own tests.
+
 ### The matrix is complete by construction
 
-Every (provider, scenario, streaming mode) cell is in exactly one state:
+A cell is a (provider, scenario, streaming mode). A scenario can run
+several fixtures in one cell (row 3 runs a transient and a rate-limit
+error, and a case gains fixtures as new error shapes are added), and each
+fixture runs as its own test. Completeness is checked per cell; outcomes
+are recorded per fixture. Every fixture a cell runs is in one state:
 
-- **covered**: its fixture exists and the scenario passes;
-- **gap**: its fixture exists and the provider does not meet the expected
-  result today. The cell runs as a strict expected failure carrying a link
-  to the bug filed for it, so a fix that makes it pass fails the suite
-  until the gap entry is removed;
+- **covered**: the scenario passes with it;
+- **gap**: the provider does not meet the expected result with this
+  fixture today. Only this fixture's test runs as a strict expected
+  failure, carrying a link to the bug filed for it, so a fix that makes it
+  pass fails the suite until the gap entry is removed, while the cell's
+  other fixtures keep running as ordinary tests and a regression in any
+  of them fails as usual.
+
+A cell with no fixture yet is in one of two states:
+
 - **missing**: no fixture yet. The entry links the issue tracking the
   missing fixture (one issue may cover a whole new row) and the cell is
   reported as skipped with that link. A missing cell does not run, so it
@@ -268,8 +291,9 @@ Every (provider, scenario, streaming mode) cell is in exactly one state:
   11 for Bedrock), with a one-line reason.
 
 One check fails the suite when a cell has no fixture and no entry, when a
-cell has a fixture and a "missing" entry, or when an entry names a
-provider or scenario that does not exist. Adding a scenario row therefore
+cell has a fixture and a "missing" or "does not apply" entry, or when an
+entry names a provider, scenario or fixture that does not exist. A gap
+entry names the fixture it applies to. Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
 adding a provider shows its whole row at once. A fix that adds a row
 writes the fixture for the provider it fixes and may record the others as
@@ -338,21 +362,31 @@ test.
   is a JSON value or a literal string served as is (so a malformed or
   non-JSON data line replays as it arrived); event type, message type and
   payload for AWS event-stream frames, including exception frames. Each
-  wire's codec turns these into exact wire bytes, so a fixture never stores
+  wire's codec turns these into wire bytes, so a fixture never stores
   base64 or framing. A body that is not UTF-8 text is refused by the
   schema until a real case needs one.
-- `response.headers` keeps every response header the provider sent except
-  cookies and the headers in the suite's denylist that identify an account,
-  organization or project (`openai-organization`, `openai-project`,
-  `anthropic-organization-id` and the like). Keeping all others is
-  deliberate: SDKs decide error semantics from protocol headers as well as
-  bodies. Bedrock is the example: the same 400 and body parse as a
-  `ThrottlingException` (retried) or an `ExpiredTokenException` (an auth
-  failure) only with the matching `x-amzn-errortype` header, and as a bare
-  400 without it. The codecs serve the stored headers unchanged, adding
-  only the framing headers (content length or transfer encoding) the body
-  needs; a stored header that conflicts with that framing is refused by
-  the schema.
+- `response.headers` (and, for `xai-grpc`, the trailing metadata) holds
+  only headers on its wire's allowlist; the schema refuses any other
+  header, so neither a capture script nor a hand-written incident fixture
+  can carry one. Each wire's allowlist, kept with its codec, names the
+  content type, the request-id headers, the retry and rate-limit headers
+  its SDK and Inspect's HTTP hooks read, and the protocol headers its SDK
+  uses to decide what an error means. Bedrock is the reason the last group
+  exists: the same 400 and body parse as a `ThrottlingException`
+  (retried) or an `ExpiredTokenException` (an auth failure) only with the
+  matching `x-amzn-errortype` header, and as a bare 400 without it, so
+  `x-amzn-errortype` is on the `bedrock-converse` allowlist. Adding a
+  header to an allowlist is a reviewed change to the suite, made when a
+  fixture shows an SDK reads it.
+- Payloads are stored decoded and served unencoded. Content and transfer
+  encodings (gzip and the like) and framing (content length, chunking) are
+  transport concerns: SDKs decode them before they read a body. So
+  `content-encoding`, `transfer-encoding` and `content-length` are on no
+  allowlist, capture stores the decoded payload, and the codec serves the
+  payload uncompressed with the framing headers it needs. A stored payload
+  and its headers therefore cannot disagree about encoding. A case where
+  the encoding itself is the failure is refused by the schema until a real
+  one needs it.
 
 Fixtures hold only what a provider sends. How it is delivered (held until
 another request arrives, cut part-way through, stalled, followed by
@@ -435,10 +469,11 @@ proxy could not forward Bedrock's SigV4-signed requests to another host
 without re-signing them). The capture guarantee, whatever the script:
 
 - the response is a live response to one of the suite's fixed prompts;
-- no request header is stored, and response headers follow the fixture
-  rule above (all kept but cookies and the account-identifying denylist);
-- the payload is stored as it arrived: structured JSON or events when they
-  parse, literal text otherwise;
+- no request header is stored, and only response headers on the wire's
+  allowlist are kept;
+- the payload is stored as it arrived once the transport's content
+  encoding is removed: structured JSON or events when they parse, literal
+  text otherwise;
 - `source` records the date, the model and the SDK version.
 
 **Incident fixtures.** Error cases that cannot be triggered on demand come
@@ -566,10 +601,10 @@ fixtures in the same PR.
   are committed test data, reviewed in PRs, and the player binds loopback
   only and makes no outbound connection.
 - **Capture scripts** handle real API keys. They store no request header,
-  so no key reaches a fixture; they run only by hand. Response headers are
-  kept except cookies and the account-identifying denylist, and the PR
-  that adds a fixture is where a header that should have been dropped is
-  caught.
+  so no key reaches a fixture; they run only by hand. Only allowlisted
+  response headers are kept, so cookies and account or organization
+  headers never reach a fixture, and the schema refuses a fixture that
+  carries one.
 - **Incident fixtures** start from eval logs, which can hold users' prompts
   and outputs. The README's procedure copies only status, error body,
   error text and identifiers, never message content from the call's
@@ -634,7 +669,6 @@ None.
 - Have `triage-test-failures.yml` in `meridianlabs-ai/actions` propose the
   incident fixture when it triages a provider failure.
 - Ideas 2 to 5 of the issue: a shared stream wrapper, provider error kinds
-  mapped by the base, the remaining in-place API-key refreshes (Google,
-  Mistral and Azure AI still close and rebuild), capability
+  mapped by the base, capability
   config, the live run's skip key and missing credentials, provider tiers.
   The suite's gap entries are the evidence for which of these to do first.
