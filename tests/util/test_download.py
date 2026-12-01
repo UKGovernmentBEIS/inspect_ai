@@ -191,6 +191,21 @@ def test_429_retried(tmp_path: Path) -> None:
     assert len(stream_mock.calls) == 2
 
 
+def test_github_618_retried_then_succeeds(tmp_path: Path) -> None:
+    content = b"ok"
+    dest = tmp_path / "f.bin"
+
+    stream_mock = _stream_factory(
+        _FakeStream(618, b""),
+        _FakeStream(200, content),
+    )
+    with patch("inspect_ai._util.download.httpx.stream", stream_mock):
+        download("http://example.com/x", _sha256(content), dest)
+
+    assert dest.read_bytes() == content
+    assert [c["url"] for c in stream_mock.calls] == ["http://example.com/x"] * 2
+
+
 def test_custom_headers_forwarded(tmp_path: Path) -> None:
     content = b"data"
     dest = tmp_path / "f.bin"
