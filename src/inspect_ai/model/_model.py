@@ -910,9 +910,30 @@ class _RetryCredentialRefresh:
         self._model = model
         self._retry_error: BaseException | None = None
         self._refresh_error: Exception | None = None
+        self._refresh_interval: tuple[float, float] | None = None
+
+    @property
+    def pending(self) -> bool:
+        return self._retry_error is not None
+
+    @property
+    def duration(self) -> float:
+        if self._refresh_interval is None:
+            return 0.0
+        start, end = self._refresh_interval
+        return end - start
+
+    def record_retry_wait(self, start: float, end: float) -> None:
+        """Record provider retry waits on either side of credential refresh."""
+        if self._refresh_interval is not None:
+            refresh_start, refresh_end = self._refresh_interval
+            add_sample_wait(start, min(end, refresh_start), completed=False)
+            start = max(start, refresh_end)
+        add_sample_wait(start, end, completed=False)
 
     def defer(self, ex: BaseException) -> None:
         self._retry_error = ex
+        self._refresh_interval = None
 
     def failed(self, ex: BaseException) -> bool:
         return ex is self._refresh_error
@@ -923,12 +944,15 @@ class _RetryCredentialRefresh:
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None
         if error is not None:
+            start = sample_clock()
             try:
                 await self._model.before_retry(error)
             except Exception as ex:
                 # Refresh errors used to escape the retry loop from before_sleep.
                 self._refresh_error = ex
                 raise
+            finally:
+                self._refresh_interval = start, sample_clock()
 
 
 class Model:
@@ -1447,6 +1471,7 @@ class Model:
                 wait=self.api.retry_wait(),
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
+                record_attempt_wait=retry_refresh.record_retry_wait,
             )
         )
         async def _count_tokens_retried(
@@ -1603,6 +1628,7 @@ class Model:
                     wait=self.api.retry_wait(),
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
+                    record_attempt_wait=retry_refresh.record_retry_wait,
                 )
             )
             async def _compact(
@@ -1782,6 +1808,7 @@ class Model:
                 wait=self.api.retry_wait(),
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
+                record_attempt_wait=retry_refresh.record_retry_wait,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -1924,6 +1951,7 @@ class Model:
             response_headers = ResponseHeaders()
 
             async def send(
+                attempt_scope: contextlib.ExitStack,
                 timeout_cm: anyio.CancelScope | contextlib.nullcontext[None],
                 idle_scope: anyio.CancelScope | None,
             ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
@@ -1935,8 +1963,13 @@ class Model:
                     idle_scope if idle_scope is not None else contextlib.nullcontext()
                 )
 
+                attempt_scope.enter_context(attempts.attempt())
                 await stream_observer.begin_attempt(event)
-                await retry_refresh.refresh()
+                if retry_refresh.pending:
+                    # Refresh after the stream boundary, outside model work time.
+                    attempt_scope.close()
+                    await retry_refresh.refresh()
+                    attempt_scope.enter_context(attempts.attempt())
                 # Another call may reach a limit while this attempt waits for
                 # the stream retry boundary or for credentials.
                 _check_limits_before_dispatch()
@@ -1996,8 +2029,9 @@ class Model:
                     # because the attempt's own `attempts.attempt()` block
                     # has already ended if the provider returned its error
                     # without raising it.
-                    with attempts.attempt():
+                    with contextlib.ExitStack() as resend_scope:
                         return await send(
+                            resend_scope,
                             anyio.move_on_after(attempt_timeout)
                             if attempt_timeout is not None
                             else contextlib.nullcontext(),
@@ -2015,7 +2049,7 @@ class Model:
 
             with (
                 trace_action(logger, "Model", f"generate ({str(self)})"),
-                attempts.attempt(),
+                contextlib.ExitStack() as attempt_scope,
             ):
                 time_start = sample_clock()
                 try:
@@ -2031,7 +2065,7 @@ class Model:
                         else null_execution_observer()
                     )
 
-                    result = await send(timeout_cm, idle_scope)
+                    result = await send(attempt_scope, timeout_cm, idle_scope)
                 except Exception as ex:
                     if retry_refresh.failed(ex):
                         stream_observer.discard_partial_output()
@@ -2180,10 +2214,11 @@ class Model:
                 # the provider SDK's own failed requests and retry sleeps
                 # (zero means the provider did not measure the request)
                 if call.time > 0:
-                    add_sample_wait(time_start, time_end - call.time, completed=False)
-                    attempts.exclude_before(time_end - call.time)
+                    request_start = time_end - call.time
+                    retry_refresh.record_retry_wait(time_start, request_start)
+                    attempts.exclude_before(request_start)
             else:
-                output.time = time_elapsed
+                output.time = time_elapsed - retry_refresh.duration
 
             # add views to tool calls
             for choice in output.choices:
