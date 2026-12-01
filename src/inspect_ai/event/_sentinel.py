@@ -122,6 +122,19 @@ class SentinelRemote(BaseModel):
         return None if dt is None else datetime_to_iso_format_safe(dt)
 
 
+class CoveredMessage(BaseModel):
+    """The tool result message a person's `human()` decision at an agent bridge's check was published as covering (`SentinelEvent.covered_message`).
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    digest: str
+    """The message, in `SentinelEvent.result_digest`'s form: the result message of the decision's execution that a later request carried, as the bridge received it, before compaction and any request filter."""
+
+    observed: bool
+    """Whether the host had run the decided call when the decision was published (`ReviewedResult.observed`): a host tool's run, as opposed to a result the scaffold only reported."""
+
+
 class SentinelEvent(BaseEvent):
     """Report from a sentinel monitor or protocol about one step.
 
@@ -175,8 +188,8 @@ class SentinelEvent(BaseEvent):
     Experimental: not yet a stable API; may change without notice.
     """
 
-    covered_digest: str | None = Field(default=None)
-    """For a person's decision through `human()` at an agent bridge's `tool_call` check, the result it was published as covering, in `result_digest`'s form: the result message of its execution that a later request carried, as the bridge received it, before compaction and any request filter. Set when the decision is published, so `None` where it never was. Replay binds the decision to the message with this digest, and to none where the logged request no longer holds it.
+    covered_message: CoveredMessage | None = Field(default=None)
+    """For a person's decision through `human()` at an agent bridge's check (`tool_call` or `tool_result`), the result message it was published as covering and whether the host had run the call by then. Set when the decision is published, so `None` where it never was. Live publishes before compaction and any request filter, which the logged request comes after, so replay takes both from here: it binds the decision to the message with this digest, and to none where the logged request no longer holds it, and marks it observed as live did.
 
     `None` on every other event, and in logs written before this field.
 
@@ -347,12 +360,12 @@ class SentinelEvent(BaseEvent):
             raise ValueError(
                 "result_digest is set only on a reported decision at tool_result."
             )
-        if self.covered_digest is not None and not (
+        if self.covered_message is not None and not (
             self.kind == "decision"
             and self.status == "reported"
-            and self.stage == "tool_call"
+            and self.stage in ("tool_call", "tool_result")
         ):
             raise ValueError(
-                "covered_digest is set only on a reported decision at tool_call."
+                "covered_message is set only on a reported decision at a tool stage."
             )
         return self

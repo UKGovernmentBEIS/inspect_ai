@@ -2554,6 +2554,25 @@
         "title": "CostInterval",
         "type": "object"
       },
+      "CoveredMessage": {
+        "description": "The tool result message a person's `human()` decision at an agent bridge's check was published as covering (`SentinelEvent.covered_message`).\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "observed": {
+            "title": "Observed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "digest",
+          "observed"
+        ],
+        "title": "CoveredMessage",
+        "type": "object"
+      },
       "DocumentCitation": {
         "description": "A citation that refers to a page range in a document.",
         "properties": {
@@ -10839,16 +10858,15 @@
             "title": "Conversation",
             "type": "string"
           },
-          "covered_digest": {
+          "covered_message": {
             "anyOf": [
               {
-                "type": "string"
+                "$ref": "#/components/schemas/CoveredMessage"
               },
               {
                 "type": "null"
               }
-            ],
-            "title": "Covered Digest"
+            ]
           },
           "error": {
             "anyOf": [

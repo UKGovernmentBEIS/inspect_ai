@@ -41,6 +41,7 @@ from inspect_ai._util.registry import registry_info, registry_lookup
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sentinel import (
+    CoveredMessage,
     SentinelAction,
     SentinelEvent,
     SentinelStatus,
@@ -397,14 +398,14 @@ async def _run(
     return decision
 
 
-def _covered_recorder(event: SentinelEvent) -> Callable[[str], None]:
+def _covered_recorder(event: SentinelEvent) -> Callable[[str, bool], None]:
     """The callback that records on a bridged `tool_call` decision's event the result it was published as covering (`_record_covered`)."""
     return partial(_record_covered, event)
 
 
-def _record_covered(event: SentinelEvent, digest: str) -> None:
-    """Record on a bridged `tool_call` decision's event the result it was published as covering, for replay (`SentinelEvent.covered_digest`)."""
-    event.covered_digest = digest
+def _record_covered(event: SentinelEvent, digest: str, observed: bool) -> None:
+    """Record on a bridged decision's event the result it was published as covering and whether it was observed, for replay (`SentinelEvent.covered_message`)."""
+    event.covered_message = CoveredMessage(digest=digest, observed=observed)
     transcript()._event_updated(event)
 
 
@@ -856,7 +857,7 @@ class _Recorder:
         # this step's human() decisions, published once it settles, each with
         # its event, which records what it judged (`call_digest`,
         # `result_digest`) and, for an agent bridge's `tool_call` decision,
-        # the result it is published as covering (`covered_digest`)
+        # the result it is published as covering (`covered_message`)
         self.kept: list[tuple[HumanDecision, SentinelEvent]] = []
         # whether any instance reported a modify
         self.modified = False

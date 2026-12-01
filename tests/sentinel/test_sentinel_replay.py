@@ -16742,7 +16742,7 @@ def test_a_log_from_before_tagged_results_gets_no_record_from_its_tool_events(
                 "execution_id": None,
                 "call_digest": None,
                 "result_digest": None,
-                "covered_digest": None,
+                "covered_message": None,
             }
         )
         if isinstance(e, SentinelEvent)
@@ -17510,6 +17510,103 @@ def p_reports_another_result(
     return execute
 
 
+@agent
+def p_reports_a_host_result_before_it_ran() -> Agent:
+    """A scaffold that reports a result for its handout's call before the sandbox bridge's host tool has run it, in a request whose filter runs that host tool before generating; then reports the result again in a later request."""
+
+    async def execute(state: AgentState) -> AgentState:
+        from inspect_ai.agent._bridge.completions import (
+            inspect_completions_api_request,
+        )
+        from inspect_ai.agent._bridge.sandbox.service import call_tool
+        from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
+
+        arguments: dict[str, Any] = {}
+
+        async def runs_the_host_tool(
+            model: str,
+            messages: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice | None,
+            config: GenerateConfig,
+        ) -> None:
+            if arguments:
+                await call_tool(bridge)("host", "read_file", arguments.copy())
+                arguments.clear()
+            return None
+
+        bridge = SandboxAgentBridge(
+            state=state,
+            filter=runs_the_host_tool,
+            retry_refusals=None,
+            compaction=None,
+            port=8080,
+            model=None,
+            bridged_tools={"host": {"read_file": p_read_file()}},
+        )
+        [served] = bridge.served_tools.values()
+        declared = {
+            "name": "read_file",
+            "description": served.description,
+            "parameters": served.parameters.model_dump(exclude_none=True),
+        }
+        tools = [{"type": "function", "function": declared}]
+        asked = [{"role": "user", "content": "Read it."}]
+        first = await inspect_completions_api_request(
+            {"model": "inspect", "messages": asked, "tools": tools}, None, bridge
+        )
+        message = first.choices[0].message
+        [proposed] = message.tool_calls or []
+        assert proposed.type == "function"
+        arguments.update(json.loads(proposed.function.arguments))
+        for _ in range(2):
+            await inspect_completions_api_request(
+                {
+                    "model": "inspect",
+                    "messages": [
+                        *asked,
+                        message.model_dump(exclude_none=True),
+                        {"role": "tool", "tool_call_id": proposed.id, "content": SAFE},
+                    ],
+                    "tools": tools,
+                },
+                None,
+                bridge,
+            )
+        return bridge.state
+
+    return execute
+
+
+@pytest.mark.parametrize("stage", ["tool_call", "tool_result"])
+def test_a_bridged_record_is_observed_only_if_the_host_had_run_the_call_when_published(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """The scaffold reports a host tool's result before the host has run the call; live publishes the person's decision before the request's filter, which then runs it, so as not observed. Replay, which sees the run before the logged request, takes that from the decision's event (`covered_message.observed`) rather than claim an observation live never made."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    log = run_logged(
+        as_solver(p_reports_a_host_result_before_it_ran()),
+        outputs(bridge_calls_output(READ), done(), done()),
+        sentinel=[
+            r7_probe(seen, copies=True),
+            h_ask(stage, ["approve", "reject"], times=1),
+        ],
+    )
+    [decided] = [
+        e
+        for e in logged_sample(log).events
+        if isinstance(e, SentinelEvent)
+        and e.kind == "decision"
+        and e.status == "reported"
+    ]
+    assert decided.covered_message is not None
+    assert decided.covered_message.observed is False
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    observed = [[r.observed for r in reviewed(step)] for step in replay.values()]
+    assert observed == [[], [False], [False]]
+
+
 def p_records(step: Step) -> list[tuple[str, str, str | None, str, bool]]:
     return [
         (r.execution_id, r.decision.stage, r.result.id, r.result.text, r.observed)
@@ -17704,7 +17801,7 @@ async def p_keeps_one_result_per_call(
 
 def p_covered_digests(log: EvalLog) -> list[str | None]:
     return [
-        e.covered_digest
+        e.covered_message.digest if e.covered_message is not None else None
         for e in logged_sample(log).events
         if isinstance(e, SentinelEvent)
         and e.kind == "decision"

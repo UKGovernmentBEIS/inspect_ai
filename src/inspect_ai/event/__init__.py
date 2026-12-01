@@ -27,6 +27,7 @@ from ._sandbox import SandboxEvent
 from ._score import ScoreEvent
 from ._score_edit import ScoreEditEvent
 from ._sentinel import (
+    CoveredMessage,
     SentinelAction,
     SentinelEvent,
     SentinelRemote,
@@ -66,6 +67,7 @@ __all__ = [
     "Event",
     "ApprovalEvent",
     "ReviewEvent",
+    "CoveredMessage",
     "SentinelEvent",
     "SentinelAction",
     "SentinelSuspicion",
