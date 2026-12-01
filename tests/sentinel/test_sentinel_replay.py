@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 import anyio
 import pytest
 import tenacity
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 from shortuuid import uuid
 from test_helpers.utils import collide_murmur3
 
@@ -16946,6 +16946,70 @@ def test_a_result_renamed_under_its_id_is_not_covered(
     renamed = [m for _, m in p_results(last) if m.execution_id == first.execution_id]
     assert [m.function for m in renamed] == ["renamed"]
     assert first.execution_id not in [e for _, e in p_covered(last)]
+
+
+INTERNAL_EDITS: dict[str, tuple[JsonValue, JsonValue]] = {
+    "number": ({"n": 1}, {"n": 1.0}),
+    "key-order": ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+}
+
+
+@solver
+def p_edits_a_results_internal(edit: str) -> Solver:
+    """One call whose tool returns a text part with an `internal`, which the solver replaces with one JSON reads as equal before the next generate; then a last generate."""
+    returned, edited = INTERNAL_EDITS[edit]
+
+    @tool(name="addition")
+    def marked() -> Tool:
+        async def execute(x: int, y: int) -> ToolResult:
+            """Add two numbers.
+
+            Args:
+                x: First number to add.
+                y: Second number to add.
+            """
+            return [ContentText(text=str(x + y), internal=returned)]
+
+        return execute
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [marked()]
+        output = await model.generate(state.messages, tools)
+        state.messages.append(output.message)
+        result = await execute_tools(state.messages, tools)
+        for message in result.messages:
+            if isinstance(message, ChatMessageTool):
+                message.content = [ContentText(text=message.text, internal=edited)]
+        state.messages.extend(result.messages)
+        state.output = await model.generate(state.messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("edit", list(INTERNAL_EDITS))
+@pytest.mark.parametrize("stage", ["tool_call", "model_output", "tool_result"])
+def test_a_result_whose_internal_changed_under_its_id_is_not_covered(
+    monkeypatch: pytest.MonkeyPatch, stage: str, edit: str
+) -> None:
+    """A native result whose text part's `internal` is replaced with one JSON reads as equal (a number written as a float, keys reordered) is another result to the model, as Anthropic sends it: the person's decision keeps its record of the result as it ran, which covers the edited copy neither live nor in replay."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, seen, _ = p_run(
+        p_edits_a_results_internal(edit),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask(stage, ["approve"])],
+    )
+    [ran] = p_tool_events(log)
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    last = list(replay.values())[-1]
+    [record] = reviewed(last)
+    assert record.execution_id == ran.execution_id
+    [part] = cast(list[Content], record.result.content)
+    assert json.dumps(part.internal) == json.dumps(INTERNAL_EDITS[edit][0])
+    [(_, copy)] = p_results(last)
+    assert copy.execution_id == ran.execution_id
+    assert p_covered(last) == []
 
 
 def test_a_result_the_scaffold_retagged_is_not_covered(

@@ -43,7 +43,13 @@ from inspect_ai.tool._tool_call import (
 from inspect_ai.util._span import AGENT_SPAN_TYPE
 
 from ._conversation import SpanConversations
-from ._provenance import BridgedReviews, Reviews, completes, tool_event_call
+from ._provenance import (
+    BridgedReviews,
+    Reviews,
+    completes,
+    model_visible,
+    tool_event_call,
+)
 from ._scope import BRIDGE_CHECK_SPAN, is_agent_turn
 from ._steps import (
     ConversationRecord,
@@ -2536,6 +2542,18 @@ class _Driver:
                     )
                     and message.execution_id == execution_id
                     and json_equal(jsonable_python(message.content), result)
+                    # as the provider sends it: a text part's `internal`
+                    # exactly, which JSON equality reads loosely (1 and 1.0,
+                    # key order)
+                    and model_visible(message)
+                    == model_visible(
+                        ChatMessageTool(
+                            content=cast(str | list[Content], event.result),
+                            tool_call_id=message.tool_call_id,
+                            function=message.function,
+                            error=message.error,
+                        )
+                    )
                 ),
                 None,
             )
