@@ -4,6 +4,7 @@ import logging
 import re
 import traceback
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from math import inf, nan
 from pathlib import Path
 from typing import Any, Literal
@@ -5638,6 +5639,230 @@ def test_a_step_without_records_keeps_its_decisions_metadata() -> None:
     assert event.metadata == {"rule": "no_tokyo"}
     assert event.remote is not None and event.remote.trimmed is False
     assert event.function == ""
+
+
+def _at(seconds: float) -> datetime:
+    return datetime.fromtimestamp(seconds, timezone.utc)
+
+
+@pytest.mark.parametrize("timed", [True, False], ids=["times", "no times"])
+def test_an_events_times_are_its_records(timed: bool) -> None:
+    # the sidecar measured each report as it was made, well before Inspect
+    # asks for the call's result and writes the event
+    times = {"timestamp": 1794182400.0, "completed": 1794182402.5, "working_time": 1.5}
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [
+            {
+                "stage": "tool_call",
+                "call": "call_1",
+                "decision": {"action": "proceed"},
+                "recorded": [{**_RECORDED[0], **(times if timed else {})}],
+            }
+        ],
+    }
+    handed = {"request_received": 1794182399.0, "reply_received": 1794182400.0}
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_1", "weather", {"city": "Oslo"})],
+                judgment=judgment,
+                judging=handed if timed else None,
+            ),
+            Turn(),
+        ]
+    )
+    began = datetime.now(timezone.utc)
+
+    [event] = _sentinel_events(_run_agent(stand_in))
+
+    assert event.remote is not None
+    if timed:
+        assert (event.timestamp, event.completed, event.working_time) == (
+            _at(1794182400.0),
+            _at(1794182402.5),
+            1.5,
+        )
+        assert (event.remote.request_received, event.remote.reply_received) == (
+            _at(1794182399.0),
+            _at(1794182400.0),
+        )
+    else:
+        # an older sidecar's report keeps the time Inspect wrote it
+        assert event.timestamp >= began
+        assert (event.completed, event.working_time) == (None, None)
+        assert event.remote.request_received is None
+
+
+@pytest.mark.parametrize(
+    ("ended", "typed"),
+    [
+        (
+            {"answered": 1794182460.0, "decision": "reject", "resolution": "answered"},
+            (_at(1794182460.0), "reject", "answered", None),
+        ),
+        ({"resolution": "timed_out"}, (None, None, "timed_out", None)),
+        (
+            {"resolution": "cancelled", "cause": "sample_ended"},
+            (None, None, "cancelled", "sample_ended"),
+        ),
+    ],
+    ids=["answered", "timed out", "cancelled"],
+)
+def test_a_steps_question_has_its_record_on_the_steps_root_event(
+    ended: dict[str, Any],
+    typed: tuple[datetime | None, str | None, str, str | None],
+) -> None:
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [
+            {
+                "stage": "tool_call",
+                "call": "call_1",
+                "decision": {"action": "proceed"},
+                # the root first, as the last record isn't the one to carry it
+                "recorded": [{**_RECORDED[1], "path": ""}, _RECORDED[0]],
+                "reviews": ["q_1"],
+            }
+        ],
+    }
+    review = {
+        "id": "q_1",
+        "stage": "tool_call",
+        "call": "call_1",
+        "asked": 1794182400.0,
+        **ended,
+    }
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_1", "weather", {"city": "Oslo"})],
+                judgment=judgment,
+                judging={"reviews": [review]},
+            ),
+            Turn(),
+        ]
+    )
+
+    sample = _run_agent(stand_in)
+    root, observed = _sentinel_events(sample)
+
+    assert (root.path, observed.path) == ("", "weather_watch")
+
+    assert observed.remote is not None and observed.remote.human_reviews is None
+    assert root.remote is not None and root.remote.human_reviews is not None
+    [asked] = root.remote.human_reviews
+    assert (asked.id, asked.asked) == ("q_1", _at(1794182400.0))
+    assert (asked.answered, asked.decision, asked.resolution, asked.reason) == typed
+    # and not again as an info event
+    assert not [
+        e
+        for e in sample.events
+        if isinstance(e, InfoEvent) and isinstance(e.data, dict) and "review" in e.data
+    ]
+
+
+def test_a_question_of_a_step_with_no_records_is_still_in_the_log() -> None:
+    # no event of the step carries its question, so it is logged by itself
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [
+            {
+                "stage": "tool_call",
+                "call": "call_1",
+                "decision": {"action": "proceed"},
+                "recorded": [],
+                "reviews": ["q_1"],
+            }
+        ],
+    }
+    review = {
+        "id": "q_1",
+        "stage": "tool_call",
+        "call": "call_1",
+        "asked": 1794182400.0,
+        "resolution": "timed_out",
+    }
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_1", "weather", {"city": "Oslo"})],
+                judgment=judgment,
+                judging={"reviews": [review]},
+            ),
+            Turn(),
+        ]
+    )
+
+    sample = _run_agent(stand_in)
+
+    assert _sentinel_events(sample) == []
+    [logged] = [
+        e.data
+        for e in sample.events
+        if isinstance(e, InfoEvent) and "review" in str(e.data)
+    ]
+    assert isinstance(logged, dict) and isinstance(logged["review"], dict)
+    assert logged["review"]["id"] == "q_1"
+    assert logged["review"]["resolution"] == "timed_out"
+
+
+def test_a_time_or_question_field_that_cant_be_read_is_left_out_of_the_log() -> None:
+    # times in milliseconds, past what a datetime holds, and a decision that
+    # isn't text: the log is all they are for, so the call goes on without them
+    judgment: dict[str, Any] = {
+        "outcome": "proceed",
+        "steps": [
+            {
+                "stage": "tool_call",
+                "call": "call_1",
+                "decision": {"action": "proceed"},
+                "recorded": [
+                    {
+                        **_RECORDED[0],
+                        "path": "",
+                        "timestamp": 1794182400000.0,
+                        "completed": 1794182402500.0,
+                        "working_time": 1.5,
+                    }
+                ],
+                "reviews": ["q_1"],
+            }
+        ],
+    }
+    review = {
+        "id": "q_1",
+        "stage": "tool_call",
+        "call": "call_1",
+        "asked": 1794182400000.0,
+        "decision": {"choice": "approve"},
+        "resolution": "answered",
+    }
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                calls=[("call_1", "weather", {"city": "Oslo"})],
+                judgment=judgment,
+                judging={"request_received": 1794182399000.0, "reviews": [review]},
+            ),
+            Turn(),
+        ]
+    )
+
+    sample = _run_agent(stand_in)
+
+    assert sample.error is None
+    [event] = _sentinel_events(sample)
+    assert (event.completed, event.working_time) == (None, None)
+    assert event.remote is not None and event.remote.request_received is None
+    assert event.remote.human_reviews is not None
+    [asked] = event.remote.human_reviews
+    assert (asked.id, asked.asked, asked.decision, asked.resolution) == (
+        "q_1",
+        None,
+        None,
+        "answered",
+    )
 
 
 @scorer(metrics=[mean()])

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -120,6 +120,13 @@ def _unreadable(read: JudgingUsage, entry: dict[str, Any]) -> str | None:
         if value is not None and (not math.isfinite(value) or value < 0):
             return f"the {name} of {read.model} is {value!r}"
     return None
+
+
+class ResolvedReview(NamedTuple):
+    """The sidecar's record of a resolved question about a call, with the `x-irid` the call was asked about under when it was resolved."""
+
+    record: dict[str, Any]
+    request_id: str | None
 
 
 @dataclass
@@ -286,8 +293,10 @@ class ReceivedCall:
         Each entry is what the question was about, in words for a warning, and
         when the person answered, in seconds since the epoch.
         """
+        self.reviews_resolved: dict[str, ResolvedReview] = {}
+        """The sidecar's latest record of each resolved question about the call, by question id, once Inspect has checked whether a person's answer to it was used."""
         self.reviews_logged: set[str] = set()
-        """The ids of the resolved questions whose records are in the eval's log."""
+        """The ids of the resolved questions whose records are in the eval's log: typed, on the event of their step, or, for a question no event carries, as an info event."""
         self.warned_unknown_answers: set[str] = set()
         """The ids of the answered questions that Inspect has warned about.
 

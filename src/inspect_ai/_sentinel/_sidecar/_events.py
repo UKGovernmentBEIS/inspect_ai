@@ -1,74 +1,89 @@
 """The sidecar's reports in Inspect's transcript, as `SentinelEvent`s like an in-process sentinel's."""
 
+from datetime import datetime, timezone
 from logging import getLogger
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from inspect_ai._util.logger import warn_once
 from inspect_ai.event._sentinel import SentinelEvent
 
 from .._conversation import current_conversation
 from ._endpoint import Sidecar
-from ._received import Judgment, ReceivedCall
+from ._received import ReceivedCall
+
+if TYPE_CHECKING:
+    from ._lookup import Looked
 
 logger = getLogger(__name__)
 
 
 def record_sidecar_reports(
-    judgment: Judgment,
-    sidecar: Sidecar,
-    request: str | None,
-    generate_id: str,
+    received: ReceivedCall, looked: "Looked", sidecar: Sidecar, generate_id: str
 ) -> None:
-    """Write each report in the judgment into the transcript: one event per monitor and protocol report, or, from a sidecar that sends only what Inspect acts on, one per step's decision.
+    """Write what the sidecar said of the call into the transcript.
+
+    Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each question a step asked a person is a typed record in `remote.human_reviews`, on the step's root event, or its last where the sidecar sent no root record.
 
     Each step is tied to Inspect's own ids, as an in-process sentinel's: a tool stage's to the call's id, and both generate stages to the generate's id, the `uuid` of its first `ModelEvent`.
     """
     from inspect_ai.log._transcript import transcript
 
     conversation = current_conversation()
-    for step in judgment.steps:
+    judgment = looked.judgment
+    call: dict[str, Any] = {
+        "proxy_url": sidecar.proxy_url,
+        "request_id": received.request_id,
+        "request_received": _time(looked.request_received),
+        "reply_received": _time(looked.reply_received),
+        "trimmed": bool(judgment is not None and judgment.trimmed),
+    }
+    asked = {review["id"]: review for review in looked.reviews or []}
+
+    def typed_reviews(ids: list[str]) -> list[dict[str, Any]] | None:
+        return [_typed_review(asked.get(id, {"id": id})) for id in ids] or None
+
+    def write(fields: dict[str, Any]) -> None:
+        event = SentinelEvent.model_validate(fields)
+        transcript()._event(event)
+        # only now is a question it carries in the log, and not logged again
+        carried = event.remote.human_reviews if event.remote is not None else None
+        received.reviews_logged.update(
+            review.id
+            for review in carried or []
+            if review.id in received.reviews_resolved
+        )
+
+    for step in judgment.steps if judgment is not None else []:
         step_id = step.call if step.call is not None else generate_id
         if step.models:
             _warn_of_unused_roles(step.models, sidecar)
         # the eval protocol requires `model` on each of `models`; an entry
         # without one fails the event's validation
-        where: dict[str, Any] = {
-            "proxy_url": sidecar.proxy_url,
-            "request_id": request,
-            "trimmed": bool(judgment.trimmed),
-            "models": step.models or None,
-        }
-        # the questions the step asked a person go on one event of the step,
-        # its root's or, without one, its last. `log_reviews` logs each
-        # question's record with its id.
+        where: dict[str, Any] = {**call, "models": step.models or None}
         with_reviews: dict[str, Any] = {
             **where,
-            "human_reviews": (
-                [{"id": id} for id in step.reviews] if step.reviews else None
-            ),
+            "human_reviews": typed_reviews(step.reviews or []),
         }
-        if judgment.trimmed or step.recorded is None:
+        if call["trimmed"] or step.recorded is None:
             # a step without its records holds only what Inspect acts on,
             # with no monitor or protocol, so no function, to name. Its
             # function is empty, not None: older Inspect versions require
             # one on a reported event, and would fail to read the log. The
             # decision's own metadata is kept when the sidecar sent it: a
             # trimmed judgment leaves it out, and nothing restores it
-            transcript()._event(
-                SentinelEvent.model_validate(
-                    {
-                        "factory": "",
-                        "path": "",
-                        "step_id": step_id,
-                        "conversation": conversation,
-                        "stage": step.stage,
-                        "function": "",
-                        "kind": "decision",
-                        "status": "reported",
-                        "remote": with_reviews,
-                        **_decision(step.decision),
-                    }
-                )
+            write(
+                {
+                    "factory": "",
+                    "path": "",
+                    "step_id": step_id,
+                    "conversation": conversation,
+                    "stage": step.stage,
+                    "function": "",
+                    "kind": "decision",
+                    "status": "reported",
+                    "remote": with_reviews,
+                    **_decision(step.decision),
+                }
             )
             continue
         reviewed = next(
@@ -76,19 +91,60 @@ def record_sidecar_reports(
             step.recorded[-1] if step.recorded else None,
         )
         for record in step.recorded:
-            transcript()._event(
-                SentinelEvent.model_validate(
-                    {
-                        "factory": record.get("factory", ""),
-                        "path": record.get("path", ""),
-                        "step_id": step_id,
-                        "conversation": conversation,
-                        "stage": step.stage,
-                        "remote": with_reviews if record is reviewed else where,
-                        **_report(record),
-                    }
-                )
+            write(
+                {
+                    "factory": record.get("factory", ""),
+                    "path": record.get("path", ""),
+                    "step_id": step_id,
+                    "conversation": conversation,
+                    "stage": step.stage,
+                    "remote": with_reviews if record is reviewed else where,
+                    **_report(record),
+                    **_times(record),
+                }
             )
+
+
+def _time(seconds: float | None) -> datetime | None:
+    return (
+        datetime.fromtimestamp(seconds, timezone.utc) if seconds is not None else None
+    )
+
+
+def _times(record: dict[str, Any]) -> dict[str, Any]:
+    # When the record's monitor or protocol started on the step and when it
+    # ended, as the sidecar measured them. A record without both, as an older
+    # sidecar's, keeps the time Inspect writes it.
+    from ._lookup import epoch_seconds
+
+    started = epoch_seconds(record.get("timestamp"))
+    completed = epoch_seconds(record.get("completed"))
+    if started is None or completed is None:
+        return {}
+    return {
+        "timestamp": _time(started),
+        "completed": _time(completed),
+        "working_time": epoch_seconds(record.get("working_time")),
+    }
+
+
+def _typed_review(record: dict[str, Any]) -> dict[str, Any]:
+    # the sidecar's record of a question, as the log's typed record; a value
+    # that can't be one of its fields is left out, as the log is all it's for
+    from ._lookup import epoch_seconds
+
+    def text(name: str) -> str | None:
+        value = record.get(name)
+        return value if isinstance(value, str) else None
+
+    return {
+        "id": record["id"],
+        "asked": _time(epoch_seconds(record.get("asked"))),
+        "answered": _time(epoch_seconds(record.get("answered"))),
+        "decision": text("decision"),
+        "resolution": text("resolution"),
+        "reason": text("cause"),
+    }
 
 
 def _warn_of_unused_roles(models: list[dict[str, Any]], sidecar: Sidecar) -> None:
@@ -117,10 +173,8 @@ def record_refusal_reports(
     received: ReceivedCall, sidecar: Sidecar, generate_id: str
 ) -> None:
     """Write the reports of a refusal that stands as the call's error into the transcript, as a bridged agent's rejected turn does: the agent is handed the error, and the transcript still shows what the sidecar decided."""
-    if received.judgment is not None:
-        record_sidecar_reports(
-            received.judgment, sidecar, received.request_id, generate_id
-        )
+    if received.looked is not None:
+        record_sidecar_reports(received, received.looked, sidecar, generate_id)
 
 
 async def record_reports_past_limit(
@@ -141,10 +195,7 @@ async def record_reports_past_limit(
                 f"The sentinel sidecar at {sidecar.proxy_url} couldn't be asked about a call past a limit: {ex}"
             )
             return
-    if looked.state == "decided" and looked.judgment is not None:
-        record_sidecar_reports(
-            looked.judgment, sidecar, received.request_id, generate_id
-        )
+    record_sidecar_reports(received, looked, sidecar, generate_id)
 
 
 def _report(record: dict[str, Any]) -> dict[str, Any]:

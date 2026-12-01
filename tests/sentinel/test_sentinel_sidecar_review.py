@@ -1372,11 +1372,13 @@ def test_a_person_is_shown_a_whole_turn_and_an_approved_turn_runs(
     # Inspect fetched the judged reply, and the turn's calls ran
     assert len(stand_in.judged_reply_requests) == 1
     assert _LOOKED_UP == ["Oslo", "Bergen"]
-    # the question's record is in the log, and names no call
-    [logged] = _reviews_logged(sample)
-    review = logged["review"]
-    assert (review["stage"], review["decision"]) == ("model_output", "approve")
-    assert "call" not in review
+    # the question's record is on the step's event, at the generate stage
+    [step] = [e for e in sample.events if isinstance(e, SentinelEvent)]
+    assert step.stage == "model_output"
+    assert step.remote is not None and step.remote.human_reviews is not None
+    [review] = step.remote.human_reviews
+    assert (review.decision, review.resolution) == ("approve", "answered")
+    assert _reviews_logged(sample) == []
 
 
 def _turn_shown(
@@ -2470,22 +2472,26 @@ def test_a_persons_review_is_kept_in_the_evals_log(
 
     sample = _sample(_run(stand_in))
 
-    # the log has the question's record once, with the call's id and the
-    # number of the try that asked
-    [logged] = _reviews_logged(sample)
-    first = stand_in.model_calls[0]
-    assert logged["request"] == first.headers["x-irid"]
-    review = logged["review"]
-    assert (review["try_number"], review["stage"], review["call"]) == (
-        1,
-        "tool_call",
-        "call_1",
-    )
-    assert (review["decision"], review["resolution"]) == ("approve", "answered")
-    # the step that asked names the question's id, which links the two
+    # the log has the question's typed record once, on the event of the step
+    # that asked, with the call's id
     [step] = [e for e in sample.events if isinstance(e, SentinelEvent)]
+    first = stand_in.model_calls[0]
+    assert (step.stage, step.step_id) == ("tool_call", "call_1")
     assert step.remote is not None and step.remote.human_reviews is not None
-    assert [r.id for r in step.remote.human_reviews] == [review["id"]]
+    assert step.remote.request_id == first.headers["x-irid"]
+    [review] = step.remote.human_reviews
+    # it is the question the person answered
+    [asked] = stand_in.paused[first.headers["x-irid"]].reviews
+    assert review.id == asked["id"]
+    assert (review.decision, review.resolution, review.reason) == (
+        "approve",
+        "answered",
+        None,
+    )
+    assert review.asked is not None and review.answered is not None
+    assert review.asked <= review.answered
+    # and not again as an info event
+    assert _reviews_logged(sample) == []
     # the person's answer was used, so no warning says otherwise
     assert not [w for w in _warned(sample) if "wasn't used" in w]
 

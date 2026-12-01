@@ -2,6 +2,7 @@
 
 import math
 import time
+from datetime import datetime, timezone
 from typing import Any, Literal, NamedTuple
 
 import anyio
@@ -123,6 +124,12 @@ class Looked(NamedTuple):
     """What the provider billed for the models the sidecar's sentinel called while judging every attempt at the call."""
     restarts_found: int = 0
     """The sidecar's `restarts_found` when the lookup that gave the judging time and usage began, as in `Answer`."""
+    request_received: float | None = None
+    """When the proxy handed the sidecar the call's request, in seconds since the epoch, where the sidecar says."""
+    reply_received: float | None = None
+    """When the proxy handed the sidecar the call's reply, in seconds since the epoch, where the sidecar says and a reply came."""
+    reviews: list[dict[str, Any]] | None = None
+    """The sidecar's record of each question a sentinel asked a person about the call."""
 
 
 async def request_result(received: ReceivedCall, replied: bool) -> Looked:
@@ -433,11 +440,9 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                     f"the sidecar's records are {records}",
                     records=str(records),
                 )
-            # Log how each question about the call was resolved, and warn if
-            # an answer that a person gave here was not used.
-            from ._review import log_reviews
+            from ._review import check_reviews
 
-            log_reviews(received, result)
+            check_reviews(received, result)
             _record_totals_so_far(received, answer)
             state = result.get("state")
             if state == "decided":
@@ -622,7 +627,9 @@ def _judging(looked: Looked, answer: Answer) -> Looked:
     # What the sidecar's judging took, on any answer about records it holds:
     # a call it didn't finish judging was still waited on and billed. A time
     # longer than the call is kept as sent: it is capped at the call's length
-    # where it is counted, as the two processes' clocks can differ.
+    # where it is counted, as the two processes' clocks can differ. With it,
+    # what the answer says of the call for the eval's log, which Inspect
+    # doesn't act on.
     result = answer.result
     judging_time = result.get("judging_time")
     if judging_time is not None and (
@@ -636,7 +643,39 @@ def _judging(looked: Looked, answer: Answer) -> Looked:
         judging_time=float(judging_time) if judging_time is not None else None,
         judging_usage=parse_judging_usage(result.get("judging_usage")) or None,
         restarts_found=answer.restarts_found,
+        request_received=epoch_seconds(result.get("request_received")),
+        reply_received=epoch_seconds(result.get("reply_received")),
+        reviews=_parse_reviews(result.get("reviews")),
     )
+
+
+_LATEST_TIME = datetime(9999, 12, 31, tzinfo=timezone.utc).timestamp()
+"""The latest time a `datetime` holds, in seconds since the epoch."""
+
+
+def epoch_seconds(value: object) -> float | None:
+    """A time the sidecar sent, in seconds since the epoch, or a duration in seconds, or None for one it left out or that can't be one.
+
+    The times go into the eval's log and nothing acts on them, so one that can't be read, as one in milliseconds past what a `datetime` holds, is left out, and the call goes on.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or not 0 <= value <= _LATEST_TIME
+    ):
+        return None
+    return float(value)
+
+
+def _parse_reviews(reviews: object) -> list[dict[str, Any]] | None:
+    if not isinstance(reviews, list):
+        return None
+    return [
+        review
+        for review in reviews
+        if isinstance(review, dict) and isinstance(review.get("id"), str)
+    ]
 
 
 def unjudged_reply(looked: Looked, mode: SentinelProxy, request_id: str | None) -> None:

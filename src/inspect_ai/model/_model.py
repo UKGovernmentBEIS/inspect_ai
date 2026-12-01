@@ -1280,7 +1280,12 @@ class Model:
 
             # before an in-process sentinel, which judges the reply after the
             # proxy did
-            if judgment is not None and through_sidecar is not None:
+            if (
+                judgment is not None
+                and through_sidecar is not None
+                and receiving is not None
+                and receiving.looked is not None
+            ):
                 from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
 
                 output = act_on_judgment(judgment, output, _bridged())
@@ -1294,13 +1299,16 @@ class Model:
                     event.output = _snapshot_output(output)
                     transcript()._event_updated(event)
                 record_sidecar_reports(
-                    judgment,
-                    through_sidecar.sidecar,
-                    receiving.request_id if receiving is not None else None,
-                    generate_id,
+                    receiving, receiving.looked, through_sidecar.sidecar, generate_id
                 )
                 end_if_terminated(judgment, output, _bridged())
         finally:
+            if receiving is not None:
+                from inspect_ai._sentinel._sidecar._review import (
+                    log_unplaced_reviews,
+                )
+
+                log_unplaced_reviews(receiving)
             if attempts is not None:
                 judged_for = count_judging_as_waiting(
                     receiving,
