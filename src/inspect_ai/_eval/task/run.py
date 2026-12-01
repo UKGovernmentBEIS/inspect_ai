@@ -3331,30 +3331,18 @@ async def _task_run_sample_attempt(
                         sample_summary,
                     )
 
-                # a failed setup the attempt will score (`score_on_error`, no
-                # retries left) is raised where solver errors are recorded,
-                # so it reaches scoring, without a sandbox
-                score_setup_error = (
-                    sandbox_setup_error is not None
-                    and score_on_error
-                    and attempt.retries_remaining == 0
-                )
-                if sandbox_setup_error is not None and not score_setup_error:
-                    raise _sandbox_setup_failed(
-                        sandbox_setup_error
-                    ) from sandbox_setup_error
-
+                # a sample whose sandbox setup failed starts without a sandbox
+                # and raises the failure in place of its solvers, so it is
+                # retried, counted and scored like a solver error
                 async with (
-                    contextlib.nullcontext() if score_setup_error else sandboxenv_cm
+                    contextlib.nullcontext()
+                    if sandbox_setup_error is not None
+                    else sandboxenv_cm
                 ):
                     try:
                         # update active sample wth sandboxes now that we are initialised
                         # (ensure that we still exit init context in presence of sandbox error)
                         try:
-                            if sandbox_setup_error is not None:
-                                raise _sandbox_setup_failed(
-                                    sandbox_setup_error
-                                ) from sandbox_setup_error
                             # publish the environments (the interim-scoring
                             # pass binds them into its scoring context —
                             # design/ctl/interim-scoring.md) and derive the
@@ -3453,6 +3441,11 @@ async def _task_run_sample_attempt(
 
                                     # start background sample event emitter
                                     start_sample_event_emitter()
+
+                                    if sandbox_setup_error is not None:
+                                        raise _sandbox_setup_failed(
+                                            sandbox_setup_error
+                                        ) from sandbox_setup_error
 
                                     # set progress for plan then run it
                                     async with span("solvers"):
@@ -3798,7 +3791,7 @@ async def _task_run_sample_attempt(
 
                             # run task cleanup if required (inside sandbox context)
                             # no solver ran for a failed setup
-                            if cleanup is not None and not score_setup_error:
+                            if cleanup is not None and sandbox_setup_error is None:
                                 with anyio.CancelScope(shield=True):
                                     try:
                                         await cleanup(state)
