@@ -34,7 +34,12 @@ from .prereqs import (
     validate_docker_compose,
 )
 from .service import ComposeService, services_healthcheck_time
-from .util import TRACE_DOCKER, ComposeProject, is_inspect_project
+from .util import (
+    TRACE_DOCKER,
+    ComposeProject,
+    check_project_prefix,
+    is_inspect_project,
+)
 
 logger = getLogger(__name__)
 
@@ -365,6 +370,7 @@ async def compose_services(project: ComposeProject) -> dict[str, ComposeService]
         raise RuntimeError(f"Error reading docker config: {result.stderr}")
     config = yaml.safe_load(result.stdout)
     await validate_compose_mounts(config, project.name)
+    check_project_prefix(config, project.name)
     return cast(dict[str, ComposeService], config["services"])
 
 

@@ -309,6 +309,8 @@ async def cli_cleanup(project_name: str | None) -> None:
     # filter by project name
     if project_name:
         projects = list(filter(lambda p: p.Name == project_name, projects))
+        if not projects:
+            print(f"No Inspect Docker project named '{project_name}' was found.")
 
     # if the config files are missing then blank them out so we get auto-compose
     for project in projects:

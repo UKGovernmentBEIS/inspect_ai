@@ -20,6 +20,7 @@ from inspect_ai.util import (
     ExecResult,
 )
 from inspect_ai.util._sandbox.docker import compose as compose_module
+from inspect_ai.util._sandbox.docker import config as config_module
 from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker import mounts as mounts_module
 from inspect_ai.util._sandbox.docker import prereqs as prereqs_module
@@ -37,6 +38,7 @@ from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.mounts import validate_compose_mounts
 from inspect_ai.util._sandbox.docker.util import (
     ComposeProject,
+    check_project_prefix,
     compose_project_prefix,
     is_inspect_project,
     task_project_name,
@@ -128,8 +130,16 @@ def test_project_prefix_accepts_compose_yaml_tags(tmp_path: Path) -> None:
         + services
         + "    ports: !override ['8080:80']\n"
     )
+    tagged = tmp_path / "tagged.yaml"
+    tagged.write_text(
+        "x-inspect_docker_sandbox:\n  project_prefix: !override ws\n" + services
+    )
+    reset = tmp_path / "reset.yaml"
+    reset.write_text("x-inspect_docker_sandbox: !reset {}\n" + services)
     assert compose_project_prefix(plain.as_posix()) is None
     assert compose_project_prefix(prefixed.as_posix()) == "ws"
+    assert compose_project_prefix(tagged.as_posix()) == "ws"
+    assert compose_project_prefix(reset.as_posix()) is None
 
 
 def test_project_prefix_leaves_unreadable_compose_files_to_compose(
@@ -143,6 +153,69 @@ def test_project_prefix_leaves_unreadable_compose_files_to_compose(
     assert compose_project_prefix(malformed.as_posix()) is None
     assert compose_project_prefix(binary.as_posix()) is None
     assert compose_project_prefix(tmp_path.as_posix()) is None
+    # PyYAML raises ValueError, not YAMLError, for an impossible date
+    bad_date = tmp_path / "bad_date.yaml"
+    bad_date.write_text(
+        "services:\n  default:\n    image: busybox\n"
+        "    environment:\n      RELEASE: 2025-02-30\n"
+    )
+    assert compose_project_prefix(bad_date.as_posix()) is None
+
+
+def test_project_prefix_without_value_is_rejected(tmp_path: Path) -> None:
+    compose_file = tmp_path / "compose.yaml"
+    compose_file.write_text(
+        "x-inspect_docker_sandbox:\n  project_prefix:\n"
+        "services:\n  default:\n    image: busybox\n"
+    )
+    with pytest.raises(PrerequisiteError, match="project_prefix None"):
+        compose_project_prefix(compose_file.as_posix())
+
+
+def test_resolved_project_prefix_must_match_project_name(tmp_path: Path) -> None:
+    """A prefix only Compose reads (here, a multi-document file) fails the run."""
+    multi = tmp_path / "compose.yaml"
+    multi.write_text(
+        "x-inspect_docker_sandbox:\n  project_prefix: ws\n"
+        "services:\n  default:\n    image: busybox\n"
+        "---\nservices:\n  default:\n    environment:\n      A: b\n"
+    )
+    assert compose_project_prefix(multi.as_posix()) is None
+    resolved = _prefixed_compose("ws")
+    with pytest.raises(PrerequisiteError, match="does not match"):
+        check_project_prefix(resolved, task_project_name("my_secret_task"))
+    with pytest.raises(PrerequisiteError, match="does not match"):
+        check_project_prefix(resolved, task_project_name("task", "other"))
+    with pytest.raises(PrerequisiteError, match="project_prefix None"):
+        check_project_prefix(_prefixed_compose(None), task_project_name("task"))
+    check_project_prefix(resolved, task_project_name("task", "ws"))
+    # without a resolved prefix any name is accepted, as before
+    check_project_prefix({"services": {}}, task_project_name("task"))
+    check_project_prefix({"services": {}}, task_project_name("task", "ws"))
+
+
+async def test_compose_services_checks_resolved_project_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def compose_config(*args: Any, **kwargs: Any) -> ExecResult[str]:
+        assert args[0] == ["config"]
+        return ExecResult(
+            success=True,
+            returncode=0,
+            stdout=yaml.safe_dump(_prefixed_compose("ws")),
+            stderr="",
+        )
+
+    monkeypatch.setattr(compose_module, "compose_command", compose_config)
+    unprefixed = ComposeProject(
+        task_project_name("task"), None, sample_id=None, epoch=None, env=None
+    )
+    with pytest.raises(PrerequisiteError, match="does not match"):
+        await compose_services(unprefixed)
+    prefixed = ComposeProject(
+        task_project_name("task", "ws"), None, sample_id=None, epoch=None, env=None
+    )
+    assert "default" in await compose_services(prefixed)
 
 
 @pytest.mark.parametrize("prefix", ["a", "ws", "web_2-x", "0", "a" * 20])
@@ -164,6 +237,8 @@ def test_project_prefix_accepts_compose_project_names(prefix: str) -> None:
         "w s",
         "a" * 21,
         "${PREFIX}",
+        "ws\u0662",
+        None,
         1,
         True,
     ],
@@ -175,11 +250,11 @@ def test_project_prefix_rejects_invalid_names(prefix: Any) -> None:
 
 
 def test_project_prefix_requires_settings_mapping() -> None:
-    config = ComposeConfig.model_validate(
-        {"x-inspect_docker_sandbox": "ws", "services": {}}
-    )
+    config = {"x-inspect_docker_sandbox": "ws", "services": {}}
+    # left to the check of the configuration Compose resolves
+    assert compose_project_prefix(ComposeConfig.model_validate(config)) is None
     with pytest.raises(PrerequisiteError, match="Put its options underneath"):
-        compose_project_prefix(config)
+        check_project_prefix(config, task_project_name("task"))
 
 
 def test_prefixed_project_recognized_from_its_compose_file(tmp_path: Path) -> None:
@@ -203,6 +278,28 @@ def test_prefixed_project_recognized_from_its_compose_file(tmp_path: Path) -> No
     assert not is_inspect_project("ws-web", declared.as_posix())
     assert not is_inspect_project(f"{name}-x", declared.as_posix())
     assert not is_inspect_project(f"x{name}", declared.as_posix())
+    # the random id only uses the generator's alphabet
+    assert not is_inspect_project("ws-integrationserver", declared.as_posix())
+
+
+def test_prefixed_project_recognized_from_its_generated_compose_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inspect's generated file is recognized by path, even once it is removed."""
+    monkeypatch.setattr(config_module, "inspect_data_dir", lambda _: tmp_path)
+    name = task_project_name("task", "ws")
+    generated = (auto_compose_dir() / f"{name}.yaml").as_posix()
+    assert not os.path.exists(generated)
+    assert is_inspect_project(name, generated)
+    other = (auto_compose_dir() / f"{task_project_name('task', 'ws')}.yaml").as_posix()
+    assert not is_inspect_project(name, other)
+
+
+def test_prefixed_project_recognized_from_path_with_comma(tmp_path: Path) -> None:
+    compose_file = tmp_path / "a,b" / "compose.yaml"
+    compose_file.parent.mkdir()
+    compose_file.write_text(yaml.safe_dump(_prefixed_compose("ws")))
+    assert is_inspect_project(task_project_name("task", "ws"), compose_file.as_posix())
 
 
 @skip_if_no_docker

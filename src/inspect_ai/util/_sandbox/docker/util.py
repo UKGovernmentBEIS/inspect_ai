@@ -14,6 +14,7 @@ from ..compose import ComposeConfig, is_dockerfile
 from ..environment import SandboxEnvironmentConfigType
 from .config import (
     COMPOSE_DOCKERFILE_YAML,
+    auto_compose_dir,
     auto_compose_file,
     docker_sandbox_settings,
     ensure_auto_compose_file,
@@ -136,7 +137,8 @@ def task_project_name(task: str, prefix: str | None = None) -> str:
 PROJECT_PREFIX_MAX_LENGTH = 20
 # Compose project name characters. Ending with a letter or digit is stricter
 # than Compose, for the same reason task_project_name strips trailing "_".
-_PROJECT_PREFIX_PATTERN = r"[a-z\d](?:[a-z\d_-]*[a-z\d])?"
+_PROJECT_PREFIX_PATTERN = r"[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?"
+_PROJECT_PREFIX_KEY = "project_prefix"
 
 
 def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str | None:
@@ -145,8 +147,9 @@ def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str |
     The prefix is read from the Compose file as written (or from a
     ``ComposeConfig``'s extensions), before Compose interpolation, so it must
     be a literal. A Dockerfile, or a config with no Compose file, has no prefix.
-    Neither has a Compose file that cannot be read or parsed as YAML: Compose
-    reports that error itself when it loads the file.
+    A file this cannot read is treated as having no prefix: ``compose_services``
+    then checks the project name against the configuration Compose resolves
+    (``check_project_prefix``), before any container starts.
 
     Raises:
         PrerequisiteError: The prefix is not a valid Compose project name part.
@@ -160,11 +163,40 @@ def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str |
             return None
         data = _read_compose_yaml(config)
 
-    if not isinstance(data, dict):
+    settings = data.get("x-inspect_docker_sandbox") if isinstance(data, dict) else None
+    if not isinstance(settings, dict) or _PROJECT_PREFIX_KEY not in settings:
         return None
-    prefix = docker_sandbox_settings(data).get("project_prefix")
-    if prefix is None:
-        return None
+    return _validate_project_prefix(settings[_PROJECT_PREFIX_KEY])
+
+
+def check_project_prefix(config: dict[str, Any], project_name: str) -> None:
+    """Check a project's name against the prefix Compose resolved for it.
+
+    ``compose_project_prefix`` names the project from the file as PyYAML reads
+    it, which can differ from Compose's reading (for example, a file with
+    several YAML documents). A declared prefix must be applied, so a mismatch
+    fails before any container starts. A config without a prefix is not
+    checked: a name with a prefix Compose does not see exposes nothing.
+
+    Raises:
+        PrerequisiteError: The prefix is invalid or does not match the name.
+    """
+    settings = docker_sandbox_settings(config)
+    if _PROJECT_PREFIX_KEY not in settings:
+        return
+    prefix = _validate_project_prefix(settings[_PROJECT_PREFIX_KEY])
+    if _is_prefixed_name(project_name, prefix):
+        return
+    raise PrerequisiteError(
+        f"Docker project '{project_name}' does not match "
+        "x-inspect_docker_sandbox.project_prefix as Docker Compose resolves it "
+        f"({prefix!r}). Inspect reads the prefix from "
+        "the Compose file before Compose loads it: put project_prefix in a "
+        "single-document Compose file, as a literal without YAML tags."
+    )
+
+
+def _validate_project_prefix(prefix: Any) -> str:
     if (
         not isinstance(prefix, str)
         or len(prefix) > PROJECT_PREFIX_MAX_LENGTH
@@ -181,44 +213,61 @@ def compose_project_prefix(config: SandboxEnvironmentConfigType | None) -> str |
 
 
 class _ComposeYamlLoader(yaml.SafeLoader):
-    """Safe loader that accepts Compose's custom tags (``!reset``, ``!override``)."""
+    """Safe loader that reads Compose's tags (``!reset``, ``!override``) as untagged."""
 
 
-_ComposeYamlLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+def _construct_untagged(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node)
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    return None
+
+
+_ComposeYamlLoader.add_multi_constructor("!", _construct_untagged)
 
 
 def _read_compose_yaml(file: str) -> Any:
+    # any failure means "no prefix"; check_project_prefix catches a prefix
+    # that Compose reads from the file
     try:
         with open(file, "r", encoding="utf-8") as f:
             return yaml.load(f, Loader=_ComposeYamlLoader)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+    except Exception:
         return None
 
 
 inspect_project_pattern = r"^inspect-[a-z\d\-_]*-i[a-z\d]{6,}$"
-_prefixed_project_suffix = r"-i[a-z\d]{16}"
+_prefixed_project_suffix = rf"-i[{_PROJECT_ID_ALPHABET}]{{16}}"
+
+
+def _is_prefixed_name(name: str, prefix: str) -> bool:
+    return re.fullmatch(re.escape(prefix) + _prefixed_project_suffix, name) is not None
 
 
 def is_inspect_project(name: str, config_files: str | None = None) -> bool:
     """Whether a Compose project was created by Inspect.
 
-    A project named with a ``project_prefix`` is recognized only from its own
-    Compose file (``config_files``, comma separated as ``docker compose ls``
-    reports them), which must declare the prefix the name starts with. Without
-    a readable Compose file (or for a path containing a comma) such a project
-    is not recognized.
+    A project named with a ``project_prefix`` is recognized from the Compose
+    files ``docker compose ls`` reports for it (``config_files``, comma
+    separated): either Inspect's generated file for the project, which need not
+    still exist, or a readable file that declares the prefix the name starts
+    with.
     """
     if re.match(inspect_project_pattern, name) is not None:
         return True
     if not config_files or re.search(_prefixed_project_suffix + r"\Z", name) is None:
         return False
-    for file in config_files.split(","):
+    generated = auto_compose_dir() / f"{name}.yaml"
+    for file in dict.fromkeys([config_files, *config_files.split(",")]):
+        if Path(file) == generated:
+            return True
         try:
             prefix = compose_project_prefix(file)
-        except Exception:
+        except PrerequisiteError:
             continue
-        if prefix is not None and re.fullmatch(
-            re.escape(prefix) + _prefixed_project_suffix, name
-        ):
+        if prefix is not None and _is_prefixed_name(name, prefix):
             return True
     return False

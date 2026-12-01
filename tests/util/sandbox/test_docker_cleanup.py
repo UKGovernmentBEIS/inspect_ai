@@ -875,6 +875,9 @@ async def test_project_prefix_names_projects_and_cli_cleanup_finds_them(
     assert re.fullmatch(r"ws-i[0-9a-z]{16}", project_name)
     if kind == "compose_config":
         config_file = (auto_compose_dir() / f"{project_name}.yaml").as_posix()
+        # Inspect removes its generated file after a failed `down`; the
+        # project must stay recoverable
+        os.unlink(config_file)
     else:
         config_file = str(config)
 
@@ -908,6 +911,27 @@ async def test_project_prefix_names_projects_and_cli_cleanup_finds_them(
     await DockerSandboxEnvironment.cli_cleanup(None)
 
     assert downed == [project_name]
+
+
+async def test_cli_cleanup_reports_a_project_it_cannot_find(
+    fake_docker: FakeDocker,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    console = Console(width=80, force_terminal=False)
+    monkeypatch.setattr(cleanup_module, "print", console.print)
+
+    async def fake_compose_ls() -> list[Project]:
+        return []
+
+    monkeypatch.setattr(cleanup_module, "compose_ls", fake_compose_ls)
+
+    await DockerSandboxEnvironment.cli_cleanup("ws-i0123456789abcdef")
+
+    assert (
+        "No Inspect Docker project named 'ws-i0123456789abcdef' was found."
+        in capsys.readouterr().out
+    )
 
 
 # -- eval level -----------------------------------------------------------------
