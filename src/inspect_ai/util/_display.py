@@ -42,20 +42,7 @@ def init_display_type(display: str | None = None) -> DisplayType:
     )
     display_name = display
 
-    # if trio is configured as the backend then throttle down to "rich"
-    # (as textual uses asyncio directly so is not compatible with trio)
-    if configured_async_backend() == "trio" and display == "full":
-        display = "rich"
-
-    requested = display
-
-    # if we are on a background thread then throttle down to "plain"
-    # ("full" requires textual which cannot run in a background thread
-    # b/c it calls the Python signal function; "rich" assumes exclusive
-    # display access which may not be the case for threads)
-    if display in ["full", "rich"] and not is_main_thread():
-        display = "plain"
-
+    # an unknown type falls back to "full" before the restrictions below
     new_display_type: DisplayType
     match display:
         case "full" | "conversation" | "rich" | "plain" | "log" | "none":
@@ -65,6 +52,20 @@ def init_display_type(display: str | None = None) -> DisplayType:
                 f"Unknown display type '{display}' (setting display to 'full')"
             )
             new_display_type = "full"
+
+    # if trio is configured as the backend then throttle down to "rich"
+    # (as textual uses asyncio directly so is not compatible with trio)
+    if configured_async_backend() == "trio" and new_display_type == "full":
+        new_display_type = "rich"
+
+    requested = new_display_type
+
+    # if we are on a background thread then throttle down to "plain"
+    # ("full" requires textual which cannot run in a background thread
+    # b/c it calls the Python signal function; "rich" assumes exclusive
+    # display access which may not be the case for threads)
+    if new_display_type in ["full", "rich"] and not is_main_thread():
+        new_display_type = "plain"
 
     if _display_type is not None and new_display_type != _display_type:
         from inspect_ai._display.core.active import (

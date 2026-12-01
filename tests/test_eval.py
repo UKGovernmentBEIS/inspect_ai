@@ -1209,6 +1209,34 @@ def test_eval_with_nothing_configured_uses_full_display(
     assert log.eval.config.max_samples is None
 
 
+@pytest.mark.parametrize("restriction", ["worker_thread", "backend_trio"])
+def test_unknown_configured_display_falls_back_within_restrictions(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    restriction: str,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # the unknown type falls back to "full", which a worker thread runs as
+    # "plain" and the trio backend as "rich"
+    monkeypatch.setenv("INSPECT_DISPLAY", "unknown")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+
+    def run() -> None:
+        eval(task, model="mockllm/model", log_dir=str(tmp_path))
+
+    if restriction == "worker_thread":
+        with ThreadPoolExecutor() as executor:
+            executor.submit(run).result()
+        assert types == ["plain"]
+    else:
+        monkeypatch.setenv("INSPECT_ASYNC_BACKEND", "trio")
+        run()
+        assert types == ["rich"]
+
+
 def test_eval_reads_configured_display_on_each_call(
     fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
