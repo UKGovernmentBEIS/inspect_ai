@@ -2379,8 +2379,11 @@ class _Driver:
         ):
             return
         reviews = self._record(call.conversation).reviews
+        # where live logged the event, inside its tool span: rescoring rebuilds
+        # the events with each `ToolEvent` after its span's end, which the
+        # attempt must not follow, as the completion can be placed there
         self._at(
-            call.index,
+            min(call.index, point),
             2,
             partial(reviews.attempt, execution_id, event.id, event.call_message_id),
         )

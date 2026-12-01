@@ -10298,6 +10298,26 @@ def test_a_rescored_log_replays_its_tool_stages(
     assert stages(after, versioned=False) == stages(log, versioned=False)
 
 
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_a_rescored_log_keeps_a_turn_approvals_record(
+    monkeypatch: pytest.MonkeyPatch,
+    action: Literal["append", "overwrite"],
+    inputs: str,
+) -> None:
+    """Rescoring moves each `ToolEvent` after its tool span's end, where replay completes an execution with no result check or reviewer; the execution's attempt, which takes the turn approval, still comes first, so the record survives."""
+    Panel("approve", "fine").install(monkeypatch)
+    log, _, replay = p_run(
+        p_tool_loop(),
+        outputs(p_turn(p_add("c", 1, 1)), done()),
+        [h_ask("model_output", ["approve"])],
+        results=False,
+    )
+    assert len(reviewed(p_last_input(replay))) == 1
+    after = replay_sample(rescored(log, action), True, inputs)
+    assert len(reviewed(p_last_input(after))) == 1
+
+
 @pytest.mark.parametrize("action", [None, "append", "overwrite"])
 @pytest.mark.parametrize("inputs", ["expanded", "pooled"])
 @pytest.mark.parametrize("versioned", [True, False])
