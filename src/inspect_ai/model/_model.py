@@ -1731,6 +1731,10 @@ class Model:
             minted, first_uuid[0] = first_uuid[0], None
             return minted
 
+        # the last response received (served or from the cache), whose model
+        # fallback is recorded once below, also when the check after it raises
+        received: list[ModelOutput] = []
+
         @retry(
             **model_retry_config(
                 self.api.model_name,
@@ -1837,6 +1841,7 @@ class Model:
                     from inspect_ai.util._concurrency import _request_was_cache_hit
 
                     _request_was_cache_hit.set(True)
+                    received[:] = [existing]
                     # a hit records no usage, but it is a generation: it
                     # counts a turn and raises a limit already exceeded
                     record_and_check_model_usage(self, None, turn=True)
@@ -2154,6 +2159,7 @@ class Model:
 
             # complete the transcript event
             complete(output, call)
+            received[:] = [output]
 
             # record usage and the turn, then check, before the usage hooks,
             # telemetry and the cache see the output
@@ -2183,12 +2189,11 @@ class Model:
                 # the last attempt, successful or failed without a retry
                 if commit:
                     attempts.commit()
-
-        # record any model fallback against the active sample (here in the
-        # outer frame rather than alongside usage recording so that cache
-        # hits also count -- a cached response originally served by a
-        # fallback is still a fallback-served response)
-        record_sample_model_fallback(model_output)
+                # record any model fallback against the active sample, once per
+                # call and including cache hits (a cached response originally
+                # served by a fallback is still a fallback-served response)
+                if received:
+                    record_sample_model_fallback(received[0])
 
         # notify the adaptive controller of a clean success (no retries during
         # this logical request, AND not a cache hit since cache hits don't
