@@ -131,10 +131,17 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # open. Gates ``current()`` so a borrowed session isn't handed out
         # (and fired through) after the scope — and its span machinery — closes.
         self._entered = False
+        # Unlike ``_entered``, never reset: the task runner asks after the fact.
+        self._was_entered = False
+
+    @property
+    def was_entered(self) -> bool:
+        return self._was_entered
 
     async def __aenter__(self) -> Checkpointer:
         if self._cached is not None:
             self._entered = True
+            self._was_entered = True
             return self._cached
         result = await hydrate(
             config=self._config,
@@ -182,6 +189,7 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             restored=restored,
         )
         self._entered = True
+        self._was_entered = True
         return self._cached
 
     async def __aexit__(self, *exc: object) -> None:
@@ -326,6 +334,12 @@ class _EnteredCheckpointer:
         if self._resume_checkpoint is None:
             return "initial"
         return self._resume_checkpoint.attempt
+
+    @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        if self._resume_checkpoint is None:
+            return None
+        return self._resume_checkpoint.origin
 
     @property
     def restored(self) -> ResumeReport | None:

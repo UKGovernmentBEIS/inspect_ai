@@ -42,6 +42,9 @@ class ResumeCheckpoint:
     """
 
     attempt: Literal["initial", "resume", "resume_for_scoring"]
+    origin: Literal["retry", "source"] = "retry"
+    """``"source"`` when the resume starts from a checkpoint copied from
+    another eval's sample and nothing has been committed since."""
 
 
 class Checkpointer(Protocol):
@@ -51,6 +54,16 @@ class Checkpointer(Protocol):
     live on the setup object that the harness keeps on the active
     sample.
     """
+
+    @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        """Where a resume came from.
+
+        ``"source"`` when it starts from another eval's checkpoint,
+        ``"retry"`` when it follows a crash or retry, ``None`` when
+        ``attempt`` is ``"initial"``.
+        """
+        ...
 
     @property
     def attempt(self) -> Literal["initial", "resume", "resume_for_scoring"]:
@@ -190,6 +203,11 @@ class CheckpointerSetup(Protocol):
     cached resources at sample teardown. ``close()`` is intentionally here,
     not on ``Checkpointer``, so agents don't see lifecycle concerns.
     """
+
+    @property
+    def was_entered(self) -> bool:
+        """``True`` once ``__aenter__`` has completed; stays ``True`` after ``close()``."""
+        ...
 
     async def __aenter__(self) -> Checkpointer: ...
 
