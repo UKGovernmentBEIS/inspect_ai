@@ -6,7 +6,7 @@ See `design/eval-set-scanners.md` for the full design.
 import contextlib
 import hashlib
 import inspect
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -371,11 +371,13 @@ async def _scan_job(job: "ScannerJob") -> "list[ResultReport]":
     from inspect_scout._scan import _scan_one
 
     # scout 0.6 returns the reports; scout 0.7 yields items that each scan to one
-    if not inspect.isasyncgenfunction(_scan_one):
-        return await _scan_one(job)
-    async with contextlib.aclosing(_scan_one(job)) as items:
-        reports = [await item.scan() async for item in items]
-    return [report for report in reports if report is not None]
+    scan_one: Callable[["ScannerJob"], Any] = _scan_one
+    if not inspect.isasyncgenfunction(scan_one):
+        reports: list[ResultReport] = await scan_one(job)
+        return reports
+    async with contextlib.aclosing(scan_one(job)) as items:
+        scanned = [await item.scan() async for item in items]
+    return [report for report in scanned if report is not None]
 
 
 async def resume_scan_previous_sample(
