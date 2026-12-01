@@ -263,9 +263,10 @@ dropping samples.
   counted under `fail_on_error`. The task and its other samples carry on. A
   config whose `task_init` failed is not set up again in the run: later
   samples that need it get the same error at once
-  (`test_sample_source_failed_sandbox_setup_fails_only_its_samples`). A seed
-  sample's failed setup still fails the attempt, and a task retry sets it up
-  again.
+  (`test_sample_source_failed_sandbox_setup_fails_only_its_samples`), and a
+  later task's seed samples that need it fail that attempt with it. A seed
+  sample's own failed setup still fails the attempt, and a task retry sets
+  it up again.
 - **Provider state a late `task_init` registers is owned by the run, not
   the feeder.** `start_for_added_samples` runs inside the feeder task, which
   `SampleScheduler.run` starts as a *sibling* of the sample tasks; the

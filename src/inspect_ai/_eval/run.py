@@ -1408,7 +1408,7 @@ class SandboxManager:
         self._launch_dir = launch_dir
         self._started: Set[TaskSandboxEnvironment] = set()
         # configurations whose `task_init` failed for an added sample; not
-        # retried within the run
+        # set up again within the run, for added or seed samples
         self._failed: dict[TaskSandboxEnvironment, Exception] = {}
         self._cleanups: list[
             tuple[TaskCleanup, SandboxEnvironmentConfigType | None, Context]
@@ -1452,7 +1452,9 @@ class SandboxManager:
         not yet started in the run gets its `task_init` startup — up-front
         image build/pull, fail-fast validation, and a registered
         `task_cleanup` — before the samples run. Configs already started are a
-        no-op. A failure raises and fails the attempt. `cache` holds the
+        no-op. A failure raises and fails the attempt, as does a config whose
+        `task_init` already failed for an added sample (it is not set up again
+        in the run). `cache` holds the
         task's metadata-free resolutions (see :meth:`_resolve_sandboxenvs`);
         it is the task's own, so it goes with the task when the task ends.
         """
@@ -1562,18 +1564,25 @@ class SandboxManager:
         out another caller's (possibly minutes-long) image pull — safe
         because the started set only ever grows.
 
-        With `isolate_failures`, a failed `task_init` is recorded in
-        `_failed` rather than raised, and configurations already recorded
-        there are skipped. Without it (a task's seed samples), a failure
-        raises and is not recorded, so a task retry sets it up again.
+        With `isolate_failures` (added samples), a failed `task_init` is
+        recorded in `_failed` rather than raised. Without it (a task's seed
+        samples), a failure raises and is not recorded, so a task retry sets
+        it up again. Either way a configuration recorded in `_failed` is not
+        set up again: added samples skip it, and seed samples raise its error.
         """
 
         def pending() -> Set[TaskSandboxEnvironment]:
+            if not isolate_failures:
+                for env in sandboxenvs:
+                    failed = self._failed.get(env)
+                    if failed is not None:
+                        raise RuntimeError(
+                            f"Sandbox setup failed: {exception_message(failed)}"
+                        ) from failed
             return {
                 env
                 for env in sandboxenvs
-                if env not in self._started
-                and not (isolate_failures and env in self._failed)
+                if env not in self._started and env not in self._failed
             }
 
         sandboxenvs = pending()
