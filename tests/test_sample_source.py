@@ -6,7 +6,9 @@ The source seeds the task with `initial_samples()`, observes each result via
 samples are live: they start as soon as there is free capacity.
 """
 
+import gc
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any, Literal, overload
 from zipfile import ZIP_STORED, ZipFile
@@ -1659,6 +1661,59 @@ def test_sample_source_failed_sandbox_setup_fails_only_its_samples() -> None:
     assert "sample_init:bad" not in _sandbox_events
     assert "task_cleanup:bad" not in _sandbox_events
     assert _sandbox_events.count("sample_init:B") == 1
+
+
+def test_sample_source_failed_sandbox_setup_keeps_only_its_sample() -> None:
+    # the kept setup error holds its own sample (requeueable), not its batch:
+    # a sibling from the same batch is freed once it completes
+    _sandbox_events.clear()
+    refs: dict[str, weakref.ref[Sample]] = {}
+    alive: dict[str, bool] = {}
+
+    class _Src(SampleSource):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def initial_samples(self) -> list[Sample]:
+            return [Sample(id="seed", input="seed", target="ok")]
+
+        async def next_samples(self) -> list[Sample] | None:
+            self._calls += 1
+            if self._calls == 1:
+                batch = [
+                    Sample(
+                        id="bad_env",
+                        input="bad_env",
+                        target="ok",
+                        metadata={"bad_env": 1},
+                    ),
+                    Sample(id="good", input="good", target="ok"),
+                ]
+                refs.update({str(sample.id): weakref.ref(sample) for sample in batch})
+                return batch
+            if self._calls == 2:
+                # the feeder holds the last batch it was given until the next
+                return [Sample(id="next", input="next", target="ok")]
+            gc.collect()
+            alive.update({id: ref() is not None for id, ref in refs.items()})
+            return None
+
+    logs = eval(
+        Task(
+            dataset=_Src(),
+            solver=[generate()],
+            sandbox=SandboxEnvironmentSpec("source_events", _SandboxConfig(name="A")),
+            fail_on_error=False,
+        ),
+        model="mockllm/model",
+        display="none",
+    )
+
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    [errored] = [sample for sample in logs[0].samples if sample.id == "bad_env"]
+    assert errored.error is not None
+    assert alive == {"bad_env": True, "good": False}
 
 
 def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None:

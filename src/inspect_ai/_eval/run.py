@@ -1475,13 +1475,10 @@ class SandboxManager:
         sample rather than the task. A failed configuration is not set up
         again in the run: later samples that need it get its error at once.
         """
-        resolved: list[TaskSandboxEnvironment | Exception | None] = []
-        for sample in samples:
-            try:
-                sandboxenvs = await self._resolve_sandboxenvs(task, [sample], cache)
-                resolved.append(next(iter(sandboxenvs), None))
-            except Exception as ex:
-                resolved.append(ex)
+        resolved = [
+            await self._resolve_added_sandboxenv(task, sample, cache)
+            for sample in samples
+        ]
         await self._start_sandboxenvs(
             {env for env in resolved if isinstance(env, TaskSandboxEnvironment)},
             isolate_failures=True,
@@ -1493,6 +1490,25 @@ class SandboxManager:
             else:
                 errors.append(None if env in self._started else self._failed.get(env))
         return errors
+
+    async def _resolve_added_sandboxenv(
+        self,
+        task: ResolvedTask,
+        sample: Sample,
+        cache: dict[SandboxEnvironmentSpec, TaskSandboxEnvironment],
+    ) -> TaskSandboxEnvironment | Exception | None:
+        """Resolve an added sample's sandboxenv, returning a failure as its error.
+
+        The error is caught here rather than in the caller so its traceback
+        holds this sample only, not the batch: the error is kept while the
+        sample stays requeueable, and must not keep its completed siblings
+        alive.
+        """
+        try:
+            sandboxenvs = await self._resolve_sandboxenvs(task, [sample], cache)
+        except Exception as ex:
+            return ex
+        return next(iter(sandboxenvs), None)
 
     async def _resolve_sandboxenvs(
         self,
