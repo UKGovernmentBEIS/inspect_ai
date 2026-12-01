@@ -11,10 +11,17 @@ source (the path form eval-retry actually supplies).
 
 from __future__ import annotations
 
+import importlib
+import shutil
+import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
+import fsspec  # type: ignore[import-untyped]
+import fsspec.asyn  # type: ignore[import-untyped]
 import pytest
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
@@ -497,3 +504,70 @@ async def test_copy_payload_files_file_uri_source_reads_listed_names(
 
     assert written == ["restic/%2e%2e/config"]
     assert (dest / "restic" / "%2e%2e" / "config").read_bytes() == b"cfg"
+
+
+class _RemoteFS(fsspec.asyn.AsyncFileSystem):
+    """Read-only async remote backed by ``_RemoteFS.root``; whole-file reads fail."""
+
+    protocol = "testsrc"
+    root_marker = ""
+    root: Path
+
+    def _local(self, path: str) -> Path:
+        return self.root / self._strip_protocol(path)
+
+    async def _info(self, path: str, **kwargs: Any) -> dict[str, Any]:
+        local = self._local(path)
+        if not local.is_file():
+            raise FileNotFoundError(path)
+        return {"name": path, "size": local.stat().st_size, "type": "file"}
+
+    async def _cat_file(self, path: str, *args: Any, **kwargs: Any) -> bytes:
+        raise AssertionError("whole-file read")
+
+    async def _get_file(self, rpath: str, lpath: str, **kwargs: Any) -> None:
+        shutil.copyfile(self._local(rpath), lpath)
+
+
+@pytest.fixture
+def testsrc(tmp_path: Path) -> Iterator[bytes]:
+    payload = b"0123456789" * 1000
+    root = tmp_path / "remote"
+    (root / "dir").mkdir(parents=True)
+    (root / "dir" / "big.bin").write_bytes(payload)
+    _RemoteFS.root = root
+    fsspec.register_implementation("testsrc", _RemoteFS, clobber=True)
+    yield payload
+    importlib.import_module("fsspec.registry")._registry.pop("testsrc", None)
+    _RemoteFS.clear_instance_cache()
+
+
+async def test_copy_from_fsspec_remote_to_s3_does_not_read_whole_file(
+    testsrc: bytes, mock_s3: None
+) -> None:
+    async with AsyncFilesystem() as fs:
+        await fs.copy_file("testsrc://dir/big.bin", f"{S3_BUCKET}/big.bin")
+        assert await fs.read_file(f"{S3_BUCKET}/big.bin") == testsrc
+
+
+@pytest.mark.parametrize("bucket", ["test-bucket", "no-such-bucket"])
+async def test_copy_from_fsspec_remote_to_s3_leaves_no_temp_file(
+    testsrc: bytes,
+    mock_s3: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bucket: str,
+) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(spool))
+
+    async with AsyncFilesystem() as fs:
+        try:
+            await fs.copy_file("testsrc://dir/big.bin", f"s3://{bucket}/big.bin")
+        except Exception:
+            assert bucket == "no-such-bucket"
+        else:
+            assert bucket == "test-bucket"
+
+    assert list(spool.iterdir()) == []
