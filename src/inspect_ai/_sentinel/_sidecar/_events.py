@@ -94,7 +94,7 @@ def record_sidecar_reports(
                     "human_reviews": typed_reviews(
                         [
                             id
-                            for id, review in asked.items()
+                            for id, review in ((id, _review_record(id)) for id in asked)
                             if id not in judged
                             and review.get("stage") == stage.stage
                             and review.get("call") == stage.call

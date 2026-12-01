@@ -141,7 +141,7 @@ def keep_resolved_reviews(
 ) -> None:
     """Keep the sidecar's record of each resolved question in a `request_result` answer, for the eval's log.
 
-    Every answer is kept from, whatever it was asked for: a later one may fail, or no longer hold the records.
+    Every answer is kept from, whatever it was asked for: a later one may fail, or no longer hold the records. A later record that leaves out what an earlier one held, as one that names the question and how it ended alone, adds to it and takes nothing away. One of another request, or that says the question ended another way, isn't added to it, so no record is one the sidecar never sent.
 
     Args:
         received: Inspect's record of the call.
@@ -157,7 +157,21 @@ def keep_resolved_reviews(
             and isinstance(record.get("id"), str)
             and record.get("resolution") is not None
         ):
-            received.reviews_resolved[record["id"]] = ResolvedReview(record, request_id)
+            id = record["id"]
+            said = {name: value for name, value in record.items() if value is not None}
+            earlier = received.reviews_resolved.get(id)
+            if (
+                earlier is not None
+                and earlier.request_id == request_id
+                and all(
+                    name not in said
+                    or name not in earlier.record
+                    or said[name] == earlier.record[name]
+                    for name in ("resolution", "decision", "cause")
+                )
+            ):
+                said = {**earlier.record, **said}
+            received.reviews_resolved[id] = ResolvedReview(said, request_id)
 
 
 @dataclass

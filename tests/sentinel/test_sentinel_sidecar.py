@@ -45,6 +45,7 @@ from inspect_ai._sentinel._sidecar._events import (
 from inspect_ai._sentinel._sidecar._lookup import (
     RESULT_WAIT,
     Looked,
+    StageOutcome,
     ask_request_result,
     epoch_seconds,
     request_result,
@@ -59,6 +60,7 @@ from inspect_ai._sentinel._sidecar._received import (
     sending,
 )
 from inspect_ai._sentinel._sidecar._review import (
+    check_reviews,
     log_reviews,
     warn_reviews_unavailable,
 )
@@ -6985,9 +6987,10 @@ def test_an_error_logging_a_cancelled_call_isnt_raised(
     assert "couldn't be logged (RuntimeError)" in caplog.text
 
 
+@pytest.mark.parametrize("through", ["logging", "unavailable", "both"])
 @pytest.mark.parametrize("decision,warned", [("approve", True), ("reject", False)])
 def test_an_unused_answer_is_warned_of_from_a_kept_record(
-    decision: str, warned: bool, caplog: pytest.LogCaptureFixture
+    decision: str, warned: bool, through: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     # the only answer that held the record was asked for something else, and
     # gives a time no float holds
@@ -7003,11 +7006,150 @@ def test_an_unused_answer_is_warned_of_from_a_kept_record(
     }
     keep_resolved_reviews(received, "irid-1", {"records": "held", "reviews": [review]})
 
-    warn_reviews_unavailable(received, "dropped")
-    log_reviews(received)
+    if through != "logging":
+        warn_reviews_unavailable(received, "dropped")
+    if through != "unavailable":
+        log_reviews(received)
 
     assert caplog.text.count("wasn't used") == (1 if warned else 0)
     assert "couldn't learn" not in caplog.text
+
+
+_FULL_REVIEW: dict[str, Any] = {
+    "id": "q1",
+    "try_number": 1,
+    "stage": "tool_call",
+    "call": "call_1",
+    "decision": "approve",
+    "reason": "Fine.",
+    "resolution": "answered",
+    "resolved": 1794182400.0,
+}
+
+
+@pytest.mark.parametrize("full_first", [True, False])
+def test_a_partial_record_of_a_question_takes_nothing_from_a_fuller_one(
+    full_first: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    received.decisions["q1"] = ("approve", None)
+    partial = {"id": "q1", "resolution": "answered", "reason": None}
+    reviews = [_FULL_REVIEW, partial] if full_first else [partial, _FULL_REVIEW]
+    for review in reviews:
+        result = {"records": "held", "reviews": [review]}
+        keep_resolved_reviews(received, "irid-1", result)
+        check_reviews(received, result)
+    log_reviews(received)
+
+    [event] = [e for e in transcript().events if isinstance(e, InfoEvent)]
+    assert event.data == {"request": "irid-1", "review": _FULL_REVIEW}
+    # the answer was used, whether or not a record says which it was
+    assert "wasn't used" not in caplog.text
+
+
+_PARTIAL_REVIEW = {"id": "q1", "resolution": "answered"}
+
+
+@pytest.mark.parametrize("warned_by", ["a check", "the logging"])
+def test_a_partial_record_doesnt_settle_whether_an_answer_was_used(
+    warned_by: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    received.decisions["q1"] = ("reject", None)
+
+    def said(review: dict[str, Any], check: bool) -> None:
+        result = {"records": "held", "reviews": [review]}
+        keep_resolved_reviews(received, "irid-1", result)
+        if check:
+            check_reviews(received, result)
+
+    # which answer the sentinel was given isn't known yet
+    said(_PARTIAL_REVIEW, check=True)
+    warn_reviews_unavailable(received, "dropped")
+    assert caplog.text == ""
+    # a lookup that checks nothing, as a call's usage, says, and the next
+    # answer leaves it out again
+    said(_FULL_REVIEW, check=False)
+    if warned_by == "a check":
+        said(_PARTIAL_REVIEW, check=True)
+        assert caplog.text.count("wasn't used") == 1
+    log_reviews(received)
+    log_reviews(received)
+
+    assert caplog.text.count("wasn't used") == 1
+    assert "couldn't learn" not in caplog.text
+
+
+def test_an_answer_given_after_its_question_was_checked_is_checked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    result = {
+        "records": "held",
+        "reviews": [{"id": "q1", "resolution": "timed_out"}],
+    }
+    keep_resolved_reviews(received, "irid-1", result)
+    check_reviews(received, result)
+    received.decisions["q1"] = ("approve", None)
+
+    log_reviews(received)
+
+    assert caplog.text.count("wasn't used") == 1
+
+
+@pytest.mark.parametrize(
+    "request_id,later",
+    [
+        ("irid-2", {"id": "q1", "resolution": "answered"}),
+        ("irid-1", {"id": "q1", "resolution": "cancelled", "cause": "stopped"}),
+        ("irid-1", {"id": "q1", "resolution": "answered", "decision": "reject"}),
+    ],
+    ids=["another request", "another end", "another answer"],
+)
+def test_records_that_arent_of_one_question_and_end_arent_put_together(
+    request_id: str, later: dict[str, Any]
+) -> None:
+    received = ReceivedCall()
+    for id, review in (("irid-1", _FULL_REVIEW), (request_id, later)):
+        keep_resolved_reviews(received, id, {"records": "held", "reviews": [review]})
+
+    assert received.reviews_resolved["q1"] == (later, request_id)
+
+
+def test_an_unjudged_stages_question_named_by_its_id_alone_is_on_its_event() -> None:
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    received.request_id = "irid-1"
+    keep_resolved_reviews(
+        received, "irid-1", {"records": "held", "reviews": [_FULL_REVIEW]}
+    )
+
+    record_sidecar_reports(
+        received,
+        Looked(
+            "not_judged",
+            stages=[
+                StageOutcome("model_output", None, False, "error"),
+                StageOutcome("tool_call", "call_1", False, "error"),
+            ],
+            reviews=[{"id": "q1"}],
+        ),
+        _STATS_SIDECAR,
+        "generate-1",
+    )
+
+    output, call = (e for e in transcript().events if isinstance(e, SentinelEvent))
+    assert output.remote is not None and output.remote.human_reviews is None
+    assert call.remote is not None and call.remote.human_reviews is not None
+    [review] = call.remote.human_reviews
+    assert (review.id, review.decision, review.resolution) == (
+        "q1",
+        "approve",
+        "answered",
+    )
 
 
 async def test_a_sidecar_that_lost_the_sample_leaves_anothers_counts() -> None:

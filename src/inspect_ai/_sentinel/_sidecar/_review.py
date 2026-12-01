@@ -513,7 +513,11 @@ def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
             continue
         if record.get("resolution") is None:
             continue
-        _check_answer_used(received, record, result)
+        # with what an earlier answer held of it
+        kept = received.reviews_resolved.get(record["id"])
+        _check_answer_used(
+            received, kept.record if kept is not None else record, result
+        )
 
 
 def _check_kept_reviews(received: ReceivedCall) -> None:
@@ -526,10 +530,16 @@ def _check_kept_reviews(received: ReceivedCall) -> None:
 def _check_answer_used(
     received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
 ) -> None:
-    # once for each question
-    if record["id"] not in received.reviews_checked:
-        received.reviews_checked.add(record["id"])
-        _warn_if_answer_unused(received, record, result)
+    # Once for each question, and not before it can be told: a later answer may
+    # hold what this record leaves out, or a person's answer come first.
+    id = record["id"]
+    if id in received.reviews_checked or id not in received.decisions:
+        return
+    if record.get("resolution") == "answered" and record.get("decision") is None:
+        # it doesn't say which answer the sentinel was given
+        return
+    received.reviews_checked.add(id)
+    _warn_if_answer_unused(received, record, result)
 
 
 def log_reviews(received: ReceivedCall) -> None:
@@ -571,7 +581,8 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
     """
     _check_kept_reviews(received)
     for id, (decision, _) in received.decisions.items():
-        if id in received.reviews_checked or id in received.warned_unknown_answers:
+        # what became of a question with a record kept is known, as far as it says
+        if id in received.reviews_resolved or id in received.warned_unknown_answers:
             continue
         received.warned_unknown_answers.add(id)
         about, _ = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
