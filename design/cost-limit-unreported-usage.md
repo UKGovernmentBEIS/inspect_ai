@@ -321,7 +321,11 @@ event)" as one case.
 
 The label is held on the `ModelOutput` in memory only. It is not a field of
 the log schema, is not shown in the viewer, and is not part of the cache
-key; nothing outside Inspect's own providers sets it. An extension
+key; nothing outside Inspect's own providers sets it. It does not affect
+whether an output is cached: the cache's check that an output reads back
+unchanged from JSON ignores it, so a labelled rejection is cached exactly
+as an unlabelled one is today. A cache hit does not carry the label, which
+the check does not need, since cache hits are not checked. An extension
 provider's converted errors are therefore checked like replies: under a
 cost limit, one without usage fails loudly with `UnmeteredCallError`, which
 names the model, rather than passing unmetered.
@@ -681,7 +685,8 @@ heads.
    test shared with the unpriced-model refusal, the reported-usage test
    (rule 2), and the check that raises `UnmeteredCallError` with the second
    message, called from nowhere yet. `src/inspect_ai/model/_model_output.py`:
-   the in-memory rejection label on `ModelOutput`.
+   the in-memory rejection label on `ModelOutput`, which leaves cache
+   eligibility unchanged (`src/inspect_ai/model/_cache.py`).
 2. **OpenAI family.** `src/inspect_ai/model/_providers/openai_completions.py`,
    `openai_responses.py`, `openai_compatible.py`, `src/inspect_ai/model/_openai.py`:
    the rejection label where each `generate()` catches an error, which
