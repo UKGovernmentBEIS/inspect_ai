@@ -12,6 +12,7 @@ from pydantic import (
     field_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from shortuuid import uuid
 from typing_extensions import TypedDict
 
@@ -39,6 +40,7 @@ from inspect_ai.model import (
 from inspect_ai.model._model_config import ModelConfig
 from inspect_ai.review._policy import ReviewPolicyConfig
 from inspect_ai.scorer import Score
+from inspect_ai.solver._task_state import Choice
 from inspect_ai.util._concurrency import LimitChangeReason
 from inspect_ai.util._early_stopping import EarlyStoppingSummary
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
@@ -483,6 +485,9 @@ class EvalSample(BaseModel):
 
     choices: list[str] | None = Field(default=None)
     """Sample choices."""
+
+    choice_state: SkipJsonSchema[list[Choice] | None] = Field(default=None)
+    """Final solver choice order and marks used internally for rescoring."""
 
     target: str | list[str]
     """Sample target value(s)"""
