@@ -306,6 +306,9 @@ def test_minus_after_a_word_and_nested_brackets_splits_as_before():
         ("1914–1918", "1914-1918"),  # en dash
         ("Jean‐Paul Sartre", "Jean-Paul Sartre"),  # Unicode hyphen
         ("well—known", "well known"),  # em dash
+        ("a well—known poet", "a well known poet"),  # em dash as a word boundary
+        ("«Война и мир»", "Война и мир"),  # guillemets
+        ("„Война и мир“", "Война и мир"),  # low-high quotes
     ],
 )
 def test_unicode_punctuation_normalizes_like_ascii(answer: str, target: str) -> None:
@@ -316,3 +319,11 @@ def test_unicode_punctuation_normalizes_like_ascii(answer: str, target: str) -> 
 def test_unicode_letters_are_not_punctuation() -> None:
     assert max_exact_score("été", ["ete"]) == 0.0
     assert max_exact_score("été", ["ÉTÉ"]) == 1.0
+
+
+def test_cjk_punctuation_is_removed_like_ascii() -> None:
+    # Pins the cross-script decision: an ideographic comma is removed, as an ASCII comma already is.
+    assert max_exact_score("北京、上海", ["北京上海"]) == 1.0
+    assert max_exact_score("北京,上海", ["北京上海"]) == 1.0
+    # a modifier letter apostrophe is a letter (category Lm), so it is kept
+    assert max_exact_score("Oʼneill", ["O'Neill"]) == 0.0
