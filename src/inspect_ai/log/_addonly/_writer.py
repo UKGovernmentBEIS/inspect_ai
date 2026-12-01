@@ -4,6 +4,10 @@ Tamper-evident logs. A sample writes at each
 boundary (before each generate request, before each stage of tool calls,
 and at sample end) and waits until the store confirms the write. A rescore
 writes one record per sample once its scorers finish.
+
+Each writer method runs inside `suppress_events()`, so the events its own
+work records (such as warnings that boto3 logs in a put's worker thread)
+stay out of the sample.
 """
 
 import os
@@ -22,6 +26,7 @@ from inspect_ai.event import Event, InfoEvent
 from inspect_ai.log._log import EvalResults, EvalStats, EvalStatus
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import BufferRows
+from inspect_ai.log._transcript import suppress_events
 from inspect_ai.scorer._metric import SampleScore
 
 from ._records import (
@@ -66,18 +71,19 @@ class EvalRecordWriter:
 
         ``prior_eval_id`` is the eval a retry reuses samples from.
         """
-        writer = cls(AddOnlyStore(location), eval_id, secrets.token_hex(32))
-        await writer.store.put_start_and_check(
-            f"{eval_id}/{START}",
-            _body(
-                StartRecord(
-                    eval_id=eval_id,
-                    nonce=writer.nonce,
-                    prior_eval_id=prior_eval_id,
-                )
-            ),
-        )
-        return writer
+        with suppress_events():
+            writer = cls(AddOnlyStore(location), eval_id, secrets.token_hex(32))
+            await writer.store.put_start_and_check(
+                f"{eval_id}/{START}",
+                _body(
+                    StartRecord(
+                        eval_id=eval_id,
+                        nonce=writer.nonce,
+                        prior_eval_id=prior_eval_id,
+                    )
+                ),
+            )
+            return writer
 
     def sample_writer(
         self,
@@ -86,9 +92,10 @@ class EvalRecordWriter:
         epoch: int,
         attempt: int,
     ) -> "SampleRecordWriter":
-        ref = SampleAttemptRef(sample_id=sample_id, epoch=epoch, attempt=attempt)
-        self._attempts.append(ref)
-        return SampleRecordWriter(self, buffer_db, ref)
+        with suppress_events():
+            ref = SampleAttemptRef(sample_id=sample_id, epoch=epoch, attempt=attempt)
+            self._attempts.append(ref)
+            return SampleRecordWriter(self, buffer_db, ref)
 
     async def close(
         self,
@@ -101,20 +108,23 @@ class EvalRecordWriter:
 
         ``logged`` is each ``(sample_id, epoch)`` in the .eval file at finish.
         """
-        await self.store.put(
-            f"{self.eval_id}/{CLOSING}",
-            _body(
-                EvalClosingRecord(
-                    eval_id=self.eval_id,
-                    nonce=self.nonce,
-                    status=status,
-                    stats=stats,
-                    results=results,
-                    samples=self._attempts,
-                    logged=sorted(sample_key_part(id, epoch) for id, epoch in logged),
-                )
-            ),
-        )
+        with suppress_events():
+            await self.store.put(
+                f"{self.eval_id}/{CLOSING}",
+                _body(
+                    EvalClosingRecord(
+                        eval_id=self.eval_id,
+                        nonce=self.nonce,
+                        status=status,
+                        stats=stats,
+                        results=results,
+                        samples=self._attempts,
+                        logged=sorted(
+                            sample_key_part(id, epoch) for id, epoch in logged
+                        ),
+                    )
+                ),
+            )
 
 
 class SampleRecordWriter:
@@ -150,21 +160,22 @@ class SampleRecordWriter:
 
     async def write(self) -> None:
         """Store the rows recorded since the last write, and wait for the store."""
-        self._raise_if_failed()
-        rows, marks = self._buffer_db.sample_rows_after(
-            self._ref.sample_id, self._ref.epoch, self._marks
-        )
-        seq = None
-        if not rows.empty():
-            self._seq, self._marks = self._seq + 1, marks
-            seq = self._seq
-            self._unconfirmed[seq] = anyio.Event()
-        earlier = list(self._unconfirmed.values())
-        if seq is not None:
-            await self._put(seq, rows)
-        for confirmed in earlier:
-            await confirmed.wait()
-        self._raise_if_failed()
+        with suppress_events():
+            self._raise_if_failed()
+            rows, marks = self._buffer_db.sample_rows_after(
+                self._ref.sample_id, self._ref.epoch, self._marks
+            )
+            seq = None
+            if not rows.empty():
+                self._seq, self._marks = self._seq + 1, marks
+                seq = self._seq
+                self._unconfirmed[seq] = anyio.Event()
+            earlier = list(self._unconfirmed.values())
+            if seq is not None:
+                await self._put(seq, rows)
+            for confirmed in earlier:
+                await confirmed.wait()
+            self._raise_if_failed()
 
     async def _put(self, seq: int, rows: BufferRows) -> None:
         record = SampleRecord(
@@ -196,21 +207,22 @@ class SampleRecordWriter:
         Writes nothing once a write has failed: the
         missing closing record shows the attempt was cut short.
         """
-        if self._failure is not None:
-            return
-        await self.write()
-        await self._eval.store.put(
-            self._ref.key(self._eval.eval_id, CLOSING),
-            _body(
-                SampleClosingRecord(
-                    eval_id=self._eval.eval_id,
-                    nonce=self._eval.nonce,
-                    sample=self._ref,
-                    records=self._seq,
-                    scores=scores,
-                )
-            ),
-        )
+        with suppress_events():
+            if self._failure is not None:
+                return
+            await self.write()
+            await self._eval.store.put(
+                self._ref.key(self._eval.eval_id, CLOSING),
+                _body(
+                    SampleClosingRecord(
+                        eval_id=self._eval.eval_id,
+                        nonce=self._eval.nonce,
+                        sample=self._ref,
+                        records=self._seq,
+                        scores=scores,
+                    )
+                ),
+            )
 
 
 RESCORE_NONCE_ENV = "INSPECT_TAMPER_EVIDENT_NONCE"
@@ -252,23 +264,24 @@ class RescoreRecordWriter:
         action: Literal["append", "overwrite"],
     ) -> "RescoreRecordWriter":
         """Write the start record and check the store's settings, as an eval does."""
-        writer = cls(
-            AddOnlyStore(location),
-            RescoreRef(eval_id=eval_id, rescore_id=uuid()),
-            nonce,
-        )
-        await writer.store.put_start_and_check(
-            writer._key(START),
-            _body(
-                RescoreStartRecord(
-                    eval_id=writer.ref.eval_id,
-                    rescore_id=writer.ref.rescore_id,
-                    nonce=writer.nonce,
-                    action=action,
-                )
-            ),
-        )
-        return writer
+        with suppress_events():
+            writer = cls(
+                AddOnlyStore(location),
+                RescoreRef(eval_id=eval_id, rescore_id=uuid()),
+                nonce,
+            )
+            await writer.store.put_start_and_check(
+                writer._key(START),
+                _body(
+                    RescoreStartRecord(
+                        eval_id=writer.ref.eval_id,
+                        rescore_id=writer.ref.rescore_id,
+                        nonce=writer.nonce,
+                        action=action,
+                    )
+                ),
+            )
+            return writer
 
     def _key(self, last: str) -> str:
         return f"{RESCORES}/{self.ref.eval_id}/{self.ref.rescore_id}/{last}"
@@ -292,34 +305,36 @@ class RescoreRecordWriter:
         scores: dict[str, SampleScore],
         events: list[Event],
     ) -> None:
-        await self.store.put(
-            self._key(sample_key_part(sample_id, epoch)),
-            _body(
-                RescoreSampleRecord(
-                    eval_id=self.ref.eval_id,
-                    rescore_id=self.ref.rescore_id,
-                    nonce=self.nonce,
-                    sample_id=sample_id,
-                    epoch=epoch,
-                    built_on=built_on,
-                    scores=scores,
-                    events=events,
-                )
-            ),
-        )
+        with suppress_events():
+            await self.store.put(
+                self._key(sample_key_part(sample_id, epoch)),
+                _body(
+                    RescoreSampleRecord(
+                        eval_id=self.ref.eval_id,
+                        rescore_id=self.ref.rescore_id,
+                        nonce=self.nonce,
+                        sample_id=sample_id,
+                        epoch=epoch,
+                        built_on=built_on,
+                        scores=scores,
+                        events=events,
+                    )
+                ),
+            )
 
     async def close(self, results: EvalResults | None) -> None:
-        await self.store.put(
-            self._key(CLOSING),
-            _body(
-                RescoreClosingRecord(
-                    eval_id=self.ref.eval_id,
-                    rescore_id=self.ref.rescore_id,
-                    nonce=self.nonce,
-                    results=results,
-                )
-            ),
-        )
+        with suppress_events():
+            await self.store.put(
+                self._key(CLOSING),
+                _body(
+                    RescoreClosingRecord(
+                        eval_id=self.ref.eval_id,
+                        rescore_id=self.ref.rescore_id,
+                        nonce=self.nonce,
+                        results=results,
+                    )
+                ),
+            )
 
 
 _sample_writer: ContextVar[SampleRecordWriter | None] = ContextVar(

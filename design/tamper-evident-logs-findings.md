@@ -338,7 +338,10 @@ reported as a finding.
 3. **A synchronous boto3 client in a worker thread**, from a new boto3
    session per eval. It works under asyncio and trio, and avoids fsspec. A
    new session is needed because the default session keeps the first
-   credentials it found. Events recorded during its calls are dropped (see
+   credentials it found. The pool has 50 connections, the value
+   `AsyncFilesystem` uses, so urllib3 does not discard connections and warn
+   that the pool is full. Events that the writer's own work records are
+   dropped (see
    [Events lost when a worker thread logs a warning](#events-lost-when-a-worker-thread-logs-a-warning)).
 4. **Botocore's standard retries, with any 412 a failure.** One retry
    mechanism, with known bounds. The plan leaves the time limit open.
@@ -698,14 +701,16 @@ Evidence: the pool warnings showed as `LoggerEvent`s in 6 of 20 samples of
 one timing run, the mismatched sample's records had two of them next to the
 missing completion, and a short script with two threads showed the skip.
 
-The store's calls run inside `suppress_events()` (`log/_transcript.py`), a
-context variable that makes the transcript drop every event recorded or
-updated while it is set. The put's worker thread copies the context, so the
-warnings that boto3 and urllib3 log there are not recorded, and the store
-adds no events to the sample. With the default pool (10 connections), 5 runs
-of the 20 x 2 eval had 59 to 83 pool warnings as `LoggerEvent`s each and 7 to
-11 `event_mismatch` findings each with the context turned off, and none of
-either with it on. Any other warning logged from a worker thread during a
+Each method of the writers in `log/_addonly/_writer.py` runs inside
+`suppress_events()` (`log/_transcript.py`). It sets a context variable that
+makes the transcript drop every event recorded or updated while it is set.
+This covers the client setup, the buffer reads, the waits, the
+serialization and the puts. The put's worker thread copies the context, so
+the warnings that boto3 and urllib3 log there are not recorded, and the
+writer adds no events to the sample. With the pool set to botocore's default
+(10 connections), 5 runs of the 20 x 2 eval had 59 to 83 pool warnings as
+`LoggerEvent`s each and 7 to 11 `event_mismatch` findings each with the
+context turned off, and none of either with it on. Any other warning logged from a worker thread during a
 sample can still make the buffer skip an event. The same loss affects the
 sample buffer that live viewing reads.
 

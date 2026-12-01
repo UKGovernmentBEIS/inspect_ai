@@ -10,8 +10,6 @@ import anyio
 import anyio.to_thread
 from botocore.exceptions import ClientError
 
-from inspect_ai.log._transcript import suppress_events
-
 S3_MAX_ATTEMPTS = 8
 """Attempts per S3 call, with botocore's standard retries.
 
@@ -52,12 +50,17 @@ def s3_client() -> Any:
     """A boto3 S3 client (honours ``AWS_ENDPOINT_URL`` and the usual credentials).
 
     From a fresh session: the default session caches the credentials it
-    first resolved.
+    first resolved. The pool has enough connections for the eval's puts at
+    once, so urllib3 does not discard connections and warn that the pool is
+    full.
     """
     import boto3
     from botocore.config import Config
 
-    config = Config(retries={"total_max_attempts": S3_MAX_ATTEMPTS, "mode": "standard"})
+    config = Config(
+        max_pool_connections=50,
+        retries={"total_max_attempts": S3_MAX_ATTEMPTS, "mode": "standard"},
+    )
     return boto3.session.Session().client("s3", config=config)
 
 
@@ -70,8 +73,6 @@ class AddOnlyStore:
 
     Uses the synchronous boto3 client in a worker thread, so it works under
     both asyncio and trio (raw boto3, not fsspec, so no fsspec event loop).
-    Events recorded during its calls are dropped (`suppress_events`), so
-    warnings that boto3 and urllib3 log in that thread stay out of the sample.
     """
 
     def __init__(self, location: StoreLocation, client: Any | None = None) -> None:
@@ -86,8 +87,7 @@ class AddOnlyStore:
         writer added first.
         """
         try:
-            with suppress_events():
-                await anyio.to_thread.run_sync(self._put, key, body)
+            await anyio.to_thread.run_sync(self._put, key, body)
         except Exception as ex:
             raise AddOnlyStoreError(_put_error(key, ex)) from ex
 
@@ -109,8 +109,7 @@ class AddOnlyStore:
         compromised host can report anything).
         """
         await self.put(key, body)
-        with suppress_events():
-            await anyio.to_thread.run_sync(self._check, key, body)
+        await anyio.to_thread.run_sync(self._check, key, body)
 
     def _check(self, key: str, body: bytes) -> None:
         full_key = self.location.key(key)

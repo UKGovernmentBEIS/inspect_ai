@@ -103,8 +103,10 @@ from inspect_ai.log._recorders.buffer.types import (
     BufferEventRow,
     BufferPoolRow,
     BufferRows,
+    SampleRowsAfter,
 )
 from inspect_ai.log._recorders.eval import EvalRecorder
+from inspect_ai.log._transcript import transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -3484,11 +3486,16 @@ def test_failed_eval_closing_write_warns(
     assert report.stopped == [eval_id]
 
 
-def test_store_warnings_stay_out_of_the_sample(
+def test_writer_events_stay_out_of_the_sample(
     evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A warning logged in a put's worker thread is not recorded in the sample."""
+    """Events that the writer's own work records are not recorded in the sample.
+
+    A warning logged in a put's worker thread, and an event recorded while the
+    writer reads the sample buffer.
+    """
     put = AddOnlyStore._put
+    rows_after = SampleBufferDatabase.sample_rows_after
 
     def warn_and_put(self: AddOnlyStore, key: str, body: bytes) -> None:
         logging.getLogger("urllib3.connectionpool").warning(
@@ -3496,11 +3503,22 @@ def test_store_warnings_stay_out_of_the_sample(
         )
         put(self, key, body)
 
+    def record_and_read(
+        self: SampleBufferDatabase, *args: Any, **kwargs: Any
+    ) -> SampleRowsAfter:
+        transcript().info("buffer read")
+        return rows_after(self, *args, **kwargs)
+
     monkeypatch.setattr(AddOnlyStore, "_put", warn_and_put)
+    monkeypatch.setattr(SampleBufferDatabase, "sample_rows_after", record_and_read)
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
     assert log.status == "success", log.error
     assert log.samples
-    assert not [e for e in log.samples[0].events if isinstance(e, LoggerEvent)]
+    events = log.samples[0].events
+    assert not [e for e in events if isinstance(e, LoggerEvent)]
+    assert not [
+        e for e in events if isinstance(e, InfoEvent) and e.data == "buffer read"
+    ]
     assert validate(evalhost_env, tmp_path).findings == []
 
 

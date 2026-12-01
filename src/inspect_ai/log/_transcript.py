@@ -1442,7 +1442,9 @@ def suppress_events() -> Iterator[None]:
     store's writes, whose library warnings would otherwise be recorded as
     `LoggerEvent`s. Worker threads started inside the block
     (`anyio.to_thread.run_sync`, `asyncio.to_thread`) and tasks started
-    inside it copy the context, so their events are dropped too.
+    inside it copy the context, so their events are dropped too. An event
+    recorded outside the block and updated inside it is updated in place,
+    but subscribers do not get the update.
     """
     token = _events_suppressed.set(True)
     try:
