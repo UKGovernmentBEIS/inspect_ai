@@ -167,14 +167,17 @@ async def copy_source_payload(
 
     Raises:
         ValueError: The named checkpoint is missing or does not parse,
-            or, with none named, the source holds no committed checkpoint.
+            or, with none named, the source holds no committed checkpoint,
+            or the destination is the source's own eval checkpoints dir.
     """
-    source_dir = sample_checkpoints_dir(
-        local_path(eval_checkpoints_dir(source.log, None)),
-        source.sample_id,
-        source.epoch,
-    )
+    source_eval_dir = local_path(eval_checkpoints_dir(source.log, None))
     destination_eval_dir = local_path(destination_eval_dir)
+    if destination_eval_dir == source_eval_dir:
+        raise ValueError(
+            "checkpoint source: the destination is the source's own checkpoints "
+            f"dir {source_eval_dir}"
+        )
+    source_dir = sample_checkpoints_dir(source_eval_dir, source.sample_id, source.epoch)
     checkpoint_id = await _resolve_source_checkpoint(source_dir, source.checkpoint_id)
     rels = [
         rel

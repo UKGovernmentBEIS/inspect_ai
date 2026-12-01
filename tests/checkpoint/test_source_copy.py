@@ -216,6 +216,22 @@ async def test_source_is_unchanged(tmp_path: Path) -> None:
     assert _files(tmp_path / "logs") == before
 
 
+async def test_destination_equal_to_the_source_is_refused(tmp_path: Path) -> None:
+    _build_source(tmp_path)
+    source_eval_dir = tmp_path / "logs" / "src.checkpoints"
+    before = _files(tmp_path / "logs")
+
+    with pytest.raises(ValueError, match=r"own checkpoints dir .*src\.checkpoints"):
+        await copy_source_payload(
+            source=_src(tmp_path, checkpoint_id=3),
+            destination_eval_dir=str(source_eval_dir),
+            epochs=[1, 2],
+        )
+
+    assert _files(tmp_path / "logs") == before
+    assert [p.name for p in source_eval_dir.iterdir()] == ["s1__1"]
+
+
 async def test_source_record_of_the_source_is_not_inherited(tmp_path: Path) -> None:
     """A source that was itself seeded from a source gets this copy's record, not its own."""
     source_dir = _build_source(tmp_path)
