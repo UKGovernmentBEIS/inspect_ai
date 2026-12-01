@@ -3688,11 +3688,20 @@ def test_config_buffer_error_max_connections_applied_only_when_stored(
     """--max-connections is claimed applied unless an older server rejected it.
 
     A current server stores a retune with no matching controller; an older
-    one rejects it as not adjustable.
+    one rejects it, warning that nothing is adjustable or (with ``--model``)
+    that no controller matches.
     """
     _patch_surface(monkeypatch, [_full_summary("aaa111", "t1")])
+    mismatch = (
+        "no adaptive connection controller matches model 'claude' "
+        "(active: openai/gpt-4)."
+    )
+    stored = (
+        "max_connections is stored; it applies to adaptive controllers "
+        "created later (no adaptive controller matches now)."
+    )
 
-    def stub_warning(warning: str) -> None:
+    def stub_warning(*warnings: str) -> None:
         monkeypatch.setattr(
             "inspect_ai._cli.ctl._config._exec_limits",
             lambda *a, **k: _ConfigResult(
@@ -3702,7 +3711,7 @@ def test_config_buffer_error_max_connections_applied_only_when_stored(
                     "adaptive": [],
                     "buffer": None,
                     "requested": {"max_connections": 5, "log_buffer": 2},
-                    "warnings": [warning],
+                    "warnings": list(warnings),
                     "dry_run": False,
                 },
                 mutated=True,
@@ -3718,11 +3727,19 @@ def test_config_buffer_error_max_connections_applied_only_when_stored(
     assert result.exit_code == 1
     assert "still applied" not in result.stderr
 
-    stub_warning(
-        "max_connections is stored; it applies to adaptive controllers "
-        "created later (no adaptive controller matches now)."
-    )
+    stub_warning(stored)
     result = cli_runner().invoke(ctl_command, args)
+    assert result.exit_code == 1
+    assert "(--max-connections) were still applied" in result.stderr
+
+    model_args = [*args, "--model", "claude"]
+    stub_warning(mismatch)  # older server, live controllers, none matching
+    result = cli_runner().invoke(ctl_command, model_args)
+    assert result.exit_code == 1
+    assert "still applied" not in result.stderr
+
+    stub_warning(mismatch, stored)  # current server stores it
+    result = cli_runner().invoke(ctl_command, model_args)
     assert result.exit_code == 1
     assert "(--max-connections) were still applied" in result.stderr
 

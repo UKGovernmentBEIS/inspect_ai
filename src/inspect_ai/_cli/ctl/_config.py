@@ -392,10 +392,12 @@ def _applied_knob_names(
             (
                 "--max-connections",
                 max_connections,
-                # stored for controllers created later even when none is
-                # live; an older server instead rejects it with a warning
-                not any(
-                    warning.startswith("max_connections is not adjustable")
+                # applied to a matching live controller, or stored for
+                # controllers created later (an older server rejects a
+                # retune that matches no controller instead of storing it)
+                bool(limits_view.get("adaptive"))
+                or any(
+                    warning.startswith("max_connections is stored")
                     for warning in limits_view.get("warnings") or []
                 ),
             ),
