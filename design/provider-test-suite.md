@@ -91,8 +91,8 @@ Non-goals:
   call, replayed next turn" row is the one row that checks a request; it is
   left to its own later change (see "Not this design"), and replay stays
   covered by the live tests and the existing offline replay tests.
-  Scenario 12 inspects requests only to show that concurrent requests keep
-  their own settings.
+  The player reads requests only for the key a request carried and how
+  many requests arrived.
 - Replacing provider-specific tests of message translation (tool formats,
   server tools, citations, computer use). Those stay where they are.
 - Fixing the provider bugs the suite finds. Each becomes a recorded gap and
@@ -136,9 +136,13 @@ Non-goals:
   `bedrock.py`).
 - **Idea 2a (credential refresh without disturbing other requests) has
   landed for every provider that shares a client.** `OpenAIAPI`,
-  `AnthropicAPI`, `GrokAPI`, `GroqAPI`, `OpenAICompatibleAPI` (and so its
-  subclasses) and `VLLMAPI` hold a client across requests and override
-  `refresh_credentials` to update the key without closing it. The
+  `AnthropicAPI`, `GroqAPI`, `OpenAICompatibleAPI` (and so its subclasses)
+  and `VLLMAPI` hold a client across requests and override
+  `refresh_credentials` to update the key without closing it. `GrokAPI`
+  creates a client for each generate call, so a refresh only changes the
+  key later calls use; its batcher shares one client, and a refresh gives
+  the batcher a new client while the old one closes once its in-flight
+  requests finish. The
   `ModelAPI` default still closes and re-initializes, but its providers
   hold no shared client: Google, Mistral and Azure AI create their SDK
   client inside each generate call and inherit the no-op close, so the
@@ -221,8 +225,9 @@ adapter (providers name the option differently: most take `streaming`, the
 OpenAI-compatible provider takes `stream`). The expected result is asserted
 only on public outcomes: the `ModelOutput` returned, the exception raised,
 the retries reported through `report_http_retry` (kind and `retry_after`),
-and the requests the player received. A scenario never reads provider
-internals.
+and, where a row says so, what the player received (the key a request
+carried in row 10, the number of requests in row 6). A scenario never
+reads provider internals.
 
 | # | Scenario | Streaming | Delivery | Expected result |
 |---|---|---|---|---|
@@ -231,25 +236,47 @@ internals.
 | 3 | Mid-stream error | streamed | `mid_stream_error.transient` (200, some events, then an error event or frame), then `ok`; likewise `mid_stream_error.rate_limit` | returns the `ok` output with none of the first attempt's partial content; retry reported with the same kind as scenarios 1 and 2 |
 | 4 | Connection dropped | both | `ok` with the connection closed part-way through the body, then `ok` | returns the `ok` output; retry reported as `transient` |
 | 5 | Empty stream | streamed | 200 with stream headers and no events, then `ok` | returns the `ok` output; retried |
-| 6 | Stalled response | both | `ok` with headers sent and the body held, with `attempt_timeout` set; then `ok` | the first attempt ends as an attempt timeout and is retried; returns the `ok` output |
-| 7 | Bad request | non-streamed | `bad_request` fixture | `generate` raises; exactly one request reached the player (no retry at any layer) |
-| 8 | Safety block | both | `content_filter` fixture | returns an output with `stop_reason="content_filter"`; no exception, no retry |
-| 9 | Prompt too long | non-streamed | `model_length` fixture | returns an output with `stop_reason="model_length"`; no exception, no retry |
-| 10 | Cut off at max tokens | both | `max_tokens` fixture | returns an output with `stop_reason="max_tokens"`, the partial text and the fixture's usage |
-| 11 | Credential refresh with a request in flight | non-streamed | with an API-key override hook installed: request A is held; request B gets `auth_failure` (401 or the provider's equivalent); B's retry must carry the new key; then A is answered `ok` | B succeeds with the new key; A completes normally on the connection it started on; no request after the refresh carries the old key |
-| 12 | Concurrent requests stay separate | both | two requests with different generate settings, held until both have arrived, answered `ok` and `ok.alt` | each request body carries only its own settings; each output carries only its own content and usage |
+| 6 | Bad request | non-streamed | `bad_request` fixture | `generate` raises; exactly one request reached the player (no retry at any layer) |
+| 7 | Safety block | both | `content_filter` fixture | returns an output with `stop_reason="content_filter"`; no exception, no retry |
+| 8 | Prompt too long | non-streamed | `model_length` fixture | returns an output with `stop_reason="model_length"`; no exception, no retry |
+| 9 | Cut off at max tokens | both | `max_tokens` fixture | returns an output with `stop_reason="max_tokens"`, the partial text and the fixture's usage |
+| 10 | Credential refresh with a request in flight | non-streamed | with an API-key override hook installed: request A is held; request B gets `auth_failure` (401 or the provider's equivalent); B's retry must carry the new key; then A is answered `ok` | B succeeds with the new key; A completes normally on the connection it started on; no request after the refresh carries the old key |
+| 11 | Concurrent requests stay separate | both | two requests held until both have arrived, one answered `ok` and the other `max_tokens` | each output carries only its own content, stop reason and usage |
 
-Rows 1, 3, 8, 9, 10, 11 and 12 are seven of the issue's eight; its replay
-row is left out (see "Goals and non-goals"). Rows 2, 4, 5, 6 and 7 cost no provider data beyond the `ok`, `transient` and `bad_request`
-fixtures, and cover failures that recurred in the analysis (retries on
-dropped connections, an empty stream, a timed-out call failing with a bare
-cancellation, and permanent errors that must not loop).
+Rows 1, 3, 7, 8, 9, 10 and 11 are seven of the issue's eight; its replay
+row is left out (see "Goals and non-goals"). Rows 2, 4, 5 and 6 cost no
+provider data beyond the `ok`, `transient` and `bad_request` fixtures, and
+cover failures that recurred in the analysis (retries on dropped
+connections, an empty stream, and permanent errors that must not loop).
+Row 11 checks outputs only, like the rest of the suite: a request that
+picked up another request's state shows in the output it returns.
 
 Expected results are written as Inspect behaves today by design. Where a
 provider does not meet one today, the cell is a gap (below), never a
 weaker expectation for that provider.
 
-Row 11 is about API keys refreshed through Inspect's API-key override
+**Which layer retries.** Several SDKs retry a rate limit, a 5xx or a
+dropped connection themselves before Inspect sees anything, and Inspect
+reports those retries through its HTTP hooks. Served one error then `ok`,
+such an SDK recovers on its own and Inspect's own retry classification
+(`ModelAPI.should_retry` on the exception the SDK raises) never runs, and
+that classification is what the suite exists to protect. So every
+retryable row (1 to 5) guarantees recovery when the error reaches
+Inspect: the error gets past the SDK's own retries, Inspect classifies the
+exception the SDK raises, retries it with the row's kind, and returns the
+`ok` output. Rows 1, 2 and 4 also run with the SDK's retries left as in
+production and a single error, where recovery inside the SDK must report
+the same kind and wait. The adapter decides how an error gets past its
+SDK, through settings the provider already accepts (a model argument
+setting the SDK's retry count to zero, such as `max_retries` for the
+OpenAI and Anthropic providers, or the AWS retry settings for Bedrock) or
+by serving the error as many times as the SDK's retry budget. Where an SDK
+does not retry a case itself, the two runs coincide and the SDK-retry run
+does not apply. Neither run uses a hand-built exception or a production
+change. The two runs are delivery variants within one cell (see the
+matrix below).
+
+Row 10 is about API keys refreshed through Inspect's API-key override
 hooks. It does not apply to Bedrock: Bedrock takes no API key, its AWS
 credentials come from model arguments or botocore's own credential chain,
 and no hook reaches them. The suite does not ask for a Bedrock credential
@@ -268,16 +295,18 @@ own tests.
 
 A cell is a (provider, scenario, streaming mode). A scenario can run
 several fixtures in one cell (row 3 runs a transient and a rate-limit
-error, and a case gains fixtures as new error shapes are added), and each
-fixture runs as its own test. Completeness is checked per cell; outcomes
-are recorded per fixture. Every fixture a cell runs is in one state:
+error, and a case gains fixtures as new error shapes are added), and
+rows 1, 2 and 4 run two delivery variants (the error reaching Inspect, and
+the SDK retrying it). Each fixture and variant runs as its own test.
+Completeness is checked per cell; outcomes are recorded per test. Every
+test a cell runs is in one state:
 
-- **covered**: the scenario passes with it;
+- **covered**: the scenario passes;
 - **gap**: the provider does not meet the expected result with this
-  fixture today. Only this fixture's test runs as a strict expected
+  fixture and variant today. Only this test runs as a strict expected
   failure, carrying a link to the bug filed for it, so a fix that makes it
   pass fails the suite until the gap entry is removed, while the cell's
-  other fixtures keep running as ordinary tests and a regression in any
+  other tests keep running as ordinary tests and a regression in any
   of them fails as usual.
 
 A cell with no fixture yet is in one of two states:
@@ -288,12 +317,14 @@ A cell with no fixture yet is in one of two states:
   is never counted as passing;
 - **does not apply**: the provider cannot produce the case (for example a
   provider with no streaming API, or no server-side safety block, or row
-  11 for Bedrock), with a one-line reason.
+  10 for Bedrock), with a one-line reason. A "does not apply" entry can
+  also name one delivery variant, such as the SDK-retry run for an SDK
+  that does not retry that case itself.
 
 One check fails the suite when a cell has no fixture and no entry, when a
 cell has a fixture and a "missing" or "does not apply" entry, or when an
-entry names a provider, scenario or fixture that does not exist. A gap
-entry names the fixture it applies to. Adding a scenario row therefore
+entry names a provider, scenario, fixture or variant that does not
+exist. A gap entry names the fixture and variant it applies to. Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
 adding a provider shows its whole row at once. A fix that adds a row
 writes the fixture for the provider it fixes and may record the others as
@@ -320,7 +351,6 @@ test.
     "model": "claude-sonnet-4-6",
     "evidence": "request id req_..., scheduled live run of 2026-09-04: error event overloaded_error after message_start"
   },
-  "request": {"method": "POST", "path": "/v1/messages"},
   "response": {
     "status": 200,
     "headers": {"content-type": "text/event-stream", "request-id": "req_..."},
@@ -337,8 +367,7 @@ test.
   `openai-chat`). The first-wave wires are `openai-chat`,
   `openai-responses`, `anthropic-messages`, `google-genai`,
   `bedrock-converse` and `xai-grpc`.
-- `case` is one of the cases the scenarios use: `ok`, `ok.alt`,
-  `rate_limit`, `transient`, `mid_stream_error.transient`,
+- `case` is one of the cases the scenarios use: `ok`, `rate_limit`, `transient`, `mid_stream_error.transient`,
   `mid_stream_error.rate_limit`, `bad_request`, `auth_failure`,
   `content_filter`, `model_length` and `max_tokens`. A case that differs by
   streaming mode has a `.streamed` and a `.non_streamed` file
@@ -349,9 +378,11 @@ test.
   (from the provider's published error reference, with its URL). There is
   no kind for an invented response: a fixture states where its bytes came
   from.
-- `request` holds only the method and path the response answers, so the
-  player can refuse a request to an endpoint the fixture does not expect.
-  No request body or request header is stored.
+- A fixture stores nothing about the request: no path, body or header.
+  The wire's codec names its generate endpoints (on Bedrock, Google and
+  Grok the streaming and non-streaming modes call different ones, so one
+  fixture serving both modes could not name one path), and the player
+  fails a request to any other endpoint.
 - `response` is one response. Its payload is one of: `body` (a JSON
   document), `text` (a literal string served byte for byte, for a body
   that is not JSON or is malformed JSON, such as a truncated document or an
@@ -389,9 +420,9 @@ test.
   one needs it.
 
 Fixtures hold only what a provider sends. How it is delivered (held until
-another request arrives, cut part-way through, stalled, followed by
+another request arrives, cut part-way through, repeated, followed by
 another response) belongs to the scenario, so one `ok` fixture serves rows
-1 to 6, 11 and 12.
+1 to 5, 10 and 11.
 
 ### The player
 
@@ -404,17 +435,17 @@ guarantees:
   HTTP/1.1 with JSON bodies or streamed bodies for the HTTP wires, a gRPC
   server for `xai-grpc`.
 - It supports the delivery faults the scenarios need and nothing else:
-  close the connection part-way through a body, send headers and hold the
-  body until the scenario ends, hold a response until named requests have
-  arrived or been answered.
-- It records every request it receives (path, headers, body) for the
-  scenario's assertions (the key a request carried in row 11, the settings
-  in row 12, the request count in row 7). A request it has no response for fails the test
-  with the request's path, rather than hanging or being answered by a
-  default. An adapter may declare standing answers for auxiliary endpoints
-  its provider calls around a generate (token counting, model listing).
-- It runs on its own thread with its own event loop, so a held or stalled
-  response never blocks the test's loop and the same player serves asyncio
+  close the connection part-way through a body, and hold a response until
+  named requests have arrived or been answered.
+- It records the requests it receives for the scenario's assertions (the
+  key a request carried in row 10, the request count in row 6). A request
+  to an endpoint other than its wire's generate endpoints, or one it has
+  no response for, fails the test with the request's path, rather than
+  hanging or being answered by a default. No first-wave provider calls
+  another endpoint on the suite's prompts, so there are no standing
+  answers for auxiliary endpoints.
+- It runs on its own thread with its own event loop, so a held response
+  never blocks the test's loop and the same player serves asyncio
   SDKs and aiobotocore alike.
 - No scenario waits for real backoff intervals or server-suggested waits.
   Test time is controlled instead: the reported `retry_after` must be the
@@ -433,8 +464,9 @@ the player (`base_url`, `use_insecure_channel` for Grok, `responses_api`
 for OpenAI), the credential setup (a fake key, fake AWS credentials and
 region), the streaming modes it supports and the model argument that
 selects each (`streaming` for most first-wave providers, `stream` for the
-OpenAI-compatible provider), the cells that do not apply to it, and any
-auxiliary-endpoint answers. It never patches the provider. The model name
+OpenAI-compatible provider), how an error gets past its SDK's own
+retries (see "Which layer retries"), and the cells and variants that do
+not apply to it. It never patches the provider. The model name
 is a current model of the family, chosen so the provider takes its
 ordinary path.
 
@@ -458,10 +490,22 @@ completed before the suite passes. Which providers join is the tiering
 decision the issue leaves for usage data; the suite takes whatever list it
 is given.
 
+### Size of the first wave
+
+Each wire format needs about 14 fixture files: `ok`, `content_filter` and
+`max_tokens` in a streamed and a non-streamed form, and one file each for
+`rate_limit`, `transient`, the two mid-stream errors, `bad_request`,
+`auth_failure` and `model_length`. Six wire formats make about 80 files
+(fewer where a cell does not apply; the OpenAI-compatible adapter reuses
+the `openai-chat` files). Each adapter has 17 cells (six rows in both
+streaming modes, two streamed-only, three non-streamed), so the seven
+first-wave adapters have 119 cells and at most about 170 tests once the
+retry variants and row 3's two fixtures are counted.
+
 ### Fixture capture and refresh
 
 **Recorded fixtures.** Normal cases and the error cases a live API
-produces on request (`ok`, `ok.alt`, `max_tokens`, `model_length`, and
+produces on request (`ok`, `max_tokens`, `model_length`, and
 `content_filter` where a provider has a reliable trigger) are captured from
 the live API by a short script per wire, run by hand with a provider's key
 and never in CI. The player only serves; it is never a recording proxy (a
@@ -537,7 +581,7 @@ existing offline replay tests (for example in
 `tests/model/providers/test_bedrock_redacted_reasoning.py`) keep covering
 replay.
 `test_token_refresh.py` keeps its provider-specific cases (vLLM managed
-servers, Azure AD tokens, Grok batch), which row 11 does not replace.
+servers, Azure AD tokens, Grok batch), which row 10 does not replace.
 
 ## Alternatives considered
 
@@ -566,7 +610,8 @@ one fixed sequence. Their interception is per HTTP library, so httpx2 (which
 the OpenAI and Anthropic SDKs use, and which is a separate package from
 httpx) and gRPC need support of their own, and they cannot express the
 scenarios' delivery (holding one response until another request arrives,
-cutting a stream, stalling), which is where most rows live.
+cutting a stream, repeating an error past the SDK's retries), which is
+where most rows live.
 
 **Keep adding per-provider tests with hand-built exceptions.** Cheapest per
 fix, and the state that produced the analysis: each test encodes a belief
@@ -612,7 +657,7 @@ fixtures in the same PR.
   neutral text before committing. Provider request ids are kept; they
   identify a request to the provider and carry no credential.
 - The suite strengthens existing security fixes only where they are
-  scenario-shaped (per-request isolation, row 12); media and bridge
+  scenario-shaped (per-request isolation, row 11); media and bridge
   hardening stay with their own tests.
 
 ## Test environment
@@ -629,9 +674,10 @@ load at collection.
 1. **Framework and the first two wire formats.** Fixture schema and
    loader, the HTTP player with the JSON, literal-text and SSE codecs and
    the delivery faults, the completeness check with gap, missing and "does
-   not apply" entries, the scenario table for rows 1 to 10, and adapters
+   not apply" entries, the scenario table for rows 1 to 9 (both retry
+   variants), and adapters
    for `openai` (Chat Completions), `openai-api` and `anthropic`. Capture
-   scripts for these wires and captured `ok`, `ok.alt`, `max_tokens` and
+   scripts for these wires and captured `ok`, `max_tokens` and
    `model_length` fixtures; error fixtures from incidents and
    documentation. Current failures become gap entries with filed bugs.
    Files: `tests/model/provider_suite/` (fixtures, player, adapters,
@@ -640,7 +686,7 @@ load at collection.
 2. **OpenAI Responses, Google and Bedrock.** Their adapters, capture
    scripts and fixtures; the AWS event-stream codec (exception frames
    included).
-3. **Concurrency rows.** Rows 11 and 12 for every adapter so far.
+3. **Concurrency rows.** Rows 10 and 11 for every adapter so far.
 4. **Grok** (decision: Ransom, 2026-12-01: first wave). The gRPC player
    and codec, its capture script, the adapter and its fixtures.
 5. **The rule.** The `AGENTS.md` paragraph and the README's statement of
@@ -656,6 +702,11 @@ None.
 
 ## Not this design
 
+- A stalled-response row (headers sent, body held, `attempt_timeout`
+  expires and the attempt is retried). The timeout and its retry are
+  central code in `Model`, the one provider bug of that kind (Grok's
+  bare cancellation) has its own test, and the row would need real waits
+  or a fake clock in every provider's run.
 - The issue's "reasoning plus tool call, replayed next turn" row, in its
   own change: it checks a request Inspect sends rather than a response it
   reads, and needs multi-turn fixtures, stored request bodies and a
