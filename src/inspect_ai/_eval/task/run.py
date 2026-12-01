@@ -2461,21 +2461,31 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 # collect eval data
                 collect_eval_data(stats)
 
-                # compute partial results from samples that completed
+                # compute partial results from samples that completed. Their
+                # later epochs may not have run, and a metric can reject that
+                # partial reduction, so a failure leaves the results out
+                # rather than leaving the log unwritten
                 if len(progress_results) > 0:
-                    results, reductions = eval_results(
-                        samples=total_samples,
-                        scores=list(progress_results.values()),
-                        reducers=task.epochs_reducer,
-                        scorers=scorers,
-                        metrics=task.metrics,
-                        scorer_names=scorer_names,
-                        # see eval_results() for why this isn't len(scores)
-                        completed_samples=(
-                            logger.samples_completed if log_samples else None
-                        ),
-                        headline_metric=task.headline_metric,
-                    )
+                    try:
+                        results, reductions = eval_results(
+                            samples=total_samples,
+                            scores=list(progress_results.values()),
+                            reducers=task.epochs_reducer,
+                            scorers=scorers,
+                            metrics=task.metrics,
+                            scorer_names=scorer_names,
+                            # see eval_results() for why this isn't len(scores)
+                            completed_samples=(
+                                logger.samples_completed if log_samples else None
+                            ),
+                            headline_metric=task.headline_metric,
+                        )
+                    except Exception as ex:
+                        py_logger.warning(
+                            "Unable to compute metrics for the cancelled task "
+                            f"(results left out of the log): {exception_message(ex)}"
+                        )
+                        results, reductions = None, None
 
                 if task_cancel and task_cancel.cancel_type in ("abort", "retry"):
                     # User-initiated cancel (abort/retry) — log as error so
@@ -2602,12 +2612,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 sample_store.close()
 
             # an exception escaping the handlers above (a debug_errors
-            # re-raise, a failed log write, a failure computing partial
-            # results, a hook raising cancellation) leaves started hooks
-            # without their end: give them the written log, or else an
-            # errored one. For an exception _run_task converts, that errored
-            # log is the result it returns; a cancellation before the write
-            # completes can leave eval() with no log for this task
+            # re-raise, a failed log write, a hook raising cancellation)
+            # leaves started hooks without their end: give them the written
+            # log, or else an errored one. For an exception _run_task
+            # converts, that errored log is the result it returns; a
+            # cancellation before the write completes can leave eval() with
+            # no log for this task
             if task_end_pending and (escaping := sys.exc_info()[1]) is not None:
                 await emit_task_end(
                     logger,
@@ -2678,20 +2688,30 @@ def update_metrics_display_fn(
         nonlocal next_compute_time
         time_start = time.perf_counter()
         if time_start >= next_compute_time:
-            # compute metrics
-            results, reductions = eval_results(
-                samples=sample_count,
-                scores=sample_scores,
-                reducers=reducers,
-                scorers=scorers,
-                metrics=metrics,
-                scorer_names=scorer_names,
-                headline_metric=headline_metric,
-            )
+            # samples may not have run all their epochs yet, and a metric can
+            # reject a partial reduction that the final results will accept
+            # (the final results still raise on a real error), so a failure
+            # here keeps the last metrics shown rather than ending the eval
+            results: EvalResults | None
+            try:
+                results, _ = eval_results(
+                    samples=sample_count,
+                    scores=sample_scores,
+                    reducers=reducers,
+                    scorers=scorers,
+                    metrics=metrics,
+                    scorer_names=scorer_names,
+                    headline_metric=headline_metric,
+                )
+            except Exception as ex:
+                py_logger.debug(
+                    f"Unable to compute progress metrics: {exception_message(ex)}"
+                )
+                results = None
 
             # Name, reducer, value
             task_metrics: list[TaskDisplayMetric] = []
-            if len(results.scores) > 0:
+            if results is not None and len(results.scores) > 0:
                 # the progress line renders metrics[0], so lead with the
                 # headline. Marked here, while the originating EvalScore is
                 # still in hand and its full identity is available.
