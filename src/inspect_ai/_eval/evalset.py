@@ -878,8 +878,10 @@ def eval_set(
             )
 
     # initialise display: the given one, else the configured default (not the
-    # display an earlier call chose)
-    display = init_call_display_type(display)
+    # display an earlier call chose). An explicit conversation display is
+    # refused before it is applied.
+    if display != "conversation":
+        display = init_call_display_type(display)
     if display == "conversation":
         raise RuntimeError("eval_set cannot be used with conversation display.")
 

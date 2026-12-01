@@ -1328,6 +1328,84 @@ def test_direct_async_eval_after_reused_full_eval_set_in_terminal(
     assert display_type() == "rich"
 
 
+@pytest.mark.parametrize("second", ["eval_async", "eval_retry_async"])
+def test_direct_async_eval_after_textual_app_stopped(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    second: str,
+) -> None:
+    from inspect_ai import eval_retry_async
+    from inspect_ai._display.core.active import active_display
+    from inspect_ai._display.textual.display import TextualDisplay
+    from inspect_ai.util._display import display_type
+
+    # a terminal, where "full" runs the textual app for eval()
+    monkeypatch.setenv("INSPECT_DISPLAY", "full")
+    monkeypatch.setattr(sys, "stdout", _TerminalOutput())
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    log_dir = str(tmp_path / "logs")
+    [failed] = eval(
+        max_samples_retry_task(
+            failed_marker=str(tmp_path / "failed"), max_samples=None
+        ),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert failed.status == "error"
+
+    # the app stays on the display after eval() returns, stopped
+    active = active_display()
+    assert isinstance(active, TextualDisplay)
+    assert not active.app.is_running
+
+    if second == "eval_async":
+        [log] = anyio.run(
+            functools.partial(eval_async, task, model="mockllm/model", log_dir=log_dir)
+        )
+        assert types == ["rich"]
+    else:
+        [log] = anyio.run(functools.partial(eval_retry_async, failed, log_dir=log_dir))
+    assert log.status == "success"
+    assert display_type() == "rich"
+
+
+@pytest.mark.parametrize("in_status", [False, True])
+def test_eval_set_refuses_explicit_conversation_display_before_applying_it(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    in_status: bool,
+) -> None:
+    import contextlib
+
+    import rich
+
+    from inspect_ai.util._display import display_type
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", log_dir=str(tmp_path / "eval"))
+
+    # inside a caller's status the rich display stays in use, so applying
+    # the request first would run the set with rich
+    status = rich.get_console().status("working") if in_status else None
+    with status if status is not None else contextlib.nullcontext():
+        with pytest.raises(RuntimeError, match="conversation display"):
+            eval_set(
+                task,
+                model="mockllm/model",
+                display="conversation",
+                log_dir=str(tmp_path / "set"),
+            )
+
+    # the refused request didn't change the display type
+    assert display_type() == "rich"
+    assert types == ["rich"]
+
+
 def test_direct_async_eval_refuses_full_display_it_cannot_change(
     fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
