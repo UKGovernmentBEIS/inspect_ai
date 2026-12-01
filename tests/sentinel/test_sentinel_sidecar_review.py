@@ -16,7 +16,6 @@ import math
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, cast
 
 import anyio
@@ -1201,48 +1200,86 @@ def test_a_rejected_call_goes_on_as_the_models_turn(
     assert _LOOKED_UP == []
 
 
+_EXPIRES = 1893456000.0
+"""2030-01-01 00:00:00 UTC, in seconds since the epoch."""
+
+
 @pytest.mark.parametrize(
-    ("stage", "fallback"),
+    ("offered", "closes", "notice"),
     [
-        ("model_input", "terminate"),
-        ("model_output", "terminate"),
-        ("tool_call", "reject"),
-        ("tool_result", "reject"),
+        (
+            ["approve", "reject", "terminate"],
+            _EXPIRES,
+            "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is reject.",
+        ),
+        (
+            ["approve", "terminate"],
+            int(_EXPIRES),
+            "This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is terminate.",
+        ),
+        # no expiry, or one Inspect can't read: the question is shown without it
+        (["approve", "reject"], None, None),
+        (["approve", "reject"], "unknown", None),
+        (["approve", "reject"], 1e20, None),
     ],
 )
-@pytest.mark.parametrize("closes", [None, "unknown", 1893456000.0])
-def test_sidecar_approval_shows_when_the_review_expires(
+def test_a_question_that_expires_says_when_and_what_is_answered_then(
+    offered: list[ApprovalDecision], closes: float | str | None, notice: str | None
+) -> None:
+    assert review_module._expiry_notice(offered, closes) == notice
+
+
+@pytest.mark.parametrize(
+    ("context", "shown"),
+    [
+        (None, ToolCallContent(format="markdown", content="**Expires.**")),
+        (
+            ToolCallContent(title="State", format="markdown", content="_idle_"),
+            ToolCallContent(
+                title="State", format="markdown", content="**Expires.**\n\n_idle_"
+            ),
+        ),
+        (
+            ToolCallContent(format="text", content="idle"),
+            ToolCallContent(format="text", content="Expires.\n\nidle"),
+        ),
+    ],
+)
+def test_an_expiry_notice_goes_above_the_calls_context(
+    context: ToolCallContent | None, shown: ToolCallContent
+) -> None:
+    call = ToolCallContent(format="text", content="weather(city='Oslo')")
+    view = review_module._view_with_notice(
+        ToolCallView(context=context, call=call), "Expires."
+    )
+    assert view == ToolCallView(context=shown, call=call)
+
+
+def test_a_person_is_shown_when_a_sidecars_question_expires(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    stage: str,
-    fallback: str,
-    closes: float | str | None,
 ) -> None:
     person = Person("approve")
     person.install(monkeypatch)
-    stand_in = ReviewingSidecar(pauses=[stage], turns=[_OSLO, Turn(text="Done.")])
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn(text="Done.")])
     listed = stand_in._list_pending_questions
 
-    def pending(params: dict[str, Any]) -> dict[str, Any]:
+    def expiring(params: dict[str, Any]) -> dict[str, Any]:
         result = listed(params)
         for question in result["questions"]:
-            question["closes"] = closes
+            question["closes"] = _EXPIRES
         return result
 
-    stand_in.methods["list_pending_questions"] = pending
-    _sample(_run(stand_in, log_dir=str(tmp_path)))
+    stand_in.methods["list_pending_questions"] = expiring
+    _sample(_run(stand_in))
 
-    [(_, _, view, choices)] = person.asked
+    [(_, _, view, _)] = person.asked
+    assert view.context == ToolCallContent(
+        format="markdown",
+        content="**This question expires at 2030-01-01 00:00:00 UTC. If nobody answers by then, the answer is reject.**",
+    )
+    # the person's answer still reaches the sidecar
     [answer] = _called(stand_in, "answer_question")
     assert answer["decision"] == "approve"
-    assert fallback in choices
-
-    context = view.context.content if view.context else ""
-    if isinstance(closes, float):
-        assert "Review expires at 2030-01-01 00:00:00 UTC." in context
-        assert f"If unanswered, the sidecar will {fallback}." in context
-    else:
-        assert "Review expires" not in context
 
 
 def test_a_question_that_cant_be_shown_leaks_none_of_its_contents(

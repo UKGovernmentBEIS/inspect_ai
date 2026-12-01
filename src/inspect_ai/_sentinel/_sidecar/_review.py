@@ -886,37 +886,55 @@ class _RequestShown(BaseModel):
 _REQUEST = TypeAdapter(_RequestShown)
 
 
-def _question_approver(offered: list[ApprovalDecision], closes: object) -> Approver:
-    approve = human_approver(choices=offered)
+def _expiry_notice(offered: list[ApprovalDecision], closes: object) -> str | None:
+    # What a person is told about a question that expires: when, and the
+    # answer the sidecar gives then. None if the question has no expiry, or
+    # one Inspect can't read: the question is still shown, since an error
+    # here would answer it with caution and ask nobody.
     if not isinstance(closes, (int, float)) or isinstance(closes, bool):
-        return approve
+        return None
     try:
-        deadline = datetime.fromtimestamp(closes, timezone.utc)
+        expires = datetime.fromtimestamp(closes, timezone.utc)
     except (OSError, OverflowError, ValueError):
-        # An unreadable optional deadline must not hide the question itself.
-        return approve
-
-    fallback = "reject" if "reject" in offered else "terminate"
-    expiry = (
-        f"Review expires at {deadline:%Y-%m-%d %H:%M:%S UTC}. "
-        f"If unanswered, the sidecar will {fallback}."
+        return None
+    answer = "reject" if "reject" in offered else "terminate"
+    return (
+        f"This question expires at {expires:%Y-%m-%d %H:%M:%S} UTC. "
+        f"If nobody answers by then, the answer is {answer}."
     )
 
-    async def approve_with_expiry(
+
+def _view_with_notice(view: ToolCallView, notice: str) -> ToolCallView:
+    # The notice goes above the call's context, in bold where the context is
+    # markdown or there is none. A plain text context stays plain text: the
+    # surfaces fill in the call's arguments after this, so it can't be put in
+    # a code block here.
+    context = view.context
+    if context is None:
+        context = ToolCallContent(format="markdown", content=f"**{notice}**")
+    elif context.format == "markdown":
+        context = context.model_copy(
+            update={"content": f"**{notice}**\n\n{context.content}"}
+        )
+    else:
+        context = context.model_copy(
+            update={"content": f"{notice}\n\n{context.content}"}
+        )
+    return view.model_copy(update={"context": context})
+
+
+def _question_approver(offered: list[ApprovalDecision], closes: object) -> Approver:
+    approve = human_approver(choices=offered)
+    notice = _expiry_notice(offered, closes)
+    if notice is None:
+        return approve
+
+    async def approve_with_notice(
         message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
     ) -> Approval:
-        context = view.context
-        if context is None:
-            context = ToolCallContent(format="text", content=expiry)
-        else:
-            context = context.model_copy(
-                update={"content": f"{expiry}\n\n{context.content}"}
-            )
-        return await approve(
-            message, call, view.model_copy(update={"context": context}), history
-        )
+        return await approve(message, call, _view_with_notice(view, notice), history)
 
-    return approve_with_expiry
+    return approve_with_notice
 
 
 async def _show_question(
