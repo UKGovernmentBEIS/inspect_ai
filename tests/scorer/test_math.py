@@ -496,6 +496,11 @@ def test_prose_wrapped_numeric_answers_are_extracted(answer: str, target: str) -
         ("\u0661\u0662.\u0665", "12.5"),
         ("-\uff18", "-8"),
         ("12", "\uff11\uff12"),
+        # Non-ASCII decimal and grouping separators inside a number.
+        ("\uff11\uff12\uff0e\uff15", "12.5"),  # full-width full stop
+        ("\u0661\u0662\u066b\u0665", "12.5"),  # Arabic decimal separator
+        ("\u0661\u066c\u0662\u0663\u0664", "1234"),  # Arabic thousands separator
+        ("\uff11\uff0c\uff12\uff13\uff14", "1234"),  # full-width comma
     ],
 )
 def test_non_ascii_decimal_digits_are_numbers(answer: str, target: str) -> None:
@@ -509,12 +514,127 @@ def test_non_ascii_decimal_digits_are_numbers(answer: str, target: str) -> None:
         ("\\boxed{\u0661\u0663}", "12"),
         # Superscripts are not decimal digits, so "1²" does not become "12".
         ("1\u00b2", "12"),
+        # A separator must not split a number into a matching trailing fragment.
+        ("\uff11\uff12\uff0e\uff15", "5"),
+        ("\u0661\u0662\u066b\u0665", "5"),
+        ("\u0661\u066c\u0662\u0663\u0664", "234"),
+        ("\uff11\uff0c\uff12\uff13\uff14", "234"),
     ],
 )
 def test_non_ascii_decimal_digit_mismatches_stay_incorrect(
     answer: str, target: str
 ) -> None:
     assert _score_answer(answer, (target,)).status == "incorrect"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "\u0661\u0662\u30fb\u0665",  # katakana middle dot
+        "\u0661\u0662\u3001\u0665",  # ideographic comma
+        "\uff11\uff12\u2019\uff15",  # right single quotation mark
+        "\uff11\uff12\u3000\uff15",  # ideographic space
+        "\uff11\uff12\u00a0\uff15",  # no-break space
+        "\\boxed{\uff11\uff12\u00a0\uff15}",
+        "The answer is \uff11\uff12 \uff15",
+        "The answer is \uff11\uff12\uff0e\uff0e\uff15",  # doubled separator
+        "The answer is \uff11\uff12\u30fb\u30fb\uff15",
+        "The answer is \uff11\uff12\u30fb \uff15",  # separator then space
+        "The answer is \uff11\uff12\uff0e\u3000\uff15",
+        "The answer is \u0661\u0662\u0640\u0665",  # Arabic tatweel
+        "\uff11\uff12\u0301\u0301\uff15",  # combining marks
+        "\uff11\uff12\u200b\u200b\uff15",  # zero-width spaces
+    ],
+)
+def test_unmapped_separator_does_not_leave_matching_fragment(answer: str) -> None:
+    # The number is left unconverted (as before), so "5" is never extracted.
+    assert _score_answer(answer, ("5",)).status != "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("\uff11\u3000\uff12\uff13\uff14", "234"),
+        ("The answer is \uff11\u3000\uff12\uff13\uff14", "234"),
+    ],
+)
+def test_space_grouped_non_ascii_digits_do_not_match_fragment(
+    answer: str, target: str
+) -> None:
+    assert _score_answer(answer, (target,)).status != "correct"
+
+
+@pytest.mark.parametrize(
+    "answer", ["\uff0d\uff18", "\ufe63\uff18", "\u2010\uff18", "\\boxed{\uff0d\uff18}"]
+)
+def test_non_ascii_minus_signs_keep_the_sign(answer: str) -> None:
+    assert _score_answer(answer, ("8",)).status != "correct"
+    assert _score_answer(answer, ("-8",)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("1\u066c234", "1234"),  # ASCII digits, Arabic thousands separator
+        ("x = 1\uff12.\uff15", "12.5"),  # mixed ASCII and full-width digits
+        ("\\boxed{\u0661\u066c\u0662\u0663\u0664}", "1234"),
+        ("\\frac{\uff11}{\uff12}", "0.5"),
+        ("The answer is \uff11\uff12\uff05", "12%"),
+        ("\u0665\u0660\u066a", "0.5"),
+    ],
+)
+def test_mixed_and_wrapped_non_ascii_numbers(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("\uff13\uff0b\uff14\uff1d\uff17", "7"),  # full-width + and =
+        ("\uff17 \uff1d \uff11\uff12", "12"),
+        ("\uff11\uff12 \u00f7 \uff14 \uff1d \uff13", "3"),
+        (
+            "\u8ba1\u7b97\uff1a\uff15 \u00d7 \uff12 \uff1d \uff11\uff10\n\uff11\uff10",
+            "10",
+        ),
+        ("\u6240\u4ee5\u7ed3\u679c\u662f \uff15\u3002\n\uff11\uff12", "12"),
+        ("(\uff11, \uff12, \uff13)", "(1,2,3)"),
+        ("\uff11, \uff12", "1,2"),
+        ("(\u0661, \u0662)", "(1,2)"),
+        ("\uff13\u00b2\uff1d\uff19", "9"),
+        ("\uff08\uff11\uff12\uff09", "12"),
+    ],
+)
+def test_non_ascii_numbers_split_by_operators_lines_and_lists(
+    answer: str, target: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["\u0661\u0662\u066b\u0665\u066a", "\uff11\uff12\uff0e\uff15\uff05", "12.5\u066a"],
+)
+def test_non_ascii_percent_signs_are_percent(answer: str) -> None:
+    # Treated like "12.5%": not credited as the bare number 12.5.
+    assert _score_answer(answer, ("12.5",)).status != "correct"
+    assert _score_answer("12.5%", ("12.5",)).status != "correct"
+
+
+def test_ascii_digits_with_arabic_thousands_separator_do_not_match_fragment() -> None:
+    assert _score_answer("1\u066c234", ("234",)).status != "correct"
+
+
+async def test_math_scorer_rejects_non_ascii_separator_fragments() -> None:
+    scorer = math()
+    for answer, target in [
+        ("\uff11\uff12\uff0e\uff15", "5"),
+        ("\u0661\u0662\u066b\u0665", "5"),
+        ("\u0661\u066c\u0662\u0663\u0664", "234"),
+    ]:
+        result = await scorer(simple_task_state(model_output=answer), Target([target]))
+        assert result is not None
+        assert result.value == INCORRECT, answer
 
 
 async def test_math_scorer_accepts_non_ascii_digits() -> None:
