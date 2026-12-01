@@ -37,7 +37,16 @@ from inspect_ai._util.module import load_module
 from inspect_ai.approval._policy import ApprovalPolicyConfig, ApproverPolicyConfig
 from inspect_ai.dataset import Sample
 from inspect_ai.hooks._hooks import Hooks
-from inspect_ai.scorer import Score, Scorer, Target, accuracy, match, scorer
+from inspect_ai.scorer import (
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    aggregate,
+    match,
+    mean,
+    scorer,
+)
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import DisplayType
 
@@ -3286,3 +3295,89 @@ def test_a_sample_error_of_failures_in_a_group_keeps_each_in_its_traceback(
         # has run out, and is recorded whole. On asyncio, a task group's
         # errors are unwrapped where the group ends, which keeps the first.
         assert "the second failure" in error.traceback
+
+
+@scorer(metrics=[aggregate("k", mean())])
+def _key_missing_in_first_epoch() -> Scorer:
+    """Score key `k` is None in epoch 1 and 1 afterwards (valid over all epochs)."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"k": None if state.epoch == 1 else 1})
+
+    return score
+
+
+def test_progress_metrics_failing_on_partial_epochs_do_not_abort() -> None:
+    from inspect_ai._eval.task.run import update_metrics_display_fn
+    from inspect_ai.scorer._metric import SampleScore
+
+    def epoch_scores(k: int | None) -> list[dict[str, SampleScore]]:
+        return [
+            {
+                "_key_missing_in_first_epoch": SampleScore(
+                    score=Score(value={"k": k}), sample_id=1
+                )
+            }
+        ]
+
+    displayed: list[list[Any]] = []
+    scorer = _key_missing_in_first_epoch()
+    compute = update_metrics_display_fn(displayed.append, min_interval=3600)
+
+    # epoch 1 alone reduces `k` to None, which aggregate() rejects
+    compute(1, epoch_scores(None), [scorer], None, None, None)
+    assert displayed == []
+
+    # the failed refresh still waits out the interval
+    compute(1, epoch_scores(1), [scorer], None, None, None)
+    assert displayed == []
+
+    # a refresh that can compute shows the metrics
+    compute = update_metrics_display_fn(displayed.append)
+    compute(1, epoch_scores(1), [scorer], None, None, None)
+    assert len(displayed) == 1 and displayed[0][0].value == 1.0
+
+
+async def test_cancel_between_epochs_writes_log(tmp_path: Path) -> None:
+    from inspect_ai.log import list_eval_logs_async, read_eval_log_async
+
+    second_epoch = anyio.Event()
+
+    @solver
+    def wait_in_second_epoch() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if state.epoch == 2:
+                second_epoch.set()
+                await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+
+            async def cancel_in_second_epoch() -> None:
+                await second_epoch.wait()
+                scope.cancel()
+
+            tg.start_soon(cancel_in_second_epoch)
+            await eval_async(
+                Task(
+                    dataset=[Sample(input="q", id=1)],
+                    solver=wait_in_second_epoch(),
+                    scorer=_key_missing_in_first_epoch(),
+                    epochs=2,
+                ),
+                model="mockllm/model",
+                log_dir=str(tmp_path),
+                max_samples=1,
+                # isolate the cancellation path from the progress refresh
+                score_display=False,
+            )
+    assert scope.cancel_called
+
+    logs = await list_eval_logs_async(str(tmp_path))
+    assert len(logs) == 1
+    log = await read_eval_log_async(logs[0])
+    assert log.status == "cancelled"
+    assert log.results is None
