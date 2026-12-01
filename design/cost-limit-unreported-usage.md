@@ -173,6 +173,11 @@ Usage reported before an error is dropped:
   exhausted. After an `error` event the converted output has no usage.
 - A terminal OpenAI Responses error carries the `Response`, whose `usage`
   can be set; the converted output does not read it.
+- Streamed Chat Completions (native OpenAI and every OpenAI-compatible
+  provider) accumulate through the OpenAI SDK's `ChatCompletionStreamState`
+  in `_openai.py`, which sets the snapshot's usage from each chunk, `None`
+  included. A usage-less chunk after the usage chunk returns `usage=None`,
+  and a stream error after the usage chunk is converted without it.
 
 ### Requests summed into one call
 
@@ -205,7 +210,8 @@ Usage reported before an error is dropped:
   `stream_idle_timeout`). The `azure-ai-inference` client has no typed
   field for `stream_options`. Model args the provider does not recognise
   become the client's `model_extras`, which the SDK merges into the request
-  body with the `extra-parameters: pass-through` header, so
+  body with the `extra-parameters: pass-through` header on every request,
+  streamed or not, so
   `-M stream_options='{"include_usage": true}'` reaches the deployment; a
   deployment that honours it sends a usage chunk, which
   `azureai_completion_from_stream()` keeps. Whether a deployment honours
@@ -279,14 +285,16 @@ for chunks: the LiteLLM proxy, Meta and HF Inference Providers by default
    they label rejections and carry usage, with or without a cost limit.
 5. **Reported usage reaches the output.** A converted error carries the
    usage its own request reported before the error, where the provider's
-   code holds it (an Anthropic stream, an OpenAI terminal response), and, in
+   code holds it (an Anthropic stream, a Chat Completions stream, an OpenAI
+   terminal response), and, in
    a provider that sums requests, the usage of every request that completed
    before it. Usage carried this way is priced at the rates of the model
    that served its request, like the usage of a completed request. Usage
    that is not carried is missing from the total: a single-request call
    without it fails under a cost limit (the safe direction), and a
    multi-request call whose other requests reported usage passes ("What a
-   cost limit still does not see").
+   cost limit still does not see"). Usage a stream reported is kept when
+   later chunks carry none.
 6. **No mark.** A failed check marks nothing. The next call is dispatched
    and checked like any other.
 
@@ -505,14 +513,17 @@ most one native call each time compaction triggers.
 - **OpenAI safety blocks.** A non-streamed block (`cyber_policy`,
   `invalid_prompt`, `content_policy_violation` in a 400) is a rejection. A
   streamed block (a Chat Completions stream `APIError`, a Responses `error`
-  event) is a rejection when it comes before any output or usage, and
-  otherwise fails the call: the model produced output that OpenAI did not
-  report. A terminal block (a Responses response whose `error` is set,
+  event) is a rejection when it comes before any output or usage. After
+  output it carries the usage the stream reported before the error (rule
+  5) and is metered by it; when no reported usage can be carried, it fails
+  the call: the model produced output that OpenAI did not report. A
+  terminal block (a Responses response whose `error` is set,
   after streaming, background polling or a batch) carries that response's
   usage when reported and is metered by it; when the whole request
-  delivered no output or usage it is a rejection. OpenAI streams only when asked for chunks or configured to,
-  and uses background mode by default only for deep-research and
-  `gpt-5-pro` models.
+  delivered no output or usage it is a rejection. OpenAI streams only when
+  asked for chunks or configured to; when it uses background mode by
+  default is the `background` option's concern (see
+  [Model Providers](../docs/providers.qmd)).
 - **Anthropic safety blocks.** A refusal Anthropic returns as a message
   (`stop_reason` `refusal`) has usage and is metered as today. A
   non-streamed "content filtering" 400 is a rejection. A streamed one,
@@ -542,8 +553,11 @@ most one native call each time compaction triggers.
   limit.
 - **Azure AI, Groq, Mistral and SageMaker streams without usage.** Azure
   AI's streams carry usage only when the user's deployment honours
-  `-M stream_options='{"include_usage": true}'`, which reaches it as a
-  pass-through parameter; Inspect does not send it. Groq returns
+  `stream_options`, which reaches it as a pass-through parameter; Inspect
+  does not send it. Because pass-through parameters go on every request,
+  the opt-in is `-M streaming=true` together with
+  `-M stream_options='{"include_usage": true}'`, so the parameter is never
+  sent on a non-streamed request. Groq returns
   `usage=None` for a stream without a usage chunk. Mistral and SageMaker
   keep their fabricated zeros, which are unreported (rule 2). Under a cost
   limit each such call fails, and the error names `-M streaming=false`
@@ -632,7 +646,8 @@ sending whether a server will report usage for a stream.
 `stream_options.include_usage` to every Azure AI stream through the
 client's pass-through extra parameters. A deployment that rejects unknown
 parameters would then fail every streamed call, with or without a cost
-limit, so the user opts in with `stream_options` instead.
+limit, so the user opts in with `-M streaming=true` and `stream_options`
+instead.
 
 **Stop Azure AI's auto-streaming under a cost limit.** In auto mode Azure
 AI could decline to stream a call under a cost limit, so a call that asks
@@ -658,7 +673,7 @@ Users who run under a cost limit:
   Inference Providers and large-output Fireworks calls stream even when no
   caller asked, so their calls can fail when the server omits usage); Grok or any
   provider returning all-zero usage; a streamed OpenAI policy block after
-  output; an extension provider that returns usage-less output, its
+  output when the stream reported no usage before it; an extension provider that returns usage-less output, its
   converted errors included. The message says how to turn streaming off.
 - A multi-request call passes when its total is metered, even if one of
   its requests reported no usage ("What a cost limit still does not see").
@@ -680,8 +695,9 @@ Everyone (with or without a cost limit):
   completed leg, Anthropic's converted errors add their own usage (for a
   stream error, the usage a successful stream would report from the events
   received so far) to the earlier requests', priced at the serving model's
-  rates when the chain fell back, and OpenAI's terminal response errors
-  carry the response's usage. Sample and eval usage, token limits and cost
+  rates when the chain fell back, OpenAI's terminal response errors carry
+  the response's usage, and Chat Completions streams keep usage reported
+  before a usage-less chunk or a stream error. Sample and eval usage, token limits and cost
   increase by usage that was billed but dropped.
 
 Stored data, public API and downstream consumers:
@@ -741,8 +757,10 @@ heads.
    the rejection label where each `generate()` catches an error, from
    whether the request delivered output or usage before it, which covers
    every OpenAI-compatible subclass that inherits `generate()`, its own
-   `handle_bad_request()` conversions included; and terminal response usage
-   on the converted output. `litellm_proxy.py`: the label kept on the final
+   `handle_bad_request()` conversions included; terminal response usage on
+   the converted output; and the shared Chat Completions stream helper
+   keeping the last reported usage across later usage-less chunks and on
+   converted stream errors. `litellm_proxy.py`: the label kept on the final
    output only when no attempt of the malformed-function-call loop produced
    output or usage.
 3. **Anthropic.** `src/inspect_ai/model/_providers/anthropic.py`: the
@@ -771,8 +789,9 @@ heads.
    cache hits exempt) and in `Model.compact()`. `docs/setting-limits.qmd`
    and `docs/_cost_limits.md`: a cost limit requires reported usage, which
    responses are exempt, how to turn off streaming for providers whose
-   streams do not report it, and Azure AI's `stream_options` for
-   deployments that honour it.
+   streams do not report it, and Azure AI's `-M streaming=true` with
+   `-M stream_options='{"include_usage": true}'` for deployments that
+   honour it.
 
 ## Not this design
 
