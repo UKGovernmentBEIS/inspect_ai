@@ -63,6 +63,14 @@ class _WireTotals(BaseModel):
     actions: dict[SentinelAction, _Count] = Field(default_factory=dict)
     human_reviews: _WireReviewCounts | None = None
 
+    @model_validator(mode="after")
+    def _adds_up(self) -> "_WireTotals":
+        # a judged step takes one decision, or none
+        judged = sum(counts.judged for counts in self.steps.values())
+        if sum(self.actions.values()) > judged:
+            raise ValueError("more decisions were taken than steps judged")
+        return self
+
 
 class SampleTotals(NamedTuple):
     """What the sentinel did over the sample's attempt, as `sample_result` added it up."""
@@ -72,21 +80,11 @@ class SampleTotals(NamedTuple):
     human_reviews: SentinelHumanReviewCounts | None
 
 
-def parse_sample_totals(
-    result: dict[str, object], sample_uuid: str | None = None
-) -> SampleTotals | str:
+def parse_sample_totals(result: dict[str, object]) -> SampleTotals | str:
     """The totals in a `sample_result` answer, or why there are none.
 
     A sidecar from before step 21 sends none. Totals this Inspect can't read, as with a stage or an action it doesn't know, or that don't add up, are never taken for other counts, so the sample's counts are then unavailable.
-
-    Args:
-        result: The answer.
-        sample_uuid: The sample asked about, which an answer that names another isn't about.
     """
-    if sample_uuid is not None and result.get("sample_uuid", sample_uuid) != (
-        sample_uuid
-    ):
-        return "the sidecar's counts are of another sample"
     if "steps" not in result:
         return "the sidecar sent no counts, as an older sidecar doesn't"
     try:
@@ -314,13 +312,12 @@ def _was_placed(reason: object) -> bool:
 
 
 def _stages_show_placed(stages: object) -> bool:
+    # only a stage that can be read shows anything
+    from ._lookup import parse_stages
+
     return any(
-        isinstance(stage, dict)
-        and (
-            stage.get("judged") is True
-            or (isinstance(stage.get("stage"), str) and stage["stage"] in _REPLY_STAGES)
-        )
-        for stage in (stages if isinstance(stages, list) else [])
+        stage.judged or stage.stage in _REPLY_STAGES
+        for stage in parse_stages(stages) or []
     )
 
 

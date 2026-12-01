@@ -660,7 +660,7 @@ def _judging(looked: Looked, answer: Answer) -> Looked:
         judging_time=float(judging_time) if judging_time is not None else None,
         judging_usage=parse_judging_usage(result.get("judging_usage")) or None,
         restarts_found=answer.restarts_found,
-        stages=_parse_stages(result.get("stages")),
+        stages=parse_stages(result.get("stages")),
         request_received=epoch_seconds(result.get("request_received")),
         reply_received=epoch_seconds(result.get("reply_received")),
         reviews=_parse_reviews(result.get("reviews")),
@@ -692,16 +692,18 @@ def after_cancel(answer: Answer) -> Looked:
     return Looked(
         "not_judged",
         str(reason) if reason is not None else None,
-        stages=_parse_stages(result.get("stages")),
+        stages=parse_stages(result.get("stages")),
         request_received=epoch_seconds(result.get("request_received")),
         reply_received=epoch_seconds(result.get("reply_received")),
         reviews=_parse_reviews(result.get("reviews")),
     )
 
 
-def _parse_stages(stages: object) -> list[StageOutcome] | None:
-    # an outcome at a stage this Inspect doesn't know, as a newer sidecar's,
-    # can't be an event in the log, and is left out
+def parse_stages(stages: object) -> list[StageOutcome] | None:
+    """What became of each stage a call reached, as `request_result` lists them, or None where it doesn't.
+
+    An outcome at a stage this Inspect doesn't know, as a newer sidecar's, can't be an event in the log, and is left out, as is one that can't be read.
+    """
     from inspect_ai.event._sentinel import SentinelStage
 
     if not isinstance(stages, list):

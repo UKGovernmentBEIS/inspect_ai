@@ -24,6 +24,7 @@ from test_helpers.stand_in_sidecar import WINDOW, StandInSidecar, Turn
 from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
 from inspect_ai import score as score_log
+from inspect_ai._sentinel._sidecar import _events as events_module
 from inspect_ai._sentinel._sidecar._call import INSPECT_HEADERS, SidecarCall
 from inspect_ai._sentinel._sidecar._endpoint import (
     REDACTED,
@@ -37,7 +38,10 @@ from inspect_ai._sentinel._sidecar._endpoint import (
     probe,
     proxy_client,
 )
-from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
+from inspect_ai._sentinel._sidecar._events import (
+    record_cancelled_call,
+    record_sidecar_reports,
+)
 from inspect_ai._sentinel._sidecar._lookup import (
     RESULT_WAIT,
     Looked,
@@ -46,11 +50,17 @@ from inspect_ai._sentinel._sidecar._lookup import (
     request_result,
 )
 from inspect_ai._sentinel._sidecar._received import (
+    CancelledCall,
     Judgment,
     ReceivedCall,
     SentinelStep,
+    keep_resolved_reviews,
     receiving_call,
     sending,
+)
+from inspect_ai._sentinel._sidecar._review import (
+    log_reviews,
+    warn_reviews_unavailable,
 )
 from inspect_ai._sentinel._sidecar._sign import model_request_message, sign
 from inspect_ai._sentinel._sidecar._stats import (
@@ -6835,6 +6845,22 @@ def test_a_retrys_copy_that_began_before_its_request_was_taken_has_no_counts() -
     [
         ({"reason": "provider_error"}, True),
         ({"reason": "expired"}, True),
+        ({"reason": "cancelled"}, True),
+        (
+            {"reason": "error", "stages": [{"stage": "tool_call", "judged": False}]},
+            True,
+        ),
+        (
+            {"reason": "error", "stages": [{"stage": "model_input", "judged": True}]},
+            True,
+        ),
+        (
+            {"reason": "error", "stages": [{"stage": "model_input", "judged": False}]},
+            False,
+        ),
+        ({"reason": "error", "stages": [{"judged": True}]}, False),
+        ({"reason": "error", "stages": [{"stage": "model_output"}]}, False),
+        ({"reason": "error", "stages": [{"stage": "new", "judged": True}]}, False),
         (
             {
                 "reason": "error",
@@ -6879,13 +6905,109 @@ def test_a_time_that_cant_be_one_is_left_out(value: object) -> None:
                 "cancelled": {},
             },
         },
-        {"steps": {}, "sample_uuid": "another"},
+        {"steps": {"tool_call": {"total": 1, "judged": 1}}, "actions": {"proceed": 2}},
+        {"steps": {}, "actions": {"reject": 1}},
     ],
 )
-def test_totals_that_dont_add_up_or_are_anothers_are_unavailable(
-    totals: dict[str, Any],
+def test_totals_that_dont_add_up_are_unavailable(totals: dict[str, Any]) -> None:
+    assert isinstance(parse_sample_totals(totals), str)
+
+
+async def test_an_answer_about_another_sample_fails_the_copy() -> None:
+    # neither its store nor its counts are the sample's
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={
+            "sample_result": lambda params: {
+                **_counts(_COUNTED)(params),
+                "sample_uuid": "sample_456",
+                "store": {"Tally:lookups": 7},
+            }
+        },
+    )
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+    store = Store()
+
+    with pytest.raises(SentinelProxyError, match="answered for another sample"):
+        await sidecars.copy_monitor_state("sample_123", 1, store)
+
+    assert "Tally:lookups" not in store
+    assert store.get(MONITOR_STATE_COPY)["copied"] is False
+    [(_, stats)] = sidecars.sample_stats("sample_123", 1, cancelled=False)
+    assert stats.steps is None and not stats.complete
+
+
+@solver
+def _calls_as_if_resumed() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        # as hydrating a checkpoint does
+        restore_sentinel_stats(None, recorded=True)
+        return await generate(state)
+
+    return solve
+
+
+def test_a_resumed_samples_logged_counts_arent_complete() -> None:
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={"sample_result": _counts(_COUNTED), "request_result": _was_decided},
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_calls_as_if_resumed(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    stats = _stats_of(sample)
+    assert stats.steps is not None and not stats.complete
+    assert "resumed from a checkpoint" in (stats.incomplete_reason or "")
+
+
+def test_an_error_logging_a_cancelled_call_isnt_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    assert isinstance(parse_sample_totals(totals, "sample_123"), str)
+    def fails(*args: object) -> None:
+        raise RuntimeError("The log can't be written.")
+
+    monkeypatch.setattr(events_module, "record_sidecar_reports", fails)
+    received = ReceivedCall()
+    received.cancelled = CancelledCall("irid-1", Looked("not_judged"))
+
+    record_cancelled_call(received, _STATS_SIDECAR, "generate-1")
+
+    assert "couldn't be logged (RuntimeError)" in caplog.text
+
+
+@pytest.mark.parametrize("decision,warned", [("approve", True), ("reject", False)])
+def test_an_unused_answer_is_warned_of_from_a_kept_record(
+    decision: str, warned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # the only answer that held the record was asked for something else, and
+    # gives a time no float holds
+    init_transcript(Transcript())
+    received = ReceivedCall()
+    received.decisions["q1"] = (decision, None)
+    received.answer_details["q1"] = ("the call to weather", 1794182400.0)
+    review = {
+        "id": "q1",
+        "resolution": "answered",
+        "decision": "reject",
+        "resolved": -(10**400),
+    }
+    keep_resolved_reviews(received, "irid-1", {"records": "held", "reviews": [review]})
+
+    warn_reviews_unavailable(received, "dropped")
+    log_reviews(received)
+
+    assert caplog.text.count("wasn't used") == (1 if warned else 0)
+    assert "couldn't learn" not in caplog.text
 
 
 async def test_a_sidecar_that_lost_the_sample_leaves_anothers_counts() -> None:
@@ -6949,6 +7071,8 @@ async def test_a_resolved_question_is_kept_from_any_lookup_that_held_it() -> Non
         received,
         Looked(
             "decided",
+            # a partial answer, which names the question by its id alone
+            reviews=[{"id": "q1"}],
             judgment=Judgment(
                 outcome="proceed",
                 steps=[

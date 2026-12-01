@@ -69,6 +69,7 @@ from ._lookup import (
     Looked,
     after_cancel,
     ask_request_result,
+    epoch_seconds,
     request_result,
 )
 from ._received import CancelledCall, ReceivedCall, record_send
@@ -512,10 +513,23 @@ def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
             continue
         if record.get("resolution") is None:
             continue
-        id = record["id"]
-        if id not in received.reviews_checked:
-            received.reviews_checked.add(id)
-            _warn_if_answer_unused(received, record, result)
+        _check_answer_used(received, record, result)
+
+
+def _check_kept_reviews(received: ReceivedCall) -> None:
+    # A question's record may have come in an answer that was asked for
+    # something else, such as a call's usage, and no later answer held it.
+    for kept in received.reviews_resolved.values():
+        _check_answer_used(received, kept.record, None)
+
+
+def _check_answer_used(
+    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
+) -> None:
+    # once for each question
+    if record["id"] not in received.reviews_checked:
+        received.reviews_checked.add(record["id"])
+        _warn_if_answer_unused(received, record, result)
 
 
 def log_reviews(received: ReceivedCall) -> None:
@@ -525,6 +539,7 @@ def log_reviews(received: ReceivedCall) -> None:
     """
     from inspect_ai.log._transcript import transcript
 
+    _check_kept_reviews(received)
     for id, (record, request_id) in received.reviews_resolved.items():
         if id in received.reviews_logged:
             continue
@@ -554,6 +569,7 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
         records: The sidecar's `records` value for the call: `dropped` or
             `unknown`.
     """
+    _check_kept_reviews(received)
     for id, (decision, _) in received.decisions.items():
         if id in received.reviews_checked or id in received.warned_unknown_answers:
             continue
@@ -565,7 +581,7 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
 
 
 def _warn_if_answer_unused(
-    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any]
+    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
 ) -> None:
     # Warn the person who answered this question here, if the sentinel was not
     # given their answer. The record says what the sentinel was given. That
@@ -579,6 +595,8 @@ def _warn_if_answer_unused(
     if resolution == "answered" and record.get("decision") == decision:
         return
     about, answered_at = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
+    # where the call stands isn't known of a record kept from an earlier answer
+    status = f" {_call_status_text(result)}" if result is not None else ""
     if resolution == "timed_out":
         why = "the question had timed out, where the sidecar's operator set a review timeout, and the sentinel was given the cautious answer"
     elif resolution == "cancelled":
@@ -587,7 +605,7 @@ def _warn_if_answer_unused(
     else:
         why = f"the sentinel was given another answer ({record.get('decision')})"
     logger.warning(
-        f"A person's answer ({decision}) to the sentinel sidecar's question about {about} wasn't used: {why}{_time_before_answer_text(record, answered_at)}. {_call_status_text(result)}"
+        f"A person's answer ({decision}) to the sentinel sidecar's question about {about} wasn't used: {why}{_time_before_answer_text(record, answered_at)}.{status}"
     )
 
 
@@ -596,8 +614,8 @@ def _time_before_answer_text(record: dict[str, Any], answered_at: float) -> str:
     # resolved. It compares the sidecar's clock with Inspect's. The two are
     # close, because the sidecar refuses a signed call whose timestamp is more
     # than its window (5 minutes by default) from its own clock.
-    resolved = record.get("resolved")
-    if not isinstance(resolved, (int, float)) or answered_at <= resolved:
+    resolved = epoch_seconds(record.get("resolved"))
+    if resolved is None or answered_at <= resolved:
         return ""
     minutes = round((answered_at - resolved) / 60)
     if minutes < 1:

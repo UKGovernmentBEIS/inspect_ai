@@ -64,12 +64,14 @@ def record_sidecar_reports(
         return [_typed_review(_review_record(id)) for id in new] or None
 
     def _review_record(id: str) -> dict[str, Any]:
-        # an answer may list a question by its id alone: an earlier one may
-        # have held its record
-        if id in asked:
-            return asked[id]
+        # an answer may name a question by its id alone, or leave out how it
+        # ended: an earlier one may have held its record
         kept = received.reviews_resolved.get(id)
-        return kept.record if kept is not None else {"id": id}
+        listed = asked.get(id, {"id": id})
+        return {
+            **(kept.record if kept is not None else {}),
+            **{name: value for name, value in listed.items() if value is not None},
+        }
 
     def write(fields: dict[str, Any]) -> None:
         transcript()._event(SentinelEvent.model_validate(fields))

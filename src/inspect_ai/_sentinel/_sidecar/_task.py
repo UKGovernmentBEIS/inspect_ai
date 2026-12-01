@@ -290,6 +290,15 @@ class TaskSidecars:
                         )
                         continue
 
+                    # an answer that names another sample is none: its store
+                    # and its counts are that sample's
+                    named = result.get("sample_uuid")
+                    if named is not None and named != sample_uuid:
+                        failed = f"the sentinel sidecar at {sidecar.proxy_url} answered for another sample"
+                        withheld = False
+                        registration.tally.copy_failed(began[id(registration)], failed)
+                        continue
+
                     # the answer always holds the store, if only an empty one: an
                     # answer without one is a failed copy, never an empty store
                     kept = result.get("store")
@@ -298,9 +307,7 @@ class TaskSidecars:
                         withheld = False
                         registration.tally.copy_failed(began[id(registration)], failed)
                         continue
-                    answered.append(
-                        (registration, parse_sample_totals(result, sample_uuid))
-                    )
+                    answered.append((registration, parse_sample_totals(result)))
 
                     for key, value in kept.items():
                         # which sentinel a scorer reads can't be told, and a
