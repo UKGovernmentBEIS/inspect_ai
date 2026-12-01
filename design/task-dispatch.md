@@ -360,10 +360,12 @@ run body so the run returns the logs it has. What it guarantees:
 
 Each attempt sets up the sandboxes its selected seed samples need
 (`startup_sandboxes`, bound to `SandboxManager.start_for_samples`) after it
-registers and its task-start hooks run, before its first sample, and a
-`SampleSource` task's feeder does the same for the samples it adds
-(`test_setup_runs_in_the_attempt_after_registration`). A preview sets up
-nothing (`test_preview_runs_no_setup`).
+registers and its task-start hooks run, before its first sample
+(`test_setup_runs_in_the_attempt_after_registration`). A `SampleSource`
+task's feeder does the same for the samples it adds
+(`startup_added_sandboxes`, bound to `SandboxManager.start_for_added_samples`),
+where a failed setup fails the samples that need it rather than the task. A
+preview sets up nothing (`test_preview_runs_no_setup`).
 
 - **Shared configurations.** `SandboxManager` is run-wide. A setup is
   identified by the resolved sandbox spec, the task's directory and the

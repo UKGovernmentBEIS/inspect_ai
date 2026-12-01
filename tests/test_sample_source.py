@@ -1406,7 +1406,19 @@ class _EventsSandbox(SandboxEnvironment):
     async def task_init(
         cls, task_name: str, config: SandboxEnvironmentConfigType | None
     ) -> None:
-        _sandbox_events.append(f"task_init:{_config_name(config)}")
+        name = _config_name(config)
+        _sandbox_events.append(f"task_init:{name}")
+        if name.startswith("bad"):
+            raise RuntimeError(f"task_init failed for {name}")
+
+    @override
+    @classmethod
+    async def task_init_environment(
+        cls, config: SandboxEnvironmentConfigType | None, metadata: dict[str, str]
+    ) -> dict[str, str]:
+        if "bad_env" in metadata:
+            raise RuntimeError("task_init_environment failed")
+        return {}
 
     @override
     @classmethod
@@ -1576,6 +1588,101 @@ def test_sample_source_sandbox_same_config_not_reinited() -> None:
     assert _sandbox_events.count("task_init:A") == 1
     assert _sandbox_events.count("sample_init:A") == 2
     assert _sandbox_events.count("task_cleanup:A") == 1
+
+
+class _AddedSandboxSource(SampleSource):
+    """Seeds one sample, then adds each batch once nothing is in flight."""
+
+    def __init__(self, batches: list[list[Sample]]) -> None:
+        self._batches = batches
+
+    def initial_samples(self) -> list[Sample]:
+        return [Sample(id="seed", input="seed", target="ok")]
+
+    async def next_samples(self) -> list[Sample] | None:
+        return self._batches.pop(0) if self._batches else None
+
+
+def test_sample_source_failed_sandbox_setup_fails_only_its_samples() -> None:
+    # an added sample whose configuration fails setup (task_init, or resolving
+    # its configuration) errors alone: the task and its other samples carry
+    # on, and the failed configuration is not set up again in the run, not
+    # for a later batch nor for a sample's error retry
+    _sandbox_events.clear()
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    good = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="B"))
+    source = _AddedSandboxSource(
+        [
+            [
+                Sample(id="bad1", input="bad1", target="ok", sandbox=bad),
+                Sample(id="good", input="good", target="ok", sandbox=good),
+            ],
+            [
+                Sample(id="bad2", input="bad2", target="ok", sandbox=bad),
+                Sample(
+                    id="bad_env", input="bad_env", target="ok", metadata={"bad_env": 1}
+                ),
+            ],
+        ]
+    )
+
+    logs = eval(
+        Task(
+            dataset=source,
+            solver=[generate()],
+            sandbox=SandboxEnvironmentSpec("source_events", _SandboxConfig(name="A")),
+            fail_on_error=False,
+        ),
+        model="mockllm/model",
+        retry_on_error=1,
+        display="none",
+    )
+
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    errors = {
+        sample.id: sample.error.message if sample.error else None
+        for sample in logs[0].samples
+    }
+    assert errors["seed"] is None and errors["good"] is None
+    for id in ["bad1", "bad2"]:
+        message = errors[id]
+        assert message is not None
+        assert "Sandbox setup failed" in message
+        assert "task_init failed for bad" in message
+    assert errors["bad_env"] is not None
+    assert "Sandbox setup failed" in errors["bad_env"]
+    assert "task_init_environment failed" in errors["bad_env"]
+    retried = {sample.id: len(sample.error_retries or []) for sample in logs[0].samples}
+    assert retried["bad1"] == 1 and retried["bad2"] == 1
+    assert _sandbox_events.count("task_init:bad") == 1
+    assert "sample_init:bad" not in _sandbox_events
+    assert "task_cleanup:bad" not in _sandbox_events
+    assert _sandbox_events.count("sample_init:B") == 1
+
+
+def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None:
+    # the failed setup is an ordinary sample error: under the default
+    # fail_on_error it fails the task as any sample error does
+    _sandbox_events.clear()
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    source = _AddedSandboxSource(
+        [[Sample(id="bad1", input="bad1", target="ok", sandbox=bad)]]
+    )
+
+    logs = eval(
+        Task(dataset=source, solver=[generate()]),
+        model="mockllm/model",
+        display="none",
+    )
+
+    assert logs[0].status == "error"
+    assert logs[0].error is not None
+    assert "Sandbox setup failed" in logs[0].error.message
+    assert "task_init failed for bad" in logs[0].error.message
+    assert logs[0].samples is not None
+    [errored] = [sample for sample in logs[0].samples if sample.id == "bad1"]
+    assert errored.error is not None
 
 
 class _EarlyStoppingStub:

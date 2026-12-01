@@ -248,14 +248,26 @@ dropping samples.
 - **Sandboxes**: each task's attempt sets up its seed samples' sandboxes
   after its task-start hooks, and the feeder does the same *incrementally* for
   samples the source adds: each added batch goes through
-  `SandboxManager.start_for_samples` (threaded into the task as
-  `TaskRunOptions.startup_sandboxes`) before spawning, so a sandbox config
-  first seen in an added sample — including the task-level config when the
-  seed is empty — still gets `task_init` (image build/pull, validation) and a
-  registered `task_cleanup`. Already-started configs are a set-membership
-  no-op. Per-sample sandboxes then run via `sandboxenv_context` as usual.
+  `SandboxManager.start_for_added_samples` (threaded into the task as
+  `TaskRunOptions.startup_added_sandboxes`) before spawning, so a sandbox
+  config first seen in an added sample — including the task-level config when
+  the seed is empty — still gets `task_init` (image build/pull, validation)
+  and a registered `task_cleanup`. Already-started configs are a
+  set-membership no-op. Per-sample sandboxes then run via `sandboxenv_context`
+  as usual.
+- **A failed setup for an added sample fails that sample, not the task.**
+  When resolving an added sample's sandbox config or running its config's
+  `task_init` raises, the error is recorded for each sample of the batch that
+  needs it, and the sample raises it (wrapped as "Sandbox setup failed") where
+  its sandbox would start: an ordinary sample error, with its error retries,
+  counted under `fail_on_error`. The task and its other samples carry on. A
+  config whose `task_init` failed is not set up again in the run: later
+  samples that need it get the same error at once
+  (`test_sample_source_failed_sandbox_setup_fails_only_its_samples`). A seed
+  sample's failed setup still fails the attempt, and a task retry sets it up
+  again.
 - **Provider state a late `task_init` registers is owned by the run, not
-  the feeder.** `start_for_samples` runs inside the feeder task, which
+  the feeder.** `start_for_added_samples` runs inside the feeder task, which
   `SampleScheduler.run` starts as a *sibling* of the sample tasks; the
   run-level `task_cleanup` runs in `eval_run`'s own context. A `ContextVar`
   a provider *binds* in `task_init` on this path is therefore visible to
