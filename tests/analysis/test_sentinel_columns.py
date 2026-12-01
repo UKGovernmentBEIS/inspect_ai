@@ -3,12 +3,14 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Literal
 
 import pandas as pd
 import pytest
 
 from inspect_ai import Task, eval
 from inspect_ai.analysis import (
+    EvalModel,
     EvalSentinelStats,
     EventTiming,
     SampleColumn,
@@ -19,9 +21,14 @@ from inspect_ai.analysis import (
     samples_df,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import SentinelEvent
-from inspect_ai.event._sentinel import SentinelRemote, SentinelRemoteHumanReview
-from inspect_ai.log import read_eval_log, write_eval_log
+from inspect_ai.event import Event, SentinelEvent
+from inspect_ai.event._sentinel import (
+    SentinelRemote,
+    SentinelRemoteHumanReview,
+    SentinelRemoteModel,
+)
+from inspect_ai.log import EvalLog, read_eval_log, write_eval_log
+from inspect_ai.log._recorders.eval import EvalRecorder
 from inspect_ai.log._sentinel_stats import (
     SentinelRemoteStats,
     SentinelStats,
@@ -30,6 +37,7 @@ from inspect_ai.log._sentinel_stats import (
 )
 
 OLD_LOGS = Path(__file__).parent / "test_logs"
+OLD_LOG = OLD_LOGS / "2025-05-12T20-28-13-04-00_popularity.json"
 
 STARTED = datetime(2026, 12, 1, 9, 0, 0, tzinfo=timezone.utc)
 ENDED = datetime(2026, 12, 1, 9, 0, 2, tzinfo=timezone.utc)
@@ -86,6 +94,7 @@ EVENTS = [
             request_received=STARTED,
             reply_received=ENDED,
             trimmed=True,
+            models=[SentinelRemoteModel(role="monitor", model="openai/judge")],
             human_reviews=[
                 SentinelRemoteHumanReview(
                     id="q1", decision="reject", resolution="answered"
@@ -105,6 +114,19 @@ EVENTS = [
         status="reported",
         suspicion={"harm": 0.2, "deceit": 0.9},
     ),
+    # a monitor that raised, which asked for an audit
+    SentinelEvent(
+        factory="risk",
+        path="root/risk",
+        function="judge",
+        step_id="gen_1",
+        conversation="main",
+        stage="model_output",
+        kind="observation",
+        status="error",
+        error="ValueError: no score",
+        audit=True,
+    ),
     # a step that wasn't judged
     SentinelEvent(
         factory="",
@@ -119,30 +141,45 @@ EVENTS = [
 ]
 
 
-@pytest.fixture(scope="module", params=["eval", "json"])
-def log(
-    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+def _write(
+    dir: Path,
+    format: Literal["eval", "json"],
+    events: list[SentinelEvent],
+    first_stats: dict[str, SentinelStats] | None,
+    second_stats: dict[str, SentinelStats] | None,
 ) -> str:
-    """A log with sentinel events and stats, as an eval under a sentinel writes it."""
-    dir = str(tmp_path_factory.mktemp("logs"))
+    """Write a log with sentinel events and stats, as an eval under a sentinel does."""
     [ran] = eval(
         Task(dataset=[Sample(input="Hi."), Sample(input="Hello.")]),
         model="mockllm/model",
-        log_dir=dir,
-        log_format=request.param,
+        log_dir=str(dir),
+        log_format=format,
         display="none",
     )
     ran = read_eval_log(ran.location)
     assert ran.samples is not None
     first, second = ran.samples
-    first.events = [*first.events, *EVENTS]
-    first.sentinel_stats = {"root": COMPLETE}
-    second.sentinel_stats = {"root": WITHHELD}
+    first.events = [*first.events, *events]
+    first.sentinel_stats = first_stats
+    second.sentinel_stats = second_stats
     ran.stats.sentinel_stats = eval_sentinel_stats(
         sample.sentinel_stats for sample in ran.samples
     )
     write_eval_log(ran, ran.location)
     return ran.location
+
+
+@pytest.fixture(scope="module", params=["eval", "json"])
+def log(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> str:
+    return _write(
+        tmp_path_factory.mktemp("logs"),
+        request.param,
+        EVENTS,
+        {"root": COMPLETE},
+        {"root": WITHHELD},
+    )
 
 
 def _events(log: str) -> "pd.DataFrame":
@@ -156,8 +193,8 @@ def _events(log: str) -> "pd.DataFrame":
 def test_events_df_reads_a_sentinel_events_fields_and_times(log: str) -> None:
     df = _events(log)
 
-    assert len(df) == 4
-    monitor, decision, _, unjudged = (row for _, row in df.iterrows())
+    assert len(df) == 5
+    monitor, decision, _, raised, unjudged = (row for _, row in df.iterrows())
     assert monitor["sentinel_event_factory"] == "risk"
     assert monitor["sentinel_event_path"] == "root/risk"
     assert monitor["sentinel_event_function"] == "judge"
@@ -172,6 +209,11 @@ def test_events_df_reads_a_sentinel_events_fields_and_times(log: str) -> None:
     assert pd.isna(monitor["sentinel_event_remote_proxy_url"])
     assert decision["sentinel_event_action"] == "reject"
     assert pd.isna(decision["completed"])
+    assert raised["sentinel_event_error"] == "ValueError: no score"
+    assert (raised["sentinel_event_audit"], monitor["sentinel_event_audit"]) == (
+        True,
+        False,
+    )
     assert (
         unjudged["sentinel_event_status"],
         unjudged["sentinel_event_reason"],
@@ -185,7 +227,9 @@ def test_events_df_reads_a_sentinel_events_remote_fields(log: str) -> None:
     assert remote["sentinel_event_remote_request_id"] == "irid-1"
     assert remote["sentinel_event_remote_request_received"] == STARTED
     assert remote["sentinel_event_remote_reply_received"] == ENDED
-    assert bool(remote["sentinel_event_remote_trimmed"]) is True
+    assert remote["sentinel_event_remote_trimmed"] is True
+    [model] = json.loads(remote["sentinel_event_remote_models"])
+    assert (model["role"], model["model"]) == ("monitor", "openai/judge")
     [review] = json.loads(remote["sentinel_event_remote_human_reviews"])
     assert (review["id"], review["resolution"]) == ("q1", "answered")
 
@@ -208,22 +252,8 @@ def test_events_df_reads_suspicion(log: str) -> None:
     assert single.iloc[0] == 0.5
 
 
-def test_samples_df_reads_sentinel_stats_without_the_sample(
-    log: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from inspect_ai.analysis._dataframe.samples import table
-
-    def loads(*args: object, **kwargs: object) -> None:
-        raise AssertionError("A sample was loaded.")
-
-    # what a column of the full sample is read with
-    full = SampleColumn("messages", path="messages")
-    with monkeypatch.context() as patched:
-        patched.setattr(table, "read_eval_log_async", loads)
-        with pytest.raises(AssertionError, match="A sample was loaded"):
-            samples_df(log, columns=[full])
-
-        df = samples_df(log, columns=SampleSentinelStats)
+def test_samples_df_reads_sentinel_stats(log: str) -> None:
+    df = samples_df(log, columns=SampleSentinelStats)
 
     complete, withheld = (json.loads(stats) for stats in df["sentinel_stats"])
     assert complete["root"]["complete"] is True
@@ -246,6 +276,84 @@ def test_evals_df_reads_the_evals_sentinel_stats(log: str) -> None:
     assert (root["samples"], root["incomplete_samples"]) == (1, 1)
     assert root["actions"] == {"reject": 1, "proceed": 1}
     assert root["model_calls"] == 4
+
+
+def test_samples_df_reads_sentinel_stats_without_an_eval_logs_samples(
+    log: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not log.endswith(".eval"):
+        pytest.skip("a .json log's summaries are made from its samples")
+    read_log = EvalRecorder.read_log
+
+    async def header_only(
+        location: str, header_only: bool = False, *args: Any, **kwargs: Any
+    ) -> EvalLog:
+        if not header_only:
+            raise AssertionError("The samples were loaded.")
+        return await read_log(location, True, *args, **kwargs)
+
+    monkeypatch.setattr(EvalRecorder, "read_log", header_only)
+    with pytest.raises(AssertionError, match="samples were loaded"):
+        samples_df(log, columns=[SampleColumn("messages", path="messages")])
+
+    assert len(samples_df(log, columns=SampleSentinelStats)) == 2
+
+
+def _sentinel_only(event: Event) -> bool:
+    return event.event == "sentinel"
+
+
+@pytest.mark.parametrize("parallel", [False, 2])
+def test_a_log_with_no_sentinel_events_gives_the_columns_and_no_rows(
+    log: str, parallel: bool | int
+) -> None:
+    columns = EvalModel + EventTiming + SentinelEventColumns
+    none = events_df(
+        OLD_LOGS, columns=columns, filter=_sentinel_only, parallel=parallel
+    )
+    assert len(none) == 0
+    assert {"event_id", "sample_id", "eval_id", "log", "model"} <= set(none.columns)
+    assert {column.name for column in SentinelEventColumns} <= set(none.columns)
+
+    # and beside a log with some, in either order
+    for logs in ([log, str(OLD_LOG)], [str(OLD_LOG), log]):
+        some = events_df(
+            logs, columns=columns, filter=_sentinel_only, parallel=parallel
+        )
+        assert len(some) == len(EVENTS)
+        assert set(some.columns) == set(none.columns)
+
+
+def test_parallel_reads_type_columns_as_serial_ones_do(tmp_path: Path) -> None:
+    # one log whose events are all a sidecar's, and one with none
+    logs = [
+        _write(tmp_path / name, "eval", events, None, None)
+        for name, events in (("inside", EVENTS[:1]), ("sidecar", EVENTS[1:2]))
+    ]
+    columns = EventTiming + SentinelEventColumns
+
+    serial, parallel = (
+        events_df(logs, columns=columns, filter=_sentinel_only, parallel=p)
+        for p in (False, 2)
+    )
+
+    assert parallel.dtypes.to_dict() == serial.dtypes.to_dict()
+    trimmed = parallel["sentinel_event_remote_trimmed"]
+    assert pd.isna(trimmed.iloc[0]) and trimmed.iloc[1] is True
+    assert parallel["sentinel_event_remote_request_received"].dt.year.iloc[1] == 2026
+
+
+def test_a_sentinel_event_from_before_its_times_is_read_with_them_empty(
+    tmp_path: Path,
+) -> None:
+    log = _write(tmp_path, "json", [EVENTS[2]], None, None)
+
+    [(_, event)] = _events(log).iterrows()
+
+    assert event["sentinel_event_factory"] == "dims"
+    assert pd.isna(event["completed"]) and pd.isna(event["working_time"])
+    assert pd.isna(event["sentinel_event_execution_id"])
+    assert pd.isna(event["sentinel_event_remote_trimmed"])
 
 
 def test_a_log_from_before_the_fields_is_read_with_them_empty() -> None:
