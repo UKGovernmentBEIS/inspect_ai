@@ -2411,6 +2411,10 @@ class _Driver:
             or event.review_cancelled
             or not completes(event.error)
             or call.after_span in self.failed
+            # a native call that ran did so in its tool span: one without
+            # failed before its tool (an approver that raised, a span that
+            # could not be allocated)
+            or tool_span is None
         ):
             return
         after_span = call.after_span

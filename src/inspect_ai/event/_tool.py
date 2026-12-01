@@ -223,6 +223,9 @@ class ToolEvent(BaseEvent):
     _cancelled: bool | None = None
     """Was this tool call cancelled?"""
 
+    _entered: bool = False
+    """Did the call reach its tool body (live only; not logged)?"""
+
     _cancel_fn: Callable[[], None] | None = None
     """Function which can be used to cancel the tool call."""
 
