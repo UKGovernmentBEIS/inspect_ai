@@ -143,6 +143,8 @@ The declaration is written to the eval log as `log.eval.headline_metric`, and th
 
 The `grouped()` function applies a given metric to subgroups of samples defined by a key in sample `metadata`, creating a separate metric for each group along with an `"all"` metric that aggregates across all samples or groups. Each sample must have a value for whatever key is used for grouping.
 
+The aggregate is listed first and supplies the default headline when `grouped()` is the first metric of the first score. Groups follow in order by the string form of their values. With `all=False`, declare a `headline_metric` to choose the group to display.
+
 For example, let's say you wanted to create a separate accuracy metric for each distinct "category" variable defined in `Sample` metadata:
 
 ``` python

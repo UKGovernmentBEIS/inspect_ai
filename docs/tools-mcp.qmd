@@ -206,7 +206,7 @@ return Task(
 
 For general purpose custom agents, you will also likely want to use the `mcp_connection()` connect manager to preserve connection state throughout your tool use loop. For example, here is a web surfer agent that uses web search along with a memory server:
 
-```` python
+``` python
 @agent
 def web_surfer() -> Agent:
     async def execute(state: AgentState) -> AgentState:
@@ -238,7 +238,6 @@ def web_surfer() -> Agent:
 
     return execute
 ```
-````
 
 Note that the `mcp_connection()` function can take an arbitrary list of `tools` and will discover and connect to any MCP-based `ToolSource` in the list. So if your agent takes a `tools` parameter you can just forward it on. For example:
 

@@ -76,7 +76,7 @@ def policy_reviewer(policies: str | list[ReviewPolicy]) -> Reviewer:
                 decision="continue",
                 explanation=f"No reviewer took the escalation for tool {call.function}",
             )
-            record_review("policy", message, call, unheard)
+            record_review("policy", message, call, unheard, result)
             return unheard
         return Review(decision="continue")
 
