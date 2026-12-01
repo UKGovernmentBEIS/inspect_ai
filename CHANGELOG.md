@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.294](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.293...0.3.294) (2026-12-01)
+
+
+### Features
+
+* **sentinel:** a sentinel inside Inspect records when each check ran and how long it took ([#6859](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6859)) ([327f1bb](https://github.com/UKGovernmentBEIS/inspect_ai/commit/327f1bb8d538f9c8738106cf09186c09067f4f18))
+* **sentinel:** a sentinel sidecar's times, unjudged stages and totals are in the eval log ([#6881](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6881)) ([f1de9ca](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f1de9cad954c3c84970fc0c08bede08d03953a58))
+
+
+### Bug Fixes
+
+* inspect ctl config --max-connections reaches models that start generating after the retune ([#6874](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6874)) ([2827765](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2827765b65f13834647e5bf30fb3ebb7a03c2276))
+* multi-epoch eval no longer aborts when a metric rejects partial epochs during progress or cancellation ([#6873](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6873)) ([696ee53](https://github.com/UKGovernmentBEIS/inspect_ai/commit/696ee53ba22437f08800f694cfdabd40e6295ac4))
+* retry GitHub's HTTP 618 in download() ([#6883](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6883)) ([eb6fa8c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/eb6fa8c14437b3ed01a3cd1c490ebcbc5c56531e))
+* **sentinel:** show when sidecar approval requests expire ([#6845](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6845)) ([8fa0ab2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8fa0ab2d637a8b965a90e76a9e23130b0f1ed904))
+* support inspect-scout 0.7.0's async-generator _scan_one in eval_set scanners ([#6888](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6888)) ([4932aec](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4932aecd2b7fbca67da538f3c097ab9624181869))
+
 ## [0.3.293](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.292...0.3.293) (2026-12-01)
 
 
