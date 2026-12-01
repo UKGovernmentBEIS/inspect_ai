@@ -8,9 +8,6 @@ from pathlib import Path
 
 from inspect_ai.util import CheckpointSource
 from inspect_ai.util._checkpoint import CheckpointConfig, CheckpointSampleConfig
-from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
-    checkpoint_source_from_config,
-)
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     sample_checkpoints_dir,
 )
@@ -19,7 +16,7 @@ from inspect_ai.util._checkpoint._resume_copy import copy_source_payload
 from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
 from inspect_ai.util._checkpoint.config import (
     CheckpointDisabled,
-    merge_checkpoint_configs,
+    checkpoint_source_from_config,
 )
 from inspect_ai.util._checkpoint.resume import resolve_resume_checkpoint
 
@@ -35,20 +32,6 @@ def _checkpoint_json(checkpoint_id: int) -> str:
         host=SnapshotDetails(snapshot_id="s", size_bytes=100, duration_ms=10),
         sandboxes={},
     ).model_dump_json()
-
-
-def test_source_merge_eval_wins_over_task():
-    a = CheckpointSource(log="a.eval", sample_id=1)
-    b = CheckpointSource(log="b.eval", sample_id=1)
-    merged = merge_checkpoint_configs(
-        CheckpointConfig(source=a), None, CheckpointConfig(source=b)
-    )
-    assert merged is not None and merged.source == b
-
-
-def test_source_absent_by_default():
-    merged = merge_checkpoint_configs(CheckpointConfig(), None, None)
-    assert merged is not None and merged.source is None
 
 
 def test_sample_layer_cannot_set_source():

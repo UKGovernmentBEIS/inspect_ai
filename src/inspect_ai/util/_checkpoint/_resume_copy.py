@@ -34,6 +34,13 @@ The design is one rule with two supports:
 Resume detection then never looks past a sample's own dir
 (``resolve_resume_checkpoint``): a sample either has a committed
 checkpoint in this attempt or it runs fresh.
+
+The second entry point, ``copy_source_payload``, seeds one sample's dirs
+from a checkpoint of a sample in another eval (a ``CheckpointSource``)
+when an eval starts, not when it is retried. It copies the source sample
+dir once per epoch, cut at the chosen checkpoint, and adds a source
+record (``source.json``) to each copy. It runs before ``log_start`` for
+the same reason as the retry copy, and only reads the source.
 """
 
 from __future__ import annotations
@@ -57,20 +64,16 @@ from inspect_ai._util.trace import trace_action
 from ._async_fs import async_mkdir
 from ._layout._paths import contained_component, contained_relative
 from ._layout.sample_checkpoints_dir import (
-    _load_model_json,
-    _read_checkpoint_file,
-    _write_model_json,
+    SOURCE_RECORD_FILE,
     checkpoint_file_id,
+    resolve_source_checkpoint_id,
     sample_checkpoints_dir,
-    scan_latest_committed_id,
+    write_source_record,
 )
 from ._layout.schemas import CheckpointSourceRecord
 from .config import CheckpointSource
 
 logger = getLogger(__name__)
-
-SOURCE_RECORD_FILE = "source.json"
-"""The source record's name, at the top level of a sample checkpoints dir."""
 
 # How many samples copy concurrently during the startup copy, and how
 # many files copy concurrently within one sample dir. Their product is
@@ -178,7 +181,7 @@ async def copy_source_payload(
             f"dir {source_eval_dir}"
         )
     source_dir = sample_checkpoints_dir(source_eval_dir, source.sample_id, source.epoch)
-    checkpoint_id = await _resolve_source_checkpoint(source_dir, source.checkpoint_id)
+    checkpoint_id = await resolve_source_checkpoint_id(source_dir, source.checkpoint_id)
     rels = [
         rel
         for rel in await _list_payload(source_dir)
@@ -198,7 +201,7 @@ async def copy_source_payload(
         )
         async with limiter:
             await _copy_payload_data(source_dir, destination_dir, rels)
-            await _write_model_json(f"{destination_dir}/{SOURCE_RECORD_FILE}", record)
+            await write_source_record(destination_dir, record)
 
     with trace_action(
         logger,
@@ -207,41 +210,6 @@ async def copy_source_payload(
     ):
         await tg_collect([partial(copy_epoch, epoch) for epoch in epochs])
     return checkpoint_id
-
-
-async def _resolve_source_checkpoint(source_dir: str, checkpoint_id: int | None) -> int:
-    """The named checkpoint, which must parse; with none named, the latest committed one."""
-    if checkpoint_id is None:
-        latest = await scan_latest_committed_id(source_dir)
-        if latest is None:
-            raise ValueError(
-                f"checkpoint source: no committed checkpoint in {source_dir}"
-            )
-        return latest
-    try:
-        checkpoint = await _read_checkpoint_file(source_dir, checkpoint_id)
-    except FileNotFoundError:
-        raise ValueError(
-            f"checkpoint source: checkpoint {checkpoint_id} not found in {source_dir}"
-        ) from None
-    if checkpoint is None:
-        raise ValueError(
-            f"checkpoint source: checkpoint {checkpoint_id} in {source_dir} "
-            "does not parse"
-        )
-    return checkpoint_id
-
-
-async def read_source_record(
-    sample_checkpoints_dir: str,
-) -> CheckpointSourceRecord | None:
-    """The record of the source a sample dir was seeded from; ``None`` if it was not."""
-    try:
-        return await _load_model_json(
-            f"{sample_checkpoints_dir}/{SOURCE_RECORD_FILE}", CheckpointSourceRecord
-        )
-    except FileNotFoundError:
-        return None
 
 
 async def _dir_names(base: str) -> list[str]:

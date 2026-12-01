@@ -236,6 +236,20 @@ def checkpoint_vetoed(
     return isinstance(task, CheckpointDisabled) or isinstance(eval_, CheckpointDisabled)
 
 
+def checkpoint_source_from_config(
+    task: CheckpointConfig | None, eval_: CheckpointConfig | None
+) -> CheckpointSource | None:
+    """Resolve the configured checkpoint source (eval layer wins over task).
+
+    Ignores a veto (``checkpoint=False``), so callers can report a source
+    that disabled checkpointing leaves unusable.
+    """
+    for layer in (eval_, task):
+        if layer is not None and layer.source is not None:
+            return layer.source
+    return None
+
+
 @dataclass
 class ResolvedCheckpointConfig:
     """Merged checkpoint config — the runtime contract for sample execution.
@@ -254,7 +268,6 @@ class ResolvedCheckpointConfig:
     sandbox_snapshots: dict[str, SandboxSnapshotConfig] = field(default_factory=dict)
     retention: Literal["delete", "retain"] = "delete"
     checkpoints_location: str | None = None
-    source: CheckpointSource | None = None
     max_consecutive_failures: int | None = None
     max_sandbox_snapshot_bytes: int = DEFAULT_MAX_SANDBOX_SNAPSHOT_BYTES
     on_checkpoint: OnCheckpointCallback | None = None
@@ -356,12 +369,9 @@ def merge_checkpoint_configs(
     checkpoints_location: str | None = None
     retention: Literal["delete", "retain"] | None = None
     max_sandbox_snapshot_bytes: int | None = None
-    source: CheckpointSource | None = None
     for layer in (task, eval_):
         if layer is None:
             continue
-        if layer.source is not None:
-            source = layer.source
         if layer.checkpoints_location is not None:
             checkpoints_location = layer.checkpoints_location
         if layer.retention is not None:
@@ -404,7 +414,6 @@ def merge_checkpoint_configs(
         sandbox_snapshots=resolved_snapshots,
         retention=retention if retention is not None else "delete",
         checkpoints_location=checkpoints_location,
-        source=source,
         max_consecutive_failures=max_consecutive_failures,
         max_sandbox_snapshot_bytes=(
             max_sandbox_snapshot_bytes

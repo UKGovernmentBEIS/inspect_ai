@@ -1627,10 +1627,10 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         An s3 → s3 pair copies server-side (single `CopyObject` — capped
         at 5GB per object by S3, well above any file this codebase
         copies; restic pack files top out at 128MiB). A local
-        destination's parent directory must already exist. Pairs
-        with a non-s3 remote source and an s3 destination spool
-        through a temporary file; other pairs involving a non-s3 remote
-        (gs://, az://, ...) buffer the file through memory — never `to_thread` over fsspec's own event-loop
+        destination's parent directory must already exist. A non-s3
+        remote (gs://, az://, ...) to s3 copy spools through a temporary
+        file. Only a remote to non-s3 remote copy buffers the file
+        through memory — never `to_thread` over fsspec's own event-loop
         thread (deadlock hazard; see AGENTS.md), and fine for the file
         sizes above.
         """

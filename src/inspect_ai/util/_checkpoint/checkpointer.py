@@ -56,16 +56,6 @@ class Checkpointer(Protocol):
     """
 
     @property
-    def resume_origin(self) -> Literal["retry", "source"] | None:
-        """Where a resume came from.
-
-        ``"source"`` when it starts from another eval's checkpoint,
-        ``"retry"`` when it follows a crash or retry, ``None`` when
-        ``attempt`` is ``"initial"``.
-        """
-        ...
-
-    @property
     def attempt(self) -> Literal["initial", "resume", "resume_for_scoring"]:
         """Why this session is running.
 
@@ -78,6 +68,16 @@ class Checkpointer(Protocol):
         - ``"resume_for_scoring"`` — prior agent loop finished cleanly
           but scoring crashed; agent should restore tracked state and
           return immediately so scoring can re-run.
+        """
+        ...
+
+    @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        """Where a resume came from.
+
+        ``"source"`` when it starts from another eval's checkpoint,
+        ``"retry"`` when it follows a crash or retry, ``None`` when
+        ``attempt`` is ``"initial"``.
         """
         ...
 

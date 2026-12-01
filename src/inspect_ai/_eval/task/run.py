@@ -188,7 +188,6 @@ from inspect_ai.solver._solver import Solver
 from inspect_ai.solver._task_state import sample_state, set_sample_state, state_jsonable
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint._layout import (
-    checkpoint_source_from_config,
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
 )
@@ -200,6 +199,7 @@ from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
 from inspect_ai.util._checkpoint.config import (
     CheckpointConfig,
+    checkpoint_source_from_config,
     merge_checkpoint_configs,
 )
 from inspect_ai.util._checkpoint.resume import resolve_resume_checkpoint

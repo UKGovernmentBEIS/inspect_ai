@@ -13,10 +13,10 @@ from __future__ import annotations
 from typing import Literal
 
 from ._layout.sample_checkpoints_dir import (
+    read_source_record,
     sample_checkpoints_dir,
     scan_latest_committed_checkpoint,
 )
-from ._resume_copy import read_source_record
 from .checkpointer import ResumeCheckpoint
 
 

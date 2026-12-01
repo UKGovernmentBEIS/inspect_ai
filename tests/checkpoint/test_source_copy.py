@@ -17,6 +17,7 @@ from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.util import CheckpointSource
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    read_source_record,
     sample_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._layout.schemas import (
@@ -24,10 +25,7 @@ from inspect_ai.util._checkpoint._layout.schemas import (
     CheckpointSourceRecord,
     SnapshotDetails,
 )
-from inspect_ai.util._checkpoint._resume_copy import (
-    copy_source_payload,
-    read_source_record,
-)
+from inspect_ai.util._checkpoint._resume_copy import copy_source_payload
 
 S3_BUCKET = "s3://test-bucket"
 
