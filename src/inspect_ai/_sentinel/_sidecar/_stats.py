@@ -1,0 +1,295 @@
+"""What a sidecar did over a sample's final attempt, for `EvalSample.sentinel_stats`.
+
+The counts are the sidecar's, from `sample_result`, which Inspect asks for at each copy of monitor state: before each scoring, and when it saves a failed sample. The model calls are Inspect's own count of the calls it sent through the sidecar.
+"""
+
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from inspect_ai.event._sentinel import SentinelAction, SentinelStage
+from inspect_ai.log._sentinel_stats import (
+    SentinelHumanReviewCounts,
+    SentinelRemoteStats,
+    SentinelStats,
+    SentinelStepCounts,
+)
+
+if TYPE_CHECKING:
+    from ._endpoint import Sidecar
+
+_Count = Annotated[int, Field(ge=0)]
+
+UNRECORDED = frozenset({"unknown", "dropped"})
+"""What the sidecar says of its records of a call it keeps no record of: it never saw the call, refused it before keeping anything, or has forgotten it."""
+
+
+class _WireStepCounts(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    total: _Count
+    judged: _Count
+    unjudged: dict[str, _Count] = Field(default_factory=dict)
+
+
+class _WireReviewCounts(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    total: _Count
+    answered: _Count
+    timed_out: _Count
+    cancelled: dict[str, _Count] = Field(default_factory=dict)
+
+
+class _WireTotals(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    steps: dict[SentinelStage, _WireStepCounts]
+    actions: dict[SentinelAction, _Count] = Field(default_factory=dict)
+    human_reviews: _WireReviewCounts | None = None
+
+
+class SampleTotals(NamedTuple):
+    """What the sentinel did over the sample's attempt, as `sample_result` added it up."""
+
+    steps: dict[SentinelStage, SentinelStepCounts]
+    actions: dict[SentinelAction, int]
+    human_reviews: SentinelHumanReviewCounts | None
+
+
+def parse_sample_totals(result: dict[str, object]) -> SampleTotals | str:
+    """The totals in a `sample_result` answer, or why there are none.
+
+    A sidecar from before step 21 sends none. Totals this Inspect can't read, as with a stage or an action it doesn't know, are never taken for other counts, so the sample's counts are then unavailable.
+    """
+    if "steps" not in result:
+        return "the sidecar sent no counts, as an older sidecar doesn't"
+    try:
+        totals = _WireTotals.model_validate(
+            {
+                name: result[name]
+                for name in ("steps", "actions", "human_reviews")
+                if result.get(name) is not None
+            }
+        )
+    except ValidationError:
+        return "the sidecar's counts can't be read"
+    reviews = totals.human_reviews
+    return SampleTotals(
+        steps={
+            stage: SentinelStepCounts(
+                total=counts.total,
+                judged=counts.judged,
+                unjudged=dict(counts.unjudged),
+            )
+            for stage, counts in totals.steps.items()
+        },
+        actions=dict(totals.actions),
+        human_reviews=(
+            SentinelHumanReviewCounts(
+                total=reviews.total,
+                answered=reviews.answered,
+                timed_out=reviews.timed_out,
+                cancelled=sum(reviews.cancelled.values()),
+            )
+            if reviews is not None
+            else None
+        ),
+    )
+
+
+class _Request(NamedTuple):
+    """What the sidecar last said of a request the attempt sent through it."""
+
+    records: str | None = None
+    """Its records of the request, or None before it answered, or where it didn't say."""
+    settled: bool = False
+    """Whether it has nothing left to judge of the request, as far as Inspect knows: its answer was final, or it holds nothing of it."""
+
+
+class CopyBegan(NamedTuple):
+    """How things stood for an attempt at a sidecar when a copy of its monitor state began."""
+
+    number: int
+    """The copy's number, from 1. Copies can overlap, as when an agent scores twice at once, and settle out of order."""
+    sends: int
+    """The sends of the attempt's requests through the sidecar so far."""
+    settled: bool
+    """Whether the sidecar had nothing left to judge of the attempt's requests, as far as Inspect knew."""
+
+
+class _Answered(NamedTuple):
+    began: CopyBegan
+    totals: SampleTotals | str
+
+
+_FINAL_STATES = frozenset({"decided", "not_judged"})
+
+_PLACED_STATES = frozenset(
+    {"decided", "awaiting_reply", "awaiting_review", "awaiting_resend"}
+)
+"""The states of a request the sidecar read and took as its attempt's. One it is still reading, or couldn't read, may not be."""
+
+
+class AttemptTally:
+    """Inspect's count of one attempt's calls through a sidecar, and the sidecar's totals at the latest copy of monitor state that answered.
+
+    Args:
+        first: Whether the attempt is its sample's first. The sidecar counts by sample, and starts the counts again only when a request of a later attempt reaches it, so until one is known to have, the counts it sends may be an earlier attempt's.
+    """
+
+    def __init__(self, first: bool = True) -> None:
+        self._requests: dict[str, _Request] = {}
+        # every send of the attempt's requests, the provider SDK's retries and
+        # resends included
+        self._sends = 0
+        self._placed = first
+        self._copies = 0
+        self._answered: _Answered | None = None
+        # why the latest copy to begin failed, where it did
+        self._failed: str | None = None
+        self._withheld = False
+
+    def sent(self, request_id: str) -> None:
+        """Count a send of a request of the attempt through the sidecar."""
+        self._sends += 1
+        # asked about again after every send, a fetch of a held reply included
+        self._requests[request_id] = _Request()
+
+    def answered_about(self, request_id: str, result: dict[str, Any]) -> None:
+        """Keep what the sidecar said of a request the attempt sent, as it answers `request_result`."""
+        if request_id not in self._requests:
+            return
+        records, state = result.get("records"), result.get("state")
+        held = records == "held"
+        self._requests[request_id] = _Request(
+            records if isinstance(records, str) else None,
+            settled=not held or state in _FINAL_STATES,
+        )
+        stages = result.get("stages")
+        if held and (
+            state in _PLACED_STATES
+            or any(
+                isinstance(stage, dict) and stage.get("judged") is True
+                for stage in (stages if isinstance(stages, list) else [])
+            )
+        ):
+            self._placed = True
+
+    def copy_began(self) -> CopyBegan:
+        """Note that a copy of the attempt's monitor state began, which counts as failed until it is settled."""
+        self._copies += 1
+        self._failed = "the copy didn't finish"
+        self._withheld = False
+        return CopyBegan(
+            self._copies,
+            self._sends,
+            all(request.settled for request in self._requests.values()),
+        )
+
+    def copy_answered(self, began: CopyBegan, totals: SampleTotals | str) -> None:
+        """Settle a copy the sidecar answered, with the totals it sent."""
+        if self._answered is None or began.number > self._answered.began.number:
+            self._answered = _Answered(
+                began,
+                totals
+                if self._placed
+                else "the sidecar isn't known to have received a call of the sample's last attempt, so its counts may be an earlier attempt's",
+            )
+        if began.number == self._copies:
+            self._failed = None
+
+    def copy_failed(
+        self, began: CopyBegan, reason: str, withheld: bool = False
+    ) -> None:
+        """Settle a copy that failed, or that the sidecar refused because it withholds its results."""
+        if began.number == self._copies:
+            self._failed = reason
+            self._withheld = withheld
+
+    def stats(self, sidecar: "Sidecar", cancelled: bool) -> SentinelStats:
+        """The attempt's stats for the sidecar, once the sample won't be retried.
+
+        The counts are complete only where the latest copy answered, no call went through the sidecar after it began, and the sidecar had nothing left to judge when it began, as far as Inspect knew. Otherwise they are the latest answer's, where there is one, and `incomplete_reason` says why they fall short.
+
+        Args:
+            sidecar: The sidecar, as the attempt's latest request reached it.
+            cancelled: Whether the sample was cancelled. Its teardown asks the sidecar nothing.
+        """
+        remote = SentinelRemoteStats(
+            proxy_url=sidecar.proxy_url,
+            version=sidecar.version,
+            release=sidecar.release,
+            model_calls=len(self._requests),
+            unrecorded_calls=sum(
+                1
+                for request in self._requests.values()
+                if request.records in UNRECORDED
+            ),
+            results_withheld=sidecar.results_withheld,
+        )
+        answered = self._answered
+        if answered is None or isinstance(answered.totals, str):
+            return SentinelStats(
+                complete=False,
+                incomplete_reason=self._unanswered(sidecar, cancelled),
+                remote=remote,
+            )
+        if self._failed is not None:
+            reason: str | None = (
+                f"the latest copy of the sidecar's counts failed ({self._failed}), so they are an earlier copy's"
+            )
+        elif not answered.began.settled:
+            reason = "the sidecar may still have been judging a model call when its counts were copied"
+        elif answered.began.sends != self._sends:
+            reason = "model calls went through the sidecar after its counts were copied"
+        else:
+            reason = None
+        if reason is not None and cancelled:
+            reason += ", and the sample was then cancelled"
+        totals = answered.totals
+        return SentinelStats(
+            steps=totals.steps,
+            actions=totals.actions,
+            human_reviews=totals.human_reviews,
+            complete=reason is None,
+            incomplete_reason=reason,
+            remote=remote,
+        )
+
+    def _unanswered(self, sidecar: "Sidecar", cancelled: bool) -> str:
+        # why the attempt has no counts
+        if self._answered is not None and isinstance(self._answered.totals, str):
+            return self._answered.totals
+        if self._withheld or sidecar.results_withheld:
+            return "the sidecar withholds its results"
+        if self._failed is not None:
+            return f"no copy of the sidecar's counts succeeded: {self._failed}"
+        if cancelled:
+            return "the sample was cancelled before the sidecar's counts were copied"
+        return "the sidecar's counts were never copied"
+
+
+def with_sidecar_stats(
+    in_process: dict[str, SentinelStats] | None,
+    sidecars: list[tuple["Sidecar", SentinelStats]],
+) -> dict[str, SentinelStats] | None:
+    """A sample's `sentinel_stats`: the sentinel inside Inspect's, and an entry for each sidecar.
+
+    A sidecar's entry is keyed by the name of the sentinel its probe gave with its proxy's address, or by the address alone where it gave none, as an older sidecar or one that withholds its results doesn't. The address is always in the key, so that a sidecar has one key in every sample whatever other sentinels the sample had, and an eval's totals never add two sentinels of one name together.
+    """
+    merged = dict(in_process or {})
+    for sidecar, stats in sidecars:
+        name = (
+            f"{sidecar.sentinel} ({sidecar.proxy_url})"
+            if sidecar.sentinel is not None
+            else sidecar.proxy_url
+        )
+        key = name
+        # one address reached with two sets of credentials
+        number = 2
+        while key in merged:
+            key = f"{name} ({number})"
+            number += 1
+        merged[key] = stats
+    return merged or None

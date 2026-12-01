@@ -2496,6 +2496,31 @@ def test_a_persons_review_is_kept_in_the_evals_log(
     assert not [w for w in _warned(sample) if "wasn't used" in w]
 
 
+def test_a_call_whose_judged_reply_was_fetched_leaves_the_counts_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the fetch is another send of a request the sidecar has decided, and
+    # nothing more is judged of it
+    Person("approve").install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn()])
+    stand_in.methods["sample_result"] = lambda params: {
+        "sample_uuid": params["sample_uuid"],
+        "outcome": "proceed",
+        "store": {},
+        "steps": {"tool_call": {"total": 1, "judged": 1}},
+        "actions": {"proceed": 1},
+        "human_reviews": {"total": 1, "answered": 1, "timed_out": 0, "cancelled": {}},
+    }
+
+    sample = _sample(_run(stand_in))
+
+    assert len(stand_in.judged_reply_requests) == 1
+    assert sample.sentinel_stats is not None
+    [stats] = sample.sentinel_stats.values()
+    assert stats.complete, stats.incomplete_reason
+    assert stats.remote is not None and stats.remote.model_calls == 2
+
+
 def test_a_person_whose_answer_came_too_late_is_warned_it_wasnt_used(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

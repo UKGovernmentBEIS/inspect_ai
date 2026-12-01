@@ -44,6 +44,11 @@ from inspect_ai._sentinel._sidecar._received import (
     sending,
 )
 from inspect_ai._sentinel._sidecar._sign import model_request_message, sign
+from inspect_ai._sentinel._sidecar._stats import (
+    AttemptTally,
+    parse_sample_totals,
+    with_sidecar_stats,
+)
 from inspect_ai._sentinel._sidecar._task import (
     MONITOR_STATE_COPY,
     SDK_DEBUG_LOGGERS,
@@ -67,6 +72,13 @@ from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, ModelEvent, SentinelEvent, ToolEvent
 from inspect_ai.log import EvalLog, EvalSample
 from inspect_ai.log._samples import sample_active
+from inspect_ai.log._sentinel_stats import (
+    SentinelHumanReviewCounts,
+    SentinelRemoteStats,
+    SentinelStats,
+    SentinelStepCounts,
+    eval_sentinel_stats,
+)
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -145,12 +157,13 @@ async def _send_request(
     sample: SampleFacts,
     sample_uuid: str,
     attempt: int,
+    request_id: str = "irid-1",
 ) -> bool:
     # as the HTTP request hook does when a request of the attempt is sent:
     # the sample's registration is made sure of, then the request recorded
     registration = sidecars.attempt_registration(sidecar, sample, sample_uuid, attempt)
     fixed = await registration.ensure_registered(sidecar)
-    registration.record_request(sidecar)
+    registration.record_request(sidecar, request_id)
     return fixed
 
 
@@ -2014,7 +2027,7 @@ async def test_a_restart_found_while_monitor_state_is_copied_stops_the_copy() ->
         # the sidecar's answer is slow to arrive
         taken.set()
         stand_in.answer_after = answered
-        return _kept({"Tally:lookups": 1})(params)
+        return {**_kept({"Tally:lookups": 1})(params), **_COUNTED}
 
     stand_in = StandInSidecar(methods={"sample_result": result})
     sidecars = TaskSidecars("required", _FACTS)
@@ -2044,6 +2057,10 @@ async def test_a_restart_found_while_monitor_state_is_copied_stops_the_copy() ->
     assert "lost the sample partway" in str(error)
     assert store.get(MONITOR_STATE_COPY)["copied"] is False
     assert store.get("Tally:lookups") is None
+    # and neither are its counts
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.steps is None and not stats.complete
+    assert "lost the sample partway" in (stats.incomplete_reason or "")
 
 
 async def test_an_attempt_whose_first_registration_was_still_on_its_way_at_a_restart_lost_nothing() -> (
@@ -6134,6 +6151,611 @@ def test_a_failed_sample_is_saved_with_its_monitor_state() -> None:
     assert (again.scores or {})["_reads_monitor_state"].value == 1
     # the sidecar the first attempt called is still told the sample ended
     assert _ended(stand_in) == [sample.uuid]
+
+
+_COUNTED: dict[str, Any] = {
+    "steps": {
+        "model_output": {"total": 2, "judged": 1, "unjudged": {"provider_error": 1}},
+        "tool_call": {"total": 3, "judged": 3},
+    },
+    "actions": {"proceed": 1, "reject": 1, "modify": 1},
+    "human_reviews": {
+        "total": 4,
+        "answered": 1,
+        "timed_out": 1,
+        "cancelled": {"sample_ended": 1, "stopped": 1},
+    },
+}
+
+_COUNTED_LATER: dict[str, Any] = {
+    "steps": {"model_output": {"total": 5, "judged": 5}},
+    "actions": {"proceed": 5},
+    "human_reviews": {"total": 0, "answered": 0, "timed_out": 0, "cancelled": {}},
+}
+
+_NAMED = {
+    "service": "inspect_sentinel",
+    "versions": [1],
+    "release": "whole",
+    "results_withheld": False,
+    "sentinel": "weather_rule",
+}
+
+
+def _counts(
+    *totals: dict[str, Any] | None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    # `sample_result`, answering each copy in turn with its totals, the last
+    # for the rest; None answers that the sidecar holds nothing for the sample
+    answers = list(totals)
+
+    def answer(params: dict[str, Any]) -> dict[str, Any]:
+        counted = answers.pop(0) if len(answers) > 1 else answers[0]
+        if counted is None:
+            return {"error": {"code": -32002, "message": "nothing for the sample"}}
+        return {
+            "sample_uuid": params["sample_uuid"],
+            "outcome": "proceed",
+            "store": {},
+            **counted,
+        }
+
+    return answer
+
+
+_NAMED_KEY = "weather_rule (http://proxy.test)"
+
+
+def _stats_of(sample: EvalSample, name: str = _NAMED_KEY) -> SentinelStats:
+    assert sample.sentinel_stats is not None
+    assert list(sample.sentinel_stats) == [name]
+    return sample.sentinel_stats[name]
+
+
+def test_a_sample_has_the_sidecars_totals_and_inspects_count_of_its_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def result(params: dict[str, Any]) -> dict[str, Any]:
+        if params["id"] == stand_in.model_calls[0].headers["x-irid"]:
+            # the attempt Inspect retried, which the sidecar never saw
+            return {"id": params["id"], "records": "unknown"}
+        return {
+            "id": params["id"],
+            "records": "held",
+            "state": "decided",
+            "judgment": {"outcome": "proceed", "steps": []},
+        }
+
+    # The provider fails the first attempt's two tries, and Inspect retries
+    # the generate under another request id.
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        turns=[Turn(status=503), Turn(status=503), Turn()],
+        methods={"request_result": result, "sample_result": _counts(_COUNTED)},
+    )
+    model = get_model(
+        _MODELS["anthropic"],
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=stand_in.http_client(),
+        max_retries=1,
+    )
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    first, _, second = stand_in.model_calls
+    assert first.headers["x-irid"] != second.headers["x-irid"]
+    # a scored sample has the counts of its last scoring, though it never
+    # reaches the copy made for a sample saved unscored
+    assert _stats_of(sample) == SentinelStats(
+        steps={
+            "model_output": SentinelStepCounts(
+                total=2, judged=1, unjudged={"provider_error": 1}
+            ),
+            "tool_call": SentinelStepCounts(total=3, judged=3),
+        },
+        actions={"proceed": 1, "reject": 1, "modify": 1},
+        human_reviews=SentinelHumanReviewCounts(
+            total=4, answered=1, timed_out=1, cancelled=2
+        ),
+        complete=True,
+        remote=SentinelRemoteStats(
+            proxy_url="http://proxy.test",
+            version=1,
+            release="whole",
+            model_calls=2,
+            unrecorded_calls=1,
+            results_withheld=False,
+        ),
+    )
+    # the summary and the eval's totals have them too
+    summary = sample.summary()
+    assert summary.sentinel_stats == sample.sentinel_stats
+    assert log.stats.sentinel_stats is not None
+    totals = log.stats.sentinel_stats[_NAMED_KEY]
+    assert (totals.samples, totals.model_calls, totals.unrecorded_calls) == (1, 2, 1)
+
+
+def test_a_sample_scored_twice_has_its_last_scorings_counts() -> None:
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={"sample_result": _counts(_COUNTED, _COUNTED_LATER)},
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_scores_as_it_goes(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.complete and stats.incomplete_reason is None
+    assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+    assert stats.actions == {"proceed": 5}
+
+
+@solver
+def _scores_then_calls(cancel: bool) -> Solver:
+    # as react does: scores an answer during the sample, and the agent carries
+    # on, then is cancelled or ends
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state = await generate(state)
+        await score(state)
+        state = await generate(state)
+        if cancel:
+            active = sample_active()
+            assert active is not None
+            active.interrupt("cancel")
+            await anyio.sleep_forever()
+        return state
+
+    return solve
+
+
+def test_a_sample_whose_last_copy_failed_has_an_earlier_copys_counts() -> None:
+    # the first copy answers; the one before the final scoring finds the
+    # sample gone, which fails the sample unscored
+    stand_in = StandInSidecar(
+        info=_NAMED, methods={"sample_result": _counts(_COUNTED, None)}
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_scores_then_calls(cancel=False),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None and not sample.scores
+    stats = _stats_of(sample)
+    assert stats.steps is not None and stats.steps["tool_call"].total == 3
+    assert not stats.complete
+    assert stats.incomplete_reason is not None
+    assert "latest copy" in stats.incomplete_reason
+    assert "holds nothing for the sample" in stats.incomplete_reason
+    assert stats.remote is not None and stats.remote.model_calls == 2
+    # the eval's totals leave it out
+    assert log.stats.sentinel_stats is not None
+    totals = log.stats.sentinel_stats[_NAMED_KEY]
+    assert (totals.samples, totals.incomplete_samples) == (0, 1)
+
+
+def test_a_sample_cancelled_after_calls_that_followed_a_scoring_has_its_counts() -> (
+    None
+):
+    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_scores_then_calls(cancel=True),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    # asked once, at the scoring during the sample
+    assert len(_registered(stand_in, "sample_result")) == 1
+    stats = _stats_of(sample)
+    assert stats.steps is not None and stats.steps["tool_call"].total == 3
+    assert not stats.complete
+    assert stats.incomplete_reason == (
+        "model calls went through the sidecar after its counts were copied, and the sample was then cancelled"
+    )
+    assert stats.remote is not None and stats.remote.model_calls == 2
+
+
+def test_a_sample_cancelled_before_any_scoring_has_no_counts() -> None:
+    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_asks_then_is_cancelled(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert (stats.steps, stats.actions, stats.human_reviews) == (None, None, None)
+    assert not stats.complete
+    assert stats.incomplete_reason == (
+        "the sample was cancelled before the sidecar's counts were copied"
+    )
+    # Inspect's own count of its calls stands
+    assert stats.remote is not None and stats.remote.model_calls == 1
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["scored", "cancelled"])
+def test_a_sidecar_that_withholds_results_says_so_in_the_samples_stats(
+    cancelled: bool,
+) -> None:
+    # A sidecar with --no-eval-results names no sentinel, and serves no
+    # sample_result. Its only call ended not judged.
+    def not_judged(params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": params["id"],
+            "records": "held",
+            "state": "not_judged",
+            "reason": "judging_timeout",
+        }
+
+    stand_in = StandInSidecar(
+        info={
+            "service": "inspect_sentinel",
+            "versions": [1],
+            "release": "whole",
+            "results_withheld": True,
+        },
+        methods={
+            "request_result": not_judged,
+            "sample_result": lambda _: {
+                "error": {"code": -32601, "message": "no method"}
+            },
+        },
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_asks_then_is_cancelled() if cancelled else generate(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0], name="http://proxy.test")
+    assert stats.steps is None and not stats.complete
+    assert stats.incomplete_reason == "the sidecar withholds its results"
+    assert stats.remote is not None and stats.remote.results_withheld is True
+
+
+@pytest.mark.parametrize(
+    ("totals", "reason"),
+    [
+        ({}, "the sidecar sent no counts, as an older sidecar doesn't"),
+        (
+            {"steps": {"model_review": {"total": 1, "judged": 1}}},
+            "the sidecar's counts can't be read",
+        ),
+        (
+            {"steps": {"model_output": {"total": -1, "judged": 0}}},
+            "the sidecar's counts can't be read",
+        ),
+    ],
+    ids=["an older sidecar", "an unknown stage", "a negative count"],
+)
+def test_a_sidecar_whose_counts_cant_be_had_leaves_the_sample_without_them(
+    totals: dict[str, Any], reason: str
+) -> None:
+    # the probe of a sidecar from before step 21 names no sentinel and says
+    # nothing of withheld results
+    stand_in = StandInSidecar(methods={"sample_result": _counts(totals)})
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    stats = _stats_of(sample, name="http://proxy.test")
+    assert stats.steps is None and not stats.complete
+    assert stats.incomplete_reason == reason
+    assert stats.remote is not None
+    assert (stats.remote.results_withheld, stats.remote.model_calls) == (None, 1)
+
+
+def test_a_sidecar_is_keyed_with_its_address_beside_a_sentinel_of_its_name() -> None:
+    def sidecar(sentinel: str | None) -> Sidecar:
+        return Sidecar(
+            "http://user:secret@proxy.test", "whole", None, sentinel=sentinel
+        )
+
+    inside = SentinelStats()
+    remote = SentinelStats(complete=False)
+
+    merged = with_sidecar_stats(
+        {"weather_rule": inside},
+        [
+            (sidecar("weather_rule"), remote),
+            (sidecar(None), remote),
+            (sidecar(None), remote),
+        ],
+    )
+
+    assert merged == {
+        "weather_rule": inside,
+        "weather_rule (http://proxy.test)": remote,
+        "http://proxy.test": remote,
+        "http://proxy.test (2)": remote,
+    }
+    assert with_sidecar_stats(None, []) is None
+
+
+def test_sidecars_of_one_name_keep_their_own_totals_whichever_is_called_first() -> None:
+    first, second = (
+        Sidecar(f"http://proxy-{name}.test", "whole", None, sentinel="weather_rule")
+        for name in "ab"
+    )
+    one, ten = (
+        SentinelStats(steps={"model_output": SentinelStepCounts(total=n, judged=n)})
+        for n in (1, 10)
+    )
+
+    totals = eval_sentinel_stats(
+        [
+            with_sidecar_stats(None, [(first, one), (second, ten)]),
+            with_sidecar_stats(None, [(second, ten), (first, one)]),
+        ]
+    )
+
+    assert totals is not None
+    assert {
+        name: entry.steps["model_output"].total
+        for name, entry in totals.items()
+        if entry.steps is not None
+    } == {
+        "weather_rule (http://proxy-a.test)": 2,
+        "weather_rule (http://proxy-b.test)": 20,
+    }
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"records": "unknown"},
+        # refused before the sidecar took it as the attempt's
+        {"records": "held", "state": "not_judged", "reason": "unreadable"},
+    ],
+    ids=["never saw it", "couldn't read it"],
+)
+def test_a_retry_the_sidecar_never_took_doesnt_have_the_attempt_befores_counts(
+    answer: dict[str, Any],
+) -> None:
+    # the sidecar counts by sample, and starts again only with a request of
+    # the retry: what it sends until then is the discarded attempt's
+    seen: list[str] = []
+
+    def result(params: dict[str, Any]) -> dict[str, Any]:
+        if params["id"] not in seen:
+            seen.append(params["id"])
+        if params["id"] == seen[0]:
+            return _decided({"outcome": "proceed", "steps": []})
+        return {"id": params["id"], **answer}
+
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={"request_result": result, "sample_result": _counts(_COUNTED)},
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_calls_then_fails(retry_calls=True),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), retry_on_error=1, display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    stats = _stats_of(sample)
+    assert (stats.steps, stats.actions, stats.human_reviews) == (None, None, None)
+    assert not stats.complete
+    assert "may be an earlier attempt's" in (stats.incomplete_reason or "")
+    assert stats.remote is not None and stats.remote.model_calls == 1
+
+
+def test_a_retry_the_sidecar_took_has_its_counts() -> None:
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        methods={
+            "request_result": lambda _: _decided({"outcome": "proceed", "steps": []}),
+            "sample_result": _counts(_COUNTED),
+        },
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_calls_then_fails(retry_calls=True),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), retry_on_error=1, display="none")
+
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.complete and stats.steps is not None
+    # the final attempt's one call, not the discarded attempt's as well
+    assert stats.remote is not None and stats.remote.model_calls == 1
+
+
+def test_counts_copied_while_a_retried_request_was_still_judged_arent_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def result(params: dict[str, Any]) -> dict[str, Any]:
+        if params["id"] == stand_in.model_calls[0].headers["x-irid"]:
+            # the request Inspect gave up on and retried under another id
+            return {"id": params["id"], "records": "held", "state": "judging"}
+        return _decided({"outcome": "proceed", "steps": []})
+
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        turns=[Turn(status=503), Turn(status=503), Turn()],
+        methods={"request_result": result, "sample_result": _counts(_COUNTED)},
+    )
+    model = get_model(
+        _MODELS["anthropic"],
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=stand_in.http_client(),
+        max_retries=1,
+    )
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.steps is not None and not stats.complete
+    assert "may still have been judging" in (stats.incomplete_reason or "")
+    assert stats.remote is not None and stats.remote.model_calls == 2
+
+
+@solver
+def _abandons_a_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        with anyio.move_on_after(0.3):
+            await generate(state)
+        return state
+
+    return solve
+
+
+def test_counts_copied_after_the_agent_abandoned_a_call_arent_complete() -> None:
+    # the agent stops waiting, and the sidecar may go on judging the call
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        turns=[Turn(delay=30.0)],
+        methods={"sample_result": _counts(_COUNTED)},
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_abandons_a_call(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 1
+    stats = _stats_of(sample)
+    assert not stats.complete
+    assert "may still have been judging" in (stats.incomplete_reason or "")
+
+
+@solver
+def _scores_then_hangs() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state = await generate(state)
+        await score(state)
+        state = await generate(state)
+        await anyio.sleep_forever()
+        return state
+
+    return solve
+
+
+def test_a_sample_ended_by_its_time_limit_has_its_final_scorings_counts() -> None:
+    # a time limit ends the agent and not the sample, which is scored
+    stand_in = StandInSidecar(
+        info=_NAMED, methods={"sample_result": _counts(_COUNTED, _COUNTED_LATER)}
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=_scores_then_hangs(),
+        scorer=_reads_monitor_state(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), time_limit=2, display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.limit is not None and sample.limit.type == "time"
+    stats = _stats_of(sample)
+    assert stats.complete
+    assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+
+
+@pytest.mark.parametrize("later", ["failed", "pending"])
+def test_an_older_copy_that_answers_late_doesnt_hide_a_newer_one(later: str) -> None:
+    tally = AttemptTally()
+    sidecar = Sidecar("http://proxy.test", "whole", None)
+    older, newer = tally.copy_began(), tally.copy_began()
+    if later == "failed":
+        tally.copy_failed(newer, "the sidecar didn't answer")
+
+    tally.copy_answered(older, parse_sample_totals(_COUNTED))
+
+    stats = tally.stats(sidecar, cancelled=False)
+    # its counts are the latest there are
+    assert stats.steps is not None and not stats.complete
+    assert "latest copy" in (stats.incomplete_reason or "")
+
+
+def test_an_older_copy_that_answers_late_doesnt_replace_a_newer_ones_counts() -> None:
+    tally = AttemptTally()
+    older, newer = tally.copy_began(), tally.copy_began()
+    tally.copy_answered(newer, parse_sample_totals(_COUNTED_LATER))
+
+    tally.copy_answered(older, parse_sample_totals(_COUNTED))
+
+    stats = tally.stats(Sidecar("http://proxy.test", "whole", None), cancelled=False)
+    assert stats.complete
+    assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+
+
+async def test_a_copy_cancelled_at_one_sidecar_keeps_what_another_answered() -> None:
+    first = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    second = _HungCopy(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    sidecars = TaskSidecars("required", _FACTS)
+    for model in _two_models(first, second):
+        sidecar = await sidecars.sidecar(model.api)
+        assert sidecar is not None
+        await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+        registration = sidecars.attempt_registration(
+            sidecar, _sample(), "sample_123", 1
+        )
+        registration.tally.answered_about(
+            "irid-1", _decided({"outcome": "proceed", "steps": []})
+        )
+
+    with anyio.move_on_after(0.2) as scope:
+        await sidecars.copy_monitor_state("sample_123", 1, Store())
+
+    assert scope.cancelled_caught
+    answered, pending = (
+        stats for _, stats in sidecars.sample_stats("sample_123", 1, cancelled=False)
+    )
+    assert answered.complete and answered.steps is not None
+    assert pending.steps is None and not pending.complete
+    assert "didn't finish" in (pending.incomplete_reason or "")
 
 
 @solver

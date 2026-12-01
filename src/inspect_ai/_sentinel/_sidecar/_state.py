@@ -2,11 +2,12 @@
 
 from typing import TYPE_CHECKING
 
-from ._endpoint import SentinelProxyError
+from ._endpoint import SentinelProxyError, Sidecar
 from ._task import MONITOR_STATE_COPY, attempt_number, task_sidecars
 
 if TYPE_CHECKING:
     from inspect_ai.log._samples import ActiveSample
+    from inspect_ai.log._sentinel_stats import SentinelStats
     from inspect_ai.solver._task_state import TaskState
     from inspect_ai.util._store import Store
 
@@ -59,6 +60,26 @@ async def save_sidecar_monitor_state(
         await copy_sidecar_monitor_state(state)
     except SentinelProxyError:
         pass
+
+
+def sidecar_sample_stats(
+    sample_uuid: str, cancelled: bool
+) -> "list[tuple[Sidecar, SentinelStats]]":
+    """The stats of each sidecar the running sample's final attempt sent a request through, for its `sentinel_stats`.
+
+    Read in the sample's teardown, once the attempt won't be retried, and before the sample is logged and its sidecars are told it ended. A scored sample's counts are from its last scoring, and a failed one's from the copy made as it was saved.
+
+    Args:
+        sample_uuid: The sample's uuid.
+        cancelled: Whether the sample was cancelled, so its teardown asked the sidecars nothing.
+    """
+    from inspect_ai.log._samples import sample_active
+
+    sidecars = task_sidecars()
+    sample = sample_active()
+    if sidecars is None or sample is None:
+        return []
+    return sidecars.sample_stats(sample_uuid, attempt_number(sample), cancelled)
 
 
 def monitor_state_missing(store: "Store") -> str | None:

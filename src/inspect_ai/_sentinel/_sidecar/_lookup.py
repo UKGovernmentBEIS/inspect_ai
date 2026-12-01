@@ -201,6 +201,8 @@ async def ask_request_result(
     if question is not None:
         params["question"] = question
     result: dict[str, Any] = await received.sidecar.eval_call("request_result", params)
+    if received.registration is not None:
+        received.registration.tally.answered_about(request_id, result)
     return Answer(result, restarts_found)
 
 
