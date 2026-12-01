@@ -9,6 +9,7 @@ design/tamper-evident-logs-findings.md.
 """
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -50,7 +51,7 @@ from inspect_ai._eval.score import (
 from inspect_ai._util.registry import _registry
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
-from inspect_ai.event import InfoEvent, ScoreEvent, ToolEvent
+from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
     Hooks,
     SampleAttemptEnd,
@@ -3481,6 +3482,26 @@ def test_failed_eval_closing_write_warns(
     report = validate(evalhost_env, tmp_path)
     assert [f.kind for f in report.findings] == ["missing_eval_closing"]
     assert report.stopped == [eval_id]
+
+
+def test_store_warnings_stay_out_of_the_sample(
+    evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A warning logged in a put's worker thread is not recorded in the sample."""
+    put = AddOnlyStore._put
+
+    def warn_and_put(self: AddOnlyStore, key: str, body: bytes) -> None:
+        logging.getLogger("urllib3.connectionpool").warning(
+            "Connection pool is full, discarding connection"
+        )
+        put(self, key, body)
+
+    monkeypatch.setattr(AddOnlyStore, "_put", warn_and_put)
+    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    assert log.status == "success", log.error
+    assert log.samples
+    assert not [e for e in log.samples[0].events if isinstance(e, LoggerEvent)]
+    assert validate(evalhost_env, tmp_path).findings == []
 
 
 @pytest.mark.parametrize("stored", [False, True], ids=["not_stored", "response_lost"])

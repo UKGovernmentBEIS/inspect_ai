@@ -23,7 +23,7 @@ are in [Probe results](#probe-results).
 | --- | --- |
 | 1. No legitimate event version is written after a boundary stored the event complete | False for bridged host tools that a scaffold calls one at a time. True for every other path that was run. |
 | 2. Every buffered event has a uuid | True. |
-| 3. A sample rebuilt from buffer rows matches the sample logged from memory | True, when no warning is logged from a worker thread during the sample. |
+| 3. A sample rebuilt from buffer rows matches the sample logged from memory | True, when no code other than the store logs a warning from a worker thread during the sample. |
 | 4. Time per boundary write | Against local moto: median 4.5 ms with 1 sample, 34 ms with 10 samples at once. Real S3 is not measured. |
 
 ## The store
@@ -338,7 +338,7 @@ reported as a finding.
 3. **A synchronous boto3 client in a worker thread**, from a new boto3
    session per eval. It works under asyncio and trio, and avoids fsspec. A
    new session is needed because the default session keeps the first
-   credentials it found. The pool has 50 connections (see
+   credentials it found. Events recorded during its calls are dropped (see
    [Events lost when a worker thread logs a warning](#events-lost-when-a-worker-thread-logs-a-warning)).
 4. **Botocore's standard retries, with any 412 a failure.** One retry
    mechanism, with known bounds. The plan leaves the time limit open.
@@ -698,13 +698,16 @@ Evidence: the pool warnings showed as `LoggerEvent`s in 6 of 20 samples of
 one timing run, the mismatched sample's records had two of them next to the
 missing completion, and a short script with two threads showed the skip.
 
-The store client has a pool of 50 connections, the value `AsyncFilesystem`
-uses, so its puts do not log the warning at this concurrency. With that
-pool, 25 more runs of the 20 x 2 eval (1,000 samples) had no `LoggerEvent`
-and no finding. Any other warning logged from a worker thread during a
+The store's calls run inside `suppress_events()` (`log/_transcript.py`), a
+context variable that makes the transcript drop every event recorded or
+updated while it is set. The put's worker thread copies the context, so the
+warnings that boto3 and urllib3 log there are not recorded, and the store
+adds no events to the sample. With the default pool (10 connections), 5 runs
+of the 20 x 2 eval had 59 to 83 pool warnings as `LoggerEvent`s each and 7 to
+11 `event_mismatch` findings each with the context turned off, and none of
+either with it on. Any other warning logged from a worker thread during a
 sample can still make the buffer skip an event. The same loss affects the
-sample buffer that live viewing reads. The core fix is
-UKGovernmentBEIS/inspect_ai pr 6693.
+sample buffer that live viewing reads.
 
 #### 4. Time per boundary write
 
