@@ -2,7 +2,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from test_helpers.utils import skip_if_no_openai
@@ -3389,6 +3389,110 @@ def test_responses_api_provider_ids_logged_without_raw_calls(tmp_path) -> None:
         ModelRequestId(id="req_rate_limited", header="x-request-id", status=429),
         ModelRequestId(id="req_ok", header="x-request-id", status=200),
     ]
+
+
+@pytest.mark.parametrize(
+    ("execution", "provider_call_id"), [("server", None), ("client", "call_search")]
+)
+async def test_tool_search_followup_preserves_execution(
+    execution: Literal["server", "client"], provider_call_id: str | None
+) -> None:
+    import httpx2
+    from openai import DefaultAsyncHttpxClient
+    from openai.types.responses import FunctionToolParam
+
+    from inspect_ai.agent._bridge.responses_impl import tool_from_responses_tool
+    from inspect_ai.model import messages_from_openai_responses
+    from inspect_ai.model._openai_responses import init_sample_openai_assistant_internal
+
+    init_sample_openai_assistant_internal()
+    item_id = "tsc_catalog"
+    tool = tool_from_responses_tool(
+        {"type": "tool_search", "execution": execution},
+        web_search_providers={},
+        code_execution_providers={},
+        allow_remote_mcp=False,
+    )
+    assert tool is not None
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/responses"
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_catalog",
+                "object": "response",
+                "created_at": 0,
+                "model": "gpt-5.4",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "tool_search_call",
+                        "id": item_id,
+                        "call_id": provider_call_id,
+                        "execution": execution,
+                        "arguments": {"paths": ["catalog"]},
+                        "status": "completed",
+                    }
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            request=request,
+        )
+
+    discovered_tool = FunctionToolParam(
+        type="function",
+        name="read_catalog",
+        parameters={"type": "object", "properties": {}},
+        strict=False,
+    )
+    async with get_model(
+        "openai/gpt-5.4",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        first = await model.generate("Find catalog tools", tools=[tool])
+        assert first.message.tool_calls is not None
+        [search] = first.message.tool_calls
+        assert search.id == (provider_call_id or item_id)
+
+        messages = await messages_from_openai_responses(
+            [
+                {
+                    "type": "tool_search_call",
+                    "id": "tsc_bridge",
+                    "call_id": search.id,
+                    "execution": "client",
+                    "arguments": {"paths": ["catalog", "inventory"]},
+                    "status": "completed",
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": search.id,
+                    "execution": "client",
+                    "tools": [discovered_tool],
+                    "status": "completed",
+                },
+            ]
+        )
+        await model.generate(messages, tools=[tool])
+
+    call, output = requests[-1]["input"]
+    assert call["type"] == "tool_search_call"
+    assert call["execution"] == execution
+    assert call.get("call_id") == provider_call_id
+    assert "id" not in call
+    assert call["arguments"] == {"paths": ["catalog", "inventory"]}
+    assert output["type"] == "tool_search_output"
+    assert (output["execution"], output["call_id"]) == (execution, provider_call_id)
+    assert output["tools"] == [discovered_tool]
 
 
 def test_tool_call_id_repeated_in_a_response_caches_no_item():

@@ -39,7 +39,7 @@ def _frequencies(
     normalize: bool,
 ) -> dict[str, float]:
     counts: Counter[str] = Counter(str(v) for v in values)
-    keys = list(dict.fromkeys((*(categories or ()), *counts)))
+    keys = list(dict.fromkeys((*(categories or ()), *sorted(counts))))
     total = sum(counts.values())
     denom = float(total) if (normalize and total > 0) else 1.0
     return {k: counts.get(k, 0) / denom for k in keys}
@@ -85,7 +85,8 @@ def frequency(
           or a sequence of labels. Declare this so that categories with zero
           observations are still reported as ``0.0`` and the metric round-trips
           identically through ``recompute_metrics()``. If ``None``, only
-          observed categories are reported.
+          observed categories are reported. Declared labels come first,
+          followed by any undeclared labels in sorted order.
        normalize: If ``True`` (default) report proportions in ``[0, 1]``;
           if ``False`` report raw counts.
 

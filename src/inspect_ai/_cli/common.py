@@ -114,7 +114,14 @@ def common_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
 
 def process_common_options(options: CommonOptions) -> None:
     # set environment variables
-    env_args = parse_cli_args(options["env"], preserve_quoted_commas=True)
+    env_args: dict[str, Any] = {}
+    for arg in options["env"] or ():
+        name, sep, value = arg.partition("=")
+        if sep and not value:
+            # NAME= sets an empty value (YAML would read the empty string as null)
+            env_args[name.replace("-", "_")] = ""
+        else:
+            env_args.update(parse_cli_args([arg], preserve_quoted_commas=True))
     init_cli_env(env_args)
 
     # set traceback locals env var
