@@ -217,8 +217,11 @@ class Reviews:
                 held = self._turns.setdefault(turn.id, [])
                 if any(h.decision.step_id != decision.step_id for h in held):
                     # another generation produced this message (a cached
-                    # output): an execution can't tell which turn it ran, so
-                    # neither generation's approvals cover it
+                    # output) and was decided on too: an execution can't tell
+                    # whose decisions to take, so none are held. A single
+                    # generation's decisions do cover an execution of the
+                    # identical message another generation produced: the
+                    # call that runs is the call decided on
                     self._shared_turns.add(turn.id)
                     del self._turns[turn.id]
                     return
