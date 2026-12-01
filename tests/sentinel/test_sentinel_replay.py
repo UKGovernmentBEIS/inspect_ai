@@ -16569,6 +16569,32 @@ def p_operator_cancels_a_call_that_returns(by: str = "call") -> Solver:
     return solve
 
 
+def test_a_review_of_a_result_returned_after_the_turn_was_cancelled_covers_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An operator's transport cancels the turn while the tool keeps running and returns; the person reviews that result at `tool_result`. The event keeps the transport's `cancelled` error, but the result the model got, and the person judged, has none: replay takes it, and the review covers it, as live."""
+    Panel("approve", "fine").install(monkeypatch)
+    seen: dict[str, Step] = {}
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=p_operator_cancels_a_call_that_returns("turn"),
+        sentinel=[r7_probe(seen, copies=True), h_ask("tool_result", ["approve"])],
+    )
+    log = eval(task, model=outputs(p_turn(p_add("c", 1, 1)), done()))[0]
+    assert log.status == "success", log.error
+    # every step replays as live; a log without execution ids can't pair the
+    # result's check with a call whose event is failed, so it has no result step
+    assert_logged_replay_equals_live(log, seen, old_log_differs=True)
+    [ran] = p_tool_events(log)
+    assert ran.error is not None and ran.error.type == "cancelled"
+    live, replay = p_inputs_live_and_replayed(log, seen)
+    last = list(replay.values())[-1]
+    [record] = reviewed(last)
+    assert record.result.error is None
+    [(position, _)] = p_results(last)
+    assert p_covered(last) == [(position, ran.execution_id)]
+
+
 @pytest.mark.parametrize("by", ["call", "turn"])
 @pytest.mark.parametrize("stage", ["tool_call", "model_output"])
 def test_an_operators_cancel_of_a_call_that_returns_anyway_covers_nothing(

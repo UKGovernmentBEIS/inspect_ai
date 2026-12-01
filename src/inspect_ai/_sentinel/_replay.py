@@ -2522,7 +2522,18 @@ class _Driver:
                     if isinstance(message, ChatMessageTool)
                     and message.tool_call_id == event.id
                     and message.function == event.function
-                    and message.error == event.error
+                    and (
+                        message.error == event.error
+                        # an operator's turn cancel is stamped on the event
+                        # (`cancelled`, `failed`) while its tool kept running
+                        # and returned this result, which the model got
+                        or (
+                            message.error is None
+                            and event.failed is True
+                            and event.error is not None
+                            and event.error.type == "cancelled"
+                        )
+                    )
                     and message.execution_id == execution_id
                     and json_equal(jsonable_python(message.content), result)
                 ),
