@@ -1350,6 +1350,19 @@ def _granted_discovered_tools(tools: list[Any], *, allow_remote_mcp: bool) -> li
     return granted_discovered_tools(tools, allow_remote_mcp)
 
 
+def granted_tool_search_tools(allow_remote_mcp: bool) -> AbstractContextManager[None]:
+    """Serve only the granted tools of a tool search result, as bridged generations do.
+
+    Bound to the grant, not the bridge, so a retained context keeps no bridge
+    alive. The grant is part of the model-output cache key, so a cached answer
+    is not served under another grant, nor outside a bridge.
+    """
+    return tool_search_tools_policy(
+        partial(_granted_discovered_tools, allow_remote_mcp=allow_remote_mcp),
+        cache_key=f"allow_remote_mcp={allow_remote_mcp}",
+    )
+
+
 async def bridge_generate(
     bridge: AgentBridge,
     model: Model,
@@ -1422,11 +1435,8 @@ async def bridge_generate(
         bridged_request_scope(requested_model),
         bridge_request(),
         # every dialect's history can reach the Responses encoder's replay of a
-        # tool search result, which declares its tools to the model (bound to
-        # the grant, not the bridge, so a retained context keeps no bridge alive)
-        tool_search_tools_policy(
-            partial(_granted_discovered_tools, allow_remote_mcp=bridge.allow_remote_mcp)
-        ),
+        # tool search result, which declares its tools to the model
+        granted_tool_search_tools(bridge.allow_remote_mcp),
         # for what produced the response (the sentinel's tool steps), and the
         # calls the request's generations made (`_hold_replay_state`)
         observe_generations(generations.record),

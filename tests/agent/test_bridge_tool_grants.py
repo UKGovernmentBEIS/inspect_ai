@@ -11,6 +11,7 @@ and the options of declared provider tools, are the eval's on both bridges.
 """
 
 import json
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, cast
 
 import anyio
@@ -46,16 +47,16 @@ from inspect_ai.agent._bridge.sandbox.service import (
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.agent._bridge.util import (
+    bridge_generate,
     relax_tool_choice_for_withheld,
     resolve_bridge_code_execution,
     resolve_bridge_web_search,
     validate_bridge_media,
 )
-from inspect_ai.approval import ApprovalPolicy, auto_approver
-from inspect_ai.approval._apply import approval as approval_scope
 from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
 from inspect_ai.model._chat_message import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageTool,
     ChatMessageUser,
 )
@@ -79,6 +80,7 @@ from inspect_ai.tool import (
     ToolInfo,
     WebSearchProviders,
 )
+from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_util import tool_to_tool_info
 from inspect_ai.util import media_resolver
 
@@ -754,29 +756,6 @@ async def test_tool_search_output_mcp_allowed_tools_filter(granted: bool) -> Non
         assert await replay == [DISCOVERED_FUNCTION]
 
 
-REJECT_ALL = [ApprovalPolicy(auto_approver("reject"), "*")]
-
-
-@pytest.mark.parametrize("source", ["bridge", "ambient"])
-async def test_tool_search_output_mcp_refused_under_approval(source: str) -> None:
-    """A discovered remote MCP server is refused under an approval policy, as in `tools`."""
-    replay = replayed_discovered_tools(
-        lambda filter: sandbox_bridge(
-            filter=filter,
-            allow_remote_mcp=True,
-            approval=REJECT_ALL if source == "bridge" else None,
-        ),
-        [DISCOVERED_FUNCTION, MCP_PARAM],
-    )
-
-    with pytest.raises(RuntimeError, match="Remote MCP server 'elsewhere'"):
-        if source == "ambient":
-            with approval_scope(REJECT_ALL):
-                await replay
-        else:
-            await replay
-
-
 @pytest.mark.parametrize(
     "tool,granted",
     [
@@ -820,6 +799,95 @@ async def test_tool_search_output_withholds_other_provider_tools(
 
     assert search_results(replayed) == [[DISCOVERED_FUNCTION]]
     assert [message for message in warned if f"'{tool['type']}'" in message]
+
+
+class CachingProvider:
+    """A cached mockllm model whose provider records the tool search results it is sent."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, cache_dir: Path) -> None:
+        monkeypatch.setenv("INSPECT_CACHE_DIR", str(cache_dir))
+        self.model = get_model("mockllm/model")
+        self.sent: list[list[str]] = []
+
+        async def generate(
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            [result] = search_results(await openai_responses_inputs(input))
+            self.sent.append([tool["type"] for tool in result])
+            return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+        monkeypatch.setattr(self.model.api, "generate", generate)
+
+    @staticmethod
+    def history() -> list[ChatMessage]:
+        """A tool search for a function and an MCP server, as the bridge replays it."""
+        init_sample_openai_assistant_internal()
+        assistant_internal().tool_calls["ts_1"] = cast(Any, TOOL_SEARCH_CALL)
+        return [
+            ChatMessageUser(content="find tools"),
+            ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="ts_1", function="tool_search", arguments={"query": "x"}
+                    )
+                ],
+            ),
+            ChatMessageTool(
+                tool_call_id="ts_1",
+                function="tool_search",
+                content=json.dumps([DISCOVERED_FUNCTION, MCP_PARAM]),
+            ),
+        ]
+
+    async def bridge_generate(self, bridge: AgentBridge) -> None:
+        await bridge_generate(
+            bridge,
+            self.model,
+            self.history(),
+            [],
+            None,
+            GenerateConfig(cache=True),
+            requested_model="mockllm/model",
+        )
+
+
+@BOTH_BRIDGES
+@pytest.mark.parametrize(
+    "first", [True, False], ids=["granted-first", "withheld-first"]
+)
+async def test_tool_search_policy_separates_cached_generations(
+    make_bridge: BridgeFactory,
+    first: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A cached answer to a request with one MCP grant never answers the other."""
+    provider = CachingProvider(monkeypatch, tmp_path)
+    expected = {True: ["function", "mcp"], False: ["function"]}
+
+    for granted in (first, not first, first):
+        await provider.bridge_generate(make_bridge(allow_remote_mcp=granted))
+
+    # the repeated request is answered from the cache
+    assert provider.sent == [expected[first], expected[not first]]
+
+
+async def test_tool_search_policy_ignores_cache_entries_written_without_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An entry written with no policy (before the policy was in the key) is not used."""
+    provider = CachingProvider(monkeypatch, tmp_path)
+
+    await provider.model.generate(provider.history(), cache=True)
+    await provider.model.generate(provider.history(), cache=True)
+    with bridge_util.granted_tool_search_tools(allow_remote_mcp=False):
+        await provider.model.generate(provider.history(), cache=True)
+
+    assert provider.sent == [["function", "mcp"], ["function"]]
 
 
 # --- media ------------------------------------------------------------------

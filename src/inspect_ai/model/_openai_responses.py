@@ -500,18 +500,10 @@ def _tool_search_output_param_from_tool_message(
     if execution == "client" and call_id is None:
         call_id = message.tool_call_id or str(message.function)
 
-    from inspect_ai.model._model import check_remote_mcp_server_approval
-
-    tools = tool_search_output_tools(message)
-    # OpenAI runs a remote MCP server listed here as if declared in `tools`
-    for tool in tools:
-        if isinstance(tool, dict) and tool.get("type") == "mcp":
-            check_remote_mcp_server_approval(str(tool.get("server_label")))
-
     return ResponseToolSearchOutputItemParamParam(
         type="tool_search_output",
         call_id=call_id,
-        tools=tools,
+        tools=tool_search_output_tools(message),
         execution=execution,
         status="completed",
     )

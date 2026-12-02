@@ -842,25 +842,19 @@ def _check_remote_mcp_approval(tools: Sequence[ToolInfo]) -> None:
     approval hook and OpenAI's can't apply `modify`), so the server is refused
     rather than sent with approval waived.
     """
-    for tool in tools:
-        if is_mcp_server_tool(tool):
-            check_remote_mcp_server_approval(tool.name.removeprefix("mcp_server_"))
-
-
-def check_remote_mcp_server_approval(name: str) -> None:
-    """Refuse the remote MCP server `name` while an approval policy is active.
-
-    See `_check_remote_mcp_approval`.
-    """
     from inspect_ai.approval._apply import have_tool_approval
 
-    if have_tool_approval():
-        raise RuntimeError(
-            f"Remote MCP server '{name}' cannot be used while an approval policy "
-            "is active: the model provider would run its tools without approval. "
-            'Use execution="local" so its tool calls go through the approval '
-            "policy."
-        )
+    if not have_tool_approval():
+        return
+    for tool in tools:
+        if is_mcp_server_tool(tool):
+            name = tool.name.removeprefix("mcp_server_")
+            raise RuntimeError(
+                f"Remote MCP server '{name}' cannot be used while an approval policy "
+                "is active: the model provider would run its tools without approval. "
+                'Use execution="local" so its tool calls go through the approval '
+                "policy."
+            )
 
 
 def _connection_pool_key(api: ModelAPI) -> str:

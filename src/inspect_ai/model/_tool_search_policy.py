@@ -1,15 +1,21 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
-_tool_search_tools_policy: ContextVar[Callable[[list[Any]], list[Any]] | None] = (
-    ContextVar("tool_search_tools_policy", default=None)
+
+class _ToolSearchToolsPolicy(NamedTuple):
+    apply: Callable[[list[Any]], list[Any]]
+    cache_key: str
+
+
+_tool_search_tools_policy: ContextVar[_ToolSearchToolsPolicy | None] = ContextVar(
+    "tool_search_tools_policy", default=None
 )
 
 
 @contextmanager
 def tool_search_tools_policy(
-    policy: Callable[[list[Any]], list[Any]],
+    policy: Callable[[list[Any]], list[Any]], *, cache_key: str
 ) -> Iterator[None]:
     """Apply `policy` to the tools of every `tool_search` result read in this context.
 
@@ -17,8 +23,12 @@ def tool_search_tools_policy(
     OpenAI Responses encoder applies it (`tool_search_output_tools`). This
     module does not import the OpenAI SDK, so callers that never reach that
     encoder can set the policy without it.
+
+    The policy changes the request after the model-output cache key is computed
+    from the unfiltered input, so `cache_key` (every value the policy depends
+    on) is added to that key (`tool_search_tools_policy_cache_key`).
     """
-    token = _tool_search_tools_policy.set(policy)
+    token = _tool_search_tools_policy.set(_ToolSearchToolsPolicy(policy, cache_key))
     try:
         yield
     finally:
@@ -28,4 +38,10 @@ def tool_search_tools_policy(
 def apply_tool_search_tools_policy(tools: list[Any]) -> list[Any]:
     """`tools` after the policy set with `tool_search_tools_policy`, if any."""
     policy = _tool_search_tools_policy.get()
-    return policy(tools) if policy is not None and tools else tools
+    return policy.apply(tools) if policy is not None and tools else tools
+
+
+def tool_search_tools_policy_cache_key() -> str | None:
+    """The `cache_key` of the policy set with `tool_search_tools_policy`, if any."""
+    policy = _tool_search_tools_policy.get()
+    return policy.cache_key if policy is not None else None
