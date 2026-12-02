@@ -520,8 +520,12 @@ def test_invalidated_sourced_sample_fails_instead_of_starting_fresh(
         log_dir=str(tmp_path),
         checkpoint=config if retry_with_source else None,
     )[0]
+    # the first retry deleted the payload; a retry of its log, without the
+    # source, must still find the sample sourced
+    retried_again = eval_retry(retried, log_dir=str(tmp_path))[0]
 
-    sample = _only_sample(retried)
-    assert sample.error is not None
-    assert "no committed checkpoint to restore" in sample.error.message
-    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
+    for log in (retried, retried_again):
+        sample = _only_sample(log)
+        assert sample.error is not None
+        assert "no committed checkpoint to restore" in sample.error.message
+        assert not [e for e in sample.events if isinstance(e, ModelEvent)]

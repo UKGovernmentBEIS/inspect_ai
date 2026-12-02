@@ -1947,19 +1947,21 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                     checkpoint_sourced = (
                                         checkpoint_sourced or resume_checkpoint.sourced
                                     )
-                            elif not checkpoint_sourced:
-                                # read before the delete below removes it
-                                async with checkpoint_probe_limit:
-                                    checkpoint_sourced = (
-                                        await read_source_record(
-                                            sample_checkpoints_dir(
-                                                eval_checkpoints_dir, sample_id, epoch
-                                            )
-                                        )
-                                        is not None
-                                    )
                             if resume_checkpoint is None:
                                 async with checkpoint_probe_limit:
+                                    # the delete keeps the record, so a later
+                                    # retry of this sample finds it here too
+                                    if not checkpoint_sourced:
+                                        checkpoint_sourced = (
+                                            await read_source_record(
+                                                sample_checkpoints_dir(
+                                                    eval_checkpoints_dir,
+                                                    sample_id,
+                                                    epoch,
+                                                )
+                                            )
+                                            is not None
+                                        )
                                     await delete_sample_checkpoints_dir(
                                         eval_checkpoints_dir,
                                         sample_id,
