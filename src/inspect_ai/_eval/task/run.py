@@ -3766,7 +3766,7 @@ async def _task_run_sample_attempt(
                                                     results[scorer_name] = SampleScore(
                                                         score=score_result,
                                                         sample_id=sample.id,
-                                                        sample_metadata=sample.metadata,
+                                                        sample_metadata=state.metadata,
                                                         scorer=registry_unqualified_name(
                                                             scorer
                                                         ),
