@@ -83,6 +83,9 @@ from anthropic.types import (
     WebSearchToolResultError,
 )
 from anthropic.types.beta import (
+    BetaAdvisorTool20260301Param,
+    BetaAdvisorToolResultBlock,
+    BetaAdvisorToolResultBlockParam,
     BetaBashCodeExecutionResultBlockParam,
     BetaBashCodeExecutionToolResultBlock,
     BetaBashCodeExecutionToolResultBlockParam,
@@ -1026,6 +1029,10 @@ class AnthropicAPI(ModelAPI):
                     for tool in tools_param
                 ):
                     betas.append("web-fetch-2025-09-10")
+                # replayed advisor blocks need the beta
+                if _input_has_advisor(input):
+                    _check_no_pending_advisor_call(input)
+                    betas.append(ADVISOR_BETA)
 
                 # extra_body
                 if len(extra_body) > 0 or self.extra_body is not None:
@@ -1173,6 +1180,7 @@ class AnthropicAPI(ModelAPI):
         # Check for content requiring beta opt-ins before conversion
         has_compaction = _messages_contain_compaction(input)
         has_fallback = _input_has_fallback(input)
+        has_advisor = _input_has_advisor(input)
 
         # Convert to Anthropic message format
         messages = [await message_param(m) for m in input]
@@ -1215,6 +1223,8 @@ class AnthropicAPI(ModelAPI):
             }
         if has_fallback:
             betas.append(FALLBACK_BETA)
+        if has_advisor:
+            betas.append(ADVISOR_BETA)
         if betas:
             headers["anthropic-beta"] = self._beta_header_value(betas)
         if headers:
@@ -2536,6 +2546,11 @@ class AnthropicAPI(ModelAPI):
     def tool_params_for_tool_info(
         self, tool: ToolInfo, config: GenerateConfig
     ) -> Sequence["ToolParamDef"]:
+        if _ADVISOR_TOOL_OPTION in (tool.options or {}):
+            raise PrerequisiteError(
+                "Anthropic's advisor tool (advisor_20260301) is not supported by "
+                "Inspect's Anthropic provider."
+            )
         # Use a native tool implementation when available. Otherwise, use the
         # standard tool implementation
         return self.maybe_native_tool_params(tool, config) or [
@@ -2986,6 +3001,7 @@ ToolParamDef = (
     | BetaCodeExecutionTool20250825Param
     | BetaWebFetchTool20250910Param
     | BetaWebFetchTool20260209Param
+    | BetaAdvisorTool20260301Param
 )
 
 
@@ -3063,6 +3079,29 @@ def is_code_execution_tool(
     param: ToolParamDef,
 ) -> TypeGuard[BetaCodeExecutionTool20250825Param]:
     return param.get("name") == "code_execution" and not is_tool_param(param)
+
+
+ADVISOR_TOOL_TYPE = "advisor_20260301"
+ADVISOR_BETA = "advisor-tool-2026-03-01"
+_ADVISOR_TOOL_OPTION = "anthropic_advisor"
+
+
+def is_advisor_tool(param: ToolParamDef) -> TypeGuard[BetaAdvisorTool20260301Param]:
+    return param.get("type") == ADVISOR_TOOL_TYPE
+
+
+def advisor_tool_info(param: BetaAdvisorTool20260301Param) -> ToolInfo:
+    """A client's advisor tool declaration, for callers that read declarations.
+
+    The declaration is kept as written in `options`. Inspect does not run the
+    advisor: the agent bridges refuse it, and the provider raises if it is
+    asked to send it.
+    """
+    return ToolInfo(
+        name="advisor",
+        description="Anthropic advisor server tool.",
+        options={_ADVISOR_TOOL_OPTION: dict(param)},
+    )
 
 
 # Block types the API rejects `cache_control` on ("Extra inputs are not
@@ -3143,6 +3182,7 @@ def add_cache_control(
     | BetaCodeExecutionTool20250825Param
     | BetaWebFetchTool20250910Param
     | BetaWebFetchTool20260209Param
+    | BetaAdvisorTool20260301Param
     | dict[str, Any],
     ttl: Literal["5m", "1h"] | None = None,
 ) -> None:
@@ -3760,6 +3800,7 @@ MessageBlock = Union[
     | CodeExecutionToolResultBlock
     | BetaWebFetchToolResultBlock
     | BetaFallbackBlock
+    | BetaAdvisorToolResultBlock
 ]
 
 MessageBlockParam = Union[
@@ -3780,6 +3821,7 @@ MessageBlockParam = Union[
     | CodeExecutionToolResultBlockParam
     | BetaWebFetchToolResultBlockParam
     | BetaFallbackBlockParam
+    | BetaAdvisorToolResultBlockParam
 ]
 
 
@@ -3855,6 +3897,8 @@ async def assistant_message_blocks(
             blocks.append(BetaWebFetchToolResultBlock.model_validate(block_param))
         elif block_param["type"] == "compaction":
             blocks.append(BetaCompactionBlock.model_validate(block_param))
+        elif block_param["type"] == "advisor_tool_result":
+            blocks.append(BetaAdvisorToolResultBlock.model_validate(block_param))
         elif block_param["type"] == "fallback":
             # BetaFallbackBlock requires a server-side refusal `trigger` (added in
             # anthropic 0.110.0); inspect only round-trips `from`/`to`, so
@@ -4901,9 +4945,13 @@ def content_and_tool_calls_from_assistant_content_blocks(
         | BetaWebFetchToolResultBlock
         | BetaFallbackBlock
         | ContentBlock
+        | ContentData
     ] = []
     for block in content_blocks_input:
-        if isinstance(block, dict):
+        advisor_block = _advisor_block(block)
+        if advisor_block is not None:
+            content_blocks.append(_content_data_for_advisor(advisor_block))
+        elif isinstance(block, dict):
             # server_tool_use blocks may come back without a 'caller' field
             # (e.g., from message history in multi-turn conversations).
             # BetaServerToolUseBlock requires 'caller', so add a default.
@@ -4957,7 +5005,9 @@ def content_and_tool_calls_from_assistant_content_blocks(
             content_block, (ThinkingBlock, RedactedThinkingBlock, ToolUseBlock)
         ):
             continue
-        if content_block.type == "mcp_tool_use":  # type: ignore[comparison-overlap]
+        if isinstance(content_block, ContentData):
+            content.append(content_block)
+        elif content_block.type == "mcp_tool_use":  # type: ignore[comparison-overlap]
             tool_use_block = BetaMCPToolUseBlock.model_validate(
                 content_block.model_dump()
             )
@@ -5439,6 +5489,101 @@ def _content_data_for_fallback(block: Any) -> ContentData:
                 "to": {"model": to_model},
             }
         }
+    )
+
+
+def _advisor_block(block: Any) -> dict[str, Any] | None:
+    """The block as a dict when it is one of the advisor tool's blocks.
+
+    The advisor's call (`server_tool_use` named `advisor`) and its result
+    (`advisor_tool_result`) are kept verbatim: the redacted result carries
+    encrypted advice that the API requires back unchanged.
+    """
+    if isinstance(block, dict):
+        block_type, name = block.get("type"), block.get("name")
+    else:
+        block_type, name = getattr(block, "type", None), getattr(block, "name", None)
+    if block_type == "advisor_tool_result" or (
+        block_type == "server_tool_use" and name == "advisor"
+    ):
+        advisor_block = (
+            deepcopy(dict(block))
+            if isinstance(block, dict)
+            else block.model_dump(mode="json", exclude_none=True)
+        )
+        # its blocks would replay ahead of the code execution block that
+        # issued them, which the API rejects
+        caller = advisor_block.get("caller")
+        if isinstance(caller, dict) and caller.get("type") != "direct":
+            raise RuntimeError(
+                f"An advisor call made by {caller.get('type')} is not supported: "
+                "Inspect replays advisor calls only when the model makes them "
+                "directly."
+            )
+        # the provider places its own cache marks
+        advisor_block.pop("cache_control", None)
+        # validated, but kept as given (the encrypted advice is opaque)
+        if block_type == "advisor_tool_result":
+            BetaAdvisorToolResultBlock.model_validate(advisor_block)
+        else:
+            BetaServerToolUseBlock.model_validate(
+                {"caller": {"type": "direct"}, **advisor_block}
+            )
+        return advisor_block
+    return None
+
+
+def _content_data_for_advisor(block: dict[str, Any]) -> ContentData:
+    return ContentData(
+        data={"advisor_metadata": {"type": "anthropic_advisor", "block": block}}
+    )
+
+
+def _advisor_from_content(content: Content) -> dict[str, Any] | None:
+    if isinstance(content, ContentData):
+        meta = content.data.get("advisor_metadata", None)
+        if isinstance(meta, dict) and meta.get("type") == "anthropic_advisor":
+            block = meta.get("block")
+            if isinstance(block, dict):
+                return block
+    return None
+
+
+def _check_no_pending_advisor_call(input: list[ChatMessage]) -> None:
+    """Refuse history holding an advisor call with no result.
+
+    The API resumes a pending advisor call only with the advisor tool
+    declared, and Inspect doesn't send that declaration.
+    """
+    blocks = [
+        block
+        for m in input
+        if isinstance(m, ChatMessageAssistant) and not isinstance(m.content, str)
+        for c in m.content
+        if (block := _advisor_from_content(c)) is not None
+    ]
+    answered = {
+        b.get("tool_use_id") for b in blocks if b["type"] == "advisor_tool_result"
+    }
+    pending = [
+        b["id"]
+        for b in blocks
+        if b["type"] == "server_tool_use" and b["id"] not in answered
+    ]
+    if pending:
+        raise PrerequisiteError(
+            f"The input holds an advisor call with no result ({', '.join(pending)}). "
+            "Inspect doesn't send the advisor tool, so the call can't be resumed: "
+            "remove the incomplete assistant turn."
+        )
+
+
+def _input_has_advisor(input: list[ChatMessage]) -> bool:
+    return any(
+        _advisor_from_content(c) is not None
+        for m in input
+        if isinstance(m, ChatMessageAssistant) and not isinstance(m.content, str)
+        for c in m.content
     )
 
 
@@ -6068,6 +6213,10 @@ async def message_block_params(
         fallback_param = _fallback_from_content_data(content)
         if fallback_param:
             return [fallback_param]
+        advisor_block = _advisor_from_content(content)
+        if advisor_block is not None:
+            # a copy: the request may add cache_control to the block
+            return [cast(MessageBlockParam, deepcopy(advisor_block))]
         raise RuntimeError(f"Unexpected data block: {content.data}")
 
     else:
@@ -6214,6 +6363,7 @@ def pad_tool_messages_for_token_counting(
 _SERVER_TOOL_RESULT_TOOL_NAMES: dict[
     str,
     Literal[
+        "advisor",
         "web_search",
         "web_fetch",
         "code_execution",
@@ -6226,6 +6376,7 @@ _SERVER_TOOL_RESULT_TOOL_NAMES: dict[
     "code_execution_tool_result": "code_execution",
     "bash_code_execution_tool_result": "bash_code_execution",
     "text_editor_code_execution_tool_result": "text_editor_code_execution",
+    "advisor_tool_result": "advisor",
 }
 
 
@@ -6290,7 +6441,7 @@ def pad_server_tool_blocks_for_token_counting(
                 elif block["tool_use_id"] not in seen_use_ids:
                     seen_use_ids.add(block["tool_use_id"])
                     changed = True
-                    placeholder = ServerToolUseBlockParam(
+                    placeholder = BetaServerToolUseBlockParam(
                         type="server_tool_use",
                         id=block["tool_use_id"],
                         name=_SERVER_TOOL_RESULT_TOOL_NAMES[block["type"]],
