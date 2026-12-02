@@ -14,7 +14,7 @@ from inspect_ai._util.constants import (
     DEFAULT_LOG_LEVEL,
 )
 from inspect_ai._util.dotenv import init_cli_env
-from inspect_ai.util._display import init_display_type
+from inspect_ai.util._display import init_process_display_type
 
 
 class CommonOptions(TypedDict):
@@ -134,7 +134,7 @@ def process_common_options(options: CommonOptions) -> None:
         rich.reconfigure(no_color=True)
     else:
         display = options["display"].lower().strip()
-    init_display_type(display)
+    init_process_display_type(display)
 
     # attach debugger if requested
     if options["debug"]:

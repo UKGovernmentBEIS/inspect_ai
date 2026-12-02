@@ -67,10 +67,12 @@ from ._lookup import (
     SAMPLE_FAILURES,
     Answer,
     Looked,
+    after_cancel,
     ask_request_result,
+    epoch_seconds,
     request_result,
 )
-from ._received import ReceivedCall, record_send
+from ._received import CancelledCall, ReceivedCall, record_send
 
 if TYPE_CHECKING:
     from inspect_ai.model._response_headers import ResponseHeaders
@@ -496,34 +498,72 @@ _CAUSES = {
 """Why a question was cancelled, worded for the person who answered it."""
 
 
-def log_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
-    """Log the sidecar's record of each resolved question about the call.
+def check_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
+    """Warn if an answer a person gave here to a question about the call wasn't used.
 
-    `request_result` returns a record for each question a sentinel asked a
-    person about the call. Once a question is resolved (answered, timed out or
-    cancelled), Inspect writes its record to the eval's log with the call's
-    `x-irid`. It logs each record once, whether or not the call was judged. If
-    the record shows that an answer a person gave here wasn't used, Inspect
-    logs a warning that says why.
+    `request_result` returns a record for each question a sentinel asked a person about the call. Once a question is resolved (answered, timed out or cancelled), and its record shows that an answer a person gave here wasn't used, Inspect logs a warning that says why, once. The record itself is kept as each answer arrives (`keep_resolved_reviews`), and goes into the log through `log_reviews` and, typed, on the event of its step (`record_sidecar_reports`).
 
     Args:
         received: Inspect's record of the call.
         result: The sidecar's answer to `request_result`.
     """
-    from inspect_ai.log._transcript import transcript
-
     listed = result.get("reviews")
     for record in listed if isinstance(listed, list) else []:
         if not isinstance(record, dict) or not isinstance(record.get("id"), str):
             continue
-        id = record["id"]
-        if record.get("resolution") is None or id in received.reviews_logged:
-            # still open, or in the log already
+        # with what an earlier answer held of it
+        kept = received.reviews_resolved.get(record["id"])
+        if kept is not None:
+            _check_answer_used(received, kept.record, result)
+
+
+def _check_kept_reviews(received: ReceivedCall) -> None:
+    # A question's record may have come in an answer that was asked for
+    # something else, such as a call's usage, and no later answer held it.
+    for kept in received.reviews_resolved.values():
+        _check_answer_used(received, kept.record, None)
+
+
+def _check_answer_used(
+    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
+) -> None:
+    # Once for each question, and not before it can be told: a later answer may
+    # hold what this record leaves out, or a person's answer come first.
+    id = record["id"]
+    if id in received.reviews_checked or id not in received.decisions:
+        return
+    if record.get("resolution") == "answered" and record.get("decision") is None:
+        # it doesn't say which answer the sentinel was given
+        return
+    received.reviews_checked.add(id)
+    _warn_if_answer_unused(received, record, result)
+
+
+def log_reviews(received: ReceivedCall) -> None:
+    """Log the sidecar's record of each resolved question about the call as an info event, with the `x-irid` it was asked about, once the call is over.
+
+    A question is also typed on the event of its step, where the call's reports are written. The info event has what the typed record has no field for: the reason given with the answer, when the question was resolved, and the try that asked it. And it has the questions no event carries, as one an earlier try of the call asked.
+    """
+    # Logged as the call ends, perhaps on an error, which one in writing the
+    # log never replaces.
+    try:
+        _log_reviews(received)
+    except Exception as ex:
+        logger.warning(
+            f"The sentinel sidecar's records of a call's questions couldn't be logged ({type(ex).__name__})."
+        )
+
+
+def _log_reviews(received: ReceivedCall) -> None:
+    from inspect_ai.log._transcript import transcript
+
+    _check_kept_reviews(received)
+    for id, (record, request_id) in received.reviews_resolved.items():
+        if id in received.reviews_logged:
             continue
-        received.reviews_logged.add(id)
         transcript().info(
             {
-                "request": received.reviewed_request_id or received.request_id,
+                "request": request_id,
                 "review": {
                     name: record[name]
                     for name in _REVIEW_FIELDS
@@ -532,7 +572,7 @@ def log_reviews(received: ReceivedCall, result: dict[str, Any]) -> None:
             },
             source="sentinel sidecar",
         )
-        _warn_if_answer_unused(received, record, result)
+        received.reviews_logged.add(id)
 
 
 def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
@@ -547,8 +587,10 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
         records: The sidecar's `records` value for the call: `dropped` or
             `unknown`.
     """
+    _check_kept_reviews(received)
     for id, (decision, _) in received.decisions.items():
-        if id in received.reviews_logged or id in received.warned_unknown_answers:
+        # what became of a question with a record kept is known, as far as it says
+        if id in received.reviews_resolved or id in received.warned_unknown_answers:
             continue
         received.warned_unknown_answers.add(id)
         about, _ = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
@@ -558,7 +600,7 @@ def warn_reviews_unavailable(received: ReceivedCall, records: str) -> None:
 
 
 def _warn_if_answer_unused(
-    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any]
+    received: ReceivedCall, record: dict[str, Any], result: dict[str, Any] | None
 ) -> None:
     # Warn the person who answered this question here, if the sentinel was not
     # given their answer. The record says what the sentinel was given. That
@@ -572,6 +614,8 @@ def _warn_if_answer_unused(
     if resolution == "answered" and record.get("decision") == decision:
         return
     about, answered_at = received.answer_details.get(id, (_ABOUT_A_CALL, 0.0))
+    # where the call stands isn't known of a record kept from an earlier answer
+    status = f" {_call_status_text(result)}" if result is not None else ""
     if resolution == "timed_out":
         why = "the question had timed out, where the sidecar's operator set a review timeout, and the sentinel was given the cautious answer"
     elif resolution == "cancelled":
@@ -580,7 +624,7 @@ def _warn_if_answer_unused(
     else:
         why = f"the sentinel was given another answer ({record.get('decision')})"
     logger.warning(
-        f"A person's answer ({decision}) to the sentinel sidecar's question about {about} wasn't used: {why}{_time_before_answer_text(record, answered_at)}. {_call_status_text(result)}"
+        f"A person's answer ({decision}) to the sentinel sidecar's question about {about} wasn't used: {why}{_time_before_answer_text(record, answered_at)}.{status}"
     )
 
 
@@ -589,8 +633,8 @@ def _time_before_answer_text(record: dict[str, Any], answered_at: float) -> str:
     # resolved. It compares the sidecar's clock with Inspect's. The two are
     # close, because the sidecar refuses a signed call whose timestamp is more
     # than its window (5 minutes by default) from its own clock.
-    resolved = record.get("resolved")
-    if not isinstance(resolved, (int, float)) or answered_at <= resolved:
+    resolved = epoch_seconds(record.get("resolved"))
+    if resolved is None or answered_at <= resolved:
         return ""
     minutes = round((answered_at - resolved) / 60)
     if minutes < 1:
@@ -1031,7 +1075,7 @@ async def _send_answer(
         if ex.code in (UNKNOWN_QUESTION, QUESTION_ANSWERED):
             # The question closed while the person decided, for example
             # because it expired or its call ended. The next `request_result`
-            # returns its record, and `log_reviews` then warns the person
+            # returns its record, and `check_reviews` then warns the person
             # that their answer wasn't used.
             logger.debug(
                 f"The sentinel sidecar at {sidecar.proxy_url} no longer held a question when a person answered it: {ex}"
@@ -1143,6 +1187,7 @@ async def cancel_paused_calls(sample_uuid: str) -> None:
     """
     for request_id, received in _paused_calls.pop(sample_uuid, {}).items():
         await _cancel(received, request_id)
+        log_reviews(received)
 
 
 async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:
@@ -1157,7 +1202,10 @@ async def _cancel(received: ReceivedCall, request_id: str) -> Answer | None:
             await sidecar.eval_call("cancel_paused_request", {"id": request_id})
             answer = await ask_request_result(received, request_id, wait=0)
             if answer.result.get("records") == "held":
-                log_reviews(received, answer.result)
+                check_reviews(received, answer.result)
+                # written by the call as it ends, with the questions the
+                # cancellation closed
+                received.cancelled = CancelledCall(request_id, after_cancel(answer))
             return answer
         except Exception as ex:
             logger.debug(

@@ -887,9 +887,7 @@ def scorer_from_log_name(name: str, task_path: Path | None, /, **kwargs: Any) ->
         # We have the path to a file, so load that and try again
         try:
             load_module(task_path)
-            scorer_fn = scorer_from_registry(name, **kwargs)
-            _validate_scorer(scorer_fn, name, task_pretty_path)
-            return scorer_fn
+            return scorer_from_registry(name, **kwargs)
         except ValueError:
             # we still couldn't load this, request the user provide a path
             raise PrerequisiteError(
@@ -920,17 +918,6 @@ def print_record(record: str) -> None:
         display().print(record)
 
 
-# See if the scorer doesn't have type annotations. Currently the registry will not load
-# the function without type annotations.
-# TODO: We could consider calling this ourselves if we're certain it is what we're looking for
-def _validate_scorer(scorer_fn: Scorer, scorer_name: str, scorer_path: str) -> None:
-    signature = inspect.signature(scorer_fn)
-    if signature.return_annotation is inspect.Signature.empty:
-        raise PrerequisiteError(
-            f"The function '{scorer_name}' in the file '{scorer_path}' requires a return type annotation. Please add a return type annotation to use this function with scoring."
-        )
-
-
 def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) -> Scorer:
     """
     Load a scorer
@@ -944,7 +931,7 @@ def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) ->
         Scorer: the loaded scorer
 
     Raises:
-        PrerequisiteError: If the scorer cannot be found, loaded, or lacks required type annotations
+        PrerequisiteError: If the scorer cannot be found or loaded
     """
     # resolve @ reference
     scorer_file, scorer_name = parse_spec_str(spec.scorer)
@@ -995,9 +982,7 @@ def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) ->
                 solver[0] == scorer_name
                 for solver in (scorer_decorators + scanner_decorators)
             ):
-                scorer_fn = scorer_from_registry(scorer_name, **kwargs)
-                _validate_scorer(scorer_fn, scorer_name, pretty_scorer_file or "")
-                return scorer_fn
+                return scorer_from_registry(scorer_name, **kwargs)
             else:
                 raise PrerequisiteError(
                     f"The function {scorer_name} was not found in file {pretty_scorer_file}."

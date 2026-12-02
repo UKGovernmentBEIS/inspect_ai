@@ -1,3 +1,4 @@
+from functools import partial
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import anyio
@@ -58,6 +59,9 @@ def model_retry_config(
     report_retry_wait: bool = True,
     qualified_model_name: str | None = None,
     attempts: ModelAttempts | None = None,
+    record_attempt_wait: Callable[[float, float], None] = partial(
+        add_sample_wait, completed=False
+    ),
 ) -> ModelRetryConfig:
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
@@ -223,7 +227,7 @@ def model_retry_config(
         # every retried attempt, including the last one of a call that runs
         # out of retries
         def after_retryable_attempt(rs: RetryCallState) -> None:
-            add_sample_wait(attempt_start, sample_clock(), completed=False)
+            record_attempt_wait(attempt_start, sample_clock())
             if attempts is not None:
                 attempts.retried()
 

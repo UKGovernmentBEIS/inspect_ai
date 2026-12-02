@@ -57,6 +57,7 @@ from inspect_ai._sentinel._sidecar._judging import (
     time_of_sends,
 )
 from inspect_ai._sentinel._sidecar._lookup import (
+    SAMPLE_FAILURES,
     request_result,
     unjudged_reply,
 )
@@ -344,6 +345,77 @@ class RetryDecision:
         return cls(retry=True, kind="rate_limit", retry_after=retry_after)
 
 
+# Child tasks inherit their caller's request markers. A marker denotes
+# ownership only while it is still active on the same client.
+_client_request_context: ContextVar[tuple[object, ...]] = ContextVar(
+    "model_client_requests", default=()
+)
+
+
+class _ModelClientRequests:
+    """Keep a provider's default close/reinitialize out of active requests."""
+
+    def __init__(self) -> None:
+        self._active: set[object] = set()
+        self._rebuilds = 0
+        self._available: anyio.Event | None = None
+        self._drained: anyio.Event | None = None
+
+    @property
+    def rebuilding(self) -> bool:
+        return self._available is not None
+
+    async def wait_available(self) -> None:
+        while self._available is not None:
+            # A nested request can use the client its parent is already holding.
+            if self._in_active_request():
+                return
+            with sample_wait():
+                await self._available.wait()
+
+    def _in_active_request(self) -> bool:
+        return not self._active.isdisjoint(_client_request_context.get())
+
+    @contextlib.contextmanager
+    def request(self) -> Iterator[None]:
+        marker = object()
+        token = _client_request_context.set((*_client_request_context.get(), marker))
+        self._active.add(marker)
+        try:
+            yield
+        finally:
+            self._active.remove(marker)
+            _client_request_context.reset(token)
+            if not self._active and self._drained is not None:
+                self._drained.set()
+
+    @contextlib.asynccontextmanager
+    async def rebuild(self) -> AsyncIterator[None]:
+        if self._in_active_request():
+            raise RuntimeError(
+                "Cannot refresh credentials inside an active request on the same model client. "
+                "Retry the nested call after the outer request finishes."
+            )
+        # Stop admitting independent requests until queued rebuilds finish.
+        if self._rebuilds == 0:
+            self._available = anyio.Event()
+            self._drained = anyio.Event() if self._active else None
+            self._lock = anyio.Lock()
+        self._rebuilds += 1
+        try:
+            if self._drained is not None:
+                with sample_wait():
+                    await self._drained.wait()
+            async with self._lock:
+                yield
+        finally:
+            self._rebuilds -= 1
+            if self._rebuilds == 0:
+                assert self._available is not None
+                self._available.set()
+                self._available = self._drained = None
+
+
 class ModelAPI(abc.ABC):
     """Model API provider.
 
@@ -388,6 +460,7 @@ class ModelAPI(abc.ABC):
         self.base_url = base_url
         self.api_key = api_key
         self.api_key_vars = api_key_vars
+        self._client_requests = _ModelClientRequests()
         # Stable pooling identity for connection_key(). Captured from the
         # constructor before _apply_api_key_overrides() runs and never mutated
         # afterwards, so it survives api_key rotation (e.g. a credential hook
@@ -436,11 +509,16 @@ class ModelAPI(abc.ABC):
     async def refresh_credentials(self) -> None:
         """Refresh credentials after an authentication failure.
 
-        Providers that can update credentials in place should override this
-        method to avoid interrupting concurrent requests using their client.
+        The default waits for ongoing provider requests before rebuilding.
+        Providers that can update credentials in place can avoid this wait.
         """
-        await self.aclose()
-        self.initialize()
+        async with self._client_requests.rebuild():
+            # Waiting for the client is cancellable. Once closing starts,
+            # finish installing its replacement before admitting other calls.
+            with anyio.CancelScope(shield=True):
+                await self.aclose()
+                self.initialize()
+        await anyio.lowlevel.checkpoint_if_cancelled()
 
     async def aclose(self) -> None:
         """Async close method for closing any client allocated for the model."""
@@ -901,6 +979,63 @@ async def _held_connection_slot(
         await slot.release()
 
 
+class _RetryCredentialRefresh:
+    """Refresh immediately before a retry dispatch, using call-local state."""
+
+    def __init__(self, model: "Model") -> None:
+        self._model = model
+        self._retry_error: BaseException | None = None
+        self._refresh_error: Exception | None = None
+        self._refresh_interval: tuple[float, float] | None = None
+
+    @property
+    def pending(self) -> bool:
+        return (
+            self._retry_error is not None or self._model.api._client_requests.rebuilding
+        )
+
+    @property
+    def duration(self) -> float:
+        if self._refresh_interval is None:
+            return 0.0
+        start, end = self._refresh_interval
+        return end - start
+
+    def record_retry_wait(self, start: float, end: float) -> None:
+        """Record provider retry waits on either side of credential refresh."""
+        if self._refresh_interval is not None:
+            refresh_start, refresh_end = self._refresh_interval
+            add_sample_wait(start, min(end, refresh_start), completed=False)
+            start = max(start, refresh_end)
+        add_sample_wait(start, end, completed=False)
+
+    def defer(self, ex: BaseException) -> None:
+        self._retry_error = ex
+        self._refresh_interval = None
+
+    def failed(self, ex: BaseException) -> bool:
+        return ex is self._refresh_error
+
+    def should_retry(self, ex: BaseException) -> bool:
+        return not self.failed(ex) and self._model.should_retry(ex)
+
+    async def refresh(self) -> None:
+        error, self._retry_error = self._retry_error, None
+        requests = self._model.api._client_requests
+        if error is not None or requests.rebuilding:
+            start = sample_clock()
+            try:
+                if error is not None:
+                    await self._model.before_retry(error)
+                await requests.wait_available()
+            except Exception as ex:
+                # Refresh errors used to escape the retry loop from before_sleep.
+                self._refresh_error = ex
+                raise
+            finally:
+                self._refresh_interval = start, sample_clock()
+
+
 class Model:
     """Model interface.
 
@@ -1187,14 +1322,27 @@ class Model:
                             raise
                         # an error Inspect stopped retrying may still have been
                         # a refusal for a sidecar's decision
-                        recovered = await refusal_after_error(
-                            receiving, str(self), ex, _bridged()
-                        )
-                        # the reply the sidecar refused was billed: its usage
-                        # counts, as a model call's does in process
                         from inspect_ai._sentinel._sidecar._events import (
                             record_refusal_reports,
                         )
+
+                        try:
+                            recovered = await refusal_after_error(
+                                receiving, str(self), ex, _bridged()
+                            )
+                        except SAMPLE_FAILURES:
+                            # the sample fails on a call the sidecar couldn't
+                            # judge, and the log says which stages it didn't
+                            if (
+                                through_sidecar is not None
+                                and receiving.stopped_by is None
+                            ):
+                                record_refusal_reports(
+                                    receiving, through_sidecar.sidecar, generate_id
+                                )
+                            raise
+                        # the reply the sidecar refused was billed: its usage
+                        # counts, as a model call's does in process
 
                         billed = refused_usage(receiving)
                         if billed is not None:
@@ -1266,6 +1414,8 @@ class Model:
 
             # what the sidecar decided of the call, which a reply never carries:
             # asked after every call through it, unless a refusal was already asked
+            from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
+
             judgment = None
             if through_sidecar is not None and receiving is not None:
                 looked = receiving.looked
@@ -1274,13 +1424,19 @@ class Model:
                 if looked.state == "decided" and looked.judgment is not None:
                     judgment = looked.judgment
                 else:
+                    record_sidecar_reports(
+                        receiving, looked, through_sidecar.sidecar, generate_id
+                    )
                     unjudged_reply(looked, through_sidecar.mode, receiving.request_id)
 
             # before an in-process sentinel, which judges the reply after the
             # proxy did
-            if judgment is not None and through_sidecar is not None:
-                from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
-
+            if (
+                judgment is not None
+                and through_sidecar is not None
+                and receiving is not None
+                and receiving.looked is not None
+            ):
                 output = act_on_judgment(judgment, output, _bridged())
                 if event is not None:
                     from inspect_ai.log._transcript import transcript
@@ -1292,13 +1448,18 @@ class Model:
                     event.output = _snapshot_output(output)
                     transcript()._event_updated(event)
                 record_sidecar_reports(
-                    judgment,
-                    through_sidecar.sidecar,
-                    receiving.request_id if receiving is not None else None,
-                    generate_id,
+                    receiving, receiving.looked, through_sidecar.sidecar, generate_id
                 )
                 end_if_terminated(judgment, output, _bridged())
         finally:
+            if receiving is not None and through_sidecar is not None:
+                from inspect_ai._sentinel._sidecar._events import (
+                    record_cancelled_call,
+                )
+                from inspect_ai._sentinel._sidecar._review import log_reviews
+
+                record_cancelled_call(receiving, through_sidecar.sidecar, generate_id)
+                log_reviews(receiving)
             if attempts is not None:
                 judged_for = count_judging_as_waiting(
                     receiving,
@@ -1394,6 +1555,7 @@ class Model:
         config = self._resolve_config(config)
 
         attempts = ModelAttempts()
+        retry_refresh = _RetryCredentialRefresh(self)
 
         # Retry handler for token counting (429/timeouts retried with the
         # same backoff as `generate`). Count-token calls still need a
@@ -1406,8 +1568,8 @@ class Model:
                 self.api.model_name,
                 self.config.max_retries,
                 self.config.timeout,
-                self.should_retry,
-                self.before_retry,
+                retry_refresh.should_retry,
+                retry_refresh.defer,
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
@@ -1416,12 +1578,14 @@ class Model:
                 wait=self.api.retry_wait(),
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
+                record_attempt_wait=retry_refresh.record_retry_wait,
             )
         )
         async def _count_tokens_retried(
             input: str | list[ChatMessage], config: GenerateConfig | None
         ) -> int:
-            with attempts.attempt():
+            await retry_refresh.refresh()
+            with self.api._client_requests.request(), attempts.attempt():
                 return await self.api.count_tokens(input, config)
 
         async def _count_tokens(
@@ -1554,14 +1718,15 @@ class Model:
         )
         async with _held_connection_slot(compact_sem.semaphore) as slot:
             attempts = ModelAttempts()
+            retry_refresh = _RetryCredentialRefresh(self)
 
             @retry(
                 **model_retry_config(
                     self.api.model_name,
                     self.config.max_retries,
                     self.config.timeout,
-                    self.should_retry,
-                    self.before_retry,
+                    retry_refresh.should_retry,
+                    retry_refresh.defer,
                     functools.partial(
                         log_model_retry,
                         qualified_model_name=self.api.qualified_model_name,
@@ -1570,16 +1735,18 @@ class Model:
                     wait=self.api.retry_wait(),
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
+                    record_attempt_wait=retry_refresh.record_retry_wait,
                 )
             )
             async def _compact(
                 messages: list[ChatMessage],
             ) -> tuple[list[ChatMessage], ModelUsage | None]:
                 await wait_generate_dispatch(self, slot)
+                await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
                 _check_limits_before_dispatch()
-                with attempts.attempt():
+                with self.api._client_requests.request(), attempts.attempt():
                     return await self.api.compact(messages, tools, config, instructions)
 
             from inspect_ai.log._samples import cleared_retry_wait
@@ -1734,14 +1901,15 @@ class Model:
         # the last response received (served or from the cache), whose model
         # fallback is recorded once below, also when the check after it raises
         received: list[ModelOutput] = []
+        retry_refresh = _RetryCredentialRefresh(self)
 
         @retry(
             **model_retry_config(
                 self.api.model_name,
                 config.max_retries,
                 config.timeout,
-                self.should_retry,
-                self.before_retry,
+                retry_refresh.should_retry,
+                retry_refresh.defer,
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
@@ -1750,6 +1918,7 @@ class Model:
                 wait=self.api.retry_wait(),
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
+                record_attempt_wait=retry_refresh.record_retry_wait,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -1873,14 +2042,8 @@ class Model:
             if call_event is not None:
                 call_event.event = event
 
-            # create timeout context manager if we have an attempt timeout
             attempt_timeout = generate_config_override_for_attempt(
                 "attempt_timeout", config
-            )
-            timeout_cm = (
-                anyio.move_on_after(attempt_timeout)
-                if attempt_timeout is not None
-                else contextlib.nullcontext()
             )
 
             # stall-detection scope (see design/stream-idle-timeout.md): the
@@ -1896,7 +2059,7 @@ class Model:
             response_headers = ResponseHeaders()
 
             async def send(
-                timeout_cm: anyio.CancelScope | contextlib.nullcontext[None],
+                attempt_scope: contextlib.ExitStack,
                 idle_scope: anyio.CancelScope | None,
             ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
                 # Send the attempt's request once, under the timeouts given.
@@ -1907,15 +2070,22 @@ class Model:
                     idle_scope if idle_scope is not None else contextlib.nullcontext()
                 )
 
+                attempt_scope.enter_context(attempts.attempt())
                 await stream_observer.begin_attempt(event)
-                # begin_attempt may await the on_stream retry boundary,
-                # during which a concurrent call can reach a limit
+                if retry_refresh.pending:
+                    # Refresh after the stream boundary, outside model work time.
+                    attempt_scope.close()
+                    await retry_refresh.refresh()
+                    attempt_scope.enter_context(attempts.attempt())
+                # Another call may reach a limit while this attempt waits for
+                # the stream retry boundary or for credentials.
                 _check_limits_before_dispatch()
                 if idle_scope is not None:
                     assert stream_idle_timeout is not None
                     stream_observer.arm_stall_scope(idle_scope, stream_idle_timeout)
 
                 with (
+                    self.api._client_requests.request(),
                     track_active_model_event(event),
                     track_response_headers(response_headers),
                     _observer.track_model_event(event),
@@ -1925,6 +2095,13 @@ class Model:
                     # stopped as its request is sent ends there, on the error
                     # that stopped it, and the attempt's timeout stops while
                     # the request registers its sample with the sidecar
+                    # move_on_after sets its deadline on creation. Give each
+                    # send its full timeout after credential refresh.
+                    timeout_cm = (
+                        anyio.move_on_after(attempt_timeout)
+                        if attempt_timeout is not None
+                        else contextlib.nullcontext()
+                    )
                     with timeout_cm, idle_cm, sending(timeout_cm):
                         sent = await self.api.generate(
                             input=input,
@@ -1967,11 +2144,9 @@ class Model:
                     # because the attempt's own `attempts.attempt()` block
                     # has already ended if the provider returned its error
                     # without raising it.
-                    with attempts.attempt():
+                    with contextlib.ExitStack() as resend_scope:
                         return await send(
-                            anyio.move_on_after(attempt_timeout)
-                            if attempt_timeout is not None
-                            else contextlib.nullcontext(),
+                            resend_scope,
                             anyio.CancelScope()
                             if stream_idle_timeout is not None
                             else None,
@@ -1986,7 +2161,7 @@ class Model:
 
             with (
                 trace_action(logger, "Model", f"generate ({str(self)})"),
-                attempts.attempt(),
+                contextlib.ExitStack() as attempt_scope,
             ):
                 time_start = sample_clock()
                 try:
@@ -2002,8 +2177,12 @@ class Model:
                         else null_execution_observer()
                     )
 
-                    result = await send(timeout_cm, idle_scope)
+                    result = await send(attempt_scope, idle_scope)
                 except Exception as ex:
+                    if retry_refresh.failed(ex):
+                        stream_observer.discard_partial_output()
+                        complete(ex, None)
+                        raise
                     # A sidecar's refusal of an agent call is acted on as the
                     # model's turn, as an in-process sentinel's decision is.
                     # If the sidecar paused the call for a person, the paused
@@ -2147,10 +2326,11 @@ class Model:
                 # the provider SDK's own failed requests and retry sleeps
                 # (zero means the provider did not measure the request)
                 if call.time > 0:
-                    add_sample_wait(time_start, time_end - call.time, completed=False)
-                    attempts.exclude_before(time_end - call.time)
+                    request_start = time_end - call.time
+                    retry_refresh.record_retry_wait(time_start, request_start)
+                    attempts.exclude_before(request_start)
             else:
-                output.time = time_elapsed
+                output.time = time_elapsed - retry_refresh.duration
 
             # add views to tool calls
             for choice in output.choices:
