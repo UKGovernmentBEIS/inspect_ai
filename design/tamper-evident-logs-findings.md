@@ -651,12 +651,11 @@ Rescores:
 
 Honest runs that give a finding:
 
-- A failed write to the store during a sample gives `unstored_sample`
-  (a failure of the sample's last writes, in `close()`, gives none: the
-  sample is not logged). In a retry that runs
-  a sample again that the prior eval closed with an error, it gives
-  `event_mismatch` "(reused from ...)" instead, because the retry's copy has
-  no closed attempt.
+- A failed write to the store during a sample gives `unstored_sample`. In
+  a retry that runs a sample again that the prior eval closed with an error,
+  it gives `event_mismatch` "(reused from ...)" instead, because the retry's
+  copy has no closed attempt. A failure of the sample's last writes, in
+  `close()`, gives neither: the sample is not logged.
 - A failed write of the eval closing record, after the `.eval` file is
   finished, gives `missing_eval_closing`.
 - A recovered log of a crashed eval that stays (`inspect log recover`, a
