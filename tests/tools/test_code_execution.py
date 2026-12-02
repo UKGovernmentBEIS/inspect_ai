@@ -13,6 +13,7 @@ from inspect_ai import Task, eval, task
 from inspect_ai._util.content import ContentToolUse
 from inspect_ai.dataset import Sample
 from inspect_ai.event._tool import ToolEvent
+from inspect_ai.model import ModelOutput, get_model
 from inspect_ai.solver import generate, use_tools, user_message
 from inspect_ai.tool import code_execution
 from inspect_ai.tool._tools._code_execution import (
@@ -65,6 +66,32 @@ def check_python_code_execution(provider: str, model: str) -> None:
     tool_events = [ev for ev in log.samples[0].events if isinstance(ev, ToolEvent)]
     assert len(tool_events) == 2
     assert all(ev.function == "code_execution" for ev in tool_events)
+
+
+@pytest.mark.slow
+@skip_if_no_docker
+def test_code_execution_python_fallback() -> None:
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call(
+                "mockllm/model", "code_execution", {"code": "print(435678 + 23457)"}
+            ),
+            ModelOutput.from_content("mockllm/model", "459135"),
+            ModelOutput.for_tool_call(
+                "mockllm/model", "code_execution", {"code": "print(34125 + 98267)"}
+            ),
+            ModelOutput.from_content("mockllm/model", "132392"),
+        ],
+    )
+    log = eval(code_execution_task(), model=model, sandbox="docker")[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    tool_events = [ev for ev in log.samples[0].events if isinstance(ev, ToolEvent)]
+    assert [(ev.function, str(ev.result).strip()) for ev in tool_events] == [
+        ("code_execution", "459135"),
+        ("code_execution", "132392"),
+    ]
 
 
 @skip_if_no_grok

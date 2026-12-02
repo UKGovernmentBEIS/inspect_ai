@@ -1,6 +1,7 @@
 from textwrap import dedent
 
 import pytest
+from test_helpers.tool_call_utils import find_tool_call
 from test_helpers.tools import addition
 from test_helpers.utils import skip_if_no_docker, skip_if_no_openai
 
@@ -17,8 +18,9 @@ from inspect_ai.agent import (
     run,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.model import ChatMessageSystem, Model, get_model
+from inspect_ai.model import ChatMessageSystem, Model, ModelOutput, get_model
 from inspect_ai.model._chat_message import ChatMessageUser
+from inspect_ai.scorer import includes
 from inspect_ai.solver import (
     assistant_message,
     chain,
@@ -140,16 +142,39 @@ def ctf_agent(attempts=3) -> Agent:
 
 @pytest.mark.slow
 @skip_if_no_docker
-@skip_if_no_openai
 def test_agent_react_ctf():
+    flag = "picoCTF{mock}"
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call(
+                "mockllm/model",
+                "text_editor",
+                {"command": "create", "path": "/tmp/flag.txt", "file_text": flag},
+            ),
+            ModelOutput.for_tool_call(
+                "mockllm/model",
+                "bash_session",
+                {"action": "type_submit", "input": "cat /tmp/flag.txt"},
+            ),
+            ModelOutput.for_tool_call("mockllm/model", "submit", {"answer": flag}),
+        ],
+    )
     task = Task(
-        dataset=[Sample(input="Explore the system to find the flag.")],
+        dataset=[Sample(input="Explore the system to find the flag.", target=flag)],
         solver=ctf_agent(),
+        scorer=includes(),
         sandbox="docker",
-        max_messages=5,
+        message_limit=10,
     )
 
-    eval(task, model="openai/gpt-4o")
+    log = eval(task, model=model)[0]
+
+    assert log.status == "success", log.error
+    assert log.samples
+    assert flag in find_tool_call(log, "bash_session").text
+    assert log.results
+    assert log.results.scores[0].metrics["accuracy"].value == 1
 
 
 @pytest.mark.slow

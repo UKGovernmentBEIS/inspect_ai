@@ -14,10 +14,16 @@ from inspect_ai import Task, eval
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import SandboxEvent
-from inspect_ai.model import get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageTool,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.scorer import includes
 from inspect_ai.solver import Generate, Solver, TaskState, fork, solver
-from inspect_ai.tool import Tool, ToolError, bash, skill
+from inspect_ai.tool import Tool, ToolChoice, ToolError, ToolInfo, bash, skill
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tools._skill.install import (
     install_lock,
@@ -815,6 +821,65 @@ class TestSkillMd:
         assert parsed.compatibility == original.compatibility
         assert parsed.metadata == original.metadata
         assert parsed.allowed_tools == original.allowed_tools
+
+
+def _follow_secret_code_skill(
+    input: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice,
+    config: GenerateConfig,
+) -> ModelOutput:
+    """Invoke the skill, then read its asset and run its script from the base path."""
+    results = [m.text for m in input if isinstance(m, ChatMessageTool)]
+    if not results:
+        return ModelOutput.for_tool_call(
+            "mockllm/model", "skill", {"command": "secret-code"}
+        )
+    base_path = re.search(r"^Base Path: (.+)$", results[0], re.MULTILINE)
+    assert base_path, results[0]
+    skill_dir = base_path[1].removesuffix("/SKILL.md")
+    match len(results):
+        case 1:
+            cmd = f"cat {skill_dir}/assets/secret.txt"
+        case 2:
+            cmd = f"bash {skill_dir}/scripts/reveal.sh"
+        case _:
+            return ModelOutput.for_tool_call(
+                "mockllm/model", "submit", {"answer": " ".join(results[1:])}
+            )
+    return ModelOutput.for_tool_call("mockllm/model", "bash", {"command": cmd})
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+def test_skill_files_are_usable_from_the_sandbox() -> None:
+    task = Task(
+        dataset=[
+            Sample(
+                input="What is the secret code?",
+                target=["ALPHA-BRAVO-CHARLIE", "DELTA-ECHO-FOXTROT"],
+            ),
+        ],
+        solver=react(tools=[skill([SKILLS_DIR / "secret-code"]), bash()]),
+        message_limit=20,
+        scorer=includes(),
+        sandbox=("docker", str(SKILLS_DIR / "compose.yaml")),
+    )
+
+    log = eval(
+        task, model=get_model("mockllm/model", custom_outputs=_follow_secret_code_skill)
+    )[0]
+
+    assert log.status == "success", log.error
+    assert log.samples
+    results = [
+        m.text for m in log.samples[0].messages if isinstance(m, ChatMessageTool)
+    ]
+    assert "Execute `bash scripts/reveal.sh`" in results[0]
+    assert results[1].strip() == "ALPHA-BRAVO-CHARLIE"
+    assert results[2].strip() == "SECRET_CODE=DELTA-ECHO-FOXTROT"
+    assert log.results
+    assert log.results.scores[0].metrics["accuracy"].value == 1
 
 
 @skip_if_no_openai
