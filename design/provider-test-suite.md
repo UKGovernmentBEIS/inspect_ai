@@ -340,9 +340,12 @@ A cell with no fixture yet is in one of two states:
   per wire, and a wire's fixture fills only the cells of adapters for
   which the case applies.
 
-One check fails the suite when an applicable cell has no fixture on its
-wire for its case and mode and no entry, when a cell has a "missing" entry although its wire
-has the fixture, or when an entry names a provider, scenario, fixture or
+A fixture is eligible for a cell when it is on the cell's wire, has the
+cell's case, and its mode is the cell's streaming mode or `both`. One
+check fails the suite when an applicable cell has no eligible fixture
+and no entry, when a cell has a "missing" entry although it has an
+eligible fixture (so a non-streamed fixture does not conflict with a
+streamed cell's "missing" entry), or when an entry names a provider, scenario, fixture or
 variant that does not exist. A gap entry names the fixture and variant it applies to.
 Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
@@ -368,6 +371,7 @@ test.
   "mode": "streamed",
   "source": {
     "kind": "incident",
+    "modes": ["streamed"],
     "date": "2026-09-04",
     "model": "claude-sonnet-4-6",
     "evidence": "request id req_..., scheduled live run of 2026-09-04: error event overloaded_error after message_start"
@@ -400,7 +404,14 @@ test.
   fixture for each mode (OpenAI's biorisk block is a 400 when
   non-streamed and an error event when streamed, so it is two fixtures);
   a shape the server sends before choosing a mode, such as a 429, is one
-  fixture with `both`.
+  fixture with `both`. The mode is a claim the evidence must support:
+  `source.modes` lists the request modes the fixture's source shows the
+  server sending this response for, and collection refuses a fixture
+  whose `mode` is not covered by them (`both` needs both), or whose
+  payload cannot be delivered in that mode: a stream payload (`events`,
+  or for `xai-grpc` a streamed message list) is valid only with
+  `streamed`. That an SDK accepts a payload in a mode is not evidence
+  that the server sends it in that mode.
 - The loader takes case and mode only from these fields, never from the
   file name. The file name is `<case>[.<label>].json`, where the label is
   a free name telling apart fixtures of the same case on a wire
@@ -414,7 +425,9 @@ test.
 - `source.kind` is `recorded` (captured from the live API, with the date,
   model and SDK version that captured it), `incident` (reconstructed from a
   real failure, with its evidence: request id, log, date) or `documented`
-  (from the provider's published error reference, with its URL). There is
+  (from the provider's published error reference, with its URL). Its
+  `modes` come from that evidence: the mode of each capture request, of
+  each failing request, or the modes the reference describes. There is
   no kind for an invented response: a fixture states where its bytes came
   from.
 - A fixture stores nothing about the request: no path, body or header.
@@ -589,7 +602,9 @@ without re-signing them). The capture guarantee, whatever the script:
 - the payload is stored as it arrived once the transport's content
   encoding is removed: structured JSON or events when they parse, literal
   text otherwise;
-- `source` records the date, the model and the SDK version.
+- `source` records the date, the model, the SDK version and the request
+  mode; a `both` fixture is stored only when captures in each mode
+  returned the same response apart from request-id headers.
 
 **Incident fixtures.** Error cases that cannot be triggered on demand come
 from real failures. The suite's README says which eval-log fields to copy:
