@@ -121,11 +121,16 @@ Non-goals:
   `retry_after`). Every retry Inspect makes is reported through
   `report_http_retry` (`src/inspect_ai/_util/retry.py`) with its kind and
   wait. Retries an HTTP SDK makes on its own are reported the same way by
-  the HTTP hooks in `src/inspect_ai/model/_providers/util/hooks.py`. Grok
-  is the exception: the xAI SDK retries `UNAVAILABLE` inside native gRPC,
-  and `GrokAPI` installs no interceptor that reports it, so a retry the
-  Grok SDK makes on its own is not reported today (its `disable_retry`
-  model argument turns the native retries off).
+  the HTTP hooks in `src/inspect_ai/model/_providers/util/hooks.py`, with
+  two exceptions where an SDK's own retry is not reported today. Grok: the
+  xAI SDK retries `UNAVAILABLE` inside native gRPC, and `GrokAPI` installs
+  no interceptor that reports it (its `disable_retry` model argument turns
+  the native retries off). Google under asyncio: `GoogleGenAIAPI` installs
+  its hooks on the SDK's httpx client, but production asyncio requests go
+  through aiohttp, and the SDK retries a connection that fails before any
+  response arrives on its own there (after a 1 to 10 second sleep, when no
+  retry options are configured), outside those hooks. A 5xx response is
+  not retried by the SDK and reaches Inspect's classifier directly.
 - **Error classification, stop reasons and stream reading are per
   provider.** Each provider converts its own "prompt too long" and safety
   rejections into a `ModelOutput` with `stop_reason="model_length"` or
@@ -269,9 +274,10 @@ the OpenAI and Anthropic providers, the AWS retry settings for Bedrock or
 `disable_retry` for Grok) or by serving the error as many times as the
 SDK's retry budget. Neither run uses a hand-built exception or a
 production change. The two runs are delivery variants within one cell
-(see the matrix below). Grok's SDK-retry runs recover but report no
-retry today (see "Current behaviour"), so their reporting assertion
-stays and those tests start as gaps.
+(see the matrix below). Where an SDK's own retry goes unreported today
+(Grok's native gRPC retries and Google's aiohttp connection retry, see
+"Current behaviour"), the reporting assertion stays and each SDK-retry
+test that reaches that retry starts as a gap.
 
 Rows 3 and 4 test the retry path, so their fault comes before any point a
 provider can resume from natively. Google's streaming protocol marks
@@ -354,8 +360,12 @@ test.
 ```
 
 - `wire` names the wire format, not the provider, so providers that speak
-  the same format share fixtures (every OpenAI-compatible adapter uses
-  `openai-chat`). The first-wave wires are `openai-chat`,
+  the same format share fixtures. An adapter's wire is the API it
+  exercises, not its provider class: the first-wave OpenAI-compatible
+  adapter is configured for Chat Completions and uses `openai-chat`, while
+  an adapter that speaks Responses (the OpenAI-compatible provider with
+  Responses selected, or Perplexity, which always uses it) uses
+  `openai-responses`. The first-wave wires are `openai-chat`,
   `openai-responses`, `anthropic-messages`, `google-genai`,
   `bedrock-converse` and `xai-grpc`.
 - `case` is one of the cases the scenarios use: `ok`, `rate_limit`,
@@ -477,15 +487,15 @@ coverage:
 |---|---|
 | `openai` (Chat Completions) | `openai-chat` |
 | `openai` (Responses) | `openai-responses` |
-| `openai-api` (OpenAI-compatible, standing in for its subclasses) | `openai-chat` |
+| `openai-api` (OpenAI-compatible, Chat Completions, standing in for its Chat subclasses) | `openai-chat` |
 | `anthropic` | `anthropic-messages` |
 | `google` (Gemini API) | `google-genai` |
 | `bedrock` (Converse) | `bedrock-converse` |
 | `grok` | `xai-grpc` |
 
 A later adapter (Groq, Mistral, Azure AI, a hosting variant, a long-tail
-OpenAI-compatible subclass such as Perplexity) is one adapter entry plus
-fixtures for any new wire; its row then appears in the matrix and must be
+OpenAI-compatible subclass such as Perplexity on `openai-responses`) is
+one adapter entry plus fixtures for any new wire; its row then appears in the matrix and must be
 completed before the suite passes. Which providers join is the tiering
 decision the issue leaves for usage data; the suite takes whatever list it
 is given.
