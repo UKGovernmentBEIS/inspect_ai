@@ -80,6 +80,7 @@ from inspect_ai.log import (
     list_eval_logs,
     read_eval_log,
     read_eval_log_async,
+    recover_eval_log,
     write_eval_log,
 )
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
@@ -1395,35 +1396,20 @@ def crash_task():
 """A task file whose process exits in its last sample, s1, while a `crash` file is next to it, and whose s1 raises while a `fail` file is."""
 
 
-_RECOVERY_FINDINGS = pytest.mark.xfail(
-    strict=True,
-    reason="the recovered log is finished, and the crashed eval wrote no eval "
-    "closing record nor a closing record for s1: missing_eval_closing and "
-    "unstored_sample (open: skip, flag or document)",
-)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "retry",
-        pytest.param("retry_fails", marks=_RECOVERY_FINDINGS),
-        pytest.param("error", marks=_RECOVERY_FINDINGS),
-    ],
-)
+@pytest.mark.parametrize("case", ["retry", "retry_fails", "error", "recover"])
 def test_eval_retry_of_crashed_log(
     evalhost_env: MotoStore,
     tmp_path: Path,
     validate_cli: ValidateCli,
-    case: Literal["retry", "retry_fails", "error"],
+    case: Literal["retry", "retry_fails", "error", "recover"],
 ) -> None:
-    """eval_retry of a log whose eval crashed (still "started"), with the store on.
+    """Recovery of a crashed log, by eval_retry or `inspect log recover`.
 
-    eval_retry first recovers the log from the sample buffer
-    (`recover_eval_log_async`) into `<name>-recovered.eval`, with the crashed
-    eval's id; the crashed eval never wrote its eval closing record. On an
-    honest run, validate should report no finding (today it does when the
-    recovered file stays: see the xfail reason).
+    Recovery writes `<name>-recovered.eval` from the sample buffer, with the
+    crashed eval's id, outside the store's closing path. A retry that succeeds
+    removes it and validates clean. A recovered file that stays (the retry
+    fails, incomplete_action="error", or recover alone) is finished, but the
+    crashed eval wrote no eval closing record and no closing record for s1.
     """
     task_file = tmp_path / "crash_task.py"
     task_file.write_text(CRASH_TASK)
@@ -1446,34 +1432,55 @@ def test_eval_retry_of_crashed_log(
     )
     assert exited.returncode == 17, exited.stderr
     (crashed,) = log_dir.glob("*.eval")
-    assert read_eval_log(crashed, header_only=True).status == "started"
+    crashed_header = read_eval_log(crashed, header_only=True)
+    assert crashed_header.status == "started"
+    eval_id = crashed_header.eval.eval_id
     (tmp_path / "crash").unlink()
     if case == "retry_fails":
         (tmp_path / "fail").touch()
 
-    retried = eval_retry(
-        str(crashed),
-        log_dir=str(log_dir),
-        display="none",
-        incomplete_action="error" if case == "error" else "retry",
-        tamper_evident_store=evalhost_env.url,
-    )[0]
+    if case == "recover":
+        recover_eval_log(str(crashed))
+    else:
+        retried = eval_retry(
+            str(crashed),
+            log_dir=str(log_dir),
+            display="none",
+            incomplete_action="error" if case == "error" else "retry",
+            tamper_evident_store=evalhost_env.url,
+        )[0]
+        assert retried.status == ("error" if case == "retry_fails" else "success")
     # the recovered file is removed when the retry succeeds, and is the
     # final log when recovery resolved s1 as an error
-    retried_status, recovered_statuses = {
-        "retry": ("success", []),
-        "retry_fails": ("error", ["error"]),
-        "error": ("success", ["success"]),
+    recovered_status = {
+        "retry": None,
+        "retry_fails": "error",
+        "error": "success",
+        "recover": "error",
     }[case]
-    assert retried.status == retried_status
     assert [
         read_eval_log(f, header_only=True).status
         for f in log_dir.glob("*-recovered.eval")
-    ] == recovered_statuses
+    ] == ([recovered_status] if recovered_status else [])
 
     result = validate_cli(evalhost_env, log_dir)
-    assert result.exit_code == 0, result.output
-    assert result.findings() == [], result.output
+    if recovered_status is None:
+        assert result.exit_code == 0, result.output
+        assert result.findings() == [], result.output
+    else:
+        assert_fails_with(result, "missing_eval_closing", "unstored_sample")
+        assert sorted(result.findings()) == [
+            (
+                "missing_eval_closing",
+                f"{eval_id}: The .eval file's status is {recovered_status}, "
+                "and the store has no eval closing record.",
+            ),
+            (
+                "unstored_sample",
+                f"{eval_id}/s1.1: In the .eval file, with no closed attempt "
+                "in the store.",
+            ),
+        ], result.output
 
 
 def test_task_retry_attempts_validates(

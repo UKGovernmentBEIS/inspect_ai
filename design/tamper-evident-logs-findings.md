@@ -476,6 +476,8 @@ these cases. This section has the full text.
 
 - **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the validator reports `unstored_sample` for a run that was not changed. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) gives `missing_eval_closing` in the same way.
 
+- **Recovered logs of a crashed eval.** `eval_retry` and `inspect log recover` both call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `missing_eval_closing` (with its status) and `unstored_sample` for each of those samples. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when the retry fails (status `error`), and when `incomplete_action="error"` makes it the final log (status `success`). A retry that succeeds removes it, and the log directory then validates with no finding (`test_eval_retry_of_crashed_log`).
+
 ### Attempts and evals that stop
 
 - **An attempt or eval that stops writing.** A compromised process can stop writing a sample attempt before its closing record. The validator lists the attempt as `stopped` and does not compare its events with the `.eval` file. If the sample is not in the `.eval` file, or the process writes a later attempt of the sample with a closing record, the stopped attempt's events show only in the store. In the same way, an eval with no closing record and a `.eval` file that is not finished is listed as `stopped`, and its status, stats and results are not compared.
@@ -604,6 +606,10 @@ Honest runs that give a finding:
   no closed attempt.
 - A failed write of the eval closing record, after the `.eval` file is
   finished, gives `missing_eval_closing`.
+- A recovered log of a crashed eval that stays (`inspect log recover`, a
+  failed retry, or `incomplete_action="error"`) gives `missing_eval_closing`
+  and `unstored_sample` for the samples running at the crash (see
+  [Lost samples and closing records](#lost-samples-and-closing-records)).
 - `logged` comes from the recorder's sample summaries. If an admission copy
   writes the sample to the `.eval` file and then fails to write its summary,
   and the retry still finishes, the sample is not listed, and the validator
