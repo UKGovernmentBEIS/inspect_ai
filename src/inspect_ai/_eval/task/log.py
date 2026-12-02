@@ -1343,7 +1343,8 @@ class TaskLogger:
         # once the recorder has written the log, the rest of the teardown runs
         # shielded: a cancellation (e.g. the task's abort) then lands only
         # before the write or after the teardown, never leaving the buffer db
-        # open or samples pending beside a finished log
+        # open, samples pending or the eval closing record unwritten beside a
+        # finished log
         with anyio.CancelScope() as teardown_scope:
             async with self._flush_lock:
                 if prune_unplanned and status == "success" and self._seeded_pending:
@@ -1400,20 +1401,20 @@ class TaskLogger:
             # timer flush, which takes that lock.
             await self._stop_stale_flush_timer()
 
-        # after the .eval copy is finished, so a store outage still leaves it.
-        # A failure here leaves the finished log as is (the validator reports
-        # missing_eval_closing if the record is absent); raising would
-        # re-finish a torn-down recorder.
-        if self.tamper_evident is not None:
-            try:
-                await self.tamper_evident.close(status, stats, results, logged)
-            except TamperEvidentStoreError as ex:
-                logger.warning(
-                    "The write of the eval closing record of eval "
-                    f"{self.tamper_evident.eval_id} to the tamper-evident store could "
-                    f"not be confirmed ({ex}). The log is finished. If the "
-                    "record is absent, the validator reports missing_eval_closing."
-                )
+            # after the .eval copy is finished, so a store outage still leaves it.
+            # A failure here leaves the finished log as is (the validator reports
+            # missing_eval_closing if the record is absent); raising would
+            # re-finish a torn-down recorder.
+            if self.tamper_evident is not None:
+                try:
+                    await self.tamper_evident.close(status, stats, results, logged)
+                except TamperEvidentStoreError as ex:
+                    logger.warning(
+                        "The write of the eval closing record of eval "
+                        f"{self.tamper_evident.eval_id} to the tamper-evident store "
+                        f"could not be confirmed ({ex}). The log is finished. If the "
+                        "record is absent, the validator reports missing_eval_closing."
+                    )
 
         # return log
         return log

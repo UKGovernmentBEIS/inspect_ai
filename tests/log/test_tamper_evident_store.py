@@ -41,7 +41,16 @@ from test_helpers.tamper_evident_moto import (
     moto_tamper_evident_store,
 )
 
-from inspect_ai import SampleSource, Task, eval, eval_retry, eval_set, score, task
+from inspect_ai import (
+    SampleSource,
+    Task,
+    eval,
+    eval_async,
+    eval_retry,
+    eval_set,
+    score,
+    task,
+)
 from inspect_ai._cli.validate import validate_command
 from inspect_ai._control.cancel import cancel_task
 from inspect_ai._control.eval_state import get_eval_states
@@ -64,7 +73,15 @@ from inspect_ai.hooks import (
     SampleScoring,
     hooks,
 )
-from inspect_ai.log import EvalLog, EvalSample, EvalSpec, read_eval_log, write_eval_log
+from inspect_ai.log import (
+    EvalLog,
+    EvalSample,
+    EvalSpec,
+    list_eval_logs,
+    read_eval_log,
+    read_eval_log_async,
+    write_eval_log,
+)
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import (
     BufferAttachmentRow,
@@ -3513,6 +3530,54 @@ def test_failed_eval_closing_write_warns(
     report = validate(evalhost_env, tmp_path)
     assert [f.kind for f in report.findings] == ["missing_eval_closing"]
     assert report.stopped == [eval_id]
+
+
+@pytest.mark.parametrize("cancel_in", ["teardown", "put"])
+async def test_cancel_during_eval_closing_write_validates(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_in: str,
+) -> None:
+    """The run is cancelled (e.g. ctrl+c) after a successful eval's log is written.
+
+    The cancel lands in the teardown before the eval closing put, or while
+    the put is in flight. The put still finishes before the cancel is
+    delivered.
+    """
+    eval_closing_puts: list[str] = []
+    release_buffer_db = TaskLogger._release_buffer_db
+    write = S3Store.write
+
+    async def cancel_in_teardown(self: TaskLogger, *, keep: bool) -> None:
+        if cancel_in == "teardown" and self.finished:
+            scope.cancel()
+        await release_buffer_db(self, keep=keep)
+
+    def cancel_in_put(self: S3Store, key: str, body: bytes) -> None:
+        if key.count("/") == 1 and key.endswith(f"/{CLOSING}"):
+            if cancel_in == "put":
+                anyio.from_thread.run_sync(scope.cancel)
+            eval_closing_puts.append(key)
+        write(self, key, body)
+
+    monkeypatch.setattr(TaskLogger, "_release_buffer_db", cancel_in_teardown)
+    monkeypatch.setattr(S3Store, "write", cancel_in_put)
+    with anyio.CancelScope() as scope:
+        await eval_async(
+            Task(dataset=[Sample(id="s0", input="hi", target="Default")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            ctl_server=False,
+            tamper_evident_store=evalhost_env.url,
+        )
+    assert scope.cancel_called
+    (info,) = list_eval_logs(str(tmp_path))
+    log = await read_eval_log_async(info)
+    assert log.status == "success", log.error
+    assert eval_closing_puts == [f"{log.eval.eval_id}/{CLOSING}"]
+    report = await anyio.to_thread.run_sync(validate, evalhost_env, tmp_path)
+    assert report.findings == []
 
 
 def test_writer_events_stay_out_of_the_sample(
