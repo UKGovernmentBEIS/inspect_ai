@@ -801,6 +801,33 @@ async def test_tool_search_output_withholds_other_provider_tools(
     assert [message for message in warned if f"'{tool['type']}'" in message]
 
 
+@pytest.mark.parametrize(
+    "discovered,withheld",
+    [
+        ([MCP_PARAM], "mcp"),
+        (
+            [
+                WEB_SEARCH_PARAM,
+                {"type": "code_interpreter", "container": {"type": "auto"}},
+            ],
+            "web_search",
+        ),
+    ],
+    ids=["mcp", "provider-tools"],
+)
+async def test_tool_search_output_with_every_tool_withheld_declares_none(
+    discovered: list[Any], withheld: str, warned: list[str]
+) -> None:
+    """A result whose tools are all withheld is replayed with no tools, not as sent."""
+    replayed = await replayed_discovered_tools(
+        lambda filter: sandbox_bridge(filter=filter, allow_remote_mcp=False),
+        discovered,
+    )
+
+    assert replayed == []
+    assert [message for message in warned if f"'{withheld}'" in message]
+
+
 class CachingProvider:
     """A cached mockllm model whose provider records the tool search results it is sent."""
 
@@ -888,6 +915,114 @@ async def test_tool_search_policy_ignores_cache_entries_written_without_it(
         await provider.model.generate(provider.history(), cache=True)
 
     assert provider.sent == [["function", "mcp"], ["function"]]
+
+
+def replay_then(
+    replayed: list[list[str]], before: Callable[[], Awaitable[None]]
+) -> GenerateFilter:
+    """A bridge filter that awaits `before`, then records the tool search result replayed."""
+
+    async def filter(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        await before()
+        [result] = search_results(await openai_responses_inputs(input))
+        replayed.append([tool["type"] for tool in result])
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    return filter
+
+
+@pytest.mark.parametrize("ending", ["return", "raise", "cancel"])
+async def test_tool_search_policy_ends_with_the_bridge_request(
+    ending: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """After a bridge request ends, generations replay and cache as outside a bridge."""
+    provider = CachingProvider(monkeypatch, tmp_path)
+    # a cached answer under the bridge's grant, which a later request must not use
+    await provider.bridge_generate(in_process_bridge(allow_remote_mcp=False))
+
+    started = anyio.Event()
+
+    async def end() -> None:
+        started.set()
+        if ending == "raise":
+            raise RuntimeError("filter failed")
+        if ending == "cancel":
+            await anyio.sleep_forever()
+
+    bridge = in_process_bridge(filter=replay_then([], end), allow_remote_mcp=False)
+    if ending == "raise":
+        with pytest.raises(RuntimeError, match="filter failed"):
+            await provider.bridge_generate(bridge)
+    elif ending == "cancel":
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(provider.bridge_generate, bridge)
+            await started.wait()
+            tg.cancel_scope.cancel()
+    else:
+        await provider.bridge_generate(bridge)
+
+    await provider.model.generate(provider.history(), cache=True)
+
+    assert provider.sent == [["function"], ["function", "mcp"]]
+
+
+async def test_tool_search_policy_of_a_nested_bridge_request_ends_with_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A bridge request made inside another's generation leaves the outer grant in place."""
+    provider = CachingProvider(monkeypatch, tmp_path)
+    outer: list[list[str]] = []
+
+    async def inner_request() -> None:
+        await provider.bridge_generate(in_process_bridge(allow_remote_mcp=False))
+        # misses the inner request's cached answer, under the outer grant
+        await provider.model.generate(provider.history(), cache=True)
+
+    await provider.bridge_generate(
+        in_process_bridge(
+            filter=replay_then(outer, inner_request), allow_remote_mcp=True
+        )
+    )
+
+    assert provider.sent == [["function"], ["function", "mcp"]]
+    assert outer == [["function", "mcp"]]
+
+
+async def test_overlapping_bridge_requests_keep_their_own_grants(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Concurrent bridge requests with opposite MCP grants each replay and cache their own."""
+    provider = CachingProvider(monkeypatch, tmp_path)
+    replayed: dict[bool, list[list[str]]] = {True: [], False: []}
+    inside = {True: anyio.Event(), False: anyio.Event()}
+
+    def both_inside(granted: bool) -> Callable[[], Awaitable[None]]:
+        async def wait() -> None:
+            inside[granted].set()
+            await inside[not granted].wait()
+            # each request generates while the other is still in progress
+            await provider.model.generate(provider.history(), cache=True)
+
+        return wait
+
+    async with anyio.create_task_group() as tg:
+        for granted in (True, False):
+            tg.start_soon(
+                provider.bridge_generate,
+                in_process_bridge(
+                    filter=replay_then(replayed[granted], both_inside(granted)),
+                    allow_remote_mcp=granted,
+                ),
+            )
+
+    assert replayed == {True: [["function", "mcp"]], False: [["function"]]}
+    assert sorted(provider.sent) == [["function"], ["function", "mcp"]]
 
 
 # --- media ------------------------------------------------------------------
