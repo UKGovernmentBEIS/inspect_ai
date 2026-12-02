@@ -61,7 +61,7 @@ from openai.types.responses.response_output_item import (
     McpListTools,
     McpListToolsTool,
 )
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from shortuuid import uuid
 
 from inspect_ai._util.content import (
@@ -130,6 +130,7 @@ from inspect_ai.model._openai_responses import (
     is_tool_search_output,
     is_tool_search_tool_param,
     is_web_search_tool_param,
+    maybe_mcp_tool,
     mcp_call_to_tool_use,
     mcp_list_tools_to_tool_use,
     parse_web_search_action,
@@ -139,6 +140,7 @@ from inspect_ai.model._openai_responses import (
     to_inspect_citation,
     tool_call_from_openai_tool_search_call,
     tool_search_output_tools,
+    tool_search_tools_adapter,
     tool_use_to_code_interpreter_param,
     tool_use_to_mcp_call_param,
     tool_use_to_mcp_list_tools_param,
@@ -354,6 +356,14 @@ async def inspect_responses_api_request_impl(
                         discovered
                     ):
                         _harvest_tool_namespaces(discovered, tool_namespaces)
+
+    if isinstance(input, list):
+        input = [
+            _granted_tool_search_output(item, web_search, code_execution, bridge)
+            if isinstance(item, dict) and is_tool_search_output(item)
+            else item
+            for item in input
+        ]
 
     debug_log("SCAFFOLD INPUT", input)
 
@@ -645,6 +655,67 @@ def _discovered_tool_declarations(
         )
         if isinstance(tool, ToolInfo)
     ]
+
+
+_CLIENT_RUN_TOOL_TYPES = ("function", "custom", "namespace")
+"""Tool types the scaffold runs itself, which a `tool_search_output` may carry as sent."""
+
+
+def _granted_tool_search_output(
+    item: ResponseInputItemParam,
+    web_search: WebSearchProviders | None,
+    code_execution: CodeExecutionProviders | None,
+    bridge: AgentBridge,
+) -> ResponseInputItemParam:
+    """A client `tool_search_output` item, keeping only the tools this bridge grants.
+
+    OpenAI serves the tools a `tool_search_output` lists as if they were in the
+    request's `tools`, including provider-run tools such as `mcp`. So each
+    provider-run entry goes through `tool_from_responses_tool`, the rules (and
+    warnings) of the `tools` path: an entry that path withholds is dropped, and
+    a granted `mcp` entry is replaced by the declaration that path sends for it.
+    Other provider-run tools are withheld even when granted, since their
+    eval-governed options are applied only to tools declared in `tools`.
+    Entries that are not valid tools stay as sent, so the replay's validation
+    (`tool_search_output_tools`) still rejects the whole list.
+    """
+    tools = item.get("tools")
+    if not isinstance(tools, list):
+        return item
+    granted: list[Any] = []
+    for entry in tools:
+        tool_type = entry.get("type") if isinstance(entry, dict) else None
+        if tool_type in _CLIENT_RUN_TOOL_TYPES or not _is_tool_param(entry):
+            granted.append(entry)
+            continue
+        tool = tool_from_responses_tool(
+            cast(ToolParam, entry),
+            web_search,
+            code_execution,
+            bridge.allow_remote_mcp,
+        )
+        if tool is None:
+            continue
+        mcp = maybe_mcp_tool(tool) if isinstance(tool, ToolInfo) else None
+        if mcp is not None:
+            granted.append(mcp)
+        else:
+            warn_once(
+                logger,
+                f"The bridged agent returned a '{tool_type}' tool in a "
+                "tool_search_output item. The agent bridge serves this tool type "
+                "only when it is declared in the request's tools, so it has been "
+                "withheld from the model.",
+            )
+    return cast(ResponseInputItemParam, {**item, "tools": granted})
+
+
+def _is_tool_param(entry: Any) -> bool:
+    try:
+        tool_search_tools_adapter.validate_python([entry])
+        return True
+    except ValidationError:
+        return False
 
 
 def _harvest_tool_namespaces(

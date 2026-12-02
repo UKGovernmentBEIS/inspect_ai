@@ -19,6 +19,7 @@ from test_helpers.utils import (
     skip_if_no_openai_package,
 )
 
+from inspect_ai._util import logger as inspect_logger
 from inspect_ai._util.content import ContentAudio, ContentDocument, ContentImage
 from inspect_ai.agent import agent_bridge
 from inspect_ai.agent._agent import AgentState
@@ -47,12 +48,20 @@ from inspect_ai.agent._bridge.util import (
     validate_bridge_media,
 )
 from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
-from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
+from inspect_ai.model._chat_message import (
+    ChatMessage,
+    ChatMessageTool,
+    ChatMessageUser,
+)
 from inspect_ai.model._generate_config import active_generate_config_context_var
 from inspect_ai.model._model import (
     GenerateFilter,
     active_model_context_var,
     init_active_model,
+)
+from inspect_ai.model._openai_responses import (
+    _openai_input_item_from_chat_message,
+    init_sample_openai_assistant_internal,
 )
 from inspect_ai.tool import (
     CodeExecutionProviders,
@@ -309,6 +318,114 @@ def test_tool_choice_forcing_a_withheld_tool_relaxes_to_auto() -> None:
 def test_tool_choice_otherwise_passes_through(choice: Any) -> None:
     tools = [ToolInfo(name="grep", description="search files")]
     assert relax_tool_choice_for_withheld(choice, tools) == choice
+
+
+# --- tool_search_output -----------------------------------------------------
+
+DISCOVERED_FUNCTION = {
+    "type": "function",
+    "name": "grep",
+    "description": "search files",
+    "parameters": {"type": "object", "properties": {}},
+    "strict": False,
+}
+
+
+@pytest.fixture
+def warned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The messages `warn_once` logs during the test (it skips any logged before)."""
+    messages: list[str] = []
+    monkeypatch.setattr(inspect_logger, "_warned", messages)
+    return messages
+
+
+async def replayed_discovered_tools(
+    bridge: Callable[[GenerateFilter], AgentBridge],
+    discovered: list[Any],
+    web_search: WebSearchProviders | None = None,
+    code_execution: CodeExecutionProviders | None = None,
+) -> list[Any]:
+    """The tools the provider replays for a scaffold's `tool_search_output` of `discovered`."""
+    init_sample_openai_assistant_internal()
+    captured: list[list[ChatMessage]] = []
+
+    async def capture(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        captured.append(input)
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    search = {"call_id": "ts_1", "execution": "client", "status": "completed"}
+    request = responses_request(
+        input=[
+            {"type": "message", "role": "user", "content": "find tools"},
+            {"type": "tool_search_call", "arguments": {"query": "x"}, **search},
+            {"type": "tool_search_output", "tools": discovered, **search},
+        ]
+    )
+    await inspect_responses_api_request(
+        request, None, web_search, code_execution, bridge(capture)
+    )
+    [result] = [m for m in captured[0] if isinstance(m, ChatMessageTool)]
+    [item] = await _openai_input_item_from_chat_message(result)
+    assert item["type"] == "tool_search_output"
+    return list(item["tools"])
+
+
+@BOTH_BRIDGES
+@pytest.mark.parametrize("granted", [False, True])
+async def test_tool_search_output_mcp_follows_grant(
+    make_bridge: BridgeFactory, granted: bool, warned: list[str]
+) -> None:
+    """An `mcp` tool returned by tool search is replayed only with client_mcp_servers.
+
+    Granted, it is replayed as the `tools` path would declare it.
+    """
+    replayed = await replayed_discovered_tools(
+        lambda filter: make_bridge(filter=filter, allow_remote_mcp=granted),
+        [DISCOVERED_FUNCTION, MCP_PARAM],
+    )
+
+    if granted:
+        assert replayed == [
+            DISCOVERED_FUNCTION,
+            {**MCP_PARAM, "require_approval": "never"},
+        ]
+        assert warned == []
+    else:
+        assert replayed == [DISCOVERED_FUNCTION]
+        assert [message for message in warned if "'mcp' tool" in message]
+
+
+@pytest.mark.parametrize(
+    "tool,granted",
+    [
+        (WEB_SEARCH_PARAM, False),
+        ({"type": "code_interpreter", "container": {"type": "auto"}}, False),
+        ({"type": "image_generation"}, False),
+        # served when declared in `tools`, but not from a tool search result
+        (WEB_SEARCH_PARAM, True),
+        ({"type": "code_interpreter", "container": {"type": "auto"}}, True),
+        ({"type": "computer"}, True),
+    ],
+    ids=lambda value: value.get("type") if isinstance(value, dict) else str(value),
+)
+async def test_tool_search_output_withholds_other_provider_tools(
+    tool: dict[str, Any], granted: bool, warned: list[str]
+) -> None:
+    replayed = await replayed_discovered_tools(
+        lambda filter: sandbox_bridge(filter=filter, allow_remote_mcp=True),
+        [DISCOVERED_FUNCTION, tool],
+        web_search=resolve_bridge_web_search(granted, default_grant=False),
+        code_execution=resolve_bridge_code_execution(granted, default_grant=False),
+    )
+
+    assert replayed == [DISCOVERED_FUNCTION]
+    assert [message for message in warned if f"'{tool['type']}'" in message]
 
 
 # --- media ------------------------------------------------------------------
