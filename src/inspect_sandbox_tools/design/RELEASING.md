@@ -23,7 +23,7 @@ either way:
 | Change an injectable build input (the source or a build file; see "Build inputs") and bump the version (`check-version-bump` requires both in the same PR) | PR author |
 | Review and approve | Reviewer |
 | Dispatch the CI build at the approved head commit, start the publish workflow, commit `SHA256SUMS` to the PR branch | Maintainer, via the wizard |
-| Approve the `sandbox-tools-release` deployment so the upload runs | A required reviewer of that environment (jjallaire, dragonstyle, or epatey) |
+| Approve the `sandbox-tools-release` deployment so the upload runs | A required reviewer of that environment (jjallaire, dragonstyle, epatey, or ransomr) |
 | Merge once `slow-tool-tests-release` is green | Maintainer |
 
 CI builds the binaries and CI uploads them; no one builds release binaries or

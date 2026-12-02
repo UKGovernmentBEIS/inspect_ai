@@ -27,12 +27,12 @@ a safe default. Without `--auto` the prompts need a terminal, so a run from
 your shell exits immediately. The wizard holds no AWS credentials: the upload
 runs in the `sandbox-tools-publish.yml` workflow, which it dispatches and waits
 on. That workflow uploads only after a required reviewer (jjallaire,
-dragonstyle, or epatey) approves its `sandbox-tools-release` deployment, so the
-wizard prints the run URL as the approval link and then blocks on the run: a
-reviewer must approve it in GitHub for the run to finish. The wizard needs `gh`
-authenticated as someone who can dispatch workflows upstream. Run it in the
-background and monitor it: the CI build takes about 10 minutes, then the
-publish run waits for approval.
+dragonstyle, epatey, or ransomr) approves its `sandbox-tools-release`
+deployment, so the wizard prints the run URL as the approval link and then
+blocks on the run: a reviewer must approve it in GitHub for the run to finish.
+The wizard needs `gh` authenticated as someone who can dispatch workflows
+upstream. Run it in the background and monitor it: the CI build takes about 10
+minutes, then the publish run waits for approval.
 
 Run by a maintainer, for either kind of PR:
 

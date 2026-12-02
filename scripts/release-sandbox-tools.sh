@@ -569,7 +569,7 @@ else
     say "Publish run:  $RUN_URL"
     say "Build run:    $RUN_ID, built commit $BUILT_COMMIT"
     say "Release PR:   #$PR_NUMBER, head $HEAD_SHA"
-    warn "A required reviewer (jjallaire, dragonstyle, or epatey) must approve the"
+    warn "A required reviewer (jjallaire, dragonstyle, epatey, or ransomr) must approve the"
     warn "sandbox-tools-release deployment at that URL before the upload runs."
     warn "Before approving, they check that the build run's built commit is the"
     warn "approved release PR's head (or, for a reused build, an earlier commit with"
