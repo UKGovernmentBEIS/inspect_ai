@@ -1,4 +1,6 @@
+import json
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -964,6 +966,11 @@ class _ArrowHFDataset(_FakeHFDataset):
 _CACHED_ROWS = 6
 
 
+def _entries(cache_dir: Path) -> list[Path]:
+    """Cache entries and leftover staging directories, without lock files."""
+    return [p for p in cache_dir.iterdir() if p.suffix != ".lock"]
+
+
 @pytest.fixture
 def load_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., int]:
     """Load through hf_dataset() and its on-disk cache; returns the row count."""
@@ -996,7 +1003,7 @@ def test_hf_dataset_interrupted_first_save_is_not_cached(
         load_cached()
     monkeypatch.setattr(_ArrowHFDataset, "on_partial_save", None)
 
-    assert list(tmp_path.iterdir()) == []
+    assert _entries(tmp_path) == []
     assert load_cached() == _CACHED_ROWS
 
 
@@ -1032,7 +1039,7 @@ def test_hf_dataset_failed_replace_restores_previous_entry(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     load_cached()
-    (entry,) = tmp_path.iterdir()
+    (entry,) = _entries(tmp_path)
     rename = os.rename
 
     def fail_publish(src: str, dst: str) -> None:
@@ -1043,7 +1050,7 @@ def test_hf_dataset_failed_replace_restores_previous_entry(
     monkeypatch.setattr(os, "rename", fail_publish)
     assert load_cached(cached=False) == _CACHED_ROWS
     assert "Could not update dataset cache" in caplog.text
-    assert list(tmp_path.iterdir()) == [entry]
+    assert _entries(tmp_path) == [entry]
     assert (entry / "state.json").exists()
 
 
@@ -1051,7 +1058,7 @@ def test_hf_dataset_incomplete_entry_is_reloaded_with_warning(
     load_cached: Callable[..., int], tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     load_cached()
-    (entry,) = tmp_path.iterdir()
+    (entry,) = _entries(tmp_path)
     (entry / "state.json").unlink()
 
     assert load_cached() == _CACHED_ROWS
@@ -1063,8 +1070,100 @@ def test_hf_dataset_shuffled_cache_hit_leaves_entry_unchanged(
     load_cached: Callable[..., int], tmp_path: Path
 ) -> None:
     load_cached()
-    (entry,) = tmp_path.iterdir()
+    (entry,) = _entries(tmp_path)
     before = sorted(p.name for p in entry.iterdir())
 
     assert load_cached(shuffle=1) == _CACHED_ROWS
     assert sorted(p.name for p in entry.iterdir()) == before
+
+
+def test_hf_dataset_cache_lock_unavailable_reads_entry_with_warning(
+    load_cached: Callable[..., int],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import filelock
+
+    load_cached()
+
+    def read_only(*_a: Any, **_k: Any) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    # chmod would not stop a CI job running as root
+    monkeypatch.setattr(filelock.FileLock, "acquire", read_only)
+    assert load_cached() == _CACHED_ROWS
+    assert "without a lock" in caplog.text
+
+
+class _ShardedHFDataset(_FakeHFDataset):
+    """Fake that, like `datasets`, saves several shards and opens them one by one."""
+
+    SHARDS = 3
+    after_first_shard: Callable[[], None] | None = None
+
+    def save_to_disk(self, path: str) -> None:
+        os.makedirs(path, exist_ok=True)
+        n, files, start = len(self._records), [], 0
+        for k in range(self.SHARDS):
+            size = n // self.SHARDS + (1 if k < n % self.SHARDS else 0)
+            files.append(f"data-{k:05d}-of-{self.SHARDS:05d}.json")
+            shard = self._records[start : start + size]
+            Path(path, files[-1]).write_text(json.dumps(shard))
+            start += size
+        Path(path, "state.json").write_text(json.dumps({"_data_files": files}))
+
+    @staticmethod
+    def load_from_disk(path: str) -> "_ShardedHFDataset":
+        state = json.loads(Path(path, "state.json").read_text())
+        records: list[dict[str, Any]] = []
+        for i, filename in enumerate(state["_data_files"]):
+            records.extend(json.loads(Path(path, filename).read_text()))
+            if i == 0 and _ShardedHFDataset.after_first_shard is not None:
+                _ShardedHFDataset.after_first_shard()
+        return _ShardedHFDataset(records)
+
+
+def test_hf_dataset_refresh_while_opening_shards_does_not_mix_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.dataset import hf_dataset
+
+    source: dict[str, Any] = {"tag": "old", "rows": 6}
+
+    def load_dataset(*_a: Any, **_k: Any) -> _ShardedHFDataset:
+        rows = range(source["rows"])
+        return _ShardedHFDataset([{"input": f"{source['tag']}{i}"} for i in rows])
+
+    _install_fake_datasets_full(
+        monkeypatch, tmp_path, load_dataset, _ShardedHFDataset.load_from_disk
+    )
+
+    def load(**kwargs: Any) -> list[str]:
+        dataset = hf_dataset("org/ds", split="test", retry=False, **kwargs)
+        return [str(sample.input) for sample in dataset]
+
+    old = load()
+    source.update(tag="new", rows=10)
+    errors: list[BaseException] = []
+
+    def refresh() -> None:
+        try:
+            load(cached=False)
+        except BaseException as ex:
+            errors.append(ex)
+
+    writer = threading.Thread(target=refresh)
+
+    def refresh_between_shards() -> None:
+        writer.start()
+        # the refresh would publish within this time if nothing held it back
+        writer.join(timeout=1)
+
+    monkeypatch.setattr(_ShardedHFDataset, "after_first_shard", refresh_between_shards)
+    during = load()
+    monkeypatch.setattr(_ShardedHFDataset, "after_first_shard", None)
+    writer.join()
+
+    assert errors == []
+    assert during == old
+    assert load() == [f"new{i}" for i in range(10)]

@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterator, TypeVar
 
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.error import pip_dependency_error
@@ -189,6 +189,32 @@ def _call_with_hf_retry(fn: Callable[[], _T]) -> _T:
     return retrier(fn)
 
 
+@contextlib.contextmanager
+def _cache_lock(cache_dir: str) -> Iterator[None]:
+    """Lock held while a cache entry is read or replaced.
+
+    `load_from_disk()` opens an entry's files one by one, so a replacement in
+    between would mix files from two versions. The lock is held only while
+    the files are opened or the entry is renamed: opened files stay readable
+    after the entry is replaced. If the lock file can't be created (e.g. a
+    read-only cache), the entry is used without it.
+    """
+    from filelock import FileLock
+
+    lock = FileLock(f"{cache_dir}.lock")
+    try:
+        lock.acquire()
+        locked = True
+    except OSError as ex:
+        logger.warning("Using dataset cache %s without a lock: %s", cache_dir, ex)
+        locked = False
+    try:
+        yield
+    finally:
+        if locked:
+            lock.release()
+
+
 def _save_to_cache(dataset: Any, cache_dir: str) -> None:
     """Save a dataset to its cache directory once it is complete.
 
@@ -201,19 +227,21 @@ def _save_to_cache(dataset: Any, cache_dir: str) -> None:
     try:
         complete = os.path.join(staging, "dataset")
         dataset.save_to_disk(complete)
-        try:
-            if os.path.exists(cache_dir):
-                os.rename(cache_dir, replaced)
-            os.rename(complete, cache_dir)
-        except OSError as ex:
-            # another process published first, or (Windows) has the entry open.
-            # The dataset is already loaded, so only caching is lost.
-            logger.warning("Could not update dataset cache %s: %s", cache_dir, ex)
+        with _cache_lock(cache_dir):
+            try:
+                if os.path.exists(cache_dir):
+                    os.rename(cache_dir, replaced)
+                os.rename(complete, cache_dir)
+            except OSError as ex:
+                # e.g. (Windows) another process has the entry open. The
+                # dataset is already loaded, so only caching is lost.
+                logger.warning("Could not update dataset cache %s: %s", cache_dir, ex)
+            finally:
+                # put the previous entry back if its replacement didn't make it
+                if os.path.exists(replaced) and not os.path.exists(cache_dir):
+                    with contextlib.suppress(OSError):
+                        os.rename(replaced, cache_dir)
     finally:
-        # put the previous entry back if its replacement didn't make it
-        if os.path.exists(replaced) and not os.path.exists(cache_dir):
-            with contextlib.suppress(OSError):
-                os.rename(replaced, cache_dir)
         shutil.rmtree(staging, ignore_errors=True)
 
 
@@ -302,11 +330,13 @@ def hf_dataset(
         datasets_cache_dir, f"{safe_filename(path)}-{dataset_hash}"
     )
     dataset: Any = None
-    if os.path.exists(dataset_cache_dir) and cached and revision is None:
+    if cached and revision is None:
         try:
-            dataset = datasets.load_from_disk(dataset_cache_dir)
+            with _cache_lock(dataset_cache_dir):
+                if os.path.exists(dataset_cache_dir):
+                    dataset = datasets.load_from_disk(dataset_cache_dir)
         except FileNotFoundError as ex:
-            # left by a save that never finished, or replaced by another process
+            # left by a save that never finished
             logger.warning(
                 "Reloading %s: could not read dataset cache entry (%s)", path, ex
             )
