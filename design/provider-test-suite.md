@@ -230,7 +230,7 @@ never reads provider internals.
 | 1 | Rate limit | both | `rate_limit` fixture, then `ok` | `generate` returns the `ok` output; the retry is reported as `rate_limit`; where the server gave a wait, the reported `retry_after` is present, positive and no larger than that wait |
 | 2 | Transient status | both | `transient` fixture (5xx or overloaded), then `ok` | returns the `ok` output; retry reported as `transient` |
 | 3 | Mid-stream error | streamed | `mid_stream_error.transient` (200, some events, then an error event or frame), then `ok`; likewise any `mid_stream_error.rate_limit` fixture the wire has | returns the `ok` output with none of the first attempt's partial content; retry reported with the same kind as scenarios 1 and 2 |
-| 4 | Connection dropped | both | `ok` with the connection closed part-way through the body, then `ok` | returns the `ok` output; retry reported as `transient` |
+| 4 | Connection dropped | both | the connection closed (part-way through the `ok` body when the error must reach Inspect; before any response headers in the SDK-retry run), then `ok` | returns the `ok` output; retry reported as `transient` |
 | 5 | Empty stream | streamed | 200 with stream headers and no events, then `ok` | returns the `ok` output; retried |
 | 6 | Bad request | non-streamed | `bad_request` fixture | `generate` raises; exactly one request reached the player (no retry at any layer) |
 | 7 | Safety block | both | `content_filter` fixture | returns an output with `stop_reason="content_filter"`; no exception, no retry |
@@ -265,27 +265,32 @@ weaker expectation for that provider.
 
 **Which layer retries.** Several SDKs retry a rate limit, a 5xx or a
 dropped connection themselves before Inspect sees anything, and Inspect
-reports those retries through its HTTP hooks. Served one error then `ok`,
-such an SDK recovers on its own and Inspect's own retry classification
-(`ModelAPI.should_retry` on the exception the SDK raises) never runs, and
-that classification is what the suite exists to protect. So every
-retryable row (1 to 5) guarantees recovery when the error reaches
-Inspect: the error gets past the SDK's own retries, Inspect classifies the
-exception the SDK raises, retries it with the row's kind, and returns the
-`ok` output. Rows 1, 2 and 4 also run with the SDK's retries left as in
-production and a single error, where recovery inside the SDK must report
-the same kind and wait. Both runs always run; where an SDK does not retry
-a case itself, they give the same result. The adapter decides how an
-error gets past its SDK, through settings the provider already accepts (a
-model argument turning the SDK's retries off, such as `max_retries` for
-the OpenAI and Anthropic providers, the AWS retry settings for Bedrock or
-`disable_retry` for Grok) or by serving the error as many times as the
-SDK's retry budget. Neither run uses a hand-built exception or a
-production change. The two runs are delivery variants within one cell
-(see the matrix below). Where an SDK's own retry goes unreported today
-(Grok's native gRPC retries and Google's aiohttp connection retry, see
-"Current behaviour"), the reporting assertion stays and each SDK-retry
-test that reaches that retry starts as a gap.
+reports those retries through its HTTP hooks. Served one error then
+`ok`, such an SDK recovers on its own and Inspect's own retry
+classification (`ModelAPI.should_retry` on the exception the SDK raises)
+never runs, and that classification is what the suite exists to protect.
+So every retryable row (1 to 5) guarantees recovery when the error
+reaches Inspect: the error gets past the SDK's own retries, Inspect
+classifies the exception the SDK raises, retries it with the row's kind,
+and returns the `ok` output. Rows 1, 2 and 4 also run with the SDK's
+retries left as in production and a single error, where recovery inside
+the SDK must report the same kind and wait. Both runs always run; where
+an SDK does not retry a case itself, they give the same result. The
+adapter decides how an error gets past its SDK, through settings the
+provider already accepts (a model argument turning the SDK's retries
+off, such as `max_retries` for the OpenAI and Anthropic providers, the
+AWS retry settings for Bedrock or `disable_retry` for Grok) or by
+serving the error as many times as the SDK's retry budget. Neither run
+uses a hand-built exception or a production change. The two runs are
+delivery variants within one cell (see the matrix below). Row 4's
+SDK-retry run closes the connection before any response headers, the
+drop an SDK retries on its own when it retries connections at all
+(Google's aiohttp path retries only that one; a body cut there raises to
+Inspect), while its other run cuts the body part-way, which the SDK
+hands to Inspect once its retries are off. Where an SDK's own retry goes
+unreported today (Grok's native gRPC retries and Google's aiohttp
+connection retry, see "Current behaviour"), the reporting assertion
+stays and each SDK-retry test that reaches that retry starts as a gap.
 
 Rows 3 and 4 test the retry path, so their fault comes before any point a
 provider can resume from natively. Google's streaming protocol marks
@@ -386,6 +391,16 @@ test.
   the provider's documentation shows one (Bedrock's `throttlingException`
   frame today), under the append-only rule below, so the suite never asks
   for an invented fixture.
+- A header that states an absolute time (an HTTP-date `retry-after`, or
+  Anthropic's ISO 8601 rate-limit reset timestamps) is replayed relative
+  to its capture: such a fixture records the capture instant
+  (`source.captured_at`, an ISO 8601 timestamp, which the schema requires
+  when the fixture carries one of these headers), and the codec shifts
+  each absolute timestamp by the time since that instant when it serves
+  the response, keeping the header's wire format. The served header
+  therefore states the same wait it stated when captured, so row 1's
+  bound holds whenever the fixture is replayed. Relative headers (delta
+  seconds, duration strings) are served as stored.
 - `source.kind` is `recorded` (captured from the live API, with the date,
   model and SDK version that captured it), `incident` (reconstructed from a
   real failure, with its evidence: request id, log, date) or `documented`
@@ -449,7 +464,8 @@ guarantees:
   HTTP/1.1 with JSON bodies or streamed bodies for the HTTP wires, a gRPC
   server for `xai-grpc`.
 - It supports the delivery faults the scenarios need and nothing else:
-  close the connection part-way through a body, and hold responses until
+  close the connection before response headers or part-way through a
+  body, and hold responses until
   a given number of requests have arrived.
 - It counts the requests it receives, for row 6's assertion. A request
   to an endpoint other than its wire's generate endpoints, or one it has
@@ -542,7 +558,8 @@ without re-signing them). The capture guarantee, whatever the script:
 - the payload is stored as it arrived once the transport's content
   encoding is removed: structured JSON or events when they parse, literal
   text otherwise;
-- `source` records the date, the model and the SDK version.
+- `source` records the date, the model and the SDK version, and the
+  capture instant when an absolute-time header was kept.
 
 **Incident fixtures.** Error cases that cannot be triggered on demand come
 from real failures. The suite's README says which eval-log fields to copy:
