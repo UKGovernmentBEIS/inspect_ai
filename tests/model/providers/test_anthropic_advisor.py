@@ -30,6 +30,7 @@ from inspect_ai.model import (
 from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
     _valid_mid_conv_position,
+    assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
     init_sample_anthropic_assistant_internal,
     message_param,
@@ -157,6 +158,10 @@ async def test_advisor_history_round_trips(result: dict[str, Any]) -> None:
     # the provider's replay of the turn
     param = await message_param(assistant)
     assert _replayed(cast(list[Any], param["content"])) == _turn(result)
+
+    # the bridge's reply blocks for the turn
+    blocks = await assistant_message_blocks(assistant, beta=True)
+    assert _replayed(blocks) == _turn(result)
 
 
 async def test_advisor_use_pending_across_turns() -> None:
@@ -357,4 +362,48 @@ async def test_advisor_called_from_code_execution_refused() -> None:
     with pytest.raises(RuntimeError, match="code_execution_20260120"):
         content_and_tool_calls_from_assistant_content_blocks(
             cast(Any, [ADVISOR_USE | {"caller": CODE_CALLER}]), []
+        )
+
+
+async def test_plain_reply_dict_still_converts() -> None:
+    """A reply dict without advisor blocks keeps the non-beta validation."""
+    from anthropic.types import TextBlock
+
+    reply = _reply([cast(Any, TextBlock(type="text", text="hello"))])
+    reply["usage"] = {"input_tokens": "10", "output_tokens": "2"}
+    output = await model_output_from_anthropic(reply)
+    assert output.message.text == "hello"
+    assert output.usage is not None
+    assert output.usage.input_tokens == 10
+
+
+async def test_advisor_pending_call_reply_dict() -> None:
+    """A reply dict ending in an advisor call (no result yet) converts."""
+    init_sample_anthropic_assistant_internal()
+    output = await model_output_from_anthropic(
+        _reply([{"type": "text", "text": "asking"}, ADVISOR_USE])
+    )
+    param = await message_param(output.message)
+    assert _replayed(cast(list[Any], param["content"]))[-1] == ADVISOR_USE
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {k: v for k, v in REDACTED_RESULT.items() if k != "tool_use_id"},
+        {**REDACTED_RESULT, "content": {"type": "advisor_redacted_result"}},
+        {k: v for k, v in ADVISOR_USE.items() if k != "id"},
+    ],
+    ids=["result-no-tool-use-id", "result-no-encrypted-content", "use-no-id"],
+)
+async def test_malformed_advisor_history_refused(block: dict[str, Any]) -> None:
+    """A malformed advisor block in history is an error where it is read."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        await messages_from_anthropic(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": cast(Any, [block])},
+            ]
         )

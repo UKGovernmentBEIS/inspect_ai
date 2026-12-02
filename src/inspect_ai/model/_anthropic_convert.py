@@ -50,13 +50,33 @@ async def model_output_from_anthropic(
     from inspect_ai.model._providers.anthropic import model_output_from_message
 
     if isinstance(message, dict):
-        # validate against the beta schema, which has every block type
-        # (e.g. the advisor's), then build the object the Anthropic client
-        # returns for a response
-        BetaMessage.model_validate(message)
-        message = cast(Message, construct_type(value=message, type_=Message))
+        if _has_advisor_blocks(message):
+            # the non-beta schema has no advisor blocks: validate against the
+            # beta one, then build the object the Anthropic client returns
+            validated = BetaMessage.model_validate(message)
+            message = cast(
+                Message,
+                construct_type(value=validated.model_dump(mode="json"), type_=Message),
+            )
+        else:
+            message = Message.model_validate(message)
 
     model_output, _ = await model_output_from_message(
         client=None, model=None, message=message, tools=[]
     )
     return model_output
+
+
+def _has_advisor_blocks(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(block, dict)
+        and (
+            block.get("type") == "advisor_tool_result"
+            or (
+                block.get("type") == "server_tool_use"
+                and block.get("name") == "advisor"
+            )
+        )
+        for block in content
+    )

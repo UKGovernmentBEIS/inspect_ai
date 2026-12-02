@@ -84,6 +84,7 @@ from anthropic.types import (
 )
 from anthropic.types.beta import (
     BetaAdvisorTool20260301Param,
+    BetaAdvisorToolResultBlock,
     BetaAdvisorToolResultBlockParam,
     BetaBashCodeExecutionResultBlockParam,
     BetaBashCodeExecutionToolResultBlock,
@@ -3803,6 +3804,7 @@ MessageBlock = Union[
     | CodeExecutionToolResultBlock
     | BetaWebFetchToolResultBlock
     | BetaFallbackBlock
+    | BetaAdvisorToolResultBlock
 ]
 
 MessageBlockParam = Union[
@@ -3899,6 +3901,8 @@ async def assistant_message_blocks(
             blocks.append(BetaWebFetchToolResultBlock.model_validate(block_param))
         elif block_param["type"] == "compaction":
             blocks.append(BetaCompactionBlock.model_validate(block_param))
+        elif block_param["type"] == "advisor_tool_result":
+            blocks.append(BetaAdvisorToolResultBlock.model_validate(block_param))
         elif block_param["type"] == "fallback":
             # BetaFallbackBlock requires a server-side refusal `trigger` (added in
             # anthropic 0.110.0); inspect only round-trips `from`/`to`, so
@@ -5522,6 +5526,13 @@ def _advisor_block(block: Any) -> dict[str, Any] | None:
             )
         # the provider places its own cache marks
         advisor_block.pop("cache_control", None)
+        # validated, but kept as given (the encrypted advice is opaque)
+        if block_type == "advisor_tool_result":
+            BetaAdvisorToolResultBlock.model_validate(advisor_block)
+        else:
+            BetaServerToolUseBlock.model_validate(
+                {"caller": {"type": "direct"}, **advisor_block}
+            )
         return advisor_block
     return None
 
