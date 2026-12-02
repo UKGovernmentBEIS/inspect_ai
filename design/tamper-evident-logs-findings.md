@@ -615,6 +615,8 @@ Honest runs that give a finding:
   `event_mismatch`.
 - A scaffold that calls bridged host tools one at a time gives
   `late_event_version` (see [Answers, 1](#1-no-legitimate-late-event-versions)).
+- A `human()` decision at an agent bridge's `tool_call` stage for a bridged
+  host tool gives `late_event_version` (same section).
 - A tool that changes the eval's status, stats or results after the run
   gives `eval_mismatch`.
 
@@ -655,7 +657,7 @@ No late version was found in:
 The model event's second complete version (timing fields set and the event
 sent again) was in the same record as the first in every run.
 
-Three open cases:
+Four open cases:
 
 - **Bridge `message_id`.** `agent/_bridge/types.py` sets the tool event's
   `message_id` when the scaffold's next request arrives. When the scaffold
@@ -664,6 +666,14 @@ Three open cases:
   `test_host_tools_against_tamper_evident_store[serial]` gets 2
   `late_event_version` findings, one per round. Parallel calls finish
   before the next request, so the update is in the same record.
+- **Sentinel `covered_message`.** `_record_covered`
+  (`_sentinel/_dispatch.py`) sets `covered_message` on a `human()`
+  decision's `SentinelEvent` at an agent bridge's `tool_call` stage when a
+  later request carries the tool's result. A `SentinelEvent` has no pending
+  state, and the boundary that `_execute_granted` (`host_tool.py`) runs
+  before a bridged host tool has already stored it, so the update comes in a
+  later record. `test_bridged_human_decision_against_tamper_evident_store`
+  gets 1 `late_event_version`.
 - **Sentinel sidecar updates** (`_sentinel/_sidecar/_judging.py`). Not run.
   `count_judging_as_waiting` and the sidecar output update run after the
   generate call awaits the sidecar's decision. No boundary of the same agent

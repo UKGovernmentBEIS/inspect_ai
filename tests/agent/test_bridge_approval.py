@@ -9948,6 +9948,41 @@ def test_host_tools_against_tamper_evident_store(
     )
 
 
+@pytest.mark.usefixtures("fake_sentinel")
+def test_bridged_human_decision_against_tamper_evident_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `human()` decision at a bridged host tool's `tool_call` stage, with the tamper-evident store on.
+
+    The host tool's boundary stores the decision's `SentinelEvent`, which has
+    no pending state. The scaffold's next request then sets its
+    `covered_message` (`_record_covered`), so the update comes in a later
+    record and is flagged as a late version on an honest run (an open case
+    in design/tamper-evident-logs-findings.md).
+    """
+    from sentinel.test_sentinel_human import Panel, h_ask
+
+    Panel("approve", "fine").install(monkeypatch)
+    with moto_tamper_evident_store() as store:
+        for key, value in store.env(store.evalhost).items():
+            monkeypatch.setenv(key, value)
+        log = eval(
+            Task(
+                dataset=[Sample(input="Read both files twice.")],
+                solver=host_scaffold("plain"),
+                sentinel=[h_ask("tool_call", ["approve", "reject"], times=1)],
+            ),
+            model=get_model("mockllm/model", custom_outputs=_host_outputs()),
+            log_dir=str(tmp_path),
+            tamper_evident_store=store.url,
+        )[0]
+        assert log.status == "success", log.error
+        report = store.validate(tmp_path)
+    assert report.samples_compared == 1
+    assert [f.kind for f in report.findings] == ["late_event_version"]
+    assert "sentinel event" in report.findings[0].message
+
+
 @pytest.mark.parametrize("mode", ["plain", "filter", "approval"])
 def test_host_tool_events_name_the_generated_output(
     mode: Literal["plain", "filter", "approval"], tmp_path: Path
