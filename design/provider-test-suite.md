@@ -224,13 +224,13 @@ where it says "both", with the mode selected explicitly by the provider's
 adapter (providers name the option differently: most take `streaming`, the
 OpenAI-compatible provider takes `stream`). The expected result is asserted
 only on public outcomes: the `ModelOutput` returned, the exception raised,
-the retries reported through `report_http_retry` (kind and `retry_after`),
+the retries reported through `report_http_retry` and their kind,
 and, in row 6, the number of requests the player received. A scenario
 never reads provider internals.
 
 | # | Scenario | Streaming | Delivery | Expected result |
 |---|---|---|---|---|
-| 1 | Rate limit | both | `rate_limit` fixture, then `ok` | `generate` returns the `ok` output; the retry is reported as `rate_limit`; where the server gave a wait, the reported `retry_after` is present, positive and no larger than that wait |
+| 1 | Rate limit | both | `rate_limit` fixture, then `ok` | `generate` returns the `ok` output; the retry is reported as `rate_limit` |
 | 2 | Transient status | both | `transient` fixture (5xx or overloaded), then `ok` | returns the `ok` output; retry reported as `transient` |
 | 3 | Mid-stream error | streamed | `mid_stream_error.transient` (200, some events, then an error event or frame), then `ok`; likewise any `mid_stream_error.rate_limit` fixture the wire has | returns the `ok` output with none of the first attempt's partial content; retry reported with the same kind as scenarios 1 and 2 |
 | 4 | Connection dropped | both | the connection closed (part-way through the `ok` body when the error must reach Inspect; before any response headers in the SDK-retry run), then `ok` | returns the `ok` output; retry reported as `transient` |
@@ -254,13 +254,9 @@ connections, an empty stream, and permanent errors that must not loop).
 Row 10 checks outputs only, like the rest of the suite: a request that
 picked up another request's state shows in the output it returns.
 
-Row 1 checks `retry_after` as a bound rather than an exact value because
-nothing in Inspect uses the value today (the adaptive concurrency
-controller carries it unused), and the HTTP hooks' decay of the server's
-deadline across SDK backoff already has its own test
-(`test_retry_after_deadline_decays_across_sdk_backoff` in
-`tests/model/providers/test_bedrock_hooks.py`). If `retry_after` is later
-wired into backoff, the row should be tightened to the remaining wait.
+Row 1 does not check the reported wait (`retry_after`), because nothing
+in Inspect consumes it today. Once `retry_after` feeds request backoff
+(`ModelAPI.retry_wait()`), the row should check the wait as well.
 
 Expected results are written as Inspect behaves today by design. Where a
 provider does not meet one today, the cell is a gap (below), never a
@@ -277,7 +273,7 @@ reaches Inspect: the error gets past the SDK's own retries, Inspect
 classifies the exception the SDK raises, retries it with the row's kind,
 and returns the `ok` output. Rows 1, 2 and 4 also run with the SDK's
 retries left as in production and a single error, where recovery inside
-the SDK must report the same kind and wait. Both runs always run; where
+the SDK must report the same kind. Both runs always run; where
 an SDK does not retry a case itself, they give the same result. The
 adapter decides how an error gets past its SDK, through settings the
 provider already accepts (a model argument turning the SDK's retries
@@ -433,15 +429,7 @@ test.
   matching `x-amzn-errortype` header, and as a bare 400 without it, so
   `x-amzn-errortype` is on the `bedrock-converse` allowlist. Adding a
   header to an allowlist is a reviewed change to the suite, made when a
-  fixture shows an SDK reads it. Headers that state an absolute time (an
-  HTTP-date `retry-after`, Anthropic's `anthropic-ratelimit-*-reset`
-  timestamps) are refused until a real case needs one, because a stored
-  clock time would no longer state the same wait when replayed later.
-  No first-wave fixture needs them: Inspect's `parse_retry_after` reads
-  `retry-after` in seconds before any reset header, Anthropic's 429s send
-  it, OpenAI's reset values are relative durations, and Bedrock and Grok
-  send no wait; `tests/util/test_parse_retry_after.py` covers the
-  absolute-time parsing.
+  fixture shows an SDK reads it.
 - Payloads are stored decoded and served unencoded. Content and transfer
   encodings (gzip and the like) and framing (content length, chunking) are
   transport concerns: SDKs decode them before they read a body. So
@@ -470,7 +458,10 @@ guarantees:
 - It supports the delivery faults the scenarios need and nothing else:
   close the connection before response headers or part-way through a
   body, and hold responses until
-  a given number of requests have arrived.
+  a given number of requests have arrived. A hold that is never met
+  (for example, because a regression sends the requests one after
+  another) fails the test within a bounded wait and says how many
+  requests arrived, rather than leaving it to the suite-wide timeout.
 - It counts the requests it receives, for row 6's assertion. A request
   to an endpoint other than its wire's generate endpoints, or one it has
   no response for, fails the test with the request's path, rather than
