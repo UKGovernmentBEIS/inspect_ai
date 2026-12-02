@@ -118,7 +118,9 @@ class _FakeStream:
     """Drop-in replacement for the context manager returned by httpx.stream."""
 
     def __init__(self, status_code: int, content: bytes):
-        self._status_code = status_code
+        self._response = httpx.Response(
+            status_code, request=httpx.Request("GET", "http://test.example")
+        )
         self._content = content
 
     def __enter__(self) -> "_FakeStream":
@@ -127,13 +129,9 @@ class _FakeStream:
     def __exit__(self, *_exc: object) -> None:
         return None
 
-    def raise_for_status(self) -> None:
-        if self._status_code >= 400:
-            request = httpx.Request("GET", "http://test.example")
-            response = httpx.Response(self._status_code, request=request)
-            raise httpx.HTTPStatusError(
-                f"HTTP {self._status_code}", request=request, response=response
-            )
+    def __getattr__(self, name: str) -> Any:
+        # status, URL and redirect history come from a real response
+        return getattr(self._response, name)
 
     def iter_bytes(self, chunk_size: int | None = None) -> Iterator[bytes]:
         size = chunk_size or 1024
