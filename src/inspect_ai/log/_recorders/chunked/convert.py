@@ -19,7 +19,7 @@ from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, file, filesystem
+from inspect_ai._util.file import exists, file, filesystem, local_path
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.event._event import Event
@@ -59,6 +59,7 @@ from ..eval import (
     REDUCTIONS_JSON,
     SUMMARIES_JSON,
     EvalRecorder,
+    _copy_temp_to_local,
 )
 from .format import (
     ATTACHMENTS_SEQUENCE,
@@ -199,9 +200,12 @@ async def _convert_log_file(
                         zip, sample, chunk_size, attachments_chunk_bytes
                     )
 
-            temp.seek(0)
-            with file(output_file, "wb") as output:
-                shutil.copyfileobj(temp, output)
+            if filesystem(output_file).is_local():
+                _copy_temp_to_local(temp, local_path(output_file), fsync=True)
+            else:
+                temp.seek(0)
+                with file(output_file, "wb") as output:
+                    shutil.copyfileobj(temp, output)
 
 
 class ChunkedSample(NamedTuple):

@@ -29,7 +29,8 @@ Known trade-offs (accepted):
   cleaned up; this module raises the error as-is, and the log recorders
   handle it by skipping intermediate snapshot flushes (with a warning —
   the next flush retries naturally) while final writes still fail the
-  task.
+  task. Writes of the other log directory files try again for a short
+  time (``write_log_dir_file``).
 
 Scope: local filesystem only. Remote stores (S3, Azure, GCS) already
 provide atomic uploads at the provider level (S3 ``PutObject``, Azure
@@ -99,9 +100,10 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
 def _inherited_mode(target: str) -> int | None:
     """Permission bits a rewrite of ``target`` keeps, or ``None`` for the default.
 
-    Only a regular file owned by the current user passes its mode on. A link
-    (or the file it points to) and another user's file do not, so whoever
-    made the directory entry cannot choose the permissions of the new file.
+    Only a regular file owned by the current user, with no other hard link,
+    passes its mode on. A link (or the file it points to) and another user's
+    file do not, so whoever made the directory entry cannot choose the
+    permissions of the new file.
     Windows has no file owner to compare and only a read-only bit, so nothing
     is inherited there.
     """
@@ -111,7 +113,11 @@ def _inherited_mode(target: str) -> int | None:
         existing = os.lstat(target)
     except OSError:
         return None
-    if not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.geteuid():
+    if (
+        not stat.S_ISREG(existing.st_mode)
+        or existing.st_uid != os.geteuid()
+        or existing.st_nlink != 1
+    ):
         return None
     return existing.st_mode & 0o777
 

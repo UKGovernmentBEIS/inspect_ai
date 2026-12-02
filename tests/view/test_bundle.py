@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_trio, symlink_or_skip
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
@@ -465,10 +465,7 @@ def test_embed_replaces_a_linked_viewer_file(
     if referent_exists:
         referent.write_text("original")
     (log_dir / name).parent.mkdir(parents=True)
-    try:
-        (log_dir / name).symlink_to(referent)
-    except (OSError, NotImplementedError) as ex:
-        pytest.skip(f"cannot create a symbolic link: {ex}")
+    symlink_or_skip((log_dir / name), referent)
 
     embed_log_dir(str(log_dir))
 
@@ -479,3 +476,15 @@ def test_embed_replaces_a_linked_viewer_file(
         ["referent"] if referent_exists else []
     )
     assert not list(log_dir.rglob(".inspect_tmp_*"))
+
+
+def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    embed_log_dir(str(log_dir))
+
+    assert log_dir.is_symlink()
+    assert (real / "index.html").is_file() and (real / "assets" / "index.js").is_file()

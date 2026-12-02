@@ -4,6 +4,7 @@ import inspect
 import os
 import posixpath
 import re
+import time
 from collections.abc import Iterable
 from functools import partial
 from logging import getLogger
@@ -63,6 +64,9 @@ from ._recorders.recorder import SampleRecordKey
 from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
+
+# renames of a log directory file to try: one, except on Windows
+_RENAME_ATTEMPTS = 5 if os.name == "nt" else 1
 
 
 class EvalLogInfo(BaseModel):
@@ -565,24 +569,32 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
 
     A local file is written beside `path` and renamed over it, so a symbolic
     link at `path` is replaced by the file and never written through. Other
-    filesystems, and `fs_options` that change how the file is opened, write
-    as `file()` does.
+    filesystems, and `fs_options` that compress the file, write as `file()`
+    does.
+
+    Windows refuses the rename while another handle has the file open (a
+    viewer reading it), which a write in place did not, so the write is
+    tried again for a short time there.
     """
     fs = filesystem(path, fs_options)
-    if (
-        fs.is_local()
-        and fs_options.get("compression") is None
-        and fs_options.get("protocol") in (None, "file", "local")
-    ):
-        atomic_write_bytes(
-            str(fs.fs._strip_protocol(path)),
-            data,
-            fsync=False,
-            make_parents=fs_options.get("auto_mkdir", True),
-        )
-    else:
+    if not fs.is_local() or fs_options.get("compression") is not None:
         with file(path, "wb", fs_options=fs_options) as f:
             f.write(data)
+        return
+
+    for attempt in range(_RENAME_ATTEMPTS):
+        try:
+            atomic_write_bytes(
+                str(fs.fs._strip_protocol(path)),
+                data,
+                fsync=False,
+                make_parents=fs_options.get("auto_mkdir", True),
+            )
+            return
+        except PermissionError:
+            if attempt == _RENAME_ATTEMPTS - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
 
 
 def write_log_dir_manifest(

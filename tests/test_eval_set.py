@@ -31,6 +31,7 @@ from test_helpers.utils import (
     skip_if_no_package,
     skip_if_trio,
     sleep_for_solver,
+    symlink_or_skip,
 )
 from typing_extensions import override
 
@@ -676,10 +677,7 @@ def _link_metadata_file(log_dir: Path, name: str, referent_exists: bool) -> Path
         referent.write_text("original")
     log_dir.mkdir(exist_ok=True)
     (log_dir / name).unlink(missing_ok=True)
-    try:
-        (log_dir / name).symlink_to(referent)
-    except (OSError, NotImplementedError) as ex:
-        pytest.skip(f"cannot create a symbolic link: {ex}")
+    symlink_or_skip((log_dir / name), referent)
     return referent
 
 
@@ -737,8 +735,9 @@ def test_eval_set_replaces_a_linked_metadata_file(
 
     @solver
     def link_again() -> Solver:
-        # the link is made again while the task runs, after the first writes
-        # (`eval-set.json` is not written again)
+        # the link is made again while the task runs. `listing.json` has
+        # been written by then, `logs.json` has not (the directory held no
+        # log), and `eval-set.json` is not written again
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             if name != "eval-set.json":
                 _link_metadata_file(log_dir, name, referent_exists)
@@ -784,10 +783,7 @@ def test_metadata_files_are_written_through_a_linked_log_dir(tmp_path: Path) -> 
     real = tmp_path / "real"
     real.mkdir()
     log_dir = tmp_path / "logs"
-    try:
-        log_dir.symlink_to(real, target_is_directory=True)
-    except (OSError, NotImplementedError) as ex:
-        pytest.skip(f"cannot create a symbolic link: {ex}")
+    symlink_or_skip(log_dir, real, directory=True)
 
     for name in _METADATA_FILES:
         _write_metadata_file(str(log_dir), name)
@@ -858,6 +854,43 @@ def test_log_dir_file_write_honours_fs_options_that_change_the_open(
         with contextlib.suppress(FileNotFoundError):
             filesystem(path, options).fs.rm(path)
     assert not (tmp_path / "name").exists()
+
+
+def test_log_dir_file_write_tries_a_refused_rename_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows refuses the rename while another handle has the file open
+    target = tmp_path / "logs.json"
+    refusals = 0
+    replace = os.replace
+
+    def refuse_then_replace(src: str, dst: str) -> None:
+        nonlocal refusals
+        if refusals > 0:
+            refusals -= 1
+            raise PermissionError("in use")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", refuse_then_replace)
+    monkeypatch.setattr("inspect_ai.log._file.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("inspect_ai.log._file._RENAME_ATTEMPTS", 3)
+
+    refusals = 2
+    write_log_dir_file(str(target), b"{}")
+    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
+
+    refusals = 3
+    with pytest.raises(PermissionError):
+        write_log_dir_file(str(target), b"[]")
+    assert target.read_bytes() == b"{}"
+    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
+
+    # elsewhere a refused rename is an error at once
+    monkeypatch.setattr("inspect_ai.log._file._RENAME_ATTEMPTS", 1)
+    refusals = 1
+    with pytest.raises(PermissionError):
+        write_log_dir_file(str(target), b"[]")
+    assert refusals == 0
 
 
 def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:

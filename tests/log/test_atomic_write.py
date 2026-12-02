@@ -8,6 +8,7 @@ from typing import Literal
 from unittest import mock
 
 import pytest
+from test_helpers.utils import symlink_or_skip
 
 from inspect_ai._util.atomic_write import atomic_write, atomic_write_bytes
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log, write_eval_log
@@ -326,10 +327,7 @@ def _link_outside(
         referent.write_bytes(b"original")
     link = log_dir / name
     link.unlink(missing_ok=True)
-    try:
-        link.symlink_to(referent)
-    except (OSError, NotImplementedError) as ex:
-        pytest.skip(f"cannot create a symbolic link: {ex}")
+    symlink_or_skip(link, referent)
     return link, referent
 
 
@@ -363,15 +361,29 @@ class TestAtomicWriteSymlinks:
         real = tmp_path / "real"
         real.mkdir()
         log_dir = tmp_path / "logs"
-        try:
-            log_dir.symlink_to(real, target_is_directory=True)
-        except (OSError, NotImplementedError) as ex:
-            pytest.skip(f"cannot create a symbolic link: {ex}")
+        symlink_or_skip(log_dir, real, directory=True)
 
         atomic_write_bytes(str(log_dir / "log.dat"), b"new")
 
         assert log_dir.is_symlink()
         assert (real / "log.dat").read_bytes() == b"new"
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows cannot replace a directory link"
+    )
+    @pytest.mark.parametrize("referent", ["directory", "loop"])
+    def test_link_to_a_directory_or_itself_is_replaced(
+        self, tmp_path: Path, referent: str
+    ) -> None:
+        directory = tmp_path / "directory"
+        directory.mkdir()
+        link = tmp_path / "link.log"
+        link.symlink_to(directory if referent == "directory" else link)
+
+        atomic_write_bytes(str(link), b"new")
+
+        assert not link.is_symlink() and link.read_bytes() == b"new"
+        assert list(directory.iterdir()) == []
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_mode_is_not_inherited_through_a_link(self, tmp_path: Path) -> None:
@@ -407,16 +419,51 @@ class TestAtomicWriteSymlinks:
         assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_not_inherited_from_a_hard_link(self, tmp_path: Path) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.write_bytes(b"old")
+        target = tmp_path / "linked.log"
+        os.link(elsewhere, target)
+        plain = tmp_path / "plain"
+        umask = os.umask(0o077)
+        try:
+            os.chmod(elsewhere, 0o666)
+            atomic_write_bytes(str(target), b"new")
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+        assert elsewhere.read_bytes() == b"old"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_mode_is_set_on_the_open_file_not_by_name(self, tmp_path: Path) -> None:
+        # a mode with an execute bit is never the default for a new file
         target = tmp_path / "existing.dat"
         target.write_bytes(b"old")
-        os.chmod(target, 0o640)
+        os.chmod(target, 0o750)
 
         with mock.patch("os.chmod") as chmod:
             atomic_write_bytes(str(target), b"new")
 
         chmod.assert_not_called()
-        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+        assert stat.S_IMODE(target.stat().st_mode) == 0o750
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
+    def test_no_mode_is_inherited_where_files_have_no_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Windows: no `os.geteuid`, and no `os.fchmod` before Python 3.13
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o750)
+        monkeypatch.delattr(os, "geteuid")
+        monkeypatch.delattr(os, "fchmod")
+
+        atomic_write_bytes(str(target), b"new")
+
+        assert target.read_bytes() == b"new"
+        assert stat.S_IMODE(target.stat().st_mode) & 0o111 == 0
 
 
 @pytest.fixture
@@ -475,6 +522,20 @@ class TestRecorderIntegration:
         _assert_replaced_not_followed(link, referent, referent_exists)
         written = read_eval_log(str(link), format=format)
         assert written.eval.task == sample_log.eval.task
+
+    @pytest.mark.parametrize("format", ["eval", "json"])
+    def test_log_is_written_through_a_linked_log_dir(
+        self, sample_log: EvalLog, tmp_path: Path, format: Literal["eval", "json"]
+    ) -> None:
+        real = tmp_path / "real"
+        real.mkdir()
+        log_dir = tmp_path / "logs"
+        symlink_or_skip(log_dir, real, directory=True)
+
+        write_eval_log(sample_log, str(log_dir / f"log.{format}"), format=format)
+
+        assert log_dir.is_symlink()
+        assert [path.name for path in real.iterdir()] == [f"log.{format}"]
 
     @pytest.mark.parametrize("referent_exists", [True, False])
     async def test_flush_replaces_a_link_made_since_the_last_flush(

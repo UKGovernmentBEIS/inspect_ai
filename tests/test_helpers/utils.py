@@ -777,3 +777,17 @@ def preserve_process_display_type() -> Generator[None, None, None]:
         yield
     finally:
         _display._process_display_type = saved
+
+
+def symlink_or_skip(link: Path, target: Path, directory: bool = False) -> None:
+    """Make `link` a symbolic link to `target`.
+
+    Skips the test on Windows when this user may not create links (it takes
+    administrator rights or Developer Mode).
+    """
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as ex:
+        if sys.platform != "win32":
+            raise
+        pytest.skip(f"this Windows user cannot create a symbolic link: {ex}")
