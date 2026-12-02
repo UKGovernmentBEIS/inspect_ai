@@ -18,3 +18,8 @@ amazon:
       context_length: 1048576
       output_tokens: 131072
       reasoning: True
+      # Bedrock profile ids, which the openai-api provider uses as the lookup
+      # name for Bedrock's Chat Completions endpoint.
+      aliases:
+        - global.amazon.ergo-1.0
+        - us.amazon.ergo-1.0

@@ -230,18 +230,26 @@ class TestGetModelInfo:
     @pytest.mark.parametrize(
         "model_name",
         [
+            "amazon/ergo-1.0",
             "bedrock/global.amazon.ergo-1.0",
             "bedrock/us.amazon.ergo-1.0",
             "openrouter/amazon/ergo-1.0",
+            "openai-api/ergo/global.amazon.ergo-1.0",
+            "openai-api/ergo/us.amazon.ergo-1.0",
         ],
     )
     def test_known_amazon_ergo_model(
         self, model_name: str, monkeypatch: pytest.MonkeyPatch
     ):
-        """Test lookup of Amazon Ergo 1.0 on Bedrock and OpenRouter."""
-        pytest.importorskip("aiobotocore")
+        """Test lookup of Amazon Ergo 1.0 by name and through each provider."""
+        if model_name.startswith("bedrock/"):
+            pytest.importorskip("aiobotocore")
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
-        info = get_model_info(get_model(model_name))
+        monkeypatch.setenv("ERGO_API_KEY", "test-key")
+        monkeypatch.setenv("ERGO_BASE_URL", "https://example.com/v1")
+        info = get_model_info(
+            model_name if model_name == "amazon/ergo-1.0" else get_model(model_name)
+        )
         assert info is not None
         assert info.organization == "Amazon"
         assert info.model == "Ergo 1.0"
