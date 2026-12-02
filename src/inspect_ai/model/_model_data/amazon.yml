@@ -1,0 +1,20 @@
+# Amazon Model Database
+#
+# Hand-maintained entries for Amazon models served via the bedrock provider
+# (e.g. bedrock/global.amazon.ergo-1.0) or gateway hosting providers (e.g.
+# openrouter/amazon/ergo-1.0).
+
+amazon:
+  display_name: Amazon
+  models:
+    # Open-weight model that always reasons. The Bedrock model card gives a May
+    # 2026 knowledge cutoff and the Hugging Face card June 2026, so none is
+    # recorded here.
+    # https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+    # https://huggingface.co/Amazon-FMR/Ergo
+    ergo-1.0:
+      display_name: Ergo 1.0
+      release_date: 2026-12-01
+      context_length: 1048576
+      output_tokens: 131072
+      reasoning: True
