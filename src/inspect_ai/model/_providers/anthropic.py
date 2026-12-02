@@ -701,15 +701,32 @@ class AnthropicAPI(ModelAPI):
         # during credential refresh would also fail other samples. Bedrock,
         # Vertex and ANTHROPIC_AUTH_TOKEN credentials don't come from the key
         # hooks, so those keep the default rebuild.
-        if (
-            not isinstance(self.client, AsyncAnthropic)
-            or self.client.auth_token
-            or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-        ):
+        if not self._refreshes_api_key_in_place():
             await super().refresh_credentials()
             return
         super().initialize()
-        self.client.api_key = self.api_key
+        cast(AsyncAnthropic, self.client).api_key = self.api_key
+
+    def _refreshes_api_key_in_place(self) -> bool:
+        """Whether `refresh_credentials()` updates the key of the current client rather than replacing the client."""
+        return (
+            isinstance(self.client, AsyncAnthropic)
+            and not self.client.auth_token
+            and not os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        )
+
+    async def _refresh_after_batch_auth_failure(self, ex: Exception) -> bool:
+        """Refresh credentials after a batch API call fails authentication.
+
+        False, so the error stands, for other errors or when no API key
+        override hook could supply a new key.
+        """
+        from inspect_ai.hooks._hooks import has_api_key_override
+
+        if not (self.is_auth_failure(ex) and has_api_key_override()):
+            return False
+        await self.refresh_credentials()
+        return True
 
     @override
     async def aclose(self) -> None:
@@ -1353,6 +1370,11 @@ class AnthropicAPI(ModelAPI):
                         self.should_retry,
                         qualified_model_name=self.qualified_model_name,
                     ),
+                    # a refresh that replaced the client would close the
+                    # client the batcher holds
+                    refresh_credentials=self._refresh_after_batch_auth_failure
+                    if self._refreshes_api_key_in_place()
+                    else None,
                 )
             head_message = await self._batcher.generate_for_request(request)
         elif streaming:
