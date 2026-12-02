@@ -62,6 +62,7 @@ from inspect_ai._eval.score import (
 )
 from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.registry import _registry
+from inspect_ai._view.common import delete_log
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
@@ -78,7 +79,11 @@ from inspect_ai.log import (
     EvalLog,
     EvalSample,
     EvalSpec,
+    ProvenanceData,
+    edit_score,
+    invalidate_samples,
     list_eval_logs,
+    merge_eval_log_shards,
     read_eval_log,
     read_eval_log_async,
     recover_eval_log,
@@ -148,7 +153,15 @@ from inspect_ai.model._stream import (
     report_model_stream_delta,
     report_model_stream_start,
 )
-from inspect_ai.scorer import Score, Scorer, Target, includes, mean, scorer
+from inspect_ai.scorer import (
+    Score,
+    ScoreEdit,
+    Scorer,
+    Target,
+    includes,
+    mean,
+    scorer,
+)
 from inspect_ai.scorer._scorer import unique_scorer_name
 from inspect_ai.solver import Generate, Solver, TaskState, empty_attempt, solver
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
@@ -1399,24 +1412,40 @@ def crash_task():
 
 @pytest.mark.parametrize(
     "case",
-    ["retry", "retry_fails", "error", "recover", "eval_set", "eval_set_no_cleanup"],
+    [
+        "retry",
+        "retry_fails",
+        "error",
+        "recover",
+        "eval_set",
+        "eval_set_fails",
+        "eval_set_no_cleanup",
+    ],
 )
 def test_eval_retry_of_crashed_log(
     evalhost_env: MotoStore,
     tmp_path: Path,
     validate_cli: ValidateCli,
     case: Literal[
-        "retry", "retry_fails", "error", "recover", "eval_set", "eval_set_no_cleanup"
+        "retry",
+        "retry_fails",
+        "error",
+        "recover",
+        "eval_set",
+        "eval_set_fails",
+        "eval_set_no_cleanup",
     ],
 ) -> None:
     """Recovery of a crashed log, by eval_retry, eval_set or `inspect log recover`.
 
     Recovery writes `<name>-recovered.eval` from the sample buffer, with the
-    crashed eval's id, outside the store's closing path. A retry that succeeds
-    removes it (eval_set only with retry_cleanup) and validates clean. A
-    recovered file that stays (the retry fails, incomplete_action="error",
-    eval_set with retry_cleanup=False, or recover alone) is finished, but the
-    crashed eval wrote no eval closing record and no closing record for s1.
+    crashed eval's id, outside the store's closing path. An eval_retry that
+    succeeds removes it, and so does eval_set's final sweep (retry_cleanup, the
+    default) whether its retry succeeds or fails; the log dir then validates
+    clean. A recovered file that stays (an eval_retry that fails,
+    incomplete_action="error", eval_set with retry_cleanup=False, or recover
+    alone) is finished, but the crashed eval wrote no eval closing record and
+    no closing record for s1.
     """
     task_file = tmp_path / "crash_task.py"
     task_file.write_text(CRASH_TASK)
@@ -1444,7 +1473,7 @@ def test_eval_retry_of_crashed_log(
     assert crashed_header.status == "started"
     eval_id = crashed_header.eval.eval_id
     (tmp_path / "crash").unlink()
-    if case == "retry_fails":
+    if case in ("retry_fails", "eval_set_fails"):
         (tmp_path / "fail").touch()
 
     if case == "recover":
@@ -1456,9 +1485,10 @@ def test_eval_retry_of_crashed_log(
             log_dir=str(log_dir),
             display="none",
             tamper_evident_store=evalhost_env.url,
-            retry_cleanup=case == "eval_set",
+            retry_attempts=0,
+            retry_cleanup=case != "eval_set_no_cleanup",
         )
-        assert succeeded
+        assert succeeded == (case != "eval_set_fails")
     else:
         retried = eval_retry(
             str(crashed),
@@ -1476,6 +1506,7 @@ def test_eval_retry_of_crashed_log(
         "error": "success",
         "recover": "error",
         "eval_set": None,
+        "eval_set_fails": None,
         "eval_set_no_cleanup": "error",
     }[case]
     assert [
@@ -2016,8 +2047,16 @@ def test_truncate_events(clean_run: CleanRun, validate_cli: ValidateCli) -> None
     assert f".eval has {counts[1]} events, the store has {counts[0]}." in result.output
 
 
-def test_delete_eval_file(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
-    clean_run.location.unlink()
+@pytest.mark.parametrize("delete", ["unlink", "viewer"])
+def test_delete_eval_file(
+    clean_run: CleanRun, validate_cli: ValidateCli, delete: str
+) -> None:
+    """The .eval file deleted by hand, or by the viewer's delete (`delete_log`)."""
+    if delete == "viewer":
+        anyio.run(delete_log, str(clean_run.location))
+    else:
+        clean_run.location.unlink()
+    assert not clean_run.location.exists()
     result = validate_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {clean_run.eval_id}:" in result.output
@@ -2528,52 +2567,96 @@ def test_edit_score_after_rescore(
     )
 
 
-@pytest.mark.parametrize("command", ["exclude", "zero"])
-def test_log_disposition_fails_validation(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    validate_cli: ValidateCli,
-    command: str,
-) -> None:
-    """`inspect log exclude` and `inspect log zero` on a stored log: an honest change.
+STRING_ID_DATASET = [Sample(id=id, input="hi", target="Default") for id in ("a", "b")]
 
-    Each rewrites sample a's scores, adds a score edit event, and recomputes
-    the eval's results in place, and writes nothing to the store.
-    """
-    dataset = [Sample(id=id, input="hi", target="Default") for id in ("a", "b")]
-    log_dir = tmp_path / "logs"
+
+def string_id_run(store: MotoStore, log_dir: Path, **kwargs: Any) -> EvalLog:
+    """Samples a and b, run with the store on."""
     log = eval(
-        Task(dataset=dataset, scorer=includes()),
+        Task(dataset=STRING_ID_DATASET, scorer=includes()),
         model="mockllm/model",
         log_dir=str(log_dir),
         display="none",
-        tamper_evident_store=evalhost_env.url,
+        tamper_evident_store=store.url,
+        **kwargs,
     )[0]
     assert log.status == "success", log.error
-    empty_options = (
-        []
-        if command == "exclude"
-        else [
-            "--from",
-            eval(
-                Task(dataset=dataset, scorer=includes()),
-                solver=empty_attempt(),
-                model="mockllm/model",
-                log_dir=str(tmp_path / "empty"),
-                display="none",
-            )[0].location,
-        ]
+    return log
+
+
+def disposition(tmp_path: Path, command: str, *options: str) -> Callable[[str], None]:
+    def apply(location: str) -> None:
+        result = CliRunner().invoke(
+            log_command,
+            [command, location, *options, "--sample", "a", "--reason", "test"],
+        )
+        assert result.exit_code == 0, result.output
+
+    return apply
+
+
+def empty_attempt_log(tmp_path: Path) -> str:
+    return eval(
+        Task(dataset=STRING_ID_DATASET, scorer=includes()),
+        solver=empty_attempt(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "empty"),
+        display="none",
+    )[0].location
+
+
+def rewrite(change: Callable[[EvalLog], EvalLog]) -> Callable[[str], None]:
+    def apply(location: str) -> None:
+        write_eval_log(change(read_eval_log(location)), location)
+
+    return apply
+
+
+def edit_score_a(log: EvalLog) -> EvalLog:
+    edit_score(log, "a", "includes", ScoreEdit(value="I"))
+    return log
+
+
+def invalidate_a(log: EvalLog) -> EvalLog:
+    assert log.samples
+    return invalidate_samples(
+        log, [log.samples[0].uuid or ""], ProvenanceData(author="test")
     )
 
-    edited = CliRunner().invoke(
-        log_command,
-        [command, log.location, *empty_options, "--sample", "a", "--reason", "test"],
-    )
-    assert edited.exit_code == 0, edited.output
+
+@pytest.mark.parametrize("change", ["exclude", "zero", "edit_score", "invalidate"])
+def test_log_change_after_run(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    change: str,
+) -> None:
+    """Honest changes to a stored log after the run, which write nothing to the store.
+
+    `inspect log exclude`, `inspect log zero` and `edit_score()` change sample
+    a's scores, add a score edit event and recompute the eval's results.
+    `invalidate_samples()` changes only fields the validator does not compare.
+    """
+    log_dir = tmp_path / "logs"
+    log = string_id_run(evalhost_env, log_dir)
+    apply = {
+        "exclude": lambda: disposition(tmp_path, "exclude"),
+        "zero": lambda: disposition(
+            tmp_path, "zero", "--from", empty_attempt_log(tmp_path)
+        ),
+        "edit_score": lambda: rewrite(edit_score_a),
+        "invalidate": lambda: rewrite(invalidate_a),
+    }[change]()
+    apply(log.location)
 
     result = validate_cli(evalhost_env, log_dir)
-    assert_fails_with(result, "score_mismatch", "event_mismatch", "eval_mismatch")
     eval_id = log.eval.eval_id
+    if change == "invalidate":
+        assert read_eval_log(log.location, header_only=True).invalidated
+        assert result.exit_code == 0, result.output
+        assert result.findings() == [], result.output
+        return
+    assert_fails_with(result, "score_mismatch", "event_mismatch", "eval_mismatch")
     assert sorted(
         (kind, rest.partition(":")[0]) for kind, rest in result.findings()
     ) == [
@@ -2581,6 +2664,66 @@ def test_log_disposition_fails_validation(
         ("event_mismatch", f"{eval_id}/a.1/1"),
         ("score_mismatch", f"{eval_id}/a.1/1"),
     ], result.output
+
+
+def test_json_log_format_fails_validation(
+    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+) -> None:
+    """A store eval with `log_format="json"`: the validator reads only .eval files."""
+    log = string_id_run(evalhost_env, tmp_path, log_format="json")
+    assert log.location.endswith(".json")
+    result = validate_cli(evalhost_env, tmp_path)
+    assert_fails_with(result, "missing_eval_file")
+    assert f"missing_eval_file {log.eval.eval_id}:" in result.output
+
+
+def test_convert_chunked_fails_validation(
+    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+) -> None:
+    """`inspect log convert-chunked`: the samples move to chunk members.
+
+    The validator reads samples by their canonical member names, so each
+    chunk member is `unstored_sample` and each closed sample `missing_sample`.
+    """
+    log = string_id_run(evalhost_env, tmp_path / "logs")
+    out = tmp_path / "chunked"
+    converted = CliRunner().invoke(
+        log_command,
+        ["convert-chunked", log.location, "--output-dir", str(out)],
+    )
+    assert converted.exit_code == 0, converted.output
+    result = validate_cli(evalhost_env, out)
+    assert_fails_with(result, "unstored_sample", "missing_sample")
+    assert sorted(
+        rest.partition(":")[0]
+        for kind, rest in result.findings()
+        if kind == "missing_sample"
+    ) == [f"{log.eval.eval_id}/a.1/1", f"{log.eval.eval_id}/b.1/1"], result.output
+
+
+def test_shard_merge_fails_validation(
+    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+) -> None:
+    """`merge_eval_log_shards()` writes a merged log with an eval id of its own.
+
+    The shards validate; the merged log has no records in the store.
+    """
+    name = "2026-10-16T10-00-00-00-00_shardy_Zx7Run1Id"
+    task = Task(dataset=STRING_ID_DATASET, scorer=includes(), name="shardy")
+    for k, sample_id in enumerate(["a", "b"]):
+        shard = eval(
+            task,
+            model="mockllm/model",
+            log_dir=str(tmp_path / f"{name}.shards" / str(k)),
+            display="none",
+            sample_id=sample_id,
+            tamper_evident_store=evalhost_env.url,
+        )[0]
+        assert shard.status == "success", shard.error
+    merged = merge_eval_log_shards(str(tmp_path / f"{name}.eval"), task).log
+    result = validate_cli(evalhost_env, tmp_path)
+    assert_fails_with(result, "unstored_eval")
+    assert f"unstored_eval {merged.eval.eval_id}:" in result.output
 
 
 def rescore_marker(sample: EvalSample) -> InfoEvent:
