@@ -227,7 +227,7 @@ never reads provider internals.
 
 | # | Scenario | Streaming | Delivery | Expected result |
 |---|---|---|---|---|
-| 1 | Rate limit | both | `rate_limit` fixture, then `ok` | `generate` returns the `ok` output; the retry is reported as `rate_limit`, and its `retry_after` is the server's wait less the test time that passed since the response arrived (see "The player") |
+| 1 | Rate limit | both | `rate_limit` fixture, then `ok` | `generate` returns the `ok` output; the retry is reported as `rate_limit`; where the server gave a wait, the reported `retry_after` is present, positive and no larger than that wait |
 | 2 | Transient status | both | `transient` fixture (5xx or overloaded), then `ok` | returns the `ok` output; retry reported as `transient` |
 | 3 | Mid-stream error | streamed | `mid_stream_error.transient` (200, some events, then an error event or frame), then `ok`; likewise any `mid_stream_error.rate_limit` fixture the wire has | returns the `ok` output with none of the first attempt's partial content; retry reported with the same kind as scenarios 1 and 2 |
 | 4 | Connection dropped | both | `ok` with the connection closed part-way through the body, then `ok` | returns the `ok` output; retry reported as `transient` |
@@ -250,6 +250,14 @@ cover failures that recurred in the analysis (retries on dropped
 connections, an empty stream, and permanent errors that must not loop).
 Row 10 checks outputs only, like the rest of the suite: a request that
 picked up another request's state shows in the output it returns.
+
+Row 1 checks `retry_after` as a bound rather than an exact value because
+nothing in Inspect uses the value today (the adaptive concurrency
+controller carries it unused), and the HTTP hooks' decay of the server's
+deadline across SDK backoff already has its own test
+(`test_retry_after_deadline_decays_across_sdk_backoff` in
+`tests/model/providers/test_bedrock_hooks.py`). If `retry_after` is later
+wired into backoff, the row should be tightened to the remaining wait.
 
 Expected results are written as Inspect behaves today by design. Where a
 provider does not meet one today, the cell is a gap (below), never a
@@ -453,13 +461,8 @@ guarantees:
   never blocks the test's loop and the same player serves asyncio
   SDKs and aiobotocore alike.
 - No scenario waits for real backoff intervals or server-suggested waits.
-  Test time is controlled instead: the reported `retry_after` must be the
-  server's wait less the controlled time that passed between the response
-  and the retry, which is how Inspect reports it in production (the HTTP
-  hooks keep the server's deadline and report the remaining wait when the
-  SDK retries). The guarantee is that the server's deadline is preserved,
-  not that the header's number is echoed. The clock and sleep mechanism
-  is the implementation's choice. One exception is allowed: a retry timer
+  Sleeps are skipped, by a mechanism the implementation chooses, so a
+  test does not wait. One exception is allowed: a retry timer
   inside a native library that Python cannot control (gRPC's own retry
   backoff in the Grok SDK, about 0.1 seconds) may run for real, provided
   the adapter keeps the SDK's production retry settings and each such wait
@@ -479,6 +482,16 @@ retries (see "Which layer retries"), and the cells that do not apply to
 it. It never patches the provider. The model name
 is a current model of the family, chosen so the provider takes its
 ordinary path.
+
+An adapter's call setup guarantees that every request the provider sends
+is the scenario's own: no capability probe or other auxiliary call may
+consume a scenario's fixture or enter row 10's barrier. Among the first
+wave this concerns the OpenAI Responses adapter: with a reasoning model
+and `GenerateConfig.reasoning_summary` unset, `OpenAIAPI.generate` first
+probes `/responses` for reasoning-summary support, under a lock shared by
+concurrent calls. The adapter therefore passes
+`GenerateConfig(reasoning_summary="none")`, public configuration that
+skips the probe.
 
 First-wave adapters, chosen by where the analysis found bugs and by wire
 coverage:
