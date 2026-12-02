@@ -1,4 +1,4 @@
 ---
 reference: inspect validate
-description: Check .eval files against the add-only store (tamper-evident logs).
+description: Check .eval files against the tamper-evident store.
 ---

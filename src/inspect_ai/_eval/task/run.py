@@ -115,7 +115,6 @@ from inspect_ai.log import (
     EvalStats,
     HeadlineMetric,
 )
-from inspect_ai.log._addonly import AddOnlyStoreError, init_sample_record_writer
 from inspect_ai.log._condense import (
     SampleSerializationError,
     condense_event_calls,
@@ -151,6 +150,10 @@ from inspect_ai.log._samples import (
     active_sample,
 )
 from inspect_ai.log._sentinel_stats import eval_sentinel_stats
+from inspect_ai.log._tamper_evident import (
+    TamperEvidentStoreError,
+    init_sample_record_writer,
+)
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -356,7 +359,7 @@ class EvalSampleSource(NamedTuple):
     log): the attempt's own `created` is made later than it, which keeps
     generated sample ids from repeating (see `dynamic_id_token`).
     `prior_eval_id` is the prior log's eval id: the eval a reused sample
-    comes from (the add-only store's start record holds it).
+    comes from (the tamper-evident store's start record holds it).
     """
 
     lookup: SampleLookup
@@ -2993,10 +2996,10 @@ async def _task_run_sample_attempt(
             raise ValueError("sample must have id to run")
 
         sample_record_writer = (
-            logger.addonly.sample_writer(
+            logger.tamper_evident.sample_writer(
                 logger.buffer_db, sample_id, state.epoch, attempt.number
             )
-            if logger and logger.addonly and logger.buffer_db
+            if logger and logger.tamper_evident and logger.buffer_db
             else None
         )
 
@@ -3083,8 +3086,8 @@ async def _task_run_sample_attempt(
             if isinstance(inner, SentinelFailure):
                 ex = decisive_sentinel_exception(inner.error)
 
-            # a failed add-only store write stops the eval: no retry, no score
-            if isinstance(inner, AddOnlyStoreError):
+            # a failed tamper-evident store write stops the eval: no retry, no score
+            if isinstance(inner, TamperEvidentStoreError):
                 attempt = replace(attempt, retry_limit=len(attempt.errors))
                 score_on_error = False
 
@@ -3798,14 +3801,14 @@ async def _task_run_sample_attempt(
             source_sample: EvalSample | None = None
 
             # drain sample events for both completion and retry paths (before
-            # the add-only store's shield below, so the store adds no shield
+            # the tamper-evident store's shield below, so the store adds no shield
             # to on_sample_event hooks; an attempt already ended by a cancel
             # shields them, as without the store)
             with anyio.CancelScope(shield=isinstance(failure, _AttemptCancel)):
                 await drain_sample_events()
 
             # complete the sample if there is no error or if there is no retry_on_error in play
-            # (with the add-only store on, also when the eval is cancelled,
+            # (with the tamper-evident store on, also when the eval is cancelled,
             # until the sample is logged: a sample stopped after its closing
             # record and before it is logged fails a retry's validation)
             with anyio.CancelScope(

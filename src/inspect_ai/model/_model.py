@@ -1687,12 +1687,12 @@ class Model:
             get_all_hooks,
         )
         from inspect_ai.hooks._legacy import send_telemetry_legacy
-        from inspect_ai.log._addonly import store_boundary
         from inspect_ai.log._refusal import report_refusal
         from inspect_ai.log._samples import (
             cleared_retry_wait,
             track_active_model_event,
         )
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.model._model_config import model_args_for_log
 
         input, tdefs, base_tools, tool_choice = prepared

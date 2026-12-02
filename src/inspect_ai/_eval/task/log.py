@@ -45,11 +45,6 @@ from inspect_ai.log import (
     EvalStatus,
     HeadlineMetric,
 )
-from inspect_ai.log._addonly import (
-    AddOnlyStoreError,
-    EvalRecordWriter,
-    store_from_url,
-)
 from inspect_ai.log._condense import resolved_sample_summary
 from inspect_ai.log._log import (
     EvalLog,
@@ -65,6 +60,11 @@ from inspect_ai.log._recorders.recorder import SampleRecordKey
 from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.log._recover._api import sample_record_time
 from inspect_ai.log._sentinel_stats import eval_sentinel_stats
+from inspect_ai.log._tamper_evident import (
+    EvalRecordWriter,
+    TamperEvidentStoreError,
+    store_from_url,
+)
 from inspect_ai.model import (
     GenerateConfig,
     Model,
@@ -388,8 +388,8 @@ class TaskLogger:
         # sample buffer db
         self._buffer_db: SampleBufferDatabase | None = None
 
-        # add-only store writer (tamper-evident logs)
-        self.addonly: EvalRecordWriter | None = None
+        # tamper-evident store writer (tamper-evident logs)
+        self.tamper_evident: EvalRecordWriter | None = None
 
         # how many of the run's process-scoped ctl config updates this log
         # has recorded (see record_inherited_config_updates)
@@ -743,7 +743,7 @@ class TaskLogger:
            plan: The eval plan.
            prior_eval_id: The eval a retry reuses samples from.
         """
-        await self._start_addonly(prior_eval_id)
+        await self._start_tamper_evident(prior_eval_id)
         await self.recorder.log_start(self.eval, plan)
         # the first destination write: for a seeded retry attempt it already
         # carries the complete prior sample set
@@ -759,18 +759,18 @@ class TaskLogger:
             db.log_written()
         return True
 
-    async def _start_addonly(self, prior_eval_id: str | None) -> None:
-        """Start the eval's add-only store records, when a store is configured."""
+    async def _start_tamper_evident(self, prior_eval_id: str | None) -> None:
+        """Start the eval's tamper-evident store records, when a store is configured."""
         store = self._tamper_evident_store
         if store is None:
             return
         if self._buffer_db is None:
-            raise AddOnlyStoreError(
-                "Writing to an add-only store requires log_realtime (the sample buffer)."
+            raise TamperEvidentStoreError(
+                "Writing to a tamper-evident store requires log_realtime (the sample buffer)."
             )
         # a store of its own for each eval (a task retry reuses this logger),
         # so each eval's client resolves credentials afresh
-        self.addonly = await EvalRecordWriter.start(
+        self.tamper_evident = await EvalRecordWriter.start(
             store_from_url(store.url), self.eval.eval_id, prior_eval_id
         )
 
@@ -1352,7 +1352,7 @@ class TaskLogger:
                         (s.id, s.epoch)
                         for s in await self.recorder.sample_summaries(self.eval) or []
                     ]
-                    if self.addonly is not None
+                    if self.tamper_evident is not None
                     else []
                 )
 
@@ -1403,13 +1403,13 @@ class TaskLogger:
         # A failure here leaves the finished log as is (the validator reports
         # missing_eval_closing if the record is absent); raising would
         # re-finish a torn-down recorder.
-        if self.addonly is not None:
+        if self.tamper_evident is not None:
             try:
-                await self.addonly.close(status, stats, results, logged)
-            except AddOnlyStoreError as ex:
+                await self.tamper_evident.close(status, stats, results, logged)
+            except TamperEvidentStoreError as ex:
                 logger.warning(
                     "The write of the eval closing record of eval "
-                    f"{self.addonly.eval_id} to the tamper-evident store could "
+                    f"{self.tamper_evident.eval_id} to the tamper-evident store could "
                     f"not be confirmed ({ex}). The log is finished. If the "
                     "record is absent, the validator reports missing_eval_closing."
                 )

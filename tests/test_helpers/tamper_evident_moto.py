@@ -1,4 +1,4 @@
-"""A local add-only store on moto server, for tamper-evident logs.
+"""A local tamper-evident store on moto server, for tamper-evident logs.
 
 Runs moto server in a subprocess with IAM enforcement on (moto reads
 ``INITIAL_NO_AUTH_ACTION_COUNT`` once per process, so it cannot share the
@@ -34,14 +34,14 @@ from typing import Any, NamedTuple, get_args
 import boto3
 import httpx
 
-from inspect_ai.log._addonly._s3 import S3Store
-from inspect_ai.log._addonly._validate import (
+from inspect_ai.log._tamper_evident._s3 import S3Store
+from inspect_ai.log._tamper_evident._validate import (
     FindingKind,
     ValidationReport,
     validate_store,
 )
 
-BUCKET = "addonly-store"
+BUCKET = "tamper-evident-store"
 NO_LOCK_BUCKET = f"{BUCKET}-no-lock"
 """A bucket made without Object Lock (the same users' access as ``BUCKET``)."""
 REGION = "us-east-1"
@@ -261,7 +261,7 @@ def _policy(*statements: dict[str, Any]) -> str:
 
 
 @contextmanager
-def moto_addonly_store() -> Iterator[MotoStore]:
+def moto_tamper_evident_store() -> Iterator[MotoStore]:
     port = _free_port()
     endpoint = f"http://127.0.0.1:{port}"
     server = subprocess.Popen(

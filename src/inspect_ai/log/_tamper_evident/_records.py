@@ -1,4 +1,4 @@
-"""Records in the add-only store and their keys.
+"""Records in the tamper-evident store and their keys.
 
 Tamper-evident logs. Keys, under the store prefix:
 

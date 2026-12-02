@@ -17,8 +17,8 @@ from inspect_ai._util.working import (
 )
 from inspect_ai.agent._channel.observer import null_execution_observer
 from inspect_ai.event._tool import ToolEvent
-from inspect_ai.log._addonly import store_boundary
 from inspect_ai.log._samples import sample_active
+from inspect_ai.log._tamper_evident import store_boundary
 from inspect_ai.log._transcript import transcript
 from inspect_ai.model._call_tools import (
     _exceeds_max_depth,

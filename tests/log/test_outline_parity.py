@@ -34,7 +34,9 @@ from inspect_ai.log._skeleton import (
 
 _TESTS_DIR = Path(__file__).resolve().parent.parent
 _FIXTURES_DIR = Path(__file__).resolve().parent / "test_skeleton"
-_ADDONLY_STORE_V1_DIR = Path(__file__).resolve().parent / "test_addonly_store_v1"
+_TAMPER_EVIDENT_STORE_V1_DIR = (
+    Path(__file__).resolve().parent / "test_tamper_evident_store_v1"
+)
 
 _COLLAPSE_STATES: tuple[CollapseState, ...] = ("default", "expanded", "collapsed")
 
@@ -67,7 +69,7 @@ def _log_paths() -> list[Path]:
     return sorted(
         p
         for p in _TESTS_DIR.rglob("*.eval")
-        if not p.is_relative_to(_ADDONLY_STORE_V1_DIR)
+        if not p.is_relative_to(_TAMPER_EVIDENT_STORE_V1_DIR)
     )
 
 

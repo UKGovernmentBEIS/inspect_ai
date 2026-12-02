@@ -1,4 +1,4 @@
-"""Writes an eval's records, and a rescore's, to the add-only store.
+"""Writes an eval's records, and a rescore's, to the tamper-evident store.
 
 Tamper-evident logs. A sample writes at each
 boundary (before each generate request, before each stage of tool calls,
@@ -45,8 +45,8 @@ from ._records import (
     StartRecord,
 )
 from ._store import (
-    AddOnlyStore,
-    AddOnlyStoreError,
+    TamperEvidentStore,
+    TamperEvidentStoreError,
     put,
     put_start_and_check,
     sample_key_part,
@@ -60,7 +60,7 @@ def _body(record: BaseModel) -> bytes:
 class EvalRecordWriter:
     """One eval's writes. Holds the eval's nonce, which exists only in memory."""
 
-    def __init__(self, store: AddOnlyStore, eval_id: str, nonce: str) -> None:
+    def __init__(self, store: TamperEvidentStore, eval_id: str, nonce: str) -> None:
         self.store = store
         self.eval_id = eval_id
         self.nonce = nonce
@@ -69,7 +69,7 @@ class EvalRecordWriter:
     @classmethod
     async def start(
         cls,
-        store: AddOnlyStore,
+        store: TamperEvidentStore,
         eval_id: str,
         prior_eval_id: str | None = None,
     ) -> "EvalRecordWriter":
@@ -204,8 +204,8 @@ class SampleRecordWriter:
                     _body(record),
                 )
         except BaseException as ex:
-            self._failure = self._failure or AddOnlyStoreError(
-                f"An earlier write to the add-only store failed for this sample: {ex}"
+            self._failure = self._failure or TamperEvidentStoreError(
+                f"An earlier write to the tamper-evident store failed for this sample: {ex}"
             )
             raise
         finally:
@@ -261,7 +261,7 @@ def rescore_nonce() -> str:
 class RescoreRecordWriter:
     """One rescore's writes, with the eval's nonce (only in memory)."""
 
-    def __init__(self, store: AddOnlyStore, ref: RescoreRef, nonce: str) -> None:
+    def __init__(self, store: TamperEvidentStore, ref: RescoreRef, nonce: str) -> None:
         self.store = store
         self.ref = ref
         self.nonce = nonce
@@ -269,7 +269,7 @@ class RescoreRecordWriter:
     @classmethod
     async def start(
         cls,
-        store: AddOnlyStore,
+        store: TamperEvidentStore,
         eval_id: str,
         nonce: str,
         action: Literal["append", "overwrite"],
@@ -348,7 +348,7 @@ class RescoreRecordWriter:
 
 
 _sample_writer: ContextVar[SampleRecordWriter | None] = ContextVar(
-    "_addonly_sample_writer", default=None
+    "_tamper_evident_sample_writer", default=None
 )
 
 

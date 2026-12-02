@@ -1,6 +1,6 @@
 from inspect_ai._util.error import EvalError
-from inspect_ai.log._addonly._store import AddOnlyStoreError
 from inspect_ai.log._log import eval_error
+from inspect_ai.log._tamper_evident._store import TamperEvidentStoreError
 from inspect_ai.util._anyio import inner_exception
 
 
@@ -73,10 +73,10 @@ class SampleErrorHandler:
                 ex, type(ex), ex, ex.__traceback__
             ), ex if raise_error else None
 
-        # check against limits (a failed add-only store write always stops
+        # check against limits (a failed tamper-evident store write always stops
         # the eval)
         if isinstance(ex, Exception) and isinstance(
-            inner_exception(ex), AddOnlyStoreError
+            inner_exception(ex), TamperEvidentStoreError
         ):
             raise_error = True
         elif self.defer_fractional and self._is_fractional():

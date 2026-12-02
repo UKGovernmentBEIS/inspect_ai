@@ -1,4 +1,4 @@
-"""The add-only store on S3: a bucket with Object Lock that refuses overwrites.
+"""The tamper-evident store on S3: a bucket with Object Lock that refuses overwrites.
 
 Tamper-evident logs. See design/tamper-evident-logs-findings.md.
 """
@@ -11,7 +11,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from ._store import AddOnlyStore, AddOnlyStoreError, RecordVersion
+from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
 
 S3_MAX_ATTEMPTS = 8
 """Attempts per S3 call, with botocore's standard retries.
@@ -56,7 +56,7 @@ def error_code(ex: ClientError) -> str:
     return str(ex.response.get("Error", {}).get("Code", ""))
 
 
-class S3Store(AddOnlyStore):
+class S3Store(TamperEvidentStore):
     """``s3://bucket/prefix``: puts with ``If-None-Match: *``, so a key is never replaced.
 
     Uses the synchronous boto3 client (raw boto3, not fsspec, so no fsspec
@@ -67,7 +67,7 @@ class S3Store(AddOnlyStore):
     def __init__(self, url: str, client: Any | None = None) -> None:
         super().__init__(url)
         if not url.startswith("s3://"):
-            raise ValueError(f"Add-only store must be an s3:// URL: {url}")
+            raise ValueError(f"Tamper-evident store must be an s3:// URL: {url}")
         self.bucket, _, prefix = url.removeprefix("s3://").partition("/")
         self.prefix = prefix.strip("/")
         if client is not None:
@@ -93,7 +93,7 @@ class S3Store(AddOnlyStore):
                 Bucket=self.bucket, Key=self._key(key), Body=body, IfNoneMatch="*"
             )
         except Exception as ex:
-            raise AddOnlyStoreError(_put_error(key, ex)) from ex
+            raise TamperEvidentStoreError(_put_error(key, ex)) from ex
 
     def check_setup(self, key: str, body: bytes) -> None:
         """Try the same put again (412), and to read and delete the record (denied).
@@ -109,12 +109,12 @@ class S3Store(AddOnlyStore):
             except ClientError as ex:
                 if error_code(ex) in codes:
                     return
-                raise AddOnlyStoreError(
-                    f"Add-only store check: {action} failed with "
+                raise TamperEvidentStoreError(
+                    f"Tamper-evident store check: {action} failed with "
                     f"{error_code(ex)}, expected {sorted(codes)}"
                 ) from ex
-            raise AddOnlyStoreError(
-                f"Add-only store check: {action} succeeded but must be refused"
+            raise TamperEvidentStoreError(
+                f"Tamper-evident store check: {action} succeeded but must be refused"
             )
 
         refused(
@@ -132,12 +132,12 @@ class S3Store(AddOnlyStore):
                 "ObjectLockConfiguration"
             ]
         except ClientError as ex:
-            raise AddOnlyStoreError(
-                f"Add-only store check: cannot read Object Lock settings: {ex}"
+            raise TamperEvidentStoreError(
+                f"Tamper-evident store check: cannot read Object Lock settings: {ex}"
             ) from ex
         if not _compliance_lock(lock):
-            raise AddOnlyStoreError(
-                f"Add-only store check: bucket '{self.bucket}' needs Object Lock "
+            raise TamperEvidentStoreError(
+                f"Tamper-evident store check: bucket '{self.bucket}' needs Object Lock "
                 f"with default retention in COMPLIANCE mode (found {lock})"
             )
 
@@ -257,11 +257,11 @@ def _compliance_lock(lock: dict[str, Any]) -> bool:
 
 def _put_error(key: str, ex: Exception) -> str:
     if not isinstance(ex, ClientError):
-        return f"Add-only store write failed for '{key}': {ex}"
+        return f"Tamper-evident store write failed for '{key}': {ex}"
     retried = ex.response.get("ResponseMetadata", {}).get("RetryAttempts", 0) > 0
     lost_put = (
         " The record may be this eval's own earlier put whose response was lost."
         if error_code(ex) == "PreconditionFailed" and retried
         else ""
     )
-    return f"Add-only store refused record '{key}': {error_code(ex)} ({ex}).{lost_put}"
+    return f"Tamper-evident store refused record '{key}': {error_code(ex)} ({ex}).{lost_put}"

@@ -1,4 +1,4 @@
-"""Checks the add-only store, and compares .eval files with it.
+"""Checks the tamper-evident store, and compares .eval files with it.
 
 Tamper-evident logs. Runs outside the eval, with
 read access to the store. Takes the store's location from its caller, never
@@ -75,7 +75,7 @@ from ._records import (
     StartRecord,
     latest_marker,
 )
-from ._store import AddOnlyStore, RecordVersion, sample_key_part
+from ._store import RecordVersion, TamperEvidentStore, sample_key_part
 
 FindingKind = Literal[
     "settings",
@@ -209,11 +209,11 @@ class _ToCompare(NamedTuple):
     final: _FinalAttempt
 
 
-def validate_store(store: AddOnlyStore, log_dir: str) -> ValidationReport:
-    """Check the add-only store and the .eval files in ``log_dir``.
+def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
+    """Check the tamper-evident store and the .eval files in ``log_dir``.
 
     Args:
-       store: The add-only store, with the validator's read access (from
+       store: The tamper-evident store, with the validator's read access (from
           the validator's own configuration, never from a .eval file).
        log_dir: Directory holding the .eval copies.
 
@@ -372,7 +372,7 @@ def validate_store(store: AddOnlyStore, log_dir: str) -> ValidationReport:
     )
 
 
-def read_eval_nonce(store: AddOnlyStore, eval_id: str) -> str:
+def read_eval_nonce(store: TamperEvidentStore, eval_id: str) -> str:
     """The eval's nonce, from the latest version of its start record.
 
     A rescore of the eval writes it in each record. A second version is an
@@ -394,7 +394,7 @@ def read_eval_nonce(store: AddOnlyStore, eval_id: str) -> str:
     return _parse_record(StartRecord, key, body).nonce
 
 
-def _display_key(store: AddOnlyStore, key: str) -> str:
+def _display_key(store: TamperEvidentStore, key: str) -> str:
     """The key as findings show it: under the store URL's path (``<prefix>/<key>`` on S3)."""
     path = urlparse(store.url).path.strip("/")
     return f"{path}/{key}" if path else key

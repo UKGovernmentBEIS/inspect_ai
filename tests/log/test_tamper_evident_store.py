@@ -2,7 +2,7 @@
 
 Runs real evals (mockllm, react agents, parallel and serial tool stages, a
 sub-agent used as a tool, two sub-agents at once, streamed output) with the
-add-only store on, then validates the store and the .eval files. The
+tamper-evident store on, then validates the store and the .eval files. The
 tampering tests change a clean run's .eval file or store, then run the
 `inspect validate` command and check its findings. See
 design/tamper-evident-logs-findings.md.
@@ -26,20 +26,20 @@ from typing import Any, NamedTuple
 import anyio
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
-from test_helpers.addonly_agents import (
+from test_helpers.tamper_evident_agents import (
     agent_task,
     run,
     scripted_call,
     scripted_output,
 )
-from test_helpers.addonly_gates import cancel_gates
-from test_helpers.addonly_moto import (
+from test_helpers.tamper_evident_gates import cancel_gates
+from test_helpers.tamper_evident_moto import (
     BUCKET,
     IF_NONE_MATCH_CONDITION,
     NO_LOCK_BUCKET,
     CliResult,
     MotoStore,
-    moto_addonly_store,
+    moto_tamper_evident_store,
 )
 
 from inspect_ai import SampleSource, Task, eval, eval_retry, eval_set, score, task
@@ -64,7 +64,16 @@ from inspect_ai.hooks import (
     hooks,
 )
 from inspect_ai.log import EvalLog, EvalSample, EvalSpec, read_eval_log, write_eval_log
-from inspect_ai.log._addonly._records import (
+from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
+from inspect_ai.log._recorders.buffer.types import (
+    BufferAttachmentRow,
+    BufferEventRow,
+    BufferPoolRow,
+    BufferRows,
+    SampleRowsAfter,
+)
+from inspect_ai.log._recorders.eval import EvalRecorder
+from inspect_ai.log._tamper_evident._records import (
     CLOSING,
     RESCORE_MARKER_SOURCE,
     RESCORES,
@@ -79,15 +88,15 @@ from inspect_ai.log._addonly._records import (
     SampleRecord,
     StartRecord,
 )
-from inspect_ai.log._addonly._s3 import S3Store, s3_client
-from inspect_ai.log._addonly._store import (
-    AddOnlyStore,
-    AddOnlyStoreError,
+from inspect_ai.log._tamper_evident._s3 import S3Store, s3_client
+from inspect_ai.log._tamper_evident._store import (
+    TamperEvidentStore,
+    TamperEvidentStoreError,
     put,
     put_start_and_check,
     sample_key_part,
 )
-from inspect_ai.log._addonly._validate import (
+from inspect_ai.log._tamper_evident._validate import (
     FindingKind,
     ValidationReport,
     _event_version_problems,
@@ -96,20 +105,11 @@ from inspect_ai.log._addonly._validate import (
     read_eval_nonce,
     validate_store,
 )
-from inspect_ai.log._addonly._writer import (
+from inspect_ai.log._tamper_evident._writer import (
     RESCORE_NONCE_ENV,
     EvalRecordWriter,
     store_boundary,
 )
-from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
-from inspect_ai.log._recorders.buffer.types import (
-    BufferAttachmentRow,
-    BufferEventRow,
-    BufferPoolRow,
-    BufferRows,
-    SampleRowsAfter,
-)
-from inspect_ai.log._recorders.eval import EvalRecorder
 from inspect_ai.log._transcript import transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -137,7 +137,7 @@ from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
 
 @pytest.fixture(scope="module")
 def moto_store() -> Iterator[MotoStore]:
-    with moto_addonly_store() as store:
+    with moto_tamper_evident_store() as store:
         yield store
 
 
@@ -294,7 +294,7 @@ def test_plain_eval_validates(
     assert result.findings() == []
     assert result.output.endswith(
         "1 eval(s), 1 sample(s) compared, 0 finding(s).\n"
-        "Checked against the add-only store: each sample's events and scores, "
+        "Checked against the tamper-evident store: each sample's events and scores, "
         "which samples the .eval files have, and each eval's status, stats and "
         "results. Each sample summary is checked against its sample's scores.\n"
         "Not checked: everything else, including .json logs, the eval spec and "
@@ -1231,13 +1231,13 @@ from inspect_ai.solver import solver
 log_dir, store, crash = sys.argv[1:]
 
 if crash == "before_first_flush":
-    start_addonly = TaskLogger._start_addonly
+    start_tamper_evident = TaskLogger._start_tamper_evident
 
     async def exit_after_start(self, *args, **kwargs):
-        await start_addonly(self, *args, **kwargs)
+        await start_tamper_evident(self, *args, **kwargs)
         os._exit(17)
 
-    TaskLogger._start_addonly = exit_after_start
+    TaskLogger._start_tamper_evident = exit_after_start
 
 
 started = []
@@ -2658,7 +2658,7 @@ def test_edit_results(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     assert "results" in result.output
 
 
-# ---------------------------------------------- tampering, add-only store
+# ---------------------------------------------- tampering, tamper-evident store
 #
 # The eval host can add keys (put with If-None-Match) and nothing else. Its
 # keys outlive the eval, so after the eval anyone holding them can add
@@ -2737,7 +2737,7 @@ def test_newer_record_version_stops(
     assert "upgrade inspect_ai" in result.output
 
 
-STORE_V1 = Path(__file__).parent / "test_addonly_store_v1"
+STORE_V1 = Path(__file__).parent / "test_tamper_evident_store_v1"
 """Version 1 store records (under ``store/``) and the .eval file of an
 honest eval with one sample, rescored once (append)."""
 
@@ -3460,7 +3460,7 @@ def test_late_event_version_flagged() -> None:
 def test_store_settings_checked_before_samples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with moto_addonly_store() as store:
+    with moto_tamper_evident_store() as store:
         store.client(store.admin).put_object_lock_configuration(
             Bucket=BUCKET,
             ObjectLockConfiguration={
@@ -3480,7 +3480,7 @@ def test_failed_write_stops_eval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The store refuses writes mid-sample: the eval stops, no closing record."""
-    with moto_addonly_store() as store:
+    with moto_tamper_evident_store() as store:
         admin_iam = _iam(store)
 
         @tool
@@ -3540,7 +3540,7 @@ def test_failed_eval_closing_write_warns(
 
     def refuse_eval_closing(self: S3Store, key: str, body: bytes) -> None:
         if key.count("/") == 1 and key.endswith(f"/{CLOSING}"):
-            raise AddOnlyStoreError(f"refused {key}")
+            raise TamperEvidentStoreError(f"refused {key}")
         write(self, key, body)
 
     monkeypatch.setattr(S3Store, "write", refuse_eval_closing)
@@ -3626,7 +3626,9 @@ async def test_put_retries_and_412_after_retry(
 
     store._client.meta.events.register("before-send.s3.PutObject", first_send_fails)
     if stored:
-        with pytest.raises(AddOnlyStoreError, match="PreconditionFailed.*own earlier"):
+        with pytest.raises(
+            TamperEvidentStoreError, match="PreconditionFailed.*own earlier"
+        ):
             await put(store, "record", b"{}")
     else:
         await put(store, "record", b"{}")
@@ -3637,7 +3639,7 @@ async def test_start_check_error_is_a_store_error(evalhost_env: MotoStore) -> No
     """An error of any type in the start check stops the eval as a store error."""
     client = _GetObjectUnreachable(evalhost_env.client(evalhost_env.evalhost))
     store = S3Store(evalhost_env.url, client)
-    with pytest.raises(AddOnlyStoreError, match="Could not connect"):
+    with pytest.raises(TamperEvidentStoreError, match="Could not connect"):
         await put_start_and_check(store, f"e/{START}", b"{}")
 
 
@@ -3652,7 +3654,7 @@ async def test_client_built_in_put_worker_thread(
         threads.append(threading.current_thread())
         return build()
 
-    monkeypatch.setattr("inspect_ai.log._addonly._s3.s3_client", recording_build)
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._s3.s3_client", recording_build)
     store = S3Store(evalhost_env.url)
     assert threads == []
     await put(store, f"e/{START}", b"{}")
@@ -3661,7 +3663,7 @@ async def test_client_built_in_put_worker_thread(
 
 def test_empty_store_url_refused(evalhost_env: MotoStore, tmp_path: Path) -> None:
     """An empty store URL is an error before any sample, not tamper-evident logs off."""
-    with pytest.raises(ValueError, match="No add-only store"):
+    with pytest.raises(ValueError, match="No tamper-evident store"):
         run(agent_task(samples=1), tmp_path, tamper_evident_store="")
     assert list(tmp_path.iterdir()) == []
 
@@ -3677,12 +3679,12 @@ class _GatedPut:
         self.fail = fail
         self.keys: list[str] = []
 
-    async def __call__(self, store: AddOnlyStore, key: str, body: bytes) -> None:
+    async def __call__(self, store: TamperEvidentStore, key: str, body: bytes) -> None:
         self.keys.append(key.rsplit("/", 1)[1])
         if key.endswith("/1"):
             await self.gate.wait()
             if self.fail:
-                raise AddOnlyStoreError("refused")
+                raise TamperEvidentStoreError("refused")
 
 
 @pytest.mark.parametrize("fail", [False, True], ids=["confirmed", "failed"])
@@ -3692,7 +3694,7 @@ async def test_writes_overlap_and_wait_for_earlier_numbers(
     """A boundary puts without waiting for an earlier put, then waits for it."""
     db = SampleBufferDatabase(location=str(tmp_path / "x.eval"), db_dir=tmp_path)
     gated = _GatedPut(fail)
-    monkeypatch.setattr("inspect_ai.log._addonly._writer.put", gated)
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._writer.put", gated)
     writer = EvalRecordWriter(S3Store("s3://b/p"), "e", "n").sample_writer(
         db, "s", 1, 1
     )
@@ -3708,7 +3710,7 @@ async def test_writes_overlap_and_wait_for_earlier_numbers(
         try:
             await writer.write()
             finished.append(name)
-        except AddOnlyStoreError:
+        except TamperEvidentStoreError:
             finished.append(f"{name} raised")
 
     async with anyio.create_task_group() as tg:

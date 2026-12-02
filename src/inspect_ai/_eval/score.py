@@ -60,9 +60,6 @@ from inspect_ai.event._tree import (
 from inspect_ai.log import (
     EvalLog,
 )
-from inspect_ai.log._addonly import RescoreRecordWriter, store_from_url
-from inspect_ai.log._addonly._records import latest_marker
-from inspect_ai.log._addonly._writer import rescore_nonce
 from inspect_ai.log._condense import (
     attachment_refs_from_object,
     attachment_state,
@@ -74,6 +71,9 @@ from inspect_ai.log._headline import headline_metric_ref, resolve_headline_metri
 from inspect_ai.log._log import EvalMetricDefinition, EvalSample
 from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
+from inspect_ai.log._tamper_evident import RescoreRecordWriter, store_from_url
+from inspect_ai.log._tamper_evident._records import latest_marker
+from inspect_ai.log._tamper_evident._writer import rescore_nonce
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
 from inspect_ai.model._model import Model, ModelRoles, get_model
@@ -144,7 +144,7 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
-       tamper_evident_store: URL of the add-only store (`s3://bucket/prefix`) of a
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
            tamper-evident log, as `eval()` takes it. The rescore writes its
            new scores and events there, so the rescored log validates.
            Requires the eval's nonce in the `INSPECT_TAMPER_EVIDENT_NONCE`
@@ -300,7 +300,7 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
-       tamper_evident_store: URL of the add-only store (`s3://bucket/prefix`) of a
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
          tamper-evident log, as `eval()` takes it. The rescore writes its new
          scores and events there before each sample is yielded back, so the
          rescored log validates. Requires the eval's nonce in the
@@ -394,7 +394,7 @@ async def score_async(
     if not display_type_initialized():
         init_display_type(display or "plain")
 
-    addonly = (
+    tamper_evident = (
         await RescoreRecordWriter.start(
             store_from_url(tamper_evident_store),
             log.eval.eval_id,
@@ -450,7 +450,7 @@ async def score_async(
                     active_model,
                     active_roles,
                     action,
-                    addonly,
+                    tamper_evident,
                 )
 
             assert sample.scores is not None
@@ -529,8 +529,8 @@ async def score_async(
             headline_metric_ref(resolved_headline) if resolved_headline else None
         )
 
-    if addonly is not None:
-        await addonly.close(log.results)
+    if tamper_evident is not None:
+        await tamper_evident.close(log.results)
 
     return log
 
@@ -619,7 +619,7 @@ async def _run_score_task(
     model: Model,
     model_roles: dict[str, Model | list[Model]],
     action: ScoreAction,
-    addonly: RescoreRecordWriter | None = None,
+    tamper_evident: RescoreRecordWriter | None = None,
 ) -> Tuple[dict[str, SampleScore], list[str]]:
     state, target, resolved_sample = task_state_from_sample(
         sample,
@@ -657,8 +657,8 @@ async def _run_score_task(
 
     latest = latest_marker(sample.events)
     async with span(name=SCORERS_SPAN_NAME):
-        if addonly is not None:
-            transcript()._event(addonly.marker(latest))
+        if tamper_evident is not None:
+            transcript()._event(tamper_evident.marker(latest))
         if not_scored is not None:
             # said in the scorers' span, where the scores would be, which an
             # overwrite replaces and an append adds to; the warning is recorded
@@ -722,8 +722,8 @@ async def _run_score_task(
         )
         sample.attachments = attachments
 
-    if addonly is not None:
-        await addonly.write_sample(
+    if tamper_evident is not None:
+        await tamper_evident.write_sample(
             sample.id,
             sample.epoch,
             latest.rescore if latest else None,

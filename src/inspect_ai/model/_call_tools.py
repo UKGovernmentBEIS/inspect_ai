@@ -268,7 +268,7 @@ async def _execute_tools_impl(
     message = messages[-1]
     if isinstance(message, ChatMessageAssistant) and message.tool_calls:
         from inspect_ai.event._tool import ToolEvent
-        from inspect_ai.log._addonly import store_boundary
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.log._transcript import transcript
 
         tool_calls = message.tool_calls

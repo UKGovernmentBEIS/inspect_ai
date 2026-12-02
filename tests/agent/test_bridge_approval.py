@@ -35,7 +35,6 @@ import anyio
 import pytest
 from acp.schema import SessionNotification, ToolCallProgress, ToolCallStart
 from pydantic import JsonValue
-from test_helpers.addonly_moto import moto_addonly_store
 from test_helpers.checkpoint import RecordingCheckpointer
 from test_helpers.container_work import container_work
 from test_helpers.limits import priced_models, with_usage
@@ -51,6 +50,7 @@ from test_helpers.service_dispatch import (
     dispatching_service,
     serve_beside_failure_monitor,
 )
+from test_helpers.tamper_evident_moto import moto_tamper_evident_store
 from test_helpers.utils import (
     skip_if_no_anthropic,
     skip_if_no_google,
@@ -9894,7 +9894,7 @@ def _run_host_scaffold(
 
 
 async def test_host_tool_stores_before_it_runs() -> None:
-    """A bridged host tool gets the add-only store's tool boundary before it runs."""
+    """A bridged host tool gets the tamper-evident store's tool boundary before it runs."""
     order: list[str] = []
 
     def run_tool(**_: Any) -> str:
@@ -9916,10 +9916,10 @@ async def _one_at_a_time(funcs: list[Callable[[], Awaitable[Any]]]) -> list[Any]
 
 
 @pytest.mark.parametrize("serial", [False, True], ids=["parallel", "serial"])
-def test_host_tools_against_addonly_store(
+def test_host_tools_against_tamper_evident_store(
     serial: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Bridged host tools with the add-only store on.
+    """Bridged host tools with the tamper-evident store on.
 
     The bridge sets `message_id` on a finished host tool event when the
     scaffold's next request arrives. Parallel calls finish before that
@@ -9930,7 +9930,7 @@ def test_host_tools_against_addonly_store(
     """
     if serial:
         monkeypatch.setattr(sys.modules[__name__], "tg_collect", _one_at_a_time)
-    with moto_addonly_store() as store:
+    with moto_tamper_evident_store() as store:
         for key, value in store.env(store.evalhost).items():
             monkeypatch.setenv(key, value)
         _run_host_scaffold(

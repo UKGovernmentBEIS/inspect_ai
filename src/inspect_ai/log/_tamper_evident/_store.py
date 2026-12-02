@@ -1,7 +1,7 @@
-"""The add-only store: the interface each provider implements.
+"""The tamper-evident store: the interface each provider implements.
 
 Tamper-evident logs. See design/tamper-evident-logs-findings.md. A provider
-is one subclass of ``AddOnlyStore`` and one ``case`` in ``store_from_url``.
+is one subclass of ``TamperEvidentStore`` and one ``case`` in ``store_from_url``.
 """
 
 import abc
@@ -13,8 +13,8 @@ from urllib.parse import quote, urlparse
 import anyio.to_thread
 
 
-class AddOnlyStoreError(Exception):
-    """A write to the add-only store failed, or the store is set up wrong.
+class TamperEvidentStoreError(Exception):
+    """A write to the tamper-evident store failed, or the store is set up wrong.
 
     Stops the eval: the sample cannot continue past a boundary whose write
     the store did not confirm.
@@ -34,7 +34,7 @@ class RecordVersion(NamedTuple):
     """Records a delete; has no body."""
 
 
-class AddOnlyStore(abc.ABC):
+class TamperEvidentStore(abc.ABC):
     """A store that keeps every record an eval adds, with what the validator reads.
 
     The eval host may add records, and must not read, overwrite or delete
@@ -78,16 +78,16 @@ class AddOnlyStore(abc.ABC):
         """
 
 
-async def put(store: AddOnlyStore, key: str, body: bytes) -> None:
+async def put(store: TamperEvidentStore, key: str, body: bytes) -> None:
     """``store.write`` in a worker thread.
 
-    Any error becomes ``AddOnlyStoreError``, which stops the sample with no
+    Any error becomes ``TamperEvidentStoreError``, which stops the sample with no
     sample retry. Each provider retries in its own SDK.
     """
     await _fail_closed(store.write, key, body)
 
 
-async def put_start_and_check(store: AddOnlyStore, key: str, body: bytes) -> None:
+async def put_start_and_check(store: TamperEvidentStore, key: str, body: bytes) -> None:
     """``put`` the start record, then ``store.check_setup`` in a worker thread."""
     await put(store, key, body)
     await _fail_closed(store.check_setup, key, body)
@@ -98,13 +98,15 @@ async def _fail_closed(
 ) -> None:
     try:
         await anyio.to_thread.run_sync(action, key, body)
-    except AddOnlyStoreError:
+    except TamperEvidentStoreError:
         raise
     except Exception as ex:
-        raise AddOnlyStoreError(f"Add-only store failed for '{key}': {ex}") from ex
+        raise TamperEvidentStoreError(
+            f"Tamper-evident store failed for '{key}': {ex}"
+        ) from ex
 
 
-def store_from_url(url: str) -> AddOnlyStore:
+def store_from_url(url: str) -> TamperEvidentStore:
     """The provider for the URL's scheme.
 
     Raises:
@@ -116,7 +118,7 @@ def store_from_url(url: str) -> AddOnlyStore:
 
             return S3Store(url)
         case scheme:
-            raise ValueError(f"No add-only store for '{scheme}://': {url!r}")
+            raise ValueError(f"No tamper-evident store for '{scheme}://': {url!r}")
 
 
 def sample_key_part(sample_id: str | int, epoch: int) -> str:

@@ -1,4 +1,4 @@
-"""The contract every add-only store provider meets, run on each provider's emulator.
+"""The contract every tamper-evident store provider meets, run on each provider's emulator.
 
 A new provider adds a ``Backend`` and a value of the ``backend`` fixture.
 Emulators cannot prove the WORM property (moto, for example, does not
@@ -18,28 +18,28 @@ import anyio
 import boto3
 import pytest
 from botocore.exceptions import ClientError
-from test_helpers.addonly_moto import (
+from test_helpers.tamper_evident_moto import (
     BUCKET,
     IF_NONE_MATCH_CONDITION,
     NO_LOCK_BUCKET,
     REGION,
     Keys,
     MotoStore,
-    moto_addonly_store,
+    moto_tamper_evident_store,
 )
 
 from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
-from inspect_ai.log._addonly._s3 import S3Store
-from inspect_ai.log._addonly._store import (
-    AddOnlyStore,
-    AddOnlyStoreError,
+from inspect_ai.log._tamper_evident._s3 import S3Store
+from inspect_ai.log._tamper_evident._store import (
     RecordVersion,
+    TamperEvidentStore,
+    TamperEvidentStoreError,
     put,
     put_start_and_check,
     store_from_url,
 )
-from inspect_ai.log._addonly._validate import validate_store
+from inspect_ai.log._tamper_evident._validate import validate_store
 from inspect_ai.scorer import includes
 
 HostProblem = Literal["can_read", "can_delete", "no_lock"]
@@ -51,11 +51,11 @@ class Backend(Protocol):
 
     url: str
 
-    def host(self, url: str | None = None) -> AddOnlyStore:
+    def host(self, url: str | None = None) -> TamperEvidentStore:
         """A store with the eval host's credentials (default: at ``url``)."""
         ...
 
-    def validator(self, url: str | None = None) -> AddOnlyStore:
+    def validator(self, url: str | None = None) -> TamperEvidentStore:
         """A store with the validator's credentials (default: at ``url``)."""
         ...
 
@@ -67,13 +67,13 @@ class Backend(Protocol):
         """The settings the validator checks, in place."""
         ...
 
-    def wrong_host(self, problem: HostProblem) -> AddOnlyStore:
+    def wrong_host(self, problem: HostProblem) -> TamperEvidentStore:
         """A host store whose start check must fail."""
         ...
 
     def wrong_settings(
         self, problem: SettingsProblem
-    ) -> AbstractContextManager[AddOnlyStore]:
+    ) -> AbstractContextManager[TamperEvidentStore]:
         """A validator store whose settings must have a message."""
         ...
 
@@ -89,7 +89,9 @@ class Backend(Protocol):
         """A backend whose validator lists one entry per page."""
         ...
 
-    def refused_validator(self, scope: Literal["record", "store"]) -> AddOnlyStore:
+    def refused_validator(
+        self, scope: Literal["record", "store"]
+    ) -> TamperEvidentStore:
         """A validator store whose reads are refused for one record, or for the store."""
         ...
 
@@ -154,10 +156,10 @@ class S3Backend:
     def _at(self, url: str | None) -> MotoStore:
         return replace(self.moto, url=url or self.url)
 
-    def host(self, url: str | None = None) -> AddOnlyStore:
+    def host(self, url: str | None = None) -> TamperEvidentStore:
         return S3Store(url or self.url, self.moto.client(self.moto.evalhost))
 
-    def validator(self, url: str | None = None) -> AddOnlyStore:
+    def validator(self, url: str | None = None) -> TamperEvidentStore:
         client = self.moto.client(self.moto.validator)
         return S3Store(url or self.url, _Paged(client) if self._paged else client)
 
@@ -168,7 +170,7 @@ class S3Backend:
         # moto refuses every put while the policy is in place
         return self._at(None)._policy_in_place()
 
-    def wrong_host(self, problem: HostProblem) -> AddOnlyStore:
+    def wrong_host(self, problem: HostProblem) -> TamperEvidentStore:
         if problem == "no_lock":
             return self.host(f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}")
         action = {"can_read": "s3:GetObject", "can_delete": "s3:DeleteObject"}
@@ -206,7 +208,7 @@ class S3Backend:
         return Keys(key["AccessKeyId"], key["SecretAccessKey"])
 
     @contextmanager
-    def wrong_settings(self, problem: SettingsProblem) -> Iterator[AddOnlyStore]:
+    def wrong_settings(self, problem: SettingsProblem) -> Iterator[TamperEvidentStore]:
         match problem:
             case "no_lock":
                 url = f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}"
@@ -240,12 +242,14 @@ class S3Backend:
     def paged(self) -> Iterator[Backend]:
         # moto's signature check fails on a "/" in the listing's key marker,
         # so this lists the root of a bucket of its own, on a server of its own
-        with moto_addonly_store() as moto:
+        with moto_tamper_evident_store() as moto:
             yield S3Backend(
                 moto, self._monkeypatch, url=f"s3://{NO_LOCK_BUCKET}", paged=True
             )
 
-    def refused_validator(self, scope: Literal["record", "store"]) -> AddOnlyStore:
+    def refused_validator(
+        self, scope: Literal["record", "store"]
+    ) -> TamperEvidentStore:
         if scope == "store":
             bad = Keys(self.moto.validator.access_key_id, "wrong-secret")
             return S3Store(self.url, self.moto.client(bad))
@@ -258,7 +262,7 @@ class S3Backend:
             raise ConnectionError("offline")
 
         with self._monkeypatch.context() as m:
-            m.setattr("inspect_ai.log._addonly._s3.s3_client", no_client)
+            m.setattr("inspect_ai.log._tamper_evident._s3.s3_client", no_client)
             yield
 
 
@@ -271,7 +275,7 @@ def _policy(*statements: dict[str, Any]) -> str:
 
 @pytest.fixture(scope="module")
 def moto() -> Iterator[MotoStore]:
-    with moto_addonly_store() as store:
+    with moto_tamper_evident_store() as store:
         yield store
 
 
@@ -308,12 +312,12 @@ async def test_write_existing_key_fails(backend: Backend) -> None:
     await put(host, "e/start", b"one")
     with pytest.raises(Exception):
         host.write("e/start", b"two")
-    with pytest.raises(AddOnlyStoreError):
+    with pytest.raises(TamperEvidentStoreError):
         await put(host, "e/start", b"two")
     assert backend.validator().read("e/start", None) == b"one"
 
 
-class _Failing(AddOnlyStore):
+class _Failing(TamperEvidentStore):
     """A provider whose write and start check raise ``error``."""
 
     def __init__(self, error: Exception) -> None:
@@ -337,17 +341,17 @@ class _Failing(AddOnlyStore):
 
 
 async def test_put_fails_closed() -> None:
-    """Any provider error becomes AddOnlyStoreError; one already of that type keeps its message."""
-    with pytest.raises(AddOnlyStoreError, match="boom"):
+    """Any provider error becomes TamperEvidentStoreError; one already of that type keeps its message."""
+    with pytest.raises(TamperEvidentStoreError, match="boom"):
         await put(_Failing(RuntimeError("boom")), "k", b"")
-    with pytest.raises(AddOnlyStoreError, match="^own message$"):
-        await put(_Failing(AddOnlyStoreError("own message")), "k", b"")
+    with pytest.raises(TamperEvidentStoreError, match="^own message$"):
+        await put(_Failing(TamperEvidentStoreError("own message")), "k", b"")
 
     class CheckFails(_Failing):
         def write(self, key: str, body: bytes) -> None:
             pass
 
-    with pytest.raises(AddOnlyStoreError, match="boom"):
+    with pytest.raises(TamperEvidentStoreError, match="boom"):
         await put_start_and_check(CheckFails(RuntimeError("boom")), "k", b"")
 
 
@@ -357,7 +361,7 @@ async def test_check_setup_passes(backend: Backend) -> None:
 
 @pytest.mark.parametrize("problem", ["can_read", "can_delete", "no_lock"])
 async def test_check_setup_fails(backend: Backend, problem: HostProblem) -> None:
-    with pytest.raises(AddOnlyStoreError):
+    with pytest.raises(TamperEvidentStoreError):
         await put_start_and_check(backend.wrong_host(problem), "e/start", b"{}")
 
 
@@ -429,7 +433,7 @@ def test_store_from_url_refuses_empty_and_unknown() -> None:
 async def test_building_a_store_does_no_io(backend: Backend) -> None:
     with backend.offline():
         store = store_from_url(backend.url)
-        with pytest.raises(AddOnlyStoreError):
+        with pytest.raises(TamperEvidentStoreError):
             await put(store, "e/start", b"{}")
 
 

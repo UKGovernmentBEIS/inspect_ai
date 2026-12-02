@@ -1,4 +1,4 @@
-"""`inspect validate`: check .eval files against the add-only store (tamper-evident logs)."""
+"""`inspect validate`: check .eval files against the tamper-evident store."""
 
 import click
 
@@ -13,7 +13,7 @@ from inspect_ai.log._log import EvalResults
     type=str,
     required=True,
     envvar="INSPECT_VALIDATE_STORE",
-    help="URL of the add-only store (s3://bucket/prefix). Taken from this option, "
+    help="URL of the tamper-evident store (s3://bucket/prefix). Taken from this option, "
     "never from a .eval file. Use one prefix per log directory: every eval "
     "under the prefix with no .eval file in LOG_DIR is reported.",
 )
@@ -38,26 +38,26 @@ from inspect_ai.log._log import EvalResults
 def validate_command(
     log_dir: str | None, store: str, verbose: bool, nonce_eval_id: str | None
 ) -> None:
-    """Check tamper-evident logs: compare the .eval files in LOG_DIR with the add-only store.
+    """Check tamper-evident logs: compare the .eval files in LOG_DIR with the tamper-evident store.
 
-    Also checks the add-only store's settings and records. Exits non-zero on
+    Also checks the tamper-evident store's settings and records. Exits non-zero on
     any finding. A pass covers the .eval fields the store holds (see the success line),
     not that the run was honest: records written after a compromise pass too.
     """
-    from inspect_ai.log._addonly import store_from_url
-    from inspect_ai.log._addonly._validate import (
+    from inspect_ai.log._tamper_evident import store_from_url
+    from inspect_ai.log._tamper_evident._validate import (
         NewerStoreVersionError,
         read_eval_nonce,
         validate_store,
     )
 
-    addonly_store = store_from_url(store)
+    tamper_evident_store = store_from_url(store)
 
     if nonce_eval_id is not None:
         if log_dir is not None:
             raise click.UsageError("--nonce takes no LOG_DIR.")
         try:
-            click.echo(read_eval_nonce(addonly_store, nonce_eval_id))
+            click.echo(read_eval_nonce(tamper_evident_store, nonce_eval_id))
         except (ValueError, NewerStoreVersionError) as ex:
             raise PrerequisiteError(str(ex)) from ex
         return
@@ -65,7 +65,7 @@ def validate_command(
         raise click.UsageError("Missing argument 'LOG_DIR'.")
 
     try:
-        report = validate_store(addonly_store, log_dir)
+        report = validate_store(tamper_evident_store, log_dir)
     except NewerStoreVersionError as ex:
         raise PrerequisiteError(str(ex)) from ex
     if verbose:
@@ -120,7 +120,7 @@ def _results_line(results: EvalResults | None) -> str:
 
 
 CHECKED = (
-    "Checked against the add-only store: each sample's events and scores, which "
+    "Checked against the tamper-evident store: each sample's events and scores, which "
     "samples the .eval files have, and each eval's status, stats and results. "
     "Each sample summary is checked against its sample's scores.\n"
     "Not checked: everything else, including .json logs, the eval spec and "

@@ -1,6 +1,6 @@
-"""Tamper-evident logs: add-only store writes and validation."""
+"""Tamper-evident logs: store writes and validation."""
 
-from ._store import AddOnlyStore, AddOnlyStoreError, store_from_url
+from ._store import TamperEvidentStore, TamperEvidentStoreError, store_from_url
 from ._writer import (
     EvalRecordWriter,
     RescoreRecordWriter,
@@ -10,8 +10,8 @@ from ._writer import (
 )
 
 __all__ = [
-    "AddOnlyStore",
-    "AddOnlyStoreError",
+    "TamperEvidentStore",
+    "TamperEvidentStoreError",
     "EvalRecordWriter",
     "RescoreRecordWriter",
     "SampleRecordWriter",

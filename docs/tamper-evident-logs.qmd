@@ -1,6 +1,6 @@
 ---
 title: Tamper-Evident Logs
-llms-description: Storing a copy of each sample's events in an add-only S3 bucket while an eval runs, then checking .eval files against it with inspect validate.
+llms-description: Storing a copy of each sample's events in a tamper-evident store (an S3 bucket) while an eval runs, then checking .eval files against it with inspect validate.
 ---
 
 ::: {.callout-important appearance="simple"}
@@ -11,21 +11,21 @@ Tamper-evident logs are experimental. The option, the store layout and the outpu
 
 An eval log (a `.eval` file) can be changed after it is written, either by someone with write access to the log directory or by the eval process itself if it is compromised while it runs. Tamper-evident logs let you detect such changes.
 
-While an eval runs, each sample writes its events to an *add-only store*: an S3 bucket in a separate AWS account, where the eval host can add objects but cannot change or delete them. A sample writes to the store at the following points:
+While an eval runs, each sample writes its events to a *tamper-evident store*: an S3 bucket in a separate AWS account, where the eval host can add objects but cannot change or delete them. A sample writes to the store at the following points:
 
 -   Before each model call sends its request.
 -   Before each set of tool calls starts.
 -   At the end of the sample, after scoring.
 
-At each of these points the sample waits until S3 confirms the write. Model and tool calls after the sample is logged (for example in a scanner or an `on_sample_end` hook) write nothing to the store. Later, you can use the `inspect validate` command to compare the `.eval` files with the add-only store and report each difference.
+At each of these points the sample waits until S3 confirms the write. Model and tool calls after the sample is logged (for example in a scanner or an `on_sample_end` hook) write nothing to the store. Later, you can use the `inspect validate` command to compare the `.eval` files with the tamper-evident store and report each difference.
 
-Below we'll cover what tamper-evident logs do and don't protect, how to set up the add-only store, and how to run evals and validate their logs.
+Below we'll cover what tamper-evident logs do and don't protect, how to set up the tamper-evident store, and how to run evals and validate their logs.
 
 ## What Is Protected
 
 Tamper-evident logs protect against the following:
 
--   **Edits to a finished log.** If someone changes a sample's events or scores, deletes or adds a sample, or replaces the `.eval` file with the file of another eval, `inspect validate` will report it. Putting back a copy of the same file from before a rescore is not reported (see [What Is Not Protected](#what-is-not-protected)). The original events remain in the add-only store.
+-   **Edits to a finished log.** If someone changes a sample's events or scores, deletes or adds a sample, or replaces the `.eval` file with the file of another eval, `inspect validate` will report it. Putting back a copy of the same file from before a rescore is not reported (see [What Is Not Protected](#what-is-not-protected)). The original events remain in the tamper-evident store.
 
 -   **Edits by a compromised eval process.** Events that the store confirmed before the compromise can't be changed. If the process changes them in its local copy, the `.eval` file will no longer match the store.
 
@@ -67,7 +67,7 @@ See [Validation edge cases](https://github.com/UKGovernmentBEIS/inspect_ai/blob/
 
 ## Store Setup
 
-To set up the add-only store you'll use two AWS accounts:
+To set up the tamper-evident store you'll use two AWS accounts:
 
 -   The bucket's account, which holds the bucket and the validator's role.
 -   The eval hosts' account, which holds the eval hosts and their role.
@@ -79,9 +79,9 @@ Here are the steps required to create the store:
 1.  In the bucket's account, create the bucket with Object Lock in COMPLIANCE mode (this also turns on versioning). Set the retention period to the length of time that you must keep the records. Until the period ends, nobody can delete a stored version or make the retention shorter.
 
     ``` bash
-    aws s3api create-bucket --bucket my-addonly-store --region us-east-1 \
+    aws s3api create-bucket --bucket my-tamper-evident-store --region us-east-1 \
       --object-lock-enabled-for-bucket
-    aws s3api put-object-lock-configuration --bucket my-addonly-store \
+    aws s3api put-object-lock-configuration --bucket my-tamper-evident-store \
       --object-lock-configuration '{"ObjectLockEnabled": "Enabled",
         "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 365}}}'
     ```
@@ -99,12 +99,12 @@ Here are the steps required to create the store:
         {
           "Effect": "Allow",
           "Action": "s3:PutObject",
-          "Resource": "arn:aws:s3:::my-addonly-store/*"
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*"
         },
         {
           "Effect": "Allow",
           "Action": "s3:GetBucketObjectLockConfiguration",
-          "Resource": "arn:aws:s3:::my-addonly-store"
+          "Resource": "arn:aws:s3:::my-tamper-evident-store"
         }
       ]
     }
@@ -121,7 +121,7 @@ Here are the steps required to create the store:
           "Effect": "Deny",
           "Principal": "*",
           "Action": "s3:PutObject",
-          "Resource": "arn:aws:s3:::my-addonly-store/*",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*",
           "Condition": {"Null": {"s3:if-none-match": "true"}}
         },
         {
@@ -129,7 +129,7 @@ Here are the steps required to create the store:
           "Effect": "Deny",
           "Principal": "*",
           "Action": "s3:PutObject",
-          "Resource": "arn:aws:s3:::my-addonly-store/*",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*",
           "Condition": {"Null": {"s3:x-amz-server-side-encryption": "false"}}
         },
         {
@@ -137,14 +137,14 @@ Here are the steps required to create the store:
           "Effect": "Allow",
           "Principal": {"AWS": "arn:aws:iam::111122223333:role/eval-host"},
           "Action": "s3:PutObject",
-          "Resource": "arn:aws:s3:::my-addonly-store/*"
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*"
         },
         {
           "Sid": "EvalHostReadObjectLock",
           "Effect": "Allow",
           "Principal": {"AWS": "arn:aws:iam::111122223333:role/eval-host"},
           "Action": "s3:GetBucketObjectLockConfiguration",
-          "Resource": "arn:aws:s3:::my-addonly-store"
+          "Resource": "arn:aws:s3:::my-tamper-evident-store"
         }
       ]
     }
@@ -165,12 +165,12 @@ Here are the steps required to create the store:
             "s3:GetBucketPolicy",
             "s3:GetBucketObjectLockConfiguration"
           ],
-          "Resource": "arn:aws:s3:::my-addonly-store"
+          "Resource": "arn:aws:s3:::my-tamper-evident-store"
         },
         {
           "Effect": "Allow",
           "Action": ["s3:GetObject", "s3:GetObjectVersion"],
-          "Resource": "arn:aws:s3:::my-addonly-store/*"
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*"
         }
       ]
     }
@@ -184,21 +184,21 @@ Use one prefix in the bucket for each log directory. The validator reports every
 
 ## Running Evals
 
-To enable tamper-evident logs, pass the location of the add-only store when you run an eval. For example:
+To enable tamper-evident logs, pass the location of the tamper-evident store when you run an eval. For example:
 
 ``` bash
 inspect eval ctf.py --model openai/gpt-6-luna \
-  --tamper-evident-store s3://my-addonly-store/team-a
+  --tamper-evident-store s3://my-tamper-evident-store/team-a
 ```
 
 Or from Python:
 
 ``` python
 eval("ctf.py", model="openai/gpt-6-luna",
-     tamper_evident_store="s3://my-addonly-store/team-a")
+     tamper_evident_store="s3://my-tamper-evident-store/team-a")
 ```
 
-The `eval_set()` function and `inspect eval-set` command take the same option, and use it for each retry that they run. If you don't provide the option, the eval writes nothing to the add-only store.
+The `eval_set()` function and `inspect eval-set` command take the same option, and use it for each retry that they run. If you don't provide the option, the eval writes nothing to the tamper-evident store.
 
 ### Start Check
 
@@ -227,7 +227,7 @@ The log does not record the store location, so you'll need to provide it again w
 
 ``` bash
 inspect eval-retry logs/2026-11-22T10-00-00_ctf_abc.eval \
-  --tamper-evident-store s3://my-addonly-store/team-a
+  --tamper-evident-store s3://my-tamper-evident-store/team-a
 ```
 
 `eval_set()` and `task_retry_attempts` retry a failed eval within the same run, and use the store location that the run was given. However, when you run `eval_set()` again to retry the evals of an earlier run, you need to provide the store location again.
@@ -245,7 +245,7 @@ A rescore writes its records with the eval's secret (the nonce), which only the 
 1.  With the validator's read-only credentials, read the eval's nonce from its start record:
 
     ``` bash
-    inspect validate --nonce <eval-id> --store s3://my-addonly-store/team-a
+    inspect validate --nonce <eval-id> --store s3://my-tamper-evident-store/team-a
     ```
 
     The command prints only the nonce. Anyone with the nonce and add rights to the store can rescore the eval, so give it only to the host that runs the rescore.
@@ -254,14 +254,14 @@ A rescore writes its records with the eval's secret (the nonce), which only the 
 
     ``` bash
     inspect score logs/2026-11-22T10-00-00_ctf_abc.eval --scorer match \
-      --action append --tamper-evident-store s3://my-addonly-store/team-a
+      --action append --tamper-evident-store s3://my-tamper-evident-store/team-a
     ```
 
     Or from Python:
 
     ``` python
     score(log, match(), action="append",
-          tamper_evident_store="s3://my-addonly-store/team-a")
+          tamper_evident_store="s3://my-tamper-evident-store/team-a")
     ```
 
     `inspect score` takes the nonce only from the environment variable, never from an option, and fails before it scores if the variable is not set.
@@ -276,10 +276,10 @@ A retry of a rescored log reuses its samples along with their rescores, and the 
 
 ## Validating Logs
 
-Use the `inspect validate` command to check a log directory against the add-only store. Run it with the read-only credentials of the validator, and always take the store location from your own configuration, never from a `.eval` file. For example:
+Use the `inspect validate` command to check a log directory against the tamper-evident store. Run it with the read-only credentials of the validator, and always take the store location from your own configuration, never from a `.eval` file. For example:
 
 ``` bash
-inspect validate logs --store s3://my-addonly-store/team-a
+inspect validate logs --store s3://my-tamper-evident-store/team-a
 ```
 
 You can also set the store location using the `INSPECT_VALIDATE_STORE` environment variable. Be sure to run the validator on a host that the eval hosts cannot control. The validator checks only the `.eval` files in the log directory, not `.json` logs.
@@ -294,7 +294,7 @@ When validation passes, the command exits with 0 and prints what it checked:
 
 ``` default
 1 eval(s), 1 sample(s) compared, 0 finding(s).
-Checked against the add-only store: each sample's events and scores, which samples the .eval files have, and each eval's status, stats and results. Each sample summary is checked against its sample's scores.
+Checked against the tamper-evident store: each sample's events and scores, which samples the .eval files have, and each eval's status, stats and results. Each sample summary is checked against its sample's scores.
 Not checked: everything else, including .json logs, the eval spec and plan, each sample's messages, output and error, the sample summaries' other fields, reductions, invalidation, log_updates and the eval's error.
 A pass does not show that the run was honest.
 ```
@@ -336,7 +336,7 @@ record_count VbcjdG.../s0.1/1: Closing record counts 15 records, store has [1, 2
 
 Use the `--verbose` option to list every record in the store along with the time that S3 received it. For a record uploaded in parts, S3 shows the time that its upload started.
 
-To see the original events of a sample, you can read its records from the add-only store. Each sample attempt has the keys `<eval-id>/<sample-id>.<epoch>/<attempt>/<n>` (one record per write) and `<eval-id>/<sample-id>.<epoch>/<attempt>/closing`.
+To see the original events of a sample, you can read its records from the tamper-evident store. Each sample attempt has the keys `<eval-id>/<sample-id>.<epoch>/<attempt>/<n>` (one record per write) and `<eval-id>/<sample-id>.<epoch>/<attempt>/closing`.
 
 Each record is a JSON object with a `version` field: the store format version of the Inspect that wrote it (currently 1). The validator reads records of every version from 1 to its own, so you can validate older records with a newer Inspect, also when one store or one rescore chain holds records of several versions. If a record has a later version than your Inspect reads, the command stops with an error that names the record and its version: upgrade Inspect to validate it. Anyone who can add to the store can also stop the command this way.
 
@@ -356,7 +356,7 @@ The following lines are findings. Each finding makes the command exit with 1:
 
 | Finding | What it means | What to do |
 |------------------------|------------------------------------|------------------------------------|
-| `settings` | The bucket does not have Object Lock in COMPLIANCE mode, or the bucket policy has no statement that refuses a put without `If-None-Match` for every object under the store prefix (its `Resource`, with S3's `*` wildcards, must cover the prefix, as `arn:aws:s3:::my-addonly-store/*` does). A statement with any other condition does not count, because AWS joins conditions with AND. The validator also reports a setting that it cannot read. | Fix the bucket with the steps in [Store Setup](#store-setup), and run the validator in the bucket's account. While a setting was wrong, someone could change or delete records. |
+| `settings` | The bucket does not have Object Lock in COMPLIANCE mode, or the bucket policy has no statement that refuses a put without `If-None-Match` for every object under the store prefix (its `Resource`, with S3's `*` wildcards, must cover the prefix, as `arn:aws:s3:::my-tamper-evident-store/*` does). A statement with any other condition does not count, because AWS joins conditions with AND. The validator also reports a setting that it cannot read. | Fix the bucket with the steps in [Store Setup](#store-setup), and run the validator in the bucket's account. While a setting was wrong, someone could change or delete records. |
 | `overwrite` | A record has more than one version, or a delete marker. The validator uses the earliest version. | Find out who could write or delete in the bucket. |
 | `missing_start` | The store has records under this eval id, but no start record. The validator checks nothing else for this eval, and does not compare its `.eval` file. | Treat the records as forged. The eval writes its start record before any other record. |
 | `nonce` | A record's nonce differs from the eval's start record's. This includes the records of a rescore. The eval host's keys cannot read the nonce from the store. | Treat the record as forged. |

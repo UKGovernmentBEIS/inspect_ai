@@ -11,7 +11,7 @@ such below.
 
 ## Summary
 
-An eval writes each sample's events to an add-only store while it runs. The
+An eval writes each sample's events to a tamper-evident store while it runs. The
 store is an S3 bucket in a separate account where the eval host can add
 objects but cannot read, change or delete them. The `.eval` file is then a
 copy, and `inspect validate` compares the copy with the store.
@@ -40,7 +40,7 @@ rescores/<eval-id>/<rescore-id>/<sample-id>.<epoch>
 rescores/<eval-id>/<rescore-id>/closing
 ```
 
-The records are JSON models in `src/inspect_ai/log/_addonly/_records.py`.
+The records are JSON models in `src/inspect_ai/log/_tamper_evident/_records.py`.
 Each record holds the eval's nonce, a secret that the eval makes at start and
 keeps only in memory, and `version`, the store format version that wrote it
 (`STORE_VERSION`, now 1).
@@ -55,7 +55,7 @@ the validator this way, as with a record under another KMS key. A record with no
 or a value that is not an integer of 1 or more, is a `record_version`
 finding and is not read. `test_store_version_1_validates` validates saved
 version 1 records and their `.eval` file
-(`tests/log/test_addonly_store_v1/`) on every run.
+(`tests/log/test_tamper_evident_store_v1/`) on every run.
 
 - `StartRecord`: the eval id, the nonce, and `prior_eval_id` (the eval that a
   retry copied samples from).
@@ -128,7 +128,7 @@ When botocore retried the put, the error message says that the record may be
 the eval's own earlier put (`_put_error` reads
 `ResponseMetadata.RetryAttempts`).
 
-A failed write raises `AddOnlyStoreError`. The sample gets no retry and no
+A failed write raises `TamperEvidentStoreError`. The sample gets no retry and no
 score, and the eval fails whatever `fail_on_error` and `retry_on_error` say
 (`_eval/task/run.py`, `_eval/task/error.py`). After a failed put, the
 attempt writes nothing more: later boundaries raise, and `close` writes no
@@ -420,19 +420,19 @@ reported as a finding.
     eval start record to check their nonce against. Each rescore is still
     read: one with no rescore start record gives `missing_start`, and an
     unreadable record gives `malformed_record`.
-22. **A provider interface, with S3 as its only provider.** `AddOnlyStore`
-    in `log/_addonly/_store.py` is an ABC with five synchronous methods:
+22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
+    in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `check_setup` for the eval host, and `settings`, `versions`
     and `read` for the validator. A provider is one subclass and one `case`
     in `store_from_url`, which picks it by the URL scheme and imports it
     only then. The writer calls the module functions `put` and
     `put_start_and_check`, not the methods. They run the methods in a
-    worker thread and turn every error into `AddOnlyStoreError`, so no
+    worker thread and turn every error into `TamperEvidentStoreError`, so no
     provider can make a failed write a normal sample error. The provider
     builds its client on the first write, in that worker thread. The
     validator reads each key at the version that `versions()` lists, oldest
     first, and shows keys under the store URL's path. Every provider runs
-    `tests/log/test_addonly_store_contract.py` on its emulator. An emulator
+    `tests/log/test_tamper_evident_store_contract.py` on its emulator. An emulator
     cannot prove the WORM property, so a provider also needs a run against
     the real service before it ships.
 
@@ -648,7 +648,7 @@ No late version was found in:
   run at once.
 - `test_streaming_eval_validates`: pending model versions with partial
   output, then the complete version.
-- `test_host_tools_against_addonly_store[parallel]`: bridged host tools
+- `test_host_tools_against_tamper_evident_store[parallel]`: bridged host tools
   called two at a time.
 - A timing script, not in the branch: 40 samples per run.
 
@@ -661,7 +661,7 @@ Three open cases:
   `message_id` when the scaffold's next request arrives. When the scaffold
   calls bridged host tools one at a time, the second call's boundary stores
   the first call complete, and the update comes in the next record.
-  `test_host_tools_against_addonly_store[serial]` gets 2
+  `test_host_tools_against_tamper_evident_store[serial]` gets 2
   `late_event_version` findings, one per round. Parallel calls finish
   before the next request, so the update is in the same record.
 - **Sentinel sidecar updates** (`_sentinel/_sidecar/_judging.py`). Not run.
@@ -716,7 +716,7 @@ Evidence: the pool warnings showed as `LoggerEvent`s in 6 of 20 samples of
 one timing run, the mismatched sample's records had two of them next to the
 missing completion, and a short script with two threads showed the skip.
 
-Each method of the writers in `log/_addonly/_writer.py` runs inside
+Each method of the writers in `log/_tamper_evident/_writer.py` runs inside
 `suppress_events()` (`log/_transcript.py`). It sets a context variable that
 makes the transcript drop every event recorded or updated while it is set.
 This covers the client setup, the buffer reads, the waits, the
@@ -810,8 +810,8 @@ If-None-Match policy can only be checked on real AWS.
 Run the tests from the repo root:
 
 ```bash
-pytest tests/log/test_addonly_store.py tests/log/test_addonly_store_contract.py
-INSPECT_ASYNC_BACKEND=trio pytest tests/log/test_addonly_store.py
-pytest tests/log/test_addonly_store.py tests/log/test_addonly_store_contract.py --runtrio
-pytest tests/agent/test_bridge_approval.py -k addonly_store
+pytest tests/log/test_tamper_evident_store.py tests/log/test_tamper_evident_store_contract.py
+INSPECT_ASYNC_BACKEND=trio pytest tests/log/test_tamper_evident_store.py
+pytest tests/log/test_tamper_evident_store.py tests/log/test_tamper_evident_store_contract.py --runtrio
+pytest tests/agent/test_bridge_approval.py -k tamper_evident_store
 ```
