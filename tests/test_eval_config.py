@@ -20,7 +20,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
-from inspect_ai.model import get_model
+from inspect_ai.model import CachePolicy, get_model
 from inspect_ai.solver import solver
 from inspect_ai.util._limit import TokenLimit
 
@@ -66,6 +66,213 @@ def run_eval_set_cli(
 
 def assert_cli_success(result: Result) -> None:
     assert result.exit_code == 0, f"{result.output}\n{result.exception}"
+
+
+def test_eval_cache_help_examples() -> None:
+    result = run_eval_cli(["--help"])
+    assert_cli_success(result)
+    assert "1h, 3D, 6M" in " ".join(result.output.split())
+
+
+@pytest.mark.parametrize("cache", ["3d", "cache.yaml"])
+def test_eval_rejects_invalid_cache_expiry_before_launch(
+    cache: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cache.yaml").write_text("expiry: 3d\n", encoding="utf-8")
+
+    with patch.object(cli_eval, "eval_exec") as launch:
+        result = run_eval_cli(["--model", "mockllm/model", "--cache", cache])
+
+    assert result.exit_code != 0
+    assert "Invalid expiry: 3d" in str(result.exception)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("cache", ["3D", "cache.yaml", "3d"])
+def test_eval_accepts_valid_cache_expiry(
+    cache: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for path in ("cache.yaml", "3d"):
+        (tmp_path / path).write_text("expiry: 3D\n", encoding="utf-8")
+
+    with patch.object(cli_eval, "eval_exec") as launch:
+        result = run_eval_cli(["--model", "mockllm/model", "--cache", cache])
+
+    assert_cli_success(result)
+    assert launch.call_args.kwargs["cache"].expiry == "3D"
+
+
+@pytest.mark.parametrize(
+    ("config_option", "config_yaml"),
+    [
+        ("--run-config", "generate_config: {cache: {expiry: 3d}}"),
+        (
+            "--run-config",
+            "model: {model: mockllm/model, config: {cache: {expiry: 3d}}}",
+        ),
+        ("--generate-config", "cache: {expiry: 3d}"),
+    ],
+    ids=["run-generate-config", "run-model-config", "generate-config"],
+)
+@pytest.mark.parametrize("override", [True, False])
+def test_eval_validates_effective_cache_expiry(
+    config_option: str, config_yaml: str, override: bool, tmp_path: Path
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(config_yaml, encoding="utf-8")
+    log_dir = tmp_path / "logs"
+    args = [
+        "tests/test_eval_config.py@eval_config_task",
+        "--model",
+        "mockllm/model",
+        config_option,
+        str(config),
+        "--log-dir",
+        str(log_dir),
+    ]
+    if override:
+        args.extend(["--cache", "3D"])
+
+    # An environment value must not rescue an invalid --run-config cache.
+    env = {"INSPECT_EVAL_CACHE": "3D" if config_option == "--run-config" else None}
+    result = run_eval_cli(args, env=env)
+
+    if override:
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(log_dir.as_posix())[0])
+        assert log.status == "success"
+        assert log.plan.config.cache == CachePolicy(expiry="3D")
+    else:
+        assert result.exit_code != 0
+        assert "Invalid expiry: 3d" in str(result.exception)
+        assert not list(log_dir.glob("*"))
+
+
+def test_eval_cache_override_preserves_aliased_model_role_policy(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        """
+task: tests/test_eval_config.py@eval_config_task
+model: mockllm/model
+generate_config: &policy
+  cache: {expiry: 1D}
+model_roles:
+  grader:
+    model: mockllm/model
+    config: *policy
+""",
+        encoding="utf-8",
+    )
+    log_dir = (tmp_path / "logs").as_posix()
+    result = run_eval_cli(
+        ["--run-config", str(config), "--cache", "3D", "--log-dir", log_dir]
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(log_dir)[0])
+    assert log.plan.config.cache == CachePolicy(expiry="3D")
+    assert log.eval.model_roles is not None
+    grader = log.eval.model_roles["grader"]
+    assert not isinstance(grader, list)
+    assert grader.config.cache == CachePolicy(expiry="1D")
+
+
+@pytest.mark.parametrize(
+    ("top_cache", "expected"),
+    [
+        ("{expiry: 3D}", CachePolicy(expiry="3D")),
+        ("false", False),
+        ("null", None),
+    ],
+    ids=["policy", "disabled", "null-falls-back"],
+)
+def test_eval_run_config_top_level_cache_override(
+    tmp_path: Path, top_cache: str, expected: CachePolicy | bool | None
+) -> None:
+    config = tmp_path / "run.yaml"
+    config.write_text(
+        f"""
+task: tests/test_eval_config.py@eval_config_task
+model:
+  model: mockllm/model
+  config:
+    cache: {{expiry: 3d}}
+    temperature: 0.25
+generate_config:
+  cache: {top_cache}
+""",
+        encoding="utf-8",
+    )
+    log_dir = tmp_path / "logs"
+    result = run_eval_cli(["--run-config", str(config), "--log-dir", str(log_dir)])
+
+    if expected is None:
+        assert result.exit_code != 0
+        assert "Invalid expiry: 3d" in str(result.exception)
+        assert not list(log_dir.glob("*"))
+    else:
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(log_dir.as_posix())[0])
+        assert log.status == "success"
+        assert log.plan.config.cache == expected
+        assert log.plan.config.temperature == 0.25
+
+
+@pytest.mark.parametrize(
+    "role_config",
+    [
+        "{model: mockllm/old, config: {cache: {expiry: 3d}}}",
+        "[{model: mockllm/old, config: {cache: {expiry: 3d}}}]",
+    ],
+    ids=["single-model", "model-list"],
+)
+@pytest.mark.parametrize("role_source", ["cli", "env", "unrelated-cli"])
+def test_eval_run_config_model_role_cache_override(
+    tmp_path: Path, role_config: str, role_source: str
+) -> None:
+    config = tmp_path / "run.yaml"
+    config.write_text(
+        f"""
+task: tests/test_eval_config.py@eval_config_task
+model: mockllm/model
+model_roles:
+  grader: {role_config}
+  other:
+    model: mockllm/other
+    config:
+      cache: {{expiry: 1D}}
+""",
+        encoding="utf-8",
+    )
+    log_dir = tmp_path / "logs"
+    args = ["--run-config", str(config), "--log-dir", str(log_dir)]
+    role = "other" if role_source == "unrelated-cli" else "grader"
+    role_override = f"{role}={{model: mockllm/new, cache: {{expiry: 3D}}}}"
+    env = {"INSPECT_EVAL_MODEL_ROLE": role_override if role_source == "env" else None}
+    if role_source != "env":
+        args.extend(["--model-role", role_override])
+
+    result = run_eval_cli(args, env=env)
+
+    if role_source == "cli":
+        assert_cli_success(result)
+        log = read_eval_log(list_eval_logs(log_dir.as_posix())[0])
+        assert log.status == "success"
+        assert log.eval.model_roles is not None
+        grader = log.eval.model_roles["grader"]
+        other = log.eval.model_roles["other"]
+        assert not isinstance(grader, list)
+        assert not isinstance(other, list)
+        assert grader.model == "mockllm/new"
+        assert grader.config.cache == CachePolicy(expiry="3D")
+        assert other.config.cache == CachePolicy(expiry="1D")
+    else:
+        assert result.exit_code != 0
+        assert "Invalid expiry: 3d" in str(result.exception)
+        assert not list(log_dir.glob("*"))
 
 
 def test_run_config_rejects_unknown_top_level_field():
