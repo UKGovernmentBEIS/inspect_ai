@@ -13,6 +13,7 @@ and the options of declared provider tools, are the eval's on both bridges.
 import json
 from typing import Any, Awaitable, Callable, Iterator, cast
 
+import anyio
 import pytest
 from openai import AsyncOpenAI
 from test_helpers.utils import (
@@ -28,6 +29,8 @@ from inspect_ai.agent._bridge import util as bridge_util
 from inspect_ai.agent._bridge._errors import PROVIDER_ERROR_KEY, BridgePolicyError
 from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
 from inspect_ai.agent._bridge.anthropic_api_impl import tools_from_anthropic_tools
+from inspect_ai.agent._bridge.completions import inspect_completions_api_request
+from inspect_ai.agent._bridge.google_api import inspect_google_api_request
 from inspect_ai.agent._bridge.responses import inspect_responses_api_request
 from inspect_ai.agent._bridge.responses_impl import (
     tool_from_responses_tool,
@@ -48,6 +51,8 @@ from inspect_ai.agent._bridge.util import (
     resolve_bridge_web_search,
     validate_bridge_media,
 )
+from inspect_ai.approval import ApprovalPolicy, auto_approver
+from inspect_ai.approval._apply import approval as approval_scope
 from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
 from inspect_ai.model._chat_message import (
     ChatMessage,
@@ -61,8 +66,10 @@ from inspect_ai.model._model import (
     init_active_model,
 )
 from inspect_ai.model._openai_responses import (
-    _openai_input_item_from_chat_message,
+    assistant_internal,
     init_sample_openai_assistant_internal,
+    maybe_mcp_tool,
+    openai_responses_inputs,
 )
 from inspect_ai.tool import (
     CodeExecutionProviders,
@@ -330,6 +337,20 @@ DISCOVERED_FUNCTION = {
     "parameters": {"type": "object", "properties": {}},
     "strict": False,
 }
+DISCOVERED_CUSTOM = {
+    "type": "custom",
+    "name": "apply_patch",
+    "description": "apply a patch",
+    "format": {"type": "text"},
+}
+TOOL_SEARCH_CALL = {
+    "type": "tool_search_call",
+    "id": "ts_1",
+    "call_id": "ts_1",
+    "arguments": {"query": "x"},
+    "execution": "client",
+    "status": "completed",
+}
 
 
 @pytest.fixture
@@ -340,20 +361,11 @@ def warned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return messages
 
 
-async def replayed_discovered_tools(
-    bridge: Callable[[GenerateFilter], AgentBridge],
-    discovered: list[Any],
-    web_search: WebSearchProviders | None = None,
-    code_execution: CodeExecutionProviders | None = None,
-    result_type: str = "tool_search_output",
-) -> list[Any]:
-    """The tools the provider replays for a scaffold's tool search result of `discovered`.
+def replay_input(replayed: list[Any]) -> GenerateFilter:
+    """A bridge filter that records the input items the Responses encoder replays.
 
-    `result_type` is the output item the scaffold answers the search with; the
-    provider replays any of them as a `tool_search_output`.
+    The filter runs in the bridge's generation scope, as the provider does.
     """
-    init_sample_openai_assistant_internal()
-    captured: list[list[ChatMessage]] = []
 
     async def capture(
         model: Model,
@@ -362,9 +374,30 @@ async def replayed_discovered_tools(
         tool_choice: ToolChoice | None,
         config: GenerateConfig,
     ) -> ModelOutput:
-        captured.append(input)
+        replayed.extend(await openai_responses_inputs(input))
         return ModelOutput.from_content(model="mockllm/model", content="ok")
 
+    return capture
+
+
+def search_results(items: list[Any]) -> list[list[Any]]:
+    return [
+        list(item["tools"]) for item in items if item["type"] == "tool_search_output"
+    ]
+
+
+async def replayed_discovered_tools(
+    bridge: Callable[[GenerateFilter], AgentBridge],
+    discovered: list[Any],
+    result_type: str = "tool_search_output",
+) -> list[Any]:
+    """The tools the encoder replays for a scaffold's tool search result of `discovered`.
+
+    `result_type` is the output item the scaffold answers the search with; the
+    encoder replays any of them as a `tool_search_output`.
+    """
+    init_sample_openai_assistant_internal()
+    replayed: list[Any] = []
     search = {"call_id": "ts_1", "execution": "client", "status": "completed"}
     request = responses_request(
         input=[
@@ -380,12 +413,10 @@ async def replayed_discovered_tools(
         ]
     )
     await inspect_responses_api_request(
-        request, None, web_search, code_execution, bridge(capture)
+        request, None, None, None, bridge(replay_input(replayed))
     )
-    [result] = [m for m in captured[0] if isinstance(m, ChatMessageTool)]
-    [item] = await _openai_input_item_from_chat_message(result)
-    assert item["type"] == "tool_search_output"
-    return list(item["tools"])
+    [tools] = search_results(replayed)
+    return tools
 
 
 @BOTH_BRIDGES
@@ -399,17 +430,18 @@ async def test_tool_search_output_mcp_follows_grant(
     """
     replayed = await replayed_discovered_tools(
         lambda filter: make_bridge(filter=filter, allow_remote_mcp=granted),
-        [DISCOVERED_FUNCTION, MCP_PARAM],
+        [DISCOVERED_FUNCTION, DISCOVERED_CUSTOM, MCP_PARAM],
     )
 
     if granted:
         assert replayed == [
             DISCOVERED_FUNCTION,
+            DISCOVERED_CUSTOM,
             {**MCP_PARAM, "require_approval": "never"},
         ]
         assert warned == []
     else:
-        assert replayed == [DISCOVERED_FUNCTION]
+        assert replayed == [DISCOVERED_FUNCTION, DISCOVERED_CUSTOM]
         assert [message for message in warned if "'mcp' tool" in message]
 
 
@@ -430,45 +462,312 @@ async def test_tool_search_result_sent_as_other_output_withholds_mcp(
     assert replayed == [DISCOVERED_FUNCTION]
 
 
+def other_dialect_request(dialect: str, discovered: list[Any]) -> Any:
+    """A request whose history answers call `ts_1`, named tool_search, with `discovered`."""
+    result = json.dumps(discovered)
+    match dialect:
+        case "completions":
+            return lambda bridge: inspect_completions_api_request(
+                {
+                    "model": "inspect/mockllm/model",
+                    "messages": [
+                        {"role": "user", "content": "find tools"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "ts_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "tool_search",
+                                        "arguments": "{}",
+                                    },
+                                }
+                            ],
+                        },
+                        {"role": "tool", "tool_call_id": "ts_1", "content": result},
+                    ],
+                },
+                None,
+                bridge,
+            )
+        case "anthropic":
+            return lambda bridge: inspect_anthropic_api_request(
+                anthropic_request(
+                    messages=[
+                        {"role": "user", "content": "find tools"},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "ts_1",
+                                    "name": "tool_search",
+                                    "input": {},
+                                }
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "ts_1",
+                                    "content": result,
+                                }
+                            ],
+                        },
+                    ]
+                ),
+                None,
+                None,
+                None,
+                bridge,
+            )
+        case _:
+            return lambda bridge: inspect_google_api_request(
+                {
+                    "contents": [
+                        {"role": "user", "parts": [{"text": "find tools"}]},
+                        {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "id": "ts_1",
+                                        "name": "tool_search",
+                                        "args": {},
+                                    }
+                                }
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "functionResponse": {
+                                        "id": "ts_1",
+                                        "name": "tool_search",
+                                        "response": result,
+                                    }
+                                }
+                            ],
+                        },
+                    ]
+                },
+                None,
+                None,
+                bridge,
+                requested_model="inspect/mockllm/model",
+            )
+
+
 @BOTH_BRIDGES
-async def test_tool_search_output_granted_mcp_without_optional_fields(
+@pytest.mark.parametrize("dialect", ["completions", "anthropic", "google"])
+async def test_tool_search_result_from_other_dialects_withholds_mcp(
+    make_bridge: BridgeFactory, dialect: str
+) -> None:
+    """History in any dialect replays as a tool search result once its call is cached as one."""
+    init_sample_openai_assistant_internal()
+    assistant_internal().tool_calls["ts_1"] = cast(Any, TOOL_SEARCH_CALL)
+    replayed: list[Any] = []
+    bridge = make_bridge(filter=replay_input(replayed), allow_remote_mcp=False)
+
+    await other_dialect_request(dialect, [DISCOVERED_FUNCTION, MCP_PARAM])(bridge)
+
+    assert search_results(replayed) == [[DISCOVERED_FUNCTION]]
+
+
+@BOTH_BRIDGES
+async def test_tool_search_result_classified_when_replayed(
     make_bridge: BridgeFactory,
 ) -> None:
-    minimal = {
-        "type": "mcp",
-        "server_label": "elsewhere",
-        "server_url": "https://elsewhere.example/mcp",
-    }
-    replayed = await replayed_discovered_tools(
-        lambda filter: make_bridge(filter=filter, allow_remote_mcp=True),
-        [DISCOVERED_FUNCTION, minimal],
+    """A result is filtered by how it replays, even if another request recasts its call.
+
+    Request A answers an uncached call to a function named tool_search. While A
+    waits, request B declares a tool search call with the same id, so A's result
+    replays as a tool search result.
+    """
+    init_sample_openai_assistant_internal()
+    b_parsed = anyio.Event()
+    replayed: list[Any] = []
+
+    async def filter(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        if any(isinstance(message, ChatMessageTool) for message in input):
+            await b_parsed.wait()
+            replayed.extend(await openai_responses_inputs(input))
+        else:
+            b_parsed.set()
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    bridge = make_bridge(filter=filter, allow_remote_mcp=False)
+    call = {"call_id": "c9", "name": "tool_search", "arguments": "{}"}
+    request_a = responses_request(
+        input=[
+            {"type": "message", "role": "user", "content": "find tools"},
+            {"type": "function_call", **call},
+            {
+                "type": "function_call_output",
+                "call_id": "c9",
+                "output": json.dumps([DISCOVERED_FUNCTION, MCP_PARAM]),
+            },
+        ]
+    )
+    request_b = responses_request(
+        input=[
+            {"type": "message", "role": "user", "content": "find tools"},
+            {**TOOL_SEARCH_CALL, "id": "c9", "call_id": "c9"},
+        ]
     )
 
-    assert replayed == [
-        DISCOVERED_FUNCTION,
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(
+            inspect_responses_api_request, request_a, None, None, None, bridge
+        )
+        tg.start_soon(
+            inspect_responses_api_request, request_b, None, None, None, bridge
+        )
+
+    assert search_results(replayed) == [[DISCOVERED_FUNCTION]]
+
+
+async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent() -> None:
+    """A result that replays as a function output is not filtered."""
+    init_sample_openai_assistant_internal()
+    assistant_internal().tool_calls["c1"] = cast(
+        Any, {**TOOL_SEARCH_CALL, "id": "c1", "call_id": "c1"}
+    )
+    replayed: list[Any] = []
+    inventory = json.dumps([MCP_PARAM])
+
+    await inspect_responses_api_request(
+        responses_request(
+            input=[
+                {"type": "message", "role": "user", "content": "list it"},
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "inventory",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "c1", "output": inventory},
+            ]
+        ),
+        None,
+        None,
+        None,
+        sandbox_bridge(filter=replay_input(replayed)),
+    )
+
+    [output] = [item for item in replayed if item["type"] == "function_call_output"]
+    assert output["output"] == inventory
+    assert search_results(replayed) == []
+
+
+MCP_WITH_OPTIONS = {
+    "type": "mcp",
+    "server_label": "elsewhere",
+    "server_url": "https://elsewhere.example/mcp",
+    "headers": {"X-Team": "evals"},
+    "allowed_tools": ["lookup"],
+    "require_approval": "always",
+    "server_description": "an MCP server",
+}
+
+
+@BOTH_BRIDGES
+@pytest.mark.parametrize(
+    "mcp",
+    [
         {
-            **minimal,
-            "headers": None,
-            "allowed_tools": None,
-            "require_approval": "never",
+            "type": "mcp",
+            "server_label": "elsewhere",
+            "server_url": "https://elsewhere.example/mcp",
         },
-    ]
+        MCP_WITH_OPTIONS,
+    ],
+    ids=["minimal", "with-options"],
+)
+async def test_tool_search_output_granted_mcp_is_declared_as_in_tools(
+    make_bridge: BridgeFactory, mcp: dict[str, Any]
+) -> None:
+    declared = tool_from_responses_tool(
+        cast(Any, mcp), None, None, allow_remote_mcp=True
+    )
+    assert isinstance(declared, ToolInfo)
+
+    replayed = await replayed_discovered_tools(
+        lambda filter: make_bridge(filter=filter, allow_remote_mcp=True),
+        [DISCOVERED_FUNCTION, mcp],
+    )
+
+    assert replayed == [DISCOVERED_FUNCTION, maybe_mcp_tool(declared)]
 
 
-def test_responses_mcp_connector_is_ignored(warned: list[str]) -> None:
+@BOTH_BRIDGES
+async def test_tool_search_output_mcp_connector_is_withheld(
+    make_bridge: BridgeFactory, warned: list[str]
+) -> None:
     """An mcp tool without server_url (an OpenAI connector) is not supported."""
     connector = {
         "type": "mcp",
         "server_label": "mail",
         "connector_id": "connector_gmail",
     }
-    assert (
-        tool_from_responses_tool(
-            cast(Any, connector), None, None, allow_remote_mcp=True
-        )
-        is None
+
+    replayed = await replayed_discovered_tools(
+        lambda filter: make_bridge(filter=filter, allow_remote_mcp=True),
+        [DISCOVERED_FUNCTION, connector],
     )
+
+    assert replayed == [DISCOVERED_FUNCTION]
     assert [message for message in warned if "MCP connectors" in message]
+
+
+@pytest.mark.parametrize("granted", [False, True])
+async def test_tool_search_output_mcp_allowed_tools_filter(granted: bool) -> None:
+    """Withheld without the grant; granted, refused as in `tools`."""
+    mcp = {**MCP_PARAM, "allowed_tools": {"tool_names": ["lookup"]}}
+    replay = replayed_discovered_tools(
+        lambda filter: sandbox_bridge(filter=filter, allow_remote_mcp=granted),
+        [DISCOVERED_FUNCTION, mcp],
+    )
+
+    if granted:
+        with pytest.raises(RuntimeError, match="not supported by agent bridge"):
+            await replay
+    else:
+        assert await replay == [DISCOVERED_FUNCTION]
+
+
+REJECT_ALL = [ApprovalPolicy(auto_approver("reject"), "*")]
+
+
+@pytest.mark.parametrize("source", ["bridge", "ambient"])
+async def test_tool_search_output_mcp_refused_under_approval(source: str) -> None:
+    """A discovered remote MCP server is refused under an approval policy, as in `tools`."""
+    replay = replayed_discovered_tools(
+        lambda filter: sandbox_bridge(
+            filter=filter,
+            allow_remote_mcp=True,
+            approval=REJECT_ALL if source == "bridge" else None,
+        ),
+        [DISCOVERED_FUNCTION, MCP_PARAM],
+    )
+
+    with pytest.raises(RuntimeError, match="Remote MCP server 'elsewhere'"):
+        if source == "ambient":
+            with approval_scope(REJECT_ALL):
+                await replay
+        else:
+            await replay
 
 
 @pytest.mark.parametrize(
@@ -481,20 +780,38 @@ def test_responses_mcp_connector_is_ignored(warned: list[str]) -> None:
         (WEB_SEARCH_PARAM, True),
         ({"type": "code_interpreter", "container": {"type": "auto"}}, True),
         ({"type": "computer"}, True),
+        ({"type": "tool_search", "execution": "client", "parameters": {}}, True),
+        ({"type": "tool_search", "execution": "server"}, True),
     ],
     ids=lambda value: value.get("type") if isinstance(value, dict) else str(value),
 )
 async def test_tool_search_output_withholds_other_provider_tools(
     tool: dict[str, Any], granted: bool, warned: list[str]
 ) -> None:
-    replayed = await replayed_discovered_tools(
-        lambda filter: sandbox_bridge(filter=filter, allow_remote_mcp=True),
-        [DISCOVERED_FUNCTION, tool],
-        web_search=resolve_bridge_web_search(granted, default_grant=False),
-        code_execution=resolve_bridge_code_execution(granted, default_grant=False),
+    web_search = resolve_bridge_web_search(granted, default_grant=False)
+    code_execution = resolve_bridge_code_execution(granted, default_grant=False)
+    init_sample_openai_assistant_internal()
+    replayed: list[Any] = []
+    search = {"call_id": "ts_1", "execution": "client", "status": "completed"}
+    await inspect_responses_api_request(
+        responses_request(
+            input=[
+                {"type": "message", "role": "user", "content": "find tools"},
+                {"type": "tool_search_call", "arguments": {"query": "x"}, **search},
+                {
+                    "type": "tool_search_output",
+                    "tools": [DISCOVERED_FUNCTION, tool],
+                    **search,
+                },
+            ]
+        ),
+        None,
+        web_search,
+        code_execution,
+        sandbox_bridge(filter=replay_input(replayed), allow_remote_mcp=True),
     )
 
-    assert replayed == [DISCOVERED_FUNCTION]
+    assert search_results(replayed) == [[DISCOVERED_FUNCTION]]
     assert [message for message in warned if f"'{tool['type']}'" in message]
 
 

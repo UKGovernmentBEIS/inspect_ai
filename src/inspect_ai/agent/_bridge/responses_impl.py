@@ -61,7 +61,7 @@ from openai.types.responses.response_output_item import (
     McpListTools,
     McpListToolsTool,
 )
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from shortuuid import uuid
 
 from inspect_ai._util.content import (
@@ -140,7 +140,6 @@ from inspect_ai.model._openai_responses import (
     to_inspect_citation,
     tool_call_from_openai_tool_search_call,
     tool_search_output_tools,
-    tool_search_tools_adapter,
     tool_use_to_code_interpreter_param,
     tool_use_to_mcp_call_param,
     tool_use_to_mcp_list_tools_param,
@@ -367,7 +366,6 @@ async def inspect_responses_api_request_impl(
             Mapping[str, ResponseInputItemParam], bridge._responses_output_items
         ),
     )
-    _withhold_from_tool_search_results(messages, web_search, code_execution, bridge)
     await validate_bridge_media(bridge, messages)
     debug_log("INSPECT MESSAGES", messages)
 
@@ -654,97 +652,45 @@ _CLIENT_RUN_TOOL_TYPES = ("function", "custom", "namespace")
 """Tool types the scaffold runs itself, which a tool search result may carry as sent."""
 
 
-def _withhold_from_tool_search_results(
-    messages: list[ChatMessage],
-    web_search: WebSearchProviders | None,
-    code_execution: CodeExecutionProviders | None,
-    bridge: AgentBridge,
-) -> None:
-    """Keep only the tools this bridge grants in the tool search results of `messages`.
+def granted_discovered_tools(
+    discovered: list[Any], allow_remote_mcp: bool
+) -> list[Any]:
+    """The tools of a `tool_search` result that the agent bridge grants.
 
     OpenAI serves the tools a `tool_search_output` lists as if they were in the
-    request's `tools`, including provider-run tools such as `mcp`. A tool
-    message replays as a `tool_search_output` when the call it answers is
-    cached as a ``tool_search_call``, whatever output item the scaffold sent
-    it as, so every such message is filtered here (`_granted_discovered_tools`)
-    and rewritten when an entry is withheld or replaced.
-    """
-    cached_calls = assistant_internal().tool_calls
-    for message in messages:
-        if not isinstance(message, ChatMessageTool):
-            continue
-        # the key the Responses encoder looks the call up by
-        call = cached_calls.get(message.tool_call_id or str(message.function))
-        if call is None or call["type"] != "tool_search_call":
-            continue
-        content = message.content
-        try:
-            discovered = json.loads(
-                content
-                if isinstance(content, str)
-                else "".join(c.text for c in content if isinstance(c, ContentText))
-            )
-        except ValueError:
-            continue
-        if not isinstance(discovered, list):
-            continue
-        granted = _granted_discovered_tools(
-            discovered, web_search, code_execution, bridge
-        )
-        if granted != discovered:
-            message.content = to_json_str_safe(granted)
+    request's `tools`, including provider-run tools such as `mcp`. Every bridge
+    dialect replays tool search results through the same encoder, so
+    `bridge_generate` applies this to each result it reads
+    (`tool_search_tools_policy`), whichever request produced the message.
 
-
-def _granted_discovered_tools(
-    discovered: list[Any],
-    web_search: WebSearchProviders | None,
-    code_execution: CodeExecutionProviders | None,
-    bridge: AgentBridge,
-) -> list[Any]:
-    """The tools of a tool search result that this bridge grants.
-
-    Each provider-run entry goes through `tool_from_responses_tool`, the rules
-    (and warnings) of the `tools` path: an entry that path withholds is
-    dropped, and a granted `mcp` entry is replaced by the declaration that path
-    sends for it. Other provider-run tools are withheld even when granted,
-    since their eval-governed options are applied only to tools declared in
-    `tools`. Entries that are not valid tools stay as sent, so the replay's
-    validation (`tool_search_output_tools`) still rejects the whole list.
+    `discovered` is the validated list. Function, custom and namespace entries
+    are kept. An `mcp` entry goes through `tool_from_responses_tool`, the rule
+    (and warning) of the `tools` path: it is dropped there unless
+    `allow_remote_mcp`, and otherwise replaced by the declaration that path
+    sends for it. Other tools are withheld even when the bridge grants them,
+    since their eval-governed options are applied only to tools in `tools`.
     """
     granted: list[Any] = []
     for entry in discovered:
         tool_type = entry.get("type") if isinstance(entry, dict) else None
-        if tool_type in _CLIENT_RUN_TOOL_TYPES or not _is_tool_param(entry):
+        if tool_type in _CLIENT_RUN_TOOL_TYPES:
             granted.append(entry)
-            continue
-        tool = tool_from_responses_tool(
-            cast(ToolParam, entry),
-            web_search,
-            code_execution,
-            bridge.allow_remote_mcp,
-        )
-        if tool is None:
-            continue
-        mcp = maybe_mcp_tool(tool) if isinstance(tool, ToolInfo) else None
-        if mcp is not None:
-            granted.append(mcp)
+        elif tool_type == "mcp":
+            tool = tool_from_responses_tool(
+                cast(ToolParam, entry), None, None, allow_remote_mcp
+            )
+            mcp = maybe_mcp_tool(tool) if isinstance(tool, ToolInfo) else None
+            if mcp is not None:
+                granted.append(mcp)
         else:
             warn_once(
                 logger,
-                f"The bridged agent returned a '{tool_type}' tool in a "
-                "tool_search_output item. The agent bridge serves this tool type "
-                "only when it is declared in the request's tools, so it has been "
+                f"The bridged agent returned a '{tool_type}' tool from tool search. "
+                "The agent bridge serves only function, custom, namespace and "
+                "granted mcp tools from a tool search result, so it has been "
                 "withheld from the model.",
             )
     return granted
-
-
-def _is_tool_param(entry: Any) -> bool:
-    try:
-        tool_search_tools_adapter.validate_python([entry])
-        return True
-    except ValidationError:
-        return False
 
 
 def _harvest_tool_namespaces(

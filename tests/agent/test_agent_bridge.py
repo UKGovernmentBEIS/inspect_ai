@@ -1125,7 +1125,13 @@ def test_bridged_tool_search_openai_withholds_ungranted_mcp():
     )[0]
     assert log.status == "success"
     assert log.samples
-    assert "elsewhere.example" not in log.samples[0].model_dump_json()
+    requests = [
+        json.dumps(event.call.request)
+        for event in log.samples[0].events
+        if isinstance(event, ModelEvent) and event.call is not None
+    ]
+    assert requests
+    assert not any("elsewhere.example" in request for request in requests)
 
 
 @skip_if_no_openai

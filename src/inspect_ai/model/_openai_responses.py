@@ -1,9 +1,19 @@
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import reduce
 from logging import getLogger
-from typing import Any, Iterable, Protocol, Sequence, TypeGuard, cast
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Iterator,
+    Protocol,
+    Sequence,
+    TypeGuard,
+    cast,
+)
 
 from openai.types.responses import (
     CompactedResponse,
@@ -459,6 +469,27 @@ async def _openai_input_item_from_chat_message(
         raise ValueError(f"Unexpected message role '{message.role}'")
 
 
+_tool_search_tools_policy: ContextVar[Callable[[list[Any]], list[Any]] | None] = (
+    ContextVar("tool_search_tools_policy", default=None)
+)
+
+
+@contextmanager
+def tool_search_tools_policy(
+    policy: Callable[[list[Any]], list[Any]],
+) -> Iterator[None]:
+    """Apply `policy` to the tools of every `tool_search` result read in this context.
+
+    The agent bridge uses it to keep only the discovered tools it grants
+    (`tool_search_output_tools` calls it on the validated list).
+    """
+    token = _tool_search_tools_policy.set(policy)
+    try:
+        yield
+    finally:
+        _tool_search_tools_policy.reset(token)
+
+
 def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
     """The discovered tools a `tool_search` result message carries, as sent on the wire.
 
@@ -470,6 +501,7 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
     replayed to the model carries. Anything else that reasons about what the
     model was told by a tool-search result (the agent bridge's grant resolution)
     must go through this same function so it cannot disagree with the wire.
+    A policy set with `tool_search_tools_policy` is then applied to the list.
     """
     content = message.content
     tools_json = (
@@ -489,7 +521,8 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
         tools: list[Any] = tool_search_tools_adapter.dump_python(validated, mode="json")
     except (ValidationError, ValueError):
         tools = []
-    return tools
+    policy = _tool_search_tools_policy.get()
+    return policy(tools) if policy is not None and tools else tools
 
 
 def _tool_search_output_param_from_tool_message(
@@ -503,10 +536,18 @@ def _tool_search_output_param_from_tool_message(
     if execution == "client" and call_id is None:
         call_id = message.tool_call_id or str(message.function)
 
+    from inspect_ai.model._model import check_remote_mcp_server_approval
+
+    tools = tool_search_output_tools(message)
+    # OpenAI runs a remote MCP server listed here as if declared in `tools`
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "mcp":
+            check_remote_mcp_server_approval(str(tool.get("server_label")))
+
     return ResponseToolSearchOutputItemParamParam(
         type="tool_search_output",
         call_id=call_id,
-        tools=tool_search_output_tools(message),
+        tools=tools,
         execution=execution,
         status="completed",
     )

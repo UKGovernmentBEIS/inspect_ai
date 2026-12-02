@@ -5,6 +5,7 @@ from collections import Counter, deque
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import partial
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
@@ -104,6 +105,7 @@ from inspect_ai.model._model import (
     use_model_event_sink,
 )
 from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._openai_responses import tool_search_tools_policy
 from inspect_ai.model._providers._google_reasoning import (
     gemini_anchor_fits,
     gemini_anchor_function,
@@ -1407,10 +1409,18 @@ async def bridge_generate(
     if routing is not None and routing.redirected:
         _warn_redirect(routing, bridge.model)
 
+    from inspect_ai.agent._bridge.responses_impl import granted_discovered_tools
+
     generations = _Generations()
     with (
         bridged_request_scope(requested_model),
         bridge_request(),
+        # every dialect's history can reach the Responses encoder's replay of a
+        # tool search result, which declares its tools to the model (bound to
+        # the grant, not the bridge, so a retained context keeps no bridge alive)
+        tool_search_tools_policy(
+            partial(granted_discovered_tools, allow_remote_mcp=bridge.allow_remote_mcp)
+        ),
         # for what produced the response (the sentinel's tool steps), and the
         # calls the request's generations made (`_hold_replay_state`)
         observe_generations(generations.record),
