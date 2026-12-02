@@ -51,6 +51,7 @@ from inspect_ai import (
     score,
     task,
 )
+from inspect_ai._cli.log import log_command
 from inspect_ai._cli.validate import validate_command
 from inspect_ai._control.cancel import cancel_task
 from inspect_ai._control.eval_state import get_eval_states
@@ -149,7 +150,7 @@ from inspect_ai.model._stream import (
 )
 from inspect_ai.scorer import Score, Scorer, Target, includes, mean, scorer
 from inspect_ai.scorer._scorer import unique_scorer_name
-from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.solver import Generate, Solver, TaskState, empty_attempt, solver
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
 
 # ---------------------------------------------------------------- fixtures
@@ -1396,31 +1397,38 @@ def crash_task():
 """A task file whose process exits in its last sample, s1, while a `crash` file is next to it, and whose s1 raises while a `fail` file is."""
 
 
-@pytest.mark.parametrize("case", ["retry", "retry_fails", "error", "recover"])
+@pytest.mark.parametrize(
+    "case",
+    ["retry", "retry_fails", "error", "recover", "eval_set", "eval_set_no_cleanup"],
+)
 def test_eval_retry_of_crashed_log(
     evalhost_env: MotoStore,
     tmp_path: Path,
     validate_cli: ValidateCli,
-    case: Literal["retry", "retry_fails", "error", "recover"],
+    case: Literal[
+        "retry", "retry_fails", "error", "recover", "eval_set", "eval_set_no_cleanup"
+    ],
 ) -> None:
-    """Recovery of a crashed log, by eval_retry or `inspect log recover`.
+    """Recovery of a crashed log, by eval_retry, eval_set or `inspect log recover`.
 
     Recovery writes `<name>-recovered.eval` from the sample buffer, with the
     crashed eval's id, outside the store's closing path. A retry that succeeds
-    removes it and validates clean. A recovered file that stays (the retry
-    fails, incomplete_action="error", or recover alone) is finished, but the
+    removes it (eval_set only with retry_cleanup) and validates clean. A
+    recovered file that stays (the retry fails, incomplete_action="error",
+    eval_set with retry_cleanup=False, or recover alone) is finished, but the
     crashed eval wrote no eval closing record and no closing record for s1.
     """
     task_file = tmp_path / "crash_task.py"
     task_file.write_text(CRASH_TASK)
     (tmp_path / "crash").touch()
     log_dir = tmp_path / "logs"
+    run_eval = "eval_set" if case.startswith("eval_set") else "eval"
     exited = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys; from inspect_ai import eval; "
-            "eval(sys.argv[1], model='mockllm/model', log_dir=sys.argv[2], "
+            f"import sys; from inspect_ai import {run_eval}; "
+            f"{run_eval}(sys.argv[1], model='mockllm/model', log_dir=sys.argv[2], "
             "display='none', max_samples=1, tamper_evident_store=sys.argv[3])",
             str(task_file),
             str(log_dir),
@@ -1441,6 +1449,16 @@ def test_eval_retry_of_crashed_log(
 
     if case == "recover":
         recover_eval_log(str(crashed))
+    elif run_eval == "eval_set":
+        succeeded, _ = eval_set(
+            str(task_file),
+            model="mockllm/model",
+            log_dir=str(log_dir),
+            display="none",
+            tamper_evident_store=evalhost_env.url,
+            retry_cleanup=case == "eval_set",
+        )
+        assert succeeded
     else:
         retried = eval_retry(
             str(crashed),
@@ -1457,6 +1475,8 @@ def test_eval_retry_of_crashed_log(
         "retry_fails": "error",
         "error": "success",
         "recover": "error",
+        "eval_set": None,
+        "eval_set_no_cleanup": "error",
     }[case]
     assert [
         read_eval_log(f, header_only=True).status
@@ -2506,6 +2526,61 @@ def test_edit_score_after_rescore(
         "Scores ['match'] differ from the sample closing record's (after rescores"
         in (result.output)
     )
+
+
+@pytest.mark.parametrize("command", ["exclude", "zero"])
+def test_log_disposition_fails_validation(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    command: str,
+) -> None:
+    """`inspect log exclude` and `inspect log zero` on a stored log: an honest change.
+
+    Each rewrites sample a's scores, adds a score edit event, and recomputes
+    the eval's results in place, and writes nothing to the store.
+    """
+    dataset = [Sample(id=id, input="hi", target="Default") for id in ("a", "b")]
+    log_dir = tmp_path / "logs"
+    log = eval(
+        Task(dataset=dataset, scorer=includes()),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert log.status == "success", log.error
+    empty_options = (
+        []
+        if command == "exclude"
+        else [
+            "--from",
+            eval(
+                Task(dataset=dataset, scorer=includes()),
+                solver=empty_attempt(),
+                model="mockllm/model",
+                log_dir=str(tmp_path / "empty"),
+                display="none",
+            )[0].location,
+        ]
+    )
+
+    edited = CliRunner().invoke(
+        log_command,
+        [command, log.location, *empty_options, "--sample", "a", "--reason", "test"],
+    )
+    assert edited.exit_code == 0, edited.output
+
+    result = validate_cli(evalhost_env, log_dir)
+    assert_fails_with(result, "score_mismatch", "event_mismatch", "eval_mismatch")
+    eval_id = log.eval.eval_id
+    assert sorted(
+        (kind, rest.partition(":")[0]) for kind, rest in result.findings()
+    ) == [
+        ("eval_mismatch", eval_id),
+        ("event_mismatch", f"{eval_id}/a.1/1"),
+        ("score_mismatch", f"{eval_id}/a.1/1"),
+    ], result.output
 
 
 def rescore_marker(sample: EvalSample) -> InfoEvent:
