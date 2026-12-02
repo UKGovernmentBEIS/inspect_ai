@@ -2678,23 +2678,4 @@ None.
   that such work reaches and swallows after the scope has returned is not
   recovered ("Background work that outlives its owner").
 - **Calls that report no usage under a cost limit**, a separate design
-  (decision: Ransom, 2026-11-17). It carries over these decisions
-  unchanged: a response whose usage is missing or totals zero (cache fields
-  included) fails its call with a non-retryable `UnmeteredCallError`, with
-  no mark; when one call sums several requests (Google's continuations and
-  malformed-function-call retries, Anthropic's continuations, the LiteLLM
-  proxy's malformed-function-call retries), each successful request is
-  checked before it is summed; only labelled HTTP rejections are exempt,
-  classified where the error originates (a status response before any
-  output, not a failure delivered mid-stream), so ReAct's overflow recovery
-  keeps working; and Google's converted-error output carries the usage of
-  every continuation leg that completed. Cases it must settle: Azure AI
-  streams that cannot request usage; OpenAI and Anthropic safety blocks,
-  streamed or terminal (Anthropic streams automatically for thinking or a
-  large `max_tokens`), which cyber evals meet often; Groq's mid-stream
-  context overflow; converted errors that attach earlier legs' usage
-  (Anthropic's `chain.report()`, Google's handled-error branch); the
-  LiteLLM proxy's final-output boundary and its second converter entry,
-  `handle_stream_error()`, which converts both an HTTP 403 xAI refusal and
-  a stream-body error; and Grok streams, whose usage-less tail chunk
-  overwrites a reported total with zeros.
+  (decision: Ransom, 2026-11-17): [cost-limit-unreported-usage.md](cost-limit-unreported-usage.md).

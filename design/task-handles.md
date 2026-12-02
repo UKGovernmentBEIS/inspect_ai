@@ -218,8 +218,9 @@ delivered when the attempt starts; later ones go to the running attempt
 at once (`HandleChannel`, `task_run` in
 `src/inspect_ai/_eval/task/run.py`). Sent samples are admitted, set up and
 scheduled as any `SampleSource` addition is, so each starts as soon as
-`max_samples` allows. A sent sample's failed sandbox setup fails the fed
-task (`test_sent_sample_setup_failure_ends_the_fed_task`). Once its handle
+`max_samples` allows. A sent sample's failed sandbox setup fails that
+sample, which settles its send with `error` set, and the fed task carries on
+(`test_sent_sample_setup_failure_fails_only_that_sample`). Once its handle
 is closed, the task ends when nothing sent is still in flight.
 
 **Results.** A sent sample's logged run settles its send; a sample
@@ -484,8 +485,6 @@ starts. The user docs ("Waiting on a handle") state the headroom.
     ended.
   - A fed task's token and cost usage is not counted against its
     creator's limits.
-  - A sent sample whose sandbox setup fails ends the whole fed task and
-    cancels its running samples.
   - A fed log is only for the run that wrote it: it cannot be retried, so
     a creator that is retried adds and feeds a fresh rollout task.
   - An operator requeue of a sent sample whose result was already returned
@@ -683,10 +682,6 @@ starts. The user docs ("Waiting on a handle") state the headroom.
 - Making the logs of ordinary added tasks pass the eval set's log-directory
   check without `log_dir_allow_dirty=True`. They need a mark of their own
   first, such as a record of the task that added them.
-- A sent sample's failed sandbox setup failing only that sample (returned
-  to its sender with its `error` set) rather than ending the fed task. It
-  belongs in the shared `SampleSource` feeder, for every task whose source
-  adds samples.
 - Detecting waits that cannot finish because sandbox, `max_samples` or
   connection permits are held by their own waiters.
 - Waiting in-run on an ordinary added task through `result()`. It needs a
