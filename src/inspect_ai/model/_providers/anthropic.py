@@ -1031,6 +1031,7 @@ class AnthropicAPI(ModelAPI):
                     betas.append("web-fetch-2025-09-10")
                 # replayed advisor blocks need the beta
                 if _input_has_advisor(input):
+                    _check_no_pending_advisor_call(input)
                     betas.append(ADVISOR_BETA)
 
                 # extra_body
@@ -5546,6 +5547,35 @@ def _advisor_from_content(content: Content) -> dict[str, Any] | None:
             if isinstance(block, dict):
                 return block
     return None
+
+
+def _check_no_pending_advisor_call(input: list[ChatMessage]) -> None:
+    """Refuse history holding an advisor call with no result.
+
+    The API resumes a pending advisor call only with the advisor tool
+    declared, and Inspect doesn't send that declaration.
+    """
+    blocks = [
+        block
+        for m in input
+        if isinstance(m, ChatMessageAssistant) and not isinstance(m.content, str)
+        for c in m.content
+        if (block := _advisor_from_content(c)) is not None
+    ]
+    answered = {
+        b.get("tool_use_id") for b in blocks if b["type"] == "advisor_tool_result"
+    }
+    pending = [
+        b["id"]
+        for b in blocks
+        if b["type"] == "server_tool_use" and b["id"] not in answered
+    ]
+    if pending:
+        raise PrerequisiteError(
+            f"The input holds an advisor call with no result ({', '.join(pending)}). "
+            "Inspect doesn't send the advisor tool, so the call can't be resumed: "
+            "remove the incomplete assistant turn."
+        )
 
 
 def _input_has_advisor(input: list[ChatMessage]) -> bool:

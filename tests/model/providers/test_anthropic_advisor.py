@@ -407,3 +407,45 @@ async def test_advisor_raw_reply_dict_kept_as_given() -> None:
     output = await model_output_from_anthropic(_reply(_turn(result)))
     param = await message_param(output.message)
     assert cast(list[Any], param["content"])[2] == result
+
+
+def _advisor_model(upstream: _Upstream) -> Any:
+    return get_model(
+        f"anthropic/{EXECUTOR}",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(upstream.respond)
+        ),
+        memoize=False,
+    )
+
+
+async def test_pending_advisor_call_refused_before_dispatch() -> None:
+    """An advisor call with no result can't be resumed without the tool."""
+    upstream = _Upstream([{"type": "text", "text": "ok"}])
+    init_sample_anthropic_assistant_internal()
+    history = await messages_from_anthropic(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": cast(Any, [ADVISOR_USE])},
+        ]
+    )
+    with pytest.raises(PrerequisiteError, match="srvtoolu_01"):
+        await _advisor_model(upstream).generate(history)
+    assert upstream.requests == []
+
+
+async def test_advisor_call_answered_in_a_later_message_is_sent() -> None:
+    """A call whose result arrives in the next assistant message is complete."""
+    upstream = _Upstream([{"type": "text", "text": "ok"}])
+    init_sample_anthropic_assistant_internal()
+    history = await messages_from_anthropic(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": cast(Any, [ADVISOR_USE])},
+            {"role": "assistant", "content": cast(Any, [REDACTED_RESULT])},
+            {"role": "user", "content": "go on"},
+        ]
+    )
+    await _advisor_model(upstream).generate(history)
+    assert len(upstream.requests) == 1
