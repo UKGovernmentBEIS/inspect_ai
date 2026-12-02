@@ -17,6 +17,7 @@ from typing import (
     Mapping,
     NamedTuple,
     Protocol,
+    Sequence,
     TypeAlias,
 )
 
@@ -52,10 +53,13 @@ from inspect_ai._sentinel._config import SentinelProxy, SentinelRoot
 from inspect_ai._sentinel._context import SentinelFailure
 from inspect_ai._sentinel._scope import sentinel_scope, sentinel_solving
 from inspect_ai._sentinel._sidecar._call import end_sidecar_sample
+from inspect_ai._sentinel._sidecar._endpoint import Sidecar
 from inspect_ai._sentinel._sidecar._state import (
     copy_sidecar_monitor_state,
     save_sidecar_monitor_state,
+    sidecar_sample_stats,
 )
+from inspect_ai._sentinel._sidecar._stats import with_sidecar_stats
 from inspect_ai._sentinel._sidecar._task import TaskFacts, init_task_sidecars
 from inspect_ai._sentinel._stats import (
     init_unlogged_sentinel_stats,
@@ -149,7 +153,7 @@ from inspect_ai.log._samples import (
     SampleCancelAction,
     active_sample,
 )
-from inspect_ai.log._sentinel_stats import eval_sentinel_stats
+from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
 from inspect_ai.log._tamper_evident import (
     TamperEvidentStoreError,
     init_sample_record_writer,
@@ -860,7 +864,11 @@ class TaskRunOptions:
     startup_sandboxes: Callable[[Iterable[Sample]], Awaitable[None]] | None = field(
         default=None
     )
-    """Run-level incremental sandbox startup for samples a SampleSource adds."""
+    """Run-level incremental sandbox startup for the seed samples."""
+    startup_added_sandboxes: (
+        Callable[[Sequence[Sample]], Awaitable[list[Exception | None]]] | None
+    ) = field(default=None)
+    """Run-level sandbox startup for samples a SampleSource adds; returns each sample's setup error."""
     apply_sandbox_bindings: Callable[[SandboxEnvironmentSpec], None] | None = field(
         default=None
     )
@@ -1366,6 +1374,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     store_len = len(sample_store)
     injected_samples: list[Sample | None] = []
     injected_uncompleted_epochs: dict[SampleIndex, set[int]] = {}
+    # the sandbox setup error of an injected sample, raised as its error
+    sandbox_setup_errors: dict[SampleIndex, Exception] = {}
 
     def get_sample(sample_index: int) -> Sample:
         if sample_index < store_len:
@@ -1394,6 +1404,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 del epoch_sample_indexes[run_key]
             injected_samples[sample_index - store_len] = None
             del injected_uncompleted_epochs[sample_index]
+            sandbox_setup_errors.pop(sample_index, None)
 
     # register the sample enqueuer that buffers additions to a
     # SampleSource-driven task (callback-returned samples / enqueue_sample);
@@ -1960,6 +1971,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         max_sandboxes=config.max_sandboxes,
                         sandbox_cleanup=sandbox_cleanup,
                         apply_sandbox_bindings=options.apply_sandbox_bindings,
+                        sandbox_setup_error=sandbox_setup_errors.get(sample_index),
                         task_dir=task_run_dir(task, options.eval_wd),
                         plan=plan,
                         scorers=scorers,
@@ -2107,6 +2119,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
 
                     class AddedSamples(NamedTuple):
                         samples: list[Sample]
+                        indexes: list[int]
                         runs: list[SampleIndexEpoch]
                         run_ids: list[SampleIdEpoch]
                         all_epoch_ids: list[int | str]
@@ -2193,7 +2206,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         than after either.
                         """
                         nonlocal total_samples
-                        added = AddedSamples([], [], [], [], [])
+                        added = AddedSamples([], [], [], [], [], [])
                         over_limit = 0
                         for source_sample, epoch in samples:
                             sample, planned_epochs = reserve_runs(source_sample, epoch)
@@ -2207,6 +2220,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                             index = store_len + len(injected_samples) - 1
                             injected_uncompleted_epochs[index] = set(planned_epochs)
                             added.samples.append(sample)
+                            added.indexes.append(index)
                             added.runs.extend((index, e) for e in planned_epochs)
                             added.run_ids.extend((sample.id, e) for e in planned_epochs)
                             total_samples += len(planned_epochs)
@@ -2235,9 +2249,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         as the seed (``task_init`` for configs not seen
                         before: image build/pull, validation, cleanup
                         registration) before they spawn; already-started
-                        configs are a cheap no-op. A startup failure
-                        propagates and fails the task, matching a seed
-                        config failing startup.
+                        configs are a cheap no-op. A startup failure becomes
+                        the error of each sample that needs that setup, so
+                        the task and its other samples carry on.
                         """
                         added = add_samples(samples)
                         if (
@@ -2272,8 +2286,18 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                             td.sample_complete(
                                 complete=len(progress_results), total=total_samples
                             )
-                        if added.samples and options.startup_sandboxes is not None:
-                            await options.startup_sandboxes(added.samples)
+                        if (
+                            added.samples
+                            and options.startup_added_sandboxes is not None
+                        ):
+                            setup_errors = await options.startup_added_sandboxes(
+                                added.samples
+                            )
+                            for index, setup_error in zip(
+                                added.indexes, setup_errors, strict=True
+                            ):
+                                if setup_error is not None:
+                                    sandbox_setup_errors[index] = setup_error
                         scheduler.add(added.runs)
                         return bool(added.runs)
 
@@ -2470,21 +2494,31 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 # collect eval data
                 collect_eval_data(stats)
 
-                # compute partial results from samples that completed
+                # compute partial results from samples that completed. Their
+                # later epochs may not have run, and a metric can reject that
+                # partial reduction, so a failure leaves the results out
+                # rather than leaving the log unwritten
                 if len(progress_results) > 0:
-                    results, reductions = eval_results(
-                        samples=total_samples,
-                        scores=list(progress_results.values()),
-                        reducers=task.epochs_reducer,
-                        scorers=scorers,
-                        metrics=task.metrics,
-                        scorer_names=scorer_names,
-                        # see eval_results() for why this isn't len(scores)
-                        completed_samples=(
-                            logger.samples_completed if log_samples else None
-                        ),
-                        headline_metric=task.headline_metric,
-                    )
+                    try:
+                        results, reductions = eval_results(
+                            samples=total_samples,
+                            scores=list(progress_results.values()),
+                            reducers=task.epochs_reducer,
+                            scorers=scorers,
+                            metrics=task.metrics,
+                            scorer_names=scorer_names,
+                            # see eval_results() for why this isn't len(scores)
+                            completed_samples=(
+                                logger.samples_completed if log_samples else None
+                            ),
+                            headline_metric=task.headline_metric,
+                        )
+                    except Exception as ex:
+                        py_logger.warning(
+                            "Unable to compute metrics for the cancelled task "
+                            f"(results left out of the log): {exception_message(ex)}"
+                        )
+                        results, reductions = None, None
 
                 if task_cancel and task_cancel.cancel_type in ("abort", "retry"):
                     # User-initiated cancel (abort/retry) — log as error so
@@ -2611,12 +2645,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 sample_store.close()
 
             # an exception escaping the handlers above (a debug_errors
-            # re-raise, a failed log write, a failure computing partial
-            # results, a hook raising cancellation) leaves started hooks
-            # without their end: give them the written log, or else an
-            # errored one. For an exception _run_task converts, that errored
-            # log is the result it returns; a cancellation before the write
-            # completes can leave eval() with no log for this task
+            # re-raise, a failed log write, a hook raising cancellation)
+            # leaves started hooks without their end: give them the written
+            # log, or else an errored one. For an exception _run_task
+            # converts, that errored log is the result it returns; a
+            # cancellation before the write completes can leave eval() with
+            # no log for this task
             if task_end_pending and (escaping := sys.exc_info()[1]) is not None:
                 await emit_task_end(
                     logger,
@@ -2687,20 +2721,30 @@ def update_metrics_display_fn(
         nonlocal next_compute_time
         time_start = time.perf_counter()
         if time_start >= next_compute_time:
-            # compute metrics
-            results, reductions = eval_results(
-                samples=sample_count,
-                scores=sample_scores,
-                reducers=reducers,
-                scorers=scorers,
-                metrics=metrics,
-                scorer_names=scorer_names,
-                headline_metric=headline_metric,
-            )
+            # samples may not have run all their epochs yet, and a metric can
+            # reject a partial reduction that the final results will accept
+            # (the final results still raise on a real error), so a failure
+            # here keeps the last metrics shown rather than ending the eval
+            results: EvalResults | None
+            try:
+                results, _ = eval_results(
+                    samples=sample_count,
+                    scores=sample_scores,
+                    reducers=reducers,
+                    scorers=scorers,
+                    metrics=metrics,
+                    scorer_names=scorer_names,
+                    headline_metric=headline_metric,
+                )
+            except Exception as ex:
+                py_logger.debug(
+                    f"Unable to compute progress metrics: {exception_message(ex)}"
+                )
+                results = None
 
             # Name, reducer, value
             task_metrics: list[TaskDisplayMetric] = []
-            if len(results.scores) > 0:
+            if results is not None and len(results.scores) > 0:
                 # the progress line renders metrics[0], so lead with the
                 # headline. Marked here, while the originating EvalScore is
                 # still in hand and its full identity is available.
@@ -2793,6 +2837,7 @@ async def task_run_sample(
     max_sandboxes: int | None,
     sandbox_cleanup: bool,
     apply_sandbox_bindings: Callable[[SandboxEnvironmentSpec], None] | None,
+    sandbox_setup_error: Exception | None,
     task_dir: str,
     plan: Plan,
     scorers: list[Scorer] | None,
@@ -2850,6 +2895,7 @@ async def task_run_sample(
             max_sandboxes=max_sandboxes,
             sandbox_cleanup=sandbox_cleanup,
             apply_sandbox_bindings=apply_sandbox_bindings,
+            sandbox_setup_error=sandbox_setup_error,
             task_dir=task_dir,
             plan=plan,
             scorers=scorers,
@@ -2903,6 +2949,7 @@ async def _task_run_sample_attempt(
     max_sandboxes: int | None,
     sandbox_cleanup: bool,
     apply_sandbox_bindings: Callable[[SandboxEnvironmentSpec], None] | None,
+    sandbox_setup_error: Exception | None,
     task_dir: str,
     plan: Plan,
     scorers: list[Scorer] | None,
@@ -3324,6 +3371,12 @@ async def _task_run_sample_attempt(
                         state.uuid,
                         sample_summary,
                     )
+
+                if sandbox_setup_error is not None:
+                    raise RuntimeError(
+                        "Sandbox setup failed: "
+                        f"{exception_message(sandbox_setup_error)}"
+                    ) from sandbox_setup_error
 
                 async with sandboxenv_cm:
                     try:
@@ -3833,6 +3886,9 @@ async def _task_run_sample_attempt(
                         await save_sidecar_monitor_state(
                             state, cancelled=isinstance(outcome, _AttemptCancelled)
                         )
+                    sidecar_stats = sidecar_sample_stats(
+                        state.uuid, cancelled=isinstance(outcome, _AttemptCancelled)
+                    )
 
                     # ensure there are no base64 images in sample or messages
                     if not log_images:
@@ -3870,6 +3926,7 @@ async def _task_run_sample_attempt(
                             time_limit=effective_time_limit,
                             started_at=sample_start_datetime() or sample_admitted_at,
                             include_events=include_events,
+                            sidecar_stats=sidecar_stats,
                         )
 
                     with anyio.CancelScope(
@@ -4080,6 +4137,7 @@ def create_eval_sample(
     time_limit: int | None,
     started_at: datetime | None = None,
     include_events: bool = True,
+    sidecar_stats: list[tuple[Sidecar, SentinelStats]] | None = None,
 ) -> EvalSample:
     # sample must have id to be logged
     id = sample.id
@@ -4126,7 +4184,7 @@ def create_eval_sample(
         attachments=attachments,
         model_usage=sample_model_usage(),
         role_usage=sample_role_usage(),
-        sentinel_stats=sample_sentinel_stats(),
+        sentinel_stats=with_sidecar_stats(sample_sentinel_stats(), sidecar_stats or []),
         model_fallbacks=sample_model_fallbacks() or None,
         turn_count=turn_count(),
         token_limit=state.token_limit,

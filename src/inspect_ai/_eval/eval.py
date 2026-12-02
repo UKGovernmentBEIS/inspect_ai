@@ -110,6 +110,7 @@ from inspect_ai.util._display import (
     DisplayType,
     display_type,
     display_type_initialized,
+    init_call_display_type,
     init_display_type,
 )
 from inspect_ai.util._limit import TokenLimit, token_limit_fields
@@ -821,6 +822,9 @@ async def _eval_async_inner(
     global _eval_async_running
     if _eval_async_running:
         raise RuntimeError("Multiple concurrent calls to eval_async are not allowed.")
+
+    # before the running flag, which keeps the display type from changing
+    _init_full_display_without_task_app()
 
     _eval_async_running = True
 
@@ -2204,6 +2208,40 @@ def eval_resolve_tasks(
     return resolved_tasks, approval, review
 
 
+def _init_full_display_without_task_app() -> None:
+    """Use "rich" in place of "full" when no textual task app is running.
+
+    The full (textual) display needs the task app that eval() runs. An
+    eval_async() or eval_retry_async() called outside eval() has none, so it
+    uses "rich". If that change is refused because other Rich output uses a
+    textual display, raises PrerequisiteError rather than run without the app.
+    """
+    from inspect_ai._display.core.active import active_display, display
+    from inspect_ai._display.textual.display import TextualDisplay
+
+    if not display_type_initialized() or display_type() != "full":
+        return
+
+    # "full" uses the textual display only on a terminal; its app stays on
+    # the display after eval() returns, so check that it is running
+    active = display()
+    if not isinstance(active, TextualDisplay):
+        return
+    app = getattr(active, "app", None)
+    if app is not None and app.is_running:
+        return
+
+    if init_display_type("rich") == "full" and isinstance(
+        active_display(), TextualDisplay
+    ):
+        raise PrerequisiteError(
+            "eval_async() can't use the 'full' display outside eval(), and "
+            "can't change to the 'rich' display while other Rich output is "
+            "open. Set INSPECT_DISPLAY to 'rich' or 'plain', or call "
+            "eval_async() after that output closes."
+        )
+
+
 def init_eval_display(
     display: DisplayType | None,
     trace: bool | None,
@@ -2223,9 +2261,12 @@ def init_eval_display(
     # apply default and init
     if not run_samples:
         display = "none"
-    else:
-        display = display or display_type()
-    init_display_type(display)
+    if display is None:
+        # the project .env can set INSPECT_DISPLAY
+        from inspect_ai._util.dotenv import init_dotenv
+
+        init_dotenv()
+    init_call_display_type(display)
 
     # adapt task/samples as required if we are in conversation mode
     if display_type() == "conversation":

@@ -63,6 +63,7 @@ import inspect_ai.agent._bridge.types as bridge_types
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._config import resolve_sentinel_root, resolve_sentinel_spec
 from inspect_ai._sentinel._context import init_sentinel
+from inspect_ai._sentinel._provenance import host_ran
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.content import (
@@ -6236,6 +6237,10 @@ async def test_every_ending_records_one_event_matching_the_reply(
     [event] = recorded.tool_events
     assert recorded.completions(event) == 1
     assert event.pending is None
+    if not tool.await_count:
+        # a sentinel's record of a call whose tool was never entered doesn't
+        # claim the host ran it (`observed`)
+        assert not host_ran(event)
     assert len(returned) == (rpc == "result")
     assert len(raised) == (rpc == "error")
     assert (event.error.type if event.error else None) == error_type

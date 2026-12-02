@@ -470,6 +470,7 @@ class _FakeTensor:
 class _FakeTokenizer:
     chat_template = None
     eos_token = "<eos>"
+    pad_token_id: int | None = 2
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -487,6 +488,9 @@ class _FakeTokenizer:
 
 
 class _FakeGenerationConfig:
+    def __init__(self, pad_token_id: int = 0) -> None:
+        self.pad_token_id = pad_token_id
+
     def to_json_string(self, use_diff: bool = True) -> str:
         return '{"transformers_version": "0.0.0"}'
 
@@ -530,6 +534,7 @@ class _FakeBosTokenizer:
     chat_template = "fake-gemma-template"
     eos_token = "<eos>"
     bos_token_id = 2
+    pad_token_id = 1
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -732,6 +737,29 @@ async def test_hf_batches_same_model_and_config_together(
 
     assert [result.completion for result in results] == ["a:[101]"] * 3
     assert [sorted(prompts) for prompts, _ in model.calls] == [[1, 2, 3]]
+
+
+@pytest.mark.parametrize(
+    ("model_pad_id", "tokenizer_pad_id"),
+    [(0, 2), (2, 0)],
+)
+async def test_hf_batch_generation_uses_tokenizer_padding(
+    monkeypatch: pytest.MonkeyPatch,
+    model_pad_id: int,
+    tokenizer_pad_id: int,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _FakeModel(101)
+        model.generation_config = _FakeGenerationConfig(pad_token_id=model_pad_id)
+        api = _fake_hf_api(provider, "a", model)
+        api.tokenizer.pad_token_id = tokenizer_pad_id
+        await _generate_drained_together(
+            provider, [(api, GenerateConfig(), prompt) for prompt in ("1", "2")]
+        )
+
+    [(prompts, kwargs)] = model.calls
+    assert sorted(prompts) == [1, 2]
+    assert kwargs["pad_token_id"] == tokenizer_pad_id
 
 
 async def test_hf_batches_respect_batch_size(monkeypatch: pytest.MonkeyPatch) -> None:

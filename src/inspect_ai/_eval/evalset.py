@@ -123,9 +123,8 @@ from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import DisplayType, SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._display import (
-    display_type_initialized,
     display_type_plain,
-    init_display_type,
+    init_call_display_type,
 )
 from inspect_ai.util._limit import (
     TokenLimit,
@@ -881,9 +880,11 @@ def eval_set(
                 },
             )
 
-    # initialise display (otherwise eval_init will set it to full)
-    if not display_type_initialized():
-        display = init_display_type(display)
+    # initialise display: the given one, else the configured default (not the
+    # display an earlier call chose). An explicit conversation display is
+    # refused before it is applied.
+    if display != "conversation":
+        display = init_call_display_type(display)
     if display == "conversation":
         raise RuntimeError("eval_set cannot be used with conversation display.")
 
@@ -1302,6 +1303,9 @@ def eval_set(
             _register_reused_logs(success_logs)
 
             if not tasks_to_run:
+                # no eval() builds the display, so build it here to apply its
+                # console settings (e.g. quiet for "none") to the summary
+                display_manager()
                 return [log.header for log in success_logs]
 
         # run the tasks

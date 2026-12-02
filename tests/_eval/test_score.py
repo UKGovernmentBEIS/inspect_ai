@@ -1336,3 +1336,146 @@ def test_score_command_help_says_trusted_logs_only() -> None:
     help_text = " ".join(result.output.split())
     assert "Only run it on logs you trust." in help_text
     assert "the log's metrics are rebuilt without importing its task file" in help_text
+
+
+@pytest.mark.parametrize(
+    "factory_annotation",
+    [" -> Scorer", ""],
+    ids=["annotated_factory", "unannotated_factory"],
+)
+@pytest.mark.parametrize(
+    "load_mode", ["recorded_task_file", "file_at_name", "bare_file"]
+)
+async def test_scorer_without_inner_return_annotation_loads_from_file(
+    tmp_path: pathlib.Path,
+    factory_annotation: str,
+    load_mode: str,
+) -> None:
+    from inspect_ai._util.registry import _registry, registry_info, registry_key
+    from inspect_ai.model import ModelName
+
+    suffix = f"{'ann' if factory_annotation else 'plain'}_{load_mode}"
+    scorer_name = f"unannotated_inner_scorer_{suffix}"
+    scorer_path = tmp_path / f"{scorer_name}.py"
+    scorer_path.write_text(
+        f"""
+from inspect_ai.scorer import CORRECT, INCORRECT, Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import TaskState
+
+
+@scorer(metrics=[accuracy()])
+def {scorer_name}(){factory_annotation}:
+    async def score(state: TaskState, target: Target):
+        found = target.text.lower() in state.output.completion.lower()
+        return Score(value=CORRECT if found else INCORRECT)
+
+    return score
+"""
+    )
+
+    try:
+        if load_mode == "recorded_task_file":
+            log = _scorer_log(scorer_name, task_file=scorer_path)
+            scorer_arg = None
+        elif load_mode == "file_at_name":
+            log = _scorer_log("match")
+            scorer_arg = f"{scorer_path}@{scorer_name}"
+        else:
+            log = _scorer_log("match")
+            scorer_arg = str(scorer_path)
+
+        scorers = resolve_scorers(log, scorer_arg)
+        assert len(scorers) == 1
+        assert registry_info(scorers[0]).name == scorer_name
+
+        sample = EvalSample(
+            id=1,
+            epoch=1,
+            input="Say hello",
+            target="mockllm",
+            output=ModelOutput.from_content(
+                "mockllm/model", "Default output from mockllm/model"
+            ),
+        )
+        score_result = await scorers[0](
+            TaskState(
+                model=ModelName("mockllm/model"),
+                sample_id=sample.id,
+                epoch=sample.epoch,
+                input=sample.input,
+                messages=[],
+                output=sample.output,
+            ),
+            Target("mockllm"),
+        )
+        assert score_result is not None
+        assert score_result.value == "C"
+    finally:
+        _registry.pop(registry_key("scorer", scorer_name), None)
+
+
+def test_score_command_accepts_scorer_without_inner_return_annotation(
+    tmp_path: pathlib.Path,
+    fresh_display: None,
+) -> None:
+    from click.testing import CliRunner
+
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai._cli.score import score_command
+    from inspect_ai._util.registry import _registry, registry_key
+
+    scorer_name = "mentions_target_unannotated"
+    task_file = tmp_path / "repro_unannotated_scorer.py"
+    task_file.write_text(
+        f"""
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+from inspect_ai.scorer import CORRECT, INCORRECT, Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import TaskState, generate
+
+
+@scorer(metrics=[accuracy()])
+def {scorer_name}() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        found = target.text.lower() in state.output.completion.lower()
+        return Score(value=CORRECT if found else INCORRECT)
+
+    return score
+
+
+@task
+def repro():
+    return Task(
+        dataset=[Sample(input="Say hello", target="mockllm")],
+        solver=generate(),
+        scorer={scorer_name}(),
+    )
+"""
+    )
+
+    try:
+        logs = inspect_eval(
+            str(task_file),
+            model="mockllm/model",
+            score=False,
+            log_dir=str(tmp_path / "logs"),
+        )
+        assert len(logs) == 1
+        log_path = logs[0].location
+        assert log_path is not None
+
+        # Simulate a fresh `inspect score` process where the task module is not yet imported.
+        _registry.pop(registry_key("scorer", scorer_name), None)
+
+        result = CliRunner().invoke(
+            score_command,
+            [log_path, "--action", "append", "--overwrite"],
+        )
+        assert result.exit_code == 0, result.output
+
+        rescored = read_eval_log(log_path)
+        assert rescored.samples is not None
+        assert rescored.samples[0].scores is not None
+        assert rescored.samples[0].scores[scorer_name].value == "C"
+    finally:
+        _registry.pop(registry_key("scorer", scorer_name), None)
