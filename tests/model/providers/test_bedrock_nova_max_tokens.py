@@ -138,6 +138,27 @@ def test_nova_effort_above_high_drops_max_tokens(
     assert _nova_high_effort_reasoning(api, config) is True
 
 
+@pytest.mark.parametrize(
+    "effort,warned",
+    [("high", True), ("none", True), (None, False)],
+)
+def test_ergo_reasoning_effort_ignored_with_warning(
+    effort: Literal["none", "high"] | None,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Converse has no effort control for Ergo, so effort is dropped with a warning."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_nova_api("global.amazon.ergo-1.0")
+
+    assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == {}
+    assert len(warnings) == (1 if warned else 0)
+
+
 def test_unsupported_nova_reasoning_effort_none_does_not_warn(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -322,10 +343,13 @@ async def test_nova_generate_request(
         ("us.amazon.ergo-1.0", {}, None, 32_000, 300),
         ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
         ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
+        # an opaque profile id identified as Ergo after the model is created
+        ("custom-ergo-profile", {}, None, 32_000, 300),
     ],
 )
 @skip_if_trio
 async def test_ergo_default_max_tokens_and_read_timeout(
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     model_name: str,
     model_args: dict[str, Any],
@@ -333,10 +357,10 @@ async def test_ergo_default_max_tokens_and_read_timeout(
     expected_max_tokens: int,
     expected_read_timeout: int,
 ) -> None:
-    """Ergo always reasons, so the 2048 default stopped it before any answer.
+    """Ergo gets defaults large enough for its reasoning to finish.
 
-    The larger default takes longer than botocore's 60s read timeout to
-    generate without streaming, so Ergo's read timeout is raised with it.
+    Explicit max_tokens and read_timeout override them; other models keep
+    the provider-wide defaults.
     """
     from inspect_ai.model import get_model
 
@@ -369,6 +393,9 @@ async def test_ergo_default_max_tokens_and_read_timeout(
     api = model.api
     assert isinstance(api, BedrockAPI)
     monkeypatch.setattr(api.session, "create_client", create_client)
+    if model_name == "custom-ergo-profile":
+        set_model_info(model_name, ModelInfo(family="global.amazon.ergo-1.0"))
+        request.addfinalizer(clear_model_info_cache)
     output = await model.generate(
         "What is 2 + 2?", config=GenerateConfig(max_tokens=max_tokens, cache=False)
     )

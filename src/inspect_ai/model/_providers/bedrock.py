@@ -423,12 +423,11 @@ class BedrockAPI(ModelAPI):
         # overrides — see resolve_streaming)
         self.streaming: bool | None = normalize_stream_arg(streaming, "streaming")
 
-        # extract timeout settings from model_args (coerce CLI strings to int)
-        # Ergo's 32,000-token default (see max_tokens) can take longer than 60s
-        # to generate, and Converse sends nothing until it finishes.
-        default_read_timeout = 300 if self.is_ergo() else 60
-        self.read_timeout: int = int(
-            str(model_args.pop("read_timeout", default_read_timeout))
+        # extract timeout settings from model_args (coerce CLI strings to int);
+        # an unset read_timeout is resolved per request (see resolved_read_timeout)
+        read_timeout = model_args.pop("read_timeout", None)
+        self.read_timeout: int | None = (
+            int(str(read_timeout)) if read_timeout is not None else None
         )
         self.connect_timeout: int = int(str(model_args.pop("connect_timeout", 60)))
 
@@ -464,6 +463,18 @@ class BedrockAPI(ModelAPI):
     @override
     def connection_key(self) -> str:
         return self.model_name
+
+    def resolved_read_timeout(self) -> int:
+        """Read timeout for the Bedrock client.
+
+        Ergo's 32,000-token default (see `max_tokens`) can take longer than
+        botocore's 60s default to generate, and Converse sends nothing until
+        generation finishes. Resolved per request, like `max_tokens`, so a
+        family registered after construction gets both defaults.
+        """
+        if self.read_timeout is not None:
+            return self.read_timeout
+        return 300 if self.is_ergo() else 60
 
     @override
     def max_tokens(self) -> int | None:
@@ -767,7 +778,7 @@ class BedrockAPI(ModelAPI):
                 service_name="bedrock-runtime",
                 endpoint_url=self.base_url,
                 config=header_recording_config(
-                    read_timeout=self.read_timeout,
+                    read_timeout=self.resolved_read_timeout(),
                     connect_timeout=self.connect_timeout,
                     retries=dict(mode="adaptive"),
                     user_agent_extra=self._http_hooks.user_agent_extra(request_id),
@@ -1043,6 +1054,12 @@ class BedrockAPI(ModelAPI):
                     f"bedrock model '{self.model_name}' does not support "
                     "'reasoning_effort'; ignoring it.",
                 )
+        elif self.is_ergo() and config.reasoning_effort is not None:
+            warn_once(
+                logger,
+                f"bedrock model '{self.model_name}' does not support "
+                "'reasoning_effort' over the Converse API; ignoring it.",
+            )
 
         return {}
 
