@@ -54,6 +54,7 @@ from inspect_ai._util.asyncfiles import (
     is_s3_filename,
 )
 from inspect_ai._util.atomic_write import atomic_write
+from inspect_ai._util.compression import DecompressedSizeError
 from inspect_ai._util.constants import (
     LOG_SCHEMA_VERSION,
     get_deserializing_context,
@@ -2146,22 +2147,78 @@ async def _read_member_json(reader: AsyncZipReader, member: str | ZipEntry) -> A
     return json.loads(await reader.read_member_fully(member))
 
 
+MAX_HEADER_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_HEADER_SIZE"
+DEFAULT_MAX_HEADER_SIZE = 256 * 1024 * 1024
+
+
+def _max_header_size() -> int:
+    """Largest decompressed size (in bytes) accepted for a log header member.
+
+    Headers are read whole into memory, so without a limit a small crafted
+    log could expand to exhaust memory when it is opened or listed. Real
+    headers are far smaller than the default (a few KiB to a few MiB).
+    """
+    value = os.environ.get(MAX_HEADER_SIZE_ENV)
+    if value is None or not value.strip():
+        return DEFAULT_MAX_HEADER_SIZE
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if size <= 0:
+        raise ValueError(
+            f"{MAX_HEADER_SIZE_ENV} must be a positive number of bytes (got '{value}')."
+        )
+    return size
+
+
+def _header_too_large_error(member: str, max_size: int) -> ValueError:
+    return ValueError(
+        f"'{member}' in this log is larger than the {max_size:,} byte limit for "
+        f"log headers, so the log was not read. If you trust this log, raise "
+        f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."
+    )
+
+
+async def _read_header_member_json(
+    reader: AsyncZipReader, member: str | ZipEntry
+) -> Any:
+    max_size = _max_header_size()
+    try:
+        return json.loads(await reader.read_member_fully(member, max_size))
+    except DecompressedSizeError:
+        name = member.filename if isinstance(member, ZipEntry) else member
+        raise _header_too_large_error(name, max_size) from None
+
+
+def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
+    max_size = _max_header_size()
+    if zip.getinfo(member).file_size > max_size:
+        raise _header_too_large_error(member, max_size)
+    with zip.open(member, "r") as f:
+        # the declared size is not trusted: stop reading once past the limit
+        data = f.read(max_size + 1)
+    if len(data) > max_size:
+        raise _header_too_large_error(member, max_size)
+    return json.loads(data)
+
+
 async def _read_header_async(
     reader: AsyncZipReader, entry_names: set[str], location: str
 ) -> EvalLog:
     if HEADER_JSON in entry_names:
-        data = await _read_member_json(reader, HEADER_JSON)
+        data = await _read_header_member_json(reader, HEADER_JSON)
         log = EvalLog.model_validate(data, context=get_deserializing_context())
         log.location = location
         return log
     else:
-        data = await _read_member_json(reader, _journal_path(START_JSON))
+        data = await _read_header_member_json(reader, _journal_path(START_JSON))
         start = LogStart.model_validate(data, context=get_deserializing_context())
         # an in-progress/crashed log has no consolidated header — read any
         # journaled config updates so the header still reports mid-run retunes
         config_updates: list[ConfigUpdate] = []
         for name in _sorted_config_update_entries(entry_names):
-            update_data = await _read_member_json(reader, name)
+            update_data = await _read_header_member_json(reader, name)
             config_updates.append(
                 ConfigUpdate.model_validate(
                     update_data, context=get_deserializing_context()
@@ -2180,7 +2237,7 @@ async def _read_start_async(reader: AsyncZipReader) -> LogStart | None:
     cd = await reader.entries()
     start_path = _journal_path(START_JSON)
     if any(e.filename == start_path for e in cd.entries):
-        return cast(LogStart, await _read_member_json(reader, start_path))
+        return cast(LogStart, await _read_header_member_json(reader, start_path))
     else:
         return None
 
@@ -2281,26 +2338,26 @@ async def _read_all_summaries_async(
 def _read_header(zip: ZipFile, location: str) -> EvalLog:
     # first see if the header is here
     if HEADER_JSON in zip.namelist():
-        with zip.open(HEADER_JSON, "r") as f:
-            log = EvalLog.model_validate(
-                json.load(f), context=get_deserializing_context()
-            )
-            log.location = location
-            return log
+        log = EvalLog.model_validate(
+            _read_header_member_json_sync(zip, HEADER_JSON),
+            context=get_deserializing_context(),
+        )
+        log.location = location
+        return log
     else:
-        with zip.open(_journal_path(START_JSON), "r") as f:
-            start = LogStart.model_validate(
-                json.load(f), context=get_deserializing_context()
-            )
+        start = LogStart.model_validate(
+            _read_header_member_json_sync(zip, _journal_path(START_JSON)),
+            context=get_deserializing_context(),
+        )
         # see the equivalent journal read in _read_header_async
         config_updates: list[ConfigUpdate] = []
         for name in _sorted_config_update_entries(set(zip.namelist())):
-            with zip.open(name, "r") as f:
-                config_updates.append(
-                    ConfigUpdate.model_validate(
-                        json.load(f), context=get_deserializing_context()
-                    )
+            config_updates.append(
+                ConfigUpdate.model_validate(
+                    _read_header_member_json_sync(zip, name),
+                    context=get_deserializing_context(),
                 )
+            )
         return EvalLog(
             version=start.version,
             eval=start.eval,
@@ -2385,14 +2442,14 @@ async def _read_config_updates_async(
     if entries:
         updates = []
         for name in entries:
-            data = await _read_member_json(reader, name)
+            data = await _read_header_member_json(reader, name)
             updates.append(
                 ConfigUpdate.model_validate(data, context=get_deserializing_context())
             )
         counter = int(entries[-1].split("/")[-1].split(".")[0])
         return updates, counter
     elif HEADER_JSON in entry_names:
-        data = await _read_member_json(reader, HEADER_JSON)
+        data = await _read_header_member_json(reader, HEADER_JSON)
         raw_updates = data.get("config_updates") or []
         return [
             ConfigUpdate.model_validate(u, context=get_deserializing_context())

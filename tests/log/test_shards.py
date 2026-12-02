@@ -2968,13 +2968,13 @@ def _crc_failures(
     calls: list[str] = []
 
     def failing(read: Callable[..., Any]) -> Callable[..., Any]:
-        async def call(self: AsyncZipReader, member_: Any) -> Any:
+        async def call(self: AsyncZipReader, member_: Any, *args: Any) -> Any:
             name = member_ if isinstance(member_, str) else member_.filename
             if self._filename.startswith(shards) and name.startswith(member):
                 calls.append(name)
                 if len(calls) <= failures:
                     raise error
-            return await read(self, member_)
+            return await read(self, member_, *args)
 
         return call
 
