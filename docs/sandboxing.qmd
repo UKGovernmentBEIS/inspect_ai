@@ -106,7 +106,7 @@ There are two sandbox environments built in to Inspect and six available as exte
 | `openshell` | [inspect-openshell-sandbox](https://pypi.org/project/inspect-openshell-sandbox/) | Yes | [NVIDIA OpenShell](https://github.com/32bitsret/inspect-openshell-sandbox) sandboxes with Landlock filesystem and network policies. |
 | `local` | Built-in | No | Local file system (no sandbox). |
 
-Choose a sandbox for the risk the evaluation carries. The [AISI Engineering Playbook](https://engineering-playbook.aisi.org.uk/isolate.html) calls Docker Compose "a good fit for standard low-risk evaluations where the model isn't actively trying to escape its environment". For higher-risk evaluations, such as those of [adversarial models](agent-bridge.qmd#adversarial-models), consider a provider with stronger isolation, for example Kubernetes with gVisor or a VM-based provider. Inspect does not determine which provider is sufficient for a given evaluation. You are responsible for assessing the risk and choosing the isolation and other safeguards the evaluation needs.
+Choose a sandbox for the risk the evaluation carries. The [AISI Engineering Playbook](https://engineering-playbook.aisi.org.uk/isolate.html) calls Docker Compose "a good fit for standard low-risk evaluations where the model isn't actively trying to escape its environment". For higher-risk evaluations, such as those of [adversarial models](agent-bridge.qmd#adversarial-models), use a provider with stronger isolation, for example Kubernetes with gVisor or a VM-based provider. Inspect does not determine which provider is sufficient for a given evaluation. You are responsible for assessing the risk and choosing the isolation and other safeguards the evaluation needs.
 
 The `local` environment always executes as the current effective user. On POSIX systems, `exec(user=...)` accepts that user's name or UID; other identities raise `SandboxUserUnsupportedError` before execution. On other platforms, omit `user`.
 
@@ -223,7 +223,7 @@ With Docker's default runtime, containers share the Docker host's kernel. An age
 
 -   **Loopback services.** On macOS, a container on Docker Desktop with network access can connect through [`host.docker.internal`](https://docs.docker.com/desktop/features/networking/networking-how-tos/) to services that listen only on your machine's loopback interface. `network_mode: none` blocks this (see [Task Configuration](#task-configuration)). On Linux with Docker Engine, a container on a bridge network can't reach services that listen only on loopback, but it can reach services that listen on all interfaces through the bridge gateway, and `network_mode: host` gives it the host's loopback.
 
--   **gVisor.** gVisor's `runsc` runtime gives each container its own user-space kernel, which makes escape harder. It needs a Linux host: see [gVisor's Docker guide](https://gvisor.dev/docs/user_guide/quick_start/docker/). With gVisor's default [root filesystem overlay](https://gvisor.dev/docs/user_guide/filesystem/#filesystem-overlay), Docker can't see changes a running container makes to its root filesystem, so `exec(user=...)` fails for a user created after the container starts. `runsc` doesn't advertise recursively read-only mounts, so Inspect refuses read-only [host directories](#mounting-host-directories) under it.
+-   **gVisor.** gVisor's `runsc` runtime gives each container its own user-space kernel, which makes escape harder. It needs a Linux host: see [gVisor's Docker guide](https://gvisor.dev/docs/user_guide/quick_start/docker/). To use it in a sandbox, set `runtime: runsc` on the service in your Compose file, or make it the Docker daemon's default runtime. With gVisor's default [root filesystem overlay](https://gvisor.dev/docs/user_guide/filesystem/#filesystem-overlay), Docker can't see changes a running container makes to its root filesystem, so `exec(user=...)` fails for a user created after the container starts.
 
 ### File Access
 
@@ -435,7 +435,7 @@ These checks only cover mounts; privileged containers, host devices or Docker so
 
 Read-only stops an agent from writing, not from reading: it can read everything in the directory, and what it reads can leave through the model's context, the log or the network. Don't mount your home directory, credential directories (such as `~/.ssh`, `~/.aws` or `~/.config/gcloud`), or a project directory with secrets in it (such as a `.env` file).
 
-[`Sample.files`](#files) copies only the paths you list (directories recursively); keep secrets out of those too. Inspect reads all of a sample's files into memory before copying them, so use it for small inputs. For large inputs, build them into the image or use a read-only mount (not available under [gVisor](#sec-docker-security)). For writable data, use `Sample.files` or a [Docker-managed volume](#infrastructure).
+[`Sample.files`](#files) copies only the paths you list (directories recursively); keep secrets out of those too. Inspect reads all of a sample's files into memory before copying them, so use it for small inputs. For large inputs, build them into the image or use a read-only mount. For writable data, use `Sample.files` or a [Docker-managed volume](#infrastructure).
 
 ::: {.callout-caution appearance="simple" collapse="true" title="Unsafe host access"}
 
