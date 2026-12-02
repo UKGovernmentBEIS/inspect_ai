@@ -2070,44 +2070,74 @@ def _anthropic_batch_results_client(
     )
 
 
+async def _anthropic_batch_results(api: AnthropicAPI) -> dict[str, Any]:
+    """The results `AnthropicBatcher` fetches for the batch that `api`'s client serves."""
+    from inspect_ai.model._generate_config import BatchConfig
+    from inspect_ai.model._providers._anthropic_batch import AnthropicBatcher
+    from inspect_ai.model._providers.util.batch import Batch
+    from inspect_ai.model._retry import model_retry_config
+
+    batcher = AnthropicBatcher(
+        api.client,
+        BatchConfig(),
+        model_retry_config(
+            "test", 0, None, lambda e: False, lambda ex: None, lambda m, s: None
+        ),
+    )
+    try:
+        return await batcher._handle_batch_result(Batch("msgbatch_1", {}), True)
+    finally:
+        await api.aclose()
+
+
+_BATCH_RESULTS_PATH = "/v1/messages/batches/msgbatch_1/results"
+
+
 @pytest.mark.parametrize(
     "base_url,results_url,expected_url",
     [
         pytest.param(
             "https://proxy.example/anthropic",
-            "https://api.anthropic.com/v1/messages/batches/msgbatch_1/results?page=1",
-            "https://proxy.example/anthropic/v1/messages/batches/msgbatch_1/results?page=1",
-            id="other-host",
-        ),
-        pytest.param(
-            "http://localhost:8080",
-            "http://localhost:9000/v1/messages/batches/msgbatch_1/results",
-            "http://localhost:8080/v1/messages/batches/msgbatch_1/results",
-            id="other-port",
+            f"https://api.anthropic.com{_BATCH_RESULTS_PATH}?page=1",
+            f"https://proxy.example/anthropic{_BATCH_RESULTS_PATH}?page=1",
+            id="anthropic-url-behind-proxy",
         ),
         pytest.param(
             "https://proxy.example/anthropic",
-            "https://proxy.example/anthropic/v1/messages/batches/msgbatch_1/results",
-            "https://proxy.example/anthropic/v1/messages/batches/msgbatch_1/results",
-            id="base-url-host",
+            f"https://proxy.example/anthropic{_BATCH_RESULTS_PATH}",
+            f"https://proxy.example/anthropic{_BATCH_RESULTS_PATH}",
+            id="proxy-url-behind-proxy",
+        ),
+        pytest.param(
+            "https://proxy.example/anthropic",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            id="other-host-behind-proxy",
+        ),
+        pytest.param(
+            "https://api.anthropic.com",
+            f"https://api.anthropic.com{_BATCH_RESULTS_PATH}",
+            f"https://api.anthropic.com{_BATCH_RESULTS_PATH}",
+            id="anthropic-url-direct",
+        ),
+        pytest.param(
+            "https://api.anthropic.com",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            f"https://files.example{_BATCH_RESULTS_PATH}",
+            id="other-host-direct",
         ),
     ],
 )
 async def test_anthropic_batch_results_requested_through_base_url(
     base_url: str, results_url: str, expected_url: str
 ) -> None:
-    """A results_url on another host or port is requested through base_url; one on base_url's host is requested as it is."""
-    from inspect_ai.model._providers._anthropic_batch import _results_through_base_url
-
+    """A results_url on Anthropic's host is requested through a base_url on another host; any other is requested as it is."""
     results_requests: list[str] = []
     api = _anthropic_batch_results_client(base_url, results_url, results_requests)
-    try:
-        results = await _results_through_base_url(api.client, "msgbatch_1")
-        custom_ids = [response.custom_id async for response in results]
-    finally:
-        await api.aclose()
 
-    assert custom_ids == ["request_1"]
+    results = await _anthropic_batch_results(api)
+
+    assert list(results) == ["request_1"]
     assert results_requests == [expected_url]
 
 
@@ -2115,17 +2145,13 @@ async def test_anthropic_batch_results_without_results_url_raises() -> None:
     """A batch with no results_url raises rather than requesting anything."""
     from anthropic import AnthropicError
 
-    from inspect_ai.model._providers._anthropic_batch import _results_through_base_url
-
     results_requests: list[str] = []
     api = _anthropic_batch_results_client(
         "https://proxy.example/anthropic", None, results_requests
     )
-    try:
-        with pytest.raises(AnthropicError, match="no results_url"):
-            await _results_through_base_url(api.client, "msgbatch_1")
-    finally:
-        await api.aclose()
+
+    with pytest.raises(AnthropicError, match="no results_url"):
+        await _anthropic_batch_results(api)
 
     assert results_requests == []
 

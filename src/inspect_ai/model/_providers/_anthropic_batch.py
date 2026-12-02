@@ -1,5 +1,5 @@
 from typing import Any, TypeAlias, cast
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import urlsplit
 
 import httpx2
 from anthropic import (
@@ -44,6 +44,8 @@ from .util.batch import (
 )
 
 CompletedBatchInfo: TypeAlias = bool
+
+ANTHROPIC_API_HOST = "api.anthropic.com"
 
 
 class AnthropicBatcher(Batcher[Message, CompletedBatchInfo]):
@@ -127,9 +129,10 @@ async def _results_through_base_url(
 
     The SDK requests the batch's `results_url` as it is. When `base_url` is a
     proxy that holds the Anthropic credential, `results_url` is still on
-    Anthropic's host, so the request bypasses the proxy and Anthropic rejects
-    the client's credential. A `results_url` on another host or port than
-    `base_url` is requested by its path from `base_url`.
+    Anthropic's API host, so the request bypasses the proxy and Anthropic
+    rejects the client's credential. A `results_url` on Anthropic's API host is
+    requested by its path from `base_url` when `base_url` is another host. Any
+    other `results_url` is requested as it is.
     """
     batch = await client.messages.batches.retrieve(batch_id)
     if not batch.results_url:
@@ -137,20 +140,16 @@ async def _results_through_base_url(
             f"Batch {batch_id} has no results_url (status {batch.processing_status})"
         )
     url = urlsplit(batch.results_url)
-    if _host_and_port(url) == _host_and_port(urlsplit(str(client.base_url))):
-        results_url = batch.results_url
-    else:
+    if url.hostname == ANTHROPIC_API_HOST != client.base_url.host:
         results_url = f"{url.path}?{url.query}" if url.query else url.path
+    else:
+        results_url = batch.results_url
     return await client.get(
         results_url,
         cast_to=AsyncJSONLDecoder[MessageBatchIndividualResponse],
         options={"headers": {"Accept": "application/binary"}},
         stream=True,
     )
-
-
-def _host_and_port(url: SplitResult) -> tuple[str | None, int | None]:
-    return url.hostname, url.port or {"https": 443, "http": 80}.get(url.scheme)
 
 
 def _get_individual_result(
