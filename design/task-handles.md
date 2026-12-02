@@ -486,10 +486,6 @@ starts. The user docs ("Waiting on a handle") state the headroom.
     creator's limits.
   - A sent sample whose sandbox setup fails ends the whole fed task and
     cancels its running samples.
-  - A `max_connections` retune made before a fed task's model controller
-    exists misses it when no other task has created that controller (the
-    rollout task sets its own `model`, or its creator has not generated
-    yet); see [task-dispatch.md](task-dispatch.md#not-this-design).
   - A fed log is only for the run that wrote it: it cannot be retried, so
     a creator that is retried adds and feeds a fresh rollout task.
   - An operator requeue of a sent sample whose result was already returned

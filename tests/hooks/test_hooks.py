@@ -911,9 +911,8 @@ async def test_task_end_hook_error_does_not_replace_aborted_task_log(
 async def test_task_end_hook_runs_when_cancel_results_fail(
     mock_hooks: MockHooks,
 ) -> None:
-    # a metric that fails on the partial scores of an aborted task makes the
-    # cancel handler raise before its log is written; the hook still gets the
-    # errored log eval returns
+    # a metric that fails on the partial scores of an aborted task leaves the
+    # results out; the aborted log is still written and the hook gets it
     @metric
     def failing_metric() -> Metric:
         def compute(scores: list[SampleScore]) -> float:
@@ -939,7 +938,8 @@ async def test_task_end_hook_runs_when_cancel_results_fail(
 
     assert log.status == "error"
     assert log.error is not None
-    assert "metric failed" in log.error.message
+    assert "Task cancelled by user (abort)" in log.error.message
+    assert log.results is None
     (task_end,) = mock_hooks.task_end_events
     assert task_end.log.status == "error"
     assert task_end.log.error is not None

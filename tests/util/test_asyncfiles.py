@@ -46,6 +46,7 @@ from inspect_ai._util.asyncfiles import (
     _s3_upload_fileobj_async,
     get_async_filesystem,
     s3_bucket_and_key,
+    s3_read_file_suffix,
     s3_write_file_streaming,
 )
 from inspect_ai._util.error import WriteConflictError
@@ -2272,6 +2273,45 @@ def test_non_missing_s3_client_error_still_raises(monkeypatch) -> None:
                 await fs.read_file("s3://bucket/denied.eval")
 
     asyncio.run(run())
+
+
+# =============================================================================
+# Tests for reading a zero-byte S3 object
+# =============================================================================
+
+
+async def test_empty_s3_object_suffix_read_reports_size_zero(mock_s3: None) -> None:
+    """A suffix read of a zero-byte S3 object returns empty data and size 0.
+
+    S3 and moto answer the suffix range with a 200 without Content-Range.
+    The sync boto3 helper is otherwise only reached by the trio variant.
+    """
+    s3_path = f"{S3_BUCKET}/empty_test/empty.eval"
+
+    async with AsyncFilesystem() as fs:
+        await fs.write_file(s3_path, b"")
+
+        suffix = await fs.read_file_suffix(s3_path, 100)
+        assert (suffix.data, suffix.file_size) == (b"", 0)
+        assert suffix.etag is not None
+
+        bucket, key = s3_bucket_and_key(s3_path)
+        sync_suffix = s3_read_file_suffix(fs.s3_client(), bucket, key, 100)
+        assert (sync_suffix.data, sync_suffix.file_size) == (b"", 0)
+        assert sync_suffix.etag == suffix.etag
+
+
+async def test_empty_s3_object_zip_read_raises_eocd_not_found(mock_s3: None) -> None:
+    """AsyncZipReader over a zero-byte S3 object raises the missing-EOCD error."""
+    from inspect_ai._util.async_zip import AsyncZipReader
+
+    s3_path = f"{S3_BUCKET}/empty_test/empty-zip.eval"
+
+    async with AsyncFilesystem() as fs:
+        await fs.write_file(s3_path, b"")
+        reader = AsyncZipReader(fs, s3_path)
+        with pytest.raises(ValueError, match="EOCD not found"):
+            await reader.entries()
 
 
 # =============================================================================

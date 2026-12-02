@@ -208,9 +208,8 @@ controller is created on its model's first `generate`, as for any model the
 seed does not use, so a bad adaptive setting on it fails inside its
 attempt (the task, or each of its samples under the task's sample-error
 policy, ends with the error) rather than
-in whoever added it, and a connection-limit retune made before that
-`generate` misses it unless another task already created that model's
-controller ("Not this design").
+in whoever added it. A connection-limit retune made before that
+`generate` is stored and applied when the controller is created.
 
 #### Phases and cancelling
 
@@ -580,9 +579,6 @@ Tests: `test_setup_bindings_per_configuration`,
   once**, with the exceptions under "Reporting to the source"; an attempt
   that exits by a run cancellation or a `debug_errors` exception is not.
 - **Limits.**
-  - An added task's model controller is created on its first `generate`,
-    so a connection-limit retune made before then misses it when no
-    other task has created that model's controller.
   - A cancel of an ordinary queued task takes effect on the dispatcher's
     next pass; while `next_tasks()` blocks, that is when the call returns,
     and the task stays listed as queued with an abort requested until
@@ -776,10 +772,6 @@ Alternatives for the handles are in
 
 ## Not this design
 
-- A connection-limit retune reaching a model controller created after
-  it, as an added task's lazily created controller is: remember each
-  retune and apply the matching ones when a controller is created
-  ([#6645](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6645)).
 - A failed sandbox setup for one sample a `SampleSource` (or a handle)
   adds failing only that sample rather than its task
   ([#6646](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6646)).

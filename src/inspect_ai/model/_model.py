@@ -57,6 +57,7 @@ from inspect_ai._sentinel._sidecar._judging import (
     time_of_sends,
 )
 from inspect_ai._sentinel._sidecar._lookup import (
+    SAMPLE_FAILURES,
     request_result,
     unjudged_reply,
 )
@@ -807,8 +808,7 @@ async def ensure_model_controller(model: "Model", config: GenerateConfig) -> Non
     The controller is normally created lazily inside the model's first
     generate; the run startup calls this ahead of time (before sandbox
     startup, whose image pulls can take minutes) so the control channel can
-    observe and retune ``max_connections`` from the start of the run rather
-    than dropping a retune with a "not using adaptive connections" warning.
+    observe its controller from the start of the run.
 
     ``config`` is the task's would-be active generate config; it is composed
     with the model's own config here exactly as ``_resolve_config`` does for
@@ -1189,14 +1189,27 @@ class Model:
                             raise
                         # an error Inspect stopped retrying may still have been
                         # a refusal for a sidecar's decision
-                        recovered = await refusal_after_error(
-                            receiving, str(self), ex, _bridged()
-                        )
-                        # the reply the sidecar refused was billed: its usage
-                        # counts, as a model call's does in process
                         from inspect_ai._sentinel._sidecar._events import (
                             record_refusal_reports,
                         )
+
+                        try:
+                            recovered = await refusal_after_error(
+                                receiving, str(self), ex, _bridged()
+                            )
+                        except SAMPLE_FAILURES:
+                            # the sample fails on a call the sidecar couldn't
+                            # judge, and the log says which stages it didn't
+                            if (
+                                through_sidecar is not None
+                                and receiving.stopped_by is None
+                            ):
+                                record_refusal_reports(
+                                    receiving, through_sidecar.sidecar, generate_id
+                                )
+                            raise
+                        # the reply the sidecar refused was billed: its usage
+                        # counts, as a model call's does in process
 
                         billed = refused_usage(receiving)
                         if billed is not None:
@@ -1268,6 +1281,8 @@ class Model:
 
             # what the sidecar decided of the call, which a reply never carries:
             # asked after every call through it, unless a refusal was already asked
+            from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
+
             judgment = None
             if through_sidecar is not None and receiving is not None:
                 looked = receiving.looked
@@ -1276,13 +1291,19 @@ class Model:
                 if looked.state == "decided" and looked.judgment is not None:
                     judgment = looked.judgment
                 else:
+                    record_sidecar_reports(
+                        receiving, looked, through_sidecar.sidecar, generate_id
+                    )
                     unjudged_reply(looked, through_sidecar.mode, receiving.request_id)
 
             # before an in-process sentinel, which judges the reply after the
             # proxy did
-            if judgment is not None and through_sidecar is not None:
-                from inspect_ai._sentinel._sidecar._events import record_sidecar_reports
-
+            if (
+                judgment is not None
+                and through_sidecar is not None
+                and receiving is not None
+                and receiving.looked is not None
+            ):
                 output = act_on_judgment(judgment, output, _bridged())
                 if event is not None:
                     from inspect_ai.log._transcript import transcript
@@ -1294,13 +1315,18 @@ class Model:
                     event.output = _snapshot_output(output)
                     transcript()._event_updated(event)
                 record_sidecar_reports(
-                    judgment,
-                    through_sidecar.sidecar,
-                    receiving.request_id if receiving is not None else None,
-                    generate_id,
+                    receiving, receiving.looked, through_sidecar.sidecar, generate_id
                 )
                 end_if_terminated(judgment, output, _bridged())
         finally:
+            if receiving is not None and through_sidecar is not None:
+                from inspect_ai._sentinel._sidecar._events import (
+                    record_cancelled_call,
+                )
+                from inspect_ai._sentinel._sidecar._review import log_reviews
+
+                record_cancelled_call(receiving, through_sidecar.sidecar, generate_id)
+                log_reviews(receiving)
             if attempts is not None:
                 judged_for = count_judging_as_waiting(
                     receiving,

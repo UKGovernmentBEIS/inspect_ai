@@ -52,10 +52,13 @@ from inspect_ai._sentinel._config import SentinelProxy, SentinelRoot
 from inspect_ai._sentinel._context import SentinelFailure
 from inspect_ai._sentinel._scope import sentinel_scope, sentinel_solving
 from inspect_ai._sentinel._sidecar._call import end_sidecar_sample
+from inspect_ai._sentinel._sidecar._endpoint import Sidecar
 from inspect_ai._sentinel._sidecar._state import (
     copy_sidecar_monitor_state,
     save_sidecar_monitor_state,
+    sidecar_sample_stats,
 )
+from inspect_ai._sentinel._sidecar._stats import with_sidecar_stats
 from inspect_ai._sentinel._sidecar._task import TaskFacts, init_task_sidecars
 from inspect_ai._sentinel._stats import (
     init_unlogged_sentinel_stats,
@@ -149,7 +152,7 @@ from inspect_ai.log._samples import (
     SampleCancelAction,
     active_sample,
 )
-from inspect_ai.log._sentinel_stats import eval_sentinel_stats
+from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -2524,21 +2527,31 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 # collect eval data
                 collect_eval_data(stats)
 
-                # compute partial results from samples that completed
+                # compute partial results from samples that completed. Their
+                # later epochs may not have run, and a metric can reject that
+                # partial reduction, so a failure leaves the results out
+                # rather than leaving the log unwritten
                 if len(progress_results) > 0:
-                    results, reductions = eval_results(
-                        samples=total_samples,
-                        scores=list(progress_results.values()),
-                        reducers=task.epochs_reducer,
-                        scorers=scorers,
-                        metrics=task.metrics,
-                        scorer_names=scorer_names,
-                        # see eval_results() for why this isn't len(scores)
-                        completed_samples=(
-                            logger.samples_completed if log_samples else None
-                        ),
-                        headline_metric=task.headline_metric,
-                    )
+                    try:
+                        results, reductions = eval_results(
+                            samples=total_samples,
+                            scores=list(progress_results.values()),
+                            reducers=task.epochs_reducer,
+                            scorers=scorers,
+                            metrics=task.metrics,
+                            scorer_names=scorer_names,
+                            # see eval_results() for why this isn't len(scores)
+                            completed_samples=(
+                                logger.samples_completed if log_samples else None
+                            ),
+                            headline_metric=task.headline_metric,
+                        )
+                    except Exception as ex:
+                        py_logger.warning(
+                            "Unable to compute metrics for the cancelled task "
+                            f"(results left out of the log): {exception_message(ex)}"
+                        )
+                        results, reductions = None, None
 
                 if task_cancel and task_cancel.cancel_type in ("abort", "retry"):
                     # User-initiated cancel (abort/retry) — log as error so
@@ -2665,12 +2678,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 sample_store.close()
 
             # an exception escaping the handlers above (a debug_errors
-            # re-raise, a failed log write, a failure computing partial
-            # results, a hook raising cancellation) leaves started hooks
-            # without their end: give them the written log, or else an
-            # errored one. For an exception _run_task converts, that errored
-            # log is the result it returns; a cancellation before the write
-            # completes can leave eval() with no log for this task
+            # re-raise, a failed log write, a hook raising cancellation)
+            # leaves started hooks without their end: give them the written
+            # log, or else an errored one. For an exception _run_task
+            # converts, that errored log is the result it returns; a
+            # cancellation before the write completes can leave eval() with
+            # no log for this task
             if task_end_pending and (escaping := sys.exc_info()[1]) is not None:
                 await emit_task_end(
                     logger,
@@ -2741,20 +2754,30 @@ def update_metrics_display_fn(
         nonlocal next_compute_time
         time_start = time.perf_counter()
         if time_start >= next_compute_time:
-            # compute metrics
-            results, reductions = eval_results(
-                samples=sample_count,
-                scores=sample_scores,
-                reducers=reducers,
-                scorers=scorers,
-                metrics=metrics,
-                scorer_names=scorer_names,
-                headline_metric=headline_metric,
-            )
+            # samples may not have run all their epochs yet, and a metric can
+            # reject a partial reduction that the final results will accept
+            # (the final results still raise on a real error), so a failure
+            # here keeps the last metrics shown rather than ending the eval
+            results: EvalResults | None
+            try:
+                results, _ = eval_results(
+                    samples=sample_count,
+                    scores=sample_scores,
+                    reducers=reducers,
+                    scorers=scorers,
+                    metrics=metrics,
+                    scorer_names=scorer_names,
+                    headline_metric=headline_metric,
+                )
+            except Exception as ex:
+                py_logger.debug(
+                    f"Unable to compute progress metrics: {exception_message(ex)}"
+                )
+                results = None
 
             # Name, reducer, value
             task_metrics: list[TaskDisplayMetric] = []
-            if len(results.scores) > 0:
+            if results is not None and len(results.scores) > 0:
                 # the progress line renders metrics[0], so lead with the
                 # headline. Marked here, while the originating EvalScore is
                 # still in hand and its full identity is available.
@@ -3885,6 +3908,9 @@ async def _task_run_sample_attempt(
                         await save_sidecar_monitor_state(
                             state, cancelled=isinstance(outcome, _AttemptCancelled)
                         )
+                    sidecar_stats = sidecar_sample_stats(
+                        state.uuid, cancelled=isinstance(outcome, _AttemptCancelled)
+                    )
 
                     # ensure there are no base64 images in sample or messages
                     if not log_images:
@@ -3922,6 +3948,7 @@ async def _task_run_sample_attempt(
                             time_limit=effective_time_limit,
                             started_at=sample_start_datetime() or sample_admitted_at,
                             include_events=include_events,
+                            sidecar_stats=sidecar_stats,
                         )
 
                     with anyio.CancelScope(
@@ -4128,6 +4155,7 @@ def create_eval_sample(
     time_limit: int | None,
     started_at: datetime | None = None,
     include_events: bool = True,
+    sidecar_stats: list[tuple[Sidecar, SentinelStats]] | None = None,
 ) -> EvalSample:
     # sample must have id to be logged
     id = sample.id
@@ -4174,7 +4202,7 @@ def create_eval_sample(
         attachments=attachments,
         model_usage=sample_model_usage(),
         role_usage=sample_role_usage(),
-        sentinel_stats=sample_sentinel_stats(),
+        sentinel_stats=with_sidecar_stats(sample_sentinel_stats(), sidecar_stats or []),
         model_fallbacks=sample_model_fallbacks() or None,
         turn_count=turn_count(),
         token_limit=state.token_limit,
