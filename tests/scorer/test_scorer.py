@@ -92,7 +92,7 @@ def test_no_scorer():
     assert log.samples[0].score is None
 
 
-def test_scorers_module_imports():
+def test_scorers_module_imports() -> None:
     # other modules import `Scorers` only under TYPE_CHECKING, so nothing
     # else exercises this module at runtime
     importlib.import_module("inspect_ai.scorer._scorers")
