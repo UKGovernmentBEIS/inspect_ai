@@ -420,6 +420,7 @@ def test_wizard_already_published_grep_matches_dry_run_output(
     )
     assert match, "already-published grep not found in the wizard"
     pattern = match.group(1)
+    run_unpatched = subprocess.run
 
     mod, _, _ = _setup_upload(
         monkeypatch,
@@ -430,8 +431,10 @@ def test_wizard_already_published_grep_matches_dry_run_output(
     monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--dry-run"])
     mod.main()
 
-    output = capsys.readouterr().out
-    assert bool(re.search(pattern, output, re.MULTILINE)) == all_published
+    grep = run_unpatched(
+        ["grep", "-q", pattern], input=capsys.readouterr().out, text=True
+    )
+    assert (grep.returncode == 0) == all_published
 
 
 # ──────────────────────────────────────────────────────────────────────────
