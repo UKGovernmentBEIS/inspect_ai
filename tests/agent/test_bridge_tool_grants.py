@@ -946,13 +946,14 @@ async def test_tool_search_policy_ends_with_the_bridge_request(
     # a cached answer under the bridge's grant, which a later request must not use
     await provider.bridge_generate(in_process_bridge(allow_remote_mcp=False))
 
-    started = anyio.Event()
+    # cancelled in this task, so a policy left set would still be seen below
+    cancel = anyio.CancelScope()
 
     async def end() -> None:
-        started.set()
         if ending == "raise":
             raise RuntimeError("filter failed")
         if ending == "cancel":
+            cancel.cancel()
             await anyio.sleep_forever()
 
     bridge = in_process_bridge(filter=replay_then([], end), allow_remote_mcp=False)
@@ -960,10 +961,9 @@ async def test_tool_search_policy_ends_with_the_bridge_request(
         with pytest.raises(RuntimeError, match="filter failed"):
             await provider.bridge_generate(bridge)
     elif ending == "cancel":
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(provider.bridge_generate, bridge)
-            await started.wait()
-            tg.cancel_scope.cancel()
+        with cancel:
+            await provider.bridge_generate(bridge)
+        assert cancel.cancelled_caught
     else:
         await provider.bridge_generate(bridge)
 
