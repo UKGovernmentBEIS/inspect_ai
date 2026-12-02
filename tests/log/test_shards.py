@@ -4096,7 +4096,7 @@ def shard_regrouped() -> Task:
 
 
 @pytest.mark.parametrize("reused", [False, True])
-def test_declared_metrics_take_the_dataset_metadata(
+def test_declared_metrics_take_the_final_metadata(
     tmp_path: Path, failing: set[int], reused: bool
 ) -> None:
     unsharded = eval(
@@ -4106,12 +4106,13 @@ def test_declared_metrics_take_the_dataset_metadata(
         display="none",
     )[0]
     assert unsharded.results is not None
-    # grouped by the dataset's groups, not the solver's
+    # grouped by the solver's group, not the dataset's
     metrics = {
         m.name: m.value for s in unsharded.results.scores for m in s.metrics.values()
     }
-    assert metrics["A"] == pytest.approx(1 / 3)
-    assert metrics["shard_group_a"] == 6
+    assert metrics["joined"] == pytest.approx(0.5)
+    assert "A" not in metrics
+    assert metrics["shard_group_a"] == 0
 
     merged, shards = _paths(tmp_path)
     _run(shards, "0", shard_regrouped(), sample_id=[1, 2, 3])
@@ -4128,14 +4129,21 @@ def test_declared_metrics_take_the_dataset_metadata(
     assert result.log.results.scores == unsharded.results.scores
 
 
-def test_a_declared_score_without_a_sample_init_event_is_refused(
+def test_a_declared_score_without_a_sample_init_event_is_merged(
     tmp_path: Path,
 ) -> None:
     from inspect_ai.event import SampleInitEvent
 
+    unsharded = eval(
+        shard_regrouped(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "unsharded"),
+        display="none",
+    )[0]
+    assert unsharded.results is not None
     merged, shards = _paths(tmp_path)
-    _run(shards, "0", sample_id=[1, 2, 3])
-    log = _run(shards, "1", sample_id=[4, 5, 6])
+    _run(shards, "0", shard_regrouped(), sample_id=[1, 2, 3])
+    log = _run(shards, "1", shard_regrouped(), sample_id=[4, 5, 6])
     full = read_eval_log(log.location)
     assert full.samples is not None
     for sample in full.samples:
@@ -4144,10 +4152,10 @@ def test_a_declared_score_without_a_sample_init_event_is_refused(
                 e for e in sample.events if not isinstance(e, SampleInitEvent)
             ]
     write_eval_log(full)
-    before = _files(shards)
-    with pytest.raises(ShardSetError, match="Sample '5' has no sample_init event"):
-        merge_eval_log_shards(merged, _task())
-    assert not os.path.exists(merged) and _files(shards) == before
+    # the metrics read the metadata the sample stores, not its events
+    result = merge_eval_log_shards(merged, shard_regrouped())
+    assert result.log.results is not None
+    assert result.log.results.scores == unsharded.results.scores
 
 
 # `inspect log merge-shards`. Workers run `eval("<tmp>/t.py@<name>", ...)`
@@ -5235,7 +5243,7 @@ def test_a_sample_member_with_a_dotted_key_where_events_are_read_is_refused(
     name = "samples/5_epoch_1.json"
     with zipfile.ZipFile(local_path(log.location)) as zf:
         sample = json.loads(zf.read(name))
-    # each key's events would read as false initial metadata
+    # each key could pose as an event field
     poison = {"metadata": {"poison": 1}}
     if where == "event":
         init = next(e for e in sample["events"] if e["event"] == "sample_init")
