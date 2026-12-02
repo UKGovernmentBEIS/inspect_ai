@@ -86,7 +86,7 @@ records come from the sample buffer.
 
 `TaskLogger.log_start` calls `EvalRecordWriter.start` before any sample
 starts. It writes the start record, then runs the store check
-(`AddOnlyStore.put_start_and_check`):
+(`put_start_and_check`, which calls `S3Store.check_setup`):
 
 1. The same put again must get 412.
 2. A read and a delete of the record must get `AccessDenied`.
@@ -420,6 +420,21 @@ reported as a finding.
     eval start record to check their nonce against. Each rescore is still
     read: one with no rescore start record gives `missing_start`, and an
     unreadable record gives `malformed_record`.
+22. **A provider interface, with S3 as its only provider.** `AddOnlyStore`
+    in `log/_addonly/_store.py` is an ABC with five synchronous methods:
+    `write` and `check_setup` for the eval host, and `settings`, `versions`
+    and `read` for the validator. A provider is one subclass and one `case`
+    in `store_from_url`, which picks it by the URL scheme and imports it
+    only then. The writer calls the module functions `put` and
+    `put_start_and_check`, not the methods. They run the methods in a
+    worker thread and turn every error into `AddOnlyStoreError`, so no
+    provider can make a failed write a normal sample error. The provider
+    builds its client on the first write, in that worker thread. The
+    validator reads each key at the version that `versions()` lists, oldest
+    first, and shows keys under the store URL's path. Every provider runs
+    `tests/log/test_addonly_store_contract.py` on its emulator. An emulator
+    cannot prove the WORM property, so a provider also needs a run against
+    the real service before it ships.
 
 ## Honest runs that validate
 
@@ -795,8 +810,8 @@ If-None-Match policy can only be checked on real AWS.
 Run the tests from the repo root:
 
 ```bash
-pytest tests/log/test_addonly_store.py
+pytest tests/log/test_addonly_store.py tests/log/test_addonly_store_contract.py
 INSPECT_ASYNC_BACKEND=trio pytest tests/log/test_addonly_store.py
-pytest tests/log/test_addonly_store.py --runtrio
+pytest tests/log/test_addonly_store.py tests/log/test_addonly_store_contract.py --runtrio
 pytest tests/agent/test_bridge_approval.py -k addonly_store
 ```

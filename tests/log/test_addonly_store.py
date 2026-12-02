@@ -79,11 +79,12 @@ from inspect_ai.log._addonly._records import (
     SampleRecord,
     StartRecord,
 )
+from inspect_ai.log._addonly._s3 import S3Store, s3_client
 from inspect_ai.log._addonly._store import (
     AddOnlyStore,
     AddOnlyStoreError,
-    StoreLocation,
-    s3_client,
+    put,
+    put_start_and_check,
     sample_key_part,
 )
 from inspect_ai.log._addonly._validate import (
@@ -671,15 +672,15 @@ def test_eval_retry_after_cancel_in_close_validates(
     monkeypatch.setitem(cancel_gates, "cancelled", threading.Event())
     monkeypatch.setitem(cancel_gates, "s0_hook", threading.Event())
     monkeypatch.setitem(cancel_gates, "hook_timed_out", threading.Event())
-    put = AddOnlyStore._put
+    write = S3Store.write
 
-    def gated_put(self: AddOnlyStore, key: str, body: bytes) -> None:
+    def gated_write(self: S3Store, key: str, body: bytes) -> None:
         if key.endswith(f"/s0.1/1/{gated}"):
             cancel_gates["s0_closing"].set()
             assert cancel_gates["cancelled"].wait(timeout=30)
-        put(self, key, body)
+        write(self, key, body)
 
-    monkeypatch.setattr(AddOnlyStore, "_put", gated_put)
+    monkeypatch.setattr(S3Store, "write", gated_write)
     fail = tmp_path / "fail.json"
     fail.write_text("true")
     hooks("stuck_sample_end", "Waits in s0's sample end hook.")(StuckSampleEndHook)
@@ -2448,8 +2449,10 @@ def test_validate_nonce_prints_eval_nonce(clean_run: CleanRun) -> None:
     )
     assert eval_nonce(clean_run.store, clean_run.eval_id) == start.nonce
     store = clean_run.store
-    with pytest.raises(ValueError, match="no-such-eval: NoSuchKey"):
-        read_eval_nonce(store.url, "no-such-eval", store.client(store.validator))
+    with pytest.raises(ValueError, match="no-such-eval: .*NoSuchKey"):
+        read_eval_nonce(
+            S3Store(store.url, store.client(store.validator)), "no-such-eval"
+        )
 
 
 class _GetObjectUnreachable:
@@ -2470,7 +2473,7 @@ def test_validate_nonce_read_error_is_value_error(clean_run: CleanRun) -> None:
     store = clean_run.store
     client = _GetObjectUnreachable(store.client(store.validator))
     with pytest.raises(ValueError, match="Could not connect"):
-        read_eval_nonce(store.url, clean_run.eval_id, client)
+        read_eval_nonce(S3Store(store.url, client), clean_run.eval_id)
 
 
 @pytest.mark.parametrize("version", [None, "1", 0, STORE_VERSION + 1])
@@ -2880,7 +2883,7 @@ def test_store_read_refused_fails(clean_run: CleanRun, code: str) -> None:
     store = clean_run.store
     client = _GetObjectRefused(store.client(store.validator), code)
     with pytest.raises(ClientError, match=code):
-        validate_store(store.url, str(clean_run.log_dir), client=client)
+        validate_store(S3Store(store.url, client), str(clean_run.log_dir))
 
 
 class _GetObjectServerError:
@@ -2931,7 +2934,7 @@ def test_store_server_error_fails(clean_run: CleanRun, code: str, status: int) -
     key = f"{store.prefix}/{clean_run.sample_key(1)}"
     client = _GetObjectServerError(store.client(store.validator), key, code, status)
     with pytest.raises(ClientError, match=code):
-        validate_store(store.url, str(clean_run.log_dir), client=client)
+        validate_store(S3Store(store.url, client), str(clean_run.log_dir))
 
 
 @pytest.mark.parametrize(
@@ -3393,7 +3396,9 @@ def test_unreadable_policy_is_a_finding(clean_run: CleanRun) -> None:
     """A validator that cannot read the bucket policy says so."""
     store = clean_run.store
     client = _GetBucketPolicyRefused(store.client(store.validator))
-    findings = validate_store(store.url, str(clean_run.log_dir), client=client).findings
+    findings = validate_store(
+        S3Store(store.url, client), str(clean_run.log_dir)
+    ).findings
     assert [(f.kind, f.message) for f in findings] == [
         ("settings", "Cannot read the bucket policy: AccessDenied.")
     ]
@@ -3531,14 +3536,14 @@ def test_failed_eval_closing_write_warns(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Only the eval closing put fails: the finished eval stays a success."""
-    put = AddOnlyStore.put
+    write = S3Store.write
 
-    async def refuse_eval_closing(self: AddOnlyStore, key: str, body: bytes) -> None:
+    def refuse_eval_closing(self: S3Store, key: str, body: bytes) -> None:
         if key.count("/") == 1 and key.endswith(f"/{CLOSING}"):
             raise AddOnlyStoreError(f"refused {key}")
-        await put(self, key, body)
+        write(self, key, body)
 
-    monkeypatch.setattr(AddOnlyStore, "put", refuse_eval_closing)
+    monkeypatch.setattr(S3Store, "write", refuse_eval_closing)
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
     assert log.status == "success", log.error
     assert log.error is None
@@ -3564,14 +3569,14 @@ def test_writer_events_stay_out_of_the_sample(
     A warning logged in a put's worker thread, and an event recorded while the
     writer reads the sample buffer.
     """
-    put = AddOnlyStore._put
+    write = S3Store.write
     rows_after = SampleBufferDatabase.sample_rows_after
 
-    def warn_and_put(self: AddOnlyStore, key: str, body: bytes) -> None:
+    def warn_and_write(self: S3Store, key: str, body: bytes) -> None:
         logging.getLogger("urllib3.connectionpool").warning(
             "Connection pool is full, discarding connection"
         )
-        put(self, key, body)
+        write(self, key, body)
 
     def record_and_read(
         self: SampleBufferDatabase, *args: Any, **kwargs: Any
@@ -3579,7 +3584,7 @@ def test_writer_events_stay_out_of_the_sample(
         transcript().info("buffer read")
         return rows_after(self, *args, **kwargs)
 
-    monkeypatch.setattr(AddOnlyStore, "_put", warn_and_put)
+    monkeypatch.setattr(S3Store, "write", warn_and_write)
     monkeypatch.setattr(SampleBufferDatabase, "sample_rows_after", record_and_read)
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
     assert log.status == "success", log.error
@@ -3601,7 +3606,7 @@ async def test_put_retries_and_412_after_retry(
     The first send fails with a network error. With ``stored``, the put
     first reaches the store and only its response is lost.
     """
-    store = AddOnlyStore(StoreLocation.parse(evalhost_env.url))
+    store = S3Store(evalhost_env.url)
     other = evalhost_env.client(evalhost_env.evalhost)
     sends: list[str] = []
 
@@ -3612,7 +3617,7 @@ async def test_put_retries_and_412_after_retry(
         if stored:
             other.put_object(
                 Bucket=BUCKET,
-                Key=store.location.key("record"),
+                Key=f"{store.prefix}/record",
                 Body=b"{}",
                 IfNoneMatch="*",
             )
@@ -3622,18 +3627,18 @@ async def test_put_retries_and_412_after_retry(
     store._client.meta.events.register("before-send.s3.PutObject", first_send_fails)
     if stored:
         with pytest.raises(AddOnlyStoreError, match="PreconditionFailed.*own earlier"):
-            await store.put("record", b"{}")
+            await put(store, "record", b"{}")
     else:
-        await store.put("record", b"{}")
+        await put(store, "record", b"{}")
     assert len(sends) == 2
 
 
 async def test_start_check_error_is_a_store_error(evalhost_env: MotoStore) -> None:
     """An error of any type in the start check stops the eval as a store error."""
     client = _GetObjectUnreachable(evalhost_env.client(evalhost_env.evalhost))
-    store = AddOnlyStore(StoreLocation.parse(evalhost_env.url), client)
+    store = S3Store(evalhost_env.url, client)
     with pytest.raises(AddOnlyStoreError, match="Could not connect"):
-        await store.put_start_and_check(f"e/{START}", b"{}")
+        await put_start_and_check(store, f"e/{START}", b"{}")
 
 
 async def test_client_built_in_put_worker_thread(
@@ -3647,16 +3652,16 @@ async def test_client_built_in_put_worker_thread(
         threads.append(threading.current_thread())
         return build()
 
-    monkeypatch.setattr("inspect_ai.log._addonly._store.s3_client", recording_build)
-    store = AddOnlyStore(StoreLocation.parse(evalhost_env.url))
+    monkeypatch.setattr("inspect_ai.log._addonly._s3.s3_client", recording_build)
+    store = S3Store(evalhost_env.url)
     assert threads == []
-    await store.put(f"e/{START}", b"{}")
+    await put(store, f"e/{START}", b"{}")
     assert len(threads) == 1 and threads[0] is not threading.main_thread()
 
 
 def test_empty_store_url_refused(evalhost_env: MotoStore, tmp_path: Path) -> None:
     """An empty store URL is an error before any sample, not tamper-evident logs off."""
-    with pytest.raises(ValueError, match="s3://"):
+    with pytest.raises(ValueError, match="No add-only store"):
         run(agent_task(samples=1), tmp_path, tamper_evident_store="")
     assert list(tmp_path.iterdir()) == []
 
@@ -3664,7 +3669,7 @@ def test_empty_store_url_refused(evalhost_env: MotoStore, tmp_path: Path) -> Non
 # ------------------------------------------------------------------- writer
 
 
-class _GatedStore(AddOnlyStore):
+class _GatedPut:
     """Records put keys; the put of record 1 waits for ``gate``."""
 
     def __init__(self, fail: bool) -> None:
@@ -3672,7 +3677,7 @@ class _GatedStore(AddOnlyStore):
         self.fail = fail
         self.keys: list[str] = []
 
-    async def put(self, key: str, body: bytes) -> None:
+    async def __call__(self, store: AddOnlyStore, key: str, body: bytes) -> None:
         self.keys.append(key.rsplit("/", 1)[1])
         if key.endswith("/1"):
             await self.gate.wait()
@@ -3682,12 +3687,15 @@ class _GatedStore(AddOnlyStore):
 
 @pytest.mark.parametrize("fail", [False, True], ids=["confirmed", "failed"])
 async def test_writes_overlap_and_wait_for_earlier_numbers(
-    tmp_path: Path, fail: bool
+    tmp_path: Path, fail: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A boundary puts without waiting for an earlier put, then waits for it."""
     db = SampleBufferDatabase(location=str(tmp_path / "x.eval"), db_dir=tmp_path)
-    store = _GatedStore(fail)
-    writer = EvalRecordWriter(store, "e", "n").sample_writer(db, "s", 1, 1)
+    gated = _GatedPut(fail)
+    monkeypatch.setattr("inspect_ai.log._addonly._writer.put", gated)
+    writer = EvalRecordWriter(S3Store("s3://b/p"), "e", "n").sample_writer(
+        db, "s", 1, 1
+    )
 
     def record_event(event_id: str) -> None:
         db.insert_sample_rows(
@@ -3712,9 +3720,9 @@ async def test_writes_overlap_and_wait_for_earlier_numbers(
         # no new rows: puts nothing, but still waits for record 1
         tg.start_soon(boundary, "empty")
         await anyio.wait_all_tasks_blocked()
-        assert store.keys == ["1", "2"]
+        assert gated.keys == ["1", "2"]
         assert finished == []
-        store.gate.set()
+        gated.gate.set()
 
     assert sorted(finished) == sorted(
         ["first raised", "second raised", "empty raised"]

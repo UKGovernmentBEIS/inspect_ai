@@ -48,7 +48,7 @@ from inspect_ai.log import (
 from inspect_ai.log._addonly import (
     AddOnlyStoreError,
     EvalRecordWriter,
-    StoreLocation,
+    store_from_url,
 )
 from inspect_ai.log._condense import resolved_sample_summary
 from inspect_ai.log._log import (
@@ -341,7 +341,7 @@ class TaskLogger:
         # the prior log's `eval.created`, which this attempt's must follow
         self._prior_created = prior_created
         self._tamper_evident_store = (
-            StoreLocation.parse(tamper_evident_store)
+            store_from_url(tamper_evident_store)
             if tamper_evident_store is not None
             else None
         )
@@ -761,15 +761,17 @@ class TaskLogger:
 
     async def _start_addonly(self, prior_eval_id: str | None) -> None:
         """Start the eval's add-only store records, when a store is configured."""
-        location = self._tamper_evident_store
-        if location is None:
+        store = self._tamper_evident_store
+        if store is None:
             return
         if self._buffer_db is None:
             raise AddOnlyStoreError(
                 "Writing to an add-only store requires log_realtime (the sample buffer)."
             )
+        # a store of its own for each eval (a task retry reuses this logger),
+        # so each eval's client resolves credentials afresh
         self.addonly = await EvalRecordWriter.start(
-            location, self.eval.eval_id, prior_eval_id
+            store_from_url(store.url), self.eval.eval_id, prior_eval_id
         )
 
     async def start_sample(self, sample: EvalSampleSummary) -> None:

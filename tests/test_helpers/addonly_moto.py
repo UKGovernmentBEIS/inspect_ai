@@ -34,6 +34,7 @@ from typing import Any, NamedTuple, get_args
 import boto3
 import httpx
 
+from inspect_ai.log._addonly._s3 import S3Store
 from inspect_ai.log._addonly._validate import (
     FindingKind,
     ValidationReport,
@@ -190,7 +191,7 @@ class MotoStore:
         """
         with self._policy_in_place(resource, condition):
             return validate_store(
-                self.url, str(log_dir), client=self.client(self.validator)
+                S3Store(self.url, self.client(self.validator)), str(log_dir)
             )
 
     def validate_cli(

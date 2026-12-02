@@ -493,7 +493,7 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--tamper-evident-store",
         type=str,
         default=None,
-        help="s3://bucket/prefix of the add-only store for tamper-evident logs. Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
+        help="URL of the add-only store (s3://bucket/prefix) for tamper-evident logs. Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental.",
     )
     @click.option(
         "--notification",
@@ -2778,7 +2778,7 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     "--tamper-evident-store",
     type=str,
     default=None,
-    help="s3://bucket/prefix of the add-only store for tamper-evident logs, as for eval. The log doesn't record it, so a retry is told again.",
+    help="URL of the add-only store (s3://bucket/prefix) for tamper-evident logs, as for eval. The log doesn't record it, so a retry is told again.",
 )
 @scanner_options
 @common_options

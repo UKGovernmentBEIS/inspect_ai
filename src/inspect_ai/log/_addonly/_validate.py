@@ -17,7 +17,6 @@ latest rescore's closing record.
 """
 
 import json
-import re
 import sqlite3
 import tempfile
 from collections import defaultdict
@@ -26,8 +25,8 @@ from datetime import datetime
 from functools import reduce
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
+from urllib.parse import urlparse
 
-from botocore.exceptions import ClientError
 from pydantic import BaseModel, ValidationError
 
 from inspect_ai._eval.score import (
@@ -76,7 +75,7 @@ from ._records import (
     StartRecord,
     latest_marker,
 )
-from ._store import StoreLocation, error_code, s3_client, sample_key_part
+from ._store import AddOnlyStore, RecordVersion, sample_key_part
 
 FindingKind = Literal[
     "settings",
@@ -102,20 +101,6 @@ FindingKind = Literal[
 ]
 
 
-_STORE_READ_REFUSED = {
-    "AccessDenied",
-    "AllAccessDisabled",
-    "NoSuchBucket",
-    "InvalidAccessKeyId",
-    "SignatureDoesNotMatch",
-    "ExpiredToken",
-    "InvalidToken",
-}
-"""S3 error codes of a record read that stop the validator: its keys or the
-bucket, not the record. So does a server error (HTTP 5xx, after botocore's
-retries). Any other refusal is the record's malformed_record."""
-
-
 class NewerStoreVersionError(Exception):
     """A record has a store format version later than this inspect_ai reads."""
 
@@ -130,14 +115,14 @@ class Finding(BaseModel):
 class StoredRecordInfo(BaseModel):
     key: str
     arrival: datetime
-    """When S3 recorded the object's arrival (the host cannot set it)."""
+    """When the store recorded the record's arrival (the host cannot set it)."""
 
 
 class RescoreInfo(BaseModel):
     eval_id: str
     rescore_id: str
     arrival: datetime
-    """When S3 recorded the rescore's start record."""
+    """When the store recorded the rescore's start record."""
     action: ScoreAction
     original_results: EvalResults | None
     """The eval closing record's results (None without one)."""
@@ -224,101 +209,72 @@ class _ToCompare(NamedTuple):
     final: _FinalAttempt
 
 
-class _Version(NamedTuple):
-    key: str
-    version_id: str
-    arrival: datetime
-
-
-def validate_store(
-    store: str, log_dir: str, client: Any | None = None
-) -> ValidationReport:
-    """Check the add-only store at ``store`` and the .eval files in ``log_dir``.
+def validate_store(store: AddOnlyStore, log_dir: str) -> ValidationReport:
+    """Check the add-only store and the .eval files in ``log_dir``.
 
     Args:
-       store: ``s3://bucket/prefix`` of the add-only store (from the
-          validator's own configuration, never from a .eval file).
+       store: The add-only store, with the validator's read access (from
+          the validator's own configuration, never from a .eval file).
        log_dir: Directory holding the .eval copies.
-       client: boto3 S3 client with read access (default: from environment).
 
     Raises:
        NewerStoreVersionError: A record has a later store format version
           than this inspect_ai reads.
     """
-    location = StoreLocation.parse(store)
-    s3 = client if client is not None else s3_client()
-    findings = _check_settings(s3, location)
+    findings = [Finding(kind="settings", message=m) for m in store.settings()]
 
     # every version of every key; a second version means an overwrite got
-    # through, and a delete marker a delete
-    # (the prefix is listed without its trailing "/": moto's signature check
-    # fails on a "/" in this query parameter)
-    prefix = location.key("")
-    by_key: dict[str, list[_Version]] = defaultdict(list)
-    for page in s3.get_paginator("list_object_versions").paginate(
-        Bucket=location.bucket, Prefix=prefix.rstrip("/")
-    ):
-        for v in page.get("Versions", []):
-            if v["Key"].startswith(prefix):
-                by_key[v["Key"]].append(
-                    _Version(v["Key"], v["VersionId"], v["LastModified"])
-                )
-        for marker in page.get("DeleteMarkers", []):
-            if marker["Key"].startswith(prefix):
-                findings.append(
-                    Finding(
-                        kind="overwrite", key=marker["Key"], message="Delete marker."
-                    )
-                )
-    for key, versions in by_key.items():
-        if len(versions) > 1:
-            findings.append(
-                Finding(
-                    kind="overwrite",
-                    key=key,
-                    message=f"{len(versions)} versions: an overwrite got through. "
-                    "The earliest is used.",
-                )
-            )
+    # through, and a deleted entry a delete
+    listed = store.versions()
+    findings.extend(
+        Finding(
+            kind="overwrite", key=_display_key(store, v.key), message="Delete marker."
+        )
+        for v in listed
+        if v.deleted
+    )
+    by_key: dict[str, list[RecordVersion]] = defaultdict(list)
+    for v in listed:
+        if not v.deleted:
+            by_key[v.key].append(v)
+    findings.extend(
+        Finding(
+            kind="overwrite",
+            key=_display_key(store, key),
+            message=f"{len(versions)} versions: an overwrite got through. "
+            "The earliest is used.",
+        )
+        for key, versions in by_key.items()
+        if len(versions) > 1
+    )
 
     def read(key: str) -> bytes:
         """The key's earliest version.
 
-        Raises:
-           ValueError: S3 refused this record only (for example its storage
-              class), which eval-host keys can cause; a malformed_record.
-           ClientError: The validator cannot read the store, or S3 failed.
-        """
-        # S3 lists a key's versions newest first. Arrival times have whole
-        # seconds, so they cannot order versions stored in the same second.
-        earliest = by_key[key][-1]
-        try:
-            body: bytes = s3.get_object(
-                Bucket=location.bucket, Key=key, VersionId=earliest.version_id
-            )["Body"].read()
-        except ClientError as ex:
-            status = ex.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-            if error_code(ex) in _STORE_READ_REFUSED or status >= 500:
-                raise
-            raise ValueError(f"S3 refused the read: {error_code(ex)}.") from ex
-        return body
+        Arrival times have whole seconds, so they cannot order versions
+        stored in the same second; the listing's order does.
 
-    # group keys by eval id (the first part after the prefix), and rescore
+        Raises:
+           ValueError: The store refused this record only, which eval-host
+              keys can cause; a malformed_record.
+        """
+        return store.read(key, by_key[key][0].version)
+
+    # group keys by eval id (the first part), and rescore
     # keys ("rescores/<eval-id>/<rescore-id>/<last>") by eval and rescore id
     evals: dict[str, list[str]] = defaultdict(list)
     rescore_keys: dict[tuple[str, str], list[str]] = defaultdict(list)
     for key in by_key:
-        rel = key.removeprefix(prefix)
-        parts = rel.split("/")
+        parts = key.split("/")
         if parts[0] != RESCORES:
-            evals[parts[0]].append(rel)
+            evals[parts[0]].append(key)
         elif len(parts) == 4:
             rescore_keys[(parts[1], parts[2])].append(parts[3])
         else:
             findings.append(
                 Finding(
                     kind="malformed_record",
-                    key=key,
+                    key=_display_key(store, key),
                     message="Not a key a rescore writes.",
                 )
             )
@@ -334,7 +290,7 @@ def validate_store(
         if eval_id not in evals
     )
     stored = {
-        eval_id: _read_eval(eval_id, keys, lambda rel: read(location.key(rel)))
+        eval_id: _read_eval(eval_id, keys, read)
         for eval_id, keys in sorted(evals.items())
     }
     rescores = {
@@ -342,7 +298,7 @@ def validate_store(
             eval_id,
             rescore_id,
             lasts,
-            lambda rel: read(location.key(rel)),
+            read,
             stored[eval_id].nonce if eval_id in stored else None,
         )
         for (eval_id, rescore_id), lasts in sorted(rescore_keys.items())
@@ -370,7 +326,7 @@ def validate_store(
         evals=sorted(evals),
         records=sorted(
             (
-                StoredRecordInfo(key=v.key, arrival=v.arrival)
+                StoredRecordInfo(key=_display_key(store, v.key), arrival=v.arrival)
                 for versions in by_key.values()
                 for v in versions
             ),
@@ -402,9 +358,9 @@ def validate_store(
                 RescoreInfo(
                     eval_id=eval_id,
                     rescore_id=rescore_id,
-                    arrival=by_key[
-                        location.key(_rescore_name(eval_id, rescore_id), START)
-                    ][-1].arrival,
+                    arrival=by_key[f"{_rescore_name(eval_id, rescore_id)}/{START}"][
+                        0
+                    ].arrival,
                     action=r.start.action,
                     original_results=_original_results(stored.get(eval_id)),
                 )
@@ -416,7 +372,7 @@ def validate_store(
     )
 
 
-def read_eval_nonce(store: str, eval_id: str, client: Any | None = None) -> str:
+def read_eval_nonce(store: AddOnlyStore, eval_id: str) -> str:
     """The eval's nonce, from the latest version of its start record.
 
     A rescore of the eval writes it in each record. A second version is an
@@ -428,87 +384,20 @@ def read_eval_nonce(store: str, eval_id: str, client: Any | None = None) -> str:
        NewerStoreVersionError: The start record has a later store format
           version than this inspect_ai reads.
     """
-    location = StoreLocation.parse(store)
-    s3 = client if client is not None else s3_client()
-    key = location.key(eval_id, START)
+    key = f"{eval_id}/{START}"
     try:
-        body = s3.get_object(Bucket=location.bucket, Key=key)["Body"].read()
+        body = store.read(key, None)
     except Exception as ex:
-        reason = error_code(ex) if isinstance(ex, ClientError) else str(ex)
         raise ValueError(
-            f"Cannot read the start record of eval {eval_id}: {reason}."
+            f"Cannot read the start record of eval {eval_id}: {ex}"
         ) from ex
     return _parse_record(StartRecord, key, body).nonce
 
 
-def _check_settings(s3: Any, location: StoreLocation) -> list[Finding]:
-    return [
-        Finding(kind="settings", message=message)
-        for message in [
-            *_lock_problems(s3, location.bucket),
-            *_policy_problems(s3, location),
-        ]
-    ]
-
-
-def _lock_problems(s3: Any, bucket: str) -> list[str]:
-    try:
-        lock = s3.get_object_lock_configuration(Bucket=bucket).get(
-            "ObjectLockConfiguration", {}
-        )
-    except ClientError as ex:
-        if error_code(ex) == "ObjectLockConfigurationNotFoundError":
-            return ["Object Lock is not enabled on the bucket."]
-        return [f"Cannot read the Object Lock settings: {error_code(ex)}."]
-    mode = lock.get("Rule", {}).get("DefaultRetention", {}).get("Mode")
-    if lock.get("ObjectLockEnabled") != "Enabled" or mode != "COMPLIANCE":
-        return [f"Object Lock is not in COMPLIANCE mode: {lock}"]
-    return []
-
-
-def _policy_problems(s3: Any, location: StoreLocation) -> list[str]:
-    try:
-        policy = json.loads(s3.get_bucket_policy(Bucket=location.bucket)["Policy"])
-    except ClientError as ex:
-        if error_code(ex) != "NoSuchBucketPolicy":
-            return [f"Cannot read the bucket policy: {error_code(ex)}."]
-        policy = {}
-    if any(_requires_if_none_match(st, location) for st in policy.get("Statement", [])):
-        return []
-    return ["No bucket policy statement denies a put without If-None-Match."]
-
-
-def _requires_if_none_match(statement: dict[str, Any], location: StoreLocation) -> bool:
-    actions = statement.get("Action", [])
-    actions = [actions] if isinstance(actions, str) else actions
-    resources = statement.get("Resource", [])
-    resources = [resources] if isinstance(resources, str) else resources
-    return (
-        statement.get("Effect") == "Deny"
-        and statement.get("Principal") in ("*", {"AWS": "*"})
-        and any(a in ("s3:PutObject", "s3:*", "*") for a in actions)
-        and any(_covers_prefix(r, location) for r in resources)
-        # the whole condition: AWS joins conditions with AND, so any other
-        # one narrows the deny
-        and statement.get("Condition") == {"Null": {"s3:if-none-match": "true"}}
-    )
-
-
-def _covers_prefix(resource: str, location: StoreLocation) -> bool:
-    """Whether a policy Resource matches every object key under the store prefix.
-
-    S3 policies match ``*`` to any characters and ``?`` to one. A pattern
-    covers the prefix when it ends in ``*`` and matches the prefix's ARN
-    with that ``*`` matching any text, including none. The prefix's ARN takes
-    its partition (``aws``, ``aws-cn``, ``aws-us-gov``, ...) from the pattern.
-    """
-    parts = resource.split(":")
-    partition = parts[1] if len(parts) > 1 and parts[0] == "arn" else "aws"
-    arn = f"arn:{partition}:s3:::{location.bucket}/{location.key('')}"
-    pattern = "".join(
-        ".*" if c == "*" else "." if c == "?" else re.escape(c) for c in resource
-    )
-    return resource.endswith("*") and re.fullmatch(pattern, arn, re.DOTALL) is not None
+def _display_key(store: AddOnlyStore, key: str) -> str:
+    """The key as findings show it: under the store URL's path (``<prefix>/<key>`` on S3)."""
+    path = urlparse(store.url).path.strip("/")
+    return f"{path}/{key}" if path else key
 
 
 def _eval_files(log_dir: str) -> dict[str, list[str]]:

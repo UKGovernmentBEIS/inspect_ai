@@ -1,22 +1,16 @@
-"""Client for the add-only store: an S3 bucket that refuses overwrites.
+"""The add-only store: the interface each provider implements.
 
-Tamper-evident logs. See design/tamper-evident-logs-findings.md.
+Tamper-evident logs. See design/tamper-evident-logs-findings.md. A provider
+is one subclass of ``AddOnlyStore`` and one ``case`` in ``store_from_url``.
 """
 
-from functools import cached_property
-from typing import Any, NamedTuple
-from urllib.parse import quote
+import abc
+from collections.abc import Callable
+from datetime import datetime
+from typing import NamedTuple
+from urllib.parse import quote, urlparse
 
-import anyio
 import anyio.to_thread
-from botocore.exceptions import ClientError
-
-S3_MAX_ATTEMPTS = 8
-"""Attempts per S3 call, with botocore's standard retries.
-
-Its backoff waits at most 71 s over 8 attempts (36 s on average). The plan
-leaves the limit open.
-"""
 
 
 class AddOnlyStoreError(Exception):
@@ -27,153 +21,104 @@ class AddOnlyStoreError(Exception):
     """
 
 
-class StoreLocation(NamedTuple):
-    bucket: str
-    prefix: str
+class RecordVersion(NamedTuple):
+    """One entry of the store's listing."""
 
-    @classmethod
-    def parse(cls, url: str) -> "StoreLocation":
-        if not url.startswith("s3://"):
-            raise ValueError(f"Add-only store must be an s3:// URL: {url}")
-        bucket, _, prefix = url.removeprefix("s3://").partition("/")
-        return cls(bucket, prefix.strip("/"))
+    key: str
+    """Relative to the store URL, for example ``<eval-id>/start``."""
+    version: str | None
+    """Pins the listed value. None only where a key's value never changes."""
+    arrival: datetime
+    """Set by the store, not by the writer."""
+    deleted: bool = False
+    """Records a delete; has no body."""
 
-    def key(self, *parts: str) -> str:
-        return "/".join([self.prefix, *parts] if self.prefix else parts)
+
+class AddOnlyStore(abc.ABC):
+    """A store that keeps every record an eval adds, with what the validator reads.
+
+    The eval host may add records, and must not read, overwrite or delete
+    them. The validator reads, from outside the eval. Methods are
+    synchronous: the writer runs them in worker threads, at the same time
+    from many samples, so ``write`` must be thread safe.
+
+    The constructor only parses the URL: no client, no network I/O.
+    """
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    @abc.abstractmethod
+    def write(self, key: str, body: bytes) -> None:
+        """Create the record. Raise on any failure, also when the key exists."""
+
+    @abc.abstractmethod
+    def check_setup(self, key: str, body: bytes) -> None:
+        """After the start record at ``key``, try what the store must refuse.
+
+        Raise on a wrong setup. This finds setup mistakes; it is not a
+        security check (a compromised host can report anything).
+        """
+
+    @abc.abstractmethod
+    def settings(self) -> list[str]:
+        """One message per wrong setting, and one per setting it cannot read."""
+
+    @abc.abstractmethod
+    def versions(self) -> list[RecordVersion]:
+        """Every entry under the URL. Each key's non-deleted versions are oldest first."""
+
+    @abc.abstractmethod
+    def read(self, key: str, version: str | None) -> bytes:
+        """The value pinned by ``version``, or the current value when None.
+
+        Raises:
+           ValueError: This record only is unreadable (a malformed_record).
+              Any other error stops the validator.
+        """
+
+
+async def put(store: AddOnlyStore, key: str, body: bytes) -> None:
+    """``store.write`` in a worker thread.
+
+    Any error becomes ``AddOnlyStoreError``, which stops the sample with no
+    sample retry. Each provider retries in its own SDK.
+    """
+    await _fail_closed(store.write, key, body)
+
+
+async def put_start_and_check(store: AddOnlyStore, key: str, body: bytes) -> None:
+    """``put`` the start record, then ``store.check_setup`` in a worker thread."""
+    await put(store, key, body)
+    await _fail_closed(store.check_setup, key, body)
+
+
+async def _fail_closed(
+    action: Callable[[str, bytes], None], key: str, body: bytes
+) -> None:
+    try:
+        await anyio.to_thread.run_sync(action, key, body)
+    except AddOnlyStoreError:
+        raise
+    except Exception as ex:
+        raise AddOnlyStoreError(f"Add-only store failed for '{key}': {ex}") from ex
+
+
+def store_from_url(url: str) -> AddOnlyStore:
+    """The provider for the URL's scheme.
+
+    Raises:
+       ValueError: No provider has the scheme, or the URL is not valid for it.
+    """
+    match urlparse(url).scheme:
+        case "s3":
+            from ._s3 import S3Store
+
+            return S3Store(url)
+        case scheme:
+            raise ValueError(f"No add-only store for '{scheme}://': {url!r}")
 
 
 def sample_key_part(sample_id: str | int, epoch: int) -> str:
     """``<sample-id>.<epoch>`` with the sample id URL-encoded."""
     return f"{quote(str(sample_id), safe='')}.{epoch}"
-
-
-def s3_client() -> Any:
-    """A boto3 S3 client (honours ``AWS_ENDPOINT_URL`` and the usual credentials).
-
-    From a fresh session: the default session caches the credentials it
-    first resolved. The pool has enough connections for the eval's puts at
-    once, so urllib3 does not discard connections and warn that the pool is
-    full.
-    """
-    import boto3
-    from botocore.config import Config
-
-    config = Config(
-        max_pool_connections=50,
-        retries={"total_max_attempts": S3_MAX_ATTEMPTS, "mode": "standard"},
-    )
-    return boto3.session.Session().client("s3", config=config)
-
-
-def error_code(ex: ClientError) -> str:
-    return str(ex.response.get("Error", {}).get("Code", ""))
-
-
-class AddOnlyStore:
-    """Puts records with ``If-None-Match: *``, so an existing key is never replaced.
-
-    Uses the synchronous boto3 client in a worker thread, so it works under
-    both asyncio and trio (raw boto3, not fsspec, so no fsspec event loop).
-    """
-
-    def __init__(self, location: StoreLocation, client: Any | None = None) -> None:
-        self.location = location
-        if client is not None:
-            self._client = client
-
-    @cached_property
-    def _client(self) -> Any:
-        """Built on first use, in a put's worker thread: the credential lookup can block."""
-        return s3_client()
-
-    async def put(self, key: str, body: bytes) -> None:
-        """Put a record; botocore retries network errors, throttling and 5xx.
-
-        Any 412 fails the write, also one after a retried put: the host
-        cannot read the store to tell its own lost put from a record another
-        writer added first.
-        """
-        try:
-            await anyio.to_thread.run_sync(self._put, key, body)
-        except Exception as ex:
-            raise AddOnlyStoreError(_put_error(key, ex)) from ex
-
-    def _put(self, key: str, body: bytes) -> None:
-        self._client.put_object(
-            Bucket=self.location.bucket,
-            Key=self.location.key(key),
-            Body=body,
-            IfNoneMatch="*",
-        )
-
-    async def put_start_and_check(self, key: str, body: bytes) -> None:
-        """Write the start record, then try what the store must refuse.
-
-        The eval host's role cannot read the bucket policy, so it tries the
-        actions that must fail: the same put again (412), and reading and
-        deleting the record (denied). It also reads the Object Lock settings.
-        This catches setup mistakes; it is not a security check (a
-        compromised host can report anything).
-        """
-        await self.put(key, body)
-        try:
-            await anyio.to_thread.run_sync(self._check, key, body)
-        except AddOnlyStoreError:
-            raise
-        except Exception as ex:
-            raise AddOnlyStoreError(f"Add-only store check failed: {ex}") from ex
-
-    def _check(self, key: str, body: bytes) -> None:
-        full_key = self.location.key(key)
-        bucket = self.location.bucket
-
-        def refused(action: str, codes: set[str], fn: Any, **kwargs: Any) -> None:
-            try:
-                fn(Bucket=bucket, Key=full_key, **kwargs)
-            except ClientError as ex:
-                if error_code(ex) in codes:
-                    return
-                raise AddOnlyStoreError(
-                    f"Add-only store check: {action} failed with "
-                    f"{error_code(ex)}, expected {sorted(codes)}"
-                ) from ex
-            raise AddOnlyStoreError(
-                f"Add-only store check: {action} succeeded but must be refused"
-            )
-
-        refused(
-            "overwrite with If-None-Match",
-            {"PreconditionFailed"},
-            self._client.put_object,
-            Body=body,
-            IfNoneMatch="*",
-        )
-        refused("read", {"AccessDenied"}, self._client.get_object)
-        refused("delete", {"AccessDenied"}, self._client.delete_object)
-
-        try:
-            lock = self._client.get_object_lock_configuration(Bucket=bucket)[
-                "ObjectLockConfiguration"
-            ]
-        except ClientError as ex:
-            raise AddOnlyStoreError(
-                f"Add-only store check: cannot read Object Lock settings: {ex}"
-            ) from ex
-        mode = lock.get("Rule", {}).get("DefaultRetention", {}).get("Mode")
-        if lock.get("ObjectLockEnabled") != "Enabled" or mode != "COMPLIANCE":
-            raise AddOnlyStoreError(
-                f"Add-only store check: bucket '{bucket}' needs Object Lock with "
-                f"default retention in COMPLIANCE mode (found {lock})"
-            )
-
-
-def _put_error(key: str, ex: Exception) -> str:
-    if not isinstance(ex, ClientError):
-        return f"Add-only store write failed for '{key}': {ex}"
-    retried = ex.response.get("ResponseMetadata", {}).get("RetryAttempts", 0) > 0
-    lost_put = (
-        " The record may be this eval's own earlier put whose response was lost."
-        if error_code(ex) == "PreconditionFailed" and retried
-        else ""
-    )
-    return f"Add-only store refused record '{key}': {error_code(ex)} ({ex}).{lost_put}"

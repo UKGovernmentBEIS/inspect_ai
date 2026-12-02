@@ -60,7 +60,7 @@ from inspect_ai.event._tree import (
 from inspect_ai.log import (
     EvalLog,
 )
-from inspect_ai.log._addonly import RescoreRecordWriter, StoreLocation
+from inspect_ai.log._addonly import RescoreRecordWriter, store_from_url
 from inspect_ai.log._addonly._records import latest_marker
 from inspect_ai.log._addonly._writer import rescore_nonce
 from inspect_ai.log._condense import (
@@ -144,7 +144,7 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
-       tamper_evident_store: `s3://bucket/prefix` of the add-only store of a
+       tamper_evident_store: URL of the add-only store (`s3://bucket/prefix`) of a
            tamper-evident log, as `eval()` takes it. The rescore writes its
            new scores and events there, so the rescored log validates.
            Requires the eval's nonce in the `INSPECT_TAMPER_EVIDENT_NONCE`
@@ -300,7 +300,7 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
-       tamper_evident_store: `s3://bucket/prefix` of the add-only store of a
+       tamper_evident_store: URL of the add-only store (`s3://bucket/prefix`) of a
          tamper-evident log, as `eval()` takes it. The rescore writes its new
          scores and events there before each sample is yielded back, so the
          rescored log validates. Requires the eval's nonce in the
@@ -396,7 +396,7 @@ async def score_async(
 
     addonly = (
         await RescoreRecordWriter.start(
-            StoreLocation.parse(tamper_evident_store),
+            store_from_url(tamper_evident_store),
             log.eval.eval_id,
             nonce,
             action,

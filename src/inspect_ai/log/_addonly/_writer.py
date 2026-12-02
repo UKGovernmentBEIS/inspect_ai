@@ -44,7 +44,13 @@ from ._records import (
     SampleRecord,
     StartRecord,
 )
-from ._store import AddOnlyStore, AddOnlyStoreError, StoreLocation, sample_key_part
+from ._store import (
+    AddOnlyStore,
+    AddOnlyStoreError,
+    put,
+    put_start_and_check,
+    sample_key_part,
+)
 
 
 def _body(record: BaseModel) -> bytes:
@@ -63,7 +69,7 @@ class EvalRecordWriter:
     @classmethod
     async def start(
         cls,
-        location: StoreLocation,
+        store: AddOnlyStore,
         eval_id: str,
         prior_eval_id: str | None = None,
     ) -> "EvalRecordWriter":
@@ -72,8 +78,9 @@ class EvalRecordWriter:
         ``prior_eval_id`` is the eval a retry reuses samples from.
         """
         with suppress_events():
-            writer = cls(AddOnlyStore(location), eval_id, secrets.token_hex(32))
-            await writer.store.put_start_and_check(
+            writer = cls(store, eval_id, secrets.token_hex(32))
+            await put_start_and_check(
+                store,
                 f"{eval_id}/{START}",
                 _body(
                     StartRecord(
@@ -109,7 +116,8 @@ class EvalRecordWriter:
         ``logged`` is each ``(sample_id, epoch)`` in the .eval file at finish.
         """
         with suppress_events():
-            await self.store.put(
+            await put(
+                self.store,
                 f"{self.eval_id}/{CLOSING}",
                 _body(
                     EvalClosingRecord(
@@ -190,8 +198,10 @@ class SampleRecordWriter:
             # before it starts, after its sequence number was taken, and the
             # cancelled sample could not then write its closing record
             with anyio.CancelScope(shield=True):
-                await self._eval.store.put(
-                    self._ref.key(self._eval.eval_id, str(seq)), _body(record)
+                await put(
+                    self._eval.store,
+                    self._ref.key(self._eval.eval_id, str(seq)),
+                    _body(record),
                 )
         except BaseException as ex:
             self._failure = self._failure or AddOnlyStoreError(
@@ -211,7 +221,8 @@ class SampleRecordWriter:
             if self._failure is not None:
                 return
             await self.write()
-            await self._eval.store.put(
+            await put(
+                self._eval.store,
                 self._ref.key(self._eval.eval_id, CLOSING),
                 _body(
                     SampleClosingRecord(
@@ -258,19 +269,16 @@ class RescoreRecordWriter:
     @classmethod
     async def start(
         cls,
-        location: StoreLocation,
+        store: AddOnlyStore,
         eval_id: str,
         nonce: str,
         action: Literal["append", "overwrite"],
     ) -> "RescoreRecordWriter":
         """Write the start record and check the store's settings, as an eval does."""
         with suppress_events():
-            writer = cls(
-                AddOnlyStore(location),
-                RescoreRef(eval_id=eval_id, rescore_id=uuid()),
-                nonce,
-            )
-            await writer.store.put_start_and_check(
+            writer = cls(store, RescoreRef(eval_id=eval_id, rescore_id=uuid()), nonce)
+            await put_start_and_check(
+                store,
                 writer._key(START),
                 _body(
                     RescoreStartRecord(
@@ -306,7 +314,8 @@ class RescoreRecordWriter:
         events: list[Event],
     ) -> None:
         with suppress_events():
-            await self.store.put(
+            await put(
+                self.store,
                 self._key(sample_key_part(sample_id, epoch)),
                 _body(
                     RescoreSampleRecord(
@@ -324,7 +333,8 @@ class RescoreRecordWriter:
 
     async def close(self, results: EvalResults | None) -> None:
         with suppress_events():
-            await self.store.put(
+            await put(
+                self.store,
                 self._key(CLOSING),
                 _body(
                     RescoreClosingRecord(

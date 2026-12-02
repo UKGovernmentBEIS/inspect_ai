@@ -13,7 +13,7 @@ from inspect_ai.log._log import EvalResults
     type=str,
     required=True,
     envvar="INSPECT_VALIDATE_STORE",
-    help="s3://bucket/prefix of the add-only store. Taken from this option, "
+    help="URL of the add-only store (s3://bucket/prefix). Taken from this option, "
     "never from a .eval file. Use one prefix per log directory: every eval "
     "under the prefix with no .eval file in LOG_DIR is reported.",
 )
@@ -44,17 +44,20 @@ def validate_command(
     any finding. A pass covers the .eval fields the store holds (see the success line),
     not that the run was honest: records written after a compromise pass too.
     """
+    from inspect_ai.log._addonly import store_from_url
     from inspect_ai.log._addonly._validate import (
         NewerStoreVersionError,
         read_eval_nonce,
         validate_store,
     )
 
+    addonly_store = store_from_url(store)
+
     if nonce_eval_id is not None:
         if log_dir is not None:
             raise click.UsageError("--nonce takes no LOG_DIR.")
         try:
-            click.echo(read_eval_nonce(store, nonce_eval_id))
+            click.echo(read_eval_nonce(addonly_store, nonce_eval_id))
         except (ValueError, NewerStoreVersionError) as ex:
             raise PrerequisiteError(str(ex)) from ex
         return
@@ -62,7 +65,7 @@ def validate_command(
         raise click.UsageError("Missing argument 'LOG_DIR'.")
 
     try:
-        report = validate_store(store, log_dir)
+        report = validate_store(addonly_store, log_dir)
     except NewerStoreVersionError as ex:
         raise PrerequisiteError(str(ex)) from ex
     if verbose:
