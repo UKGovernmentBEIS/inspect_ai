@@ -1,7 +1,7 @@
 """Tests for the OpenRouter provider's Anthropic prompt-caching support."""
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -10,8 +10,11 @@ from openai import BadRequestError
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.openrouter import (
+    ErrorResponse,
     OpenRouterAPI,
+    OpenRouterError,
     _add_anthropic_cache_markers,
     _apply_cache_creation_usage,
 )
@@ -966,100 +969,175 @@ async def test_openrouter_responses_api_does_not_send_explicit_cache_fields(
                 assert "prompt_cache_breakpoint" not in block
 
 
-# -- Upstream provider errors wrapped in a 400 ----------------------------------
+# -- Context overflow errors ----------------------------------------------------
 
-# DeepInfra's body for meta-llama/llama-4-scout, as OpenRouter returned it
-DEEPINFRA_CONTEXT_OVERFLOW = (
-    "This model's maximum context length is 131072 tokens. However, you requested "
-    "65536 output tokens and your prompt contains at least 65537 input tokens, for a "
-    "total of at least 131073 tokens. Please reduce the length of the input prompt or "
-    "the number of requested output tokens. (parameter=input_tokens, value=65537)"
-)
+# Error bodies as OpenRouter returned them for a prompt that did not fit, by who
+# rejected it. `message` and `metadata.raw` are verbatim, request ids removed.
+OVERFLOW_BODIES: dict[str, tuple[dict[str, Any], str]] = {
+    "openrouter-length-check": (
+        {
+            "message": "This endpoint's maximum context length is 128000 tokens. However, you requested about 329727 tokens (329727 of text input). Please reduce the length of the input, or use the context-compression plugin to compress your prompt automatically.",
+            "code": 400,
+            "metadata": {"provider_name": None},
+        },
+        "This endpoint's maximum context length is 128000 tokens. However, you requested about 329727 tokens (329727 of text input). Please reduce the length of the input, or use the context-compression plugin to compress your prompt automatically.",
+    ),
+    "deepinfra-output-reserved": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"error":{"message":"This model\'s maximum context length is 131072 tokens. However, you requested 65536 output tokens and your prompt contains at least 65537 input tokens, for a total of at least 131073 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=65537)","type":"invalid_request_error","param":null,"code":null}}',
+                "provider_name": "DeepInfra",
+                "is_byok": False,
+            },
+        },
+        "This model's maximum context length is 131072 tokens. However, you requested 65536 output tokens and your prompt contains at least 65537 input tokens, for a total of at least 131073 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=65537)",
+    ),
+    "deepinfra-code-only": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"error":{"message":"Input too long: 144575 input tokens, limit is 131072 for this model","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}',
+                "provider_name": "DeepInfra",
+                "is_byok": False,
+                "provider_error_code": "context_length_exceeded",
+            },
+        },
+        "Input too long: 144575 input tokens, limit is 131072 for this model",
+    ),
+    "azure": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{\n  "error": {\n    "message": "This model\'s maximum context length is 128000 tokens. However, your messages resulted in 140939 tokens. Please reduce the length of the messages.",\n    "type": "invalid_request_error",\n    "param": "messages",\n    "code": "context_length_exceeded"\n  }\n}',
+                "provider_name": "Azure",
+                "is_byok": False,
+                "provider_error_code": "context_length_exceeded",
+            },
+        },
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 140939 tokens. Please reduce the length of the messages.",
+    ),
+    "anthropic-on-vertex": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 301803 tokens > 200000 maximum"}}',
+                "provider_name": "Google",
+                "is_byok": False,
+            },
+        },
+        "prompt is too long: 301803 tokens > 200000 maximum",
+    ),
+    "mistral": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"object":"error","message":"Prompt 575530 > 256000 maximum context length","type":"invalid_request_prompt_too_long","param":null,"code":"3059","raw_status_code":400}',
+                "provider_name": "Mistral",
+                "is_byok": False,
+            },
+        },
+        "Prompt 575530 > 256000 maximum context length",
+    ),
+    "bedrock-nova": (
+        {
+            "message": "The model returned the following errors: Input Tokens Exceeded: Number of input tokens exceeds maximum length. Please update the input to try again.",
+            "code": 400,
+            "metadata": {"error_type": "invalid_request"},
+        },
+        "The model returned the following errors: Input Tokens Exceeded: Number of input tokens exceeds maximum length. Please update the input to try again.",
+    ),
+}
 
-
-def _provider_returned_error(raw: Any) -> BadRequestError:
-    body = {
+# 400s that are not a context overflow
+OTHER_BODIES: dict[str, Any] = {
+    "provider-says-nothing": {
         "message": "Provider returned error",
         "code": 400,
-        "metadata": {"raw": raw, "provider_name": "DeepInfra", "is_byok": False},
-    }
+        "metadata": {
+            "raw": '{"error":{"message":"Invalid request","type":"invalid_request_error","param":null,"code":null}}',
+            "provider_name": "DeepInfra",
+            "is_byok": False,
+        },
+    },
+    "other-upstream-400": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {"raw": '{"error":{"message":"Unsupported value"}}'},
+    },
+    "raw-not-a-string": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {"raw": {"error": {"message": "maximum context length"}}},
+    },
+    "no-metadata": {"message": "Provider returned error", "code": 400},
+    "not-a-dict": "maximum context length",
+}
+
+
+def _bad_request(body: Any) -> BadRequestError:
     request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
     return BadRequestError(
-        "Error code: 400 - Provider returned error",
+        "Error code: 400",
         response=httpx2.Response(400, request=request, json={"error": body}),
         body=body,
     )
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        json.dumps(
-            {
-                "error": {
-                    "message": DEEPINFRA_CONTEXT_OVERFLOW,
-                    "type": "invalid_request_error",
-                    "param": None,
-                    "code": None,
-                }
-            }
-        ),
-        json.dumps({"error": DEEPINFRA_CONTEXT_OVERFLOW}),
-        json.dumps({"message": DEEPINFRA_CONTEXT_OVERFLOW}),
-        json.dumps({"error": "Bad Request", "message": DEEPINFRA_CONTEXT_OVERFLOW}),
-        DEEPINFRA_CONTEXT_OVERFLOW,
-    ],
-    ids=[
-        "openai-shape",
-        "error-string",
-        "message-only",
-        "error-string-and-message",
-        "plain-text",
-    ],
-)
-def test_upstream_context_overflow_is_model_length(raw: str) -> None:
+@pytest.mark.parametrize("case", OVERFLOW_BODIES)
+def test_context_overflow_400_is_model_length(case: str) -> None:
+    body, message = OVERFLOW_BODIES[case]
     api = _make_api("meta-llama/llama-4-scout")
 
-    output = api.handle_bad_request(_provider_returned_error(raw))
-
-    assert isinstance(output, ModelOutput)
-    assert output.stop_reason == "model_length"
-    assert output.completion == DEEPINFRA_CONTEXT_OVERFLOW
-
-
-def test_upstream_context_overflow_signalled_by_code_is_model_length() -> None:
-    message = "Please reduce the length of the messages or completion."
-    raw = json.dumps(
-        {
-            "error": {
-                "message": message,
-                "type": "invalid_request_error",
-                "code": "context_length_exceeded",
-            }
-        }
-    )
-    api = _make_api("openai/gpt-oss-120b")
-
-    output = api.handle_bad_request(_provider_returned_error(raw))
+    output = api.handle_bad_request(_bad_request(body))
 
     assert isinstance(output, ModelOutput)
     assert output.stop_reason == "model_length"
     assert output.completion == message
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        json.dumps({"error": {"message": "Unsupported value: 'temperature'"}}),
-        "upstream connect error",
-        "",
-        None,
-        {"error": {"message": DEEPINFRA_CONTEXT_OVERFLOW}},
-    ],
-    ids=["other-400", "plain-text", "empty", "missing", "not-a-string"],
-)
-def test_other_upstream_400_is_still_an_error(raw: Any) -> None:
+@pytest.mark.parametrize("case", OTHER_BODIES)
+def test_other_400_is_still_an_error(case: str) -> None:
     api = _make_api("meta-llama/llama-4-scout")
-    ex = _provider_returned_error(raw)
+    ex = _bad_request(OTHER_BODIES[case])
 
     assert api.handle_bad_request(ex) is ex
+
+
+@pytest.mark.anyio
+async def test_context_overflow_inside_a_200_response_is_model_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body, message = OVERFLOW_BODIES["bedrock-nova"]
+
+    async def generate(*args: Any, **kwargs: Any) -> ModelOutput:
+        # what on_response raises for this body
+        raise OpenRouterError(cast(ErrorResponse, body))
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _make_api("amazon/nova-micro-v1")
+
+    output = await api.generate([], [], "none", GenerateConfig())
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == message
+
+
+@pytest.mark.anyio
+async def test_other_error_inside_a_200_response_is_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def generate(*args: Any, **kwargs: Any) -> ModelOutput:
+        raise OpenRouterError(OTHER_BODIES["other-upstream-400"])
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _make_api("amazon/nova-micro-v1")
+
+    with pytest.raises(OpenRouterError):
+        await api.generate([], [], "none", GenerateConfig())

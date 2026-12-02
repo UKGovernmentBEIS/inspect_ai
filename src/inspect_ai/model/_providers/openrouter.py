@@ -80,15 +80,27 @@ class OpenRouterError(Exception):
         )
 
 
-def upstream_error_body(body: object) -> str | None:
-    """The upstream provider's error body in an OpenRouter error body.
+def context_overflow_output(model_name: str, body: object) -> ModelOutput | None:
+    """Model output for an OpenRouter error body that reports a full context, else None.
 
-    OpenRouter puts the provider's response in `metadata.raw`, as a string that
-    is usually the provider's JSON error body.
+    The overflow is reported in one of two places. OpenRouter's own length check
+    and some providers' errors put it in `message`. Other provider errors arrive
+    as "Provider returned error" with the provider's body in `metadata.raw`. The
+    whole of each is matched: some providers signal the overflow in `code` and
+    not in the message.
     """
-    metadata = body.get("metadata") if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        return None
+    metadata = body.get("metadata")
     raw = metadata.get("raw") if isinstance(metadata, dict) else None
-    return raw if isinstance(raw, str) and raw else None
+    for text in (raw, body.get("message")):
+        if isinstance(text, str) and any(
+            marker in text.lower() for marker in CONTEXT_WINDOW_MARKERS
+        ):
+            return ModelOutput.from_content(
+                model_name, content=upstream_message(text), stop_reason="model_length"
+            )
+    return None
 
 
 class OpenRouterAPI(OpenAICompatibleAPI):
@@ -286,19 +298,9 @@ class OpenRouterAPI(OpenAICompatibleAPI):
 
     @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
-        # An upstream provider's error arrives with the message "Provider returned
-        # error" and the provider's own body in metadata.raw. Match the whole body:
-        # some providers signal the overflow in `code` and not in the message
-        upstream = upstream_error_body(ex.body)
-        if upstream is not None and any(
-            marker in upstream.lower() for marker in CONTEXT_WINDOW_MARKERS
-        ):
-            return ModelOutput.from_content(
-                self.model_name,
-                content=upstream_message(upstream),
-                stop_reason="model_length",
-            )
-        return super().handle_bad_request(ex)
+        return context_overflow_output(
+            self.model_name, ex.body
+        ) or super().handle_bad_request(ex)
 
     @override
     def on_response(self, response: dict[str, Any]) -> None:
@@ -337,7 +339,14 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # Delegate to the OpenAI-compatible base and post-process usage to
         # surface Anthropic-style cache_creation_input_tokens (which OpenRouter
         # passes through for Anthropic-routed models but the base does not parse).
-        result = await super().generate(input, tools, tool_choice, config)
+        try:
+            result = await super().generate(input, tools, tool_choice, config)
+        except OpenRouterError as ex:
+            # an error returned inside a 200 response (see on_response)
+            overflow = context_overflow_output(self.model_name, ex.response)
+            if overflow is None:
+                raise
+            return overflow
         if isinstance(result, tuple):
             output, call = result
             if isinstance(output, ModelOutput):
