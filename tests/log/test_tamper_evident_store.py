@@ -2584,7 +2584,7 @@ def string_id_run(store: MotoStore, log_dir: Path, **kwargs: Any) -> EvalLog:
     return log
 
 
-def disposition(tmp_path: Path, command: str, *options: str) -> Callable[[str], None]:
+def disposition(command: str, *options: str) -> Callable[[str], None]:
     def apply(location: str) -> None:
         result = CliRunner().invoke(
             log_command,
@@ -2612,9 +2612,14 @@ def rewrite(change: Callable[[EvalLog], EvalLog]) -> Callable[[str], None]:
     return apply
 
 
-def edit_score_a(log: EvalLog) -> EvalLog:
-    edit_score(log, "a", "includes", ScoreEdit(value="I"))
-    return log
+def edit_score_a(
+    edit: ScoreEdit, recompute_metrics: bool = True
+) -> Callable[[EvalLog], EvalLog]:
+    def change(log: EvalLog) -> EvalLog:
+        edit_score(log, "a", "includes", edit, recompute_metrics=recompute_metrics)
+        return log
+
+    return change
 
 
 def invalidate_a(log: EvalLog) -> EvalLog:
@@ -2624,7 +2629,17 @@ def invalidate_a(log: EvalLog) -> EvalLog:
     )
 
 
-@pytest.mark.parametrize("change", ["exclude", "zero", "edit_score", "invalidate"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "exclude",
+        "zero",
+        "edit_score",
+        "edit_score_explanation",
+        "edit_score_no_recompute",
+        "invalidate",
+    ],
+)
 def test_log_change_after_run(
     evalhost_env: MotoStore,
     tmp_path: Path,
@@ -2634,17 +2649,24 @@ def test_log_change_after_run(
     """Honest changes to a stored log after the run, which write nothing to the store.
 
     `inspect log exclude`, `inspect log zero` and `edit_score()` change sample
-    a's scores, add a score edit event and recompute the eval's results.
-    `invalidate_samples()` changes only fields the validator does not compare.
+    a's scores, add a score edit event and recompute the eval's results,
+    which differ only when the score's value changed and the metrics are
+    recomputed (not for an edit of its explanation, or with
+    `recompute_metrics=False`). `invalidate_samples()` changes only fields
+    the validator does not compare.
     """
     log_dir = tmp_path / "logs"
     log = string_id_run(evalhost_env, log_dir)
     apply = {
-        "exclude": lambda: disposition(tmp_path, "exclude"),
-        "zero": lambda: disposition(
-            tmp_path, "zero", "--from", empty_attempt_log(tmp_path)
+        "exclude": lambda: disposition("exclude"),
+        "zero": lambda: disposition("zero", "--from", empty_attempt_log(tmp_path)),
+        "edit_score": lambda: rewrite(edit_score_a(ScoreEdit(value="I"))),
+        "edit_score_explanation": lambda: rewrite(
+            edit_score_a(ScoreEdit(explanation="edited"))
         ),
-        "edit_score": lambda: rewrite(edit_score_a),
+        "edit_score_no_recompute": lambda: rewrite(
+            edit_score_a(ScoreEdit(value="I"), recompute_metrics=False)
+        ),
         "invalidate": lambda: rewrite(invalidate_a),
     }[change]()
     apply(log.location)
@@ -2656,11 +2678,15 @@ def test_log_change_after_run(
         assert result.exit_code == 0, result.output
         assert result.findings() == [], result.output
         return
-    assert_fails_with(result, "score_mismatch", "event_mismatch", "eval_mismatch")
+    results_changed = change not in (
+        "edit_score_explanation",
+        "edit_score_no_recompute",
+    )
+    assert result.exit_code != 0, result.output
     assert sorted(
         (kind, rest.partition(":")[0]) for kind, rest in result.findings()
     ) == [
-        ("eval_mismatch", eval_id),
+        *([("eval_mismatch", eval_id)] if results_changed else []),
         ("event_mismatch", f"{eval_id}/a.1/1"),
         ("score_mismatch", f"{eval_id}/a.1/1"),
     ], result.output
@@ -2694,22 +2720,45 @@ def test_convert_chunked_fails_validation(
     assert converted.exit_code == 0, converted.output
     result = validate_cli(evalhost_env, out)
     assert_fails_with(result, "unstored_sample", "missing_sample")
-    assert sorted(
-        rest.partition(":")[0]
-        for kind, rest in result.findings()
-        if kind == "missing_sample"
-    ) == [f"{log.eval.eval_id}/a.1/1", f"{log.eval.eval_id}/b.1/1"], result.output
+    eval_id = log.eval.eval_id
+    keys = [rest.partition(":")[0] for _, rest in result.findings()]
+    members = [
+        "sample.json",
+        "skeleton.json",
+        "events/stats.json",
+        "events/uuids.json",
+        "messages/0.json",
+        "events/0.json",
+        "calls/0.json",
+    ]
+    assert sorted(keys) == sorted(
+        [
+            *(f"{eval_id}/{s}.1/1" for s in ("a", "b")),
+            *(
+                f"{eval_id}/samples/{s}_epoch_1/{member}"
+                for s in ("a", "b")
+                for member in members
+            ),
+        ]
+    ), result.output
 
 
+@pytest.mark.parametrize("delete_shards", [False, True])
 def test_shard_merge_fails_validation(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    delete_shards: bool,
 ) -> None:
     """`merge_eval_log_shards()` writes a merged log with an eval id of its own.
 
-    The shards validate; the merged log has no records in the store.
+    The shards validate; the merged log has no records in the store. With
+    `delete_shards`, as `eval_set()` tells users to run it, each deleted
+    shard is also `missing_eval_file`.
     """
     name = "2026-10-16T10-00-00-00-00_shardy_Zx7Run1Id"
     task = Task(dataset=STRING_ID_DATASET, scorer=includes(), name="shardy")
+    shard_ids = []
     for k, sample_id in enumerate(["a", "b"]):
         shard = eval(
             task,
@@ -2720,10 +2769,21 @@ def test_shard_merge_fails_validation(
             tamper_evident_store=evalhost_env.url,
         )[0]
         assert shard.status == "success", shard.error
-    merged = merge_eval_log_shards(str(tmp_path / f"{name}.eval"), task).log
+        shard_ids.append(shard.eval.eval_id)
+    merged = merge_eval_log_shards(
+        str(tmp_path / f"{name}.eval"), task, delete_shards=delete_shards
+    ).log
+    assert (tmp_path / f"{name}.shards").exists() != delete_shards
     result = validate_cli(evalhost_env, tmp_path)
-    assert_fails_with(result, "unstored_eval")
-    assert f"unstored_eval {merged.eval.eval_id}:" in result.output
+    missing = (
+        [("missing_eval_file", eval_id) for eval_id in shard_ids]
+        if delete_shards
+        else []
+    )
+    assert sorted(
+        (kind, rest.partition(":")[0]) for kind, rest in result.findings()
+    ) == sorted([("unstored_eval", merged.eval.eval_id), *missing]), result.output
+    assert result.exit_code != 0
 
 
 def rescore_marker(sample: EvalSample) -> InfoEvent:

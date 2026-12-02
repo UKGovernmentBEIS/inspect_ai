@@ -485,7 +485,7 @@ not yet known whether the path gives a finding.
 | `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_validates`, `test_eval_set_narrower_retry_validates`, `test_eval_set_limited_feed_retry_validates` |
 | Rescore with the store | `_eval/score.py:256` | nothing | `test_rescore_validates`, `test_eval_retry_of_rescored_log_validates`, `tests/_cli/test_score.py` |
 | Rescore without the store | `_eval/score.py:256` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_fails_validation` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
-| `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:566`, `_cli/log.py:629`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample, `eval_mismatch` (recomputed metrics) | `test_log_change_after_run` |
+| `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:566`, `_cli/log.py:629`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
 | `invalidate_samples()`, `uninvalidate_samples()` and `write_eval_log` | `log/_edit.py:202`, `log/_edit.py:229` | nothing: invalidation is not compared | `test_log_change_after_run[invalidate]`; uninvalidate none: known gap |
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
 | Viewer delete (`delete_log`) | `_view/common.py:520` | `missing_eval_file` | `test_delete_eval_file[viewer]` |
@@ -493,7 +493,7 @@ not yet known whether the path gives a finding.
 | Eval with `log_format="json"` | `log/_recorders/json.py` | `missing_eval_file`: the validator reads only `.eval` files | `test_json_log_format_fails_validation` |
 | `inspect log convert` `.eval` to `.eval` | `log/_convert.py:104` | nothing expected | none: known gap |
 | `inspect log convert-chunked` | `_cli/log.py:231`, `log/_recorders/chunked/convert.py:170` | `unstored_sample` for each chunk member, `missing_sample` for each sample | `test_convert_chunked_fails_validation` |
-| Shard merge (`merge_eval_log_shards()`) | `log/_shards/_api.py:72` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)) | `test_shard_merge_fails_validation` |
+| Shard merge (`merge_eval_log_shards()`, `inspect log merge-shards`) | `log/_shards/_api.py:72`, `_cli/log_merge_shards.py` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)); with `delete_shards` (`--delete-shards`, which `eval_set()` tells users to run), also `missing_eval_file` for each deleted shard | `test_shard_merge_fails_validation` |
 | Checkpoint resume | none | not checked (see Not handled in [Known limits](#known-limits)) | none |
 
 `Transcript._event_updated` callers. A caller that updates a pending event
@@ -677,13 +677,17 @@ Honest runs that give a finding:
   host tool gives `late_event_version` (same section).
 - `inspect log exclude`, `inspect log zero` and `edit_score()` give
   `score_mismatch` and `event_mismatch` (the score edit event) for each
-  sample they change, and `eval_mismatch` (`test_log_change_after_run`).
+  sample they change, and `eval_mismatch` when the recomputed results
+  differ (not for an edit of a score's explanation only, or with
+  `recompute_metrics=False`) (`test_log_change_after_run`).
 - `inspect log convert-chunked` gives `unstored_sample` for each chunk
   member and `missing_sample` for each sample
   (`test_convert_chunked_fails_validation`).
 - An eval run with `log_format="json"` gives `missing_eval_file`
   (`test_json_log_format_fails_validation`).
-- A merged shard log gives `unstored_eval` (`test_shard_merge_fails_validation`).
+- A merged shard log gives `unstored_eval`, and with `delete_shards`
+  (`inspect log merge-shards --delete-shards`) also `missing_eval_file` for
+  each deleted shard (`test_shard_merge_fails_validation`).
 - A tool that changes the eval's status, stats or results after the run
   gives `eval_mismatch`.
 
@@ -724,8 +728,9 @@ No late version was found in:
 The model event's second complete version (timing fields set and the event
 sent again) was in the same record as the first in every run.
 
-Four callers update an event after it was stored complete. Two give
-`late_event_version` in a run; two are undetermined:
+Five callers update an event after it may have been stored complete. Two
+give `late_event_version` in a run; three are undetermined (the sidecar
+bullet covers two of them):
 
 - **Bridge `message_id`.** `agent/_bridge/types.py` sets the tool event's
   `message_id` when the scaffold's next request arrives. When the scaffold
@@ -754,7 +759,13 @@ Four callers update an event after it was stored complete. Two give
   gives the agent fresh tool-call ids. No run checked whether a boundary
   can store the event before this update.
 
-The other callers of `Transcript._event_updated` update pending events only.
+The other callers of `Transcript._event_updated` complete a pending event
+(the ACP cancel at `agent/_acp/transport_live.py:1374` clears the pending
+flag of cancelled events), or, as the timing re-emit at
+`model/_model.py:1401` does, update a complete event before any boundary
+stores it, so both versions are in the same record. See the
+`_event_updated` table in
+[Paths that write or change a log](#paths-that-write-or-change-a-log).
 
 #### 2. Every buffered event has a uuid
 

@@ -9957,8 +9957,8 @@ def test_bridged_human_decision_against_tamper_evident_store(
     The host tool's boundary stores the decision's `SentinelEvent`, which has
     no pending state. The scaffold's next request then sets its
     `covered_message` (`_record_covered`), so the update comes in a later
-    record and is flagged as a late version on an honest run (an open case
-    in design/tamper-evident-logs-findings.md).
+    record and gives `late_event_version` on an honest run (documented in
+    design/tamper-evident-logs-findings.md).
     """
     from sentinel.test_sentinel_human import Panel, h_ask
 
