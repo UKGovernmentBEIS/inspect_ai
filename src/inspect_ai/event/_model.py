@@ -6,7 +6,7 @@ from pydantic import Field, PrivateAttr, field_serializer
 
 from inspect_ai._util.dateutil import UtcDatetime, datetime_to_iso_format_safe
 from inspect_ai.model._chat_message import ChatMessage
-from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._generate_config import GenerateConfigForLog
 from inspect_ai.model._model_call import ModelCall, ModelRequestId
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.tool._tool_choice import ToolChoice
@@ -114,7 +114,7 @@ class ModelEvent(BaseEvent):
     tool_choice: ToolChoice
     """Directive to the model which tools to prefer."""
 
-    config: GenerateConfig
+    config: GenerateConfigForLog
     """Generate config used for call to model."""
 
     output: ModelOutput
