@@ -25,7 +25,6 @@ CONTEXT_WINDOW_MARKERS = (
     "exceeds the context window",  # openai
     "prompt is too long",  # anthropic, fireworks
     "input is too long",  # bedrock
-    "input tokens exceeded",  # bedrock (nova)
     "exceeds the maximum number of tokens allowed",  # gemini
     "exceeded model token limit",  # moonshot
     "input_too_large",  # xai

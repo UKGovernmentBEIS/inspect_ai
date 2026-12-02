@@ -2,6 +2,7 @@ import json
 from logging import getLogger
 from typing import Any, cast
 
+import httpx2
 from openai import APIError, APIStatusError
 from openai.types.chat import (
     ChatCompletion,
@@ -32,7 +33,7 @@ from inspect_ai.tool import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
 from .._generate_config import GenerateConfig
-from ._litellm_proxy_errors import CONTEXT_WINDOW_MARKERS, upstream_message
+from ._litellm_proxy_errors import CONTEXT_WINDOW_MARKERS
 from .openai_compatible import OpenAICompatibleAPI
 from .util import sample_cache_affinity_key
 
@@ -80,35 +81,73 @@ class OpenRouterError(Exception):
         )
 
 
+# wording not in CONTEXT_WINDOW_MARKERS that providers behind OpenRouter use
+_CONTEXT_WINDOW_MARKERS = CONTEXT_WINDOW_MARKERS + (
+    "maximum input length",  # deepinfra
+    "input tokens exceeded",  # bedrock (nova)
+)
+
+_CONTEXT_LENGTH_CODE = "context_length_exceeded"
+
+# error codes that on_response retries
+_RETRIED_CODES = (408, 429, 500, 502, 504)
+
+
 def context_overflow_output(model_name: str, body: object) -> ModelOutput | None:
     """Model output for an OpenRouter error body that reports a full context, else None.
 
-    The overflow is reported in one of two places. OpenRouter's own length check
-    and some providers' errors put it in `message`. Other provider errors arrive
-    as "Provider returned error" with the provider's body in `metadata.raw`, and
-    sometimes its error code in `metadata.provider_error_code`.
+    OpenRouter's own length check and some providers' errors put the overflow in
+    `message`. Other provider errors arrive as "Provider returned error" with
+    the provider's body in `metadata.raw`. Either can carry the provider's error
+    code in `metadata` (`provider_error_code`, or `provider_code` when the error
+    is inside a 200 response).
 
-    Only error messages are matched, not the rest of a provider's body: other
-    fields can repeat text from the prompt or the model (Groq's
-    `failed_generation`), which may itself be about a context overflow.
+    Without the code, the overflow is recognized by the wording of the error
+    message. Other fields of a provider's body are not matched: they can repeat
+    prompt or model text (Groq's `failed_generation`).
     """
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) or body.get("code") in _RETRIED_CODES:
         return None
     metadata = body.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
-    raw = metadata.get("raw")
-    coded = metadata.get("provider_error_code") == "context_length_exceeded"
-    for message in (
-        upstream_message(raw) if isinstance(raw, str) and raw else None,
-        body.get("message"),
-    ):
-        if isinstance(message, str) and (
-            coded or any(marker in message.lower() for marker in CONTEXT_WINDOW_MARKERS)
-        ):
+    coded = _CONTEXT_LENGTH_CODE in (
+        metadata.get("provider_error_code"),
+        metadata.get("provider_code"),
+    )
+    for message in (_raw_error_message(metadata.get("raw")), body.get("message")):
+        if isinstance(message, str) and (coded or _reports_overflow(message)):
             return ModelOutput.from_content(
                 model_name, content=message, stop_reason="model_length"
             )
     return None
+
+
+def _reports_overflow(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _CONTEXT_WINDOW_MARKERS)
+
+
+def _raw_error_message(raw: object) -> str | None:
+    """The error message in a provider's body (`metadata.raw`), if it has one.
+
+    A body that is not JSON is the message. A JSON body with no message has
+    none: its other fields are not error text.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed: Any = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(parsed, dict):
+        return None
+    error = parsed.get("error", parsed)
+    if isinstance(error, dict):
+        message = error.get("message")
+    else:
+        # `{"error": "Bad Request", "message": ...}`, or the message in `error`
+        message = parsed.get("message") or error
+    return message if isinstance(message, str) else None
 
 
 class OpenRouterAPI(OpenAICompatibleAPI):
@@ -306,16 +345,23 @@ class OpenRouterAPI(OpenAICompatibleAPI):
 
     @override
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
-        return context_overflow_output(
-            self.model_name, ex.body
-        ) or super().handle_bad_request(ex)
+        # 413: see the base class's generate
+        overflow = (
+            context_overflow_output(self.model_name, ex.body)
+            if ex.status_code in (400, 413)
+            else None
+        )
+        return overflow or super().handle_bad_request(ex)
 
     @override
     def handle_stream_error(
         self, ex: APIError | OpenAIResponseError
     ) -> ModelOutput | None:
-        # when streaming, an error returned inside a 200 response arrives here
-        # and not through on_response
+        # an error returned inside a 200 response: raised by the SDK when
+        # streaming, and by _generate_completion otherwise. An HTTP error
+        # status keeps its retry handling.
+        if isinstance(ex, APIStatusError):
+            return super().handle_stream_error(ex)
         body = getattr(ex, "body", None)
         return context_overflow_output(
             self.model_name, body if isinstance(body, dict) else {"message": ex.message}
@@ -358,14 +404,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # Delegate to the OpenAI-compatible base and post-process usage to
         # surface Anthropic-style cache_creation_input_tokens (which OpenRouter
         # passes through for Anthropic-routed models but the base does not parse).
-        try:
-            result = await super().generate(input, tools, tool_choice, config)
-        except OpenRouterError as ex:
-            # an error returned inside a 200 response (see on_response)
-            overflow = context_overflow_output(self.model_name, ex.response)
-            if overflow is None:
-                raise
-            return overflow
+        result = await super().generate(input, tools, tool_choice, config)
         if isinstance(result, tuple):
             output, call = result
             if isinstance(output, ModelOutput):
@@ -381,7 +420,21 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # Anthropic-compatible backends (Anthropic-direct, Bedrock, Vertex).
         if self._cache_prompt_enabled(config):
             _add_anthropic_cache_markers(request)
-        return await super()._generate_completion(request, config)
+        completion = await super()._generate_completion(request, config)
+        if isinstance(completion, ChatCompletion):
+            error = (completion.model_extra or {}).get("error")
+            if (
+                isinstance(error, dict)
+                and context_overflow_output(self.model_name, error) is not None
+            ):
+                # raised as the SDK raises an error in a stream, for the base
+                # class to pass to handle_stream_error
+                raise APIError(
+                    str(error.get("message", "")),
+                    httpx2.Request("POST", str(self.client.base_url)),
+                    body=error,
+                )
+        return completion
 
     def _cache_prompt_enabled(self, config: GenerateConfig) -> bool:
         # service_model_name() does case-sensitive prefix-strip against
