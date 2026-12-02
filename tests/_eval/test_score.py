@@ -1479,3 +1479,50 @@ def repro():
         assert rescored.samples[0].scores[scorer_name].value == "C"
     finally:
         _registry.pop(registry_key("scorer", scorer_name), None)
+
+
+@scorer(metrics=[accuracy()])
+def _model_calling_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        from inspect_ai.model import get_model
+
+        return Score(value=(await get_model().generate("Grade")).completion)
+
+    return score
+
+
+def test_score_log_with_redacted_credentials(tmp_path: pathlib.Path) -> None:
+    from inspect_ai import Task, eval
+    from inspect_ai._util.error import PrerequisiteError
+    from inspect_ai.model import get_model
+    from inspect_ai.scorer import match
+    from inspect_ai.tool._tool_info import REDACTED
+
+    log = eval(
+        Task(dataset=[Sample(input="Say hello", target="hello")], scorer=match()),
+        model=get_model(
+            "mockllm/model",
+            config=GenerateConfig(extra_headers={"Authorization": "Bearer secret"}),
+            default_headers={"X-Api-Key": "secret"},
+        ),
+        log_dir=str(tmp_path),
+    )[0]
+    log = read_eval_log(log.location)
+    assert log.eval.model_args == {"default_headers": {"X-Api-Key": REDACTED}}
+
+    # a scorer that does not call the model does not need its credentials
+    scored = score(log, match(), action="append")
+    assert scored.status == "success"
+
+    # one that calls it is refused, until it is given a model that has them
+    with pytest.raises(PrerequisiteError) as ex:
+        score(log, _model_calling_scorer(), action="append")
+    message = str(ex.value.message)
+    assert "extra_headers.Authorization" in message
+    assert "model_args.default_headers.X-Api-Key" in message
+    assert "secret" not in message
+
+    scored = score(
+        log, _model_calling_scorer(), action="append", model=get_model("mockllm/model")
+    )
+    assert scored.status == "success"

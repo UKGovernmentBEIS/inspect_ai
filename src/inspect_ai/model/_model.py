@@ -89,6 +89,7 @@ from inspect_ai._util.images import UnresolvedMediaError, inline_media_data_uri
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.platform import platform_init
+from inspect_ai._util.redact import is_redacted_url, redacted_names
 from inspect_ai._util.registry import (
     RegistryInfo,
     registry_find,
@@ -1075,6 +1076,7 @@ class Model:
         self._cache_instance_key = uuid()
         self._role: str | None = None
         self._explicit_base_url: str | None = None
+        self._redacted: list[str] = []
 
         # state indicating whether our lifetime is bound by a context manager
         self._context_bound = False
@@ -1199,6 +1201,7 @@ class Model:
 
         # resolve config
         config = self._resolve_config(config)
+        self._refuse_redacted_credentials(config)
 
         # resolve cache (prefer arg, fall back to config)
         if isinstance(cache, NotGiven):
@@ -1554,6 +1557,7 @@ class Model:
             _validate_model_input_media(input)
 
         config = self._resolve_config(config)
+        self._refuse_redacted_credentials(config)
 
         attempts = ModelAttempts()
         retry_refresh = _RetryCredentialRefresh(self)
@@ -1699,6 +1703,7 @@ class Model:
         """
         _validate_model_input_media(input)
         config = self._resolve_config(None)
+        self._refuse_redacted_credentials(config)
 
         # provide max_tokens from the model api if required (same as generate)
         if config.max_tokens is None:
@@ -1859,7 +1864,7 @@ class Model:
             track_active_model_event,
         )
         from inspect_ai.log._tamper_evident import store_boundary
-        from inspect_ai.model._model_config import model_args_for_log
+        from inspect_ai.model._model_config import model_args_without_auth
 
         input, tdefs, base_tools, tool_choice = prepared
 
@@ -1957,9 +1962,9 @@ class Model:
                 # per attempt and after the hooks: providers read nested
                 # constructor args per request, and a hook, a retry or the
                 # provider (Anthropic compaction edits) can change them.
-                # Leave out what the log leaves out (credentials), so a
-                # rotated credential or a retry from the log still hits.
-                model_args = model_args_for_log(self.model_args)
+                # Leave out `api_key` and `aws_*`, so a rotated key or a
+                # retry from the log still hits.
+                model_args = model_args_without_auth(self.model_args)
                 model_args_key = cache_model_args_key(model_args)
                 if model_args_key is None:
                     warn_once(
@@ -2630,6 +2635,31 @@ class Model:
         # merge passed config
         return base_config.merge(config or GenerateConfig())
 
+    def _refuse_redacted_credentials(self, config: GenerateConfig) -> None:
+        """Refuse to send requests with redacted credentials.
+
+        Args:
+            config: The config a request would be sent with.
+
+        Raises:
+            PrerequisiteError: If the config's `extra_headers`, or the base URL
+                or args the model was created with, hold the redaction marker
+                in place of a credential (they were read from an eval log).
+        """
+        # not the config's `extra_body`: the agent bridge copies fields of a
+        # sandboxed agent's request into it, and those must not be able to
+        # stop a request (the headers it forwards are ones the eval lists)
+        redacted = self._redacted + [
+            f"extra_headers.{name}" for name in redacted_names(config.extra_headers)
+        ]
+        if redacted:
+            # a list of redacted values has one name
+            names = ", ".join(dict.fromkeys(redacted))
+            raise PrerequisiteError(
+                f"Model '{self}' can't send requests: its credentials are redacted "
+                f"({names}). Eval logs don't record credentials."
+            )
+
     def _record_model_interaction(
         self,
         input: list[ChatMessage],
@@ -2968,6 +2998,13 @@ def _would_retry(api: ModelAPI, ex: BaseException) -> bool:
     return decision.retry if isinstance(decision, RetryDecision) else bool(decision)
 
 
+def _redacted_settings(base_url: str | None, model_args: dict[str, Any]) -> list[str]:
+    """Names of the settings a model is created with that hold a redacted credential."""
+    return (["base_url"] if is_redacted_url(base_url) else []) + [
+        f"model_args.{name}" for name in redacted_names(model_args)
+    ]
+
+
 class ModelName:
     r"""Model name (api and specific model served by the api).
 
@@ -3196,6 +3233,7 @@ def get_model(
         # stamp the qualified `provider/model` name for registries keyed by it
         modelapi_instance.qualified_model_name = str(m)
         m._explicit_base_url = base_url
+        m._redacted = _redacted_settings(base_url, model_args)
         if role is not None:
             m._set_role(role)
         if memoize:

@@ -25,6 +25,7 @@ from inspect_ai._util.package import (
 )
 from inspect_ai._util.path import cwd_relative_path
 from inspect_ai._util.registry import (
+    redact_model_dicts,
     registry_log_name,
     registry_lookup,
     registry_params,
@@ -72,6 +73,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model import model_usage, role_usage
 from inspect_ai.model._model_config import (
+    base_url_for_log,
     model_args_for_log,
     model_roles_to_model_roles_config,
 )
@@ -306,14 +308,17 @@ class TaskLogger:
             task_description=task_description,
             task_attribs=task_attribs,
             task_args=task_args,
-            task_args_passed=task_args_passed,
+            # a retry replays these from a log, which can hold what logs once recorded
+            task_args_passed=redact_model_dicts(task_args_passed),
             solver=solver.solver if solver else None,
             tags=tags,
-            solver_args=solver.args if solver else None,
-            solver_args_passed=solver.args_passed if solver else None,
+            solver_args=redact_model_dicts(solver.args) if solver else None,
+            solver_args_passed=redact_model_dicts(solver.args_passed)
+            if solver
+            else None,
             model=f"{ModelName(model).api}/{model.name}",
             model_generate_config=model.config,
-            model_base_url=model.explicit_base_url,
+            model_base_url=base_url_for_log(model.explicit_base_url),
             model_roles=model_roles_to_model_roles_config(model_roles),
             dataset=EvalDataset(
                 name=dataset.name,
