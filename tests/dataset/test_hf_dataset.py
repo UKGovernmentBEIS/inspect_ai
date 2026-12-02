@@ -1077,6 +1077,25 @@ def test_hf_dataset_shuffled_cache_hit_leaves_entry_unchanged(
     assert sorted(p.name for p in entry.iterdir()) == before
 
 
+def test_hf_dataset_creates_missing_cache_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.dataset import hf_dataset
+
+    cache_dir = tmp_path / "missing" / "hf_datasets"
+    records = [{"input": str(i), "target": "t"} for i in range(_CACHED_ROWS)]
+    _install_fake_datasets_full(
+        monkeypatch,
+        cache_dir,
+        lambda *_a, **_k: _ArrowHFDataset(records),
+        _ArrowHFDataset.load_from_disk,
+    )
+
+    dataset = hf_dataset("org/ds", split="test", cached=False, retry=False)
+    assert len(dataset) == _CACHED_ROWS
+    assert len(_entries(cache_dir)) == 1
+
+
 def test_hf_dataset_cache_lock_unavailable_reads_entry_with_warning(
     load_cached: Callable[..., int],
     monkeypatch: pytest.MonkeyPatch,

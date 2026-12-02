@@ -222,6 +222,7 @@ def _save_to_cache(dataset: Any, cache_dir: str) -> None:
     save in the cache directory could be read as a shorter dataset. Save to a
     temporary sibling and rename it into place instead.
     """
+    os.makedirs(os.path.dirname(cache_dir), exist_ok=True)
     staging = tempfile.mkdtemp(prefix=".inspect_tmp_", dir=os.path.dirname(cache_dir))
     replaced = os.path.join(staging, "replaced")
     try:
