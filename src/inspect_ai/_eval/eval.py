@@ -899,6 +899,23 @@ async def _eval_async_inner(
 
         resolve_model_costs(resolved_tasks, cost_limit)
 
+        # a model created from a log (eval-retry) can have redacted credentials:
+        # refuse them here rather than in every sample. A model passed as a
+        # task or solver argument is not checked: it refuses at its first
+        # request, which can be after the solver has run. A check here would
+        # also refuse a model the run never calls.
+        for resolved_task in resolved_tasks:
+            resolved_task.model._refuse_redacted_credentials(
+                resolved_task.model.config.merge(
+                    resolved_task.task.config.merge(GenerateConfig(**kwargs))
+                )
+            )
+            for role_models in (resolved_task.model_roles or {}).values():
+                for role_model in (
+                    role_models if isinstance(role_models, list) else [role_models]
+                ):
+                    role_model._refuse_redacted_credentials(role_model.config)
+
         # make every resolved task's model addressable by the model pause
         # directives up-front, ahead of the dispatcher's own registration
         # (which happens as each batch is prepared, so it lags for tasks fed

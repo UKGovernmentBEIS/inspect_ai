@@ -74,7 +74,11 @@ MCP_SERVER_TOOL_PREFIX = "mcp_server_"
 """Name prefix of the `ToolInfo` that carries a remote MCP server's config."""
 
 REDACTED = "<redacted>"
-"""Logged in place of a remote MCP server's credentials."""
+"""Logged in place of credentials.
+
+Never change it: a value read from a log is known to be redacted only by being
+this text, and a log with another marker would have it sent as a credential.
+"""
 
 
 def redact_mcp_server_options(
