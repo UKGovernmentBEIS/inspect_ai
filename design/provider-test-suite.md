@@ -515,11 +515,17 @@ skips the probe. The Anthropic adapter: when a response carries a
 non-empty thinking block and its usage has no `output_tokens_details`,
 the provider counts the thinking text with a `/v1/messages/count_tokens`
 request (`model_output_from_message` in
-`src/inspect_ai/model/_providers/anthropic.py`). The adapter does not
-enable extended thinking, so its captured responses carry no thinking
-block. A fixture that does carry one keeps its usage exactly as the API
-sent it; if that usage lacks the details, the count request reaches the
-player and fails the test like any other unexpected request. The call
+`src/inspect_ai/model/_providers/anthropic.py`). Leaving thinking
+unconfigured does not avoid this: current models think adaptively by
+default, and some (Opus 5.5) cannot turn thinking off. So the guarantee
+rests on the fixtures, which keep their usage exactly as the API sent
+it: the `anthropic-messages` schema refuses a response with a non-empty
+thinking block and no `usage.output_tokens_details`, at collection like
+any other schema error. A capture that comes back that way is not
+stored; the capture script retries it with a configuration that returns
+no thinking (`reasoning_effort="none"` on a model that honours it) or
+stores a response whose usage reports the details. The schema never
+adds usage fields the API did not send. The call
 setup also keeps each request sendable: the
 Anthropic adapter sets a small explicit `GenerateConfig.max_tokens`,
 consistent with its fixtures, because with the budget unset a current
