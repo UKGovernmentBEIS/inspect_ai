@@ -65,8 +65,8 @@ from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
 
-# renames of a log directory file to try: one, except on Windows
-_RENAME_ATTEMPTS = 5 if os.name == "nt" else 1
+# times to try the write of a log directory file: once, except on Windows
+_WRITE_ATTEMPTS = 5 if os.name == "nt" else 1
 
 
 class EvalLogInfo(BaseModel):
@@ -582,7 +582,7 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
             f.write(data)
         return
 
-    for attempt in range(_RENAME_ATTEMPTS):
+    for attempt in range(_WRITE_ATTEMPTS):
         try:
             atomic_write_bytes(
                 str(fs.fs._strip_protocol(path)),
@@ -592,7 +592,7 @@ def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) 
             )
             return
         except PermissionError:
-            if attempt == _RENAME_ATTEMPTS - 1:
+            if attempt == _WRITE_ATTEMPTS - 1:
                 raise
             time.sleep(0.1 * (attempt + 1))
 

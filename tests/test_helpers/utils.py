@@ -788,6 +788,7 @@ def symlink_or_skip(link: Path, target: Path, directory: bool = False) -> None:
     try:
         link.symlink_to(target, target_is_directory=directory)
     except OSError as ex:
-        if sys.platform != "win32":
+        # 1314: a required privilege is not held
+        if sys.platform != "win32" or getattr(ex, "winerror", None) != 1314:
             raise
         pytest.skip(f"this Windows user cannot create a symbolic link: {ex}")

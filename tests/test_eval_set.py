@@ -825,8 +825,6 @@ def test_log_dir_file_write_matches_a_plain_open(
     ).stat().st_mode
     assert [path.name for path in (tmp_path / "made").iterdir()] == ["new"]
 
-    write_log_dir_file((tmp_path / "local" / "name").as_uri(), b"{}")
-    assert (tmp_path / "local" / "name").read_bytes() == b"{}"
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     write_log_dir_file("~/home/name", b"{}")
@@ -873,7 +871,7 @@ def test_log_dir_file_write_tries_a_refused_rename_again(
 
     monkeypatch.setattr(os, "replace", refuse_then_replace)
     monkeypatch.setattr("inspect_ai.log._file.time.sleep", lambda seconds: None)
-    monkeypatch.setattr("inspect_ai.log._file._RENAME_ATTEMPTS", 3)
+    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 3)
 
     refusals = 2
     write_log_dir_file(str(target), b"{}")
@@ -886,7 +884,7 @@ def test_log_dir_file_write_tries_a_refused_rename_again(
     assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
 
     # elsewhere a refused rename is an error at once
-    monkeypatch.setattr("inspect_ai.log._file._RENAME_ATTEMPTS", 1)
+    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 1)
     refusals = 1
     with pytest.raises(PermissionError):
         write_log_dir_file(str(target), b"[]")

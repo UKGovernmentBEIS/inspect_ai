@@ -97,13 +97,15 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
     raise OSError(f"Could not create unique temp file in {target_dir!r}")
 
 
-def _inherited_mode(target: str) -> int | None:
-    """Permission bits a rewrite of ``target`` keeps, or ``None`` for the default.
+def _inherited_mode(target: str, default: int) -> int | None:
+    """Permission bits a rewrite of ``target`` keeps, or ``None`` for ``default``.
 
-    Only a regular file owned by the current user, with no other hard link,
-    passes its mode on. A link (or the file it points to) and another user's
-    file do not, so whoever made the directory entry cannot choose the
-    permissions of the new file.
+    A regular file owned by the current user, with no other hard link,
+    passes its mode on. Another user's file, or one with another hard link,
+    can narrow the mode of the new file but not widen it past ``default``
+    (the mode the new file was created with), so whoever made the directory
+    entry cannot loosen the permissions of the new file. A link passes
+    nothing on.
     Windows has no file owner to compare and only a read-only bit, so nothing
     is inherited there.
     """
@@ -113,13 +115,12 @@ def _inherited_mode(target: str) -> int | None:
         existing = os.lstat(target)
     except OSError:
         return None
-    if (
-        not stat.S_ISREG(existing.st_mode)
-        or existing.st_uid != os.geteuid()
-        or existing.st_nlink != 1
-    ):
+    if not stat.S_ISREG(existing.st_mode):
         return None
-    return existing.st_mode & 0o777
+    mode = existing.st_mode & 0o777
+    if existing.st_uid != os.geteuid() or existing.st_nlink != 1:
+        mode &= default
+    return mode
 
 
 @contextmanager
@@ -204,12 +205,6 @@ def atomic_write(
     if make_parents:
         os.makedirs(target_dir, exist_ok=True)
 
-    # Capture the existing target's mode before we create the temp file,
-    # so the new file keeps it. For new targets the temp file's OS-applied
-    # umask default is already correct (it matches what `open(..., "wb")`
-    # would have produced via the previous fsspec local path).
-    target_mode_existing = _inherited_mode(target_path) if mode is None else None
-
     # Create the temp file with mode=0o666 (or ``mode``) so the kernel
     # applies the current process umask atomically at creation — no thread-unsafe
     # `os.umask(0); os.umask(prev)` mutation.
@@ -217,6 +212,17 @@ def atomic_write(
 
     try:
         with os.fdopen(fd, "wb") as tmp_file:
+            # Capture the existing target's mode before the write, so the
+            # new file keeps it. For new targets the temp file's OS-applied
+            # umask default is already correct (it matches what
+            # `open(..., "wb")` would have produced via the previous fsspec
+            # local path).
+            target_mode_existing = (
+                _inherited_mode(target_path, os.fstat(fd).st_mode & 0o777)
+                if mode is None
+                else None
+            )
+
             yield cast(BinaryIO, tmp_file)
 
             if fsync:

@@ -263,10 +263,11 @@ class TestAtomicWriteFileMode:
         umask = os.umask(0o022)
         try:
             # created with the mode, not loosened then tightened
-            with mock.patch("os.chmod") as chmod:
+            with mock.patch("os.chmod") as chmod, mock.patch("os.fchmod") as fchmod:
                 atomic_write_bytes(str(new), b"x", mode=0o600)
                 atomic_write_bytes(str(existing), b"y", mode=0o600)
             chmod.assert_not_called()
+            fchmod.assert_not_called()
         finally:
             os.umask(umask)
 
@@ -435,6 +436,35 @@ class TestAtomicWriteSymlinks:
 
         assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
         assert elsewhere.read_bytes() == b"old"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    @pytest.mark.parametrize("entry", ["another user's file", "hard link"])
+    def test_mode_of_a_file_that_is_not_ours_alone_narrows_only(
+        self, tmp_path: Path, entry: str
+    ) -> None:
+        target = tmp_path / "private.log"
+        target.write_bytes(b"old")
+        euid = os.geteuid()
+        if entry == "hard link":
+            os.link(target, tmp_path / "backup.log")
+        else:
+            euid += 1
+        umask = os.umask(0o022)
+        try:
+            os.chmod(target, 0o600)
+            with mock.patch("os.geteuid", return_value=euid):
+                atomic_write_bytes(str(target), b"new")
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+            # wider than the default for a new file: not passed on
+            os.chmod(target, 0o666)
+            if entry == "hard link":
+                os.link(target, tmp_path / "backup2.log")
+            with mock.patch("os.geteuid", return_value=euid):
+                atomic_write_bytes(str(target), b"newer")
+            assert stat.S_IMODE(target.stat().st_mode) == 0o644
+        finally:
+            os.umask(umask)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
     def test_mode_is_set_on_the_open_file_not_by_name(self, tmp_path: Path) -> None:
