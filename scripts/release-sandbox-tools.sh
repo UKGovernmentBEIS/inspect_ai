@@ -499,10 +499,10 @@ pause
 
 # ── Stage 3: upload to S3 ─────────────────────────────────────────────────
 stage "Upload to S3"
-say "The $PUBLISH_WORKFLOW workflow re-checks the build run and its"
-say "attestations, then uploads all four artifacts to s3://inspect-sandbox-tools/"
-say "(public-read). The upload runs in CI after a required reviewer approves the"
-say "sandbox-tools-release deployment. This machine holds no S3 credentials."
+say "The $PUBLISH_WORKFLOW workflow's check job re-checks the build run and its"
+say "attestations; its publish job then uploads all four artifacts to"
+say "s3://inspect-sandbox-tools/ (public-read) after a required reviewer approves"
+say "the sandbox-tools-release deployment. This machine holds no S3 credentials."
 
 # $1 build run id, $2 version, $3 jq conclusion filter. Matches the publish
 # workflow's run-name (kept identical, asserted by a test), the same way
@@ -571,9 +571,9 @@ else
     say "Release PR:   #$PR_NUMBER, head $HEAD_SHA"
     warn "A required reviewer (jjallaire, dragonstyle, epatey, or ransomr) must approve the"
     warn "sandbox-tools-release deployment at that URL before the upload runs."
-    warn "Before approving, they check that the build run's built commit is the"
-    warn "approved release PR's head (or, for a reused build, an earlier commit with"
-    warn "the same build inputs)."
+    warn "Before approving, they wait for the check job to pass and read its summary,"
+    warn "which must show the built commit as the approved release PR's head (or, for"
+    warn "a reused build, an earlier commit with the same build inputs)."
     if ! gh run watch "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --exit-status; then
       warn "Publish run failed, see $RUN_URL. If it hit the immutability guard (v$V"
       warn "already published with different bytes), never force over it. If a build"

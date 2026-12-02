@@ -28,8 +28,9 @@ either way:
 
 CI builds the binaries and CI uploads them; no one builds release binaries or
 uploads to S3 from their own machine. The upload runs in the
-`sandbox-tools-publish.yml` workflow under the `sandbox-tools-release` environment,
-and only after a required reviewer approves that deployment. The maintainer who
+`publish` job of the `sandbox-tools-publish.yml` workflow under the
+`sandbox-tools-release` environment, and only after the workflow's `check` job
+has verified the build and a required reviewer approves that deployment. The maintainer who
 runs the wizard needs no AWS credentials. For a contributor's PR, the
 maintainer pushes `SHA256SUMS` to the fork's branch, which needs "Allow edits
 by maintainers" (on by default).
@@ -212,21 +213,30 @@ gh workflow run sandbox-tools-publish.yml --repo UKGovernmentBEIS/inspect_ai \
   --ref main -f run_id={RUN_ID} -f version={VERSION}
 ```
 
-The workflow re-checks the build run (succeeded, first attempt, from `main`),
-reads the built commit from its title and confirms that commit's version file
-equals `{VERSION}`, downloads the four artifacts, re-verifies their
-attestations (the same check as step 3), and only then assumes the S3 role and
-runs `upload_to_s3.py {VERSION} --check-no-overwrite`, which first proves the
-role cannot overwrite an object. The role is assumed in the last step, behind
-the `sandbox-tools-release` environment, so the upload waits for a required
-reviewer's approval. See `design/release-process.md` for the AWS setup.
+The workflow has two jobs:
 
-Before approving, the reviewer checks that the run's built commit is the
-approved release PR's head. The publish run's title names the build run, and
-the build run's title, `Build sandbox tools at {SHA}`, names the built commit.
-The wizard prints the built commit, the PR number and the PR head next to the
-approval URL. When the wizard reuses an earlier build, the built commit is an
-earlier commit with the same build inputs as the PR head.
+- `check` has no environment, no AWS credentials and no `id-token: write`. It
+  re-checks the build run (succeeded, first attempt, from `main`), reads the
+  built commit from its title and confirms that commit's version file equals
+  `{VERSION}`, downloads the four artifacts, re-verifies their attestations
+  (the same check as step 3), and runs `upload_to_s3.py {VERSION} --dry-run`,
+  which fails if `{VERSION}` is already published with different bytes. It
+  records the four digests as a job output and writes a job summary with the
+  built commit, the open PRs that contain it with their heads, and the
+  digests.
+- `publish` needs `check` and runs under the `sandbox-tools-release`
+  environment, so it waits for a required reviewer's approval. It downloads
+  the artifact again, stops unless the four files match the digests `check`
+  recorded (`sha256sum --strict --check`), and only then assumes the S3 role
+  and runs `upload_to_s3.py {VERSION} --check-no-overwrite`, which first proves
+  the role cannot overwrite an object. See `design/release-process.md` for the
+  AWS setup.
+
+Before approving, the reviewer opens the run and reads the finished `check`
+job's summary. They check that the built commit is the approved release PR's
+head. When the wizard reuses an earlier build, the built commit is an earlier
+commit with the same build inputs as the PR head, so the summary shows the
+head differs; the reviewer then confirms the build inputs match.
 
 If all four objects are already published with matching bytes (for example,
 the wizard is re-run after a publish run succeeded), the wizard does not

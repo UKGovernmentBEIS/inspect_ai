@@ -7,17 +7,22 @@ run-name: Publish sandbox tools v${{ inputs.version }} from run ${{ inputs.run_i
 # passes the build run id and the version. This is the only workflow that holds
 # AWS credentials and the only path that publishes to the bucket.
 #
-# Trust model: nothing here builds or signs binaries. It re-establishes the
-# build's provenance before it touches credentials: it checks the build run
-# succeeded on its first attempt from main, takes the built commit from the
-# run title, confirms that commit's version file equals the requested version,
-# and verifies each artifact's attestation names this build run (the same check
-# the wizard and the release gate run). The S3 role is assumed only in the last
-# step, right before upload, behind the sandbox-tools-release environment, whose
-# required reviewers approve each run. The role's trust policy restricts it to
-# this repo's sandbox-tools-release environment, and its permission policy requires
-# every put to carry If-None-Match, so even a compromised run cannot overwrite
-# a published object. See design/release-process.md for the AWS setup and
+# Trust model: nothing here builds or signs binaries. The check job
+# re-establishes the build's provenance with no environment and no AWS access:
+# it checks the build run succeeded on its first attempt from main, takes the
+# built commit from the run title, confirms that commit's version file equals
+# the requested version, verifies each artifact's attestation names this build
+# run (the same check the wizard and the release gate run), and checks the
+# bytes against any already-published objects. Its job summary shows the built
+# commit, the PR(s) it belongs to and the digests, so the approver reviews a
+# finished check before approving. The publish job runs only after check
+# succeeds, behind the sandbox-tools-release environment, whose required
+# reviewers approve each run. It re-downloads the artifact, uploads only bytes
+# whose digests match the ones check verified, and is the only job that can
+# assume the S3 role. The role's trust policy restricts it to this repo's
+# sandbox-tools-release environment, and its permission policy requires every
+# put to carry If-None-Match, so even a compromised run cannot overwrite a
+# published object. See design/release-process.md for the AWS setup and
 # src/inspect_sandbox_tools/design/RELEASING.md for the release flow.
 on:
   workflow_dispatch:
@@ -38,15 +43,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: sandbox-tools-release
     permissions:
-      id-token: write # assume the S3 upload role via OIDC
       actions: read # read the build run and download its artifact
       attestations: read # verify the build-provenance attestations
       contents: read # check out this repo and the built commit's version file
+      pull-requests: read # list the PRs the built commit belongs to
+    outputs:
+      sha256sums: ${{ steps.digests.outputs.sha256sums }}
     steps:
       - name: Validate inputs
         env:
@@ -131,6 +137,100 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
           VERSION: ${{ inputs.version }}
         run: bash scripts/verify-sandbox-tools-attestations.sh "$RUN_ID" "$VERSION" src/inspect_ai/binaries
+
+      # Fails here, before anyone approves, if v$VERSION is already published
+      # with different bytes. Public reads only; no credentials.
+      - name: Check against published objects
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python3 src/inspect_ai/tool/_sandbox_tools_utils/upload_to_s3.py "$VERSION" --dry-run
+
+      - name: Record the verified digests
+        id: digests
+        working-directory: src/inspect_ai/binaries
+        run: |
+          {
+            echo "sha256sums<<EOF"
+            sha256sum inspect-sandbox-tools-*
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # The approver reads this before approving the publish job.
+      - name: Write the job summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          BUILT_SHA: ${{ steps.build.outputs.built_sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        working-directory: src/inspect_ai/binaries
+        run: |
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BUILT_SHA/pulls" \
+            --jq '.[] | select(.state == "open") | "| #\(.number) | `\(.head.sha)` | \(if .head.sha == env.BUILT_SHA then "yes" else "**no**" end) |"')
+          {
+            echo "## Sandbox tools v$VERSION: checks passed"
+            echo
+            echo "- Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+            echo "- Built commit: \`$BUILT_SHA\`"
+            echo
+            echo "### Open PRs containing the built commit"
+            echo
+            if [[ -n "$prs" ]]; then
+              echo "| PR | Head | Head is the built commit |"
+              echo "|---|---|---|"
+              echo "$prs"
+            else
+              echo "None found."
+            fi
+            echo
+            echo "Approve the publish job only if the built commit is the approved release"
+            echo "PR's head, or, for a reused build, an earlier commit of that PR with the"
+            echo "same build inputs."
+            echo
+            echo "### Verified digests"
+            echo
+            echo '```'
+            sha256sum inspect-sandbox-tools-*
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: sandbox-tools-release
+    permissions:
+      id-token: write # assume the S3 upload role via OIDC
+      actions: read # download the build run's artifact
+      contents: read # check out this repo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # check verified that the built commit's version file equals this version.
+      - name: Set the version file
+        env:
+          VERSION: ${{ inputs.version }}
+        run: printf '%s\n' "$VERSION" > src/inspect_ai/tool/_sandbox_tools_utils/sandbox_tools_version.txt
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandbox-tools-v${{ inputs.version }}
+          path: src/inspect_ai/binaries
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      # upload_to_s3.py uploads only these four files, so this binds the upload
+      # to the bytes check verified.
+      - name: Match the digests check verified
+        working-directory: src/inspect_ai/binaries
+        env:
+          SHA256SUMS: ${{ needs.check.outputs.sha256sums }}
+        run: |
+          [[ $(grep -c . <<<"$SHA256SUMS") == 4 ]] || { echo "::error::expected four digests from check"; exit 1; }
+          sha256sum --strict --check <<<"$SHA256SUMS"
 
       # The role is assumed as late as possible, so no step above holds AWS
       # credentials. id-token: write is job-wide, so any step in this job could

@@ -245,13 +245,14 @@ epatey and ransomr (any one approves alone), "Prevent self-review" off, "Allow
 administrators to bypass configured protection rules" off, and the deployment
 branch rule limited to `main`. Set the environment variable
 `SANDBOX_TOOLS_AWS_ROLE_ARN` to the role's ARN; the workflow reads it as
-`vars.SANDBOX_TOOLS_AWS_ROLE_ARN`. Each publish run waits for one of those
-reviewers to approve it before the role is assumed. The person who starts a run
-may approve it. Before approving, the
-reviewer checks that the run's built commit is the approved release PR's head:
-the publish run's title names the build run, whose title names the built
-commit, and the wizard prints the built commit and the PR next to the approval
-URL. See `src/inspect_sandbox_tools/design/RELEASING.md`.
+`vars.SANDBOX_TOOLS_AWS_ROLE_ARN`. Only the workflow's `publish` job uses the
+environment. It waits for one of those reviewers to approve it, and it starts
+only after the `check` job, which has no environment and no AWS access, has
+verified the build. The person who starts a run may approve it. Before
+approving, the reviewer reads the `check` job's summary, which shows the built
+commit, the open PRs containing it with their heads, and the verified digests,
+and checks that the built commit is the approved release PR's head. See
+`src/inspect_sandbox_tools/design/RELEASING.md`.
 
 ## Minor or major release
 

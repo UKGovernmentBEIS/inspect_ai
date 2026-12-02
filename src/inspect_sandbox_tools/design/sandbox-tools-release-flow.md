@@ -20,9 +20,12 @@ and the recovery steps; those two point here rather than repeat them.
   artifacts, then validates them. Holds no AWS credentials and publishes
   nothing.
 - `.github/workflows/sandbox-tools-publish.yml`, the publish. Dispatched by the
-  wizard with the build run id and the version. Re-checks the build run and its
-  attestations, then assumes the S3 role and uploads, in its last step, behind
-  the `sandbox-tools-release` environment (a required reviewer approves each run).
+  wizard with the build run id and the version. Its `check` job (no
+  environment, no AWS access) re-checks the build run and its attestations and
+  summarizes the built commit and digests for the approver. Its `publish` job
+  runs behind the `sandbox-tools-release` environment (a required reviewer
+  approves each run), uploads only bytes matching the digests `check` verified,
+  and assumes the S3 role in its last step.
   The only path that holds AWS credentials or writes to the bucket.
 - `src/inspect_ai/tool/_sandbox_tools_utils/upload_to_s3.py`, the uploader and
   the only writer of `SHA256SUMS`. Runs inside the publish workflow (and
@@ -91,10 +94,13 @@ Step by step:
    `--dry-run`. If all four objects are already published with matching bytes,
    it skips the dispatch. Otherwise it dispatches
    `sandbox-tools-publish.yml` with the build run id and the version and prints
-   the run URL as the approval link, with the built commit and the PR head. A
-   required reviewer checks that the built commit is the approved release PR's
-   head and approves the `sandbox-tools-release` deployment; CI then re-checks the build run and its
-   attestations and runs `upload_to_s3.py` to upload. The uploader checks the
+   the run URL as the approval link, with the built commit and the PR head.
+   The `check` job re-checks the build run and its attestations without any
+   AWS access and summarizes the built commit, PR heads and digests. A
+   required reviewer reads that summary, checks that the built commit is the
+   approved release PR's head, and approves the `sandbox-tools-release`
+   deployment; the `publish` job then matches the digests and runs
+   `upload_to_s3.py` to upload. The uploader checks the
    version matches the committed file, hashes the four local artifacts, skips
    any already published with matching bytes, refuses any published with
    different bytes, rewrites `SHA256SUMS`, uploads the rest with

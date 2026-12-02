@@ -204,10 +204,15 @@ def test_require_main_merged_fails_when_branch_conflicts_with_main(
 # The sandbox-tools-publish.yml workflow: the only credentialed uploader.
 # ──────────────────────────────────────────────────────────────────────────
 
-FOUR_PERMISSIONS = {
-    "id-token": "write",
+CHECK_PERMISSIONS = {
     "actions": "read",
     "attestations": "read",
+    "contents": "read",
+    "pull-requests": "read",
+}
+PUBLISH_PERMISSIONS = {
+    "id-token": "write",
+    "actions": "read",
     "contents": "read",
 }
 
@@ -238,17 +243,23 @@ def test_only_publish_job_assumes_an_aws_role() -> None:
 
 def test_publish_workflow_is_locked_down() -> None:
     config = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
-    # Top-level permissions empty; the job grants exactly the four it needs.
+    # Top-level permissions empty; each job grants only what it needs.
     assert config["permissions"] == {}
-    job = config["jobs"]["publish"]
-    assert job["permissions"] == FOUR_PERMISSIONS
-    assert job["environment"] == "sandbox-tools-release"
+    check = config["jobs"]["check"]
+    assert check["permissions"] == CHECK_PERMISSIONS
+    # The checks finish before anyone is asked to approve.
+    assert "environment" not in check
+    publish = config["jobs"]["publish"]
+    assert publish["permissions"] == PUBLISH_PERMISSIONS
+    assert publish["environment"] == "sandbox-tools-release"
+    assert publish["needs"] == "check"
     # Concurrency serializes publishes and never cancels one mid-upload.
     assert config["concurrency"]["group"] == "sandbox-tools-publish"
     assert config["concurrency"]["cancel-in-progress"] is False
 
 
-def test_publish_job_installs_nothing_and_restores_no_cache() -> None:
+@pytest.mark.parametrize("job", ["check", "publish"])
+def test_publish_jobs_install_nothing_and_restore_no_cache(job: str) -> None:
     config = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
     toolchain = {
         "actions/setup-python",
@@ -257,9 +268,9 @@ def test_publish_job_installs_nothing_and_restores_no_cache() -> None:
         "actions/cache",
         "actions/cache/restore",
     }
-    for step in _job_steps(config, "publish"):
+    for step in _job_steps(config, job):
         action = step.get("uses", "").split("@")[0]
-        assert action not in toolchain, f"publish must not use {action}"
+        assert action not in toolchain, f"{job} must not use {action}"
         run = step.get("run", "")
         assert "pip install" not in run
         assert not re.search(r"\buv\b", run)
@@ -517,8 +528,17 @@ def test_publish_workflow_checks_no_overwrite_with_the_environment_role() -> Non
     assert steps[-1]["run"].endswith('upload_to_s3.py "$VERSION" --check-no-overwrite')
 
 
-def test_publish_workflow_verifies_attestations_before_assuming_the_role() -> None:
-    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+def test_publish_workflow_verifies_in_check_and_matches_digests_before_the_role() -> (
+    None
+):
+    config = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
+    check_names = [step.get("name") for step in _job_steps(config, "check")]
+    assert "Verify attestations" in check_names
+    assert config["jobs"]["check"]["outputs"]["sha256sums"]
+    steps = _job_steps(config, "publish")
     names = [step.get("name") for step in steps]
     aws = next(i for i, step in enumerate(steps) if _uses_aws_credentials(step))
-    assert names.index("Verify attestations") < aws
+    match = names.index("Match the digests check verified")
+    assert match < aws
+    assert "needs.check.outputs.sha256sums" in steps[match]["env"]["SHA256SUMS"]
+    assert "sha256sum --strict --check" in steps[match]["run"]
