@@ -408,6 +408,32 @@ def test_upload_aborts_on_mismatch_without_uploading(
     assert fake.puts == []
 
 
+@pytest.mark.parametrize("all_published", [True, False])
+def test_wizard_already_published_grep_matches_dry_run_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    all_published: bool,
+) -> None:
+    match = re.search(
+        r'grep -q "(\^Dry run: [^"]*)" <<<"\$PRECHECK"', WIZARD.read_text()
+    )
+    assert match, "already-published grep not found in the wizard"
+    pattern = match.group(1)
+
+    mod, _, _ = _setup_upload(
+        monkeypatch,
+        tmp_path,
+        36,
+        (lambda d: dict(d)) if all_published else (lambda d: {}),
+    )
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--dry-run"])
+    mod.main()
+
+    output = capsys.readouterr().out
+    assert bool(re.search(pattern, output, re.MULTILINE)) == all_published
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # upload_to_s3.py --check-no-overwrite: the probe of the role's IAM condition.
 # ──────────────────────────────────────────────────────────────────────────

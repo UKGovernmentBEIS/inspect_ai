@@ -537,6 +537,7 @@ else
     exit 1
   fi
   ALREADY_PUBLISHED=0
+  # upload_to_s3.py's dry-run line; tests/test_sandbox_tools_release.py asserts it.
   if grep -q "^Dry run: all four artifacts are already published" <<<"$PRECHECK"; then
     ALREADY_PUBLISHED=1
   fi
