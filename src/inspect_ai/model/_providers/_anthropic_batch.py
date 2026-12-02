@@ -111,19 +111,17 @@ class AnthropicBatcher(Batcher[Message, CompletedBatchInfo]):
         batch: Batch[Message],
         completion_info: CompletedBatchInfo,
     ) -> dict[str, Message | Exception]:
-        results = (
-            await _results_from_base_url(self._client, batch.id)
-            if isinstance(self._client, AsyncAnthropic)
-            else await self._client.messages.batches.results(batch.id)
-        )
         return {
             individual_response.custom_id: _get_individual_result(individual_response)
-            async for individual_response in results
+            async for individual_response in await _results_through_base_url(
+                self._client, batch.id
+            )
         }
 
 
-async def _results_from_base_url(
-    client: AsyncAnthropic, batch_id: str
+async def _results_through_base_url(
+    client: AsyncAnthropic | AsyncAnthropicBedrock | AsyncAnthropicVertex,
+    batch_id: str,
 ) -> AsyncJSONLDecoder[MessageBatchIndividualResponse]:
     """Stream a batch's results through the client's `base_url`.
 

@@ -2032,9 +2032,8 @@ async def test_anthropic_batch_results_requested_through_base_url(
     import json
 
     import httpx2
-    from anthropic import AsyncAnthropic
 
-    from inspect_ai.model._providers._anthropic_batch import _results_from_base_url
+    from inspect_ai.model._providers._anthropic_batch import _results_through_base_url
 
     results_requests: list[str] = []
 
@@ -2087,9 +2086,8 @@ async def test_anthropic_batch_results_requested_through_base_url(
         base_url="https://proxy.example/anthropic",
         http_client=http_client,
     )
-    assert isinstance(api.client, AsyncAnthropic)
     try:
-        results = await _results_from_base_url(api.client, "msgbatch_1")
+        results = await _results_through_base_url(api.client, "msgbatch_1")
         custom_ids = [response.custom_id async for response in results]
     finally:
         await api.aclose()
