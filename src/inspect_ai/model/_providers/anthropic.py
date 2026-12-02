@@ -3567,12 +3567,7 @@ def _valid_mid_conv_position(
 def _ends_in_server_tool_use(message: ChatMessageAssistant) -> bool:
     if isinstance(message.content, str) or not message.content:
         return False
-    last = message.content[-1]
-    if isinstance(last, ContentToolUse):
-        return True
-    # a pending advisor call (a lone `server_tool_use`) does not count
-    advisor_block = _advisor_from_content(last)
-    return advisor_block is not None and advisor_block["type"] == "advisor_tool_result"
+    return isinstance(message.content[-1], ContentToolUse)
 
 
 def _previous_assistant_message_id(input: list[ChatMessage]) -> str | None:

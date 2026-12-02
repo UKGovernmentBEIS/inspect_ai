@@ -29,7 +29,6 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
-    _valid_mid_conv_position,
     assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
     init_sample_anthropic_assistant_internal,
@@ -317,20 +316,6 @@ async def test_advisor_raw_reply_dict_still_validated() -> None:
         await model_output_from_anthropic(_reply(_turn(broken)))
 
 
-async def test_system_message_after_pending_advisor_call_is_hoisted() -> None:
-    """Only a completed advisor call lets a system message follow inline."""
-    init_sample_anthropic_assistant_internal()
-    pending, _ = content_and_tool_calls_from_assistant_content_blocks(
-        cast(Any, [{"type": "text", "text": "asking"}, ADVISOR_USE]), []
-    )
-    done, _ = content_and_tool_calls_from_assistant_content_blocks(
-        cast(Any, [ADVISOR_USE, REDACTED_RESULT]), []
-    )
-    # a system message as the last entry, after each assistant turn
-    assert not _valid_mid_conv_position(ChatMessageAssistant(content=pending), None)
-    assert _valid_mid_conv_position(ChatMessageAssistant(content=done), None)
-
-
 def test_token_count_pads_advisor_result_without_its_call() -> None:
     """A counted slice holding only the result gets a placeholder call first."""
     padded = pad_server_tool_blocks_for_token_counting(
@@ -407,3 +392,18 @@ async def test_malformed_advisor_history_refused(block: dict[str, Any]) -> None:
                 {"role": "assistant", "content": cast(Any, [block])},
             ]
         )
+
+
+async def test_advisor_raw_reply_dict_kept_as_given() -> None:
+    """Fields the reply leaves out are not added (e.g. a null stop_reason)."""
+    result = {
+        **REDACTED_RESULT,
+        "content": {
+            "type": "advisor_redacted_result",
+            "encrypted_content": "opaque==",
+        },
+    }
+    init_sample_anthropic_assistant_internal()
+    output = await model_output_from_anthropic(_reply(_turn(result)))
+    param = await message_param(output.message)
+    assert cast(list[Any], param["content"])[2] == result

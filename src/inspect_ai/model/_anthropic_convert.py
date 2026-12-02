@@ -56,7 +56,12 @@ async def model_output_from_anthropic(
             validated = BetaMessage.model_validate(message)
             message = cast(
                 Message,
-                construct_type(value=validated.model_dump(mode="json"), type_=Message),
+                construct_type(
+                    value=validated.model_dump(
+                        mode="json", by_alias=True, exclude_none=True
+                    ),
+                    type_=Message,
+                ),
             )
         else:
             message = Message.model_validate(message)
