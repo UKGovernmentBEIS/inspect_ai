@@ -236,7 +236,9 @@ Before approving, the reviewer opens the run and reads the finished `check`
 job's summary. They check that the built commit is the approved release PR's
 head. When the wizard reuses an earlier build, the built commit is an earlier
 commit with the same build inputs as the PR head, so the summary shows the
-head differs; the reviewer then confirms the build inputs match.
+head differs; the reviewer then confirms the build inputs match. The summary
+omits PRs from forks; for a fork release PR, compare the built commit with the
+PR's head on the PR page.
 
 If all four objects are already published with matching bytes (for example,
 the wizard is re-run after a publish run succeeded), the wizard does not

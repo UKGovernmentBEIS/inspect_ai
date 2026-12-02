@@ -167,7 +167,8 @@ jobs:
         working-directory: src/inspect_ai/binaries
         run: |
           prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BUILT_SHA/pulls" \
-            --jq '.[] | select(.state == "open") | "| #\(.number) | `\(.head.sha)` | \(if .head.sha == env.BUILT_SHA then "yes" else "**no**" end) |"')
+            --jq '.[] | select(.state == "open") | "| #\(.number) | `\(.head.sha)` | \(if .head.sha == env.BUILT_SHA then "yes" else "**no**" end) |"') \
+            || prs="(lookup failed)"
           {
             echo "## Sandbox tools v$VERSION: checks passed"
             echo
@@ -176,12 +177,15 @@ jobs:
             echo
             echo "### Open PRs containing the built commit"
             echo
-            if [[ -n "$prs" ]]; then
+            if [[ "$prs" == "(lookup failed)" ]]; then
+              echo "(lookup failed)"
+            elif [[ -n "$prs" ]]; then
               echo "| PR | Head | Head is the built commit |"
               echo "|---|---|---|"
               echo "$prs"
             else
-              echo "None found."
+              echo "None found. This list omits PRs from forks: compare the built commit"
+              echo "above with the release PR's head on the PR page."
             fi
             echo
             echo "Approve the publish job only if the built commit is the approved release"

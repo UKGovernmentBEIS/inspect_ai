@@ -98,7 +98,8 @@ Step by step:
    The `check` job re-checks the build run and its attestations without any
    AWS access and summarizes the built commit, PR heads and digests. A
    required reviewer reads that summary, checks that the built commit is the
-   approved release PR's head, and approves the `sandbox-tools-release`
+   approved release PR's head (the summary omits PRs from forks; compare with
+   the head on the PR page), and approves the `sandbox-tools-release`
    deployment; the `publish` job then matches the digests and runs
    `upload_to_s3.py` to upload. The uploader checks the
    version matches the committed file, hashes the four local artifacts, skips

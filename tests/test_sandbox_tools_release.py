@@ -542,3 +542,25 @@ def test_publish_workflow_verifies_in_check_and_matches_digests_before_the_role(
     assert match < aws
     assert "needs.check.outputs.sha256sums" in steps[match]["env"]["SHA256SUMS"]
     assert "sha256sum --strict --check" in steps[match]["run"]
+
+
+def test_publish_checkout_is_the_default_ref_never_the_built_commit() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    [checkout] = [
+        step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert "ref" not in (checkout.get("with") or {})
+
+
+def test_publish_requires_exactly_four_digests_from_check() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    [match] = [
+        step for step in steps if step.get("name") == "Match the digests check verified"
+    ]
+    assert '[[ $(grep -c . <<<"$SHA256SUMS") == 4 ]]' in match["run"]
+
+
+def test_check_summary_survives_a_failed_pr_lookup() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "check")
+    [summary] = [step for step in steps if step.get("name") == "Write the job summary"]
+    assert '|| prs="(lookup failed)"' in summary["run"]

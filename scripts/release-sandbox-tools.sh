@@ -574,6 +574,7 @@ else
     warn "Before approving, they wait for the check job to pass and read its summary,"
     warn "which must show the built commit as the approved release PR's head (or, for"
     warn "a reused build, an earlier commit with the same build inputs)."
+    warn "The summary omits PRs from forks; then compare with the head shown above."
     if ! gh run watch "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --exit-status; then
       warn "Publish run failed, see $RUN_URL. If it hit the immutability guard (v$V"
       warn "already published with different bytes), never force over it. If a build"

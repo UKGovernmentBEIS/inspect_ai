@@ -251,7 +251,8 @@ only after the `check` job, which has no environment and no AWS access, has
 verified the build. The person who starts a run may approve it. Before
 approving, the reviewer reads the `check` job's summary, which shows the built
 commit, the open PRs containing it with their heads, and the verified digests,
-and checks that the built commit is the approved release PR's head. See
+and checks that the built commit is the approved release PR's head (the
+summary omits PRs from forks; compare with the head on the PR page). See
 `src/inspect_sandbox_tools/design/RELEASING.md`.
 
 ## Minor or major release
