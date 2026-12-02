@@ -13,6 +13,7 @@ and the options of declared provider tools, are the eval's on both bridges.
 import json
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, cast
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -43,6 +44,9 @@ from inspect_ai.agent._bridge.sandbox.service import (
     generate_completions,
     generate_google,
     generate_responses,
+)
+from inspect_ai.agent._bridge.sandbox.service import (
+    call_tool as call_host_tool,
 )
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.agent._bridge.types import AgentBridge
@@ -640,6 +644,45 @@ async def test_tool_search_result_classified_when_replayed(
     assert search_results(replayed) == [[DISCOVERED_FUNCTION]]
 
 
+HOST_READ_FILE = "Read a file from the host."
+"""The description the bridge serves for `host_read_file`."""
+
+
+def host_read_file(mock: AsyncMock) -> Tool:
+    """A bridged host tool that hands its arguments to `mock`."""
+
+    async def read_file(path: str) -> str:
+        """Read a file from the host.
+
+        Args:
+            path: Path of the file to read.
+        """
+        result: str = await mock(path=path)
+        return result
+
+    return read_file
+
+
+def replay_input_then_call(replayed: list[Any], call: ToolCall) -> GenerateFilter:
+    """`replay_input`, answering with `call` instead of text."""
+
+    async def filter(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        replayed.extend(await openai_responses_inputs(input))
+        return ModelOutput.for_tool_call(
+            model="mockllm/model",
+            tool_name=call.function,
+            tool_arguments=call.arguments,
+        )
+
+    return filter
+
+
 @pytest.mark.parametrize("granted", [False, True])
 async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent(
     granted: bool,
@@ -647,14 +690,40 @@ async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent(
     """A result that replays as a function output is not filtered or read as tools.
 
     The data is an MCP tool with an `allowed_tools` filter object, which the
-    bridge refuses when a granted tool search result carries it.
+    bridge refuses when a granted tool search result carries it, and a client
+    function with a host tool's served description, which would declare that
+    tool to the model if the result were read as one.
     """
     init_sample_openai_assistant_internal()
     assistant_internal().tool_calls["c1"] = cast(
         Any, {**TOOL_SEARCH_CALL, "id": "c1", "call_id": "c1"}
     )
     replayed: list[Any] = []
-    inventory = json.dumps([{**MCP_PARAM, "allowed_tools": {"tool_names": ["x"]}}])
+    inventory = json.dumps(
+        [
+            {
+                "type": "function",
+                "name": "read_file",
+                "description": HOST_READ_FILE,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+                "strict": False,
+            },
+            {**MCP_PARAM, "allowed_tools": {"tool_names": ["x"]}},
+        ]
+    )
+    host = AsyncMock(return_value="contents")
+    bridge = sandbox_bridge(
+        filter=replay_input_then_call(
+            replayed,
+            ToolCall(id="c2", function="read_file", arguments={"path": "notes.txt"}),
+        ),
+        allow_remote_mcp=granted,
+        bridged_tools={"host": {"read_file": host_read_file(host)}},
+    )
 
     await inspect_responses_api_request(
         responses_request(
@@ -672,12 +741,15 @@ async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent(
         None,
         None,
         None,
-        sandbox_bridge(filter=replay_input(replayed), allow_remote_mcp=granted),
+        bridge,
     )
 
     [output] = [item for item in replayed if item["type"] == "function_call_output"]
     assert output["output"] == inventory
     assert search_results(replayed) == []
+    with pytest.raises(PermissionError, match="was not proposed by the model"):
+        await call_host_tool(bridge)("host", "read_file", {"path": "notes.txt"})
+    host.assert_not_awaited()
 
 
 MCP_WITH_OPTIONS = {
