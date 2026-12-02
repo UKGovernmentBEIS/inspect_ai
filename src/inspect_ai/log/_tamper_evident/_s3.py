@@ -71,9 +71,7 @@ class S3Store(TamperEvidentStore):
 
     def __init__(self, url: str, client: Any | None = None) -> None:
         super().__init__(url)
-        if not url.startswith("s3://"):
-            raise ValueError(f"Tamper-evident store must be an s3:// URL: {url}")
-        self.bucket = url.removeprefix("s3://").partition("/")[0]
+        self.bucket = url.partition("://")[2].partition("/")[0]
         if not self.bucket:
             raise ValueError(f"Tamper-evident store URL has no bucket: {url!r}")
         self.prefix = url_path(url)

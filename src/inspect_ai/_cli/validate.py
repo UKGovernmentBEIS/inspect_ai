@@ -1,26 +1,9 @@
 """`inspect validate`: check .eval files against the tamper-evident store."""
 
-from typing import TYPE_CHECKING
-
 import click
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.log._log import EvalResults
-
-if TYPE_CHECKING:
-    from inspect_ai.log._tamper_evident import TamperEvidentStore
-
-
-def _store_callback(
-    ctx: click.Context, param: click.Parameter, value: str
-) -> "TamperEvidentStore":
-    """The store for ``--store``; a URL no provider takes is a usage error."""
-    from inspect_ai.log._tamper_evident import store_from_url
-
-    try:
-        return store_from_url(value)
-    except ValueError as ex:
-        raise click.BadParameter(str(ex)) from ex
 
 
 @click.command("validate")
@@ -30,7 +13,6 @@ def _store_callback(
     type=str,
     required=True,
     envvar="INSPECT_VALIDATE_STORE",
-    callback=_store_callback,
     help="URL of the tamper-evident store (s3://bucket/prefix). Taken from this option, "
     "never from a .eval file. Use one prefix per log directory: every eval "
     "under the prefix with no .eval file in LOG_DIR is reported.",
@@ -55,7 +37,7 @@ def _store_callback(
 )
 def validate_command(
     log_dir: str | None,
-    store: "TamperEvidentStore",
+    store: str,
     verbose: bool,
     nonce_eval_id: str | None,
 ) -> None:
@@ -65,17 +47,23 @@ def validate_command(
     any finding. A pass covers the .eval fields the store holds (see the success line),
     not that the run was honest: records written after a compromise pass too.
     """
+    from inspect_ai.log._tamper_evident import store_from_url
     from inspect_ai.log._tamper_evident._validate import (
         NewerStoreVersionError,
         read_eval_nonce,
         validate_store,
     )
 
+    try:
+        tamper_evident_store = store_from_url(store)
+    except ValueError as ex:
+        raise click.BadParameter(str(ex), param_hint="'--store'") from ex
+
     if nonce_eval_id is not None:
         if log_dir is not None:
             raise click.UsageError("--nonce takes no LOG_DIR.")
         try:
-            click.echo(read_eval_nonce(store, nonce_eval_id))
+            click.echo(read_eval_nonce(tamper_evident_store, nonce_eval_id))
         except (ValueError, NewerStoreVersionError) as ex:
             raise PrerequisiteError(str(ex)) from ex
         return
@@ -83,7 +71,7 @@ def validate_command(
         raise click.UsageError("Missing argument 'LOG_DIR'.")
 
     try:
-        report = validate_store(store, log_dir)
+        report = validate_store(tamper_evident_store, log_dir)
     except NewerStoreVersionError as ex:
         raise PrerequisiteError(str(ex)) from ex
     if verbose:

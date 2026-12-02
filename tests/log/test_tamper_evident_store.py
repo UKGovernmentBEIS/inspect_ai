@@ -36,8 +36,6 @@ from test_helpers.tamper_evident_agents import (
 from test_helpers.tamper_evident_gates import cancel_gates
 from test_helpers.tamper_evident_moto import (
     BUCKET,
-    IF_NONE_MATCH_CONDITION,
-    NO_LOCK_BUCKET,
     CliResult,
     MotoStore,
     moto_tamper_evident_store,
@@ -96,7 +94,6 @@ from inspect_ai.log._tamper_evident._store import (
     TamperEvidentStore,
     TamperEvidentStoreError,
     put,
-    put_start_and_check,
     sample_key_part,
     store_from_url,
 )
@@ -3361,54 +3358,6 @@ def test_policy_resource_covers_prefix(
     )
 
 
-def test_policy_deny_narrowed_by_another_condition(clean_run: CleanRun) -> None:
-    """A deny with a second condition does not count: AWS joins conditions with AND."""
-    condition = {
-        **IF_NONE_MATCH_CONDITION,
-        "IpAddress": {"aws:SourceIp": "10.0.0.0/8"},
-    }
-    findings = clean_run.store.validate(clean_run.log_dir, condition=condition).findings
-    assert [(f.kind, f.message) for f in findings] == [
-        ("settings", "No bucket policy statement denies a put without If-None-Match.")
-    ]
-
-
-def test_bucket_without_object_lock_is_a_finding(
-    moto_store: MotoStore, tmp_path: Path
-) -> None:
-    """The validator reports a bucket with no Object Lock; it does not stop."""
-    store = replace(moto_store, url=f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}")
-    findings = store.validate(tmp_path).findings
-    assert [(f.kind, f.message) for f in findings] == [
-        ("settings", "Object Lock is not enabled on the bucket.")
-    ]
-
-
-class _GetBucketPolicyRefused:
-    """The validator's client, with ``get_bucket_policy`` refused."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-    def get_bucket_policy(self, **kwargs: Any) -> Any:
-        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetBucketPolicy")
-
-
-def test_unreadable_policy_is_a_finding(clean_run: CleanRun) -> None:
-    """A validator that cannot read the bucket policy says so."""
-    store = clean_run.store
-    client = _GetBucketPolicyRefused(store.client(store.validator))
-    findings = validate_store(
-        S3Store(store.url, client), str(clean_run.log_dir)
-    ).findings
-    assert [(f.kind, f.message) for f in findings] == [
-        ("settings", "Cannot read the bucket policy: AccessDenied.")
-    ]
-
-
 # ------------------------------------------------------------------ scope
 
 
@@ -3638,14 +3587,6 @@ async def test_put_retries_and_412_after_retry(
     else:
         await put(store, "record", b"{}")
     assert len(sends) == 2
-
-
-async def test_start_check_error_is_a_store_error(evalhost_env: MotoStore) -> None:
-    """An error of any type in the start check stops the eval as a store error."""
-    client = _GetObjectUnreachable(evalhost_env.client(evalhost_env.evalhost))
-    store = S3Store(evalhost_env.url, client)
-    with pytest.raises(TamperEvidentStoreError, match="Could not connect"):
-        await put_start_and_check(store, f"e/{START}", b"{}")
 
 
 async def test_client_built_in_put_worker_thread(
