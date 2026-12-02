@@ -2012,6 +2012,92 @@ async def test_anthropic_batch_sends_each_header_set_separately() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "results_url,expected_url",
+    [
+        (
+            "https://api.anthropic.com/v1/messages/batches/msgbatch_1/results?page=1",
+            "https://proxy.example/anthropic/v1/messages/batches/msgbatch_1/results?page=1",
+        ),
+        (
+            "https://proxy.example/anthropic/v1/messages/batches/msgbatch_1/results",
+            "https://proxy.example/anthropic/v1/messages/batches/msgbatch_1/results",
+        ),
+    ],
+)
+async def test_anthropic_batch_results_requested_through_base_url(
+    results_url: str, expected_url: str
+) -> None:
+    """A results_url on another host is requested through base_url; one on the base_url host is requested as it is."""
+    import json
+
+    import httpx2
+    from anthropic import AsyncAnthropic
+
+    from inspect_ai.model._providers._anthropic_batch import _results_from_base_url
+
+    results_requests: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if not request.url.path.endswith("/results"):
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "msgbatch_1",
+                    "type": "message_batch",
+                    "processing_status": "ended",
+                    "request_counts": {
+                        "processing": 0,
+                        "succeeded": 1,
+                        "errored": 0,
+                        "canceled": 0,
+                        "expired": 0,
+                    },
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "expires_at": "2026-01-02T00:00:00Z",
+                    "ended_at": "2026-01-01T00:00:01Z",
+                    "archived_at": None,
+                    "cancel_initiated_at": None,
+                    "results_url": results_url,
+                },
+            )
+        results_requests.append(str(request.url))
+        line = {
+            "custom_id": "request_1",
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            },
+        }
+        return httpx2.Response(200, content=json.dumps(line) + "\n")
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    api = AnthropicAPI(
+        "claude-sonnet-4-6",
+        api_key="proxy-key",
+        base_url="https://proxy.example/anthropic",
+        http_client=http_client,
+    )
+    assert isinstance(api.client, AsyncAnthropic)
+    try:
+        results = await _results_from_base_url(api.client, "msgbatch_1")
+        custom_ids = [response.custom_id async for response in results]
+    finally:
+        await api.aclose()
+
+    assert custom_ids == ["request_1"]
+    assert results_requests == [expected_url]
+
+
 @pytest.fixture
 def _warn_once_messages() -> Any:
     # warn_once dedupes via a module-level list; clear it and yield it so the

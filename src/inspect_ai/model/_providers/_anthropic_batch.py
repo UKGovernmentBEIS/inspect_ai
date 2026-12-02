@@ -1,13 +1,16 @@
 from typing import Any, TypeAlias, cast
+from urllib.parse import urlsplit
 
 import httpx2
 from anthropic import (
+    AnthropicError,
     APIConnectionError,
     APITimeoutError,
     AsyncAnthropic,
     AsyncAnthropicBedrock,
     AsyncAnthropicVertex,
 )
+from anthropic._decoders.jsonl import AsyncJSONLDecoder
 from anthropic.types import (
     APIErrorObject,
     AuthenticationError,
@@ -108,12 +111,43 @@ class AnthropicBatcher(Batcher[Message, CompletedBatchInfo]):
         batch: Batch[Message],
         completion_info: CompletedBatchInfo,
     ) -> dict[str, Message | Exception]:
+        results = (
+            await _results_from_base_url(self._client, batch.id)
+            if isinstance(self._client, AsyncAnthropic)
+            else await self._client.messages.batches.results(batch.id)
+        )
         return {
             individual_response.custom_id: _get_individual_result(individual_response)
-            async for individual_response in await self._client.messages.batches.results(
-                batch.id
-            )
+            async for individual_response in results
         }
+
+
+async def _results_from_base_url(
+    client: AsyncAnthropic, batch_id: str
+) -> AsyncJSONLDecoder[MessageBatchIndividualResponse]:
+    """Stream a batch's results through the client's `base_url`.
+
+    The SDK requests the batch's `results_url` as it is. When `base_url` is a
+    proxy, `results_url` is still on Anthropic's host, so the request bypasses
+    the proxy and is sent with the proxy's credential. A `results_url` on
+    another host than `base_url` is requested by its path from `base_url`.
+    """
+    batch = await client.messages.batches.retrieve(batch_id)
+    if not batch.results_url:
+        raise AnthropicError(
+            f"Batch {batch_id} has no results_url (status {batch.processing_status})"
+        )
+    url = urlsplit(batch.results_url)
+    if url.hostname == client.base_url.host:
+        results_url = batch.results_url
+    else:
+        results_url = f"{url.path}?{url.query}" if url.query else url.path
+    return await client.get(
+        results_url,
+        cast_to=AsyncJSONLDecoder[MessageBatchIndividualResponse],
+        options={"headers": {"Accept": "application/binary"}},
+        stream=True,
+    )
 
 
 def _get_individual_result(
