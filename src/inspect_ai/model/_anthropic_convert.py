@@ -58,7 +58,7 @@ async def model_output_from_anthropic(
                 Message,
                 construct_type(
                     value=validated.model_dump(
-                        mode="json", by_alias=True, exclude_none=True
+                        mode="json", by_alias=True, exclude_unset=True
                     ),
                     type_=Message,
                 ),

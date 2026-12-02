@@ -394,13 +394,19 @@ async def test_malformed_advisor_history_refused(block: dict[str, Any]) -> None:
         )
 
 
-async def test_advisor_raw_reply_dict_kept_as_given() -> None:
-    """Fields the reply leaves out are not added (e.g. a null stop_reason)."""
+@pytest.mark.parametrize(
+    "stop_reason", [{}, {"stop_reason": None}], ids=["absent", "explicit-null"]
+)
+async def test_advisor_raw_reply_dict_kept_as_given(
+    stop_reason: dict[str, Any],
+) -> None:
+    """The reply's fields replay as given: none added, none dropped."""
     result = {
         **REDACTED_RESULT,
         "content": {
             "type": "advisor_redacted_result",
             "encrypted_content": "opaque==",
+            **stop_reason,
         },
     }
     init_sample_anthropic_assistant_internal()
