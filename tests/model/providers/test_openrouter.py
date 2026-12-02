@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
-from openai import BadRequestError
+from openai import APIError, BadRequestError
 
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
@@ -1065,6 +1065,15 @@ OTHER_BODIES: dict[str, Any] = {
             "is_byok": False,
         },
     },
+    "marker-outside-the-message": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {
+            "raw": '{"error":{"message":"Failed to call a function.","type":"invalid_request_error","code":"tool_use_failed","failed_generation":"The log says: maximum context length is 131072 tokens"}}',
+            "provider_name": "Groq",
+            "is_byok": False,
+        },
+    },
     "other-upstream-400": {
         "message": "Provider returned error",
         "code": 400,
@@ -1141,3 +1150,26 @@ async def test_other_error_inside_a_200_response_is_raised(
 
     with pytest.raises(OpenRouterError):
         await api.generate([], [], "none", GenerateConfig())
+
+
+@pytest.mark.parametrize("case", OVERFLOW_BODIES)
+def test_context_overflow_in_a_stream_is_model_length(case: str) -> None:
+    body, message = OVERFLOW_BODIES[case]
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    api = _make_api("amazon/nova-micro-v1")
+
+    output = api.handle_stream_error(APIError(body["message"], request, body=body))
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == message
+
+
+def test_other_error_in_a_stream_is_not_converted() -> None:
+    body = OTHER_BODIES["other-upstream-400"]
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    api = _make_api("amazon/nova-micro-v1")
+
+    assert (
+        api.handle_stream_error(APIError(body["message"], request, body=body)) is None
+    )

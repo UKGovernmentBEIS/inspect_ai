@@ -2,7 +2,7 @@ import json
 from logging import getLogger
 from typing import Any, cast
 
-from openai import APIStatusError
+from openai import APIError, APIStatusError
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessageParam,
@@ -85,20 +85,28 @@ def context_overflow_output(model_name: str, body: object) -> ModelOutput | None
 
     The overflow is reported in one of two places. OpenRouter's own length check
     and some providers' errors put it in `message`. Other provider errors arrive
-    as "Provider returned error" with the provider's body in `metadata.raw`. The
-    whole of each is matched: some providers signal the overflow in `code` and
-    not in the message.
+    as "Provider returned error" with the provider's body in `metadata.raw`, and
+    sometimes its error code in `metadata.provider_error_code`.
+
+    Only error messages are matched, not the rest of a provider's body: other
+    fields can repeat text from the prompt or the model (Groq's
+    `failed_generation`), which may itself be about a context overflow.
     """
     if not isinstance(body, dict):
         return None
     metadata = body.get("metadata")
-    raw = metadata.get("raw") if isinstance(metadata, dict) else None
-    for text in (raw, body.get("message")):
-        if isinstance(text, str) and any(
-            marker in text.lower() for marker in CONTEXT_WINDOW_MARKERS
+    metadata = metadata if isinstance(metadata, dict) else {}
+    raw = metadata.get("raw")
+    coded = metadata.get("provider_error_code") == "context_length_exceeded"
+    for message in (
+        upstream_message(raw) if isinstance(raw, str) and raw else None,
+        body.get("message"),
+    ):
+        if isinstance(message, str) and (
+            coded or any(marker in message.lower() for marker in CONTEXT_WINDOW_MARKERS)
         ):
             return ModelOutput.from_content(
-                model_name, content=upstream_message(text), stop_reason="model_length"
+                model_name, content=message, stop_reason="model_length"
             )
     return None
 
@@ -301,6 +309,17 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         return context_overflow_output(
             self.model_name, ex.body
         ) or super().handle_bad_request(ex)
+
+    @override
+    def handle_stream_error(
+        self, ex: APIError | OpenAIResponseError
+    ) -> ModelOutput | None:
+        # when streaming, an error returned inside a 200 response arrives here
+        # and not through on_response
+        body = getattr(ex, "body", None)
+        return context_overflow_output(
+            self.model_name, body if isinstance(body, dict) else {"message": ex.message}
+        ) or super().handle_stream_error(ex)
 
     @override
     def on_response(self, response: dict[str, Any]) -> None:
