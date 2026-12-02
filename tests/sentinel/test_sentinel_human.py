@@ -511,7 +511,7 @@ async def test_after_a_generate_the_person_sees_history_or_else_what_the_model_s
         # an ACP client dismissing the request reports reject
         (False, ["approve", "terminate"], "reject", "terminate"),
         (True, ["approve", "terminate"], "reject", "terminate"),
-        # the console's Enter default is approve
+        # an unexpected affirmative response from a surface
         (False, ["reject", "terminate"], "approve", "reject"),
         (False, ["terminate"], "approve", "terminate"),
         (True, ["terminate"], "approve", "terminate"),
