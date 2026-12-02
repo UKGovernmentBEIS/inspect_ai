@@ -259,3 +259,34 @@ def test_krippendorff_panel_with_epochs_and_unscored_judge(epochs: int | Epochs)
     expected = krippendorff_alpha()(_sample_scores(units))
     actual = log.results.scores[0].metrics["krippendorff_alpha"].value
     assert actual == pytest.approx(expected)
+
+
+_ORDER_LABELS = ("I", "P", "C")
+_ORDER_UNSCORED = {(1, 0), (2, 2)}
+
+
+@scorer(metrics=[])
+def _order_judge(index: int) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        if (state.epoch, index) in _ORDER_UNSCORED:
+            return Score.unscored(reason="scoring_failed")
+        return Score(value=_ORDER_LABELS[index])
+
+    return score
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1)])
+def test_krippendorff_panel_does_not_depend_on_judge_order(order: tuple[int, ...]):
+    task = Task(
+        dataset=[Sample(input="q", target="t")],
+        scorer=multi_scorer([_order_judge(i) for i in order], "collect"),
+        metrics=[krippendorff_alpha()],
+    )
+    log = eval(task, epochs=2, model="mockllm/model", display="none")[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    # epoch 1 is rated by judges 1 and 2, epoch 2 by judges 0 and 1
+    expected = krippendorff_alpha()(_sample_scores([["P", "C"], ["I", "P"]]))
+    assert expected == pytest.approx(-0.2)
+    actual = log.results.scores[0].metrics["krippendorff_alpha"].value
+    assert actual == pytest.approx(expected)
