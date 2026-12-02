@@ -28,9 +28,9 @@ DEFAULT_SEND_DELAY = DEFAULT_BATCH_TICK
 DEFAULT_MAX_BATCHES = 50
 DEFAULT_MAX_CONSECUTIVE_CHECK_FAILURES = 1000
 
+T = TypeVar("T")
 ResponseT = TypeVar("ResponseT")
 CompletedBatchInfoT = TypeVar("CompletedBatchInfoT")
-T = TypeVar("T")
 """
 This is model provider specific info that represents the completed result of a batch
 
