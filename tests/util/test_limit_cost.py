@@ -1,12 +1,15 @@
-from typing import Generator
+import contextlib
+from pathlib import Path
+from typing import Any, Generator
 
 import anyio
 import pytest
-from test_helpers.limits import generate_with_retry_boundary
+from test_helpers.limits import generate_with_retry_boundary, priced_models
 
 from inspect_ai.agent import Agent, AgentState, agent, run
 from inspect_ai.model import (
     ChatMessage,
+    ChatMessageUser,
     GenerateConfig,
     ModelOutput,
     ModelUsage,
@@ -15,9 +18,11 @@ from inspect_ai.model import (
 from inspect_ai.model._model import Model
 from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
 from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
+from inspect_ai.model._providers import mockllm
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._limit import (
     LimitExceededError,
+    UnmeteredCallError,
     check_cost_limit,
     cost_limit,
     record_model_cost,
@@ -25,8 +30,10 @@ from inspect_ai.util._limit import (
     record_turn,
     suspend_cost_limit,
     suspend_limits,
+    suspend_token_limit,
     token_limit,
     turn_limit,
+    under_cost_limit,
 )
 
 
@@ -176,7 +183,7 @@ async def test_generate_dispatched_when_cost_limit_not_reached() -> None:
     calls: list[list[ChatMessage]] = []
     model = _counting_model(calls)
 
-    with cost_limit(0.01):
+    with priced_models({"model": 1.0}), cost_limit(0.01):
         record_model_cost(0.005)
         await model.generate("")
 
@@ -200,7 +207,7 @@ async def test_generate_refused_when_outer_cost_limit_reached() -> None:
 async def test_generate_retry_refused_when_cost_limit_reached_in_on_stream() -> None:
     calls: list[list[ChatMessage]] = []
 
-    with cost_limit(1.0) as limit:
+    with priced_models({"model": 1.0}), cost_limit(1.0) as limit:
         with pytest.raises(LimitExceededError) as exc_info:
             await generate_with_retry_boundary(calls, lambda: record_model_cost(1.0))
 
@@ -408,6 +415,171 @@ async def test_suspend_cost_limit_dispatches_when_limit_already_reached() -> Non
             await model.generate("")
 
     assert len(calls) == 1
+
+
+def test_under_cost_limit() -> None:
+    assert not under_cost_limit()
+    # a meter with no budget is not a cost limit
+    with cost_limit(None):
+        assert not under_cost_limit()
+        with cost_limit(1.0):
+            assert under_cost_limit()
+            with cost_limit(None):
+                assert under_cost_limit()
+            with suspend_cost_limit():
+                assert not under_cost_limit()
+
+
+_UNKNOWN_MODEL_MESSAGE = (
+    "cost_limit requires cost data for every model called under it. No cost data "
+    "for 'mockllm/model'. It is not in the model database, so use set_model_info() "
+    "with a ModelInfo that includes cost to configure pricing."
+)
+_KNOWN_MODEL_MESSAGE = (
+    "cost_limit requires cost data for every model called under it. No cost data "
+    "for 'mockllm/model'. Use set_model_cost() or --model-cost-config to configure "
+    "pricing."
+)
+
+
+@pytest.mark.parametrize("known", [False, True], ids=("unknown", "known"))
+async def test_unpriced_model_refused_before_dispatch_under_cost_limit(
+    known: bool,
+) -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+    clear_model_info_cache()
+    if known:
+        # in the model database, without cost data
+        set_model_info("model", ModelInfo())
+    try:
+        with cost_limit(1.0):
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                await model.generate("")
+    finally:
+        clear_model_info_cache()
+
+    assert calls == []
+    assert exc_info.value.message == (
+        _KNOWN_MODEL_MESSAGE if known else _UNKNOWN_MODEL_MESSAGE
+    )
+
+
+async def test_unpriced_model_refused_with_token_limits_suspended() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    with cost_limit(1.0), suspend_token_limit():
+        with pytest.raises(UnmeteredCallError):
+            await model.generate("")
+
+    assert calls == []
+
+
+async def test_unpriced_native_compaction_refused_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compactions = 0
+
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        nonlocal compactions
+        compactions += 1
+        return [ChatMessageUser(content="compacted")], None
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+
+    with cost_limit(1.0):
+        with pytest.raises(UnmeteredCallError):
+            await model.compact([ChatMessageUser(content="hi")], [])
+
+    assert compactions == 0
+
+
+async def test_unpriced_model_called_with_cost_suspended() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    # as an approver's, reviewer's or monitor's call runs
+    with cost_limit(1.0):
+        with suspend_cost_limit():
+            await model.generate("")
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("limit", [None, "meter"])
+async def test_unpriced_model_called_without_cost_limit(limit: str | None) -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    with cost_limit(None) if limit == "meter" else contextlib.nullcontext():
+        await model.generate("")
+
+    assert len(calls) == 1
+
+
+@pytest.mark.usefixtures("ten_dollar_calls")
+async def test_priced_call_runs_and_is_charged_after_an_unpriced_refusal() -> None:
+    calls: list[list[ChatMessage]] = []
+    priced = _priced_model(calls)
+    unpriced = get_model(
+        "mockllm/unpriced",
+        custom_outputs=lambda *args: ModelOutput.from_content("mockllm/unpriced", "hi"),
+    )
+
+    with cost_limit(100.0) as limit:
+        with pytest.raises(UnmeteredCallError):
+            await unpriced.generate("")
+        # nothing is marked: the limit still admits priced calls
+        await priced.generate("")
+        # and refuses the unpriced model again
+        with pytest.raises(UnmeteredCallError):
+            await unpriced.generate("")
+
+    assert len(calls) == 1
+    assert limit.usage == pytest.approx(10.0)
+
+
+async def test_unpriced_cache_hit_served_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    await model.generate("cached", cache=True)
+    with cost_limit(1.0):
+        # a cache hit sends nothing, so it is served
+        output = await model.generate("cached", cache=True)
+        assert output.completion == "hello"
+        # a cache miss would be sent, so it is refused
+        with pytest.raises(UnmeteredCallError):
+            await model.generate("not cached", cache=True)
+
+    assert len(calls) == 1
+
+
+async def test_unpriced_refusal_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+    asked: list[BaseException] = []
+
+    def should_retry(ex: BaseException) -> bool:
+        asked.append(ex)
+        return True
+
+    # a provider that would retry any error
+    monkeypatch.setattr(model.api, "should_retry", should_retry)
+
+    with cost_limit(1.0):
+        with pytest.raises(UnmeteredCallError):
+            await model.generate("", config=GenerateConfig(max_retries=2))
+
+    assert asked == []
+    assert calls == []
 
 
 def _consume_cost(amount: float) -> None:

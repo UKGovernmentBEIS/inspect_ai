@@ -117,6 +117,7 @@ from inspect_ai.util import concurrency
 from inspect_ai.util._json import json_schema_dump
 from inspect_ai.util._limit import (
     LimitExceededError,
+    UnmeteredCallError,
     check_limits,
     check_message_limit,
     record_model_cost,
@@ -125,6 +126,7 @@ from inspect_ai.util._limit import (
     token_limit_tree,
     token_limit_usage,
     turn_count,
+    under_cost_limit,
 )
 from inspect_ai.util._span import (
     current_agent_span_id,
@@ -1750,7 +1752,7 @@ class Model:
                 await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
-                _check_limits_before_dispatch()
+                _check_limits_before_dispatch(self)
                 with self.api._client_requests.request(), attempts.attempt():
                     return await self.api.compact(messages, tools, config, instructions)
 
@@ -2029,7 +2031,7 @@ class Model:
 
             # checked before the ModelEvent is recorded so that a call refused
             # here leaves no event behind
-            _check_limits_before_dispatch()
+            _check_limits_before_dispatch(self)
 
             # verify that model apis are allowed
             self.verify_model_apis()
@@ -2084,7 +2086,7 @@ class Model:
                     attempt_scope.enter_context(attempts.attempt())
                 # Another call may reach a limit while this attempt waits for
                 # the stream retry boundary or for credentials.
-                _check_limits_before_dispatch()
+                _check_limits_before_dispatch(self)
                 if idle_scope is not None:
                     assert stream_idle_timeout is not None
                     stream_observer.arm_stall_scope(idle_scope, stream_idle_timeout)
@@ -2406,6 +2408,9 @@ class Model:
         return model_output, event
 
     def should_retry(self, ex: BaseException) -> bool:
+        # refused before its request was sent, and refused again on a retry
+        if isinstance(ex, UnmeteredCallError):
+            return False
         # `str(self)` requires registry info, which a hand-constructed
         # ModelAPI (built outside get_model()) doesn't have — use the
         # stamped qualified name, None when absent (retries then simply
@@ -4118,7 +4123,7 @@ def dispatch_guard(check: Callable[[], None]) -> Iterator[None]:
         _dispatch_guard.reset(token)
 
 
-def _check_limits_before_dispatch() -> None:
+def _check_limits_before_dispatch(model: Model | None = None) -> None:
     """Refuse a provider dispatch once a token, cost or turn limit has been reached.
 
     A further call could only exceed a reached limit. Raises every reached
@@ -4126,11 +4131,57 @@ def _check_limits_before_dispatch() -> None:
     can reach a limit while a retry waits), after the cache lookup (a cache
     hit sends nothing, so it is never refused). Then runs the
     `dispatch_guard()` checks, if any.
+
+    Args:
+        model: The model about to be called. When given, a call to a model
+            with no cost data of its own is refused under a cost limit (see
+            `under_cost_limit()`), since the limit could not meter it. The
+            sandbox bridge's admission check passes none: a request it admits
+            may be served without a provider call.
+
+    Raises:
+        LimitExceededError: If a token, cost or turn limit has been reached.
+        UnmeteredCallError: If `model` has no cost data under a cost limit.
     """
     check_limits(raise_for_equal=True)
     guard = _dispatch_guard.get()
     if guard is not None and not token_limit_tree.is_suspended():
         guard()
+    if model is not None and under_cost_limit():
+        message = unpriced_model_message(model)
+        if message is not None:
+            raise UnmeteredCallError(message)
+
+
+def unpriced_model_message(model: Model) -> str | None:
+    """Why a cost limit cannot meter calls to `model`, or `None` when it has cost data of its own.
+
+    Only the model's own cost data counts, not that of the models a provider
+    reports served a call (as for a router).
+    """
+    from inspect_ai.model._model_info import _get_model_info_direct
+
+    # direct (non provider-resolving) lookup: the model is already
+    # instantiated, so resolving a provider would re-instantiate it
+    # (reloading local weights)
+    info = _get_model_info_direct(model)
+    if info is not None and info.cost is not None:
+        return None
+    return (
+        "cost_limit requires cost data for every model called under it. "
+        f"No cost data for '{model}'. "
+        f"{_how_to_price(in_database=info is not None)} to configure pricing."
+    )
+
+
+def _how_to_price(in_database: bool) -> str:
+    """How to give a model cost data: `set_model_cost()` (and so `--model-cost-config`) accepts only models the model database knows."""
+    return (
+        "Use set_model_cost() or --model-cost-config"
+        if in_database
+        else "It is not in the model database, so use "
+        "set_model_info() with a ModelInfo that includes cost"
+    )
 
 
 def record_and_check_model_usage(
@@ -4281,14 +4332,7 @@ def model_usage_cost(
                 part_cost = called_cost
             if part_cost is None:
                 if called_cost is not None:
-                    # set_model_cost() (and so --model-cost-config) only
-                    # accepts models the database knows
-                    how = (
-                        "Use set_model_cost() or --model-cost-config"
-                        if part_info is not None
-                        else "It is not in the model database, so use "
-                        "set_model_info() with a ModelInfo that includes cost"
-                    )
+                    how = _how_to_price(in_database=part_info is not None)
                     warn_once(
                         logger,
                         f"No cost data for model '{part.model}', which served a "

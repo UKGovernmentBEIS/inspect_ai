@@ -21,6 +21,7 @@ import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 import pytest
+from test_helpers.limits import priced_models
 
 from inspect_ai import (
     Epochs,
@@ -1402,6 +1403,28 @@ def test_resolve_enqueued_tasks_outside_attempt_resolves_per_run_model() -> None
     with attempt_scope(_attempt(models[1])):
         assert resolve(child()) == ["mockllm/model2"]
         assert resolve(resolved_child) == ["mockllm/model"]
+
+
+def test_resolve_enqueued_tasks_requires_a_price_for_the_task_model_only() -> None:
+    def resolve(model: str) -> None:
+        _resolve_enqueued_tasks(
+            child(),
+            models=[get_model(model)],
+            # a role may serve only calls made with cost suspended
+            model_roles={"monitor": "mockllm/monitor"},
+            config=GenerateConfig(),
+            sandbox=None,
+            sample_shuffle=None,
+            checkpoint=None,
+            cost_limit=1.0,
+        )
+
+    with priced_models({"model": 1.0}):
+        resolve("mockllm/model")
+        with pytest.raises(
+            PrerequisiteError, match="No cost data for 'mockllm/model2'"
+        ):
+            resolve("mockllm/model2")
 
 
 def test_enqueue_task_after_creator_attempt_ends_resolves_per_run_model() -> None:

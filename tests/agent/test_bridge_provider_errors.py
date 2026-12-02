@@ -66,6 +66,7 @@ from inspect_ai.model import (
     ModelUsage,
     get_model,
 )
+from inspect_ai.model import _model as model_module
 from inspect_ai.model._model import (
     GenerateInput,
     Model,
@@ -103,6 +104,7 @@ from inspect_ai.util import (
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    UnmeteredCallError,
     check_cost_limit,
     check_token_limit,
     record_model_cost,
@@ -766,6 +768,10 @@ def _refusal() -> ModelRefusalError:
         pytest.param(
             lambda: SentinelProxyError("The sidecar couldn't register it."),
             id="sidecar_registration_failed",
+        ),
+        pytest.param(
+            lambda: UnmeteredCallError("No cost data for 'mockllm/model'."),
+            id="unmetered_call",
         ),
     ],
 )
@@ -1763,12 +1769,14 @@ def _run_bridged_agent(
     sample_token_limit: int | None = None,
     outer_limit: Limit | None = None,
     max_connections: int | None = None,
+    cache: bool = False,
 ) -> _Outcome:
     """Run a bridged agent under `run(limits=[limit])` in a one-sample eval.
 
     The agent's scaffold makes one request by default. With `outer_limit`,
     that `run()` is inside another `run()` applying it. The model makes at
-    most `max_connections` generations at once. The solver marks the
+    most `max_connections` generations at once, and looks its generations up
+    in the cache with `cache`. The solver marks the
     sample's store once the outermost `run()` returns, so a sample that
     continued past the agent has `store["continued"]` set.
     """
@@ -1819,7 +1827,9 @@ def _run_bridged_agent(
         ),
         model=get_model(
             "mockllm/model",
-            config=GenerateConfig(max_connections=max_connections),
+            config=GenerateConfig(
+                max_connections=max_connections, cache=True if cache else None
+            ),
             custom_outputs=outputs,
         ),
         log_dir=str(tmp_path),
@@ -2084,27 +2094,11 @@ def test_limit_in_a_bridged_filter_task_group_is_raised(
     """
     limit = token_limit(5 if owner == "agent" else 1000)
 
-    async def generates_in_a_task_group(
-        model: Model,
-        messages: list[ChatMessage],
-        tools: list[ToolInfo],
-        tool_choice: ToolChoice | None,
-        config: GenerateConfig,
-    ) -> ModelOutput:
-        outputs: list[ModelOutput] = []
-
-        async def generate() -> None:
-            outputs.append(await model.generate(messages, tools, tool_choice, config))
-
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(generate)
-        return outputs[0]
-
     outcome = _run_bridged_agent(
         tmp_path,
         monkeypatch,
         limit,
-        scaffold=_Scaffold([_Request()], filter=generates_in_a_task_group),
+        scaffold=_Scaffold([_Request()], filter=_generates_in_a_task_group),
         sample_token_limit=5 if owner == "sample" else None,
     )
 
@@ -2314,6 +2308,139 @@ def test_request_after_a_bridged_turn_limit_does_not_generate(
     _assert_agent_limit(outcome, limit)
     _assert_error_replies(outcome.replies, count=2)
     assert "mockllm/model" not in outcome.sample.model_usage
+
+
+async def _generates_in_a_task_group(
+    model: Model,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> ModelOutput:
+    outputs: list[ModelOutput] = []
+
+    async def generate() -> None:
+        outputs.append(await model.generate(messages, tools, tool_choice, config))
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(generate)
+    return outputs[0]
+
+
+async def _generates_in_a_nested_task_group(
+    model: Model,
+    messages: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice | None,
+    config: GenerateConfig,
+) -> ModelOutput:
+    outputs: list[ModelOutput] = []
+
+    async def generate() -> None:
+        outputs.append(
+            await _generates_in_a_task_group(
+                model, messages, tools, tool_choice, config
+            )
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(generate)
+    return outputs[0]
+
+
+@pytest.mark.parametrize(
+    "filter",
+    [
+        pytest.param(None, id="generation"),
+        pytest.param(_generates_in_a_task_group, id="filter_group"),
+        pytest.param(_generates_in_a_nested_task_group, id="filter_nested_group"),
+    ],
+)
+def test_unpriced_bridged_model_under_a_cost_limit_fails_the_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filter: ModelGenerateFilter | None,
+) -> None:
+    """A bridged generation of a model with no cost data, under a cost limit, fails the sample.
+
+    It is refused before dispatch, from the bridge's own generation or from
+    a request filter's task group. The scaffold gets an error reply and
+    returns normally; the sample still fails, through `request_fail()`.
+    """
+    dispatched: list[list[ChatMessage]] = []
+
+    async def at_model(input: list[ChatMessage]) -> None:
+        dispatched.append(input)
+
+    outcome = _run_bridged_agent(
+        tmp_path,
+        monkeypatch,
+        cost_limit(1.0),
+        scaffold=_Scaffold([_Request()], filter=filter, at_model=at_model),
+    )
+
+    sample = outcome.sample
+    assert sample.error is not None
+    assert "No cost data for 'mockllm/model'" in sample.error.message
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    assert sample.limit is None
+    assert "continued" not in sample.store
+    assert dispatched == []
+    _assert_error_replies(outcome.replies)
+
+
+def test_unpriced_bridged_request_served_from_the_cache_is_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unpriced bridged request served from the cache under a cost limit makes no price check."""
+    cached = ModelOutput.from_content(model="mockllm/model", content="cached")
+    monkeypatch.setattr(model_module, "cache_fetch", lambda entry: cached)
+    dispatched: list[list[ChatMessage]] = []
+
+    async def at_model(input: list[ChatMessage]) -> None:
+        dispatched.append(input)
+
+    outcome = _run_bridged_agent(
+        tmp_path,
+        monkeypatch,
+        cost_limit(1.0),
+        scaffold=_Scaffold([_Request()], at_model=at_model),
+        cache=True,
+    )
+
+    assert outcome.sample.error is None, outcome.sample.error
+    assert outcome.errors == [None]
+    assert dispatched == []
+    [(result, error)] = outcome.replies
+    assert error is None
+    assert isinstance(result, dict) and PROVIDER_ERROR_KEY not in result
+
+
+def test_unpriced_request_after_a_kept_message_limit_gets_the_kept_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request after the bridge kept a limit gets that limit's reply, not a price refusal."""
+    limit = message_limit(1)
+
+    outcome = _run_bridged_agent(
+        tmp_path,
+        monkeypatch,
+        # the request carries one message: no room for the reply
+        limit,
+        scaffold=_Scaffold([_Request(), _Request(after_previous=True)]),
+        outer_limit=cost_limit(1.0),
+    )
+
+    sample = outcome.sample
+    assert sample.error is None, sample.error
+    assert sample.limit is None
+    [error] = outcome.errors
+    assert error is not None and error.source is limit
+    assert outcome.outer_errors == [None]
+    _assert_error_replies(outcome.replies, count=2)
+    for result, _ in outcome.replies:
+        assert isinstance(result, dict)
+        assert "cost data" not in str(result[PROVIDER_ERROR_KEY])
 
 
 async def _compact_natively(
