@@ -92,6 +92,11 @@ SampleMessages: list[Column] = [
 ]
 """Sample messages as a string."""
 
+SampleSentinelStats: list[Column] = [
+    SampleColumn("sentinel_stats", path="sentinel_stats"),
+]
+"""Sample sentinel stats."""
+
 SampleScores: list[Column] = [
     SampleColumn("score_*", path="scores", value=score_values, full=True),
     SampleColumn("score_*", path="scores", value=score_details, full=True),
