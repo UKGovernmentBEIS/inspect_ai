@@ -22,7 +22,7 @@ and the recovery steps; those two point here rather than repeat them.
 - `.github/workflows/sandbox-tools-publish.yml`, the publish. Dispatched by the
   wizard with the build run id and the version. Re-checks the build run and its
   attestations, then assumes the S3 role and uploads, in its last step, behind
-  the `sandbox-tools-s3` environment (a required reviewer approves each run).
+  the `sandbox-tools-release` environment (a required reviewer approves each run).
   The only path that holds AWS credentials or writes to the bucket.
 - `src/inspect_ai/tool/_sandbox_tools_utils/upload_to_s3.py`, the uploader and
   the only writer of `SHA256SUMS`. Runs inside the publish workflow (and
@@ -60,7 +60,7 @@ flowchart TD
   E --> F["build, attest SHA256SUMS, validate"]
   F --> D
   D --> G["Download 4 artifacts, verify each attestation names this run attempt 1"]
-  G --> H["Dispatch sandbox-tools-publish.yml; reviewer approves sandbox-tools-s3; CI re-checks and uploads; wizard writes SHA256SUMS from the verified artifacts"]
+  G --> H["Dispatch sandbox-tools-publish.yml; reviewer approves sandbox-tools-release; CI re-checks and uploads; wizard writes SHA256SUMS from the verified artifacts"]
   H --> I["Commit and push SHA256SUMS to the PR branch"]
   I --> J["Public verify 4 objects against SHA256SUMS"]
   J --> K["Digest push triggers a fresh build.yml run"]
@@ -90,7 +90,7 @@ Step by step:
 5. Upload (stage 3): the wizard re-checks main, then dispatches
    `sandbox-tools-publish.yml` with the build run id and the version and prints
    the run URL as the approval link. A required reviewer approves the
-   `sandbox-tools-s3` deployment; CI then re-checks the build run and its
+   `sandbox-tools-release` deployment; CI then re-checks the build run and its
    attestations and runs `upload_to_s3.py` to upload. The uploader checks the
    version matches the committed file, hashes the four local artifacts, skips
    any already published with matching bytes, refuses any published with

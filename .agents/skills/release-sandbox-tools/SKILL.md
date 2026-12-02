@@ -27,7 +27,7 @@ a safe default. Without `--auto` the prompts need a terminal, so a run from
 your shell exits immediately. The wizard holds no AWS credentials: the upload
 runs in the `sandbox-tools-publish.yml` workflow, which it dispatches and waits
 on. That workflow uploads only after a required reviewer (jjallaire,
-dragonstyle, or epatey) approves its `sandbox-tools-s3` deployment, so the
+dragonstyle, or epatey) approves its `sandbox-tools-release` deployment, so the
 wizard prints the run URL as the approval link and then blocks on the run: a
 reviewer must approve it in GitHub for the run to finish. The wizard needs `gh`
 authenticated as someone who can dispatch workflows upstream. Run it in the
@@ -76,7 +76,7 @@ Running earlier wastes builds if review rounds change the injectable source.
    `sandbox-tools-build.yml` at the head commit and waits for it, downloads
    and attestation-checks the artifacts, dispatches `sandbox-tools-publish.yml`
    to upload them in CI (after a required reviewer approves the
-   `sandbox-tools-s3` deployment, with the wizard printing the run URL and
+   `sandbox-tools-release` deployment, with the wizard printing the run URL and
    waiting), commits and pushes the rewritten `SHA256SUMS`, and verifies the
    published bytes; don't redo those steps around it. It also resumes: a successful build run for the
    same commit is reused, so stopping and re-running (or dry-run then real

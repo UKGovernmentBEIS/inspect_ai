@@ -187,7 +187,7 @@ finish() {
 # four artifacts (amd64/arm64 × glibc/musl) at the PR's head commit, verifies
 # their attestations, has the sandbox-tools-publish.yml workflow upload them to
 # S3 (the upload runs in CI, gated by a required reviewer's approval of the
-# sandbox-tools-s3 deployment, so this machine holds no S3 credentials), and
+# sandbox-tools-release deployment, so this machine holds no S3 credentials), and
 # commits the pinned digests back to the PR branch. Follows
 # .claude/skills/release-sandbox-tools/SKILL.md and
 # src/inspect_sandbox_tools/design/RELEASING.md.
@@ -502,7 +502,7 @@ stage "Upload to S3"
 say "The $PUBLISH_WORKFLOW workflow re-checks the build run and its"
 say "attestations, then uploads all four artifacts to s3://inspect-sandbox-tools/"
 say "(public-read). The upload runs in CI after a required reviewer approves the"
-say "sandbox-tools-s3 deployment. This machine holds no S3 credentials."
+say "sandbox-tools-release deployment. This machine holds no S3 credentials."
 
 # $1 build run id, $2 version, $3 jq conclusion filter. Matches the publish
 # workflow's run-name (kept identical, asserted by a test), the same way
@@ -548,7 +548,7 @@ else
   RUN_URL=$(gh run view "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --json url --jq .url)
   say "Publish run: $RUN_URL"
   warn "A required reviewer (jjallaire, dragonstyle, or epatey) must approve the"
-  warn "sandbox-tools-s3 deployment at that URL before the upload runs."
+  warn "sandbox-tools-release deployment at that URL before the upload runs."
   if ! gh run watch "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --exit-status; then
     warn "Publish run failed, see $RUN_URL. If it hit the immutability guard (v$V"
     warn "already published with different bytes), never force over it. If a build"

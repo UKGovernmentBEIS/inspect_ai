@@ -167,25 +167,24 @@ The `inspect-sandbox-tools` injectable binaries are published to S3 by
 `.github/workflows/sandbox-tools-publish.yml`, not by a maintainer's machine.
 That workflow is the only path that holds AWS credentials. It assumes an IAM
 role through GitHub's OIDC provider, in its last step, behind the
-`sandbox-tools-s3` environment. The release flow is in
+`sandbox-tools-release` environment. The release flow is in
 `src/inspect_sandbox_tools/design/RELEASING.md`; the AWS and GitHub setup is
 recorded here, like the PyPI and npm trusted publishers above.
 
-This setup is done once by an admin. Replace `<AWS_ACCOUNT_ID_PLACEHOLDER>`
-with the real account id in the policies below and in the `role-to-assume` arn
-in the workflow.
+An admin does this setup once. Replace `<ACCOUNT_ID>` in the trust policy with
+the id of the account that holds the bucket.
 
 ### OIDC provider
 
-Add the GitHub Actions OIDC provider to the account:
+Add the GitHub Actions OIDC provider to the account if it is not there:
 `token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
 
 ### Role
 
-`inspect-sandbox-tools-upload`, max session duration 1 hour. Its
-trust policy allows `sts:AssumeRoleWithWebIdentity` only from this repo's
-`sandbox-tools-s3` environment (`StringEquals` on `sub`, not `StringLike`, so
-no wildcard):
+`inspect-ai-sandbox-tools-release`, max session duration 1 hour. Its trust
+policy allows `sts:AssumeRoleWithWebIdentity` only from this repo's
+`sandbox-tools-release` environment (`StringEquals` on `sub`, not
+`StringLike`, so no wildcard):
 
 ```json
 {
@@ -194,13 +193,13 @@ no wildcard):
     {
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::<AWS_ACCOUNT_ID_PLACEHOLDER>:oidc-provider/token.actions.githubusercontent.com"
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:UKGovernmentBEIS/inspect_ai:environment:sandbox-tools-s3"
+          "token.actions.githubusercontent.com:sub": "repo:UKGovernmentBEIS/inspect_ai:environment:sandbox-tools-release"
         }
       }
     }
@@ -210,10 +209,9 @@ no wildcard):
 
 ### Permission policy
 
-Only `PutObject`/`PutObjectAcl`, only on the artifact
-key prefix, and only when the put carries an `If-None-Match` header (the
-`Null` condition requires the key to be present), so the role can never
-overwrite a published object. No Get, List, or Delete:
+The role may only put objects, and only when the put carries an
+`If-None-Match` header. The `Null` condition requires that header, so the role
+cannot overwrite an object. No Get, List, or Delete:
 
 ```json
 {
@@ -222,7 +220,7 @@ overwrite a published object. No Get, List, or Delete:
     {
       "Effect": "Allow",
       "Action": ["s3:PutObject", "s3:PutObjectAcl"],
-      "Resource": "arn:aws:s3:::inspect-sandbox-tools/inspect-sandbox-tools-*",
+      "Resource": "arn:aws:s3:::inspect-sandbox-tools/*",
       "Condition": {
         "Null": {
           "s3:if-none-match": "false"
@@ -233,12 +231,21 @@ overwrite a published object. No Get, List, or Delete:
 }
 ```
 
+IAM accepts an unknown condition key when you save a policy. So each publish
+run proves the condition before it uploads: `upload_to_s3.py
+--check-no-overwrite` puts the private probe object
+`inspect-sandbox-tools-no-overwrite-probe` three times. The first put seeds it.
+A put without `If-None-Match` must get 403, and a put with it must get 412. Any
+other result fails the run before a release object is put.
+
 ### GitHub environment
 
-`sandbox-tools-s3`, with required reviewers jjallaire,
-dragonstyle and epatey, and the deployment branch rule limited to `main`. Each
+`sandbox-tools-release`, with required reviewers jjallaire, dragonstyle and
+epatey, "Prevent self-review" off, and the deployment branch rule limited to
+`main`. Set the environment variable `SANDBOX_TOOLS_AWS_ROLE_ARN` to the
+role's ARN; the workflow reads it as `vars.SANDBOX_TOOLS_AWS_ROLE_ARN`. Each
 publish run waits for one of those reviewers to approve it before the role is
-assumed.
+assumed. The person who starts a run may approve it.
 
 ## Minor or major release
 

@@ -242,7 +242,7 @@ def test_publish_workflow_is_locked_down() -> None:
     assert config["permissions"] == {}
     job = config["jobs"]["publish"]
     assert job["permissions"] == FOUR_PERMISSIONS
-    assert job["environment"] == "sandbox-tools-s3"
+    assert job["environment"] == "sandbox-tools-release"
     # Concurrency serializes publishes and never cancels one mid-upload.
     assert config["concurrency"]["group"] == "sandbox-tools-publish"
     assert config["concurrency"]["cancel-in-progress"] is False
@@ -395,3 +395,97 @@ def test_upload_aborts_on_mismatch_without_uploading(
     with pytest.raises(SystemExit):
         mod.main()
     assert fake.puts == []
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# upload_to_s3.py --check-no-overwrite: the probe of the role's IAM condition.
+# ──────────────────────────────────────────────────────────────────────────
+
+_S3_ERROR = "\nAn error occurred ({}) when calling the PutObject operation: x\n"
+
+
+def _probe_results(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[str]
+) -> list[list[str]]:
+    """Answer each probe put with the next outcome ("ok" or an S3 error code)."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append(cmd)
+        outcome = outcomes[len(calls) - 1]
+        if outcome == "ok":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 254, "", _S3_ERROR.format(outcome))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+@pytest.mark.parametrize("seed", ["ok", "PreconditionFailed"])
+def test_no_overwrite_check_passes(monkeypatch: pytest.MonkeyPatch, seed: str) -> None:
+    from inspect_ai.tool._sandbox_tools_utils import upload_to_s3
+
+    calls = _probe_results(monkeypatch, [seed, "AccessDenied", "PreconditionFailed"])
+    upload_to_s3._check_no_overwrite()
+    assert [cmd[cmd.index("--key") + 1] for cmd in calls] == [
+        "inspect-sandbox-tools-no-overwrite-probe"
+    ] * 3
+    assert ["--if-none-match" in cmd for cmd in calls] == [True, False, True]
+    # The probe is private: no public-read ACL.
+    assert all("--acl" not in cmd for cmd in calls)
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        # The condition is missing: the put without If-None-Match overwrote.
+        ["PreconditionFailed", "ok"],
+        # S3 ignored If-None-Match on an existing key.
+        ["PreconditionFailed", "AccessDenied", "ok"],
+        # No permission at all, or another error.
+        ["AccessDenied"],
+        ["ok", "PreconditionFailed"],
+        ["PreconditionFailed", "AccessDenied", "AccessDenied"],
+        ["InternalError"],
+    ],
+)
+def test_no_overwrite_check_fails(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[str]
+) -> None:
+    from inspect_ai.tool._sandbox_tools_utils import upload_to_s3
+
+    calls = _probe_results(monkeypatch, outcomes)
+    with pytest.raises(SystemExit):
+        upload_to_s3._check_no_overwrite()
+    # It stops at the first unexpected result.
+    assert len(calls) == len(outcomes)
+
+
+def test_upload_runs_no_overwrite_check_before_any_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: {})
+    puts_at_check: list[int] = []
+    monkeypatch.setattr(
+        mod, "_check_no_overwrite", lambda: puts_at_check.append(len(fake.puts))
+    )
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--check-no-overwrite"])
+    mod.main()
+    assert puts_at_check == [0]
+    assert len(fake.puts) == 4
+
+
+def test_upload_without_flag_skips_no_overwrite_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: {})
+    monkeypatch.setattr(mod, "_check_no_overwrite", lambda: pytest.fail("probed"))
+    mod.main()
+    assert len(fake.puts) == 4
+
+
+def test_publish_workflow_checks_no_overwrite_with_the_environment_role() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    [aws] = [step for step in steps if _uses_aws_credentials(step)]
+    assert aws["with"]["role-to-assume"] == "${{ vars.SANDBOX_TOOLS_AWS_ROLE_ARN }}"
+    assert steps[-1]["run"].endswith('upload_to_s3.py "$VERSION" --check-no-overwrite')

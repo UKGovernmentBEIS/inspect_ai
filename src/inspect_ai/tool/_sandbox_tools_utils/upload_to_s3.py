@@ -10,13 +10,15 @@ the four local artifacts, refuses to overwrite a published version with
 different bytes, skips objects already published with matching bytes, rewrites
 ``SHA256SUMS``, uploads the rest with ``aws s3api put-object
 --if-none-match '*'`` (so a put never overwrites), and round-trip verifies each
-uploaded object. The rewritten sums file must be committed to the release PR
-alongside the version bump. See
+uploaded object. With ``--check-no-overwrite`` (the CI job), it first proves
+the credentials cannot overwrite an object. The rewritten sums file must be
+committed to the release PR alongside the version bump. See
 ``src/inspect_sandbox_tools/design/BINARY_INTEGRITY.md``.
 """
 
 import argparse
 import hashlib
+import re
 import subprocess
 import sys
 import urllib.error
@@ -57,6 +59,8 @@ VERSION_FILE = Path(__file__).parent / "sandbox_tools_version.txt"
 S3_BUCKET_NAME = "inspect-sandbox-tools"  # Region: us-east-2
 BUCKET_BASE_URL = "https://inspect-sandbox-tools.s3.us-east-2.amazonaws.com"
 ARCHS: tuple[SandboxToolsArch, ...] = ("amd64", "arm64")
+# Private, empty, and not a release file; see _check_no_overwrite.
+NO_OVERWRITE_PROBE_KEY = "inspect-sandbox-tools-no-overwrite-probe"
 
 _CHUNK_SIZE = 1 << 20
 
@@ -88,6 +92,54 @@ def _sha256_of_s3_object(filename: str) -> str | None:
         raise
 
 
+def _put_probe(if_none_match: bool) -> str:
+    """Put the empty probe object; return "ok" or the S3 error code."""
+    cmd = [
+        "aws",
+        "s3api",
+        "put-object",
+        "--bucket",
+        S3_BUCKET_NAME,
+        "--key",
+        NO_OVERWRITE_PROBE_KEY,
+        *(["--if-none-match", "*"] if if_none_match else []),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0:
+        return "ok"
+    code = re.search(r"An error occurred \((\w+)\)", result.stderr)
+    return code.group(1) if code else f"exit {result.returncode}: {result.stderr}"
+
+
+def _check_no_overwrite() -> None:
+    """Prove the credentials cannot overwrite an object, or exit.
+
+    The CI role's permission policy allows a put only when it carries
+    If-None-Match. IAM accepts an unknown condition key when the policy is
+    saved, so only a refused put proves the condition works. Three puts of the
+    probe object: the first seeds it (412 once it exists), the second omits
+    If-None-Match and must be refused by IAM (403), and the third must be
+    refused by S3 because the key exists (412). If the second put succeeds, the
+    only object overwritten is the probe.
+    """
+    checks = [
+        ("seed the probe", True, {"ok", "PreconditionFailed"}),
+        ("put without If-None-Match", False, {"AccessDenied"}),
+        ("put with If-None-Match", True, {"PreconditionFailed"}),
+    ]
+    for label, if_none_match, expected in checks:
+        got = _put_probe(if_none_match)
+        print(f"No-overwrite check: {label}: {got}")
+        if got not in expected:
+            print(
+                f"Error: no-overwrite check failed: {label} returned {got}, "
+                f"expected one of {sorted(expected)}. The role must allow puts "
+                f"only with If-None-Match; see design/release-process.md.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Upload sandbox tools to S3")
     parser.add_argument("version", type=int, help="Version number to upload")
@@ -96,6 +148,12 @@ def main() -> None:
         action="store_true",
         help="Run the version guard, hashing, immutability check, and SHA256SUMS "
         "write (all credential-free), but skip the upload and round-trip verify.",
+    )
+    parser.add_argument(
+        "--check-no-overwrite",
+        action="store_true",
+        help="Before uploading, prove the credentials cannot overwrite an object. "
+        "The publish workflow passes this; an admin role fails it.",
     )
     args = parser.parse_args()
 
@@ -178,6 +236,9 @@ def main() -> None:
                 "bytes. SHA256SUMS was written and is committable."
             )
         return
+
+    if args.check_no_overwrite:
+        _check_no_overwrite()
 
     if not to_upload:
         print(

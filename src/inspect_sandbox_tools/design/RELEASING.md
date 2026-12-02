@@ -23,12 +23,12 @@ either way:
 | Change an injectable build input (the source or a build file; see "Build inputs") and bump the version (`check-version-bump` requires both in the same PR) | PR author |
 | Review and approve | Reviewer |
 | Dispatch the CI build at the approved head commit, start the publish workflow, commit `SHA256SUMS` to the PR branch | Maintainer, via the wizard |
-| Approve the `sandbox-tools-s3` deployment so the upload runs | A required reviewer of that environment (jjallaire, dragonstyle, or epatey) |
+| Approve the `sandbox-tools-release` deployment so the upload runs | A required reviewer of that environment (jjallaire, dragonstyle, or epatey) |
 | Merge once `slow-tool-tests-release` is green | Maintainer |
 
 CI builds the binaries and CI uploads them; no one builds release binaries or
 uploads to S3 from their own machine. The upload runs in the
-`sandbox-tools-publish.yml` workflow under the `sandbox-tools-s3` environment,
+`sandbox-tools-publish.yml` workflow under the `sandbox-tools-release` environment,
 and only after a required reviewer approves that deployment. The maintainer who
 runs the wizard needs no AWS credentials. For a contributor's PR, the
 maintainer pushes `SHA256SUMS` to the fork's branch, which needs "Allow edits
@@ -216,8 +216,9 @@ The workflow re-checks the build run (succeeded, first attempt, from `main`),
 reads the built commit from its title and confirms that commit's version file
 equals `{VERSION}`, downloads the four artifacts, re-verifies their
 attestations (the same check as step 3), and only then assumes the S3 role and
-runs `upload_to_s3.py {VERSION}`. The role is assumed in the last step, behind
-the `sandbox-tools-s3` environment, so the upload waits for a required
+runs `upload_to_s3.py {VERSION} --check-no-overwrite`, which first proves the
+role cannot overwrite an object. The role is assumed in the last step, behind
+the `sandbox-tools-release` environment, so the upload waits for a required
 reviewer's approval. See `design/release-process.md` for the AWS setup.
 
 `upload_to_s3.py` uploads all four artifacts (amd64/arm64 × glibc/musl) to the
@@ -290,7 +291,7 @@ The install state detection (`_get_install_state`) determines which tiers are at
 | `src/inspect_ai/tool/_sandbox_tools_utils/injectable_paths.txt` | Pathspecs of the inputs that feed the binary; a change to any requires a version bump (read by `check-version-bump` and `sandbox.py`) |
 | `src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` | Pinned digests for the four published artifacts (written by `upload_to_s3.py`; see `BINARY_INTEGRITY.md`) |
 | `.github/workflows/sandbox-tools-build.yml` | Release build (dispatched by a maintainer) |
-| `.github/workflows/sandbox-tools-publish.yml` | S3 upload (the only credentialed path; gated by the `sandbox-tools-s3` environment) |
+| `.github/workflows/sandbox-tools-publish.yml` | S3 upload (the only credentialed path; gated by the `sandbox-tools-release` environment) |
 | `scripts/verify-sandbox-tools-attestations.sh` | Attestation check shared by the wizard and the publish workflow |
 | `src/inspect_ai/tool/_sandbox_tools_utils/build_within_container.py` | Build orchestrator |
 | `src/inspect_ai/tool/_sandbox_tools_utils/Dockerfile.pyinstaller{,.musl}` | Builder images (base images pinned by digest) |
