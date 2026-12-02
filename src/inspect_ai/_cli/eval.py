@@ -74,6 +74,7 @@ from .util import (
     int_bool_or_str_retry_flag_callback,
     int_or_bool_flag_callback,
     parse_cli_config,
+    parse_model_role_bindings,
     parse_model_role_cli_args,
     parse_model_spec_cli_args,
     parse_sandbox,
@@ -1116,6 +1117,12 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
                     params.get("cache") is not None
                     and ctx.get_parameter_source("cache") == ParameterSource.COMMANDLINE
                 ),
+                model_role_overrides=(
+                    params["model_role"]
+                    if ctx.get_parameter_source("model_role")
+                    == ParameterSource.COMMANDLINE
+                    else ()
+                ),
             )
 
             # Map Click parameter name -> the cli_params key it ultimately
@@ -1916,29 +1923,53 @@ class RunConfigInput(BaseModel):
         return params
 
 
-def parse_run_config(config: str, *, cache_overridden: bool = False) -> dict[str, Any]:
+def _without_model_cache(model: Any) -> Any:
+    # Copy nested mappings so YAML aliases in other roles keep their policies.
+    if isinstance(model, dict) and isinstance(config := model.get("config"), dict):
+        return {
+            **model,
+            "config": {key: value for key, value in config.items() if key != "cache"},
+        }
+    return model
+
+
+def parse_run_config(
+    config: str,
+    *,
+    cache_overridden: bool = False,
+    model_role_overrides: tuple[str, ...] = (),
+) -> dict[str, Any]:
     from jsonschema import Draft7Validator
 
     config_dict = resolve_args(config)
-    if cache_overridden:
-        # --cache replaces the entire policy for the main model. Do not
-        # validate the shadowed policy, but still validate the rest of the file.
-        # Copy mappings so a YAML alias shared with a model role is untouched.
-        generate_config = config_dict.get("generate_config")
-        if isinstance(generate_config, dict):
-            config_dict["generate_config"] = {
-                key: value for key, value in generate_config.items() if key != "cache"
-            }
-        model = config_dict.get("model")
-        if isinstance(model, dict) and isinstance(
-            model_config := model.get("config"), dict
-        ):
-            config_dict["model"] = {
-                **model,
-                "config": {
-                    key: value for key, value in model_config.items() if key != "cache"
-                },
-            }
+    generate_config = config_dict.get("generate_config")
+    # Match to_params(): a top-level cache value overrides the model's cache,
+    # including false, while null falls back to the model's policy.
+    if "model" in config_dict and (
+        cache_overridden
+        or (
+            isinstance(generate_config, dict)
+            and generate_config.get("cache") is not None
+        )
+    ):
+        config_dict["model"] = _without_model_cache(config_dict["model"])
+    if cache_overridden and isinstance(generate_config, dict):
+        config_dict["generate_config"] = {
+            key: value for key, value in generate_config.items() if key != "cache"
+        }
+
+    model_roles = config_dict.get("model_roles")
+    if model_role_overrides and isinstance(model_roles, dict):
+        roles = model_roles.copy()
+        overridden_roles = parse_model_role_bindings(model_role_overrides).keys()
+        for role in overridden_roles & roles.keys():
+            binding = roles[role]
+            roles[role] = (
+                [_without_model_cache(model) for model in binding]
+                if isinstance(binding, list)
+                else _without_model_cache(binding)
+            )
+        config_dict["model_roles"] = roles
 
     try:
         run_config = RunConfigInput.model_validate(config_dict)
