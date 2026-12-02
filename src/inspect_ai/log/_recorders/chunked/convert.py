@@ -18,6 +18,7 @@ from pydantic import BaseModel, JsonValue
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.atomic_write import atomic_write
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, file, filesystem, local_path
 from inspect_ai._util.json import to_json_safe
@@ -59,7 +60,6 @@ from ..eval import (
     REDUCTIONS_JSON,
     SUMMARIES_JSON,
     EvalRecorder,
-    _copy_temp_to_local,
 )
 from .format import (
     ATTACHMENTS_SEQUENCE,
@@ -200,10 +200,13 @@ async def _convert_log_file(
                         zip, sample, chunk_size, attachments_chunk_bytes
                     )
 
+            temp.seek(0)
             if filesystem(output_file).is_local():
-                _copy_temp_to_local(temp, local_path(output_file), fsync=True)
+                # renamed into place, so a link at the name is not followed;
+                # no fsync, as before
+                with atomic_write(local_path(output_file), fsync=False) as output:
+                    shutil.copyfileobj(temp, output)
             else:
-                temp.seek(0)
                 with file(output_file, "wb") as output:
                     shutil.copyfileobj(temp, output)
 

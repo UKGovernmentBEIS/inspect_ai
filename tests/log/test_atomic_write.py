@@ -242,6 +242,35 @@ class TestAtomicWriteFileMode:
         assert stat.S_IMODE(target.stat().st_mode) == 0o664
         assert target.read_bytes() == b"new"
 
+    def test_existing_mode_applies_before_anything_is_written(
+        self, tmp_path: Path
+    ) -> None:
+        """The temp file is never readable more widely than the target."""
+        target = tmp_path / "private.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o600)
+        umask = os.umask(0o022)
+        try:
+            with atomic_write(str(target)) as f:
+                (temp,) = tmp_path.glob(".inspect_tmp_*")
+                assert stat.S_IMODE(temp.stat().st_mode) == 0o600
+                f.write(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    def test_error_reading_the_existing_mode_is_raised(self, tmp_path: Path) -> None:
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+
+        with mock.patch("os.lstat", side_effect=OSError(5, "Input/output error")):
+            with pytest.raises(OSError, match="Input/output error"):
+                atomic_write_bytes(str(target), b"new")
+
+        assert target.read_bytes() == b"old"
+        assert not list(tmp_path.glob(".inspect_tmp_*"))
+
     def test_new_file_uses_umask_default(self, tmp_path: Path) -> None:
         """New files use 0o666 & ~umask (matches open(..., 'wb'))."""
         target = tmp_path / "new.dat"

@@ -113,7 +113,7 @@ def _inherited_mode(target: str, default: int) -> int | None:
         return None
     try:
         existing = os.lstat(target)
-    except OSError:
+    except FileNotFoundError:
         return None
     if not stat.S_ISREG(existing.st_mode):
         return None
@@ -212,30 +212,24 @@ def atomic_write(
 
     try:
         with os.fdopen(fd, "wb") as tmp_file:
-            # Capture the existing target's mode before the write, so the
-            # new file keeps it. For new targets the temp file's OS-applied
-            # umask default is already correct (it matches what
-            # `open(..., "wb")` would have produced via the previous fsspec
-            # local path).
-            target_mode_existing = (
-                _inherited_mode(target_path, os.fstat(fd).st_mode & 0o777)
-                if mode is None
-                else None
-            )
+            # Give the temp file the existing target's mode before anything
+            # is written to it, so the data is never readable more widely
+            # than the file it replaces, and the final inode carries the
+            # right mode when os.replace() puts it in place. For new targets
+            # the OS-applied umask default is already correct (it matches
+            # what `open(..., "wb")` would have produced via the previous
+            # fsspec local path). The mode is set on the open file, not by
+            # name: the name could by now be a link.
+            if mode is None:
+                inherited = _inherited_mode(target_path, os.fstat(fd).st_mode & 0o777)
+                if inherited is not None:
+                    os.fchmod(fd, inherited)
 
             yield cast(BinaryIO, tmp_file)
 
             if fsync:
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
-
-            # Restore the prior mode for existing targets (the OS-applied
-            # umask default would otherwise overwrite the file's previous
-            # permissions). Doing this before os.replace() means the final
-            # inode carries the right mode atomically. The mode is set on
-            # the open file: the temp file's name could by now be a link.
-            if target_mode_existing is not None:
-                os.fchmod(tmp_file.fileno(), target_mode_existing)
 
         # Atomic rename: POSIX rename() / Windows MoveFileEx.
         os.replace(temp_path, target_path)
