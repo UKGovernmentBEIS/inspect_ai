@@ -105,9 +105,10 @@ Non-goals:
   Gemini on Vertex) and the long tail of native providers in the first
   wave. The design admits them later without change (see "Provider
   adapters").
-- Trio. Several in-scope SDKs run only on asyncio (aiobotocore, the Mistral
-  SDK, Google's aiohttp path); the suite follows the repo's trio convention
-  and skips a provider whose SDK cannot run under trio.
+- Trio: the suite runs on asyncio only (marked `skip_if_trio`). Several
+  in-scope SDKs run only on asyncio (aiobotocore, Google's aiohttp path),
+  and trio-specific provider failures stay with the existing `--runtrio`
+  tests.
 
 ## Current behaviour
 
@@ -142,10 +143,12 @@ Non-goals:
   `ClientPayloadError` handling in `google.py`, exception frames in
   `bedrock.py`).
 - **Idea 2a (credential refresh without disturbing other requests) has
-  landed for every provider that shares a client** (`OpenAIAPI`,
+  landed, for API-key refresh, for every provider that shares a client**
+  (`OpenAIAPI`,
   `AnthropicAPI`, `GroqAPI`, `OpenAICompatibleAPI` and `VLLMAPI` update
   the key in place; Google, Mistral, Azure AI and Grok build a client per
-  call; Bedrock takes no API key).
+  call; Bedrock takes no API key). Anthropic's `ANTHROPIC_AUTH_TOKEN`
+  path still closes and rebuilds the client on refresh.
   `test_refresh_preserves_concurrent_requests` in
   `tests/model/test_token_refresh.py` checks the OpenAI, OpenAI-compatible,
   Anthropic and Groq providers with their real SDKs and a request in
@@ -318,7 +321,10 @@ test a cell runs is in one state:
   failure, carrying a link to the bug filed for it, so a fix that makes it
   pass fails the suite until the gap entry is removed, while the cell's
   other tests keep running as ordinary tests and a regression in any
-  of them fails as usual.
+  of them fails as usual. A gap expects only the failure it names: a gap
+  that covers a missing retry report (Grok's and Google's SDK retries)
+  keeps the recovery and output checks hard, so a failure to recover or
+  a wrong output in that test still fails CI.
 
 A cell with no fixture yet is in one of two states:
 
@@ -391,16 +397,6 @@ test.
   the provider's documentation shows one (Bedrock's `throttlingException`
   frame today), under the append-only rule below, so the suite never asks
   for an invented fixture.
-- A header that states an absolute time (an HTTP-date `retry-after`, or
-  Anthropic's ISO 8601 rate-limit reset timestamps) is replayed relative
-  to its capture: such a fixture records the capture instant
-  (`source.captured_at`, an ISO 8601 timestamp, which the schema requires
-  when the fixture carries one of these headers), and the codec shifts
-  each absolute timestamp by the time since that instant when it serves
-  the response, keeping the header's wire format. The served header
-  therefore states the same wait it stated when captured, so row 1's
-  bound holds whenever the fixture is replayed. Relative headers (delta
-  seconds, duration strings) are served as stored.
 - `source.kind` is `recorded` (captured from the live API, with the date,
   model and SDK version that captured it), `incident` (reconstructed from a
   real failure, with its evidence: request id, log, date) or `documented`
@@ -437,7 +433,15 @@ test.
   matching `x-amzn-errortype` header, and as a bare 400 without it, so
   `x-amzn-errortype` is on the `bedrock-converse` allowlist. Adding a
   header to an allowlist is a reviewed change to the suite, made when a
-  fixture shows an SDK reads it.
+  fixture shows an SDK reads it. Headers that state an absolute time (an
+  HTTP-date `retry-after`, Anthropic's `anthropic-ratelimit-*-reset`
+  timestamps) are refused until a real case needs one, because a stored
+  clock time would no longer state the same wait when replayed later.
+  No first-wave fixture needs them: Inspect's `parse_retry_after` reads
+  `retry-after` in seconds before any reset header, Anthropic's 429s send
+  it, OpenAI's reset values are relative durations, and Bedrock and Grok
+  send no wait; `tests/util/test_parse_retry_after.py` covers the
+  absolute-time parsing.
 - Payloads are stored decoded and served unencoded. Content and transfer
   encodings (gzip and the like) and framing (content length, chunking) are
   transport concerns: SDKs decode them before they read a body. So
@@ -507,7 +511,12 @@ and `GenerateConfig.reasoning_summary` unset, `OpenAIAPI.generate` first
 probes `/responses` for reasoning-summary support, under a lock shared by
 concurrent calls. The adapter therefore passes
 `GenerateConfig(reasoning_summary="none")`, public configuration that
-skips the probe.
+skips the probe. The call setup also keeps each request sendable: the
+Anthropic adapter sets a small explicit `GenerateConfig.max_tokens`,
+consistent with its fixtures, because with the budget unset a current
+Claude model's default output limit trips the Anthropic SDK's
+long-request guard, which refuses a non-streamed call before it reaches
+the player.
 
 First-wave adapters, chosen by where the analysis found bugs and by wire
 coverage:
@@ -558,8 +567,7 @@ without re-signing them). The capture guarantee, whatever the script:
 - the payload is stored as it arrived once the transport's content
   encoding is removed: structured JSON or events when they parse, literal
   text otherwise;
-- `source` records the date, the model and the SDK version, and the
-  capture instant when an absolute-time header was kept.
+- `source` records the date, the model and the SDK version.
 
 **Incident fixtures.** Error cases that cannot be triggered on demand come
 from real failures. The suite's README says which eval-log fields to copy:
