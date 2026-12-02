@@ -341,18 +341,23 @@ A cell with no fixture yet is in one of two states:
   which the case applies.
 
 A fixture is eligible for a cell when it is on the cell's wire and its
-mode is the cell's streaming mode or `both`. A test needs every case its
-scenario serves (row 1 a `rate_limit` and an `ok` fixture, row 10 `ok`
-and `max_tokens`), and is runnable in a cell only when each of those
-cases has an eligible fixture. One check fails the suite when an
-applicable cell has no runnable test and no entry, when a cell has a
-"missing" entry although it has a runnable test (so a non-streamed
-fixture does not conflict with a streamed cell's "missing" entry, and a
-streamed `ok` alone does not conflict with row 10's when streamed
-`max_tokens` is absent), or when an entry names a provider, scenario,
-fixture or variant that does not exist. A gap entry names the fixture
-and variant it applies to, and the check refuses one that is not a
-runnable test of that cell.
+mode is the cell's streaming mode or `both`. Each scenario tests one
+case (the one its row names; rows 4 and 5 test `ok`, row 10 tests
+`max_tokens`) and runs once per eligible fixture of that case. Every
+other case it serves (the `ok` after an error, row 10's `ok` response)
+uses that case's unlabelled fixture for the cell's mode (see "Fixture
+format"), so each test is named by its fixture under test and its
+variant. A cell has a runnable test when the case under test has an
+eligible fixture and each other case it serves has an unlabelled
+eligible one. One check fails the suite when an applicable cell has no
+runnable test and no entry, when a cell has a "missing" entry although
+it has a runnable test (so a non-streamed fixture does not conflict with
+a streamed cell's "missing" entry, and a streamed `max_tokens` without a
+streamed `ok` leaves row 10's streamed cell missing), or when an entry
+names a provider, scenario, fixture or variant that does not exist. A
+gap entry names one test by its fixture under test and variant, and the
+check refuses one that is not a runnable test of that cell; the cell's
+other tests keep their hard checks.
 Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
 adding a provider shows its whole row at once. A fix that adds a row
@@ -377,7 +382,6 @@ test.
   "mode": "streamed",
   "source": {
     "kind": "incident",
-    "modes": ["streamed"],
     "date": "2026-09-04",
     "model": "claude-sonnet-4-6",
     "evidence": "request id req_..., scheduled live run of 2026-09-04: error event overloaded_error after message_start"
@@ -410,19 +414,21 @@ test.
   fixture for each mode (OpenAI's biorisk block is a 400 when
   non-streamed and an error event when streamed, so it is two fixtures);
   a shape the server sends before choosing a mode, such as a 429, is one
-  fixture with `both`. The mode is a claim the evidence must support:
-  `source.modes` lists the request modes the fixture's source shows the
-  server sending this response for, and collection refuses a fixture
-  whose `mode` is not covered by them (`both` needs both), or whose
-  payload cannot be delivered in that mode: a stream payload (`events`,
-  or for `xai-grpc` a streamed message list) is valid only with
-  `streamed`. That an SDK accepts a payload in a mode is not evidence
-  that the server sends it in that mode.
-- The loader takes case and mode only from these fields, never from the
-  file name. The file name is `<case>[.<label>].json`, where the label is
-  a free name telling apart fixtures of the same case on a wire
-  (`ok.streamed.json`, `content_filter.biorisk.non_streamed.json`); the
-  schema refuses a file whose name does not begin with its `case`. Every
+  fixture with `both`. The mode is a claim about provenance: the request
+  modes the fixture's source shows the server sending this response for,
+  so `both` needs evidence for both. That an SDK accepts a payload in a
+  mode is not evidence that the server sends it in that mode, and where
+  the evidence does not show a mode, none is guessed and the cell stays
+  missing. Collection refuses a stream payload (`events`, or for
+  `xai-grpc` a streamed message list) with any mode but `streamed`.
+- The loader takes case and mode only from these fields. The file name
+  is `<case>[.<label>][.<mode>].json`: the schema refuses a name that
+  does not begin with its `case`, or whose mode suffix differs from its
+  `mode`. The label is a free name for a further fixture of a case
+  (`content_filter.biorisk.non_streamed.json`). A case's unlabelled
+  fixture for a mode is `<case>.json` (mode `both`) or `<case>.<mode>.json`
+  (`ok.streamed.json`); the schema refuses a second unlabelled fixture
+  of a case that is eligible for the same mode. Every
   wire needs `mid_stream_error.transient` for row 3. A
   `mid_stream_error.rate_limit` fixture is added only where an incident or
   the provider's documentation shows one (Bedrock's `throttlingException`
@@ -431,9 +437,7 @@ test.
 - `source.kind` is `recorded` (captured from the live API, with the date,
   model and SDK version that captured it), `incident` (reconstructed from a
   real failure, with its evidence: request id, log, date) or `documented`
-  (from the provider's published error reference, with its URL). Its
-  `modes` come from that evidence: the mode of each capture request, of
-  each failing request, or the modes the reference describes. There is
+  (from the provider's published error reference, with its URL). There is
   no kind for an invented response: a fixture states where its bytes came
   from.
 - A fixture stores nothing about the request: no path, body or header.
@@ -608,9 +612,8 @@ without re-signing them). The capture guarantee, whatever the script:
 - the payload is stored as it arrived once the transport's content
   encoding is removed: structured JSON or events when they parse, literal
   text otherwise;
-- `source` records the date, the model, the SDK version and the request
-  mode; a `both` fixture is stored only when captures in each mode
-  returned the same response apart from request-id headers.
+- `source` records the date, the model and the SDK version, and the
+  fixture's `mode` is the mode of the capture request.
 
 **Incident fixtures.** Error cases that cannot be triggered on demand come
 from real failures. The suite's README says which eval-log fields to copy:
@@ -618,12 +621,9 @@ the provider's request ids with each attempt's HTTP status
 (`ModelEvent.request_ids`), the error text and traceback
 (`ModelEvent.error`, `ModelEvent.traceback`), and the raw call
 (`ModelCall.response`), which for many errors holds the error body,
-and the request's streaming mode. The mode comes from evidence about the
-call, not its content: a logged stream flag (native OpenAI Chat records
-`stream` in `ModelCall.request`), or an endpoint or traceback that names
-a streaming or non-streaming call. Only the derived mode is kept, in
-`source.modes`; where the evidence does not establish it, no mode is
-guessed and the cell stays missing. The
+and the request's streaming mode, read from evidence about the call
+rather than its content (the README says where a log shows it). Only
+the derived mode is kept, as the fixture's `mode`. The
 author builds the fixture from that evidence (the SDK's error text usually
 quotes the body and names the error code), adds the protocol headers the
 named error code implies on that wire (Bedrock's `x-amzn-errortype`, for
@@ -644,7 +644,8 @@ servers and proxies keep sending old shapes, so a new error shape is added
 as another fixture for the same case (for example
 `content_filter.biorisk.non_streamed.json` and
 `content_filter.biorisk.streamed.json`) rather than replacing the old one. A case
-with several fixtures runs its scenario once per fixture.
+with several fixtures runs its scenario once per fixture when it is the
+case under test.
 
 ### From a live failure to a check for every provider
 
