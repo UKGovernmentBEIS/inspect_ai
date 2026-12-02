@@ -1,10 +1,14 @@
-import re
-from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
+from datetime import datetime
+from functools import partial
+from importlib import import_module
 from logging import getLogger
-from typing import Any, Literal, NamedTuple, TypeGuard, cast
+from typing import Any, Literal, cast
+from typing import Protocol as TypingProtocol
 from weakref import WeakKeyDictionary
 
 from inspect_sentinel import (
@@ -32,24 +36,20 @@ from inspect_sentinel._integration import (
     supersedes,
     watched_stages,
 )
-from shortuuid import uuid as shortuuid
 
 from inspect_ai._util.exception import TerminateSampleError
-from inspect_ai._util.format import MARKER_CLOSE, MARKER_OPEN, display_safe
 from inspect_ai._util.logger import warn_once
-from inspect_ai._util.registry import registry_lookup
-from inspect_ai.approval._approval import Approval, ApprovalDecision
-from inspect_ai.approval._approver import Approver
+from inspect_ai._util.registry import registry_info, registry_lookup
 from inspect_ai.approval._human.approver import human_approver
-from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sentinel import (
+    CoveredMessage,
     SentinelAction,
     SentinelEvent,
-    SentinelStage,
     SentinelStatus,
     SentinelSuspicion,
 )
+from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log._samples import sample_active
 from inspect_ai.log._transcript import (
     Transcript,
@@ -62,50 +62,74 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
 )
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._model import Model, active_model, get_model, model_roles
-from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.review._human import (
-    escape_placeholders,
-    fenced,
-    view_with_result,
+from inspect_ai.model._model import (
+    Model,
+    active_model,
+    get_model,
+    model_roles,
+    suspend_model_event_sink,
 )
+from inspect_ai.model._model_info import get_model_input_budget
+from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.scorer._metric import Reference
 from inspect_ai.solver._task_state import sample_state
 from inspect_ai.tool._tool import ToolApprovalError, ToolResult
 from inspect_ai.tool._tool_call import (
     ToolCall,
-    ToolCallContent,
     ToolCallView,
     ToolCallViewer,
     ToolCallViewError,
-    default_tool_call_viewer,
     resolve_tool_call_view,
-    substitute_tool_call_content,
 )
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
-from inspect_ai.util._limit import (
-    suspend_token_limit,
-    suspend_turn_limit,
-    suspend_working_limit,
-)
+from inspect_ai.util._limit import suspend_limits
 from inspect_ai.util._span import span
 from inspect_ai.util._store import store
 
-from ._agent_state import agent_messages, current_conversation
+from ._agent_state import agent_messages
+from ._config import SENTINEL_MIN_VERSION, SentinelRoot
 from ._context import (
     SentinelFailure,
     active_sentinel,
     active_task_description,
     active_task_metadata,
 )
-from ._scope import AgentScope, sentinel_scope
-from ._sent import record_sent, sent_messages
+from ._conversation import current_conversation
+from ._person import (
+    ask_about_request,
+    ask_about_turn,
+    chosen_decision,
+    escalation_lines,
+    human_view,
+    offered_choices,
+    person_answered,
+)
+from ._provenance import (
+    BridgedReviews,
+    Reviews,
+    call_digest,
+    keep_reviews,
+    result_digest,
+)
+from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
+from ._stats import sample_tally
+from ._steps import (
+    ConversationRecord,
+    Producer,
+    after_generate,
+    after_tool_call,
+    before_generate,
+    before_tool_call,
+    not_sent_before,
+    produced_by,
+    producer_of,
+    step_stage,
+)
 
 logger = getLogger(__name__)
 
-# the oldest inspect_sentinel this inspect_ai works with
-_UPGRADE = "inspect_ai requires inspect_sentinel 0.2.0 or later: pip install --upgrade inspect-sentinel"
+_UPGRADE = f"inspect_ai requires inspect_sentinel {SENTINEL_MIN_VERSION} or later: pip install --upgrade inspect-sentinel"
 
 _Kind = Literal["observation", "decision"]
 
@@ -115,8 +139,17 @@ async def sentinel_before_tool_call(
     message_id: str | None,
     call: ToolCall,
     viewer: ToolCallViewer | None,
-    history: list[ChatMessage],
+    history: list[ChatMessage] | None,
+    producer: ModelEvent | None = None,
+    *,
+    assistant_message: ChatMessageAssistant | None = None,
+    bridge: bool = False,
+    execution_id: str | None = None,
 ) -> Decision | None:
+    """Run the sentinel before a tool call runs.
+
+    `producer` is the model call that produced `call`, if the caller knows it (an agent bridge); otherwise it is found in `history`. `assistant_message` is the message that made the call, if it is not `producer`'s output message (a bridge that handed the call over under a fresh id): the caller's own copy, which it doesn't change after.
+    """
     if not _watches(BeforeToolCall):
         return None
     _require_message_id()
@@ -124,22 +157,19 @@ async def sentinel_before_tool_call(
         view = resolve_tool_call_view(call, viewer, reject_on_error=True)
     except ToolCallViewError as ex:
         raise ToolApprovalError(str(ex)) from ex
-    producer = _producing_event(call, history)
+    produced = _producer(call, history, producer, assistant_message)
     conversation = current_conversation()
-    step = BeforeToolCall(
+    step = before_tool_call(
         conversation=conversation,
         message=message,
         message_id=_message_id(message_id),
         call=call,
         view=view,
-        input=list(producer.input) if producer is not None else None,
+        producer=produced,
         agent_messages=agent_messages(conversation),
-        history=sent_messages(conversation),
-        human_decisions=_human_decisions(conversation),
-        tools=list(producer.tools) if producer is not None else None,
-        tool_choice=producer.tool_choice if producer is not None else None,
+        record=_record(conversation),
     )
-    return await _run(step)
+    return await _run(step, call.id, bridge=bridge, execution_id=execution_id)
 
 
 def apply_sentinel_decision(decision: Decision | None, call: ToolCall) -> ToolCall:
@@ -166,32 +196,49 @@ async def sentinel_after_tool_call(
     call: ToolCall,
     result: ChatMessageTool,
     output: ToolResult,
-    truncated: tuple[int, int] | None,
+    truncated: tuple[int, int] | Literal[False] | None,
     viewer: ToolCallViewer | None,
-    history: list[ChatMessage],
+    history: list[ChatMessage] | None,
+    producer: ModelEvent | None = None,
+    *,
+    assistant_message: ChatMessageAssistant | None = None,
+    reject_on_viewer_error: bool = False,
+    bridge: bool = False,
+    execution_id: str | None = None,
+    view: ToolCallView | None = None,
 ) -> None:
+    """Run the sentinel after a tool call ran, before the model sees its result.
+
+    `producer` and `assistant_message` are as for `sentinel_before_tool_call`.
+
+    `view` is the call's view, if already rendered with `viewer` (a bridge
+    renders it to tell the step apart from those already checked); otherwise
+    it is rendered here.
+    """
     if not _watches(AfterToolCall):
         return
     _require_message_id()
-    producer = _producing_event(call, history)
+    produced = _producer(call, history, producer, assistant_message)
     conversation = current_conversation()
-    step = AfterToolCall(
+    step = after_tool_call(
         conversation=conversation,
         message=message,
         message_id=_message_id(message_id),
         call=call,
+        view=view
+        if view is not None
+        else resolve_tool_call_view(
+            call, viewer, reject_on_error=reject_on_viewer_error
+        ),
         result=result,
         output=output,
-        view=resolve_tool_call_view(call, viewer),
-        input=list(producer.input) if producer is not None else None,
+        # None when the host cannot tell (a scaffold-run tool under a bridge)
+        truncated=Truncation(*truncated) if truncated else truncated,
+        producer=produced,
         agent_messages=agent_messages(conversation),
-        history=sent_messages(conversation),
-        human_decisions=_human_decisions(conversation),
-        tools=list(producer.tools) if producer is not None else None,
-        tool_choice=producer.tool_choice if producer is not None else None,
-        truncated=Truncation(*truncated) if truncated is not None else False,
+        record=_record(conversation),
     )
-    decision = await _run(step)
+    decision = await _run(step, call.id, bridge=bridge, execution_id=execution_id)
     if decision is not None and decision.action == "terminate":
         raise TerminateSampleError(
             decision.explanation or "Sentinel requested termination."
@@ -200,6 +247,7 @@ async def sentinel_after_tool_call(
 
 async def sentinel_before_generate(
     *,
+    generate_id: str,
     model: str,
     input: list[ChatMessage],
     tools: list[ToolInfo],
@@ -207,6 +255,14 @@ async def sentinel_before_generate(
     config: GenerateConfig,
 ) -> BeforeGenerate | None:
     """Run the sentinel before one of the agent's generates.
+
+    Args:
+        generate_id: The generate's id, the `uuid` its first `ModelEvent` is created with: the step id of both generate stages.
+        model: The model's name.
+        input: The input as prepared for the model.
+        tools: The tools as prepared for the model.
+        tool_choice: The tool choice as prepared for the model.
+        config: The generate config.
 
     Returns:
         The step, for `sentinel_after_generate`, or None when nothing in the sentinel watches either generate stage.
@@ -219,45 +275,45 @@ async def sentinel_before_generate(
     if root is None or not (watched_stages(root) & {BeforeGenerate, AfterGenerate}):
         return None
     conversation = current_conversation()
-    step = BeforeGenerate(
+    step = before_generate(
         model=model,
         conversation=conversation,
         input=input,
-        agent_messages=agent_messages(conversation),
-        history=sent_messages(conversation),
-        human_decisions=_human_decisions(conversation),
         tools=tools,
         tool_choice=tool_choice,
         config=config,
+        agent_messages=agent_messages(conversation),
+        record=_record(conversation),
     )
-    await _run_generate(step)
+    await _run_generate(step, generate_id)
     return step
 
 
-async def sentinel_after_generate(before: BeforeGenerate, output: ModelOutput) -> None:
+async def sentinel_after_generate(
+    before: BeforeGenerate, output: ModelOutput, generate_id: str
+) -> None:
     """Run the sentinel after one of the agent's generates, before its output reaches the agent.
 
     Raises:
         TerminateSampleError: The sentinel requested termination.
         SentinelFailure: A monitor or protocol failed.
     """
-    step = AfterGenerate(
+    step = after_generate(
         model=before.model,
         conversation=before.conversation,
         input=before.input,
-        agent_messages=agent_messages(before.conversation),
-        history=sent_messages(before.conversation),
-        human_decisions=_human_decisions(before.conversation),
         tools=before.tools,
         tool_choice=before.tool_choice,
         config=before.config,
         output=output,
+        agent_messages=agent_messages(before.conversation),
+        record=_record(before.conversation),
     )
-    await _run_generate(step)
+    await _run_generate(step, generate_id)
 
 
-async def _run_generate(step: BeforeGenerate | AfterGenerate) -> None:
-    decision = await _run(step)
+async def _run_generate(step: BeforeGenerate | AfterGenerate, step_id: str) -> None:
+    decision = await _run(step, step_id)
     if decision is not None and decision.action == "terminate":
         raise TerminateSampleError(
             decision.explanation or "Sentinel requested termination."
@@ -269,64 +325,142 @@ def _watches(stage: type[Step]) -> bool:
     return root is not None and stage in watched_stages(root)
 
 
-async def _run(step: Step) -> Decision | None:
+def watches_tool_results() -> bool:
+    return _watches(AfterToolCall)
+
+
+async def _run(
+    step: Step,
+    step_id: str,
+    *,
+    bridge: bool = False,
+    execution_id: str | None = None,
+) -> Decision | None:
     root = active_sentinel()
     if root is None or type(step) not in watched_stages(root):
         return None
-    recorder = _Recorder(_step_id(step))
+    recorder = _Recorder(step_id, execution_id)
+    tally = sample_tally()
+    counted = tally.step(step_stage(step)) if tally is not None else None
     try:
         try:
-            async with span(name="sentinel", type="sentinel"):
-                with (
-                    suspend_token_limit(),
-                    suspend_turn_limit(),
-                    suspend_working_limit(),
-                    sentinel_scope(AgentScope.OFF, final=True),
-                ):
-                    decision = await run_sentinel(root, _host_context(recorder), step)
+            async with span(
+                name=BRIDGE_CHECK_SPAN if bridge else "sentinel", type="sentinel"
+            ):
+                try:
+                    with (
+                        suspend_limits(),
+                        sentinel_scope("sentinel", final=True),
+                        suspend_model_event_sink(),
+                        _watching_channels(),
+                    ):
+                        decision = await run_sentinel(
+                            root, _host_context(recorder), step
+                        )
+                except Exception as ex:
+                    recorder.raised(root, step, ex)
+                    raise
         except TimeoutError as ex:
             # the sample runner treats a bare TimeoutError as benign
             raise RuntimeError(
-                f"A sentinel timed out at the {_stage(step)} stage: {ex}"
+                f"A sentinel timed out at the {step_stage(step)} stage: {ex}"
             ) from ex
     except Exception as ex:
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(ex) from ex
-    _publish(step.conversation, recorder.kept)
+    except BaseException:
+        # cancelled before the sentinel decided
+        if counted is not None:
+            counted.cancelled()
+        raise
+    if recorder.kept:
+        record = _record(step.conversation)
+        record.publish([decision for decision, _ in recorder.kept])
+        keep_reviews(
+            recorder.kept,
+            step,
+            step.conversation,
+            record.reviews,
+            bridged=bridged_reviews() if bridge else None,
+            modified=recorder.modified,
+            bound=_covered_recorder,
+        )
     if decision is not None and decision.action == "escalate":
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(
             RuntimeError(
-                f"inspect_sentinel returned an escalate at the {_stage(step)} stage, "
+                f"inspect_sentinel returned an escalate at the {step_stage(step)} stage, "
                 f"which it should have turned into a terminate. {_UPGRADE}"
             )
         )
+    if counted is not None:
+        counted.judged(decision.action if decision is not None else None)
     return decision
 
 
-def _stage(step: Step) -> SentinelStage:
-    if isinstance(step, BeforeGenerate):
-        return "model_input"
-    elif isinstance(step, AfterGenerate):
-        return "model_output"
-    elif isinstance(step, BeforeToolCall):
-        return "tool_call"
-    return "tool_result"
+def _covered_recorder(event: SentinelEvent) -> Callable[[str, bool], None]:
+    """The callback that records on a bridged `tool_call` decision's event the result it was published as covering (`_record_covered`)."""
+    return partial(_record_covered, event)
 
 
-def _step_id(step: Step) -> str:
-    if isinstance(step, AfterGenerate):
-        choices = step.output.choices
-        return (choices[0].message.id if choices else None) or ""
-    elif isinstance(step, BeforeGenerate):
-        # the same request generated again (a retried refusal) is a new step
-        message_id = (step.input[-1].id if step.input else None) or ""
-        seen = _model_inputs.setdefault(transcript(), Counter[str]())
-        seen[message_id] += 1
-        count = seen[message_id]
-        return message_id if count == 1 else f"{message_id}:{count}"
-    return step.call.id
+def _record_covered(event: SentinelEvent, digest: str, observed: bool) -> None:
+    """Record on a bridged decision's event the result it was published as covering and whether it was observed, for replay (`SentinelEvent.covered_message`)."""
+    event.covered_message = CoveredMessage(digest=digest, observed=observed)
+    transcript()._event_updated(event)
 
 
-_model_inputs: "WeakKeyDictionary[Transcript, Counter[str]]" = WeakKeyDictionary()
+def sentinel_tool_attempted(
+    execution_id: str, call_id: str, message_id: str | None
+) -> None:
+    """Note a native execution's attempt at a call once its `ToolEvent` is logged, whatever its outcome (`Reviews.attempt`): the first attempt at a turn's call takes the turn's approval of it. An approver that raises before the tool is entered makes no attempt (no `ToolEvent` is logged for it), so a retry of the call takes the approval.
+
+    Args:
+        execution_id: The execution (`ToolEvent.execution_id`).
+        call_id: The call's id (`ToolEvent.id`).
+        message_id: The id of the assistant message whose call it is (`ToolEvent.call_message_id`).
+    """
+    _record(current_conversation()).reviews.attempt(execution_id, call_id, message_id)
+
+
+def sentinel_tool_completed(
+    execution_id: str, call: ToolCall, result: ChatMessageTool
+) -> None:
+    """Publish the results a native execution's earlier `human()` decisions cover, once it completed and its `tool_result` step settled (`Reviews.complete`).
+
+    Args:
+        execution_id: The execution (`ToolEvent.execution_id`).
+        call: The call that ran, as its `ToolEvent` records it (`tool_event_call`).
+        result: The result message the execution produced.
+    """
+    _record(current_conversation()).reviews.complete(execution_id, call, result)
+
+
+def bridged_reviews() -> BridgedReviews:
+    """The current sample's `BridgedReviews`."""
+    reviews = _bridged.get(transcript())
+    if reviews is None:
+        reviews = _bridged[transcript()] = BridgedReviews()
+    return reviews
+
+
+def note_host_run(event: ToolEvent) -> None:
+    """Note a sandbox agent bridge's complete host tool event (`BridgedReviews.ran`)."""
+    bridged_reviews().ran(event)
+
+
+def place_bridged_reviews(input: Sequence[ChatMessage]) -> None:
+    """Publish the bridged `human()` decisions whose results a request's input carries, after the request's checks (`BridgedReviews.place`)."""
+    bridged_reviews().place(input, _conversation_reviews)
+
+
+def _conversation_reviews(conversation: str) -> Reviews:
+    return _record(conversation).reviews
+
+
+# each sample's bridged decisions awaiting their results
+_bridged: "WeakKeyDictionary[Transcript, BridgedReviews]" = WeakKeyDictionary()
 
 
 def _host_context(recorder: "_Recorder") -> HostContext:
@@ -353,8 +487,22 @@ def _eval_context() -> EvalContext | None:
     )
 
 
-def record_agent_turn(input: list[ChatMessage]) -> None:
-    record_sent(current_conversation(), input)
+def record_agent_turn(input: list[ChatMessage], model: str) -> None:
+    _record(current_conversation()).record(input, model)
+
+
+def _record(conversation: str) -> ConversationRecord:
+    records = _records.setdefault(transcript(), {})
+    record = records.get(conversation)
+    if record is None:
+        record = records[conversation] = ConversationRecord()
+    return record
+
+
+# each conversation's record, per sample
+_records: "WeakKeyDictionary[Transcript, dict[str, ConversationRecord]]" = (
+    WeakKeyDictionary()
+)
 
 
 def _require_message_id() -> None:
@@ -375,30 +523,6 @@ def _message_id(message_id: str | None) -> str:
     return message_id
 
 
-def _human_decisions(conversation: str) -> tuple[HumanDecision, ...]:
-    """The `human()` decisions published so far in the conversation, for a step about to run.
-
-    Taken when the step is built. A step's decisions are published only once it has settled (see `_publish`), so a decision made at the step itself, or at a parallel call's step still running, is not among them.
-    """
-    return tuple(_published.get(transcript(), {}).get(conversation, []))
-
-
-def _publish(conversation: str, kept: list[HumanDecision]) -> None:
-    """Add a settled step's `human()` decisions to its conversation's human decisions.
-
-    Called after the step's sentinel span ends, so a supersession has already withdrawn any decision that did not take effect, and a parallel step built before then never saw one that might yet be.
-    """
-    if kept:
-        conversations = _published.setdefault(transcript(), {})
-        conversations.setdefault(conversation, []).extend(kept)
-
-
-# the `human()` decisions of each conversation's settled steps, oldest first
-_published: "WeakKeyDictionary[Transcript, dict[str, list[HumanDecision]]]" = (
-    WeakKeyDictionary()
-)
-
-
 def _assistant_index(call: ToolCall, history: list[ChatMessage]) -> int | None:
     for index in range(len(history) - 1, -1, -1):
         message = history[index]
@@ -409,35 +533,152 @@ def _assistant_index(call: ToolCall, history: list[ChatMessage]) -> int | None:
     return None
 
 
-def _producing_event(call: ToolCall, history: list[ChatMessage]) -> ModelEvent | None:
-    index = _assistant_index(call, history)
-    message_id = history[index].id if index is not None else None
-    if message_id is None:
+def _producer(
+    call: ToolCall,
+    history: list[ChatMessage] | None,
+    producer: ModelEvent | None,
+    assistant_message: ChatMessageAssistant | None,
+) -> Producer | None:
+    """What a tool step reads of the model call that produced `call`: `producer`, else the one found in `history`.
+
+    Only a model call whose message (`assistant_message`, else its output message) holds `call` counts. A call the scaffold added to the model's message is not the model's, which is also how replay decides.
+    """
+    if producer is not None:
+        produced = producer_of(producer, assistant_message)
+    elif history is not None:
+        produced = _found_producer(call, history)
+    else:
         return None
+    if produced is None or not any(
+        proposed.id == call.id for proposed in produced.message.tool_calls or []
+    ):
+        return None
+    return produced
+
+
+def _found_producer(call: ToolCall, history: list[ChatMessage]) -> Producer | None:
+    """What a tool step reads of the model call that produced `call`.
+
+    A call of the message whose calls the current `execute_tools()` runs gets that turn's producer (`tool_turn`), without a search of `history`, which a tool may have added to. Any other call gets the producer of the message in `history` holding it.
+    """
+    turn = _tool_turn.get()
+    if turn is not None and call.id in turn.call_ids:
+        return turn.producer()
+    message_id = _assistant_message_id(call, history)
+    return producer_of(_message_event(message_id)) if message_id is not None else None
+
+
+def _producing_event(call: ToolCall, history: list[ChatMessage]) -> ModelEvent | None:
+    """The model call that produced the message in `history` holding `call`."""
+    message_id = _assistant_message_id(call, history)
+    return _message_event(message_id) if message_id is not None else None
+
+
+def _assistant_message_id(call: ToolCall, history: list[ChatMessage]) -> str | None:
+    """The id of the message in `history` holding `call`."""
+    index = _assistant_index(call, history)
+    return history[index].id if index is not None else None
+
+
+def _message_event(message_id: str) -> ModelEvent | None:
+    """The latest model call that produced the message `message_id`."""
     try:
-        return transcript().history.find_last(_produced_by(message_id))
+        return transcript().history.find_last(produced_by(message_id))
     except TranscriptHistoryUnavailableError:
         return None
     except Exception as ex:
         raise SentinelFailure(ex) from ex
 
 
-def _produced_by(message_id: str) -> Callable[[Event], TypeGuard[ModelEvent]]:
-    def produced(event: Event) -> TypeGuard[ModelEvent]:
-        return (
-            isinstance(event, ModelEvent)
-            and event.role != "monitor"
-            and not event.pending
-            and bool(event.output.choices)
-            and event.output.choices[0].message.id == message_id
-        )
+class _ToolTurn:
+    """The message whose calls one `execute_tools()` call runs, and the model call that produced it."""
 
-    return produced
+    def __init__(self, message: ChatMessageAssistant | None) -> None:
+        self.message_id = message.id if message is not None else None
+        # the calls execute_tools() runs, as the message held them when it started
+        self.call_ids = frozenset(
+            call.id
+            for call in (message.tool_calls if message is not None else None) or []
+        )
+        self._producer: Producer | None = None
+        self._found = False
+
+    def producer(self) -> Producer | None:
+        """The model call that produced the message, found once per turn."""
+        if not self._found:
+            if self.message_id is not None:
+                self._producer = producer_of(_message_event(self.message_id))
+            self._found = True
+        return self._producer
+
+
+_tool_turn: ContextVar[_ToolTurn | None] = ContextVar("_tool_turn", default=None)
+
+
+@contextmanager
+def tool_turn(messages: Sequence[ChatMessage]) -> Iterator[None]:
+    """Bind the tool steps of one `execute_tools()` call to the message whose calls it runs (the last of `messages`) and to its producer (`_found_producer`).
+
+    The producer is found before any call runs, so a model call a tool makes during the turn can't be taken for it, even one that produces the same message id (a reused output). A message a tool adds to the history can't be either, even one holding a call with the same id. The steps also share one object where a bounded transcript evicts the model call while they run, when each lookup would read back a new copy.
+    """
+    message = messages[-1] if messages else None
+    turn = _ToolTurn(
+        message
+        if isinstance(message, ChatMessageAssistant) and message.tool_calls
+        else None
+    )
+    if turn.call_ids and (_watches(BeforeToolCall) or _watches(AfterToolCall)):
+        try:
+            turn.producer()
+        except SentinelFailure:
+            # the turn's first step looks again, and fails its call as any step does
+            pass
+    token = _tool_turn.set(turn)
+    try:
+        yield
+    finally:
+        _tool_turn.reset(token)
 
 
 class _HostNative:
     def __init__(self, eval: EvalContext | None) -> None:
         self.eval = eval
+
+    def _resolve(self, model: str | None, role: str | None) -> Model:
+        """Resolve the model a host call names, the way `generate` does.
+
+        A `model` name without a `role` runs as its own model under the
+        'sentinel' role; otherwise the role (default 'monitor') resolves,
+        falling back to the agent's own model when no role is configured.
+        """
+        if isinstance(cast(object, model), Model):
+            raise TypeError(
+                "A host model argument must be a model name, not a Model. "
+                "Configure the Model for a role with Task(model_roles={'<role>': model}) "
+                "or --model-role, and pass role='<role>'."
+            )
+        if model == "":
+            raise ValueError(
+                "A host model argument must be a model name, not an empty string. "
+                "Pass None to use a role."
+            )
+        if role == "":
+            raise ValueError(
+                "A host role argument must be a model role, not an empty string. "
+                "Pass None for the 'monitor' role."
+            )
+        if model is not None and role is None:
+            resolved = copy(get_model(model))
+            resolved._set_role("sentinel")
+            return resolved
+        role = role or "monitor"
+        if model is None and role not in model_roles():
+            warn_once(
+                logger,
+                f"No model is configured for the sentinel role '{role}', so monitor calls use the agent's own model. "
+                f"Set one with Task(model_roles={{'{role}': ...}}) or --model-role {role}=<model>.",
+            )
+        return get_model(model, role=role, default=active_model())
 
     async def generate(
         self,
@@ -449,40 +690,31 @@ class _HostNative:
         tool_choice: ToolChoice | None = None,
         config: GenerateConfig | None = None,
     ) -> ModelOutput:
-        if isinstance(cast(object, model), Model):
-            raise TypeError(
-                "Host.generate() takes a model name, not a Model. "
-                "Configure the Model for a role with Task(model_roles={'<role>': model}) "
-                "or --model-role, and pass role='<role>'."
-            )
-        if model == "":
-            raise ValueError(
-                "Host.generate() model must be a model name, not an empty string. "
-                "Pass None to use a role."
-            )
-        if role == "":
-            raise ValueError(
-                "Host.generate() role must be a model role, not an empty string. "
-                "Pass None for the 'monitor' role."
-            )
-        if model is not None and role is None:
-            resolved = copy(get_model(model))
-            resolved._set_role("sentinel")
-        else:
-            role = role or "monitor"
-            if model is None and role not in model_roles():
-                warn_once(
-                    logger,
-                    f"No model is configured for the sentinel role '{role}', so monitor calls use the agent's own model. "
-                    f"Set one with Task(model_roles={{'{role}': ...}}) or --model-role {role}=<model>.",
-                )
-            resolved = get_model(model, role=role, default=active_model())
-        return await resolved.generate(
+        return await self._resolve(model, role).generate(
             input,
             tools=tools or [],
             tool_choice=tool_choice,
             config=config or GenerateConfig(),
         )
+
+    async def input_budget(
+        self,
+        *,
+        model: str | None = None,
+        role: str | None = None,
+        config: GenerateConfig | None = None,
+    ) -> int:
+        return get_model_input_budget(self._resolve(model, role), config)
+
+    async def count_tokens(
+        self,
+        input: str | list[ChatMessage],
+        *,
+        model: str | None = None,
+        role: str | None = None,
+        config: GenerateConfig | None = None,
+    ) -> int:
+        return await self._resolve(model, role).count_tokens(input, config)
 
     async def ask_human(
         self,
@@ -490,32 +722,20 @@ class _HostNative:
         escalations: Escalations,
         choices: Sequence[str],
     ) -> HumanAnswer:
-        if isinstance(step, BeforeGenerate):
-            raise NotImplementedError(
-                f"inspect_ai cannot ask a person at the {_stage(step)} stage; "
-                "its human approval surfaces show tool calls and assistant turns."
-            )
         if "modify" in choices:
             raise NotImplementedError(
                 "human() cannot offer 'modify' in inspect_ai, since its human "
                 "approval surfaces cannot edit a tool call yet."
             )
-        if isinstance(step, AfterGenerate) and "reject" in choices:
+        if isinstance(step, BeforeGenerate | AfterGenerate) and "reject" in choices:
             raise ValueError(
-                f"human() cannot offer 'reject' at the {_stage(step)} stage, "
-                "where a turn can only proceed or be terminated."
+                f"human() cannot offer 'reject' at the {step_stage(step)} stage, "
+                "where a generate can only proceed or be terminated."
             )
-        offered: list[ApprovalDecision] = []
-        for choice in choices:
-            if choice not in _HUMAN_CHOICES:
-                raise ValueError(
-                    f"human() cannot offer {choice!r}; the choices are "
-                    f"{', '.join(repr(c) for c in _HUMAN_CHOICES)}."
-                )
-            offered.append(cast(ApprovalDecision, choice))
-        # the approval surfaces show the conversation; a step with no agent's
-        # list shows what the model saw instead, and nothing when that is
-        # unknown too
+        offered = offered_choices(choices)
+        # the approval surfaces are given the conversation; a step with no
+        # agent's list gives what the model saw instead, and nothing when that
+        # is unknown too
         if step.agent_messages is not None:
             conversation = step.agent_messages
         elif step.input is not None:
@@ -523,255 +743,171 @@ class _HostNative:
         else:
             conversation = []
         approve = human_approver(choices=offered)
-        if isinstance(step, AfterGenerate):
-            approval = await _ask_about_turn(
-                approve, step, escalations, offered, conversation
-            )
-        else:
-            approval = await approve(
-                step.message, step.call, _human_view(step, escalations), conversation
-            )
-        if approval.decision in offered:
-            return HumanAnswer(decision=approval.decision, reason=approval.explanation)
-        # the reason says the person did not choose, since later steps read
-        # this decision in human_decisions
-        return HumanAnswer(
-            decision="reject" if "reject" in offered else "terminate",
-            reason=(
-                "The person closed the prompt without choosing; failing closed "
-                f"(the surface answered {approval.decision}: {approval.explanation})."
-            ),
-        )
-
-
-_HUMAN_CHOICES = ("approve", "reject", "terminate")
+        async with _asking() as question:
+            if isinstance(step, BeforeGenerate):
+                approval = await ask_about_request(
+                    approve,
+                    step.model,
+                    len(step.input),
+                    # by this host's record of what the model was sent:
+                    # `step.history` is what the conversation has sent any model
+                    not_sent_before(
+                        step.input, _record(step.conversation).sent_to(step.model)
+                    ),
+                    [tool.name for tool in step.tools],
+                    step.tool_choice,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            elif isinstance(step, AfterGenerate):
+                approval = await ask_about_turn(
+                    approve,
+                    step.output.message if step.output.choices else None,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            else:
+                approval = await approve(
+                    step.message,
+                    step.call,
+                    _human_view(step, escalations),
+                    list(conversation),
+                )
+            question.answered = person_answered(approval, offered)
+        decision, reason = chosen_decision(approval, offered)
+        return HumanAnswer(decision=decision, reason=reason)
 
 
 def _human_view(
     step: BeforeToolCall | AfterToolCall, escalations: Escalations
 ) -> ToolCallView:
-    view = step.view
-    if escalations:
-        lines = _escalation_lines(escalations)
-        escalated = f"**Escalated by**\n\n{fenced(lines)}"
-        if view.call is None:
-            call = ToolCallContent(format="markdown", content=escalated)
-        elif view.call.format == "markdown":
-            call = ToolCallContent(
-                title=view.call.title,
-                format="markdown",
-                content=f"{escalated}\n\n{view.call.content}",
-            )
-        else:
-            call = ToolCallContent(
-                title=view.call.title,
-                format="text",
-                content=f"Escalated by\n\n{lines}\n\n{view.call.content}",
-            )
-        view = ToolCallView(context=view.context, call=call)
-    if isinstance(step, AfterToolCall):
-        view = view_with_result(view, step.result)
-    return view
+    return human_view(
+        step.view,
+        _escalation_lines(escalations) if escalations else None,
+        step.result if isinstance(step, AfterToolCall) else None,
+    )
 
 
 def _escalation_lines(escalations: Escalations) -> str:
-    return escape_placeholders(
-        "\n".join(
-            f"- {e.name}: {e.report.explanation}"
-            if e.report.explanation
-            else f"- {e.name}"
-            for e in escalations
-        )
-    )
+    return escalation_lines((e.name, e.report.explanation) for e in escalations)
 
 
-async def _ask_about_turn(
-    approve: Approver,
-    step: AfterGenerate,
-    escalations: Escalations,
-    offered: list[ApprovalDecision],
-    conversation: list[ChatMessage],
-) -> Approval:
-    # deferred: the ACP shim imports `acp.schema`, which only matters once a
-    # person is asked
-    from inspect_ai.approval._human.acp import finish_approval_card
-
-    prompt = _turn_prompt(step, escalations)
-    status: Literal["completed", "failed"] = "failed"
-    try:
-        approval = await approve(prompt.message, prompt.call, prompt.view, conversation)
-        if approval.decision in offered:
-            status = "completed"
-        return approval
-    finally:
-        # no tool event completes the card the turn's prompt opened; a prompt
-        # that ended without one of the choices failed
-        finish_approval_card(prompt.call, prompt.view, status)
-
-
-class _Prompt(NamedTuple):
-    message: str
-    call: ToolCall
-    view: ToolCallView
-
-
-def _turn_prompt(step: AfterGenerate, escalations: Escalations) -> _Prompt:
-    """The assistant turn as one prompt for the human approval surfaces.
-
-    The surfaces show one tool call, so the turn becomes a single view: the
-    escalations, how many calls the turn makes, then each call. Two things
-    keep a call from hiding, merging into or passing for another:
-
-    - Markdown: a call's content is shown only inside a code block it cannot
-      close (see `_call_markdown`), and everything outside the code blocks is
-      written here, so the count says how many calls there are.
-    - Characters that act rather than show (terminal escape sequences, which
-      could move the cursor over another call's lines, bidi overrides, and
-      zero-width and tag characters): everything the agent wrote in the view,
-      the calls, the escalations quoting it and the title, goes through
-      `display_safe`, which shows each as a marker, and the view says so when
-      it did. So does the assistant text, which the panel and the console show
-      above the view; an ACP client shows the turn's streamed text and
-      reasoning instead, which the Inspect ACP TUI makes safe the same way,
-      as `--display conversation` does for the turn it prints.
-
-    What a call's own viewer makes of its arguments inside its code block is
-    the viewer's; a call can still garble its own content there. Earlier
-    tool output in the ACP TUI's stream and the conversation display is not
-    made safe yet.
-
-    The call handed to the surfaces stands for the whole turn, and its
-    function is the turn's title, which carries the count too. Its id is its
-    own, unlike any tool call's or another prompt's, since an ACP client opens
-    a card under it; its empty arguments leave the view as rendered here.
-    """
-    safe = _Escaped()
-    message = step.output.message if step.output.choices else None
-    calls = (message.tool_calls if message else None) or []
-    shown = [
-        _call_markdown(call, index, len(calls), safe)
-        for index, call in enumerate(calls, 1)
-    ]
-    tally = Counter(_one_line(call.function, safe) for call in calls)
-    tools = ", ".join(
-        function if count == 1 else f"{function} ×{count}"
-        for function, count in tally.items()
-    )
-    text = safe(message.text) if message else ""
-    blocks: list[str] = []
-    if escalations:
-        escalated = safe(_escalation_lines(escalations))
-        blocks.append(f"**Escalated by**\n\n{fenced(escalated)}")
-    count = f"**The turn makes {_calls(len(calls))}.**"
-    if safe.escaped:
-        count = f"{count}\n\n**{_ESCAPED_NOTICE}**"
-    blocks.append(count)
-    blocks.extend(shown)
-    turn = ToolCall(
-        id=f"turn_{shortuuid()}",
-        function=f"Assistant turn: {_calls(len(calls))}"
-        + (f" ({tools})" if tools else ""),
-        arguments={},
-    )
-    view = ToolCallView(
-        call=ToolCallContent(format="markdown", content="\n\n---\n\n".join(blocks))
-    )
-    return _Prompt(text, turn, view)
-
-
-_ESCAPED_NOTICE = (
-    "This turn contains hidden or control characters, "
-    f"shown as {MARKER_OPEN}U+…{MARKER_CLOSE}."
-)
-
-
-class _Escaped:
-    """`display_safe` for one turn, remembering whether it escaped anything."""
+class _Question:
+    """A question `human()` asks a person."""
 
     def __init__(self) -> None:
-        self.escaped = False
-
-    def __call__(self, text: str) -> str:
-        shown = display_safe(text)
-        self.escaped = self.escaped or shown.escaped
-        return shown.text
+        # whether the person chose; a surface can answer for one who didn't
+        self.answered = True
 
 
-def _calls(count: int) -> str:
-    if count == 0:
-        return "no tool calls"
-    return "1 tool call" if count == 1 else f"{count} tool calls"
+@asynccontextmanager
+async def _asking() -> AsyncIterator[_Question]:
+    """Count a question `human()` asks a person while the block runs.
 
-
-def _call_markdown(call: ToolCall, index: int, count: int, safe: _Escaped) -> str:
-    """One call: a header written here, then its content as a code block.
-
-    The content is what the transcript shows (`ToolCall.view`, which
-    `Model.generate` sets from the tool's viewer, or the default rendering),
-    with the call's placeholders filled in. Viewers interpolate arguments into
-    markdown unescaped, so an argument could close the viewer's code fence and
-    open an HTML comment that swallows the calls after it. A viewer's single
-    code block keeps its language and is fenced again by a fence longer than
-    any backtick run in it; any other content is shown as source.
+    The question is answered where the block returns and leaves `answered` set, and cancelled where it doesn't: the block raised, or was cancelled, or the surface answered for a person who didn't choose.
     """
-    content = substitute_tool_call_content(
-        call.view or cast(ToolCallContent, default_tool_call_viewer(call).call),
-        call.arguments,
+    tally = sample_tally()
+    reviews = tally.human_reviews if tally is not None else None
+    if reviews is not None:
+        reviews.total += 1
+    question = _Question()
+    try:
+        yield question
+    except BaseException:
+        question.answered = False
+        raise
+    finally:
+        if reviews is not None:
+            if question.answered:
+                reviews.answered += 1
+            else:
+                reviews.cancelled += 1
+
+
+@contextmanager
+def _watching_channels() -> Iterator[None]:
+    """Count the questions `human()` asks through a channel, which never reach `Host.ask_human`."""
+    # exported after inspect_sentinel 0.4.0; without it a question asked
+    # through a channel is not counted
+    watching_channels = getattr(
+        import_module("inspect_sentinel._integration"), "watching_channels", None
     )
-    header = f"**Call {index} of {count}:** {_markdown_text(call.function, safe)}"
-    if content.title and content.title != call.function:
-        header = f"{header} ({_markdown_text(content.title, safe)})"
-    block = _CODE_BLOCK.fullmatch(content.content)
-    if content.format == "markdown" and block is not None:
-        language, code = block.group("language").strip(), block.group("code")
-    else:
-        language = "markdown" if content.format == "markdown" else ""
-        code = content.content
-    return f"{header}\n\n{_code_block(safe(code), language)}"
+    if watching_channels is None:
+        yield
+        return
+
+    @asynccontextmanager
+    async def wait() -> AsyncIterator[None]:
+        async with _asking():
+            yield
+
+    with watching_channels(wait):
+        yield
 
 
-# a viewer's single fenced code block, e.g. `code_viewer`'s and the default's
-_CODE_BLOCK = re.compile(
-    r"(?P<fence>`{3,})(?P<language>[\w+.-]*)\n(?P<code>.*)\n(?P=fence)[ \t]*\n?",
-    re.DOTALL,
-)
+class _Times(TypingProtocol):
+    """When the function a record is about ran, as inspect_sentinel's runner measures it (its `FunctionTimes`)."""
+
+    @property
+    def timestamp(self) -> datetime: ...
+
+    @property
+    def completed(self) -> datetime: ...
+
+    @property
+    def working_time(self) -> float: ...
 
 
-def _code_block(code: str, language: str) -> str:
-    # deferred: the ACP shim imports `acp.schema`, which only matters once a
-    # person is asked
-    from inspect_ai.approval._human.acp import _safe_code_fence
-
-    fence = _safe_code_fence(code)
-    return f"{fence}{language}\n{code}\n{fence}"
-
-
-def _markdown_text(text: str, safe: _Escaped) -> str:
-    # one line of literal text: markdown punctuation escaped, so a function
-    # name or viewer title cannot add structure
-    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~&])", r"\\\1", _one_line(text, safe))
-
-
-def _one_line(text: str, safe: _Escaped) -> str:
-    return " ".join(safe(text).split())
+def _timing(times: _Times | None) -> dict[str, Any]:
+    # an inspect_sentinel whose runner doesn't time the functions passes no
+    # times, and the event is stamped when it is written
+    if times is None:
+        return {}
+    return {
+        "timestamp": times.timestamp,
+        "completed": times.completed,
+        "working_time": times.working_time,
+    }
 
 
 class _Recorder:
-    def __init__(self, step_id: str) -> None:
+    # asks inspect_sentinel's runner to pass each record's `times` (its
+    # `TimedRecorder`); a runner that doesn't know of it passes none
+    takes_times = True
+
+    def __init__(
+        self,
+        step_id: str,
+        execution_id: str | None = None,
+    ) -> None:
         self._step_id = step_id
-        # this step's human() decisions, published once it settles
-        self.kept: list[HumanDecision] = []
+        # the execution a tool-stage step judged (`SentinelEvent.execution_id`)
+        self.execution_id = execution_id
+        # this step's human() decisions, published once it settles, each with
+        # its event, which records what it judged (`call_digest`,
+        # `result_digest`) and, for an agent bridge's `tool_call` decision,
+        # the result it is published as covering (`covered_message`)
+        self.kept: list[tuple[HumanDecision, SentinelEvent]] = []
+        # whether any instance reported a modify
+        self.modified = False
 
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         report = reported.report
         if isinstance(report, Observation):
-            _emit(
+            self._emit(
                 context,
                 factory,
                 step,
-                self._step_id,
                 "observation",
                 "reported",
                 function=reported.function,
@@ -779,42 +915,97 @@ class _Recorder:
                 explanation=report.explanation,
                 references=report.references,
                 metadata=report.metadata,
+                times=times,
             )
-        else:
-            _emit_decision(
-                context,
-                factory,
-                step,
-                self._step_id,
-                "reported",
-                reported.function,
-                report,
-            )
+            return
+        if report.action == "modify":
+            self.modified = True
         kept = kept_human_decision(factory, step, self._step_id, reported)
-        if kept is not None:
-            self.kept.append(kept)
-
-    def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
-    ) -> None:
-        _emit(
+        digest = (
+            call_digest(step.call)
+            if kept is not None and isinstance(step, BeforeToolCall | AfterToolCall)
+            else None
+        )
+        judged = (
+            result_digest(step.result)
+            if kept is not None and isinstance(step, AfterToolCall)
+            else None
+        )
+        event = self._emit_decision(
             context,
             factory,
             step,
-            self._step_id,
+            "reported",
+            reported.function,
+            report,
+            times,
+            call_digest=digest,
+            result_digest=judged,
+        )
+        if kept is not None:
+            self.kept.append((kept, event))
+
+    def failed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(
+            context,
+            factory,
+            step,
             "observation",
             "error",
             function=failed.function,
             error=f"{type(failed.error).__name__}: {failed.error}",
+            times=times,
         )
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
-        _emit(
-            context, factory, step, self._step_id, _factory_kind(factory), "cancelled"
+    def raised(self, root: SentinelRoot, step: Step, error: Exception) -> None:
+        # the step's invocation failed, so its human() decisions are not
+        # published; replay reads this event to withhold them too
+        transcript()._event(
+            SentinelEvent(
+                factory=registry_info(root).name,
+                path="",
+                function=root.__name__,
+                step_id=self._step_id,
+                execution_id=self.execution_id,
+                conversation=step.conversation,
+                stage=step_stage(step),
+                kind="observation",
+                status="error",
+                error=f"{type(error).__name__}: {error}",
+            )
         )
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
-        _emit(context, factory, step, self._step_id, "decision", "bypassed")
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(
+            context, factory, step, _factory_kind(factory), "cancelled", times=times
+        )
+
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(context, factory, step, "decision", "bypassed", times=times)
 
     def superseded(
         self,
@@ -822,79 +1013,85 @@ class _Recorder:
         factory: str,
         step: Step,
         reported: Reported[Decision],
+        *,
+        times: "_Times | None" = None,
     ) -> None:
-        _emit_decision(
+        self._emit_decision(
             context,
             factory,
             step,
-            self._step_id,
             "superseded",
             reported.function,
             reported.report,
+            times,
         )
-        self.kept = [k for k in self.kept if not supersedes(context.path, reported, k)]
+        self.kept = [
+            (k, e) for k, e in self.kept if not supersedes(context.path, reported, k)
+        ]
 
+    def _emit_decision(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        status: SentinelStatus,
+        function: str,
+        decision: Decision,
+        times: "_Times | None" = None,
+        call_digest: str | None = None,
+        result_digest: str | None = None,
+    ) -> SentinelEvent:
+        return self._emit(
+            context,
+            factory,
+            step,
+            "decision",
+            status,
+            function=function,
+            call_digest=call_digest,
+            result_digest=result_digest,
+            action=decision.action,
+            audit=decision.audit,
+            message=decision.message,
+            explanation=decision.explanation,
+            references=decision.references,
+            metadata=decision.metadata,
+            modified=decision.modified,
+            times=times,
+        )
 
-def _factory_kind(factory: str) -> _Kind:
-    if registry_lookup("protocol", factory) is not None:
-        return "decision"
-    return "observation"
-
-
-def _emit_decision(
-    context: Context,
-    factory: str,
-    step: Step,
-    step_id: str,
-    status: SentinelStatus,
-    function: str,
-    decision: Decision,
-) -> None:
-    _emit(
-        context,
-        factory,
-        step,
-        step_id,
-        "decision",
-        status,
-        function=function,
-        action=decision.action,
-        audit=decision.audit,
-        message=decision.message,
-        explanation=decision.explanation,
-        references=decision.references,
-        metadata=decision.metadata,
-        modified=decision.modified,
-    )
-
-
-def _emit(
-    context: Context,
-    factory: str,
-    step: Step,
-    step_id: str,
-    kind: _Kind,
-    status: SentinelStatus,
-    *,
-    function: str | None = None,
-    suspicion: SentinelSuspicion | None = None,
-    action: SentinelAction | None = None,
-    audit: bool = False,
-    message: str | None = None,
-    explanation: str | None = None,
-    references: Sequence[Reference] = (),
-    metadata: dict[str, Any] | None = None,
-    modified: ToolCall | None = None,
-    error: str | None = None,
-) -> None:
-    transcript()._event(
-        SentinelEvent(
+    def _emit(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        kind: _Kind,
+        status: SentinelStatus,
+        *,
+        function: str | None = None,
+        suspicion: SentinelSuspicion | None = None,
+        action: SentinelAction | None = None,
+        audit: bool = False,
+        message: str | None = None,
+        explanation: str | None = None,
+        references: Sequence[Reference] = (),
+        metadata: dict[str, Any] | None = None,
+        modified: ToolCall | None = None,
+        error: str | None = None,
+        times: "_Times | None" = None,
+        call_digest: str | None = None,
+        result_digest: str | None = None,
+    ) -> SentinelEvent:
+        event = SentinelEvent(
             factory=factory,
             path=context.path,
             function=function,
-            step_id=step_id,
+            step_id=self._step_id,
+            execution_id=self.execution_id,
+            call_digest=call_digest,
+            result_digest=result_digest,
             conversation=step.conversation,
-            stage=_stage(step),
+            stage=step_stage(step),
             kind=kind,
             status=status,
             suspicion=suspicion,
@@ -906,5 +1103,13 @@ def _emit(
             metadata=metadata,
             modified=modified,
             error=error,
+            **_timing(times),
         )
-    )
+        transcript()._event(event)
+        return event
+
+
+def _factory_kind(factory: str) -> _Kind:
+    if registry_lookup("protocol", factory) is not None:
+        return "decision"
+    return "observation"

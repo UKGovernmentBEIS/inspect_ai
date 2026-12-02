@@ -7,7 +7,7 @@ import random
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Literal, overload
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import anyio
 import pytest
@@ -16,6 +16,9 @@ from test_helpers.utils import skip_if_no_docker
 
 from inspect_ai import eval
 from inspect_ai._eval.task.task import Task
+from inspect_ai._sentinel._sidecar._judging import count_judging_as_waiting
+from inspect_ai._sentinel._sidecar._lookup import Looked
+from inspect_ai._sentinel._sidecar._received import ReceivedCall
 from inspect_ai._util.registry import _registry
 from inspect_ai._util.working import (
     ModelAttempts,
@@ -810,6 +813,59 @@ async def test_attempt_charged_unless_retried(sample_clock: _MockTime) -> None:
     assert sample_waiting_time() == 7
 
 
+def _judged(judging_time: float | None) -> ReceivedCall:
+    # a call through a sentinel sidecar, which said how long it judged it
+    received = ReceivedCall()
+    received.looked = Looked("decided", judging_time=judging_time)
+    return received
+
+
+async def test_sidecar_judging_is_a_wait_where_no_other_work_ran(
+    sample_clock: _MockTime,
+) -> None:
+    """A sidecar's judging, inside the call's attempt, is waiting, as an in-process sentinel's is; other work over it stays charged."""
+    attempts = ModelAttempts()
+    caller, other = _Task(), _Task()
+    attempt = caller.enter(attempts.attempt())
+    sample_clock.advance(4)
+    work = other.enter(known_work())
+    sample_clock.advance(2)
+    other.exit(work)
+    sample_clock.advance(4)
+    caller.exit(attempt)
+    # the sidecar judged the last 6 s of the call, 4 s of it beside other work
+    caller.ctx.run(count_judging_as_waiting, _judged(6.0), attempts, None)
+    attempts.commit()
+    assert sample_waiting_time() == 4
+    assert sample_working_time() == 6
+
+
+@pytest.mark.parametrize(
+    ("judging_time", "waiting"),
+    [(None, 0.0), (0.0, 0.0), (3.0, 3.0), (20.0, 5.0)],
+    ids=["no answer", "none", "some", "longer than the attempt"],
+)
+async def test_sidecar_judging_is_taken_from_the_last_attempt(
+    sample_clock: _MockTime, judging_time: float | None, waiting: float
+) -> None:
+    """The proxy held the last attempt while the sidecar judged it, so the judging comes from that attempt, and never more than it lasted."""
+    attempts = ModelAttempts()
+    caller = _Task()
+    first = caller.enter(attempts.attempt())
+    sample_clock.advance(4)
+    caller.exit(first)
+    # the retry loop records the first attempt as a wait
+    add_sample_wait(0, 4)
+    attempts.retried()
+    last = caller.enter(attempts.attempt())
+    sample_clock.advance(5)
+    caller.exit(last)
+    received = _judged(judging_time) if judging_time is not None else None
+    caller.ctx.run(count_judging_as_waiting, received, attempts, None)
+    attempts.commit()
+    assert sample_waiting_time() == 4 + waiting
+
+
 async def test_nested_attempt_holds_enclosing_tool(sample_clock: _MockTime) -> None:
     """A tool's nested model call owns its time, so a retry makes it a wait."""
     tool_task = _Task()
@@ -949,6 +1005,85 @@ async def test_late_wait_withdraws_completed_operation(
         assert sample_working_time() == working
         assert sample_waiting_time() == 5 - working
         assert scope.usage == working
+
+
+@pytest.mark.parametrize("retry_again", [False, True])
+@pytest.mark.parametrize("reports_request_time", [False, True])
+async def test_credential_refresh_is_not_provider_time(
+    sample_clock: _MockTime,
+    reports_request_time: bool,
+    retry_again: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sibling = _Task()
+
+    class ClockAPI(ModelAPI):
+        refreshed = False
+        transient_failure = False
+
+        def is_auth_failure(self, ex: Exception) -> bool:
+            return isinstance(ex, PermissionError)
+
+        def should_retry(self, ex: Exception) -> bool:
+            return self.is_auth_failure(ex) or isinstance(ex, TimeoutError)
+
+        async def refresh_credentials(self) -> None:
+            # While another task waits, refresh must not look like an active
+            # provider request to the live working-limit monitor.
+            with working_limit(5):
+                wait = sibling.wait()
+                try:
+                    sample_clock.advance(10)
+                    check_working_limit()
+                finally:
+                    wait.close()
+            sample_clock.advance(20)
+            self.refreshed = True
+
+        async def generate(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput | tuple[ModelOutput, ModelCall]:
+            if not self.refreshed:
+                raise PermissionError("expired credential")
+            if retry_again and not self.transient_failure:
+                self.transient_failure = True
+                sample_clock.advance(1)
+                raise TimeoutError("provider timed out")
+            output = ModelOutput.from_content(self.model_name, "ok")
+            output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+            if reports_request_time:
+                sample_clock.advance(3)  # provider SDK retry overhead
+            sample_clock.advance(2)
+            if reports_request_time:
+                return output, ModelCall.create({}, {}, time=2)
+            return output
+
+    @modelapi(name="working_clock")
+    def working_clock() -> type[ModelAPI]:
+        return ClockAPI
+
+    usage_hook = AsyncMock()
+    monkeypatch.setattr("inspect_ai.hooks._hooks.emit_model_usage", usage_hook)
+    try:
+        model = get_model(
+            "working_clock/m", config=GenerateConfig(max_retries=2), memoize=False
+        )
+        output = await model.generate("hello")
+    finally:
+        del _registry["modelapi:working_clock"]
+
+    assert output.time == 2
+    usage_hook.assert_awaited_once_with(
+        model_name=str(model), usage=output.usage, call_duration=2
+    )
+    assert sample_waiting_time() == 10 + (3 if reports_request_time else 0) + (
+        1 if retry_again else 0
+    )
+    assert sample_working_time() == 22
 
 
 async def test_sdk_retry_wait_keeps_finished_sibling_work(
@@ -1122,10 +1257,10 @@ async def test_retry_wait_withdraws_closed_ancestors_own_work(
 
     Inside an outer tool, an inner tool starts a background task and returns
     at 2. The task's model call runs from 0 and its attempt fails at 5 and is
-    retried. For generate, the time before the provider call is the inner
-    tool's own work; for `count_tokens()` and `compact()`, the attempt holds
-    the inner tool. A sibling under the outer tool works over `[1, 2]` and
-    stays charged.
+    retried. For generate and `compact()`, the time before the provider call
+    is the inner tool's own work; for `count_tokens()`, the attempt holds the
+    inner tool. A sibling under the outer tool works over `[1, 2]` and stays
+    charged.
     """
     ready, inner_closed = anyio.Event(), anyio.Event()
     other: _Task | None = None
@@ -1142,7 +1277,7 @@ async def test_retry_wait_withdraws_closed_ancestors_own_work(
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            if operation != "generate":
+            if operation == "count_tokens":
                 before_attempt()
             ready.set()
             await inner_closed.wait()
@@ -1475,14 +1610,20 @@ async def test_bridged_agent_launch_is_not_known_work(
         await anyio.sleep_forever()
 
     class Process:
+        """A model proxy process that runs until killed and emits nothing."""
+
+        def __init__(self) -> None:
+            self._killed = anyio.Event()
+
         def __aiter__(self) -> Process:
             return self
 
         async def __anext__(self) -> Any:
-            await anyio.sleep_forever()
+            await self._killed.wait()
+            raise StopAsyncIteration
 
         async def kill(self) -> None:
-            pass
+            self._killed.set()
 
     class BridgeSandbox:
         _tools_user = None
@@ -1577,16 +1718,24 @@ class _GatedSandbox(SandboxEnvironment):
             self.work()
         return ExecResult(success=True, returncode=0, stdout="", stderr="")
 
-    async def write_file(self, file: str, contents: str | bytes) -> None:
+    async def write_file(
+        self, file: str, contents: str | bytes, *, user: str | None = None
+    ) -> None:
         raise NotImplementedError()
 
     @overload
-    async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+    async def read_file(
+        self, file: str, text: Literal[True] = True, *, user: str | None = None
+    ) -> str: ...
 
     @overload
-    async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+    async def read_file(
+        self, file: str, text: Literal[False], *, user: str | None = None
+    ) -> bytes: ...
 
-    async def read_file(self, file: str, text: bool = True) -> str | bytes:
+    async def read_file(
+        self, file: str, text: bool = True, *, user: str | None = None
+    ) -> str | bytes:
         raise NotImplementedError()
 
     @classmethod

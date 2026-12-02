@@ -1,10 +1,12 @@
 import os
 from logging import getLogger
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from inspect_ai._util.appdirs import inspect_data_dir
+from inspect_ai._util.error import PrerequisiteError
 
 from ..compose import AUTO_COMPOSE_SUBDIR, AUTO_COMPOSE_YAML, COMPOSE_FILES, DOCKERFILE
 
@@ -49,6 +51,19 @@ def resolve_compose_file(parent: str = "", project_name: str | None = None) -> s
     if project_name:
         return auto_compose_file(COMPOSE_GENERIC_YAML, project_name)
     return _auto_compose_file_local(COMPOSE_GENERIC_YAML, parent)
+
+
+def docker_sandbox_settings(config: dict[str, Any]) -> dict[str, Any]:
+    """Return the top-level ``x-inspect_docker_sandbox`` options of a Compose config."""
+    settings = config.get("x-inspect_docker_sandbox", {})
+    if not isinstance(settings, dict):
+        raise PrerequisiteError(
+            "Invalid 'x-inspect_docker_sandbox' section in the Compose configuration. "
+            "Put its options underneath the heading, for example:\n\n"
+            "x-inspect_docker_sandbox:\n"
+            "  unsafe_allow_writable_host_mounts: false"
+        )
+    return settings
 
 
 def find_compose_file(parent: str = "") -> str | None:
@@ -113,7 +128,7 @@ COMPOSE_COMMENT = """# inspect auto-generated docker compose file
 COMPOSE_GENERIC_YAML = f"""{COMPOSE_COMMENT}
 services:
   default:
-    image: "aisiuk/inspect-tool-support"
+    image: "python:3.12-bookworm"
     command: "tail -f /dev/null"
     init: true
     network_mode: none

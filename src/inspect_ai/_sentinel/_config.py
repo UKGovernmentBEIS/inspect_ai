@@ -1,6 +1,8 @@
 import importlib
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, TypeAlias, Union, cast
+import typing
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, Union, cast
 
 import yaml
 from pydantic import (
@@ -18,12 +20,34 @@ from inspect_ai._util.config import parse_cli_args
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, local_path
 from inspect_ai._util.registry import is_registry_object
+from inspect_ai._util.version import has_required_version
 
 if TYPE_CHECKING:
+    import inspect_sentinel._integration
     from inspect_sentinel import Protocol
-    from inspect_sentinel._integration import Sentinels
-else:
-    Sentinels: TypeAlias = Any
+
+
+# The shape of inspect_sentinel's `Sentinels`, so that public signatures type
+# check without inspect_sentinel installed. A monitor takes (context, step) and a
+# protocol (context, step, escalations), as inspect_sentinel's own types define.
+SentinelFunction: TypeAlias = Callable[..., Awaitable[Any]]
+
+
+class SentinelGroup(typing.Protocol):
+    @property
+    def functions(self) -> Sequence[SentinelFunction]: ...
+
+
+Sentinel: TypeAlias = SentinelFunction | SentinelGroup
+
+Sentinels: TypeAlias = Sentinel | Mapping[str, Sentinel] | Sequence[Sentinel]
+
+
+SentinelProxy: TypeAlias = Literal["auto", "required", "off"]
+"""Whether Inspect looks for a sentinel sidecar behind a model's proxy, and whether it must find one. Inspect never looks unless it is set.
+
+Experimental: not yet a stable API; may change without notice.
+"""
 
 
 class SentinelEntry(BaseModel):
@@ -150,6 +174,10 @@ def sentinel_with_args(
     return SentinelConfig.model_validate({"name": sentinel, "params": params})
 
 
+SENTINEL_MIN_VERSION = "0.3.2"
+"""The oldest inspect_sentinel that this inspect_ai works with."""
+
+
 def _require_sentinel() -> None:
     try:
         importlib.import_module("inspect_sentinel._integration")
@@ -159,16 +187,32 @@ def _require_sentinel() -> None:
             "Install it with:\n\n"
             "[bold]pip install inspect-sentinel[/bold]"
         ) from ex
+    try:
+        supported = has_required_version("inspect-sentinel", SENTINEL_MIN_VERSION)
+    except PackageNotFoundError as ex:
+        raise PrerequisiteError(
+            "[bold]ERROR[/bold]: The installed inspect_sentinel has no package metadata, "
+            "so its version can't be checked. Sentinel support requires "
+            f"inspect-sentinel>={SENTINEL_MIN_VERSION}. Install it with:\n\n"
+            f'[bold]pip install "inspect-sentinel>={SENTINEL_MIN_VERSION}"[/bold]'
+        ) from ex
+    if not supported:
+        raise PrerequisiteError(
+            f"[bold]ERROR[/bold]: Sentinel support requires inspect-sentinel>={SENTINEL_MIN_VERSION} "
+            f"(you have version {version('inspect-sentinel')} installed). "
+            "Upgrade it with:\n\n"
+            f'[bold]pip install --upgrade "inspect-sentinel>={SENTINEL_MIN_VERSION}"[/bold]'
+        )
 
 
-def resolve_sentinel_spec(spec: SentinelSpec) -> "Sentinels":
+def resolve_sentinel_spec(spec: SentinelSpec) -> Sentinels:
     _require_sentinel()
     from inspect_sentinel._integration import sentinel_from_config
 
     if isinstance(spec, str | SentinelConfig) or not _is_constructed(spec):
-        sentinels = sentinel_from_config(cast(str | SentinelConfig, spec))
+        sentinels: Sentinels = sentinel_from_config(cast(str | SentinelConfig, spec))
     else:
-        sentinels = cast("Sentinels", spec)
+        sentinels = cast(Sentinels, spec)
     resolve_sentinel_root(sentinels)
     return sentinels
 
@@ -192,15 +236,35 @@ def _is_constructed(spec: object) -> bool:
     return bool(values) and all(constructed)
 
 
-def resolve_sentinel_root(sentinels: "Sentinels") -> SentinelRoot:
+def resolve_sentinel_root(sentinels: Sentinels) -> SentinelRoot:
     _require_sentinel()
     from inspect_sentinel._integration import resolve_sentinel
 
-    return resolve_sentinel(sentinels)
+    return resolve_sentinel(cast("inspect_sentinel._integration.Sentinels", sentinels))
 
 
-def sentinel_config(sentinels: "Sentinels") -> SentinelConfig:
+def sentinel_config(
+    sentinels: Sentinels, relative_to: str | None = None
+) -> SentinelConfig:
+    """The configuration the eval log records for constructed sentinels.
+
+    A sentinel's relative file reference (e.g. `human(channel=)`'s
+    `"review.py:ask"`) is relative to the directory it was constructed in,
+    which is the task file's directory for a task file the loader creates,
+    and the caller's for an imported task factory or a sentinel attached to a
+    task. The log records paths relative to the launch directory, where
+    `eval_retry()` rebuilds the logged sentinel. inspect_sentinel keeps the
+    file each reference resolved to at construction and records it relative
+    to `relative_to`; with an inspect_sentinel without
+    `config_relative_to()`, references are recorded as constructed.
+
+    Args:
+        sentinels: The constructed sentinels.
+        relative_to: The directory to record file references relative to.
+    """
     _require_sentinel()
-    from inspect_sentinel._integration import config_from_sentinel
-
-    return config_from_sentinel(sentinels)
+    integration = importlib.import_module("inspect_sentinel._integration")
+    config_relative_to = getattr(integration, "config_relative_to", None)
+    if relative_to is not None and config_relative_to is not None:
+        return cast(SentinelConfig, config_relative_to(sentinels, relative_to))
+    return cast(SentinelConfig, integration.config_from_sentinel(sentinels))

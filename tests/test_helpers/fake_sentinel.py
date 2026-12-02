@@ -5,19 +5,32 @@ The `fake_sentinel` fixture in `tests/sentinel` installs this module as both
 inspect_ai imports from them, and enough of the author API (`@monitor`, `@protocol`, groups,
 steps and reports) to write monitors and protocols in tests.
 
-A lone instance runs at the empty path. A list or mapping of instances runs
-each member at its name and returns the most severe decision. Every report,
-monitor failure and cancellation goes to the host's `Recorder`, as
-`inspect_sentinel` records them. A protocol is handed no escalations. There
-are no compositions (`observe_only`, `threshold`, `sequential`, `concurrent`)
-and no final decisions: their behavior is `inspect_sentinel`'s, and its own
-tests cover it.
+A lone protocol function is the root and runs at the empty path. Any other
+lone instance, or a list or mapping of instances, runs each member at its name
+under a root named as `inspect_sentinel`'s `concurrent()`, and returns the most
+severe decision. Every report, monitor failure and cancellation goes to the
+host's `Recorder`, as `inspect_sentinel` records them. A protocol is handed no
+escalations. There are no compositions (`observe_only`, `threshold`,
+`sequential`, `concurrent`) and no final decisions: their behavior is
+`inspect_sentinel`'s, and its own tests cover it.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import os
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
+from importlib import metadata
+from pathlib import Path
 from typing import (
     Any,
     Generic,
@@ -29,9 +42,15 @@ from typing import (
     overload,
 )
 
+import pytest
 from anyio import get_cancelled_exc_class
 
-from inspect_ai._sentinel._config import SentinelConfig, SentinelEntry
+from inspect_ai._sentinel._config import (
+    SENTINEL_MIN_VERSION,
+    SentinelConfig,
+    SentinelEntry,
+)
+from inspect_ai._sentinel._integration import ReviewedResult
 from inspect_ai._util.registry import (
     RegistryInfo,
     is_registry_object,
@@ -44,7 +63,13 @@ from inspect_ai._util.registry import (
     registry_unqualified_name,
 )
 from inspect_ai.event import SentinelAction, SentinelSuspicion
-from inspect_ai.model import ChatMessage, ChatMessageTool, GenerateConfig, ModelOutput
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    GenerateConfig,
+    ModelOutput,
+)
 from inspect_ai.scorer import Reference
 from inspect_ai.tool import ToolCall, ToolCallView, ToolChoice, ToolInfo, ToolResult
 from inspect_ai.util import Store, StoreModel
@@ -144,10 +169,11 @@ class HumanDecision:
 class BeforeGenerate:
     model: str
     conversation: str
-    input: list[ChatMessage]
-    agent_messages: list[ChatMessage] | None
-    history: list[ChatMessage] | None = field(default=None, kw_only=True)
-    human_decisions: tuple[HumanDecision, ...] | None = field(
+    input: Sequence[ChatMessage]
+    agent_messages: Sequence[ChatMessage] | None
+    history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
+    human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
         default=None, kw_only=True
     )
     tools: list[ToolInfo]
@@ -159,10 +185,11 @@ class BeforeGenerate:
 class AfterGenerate:
     model: str
     conversation: str
-    input: list[ChatMessage]
-    agent_messages: list[ChatMessage] | None
-    history: list[ChatMessage] | None = field(default=None, kw_only=True)
-    human_decisions: tuple[HumanDecision, ...] | None = field(
+    input: Sequence[ChatMessage]
+    agent_messages: Sequence[ChatMessage] | None
+    history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
+    human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
         default=None, kw_only=True
     )
     tools: list[ToolInfo]
@@ -182,15 +209,17 @@ class BeforeToolCall:
     conversation: str
     message: str
     message_id: str
+    assistant_message: ChatMessageAssistant | None = field(default=None, kw_only=True)
     call: ToolCall
     view: ToolCallView
-    input: list[ChatMessage] | None
-    agent_messages: list[ChatMessage] | None
-    history: list[ChatMessage] | None = field(default=None, kw_only=True)
-    human_decisions: tuple[HumanDecision, ...] | None = field(
+    input: Sequence[ChatMessage] | None
+    agent_messages: Sequence[ChatMessage] | None
+    history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
+    human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
         default=None, kw_only=True
     )
-    tools: list[ToolInfo] | None = None
+    tools: Sequence[ToolInfo] | None = None
     tool_choice: ToolChoice | None = None
 
 
@@ -199,22 +228,34 @@ class AfterToolCall:
     conversation: str
     message: str
     message_id: str
+    assistant_message: ChatMessageAssistant | None = field(default=None, kw_only=True)
     call: ToolCall
     result: ChatMessageTool
-    output: ToolResult
+    output: ToolResult | None
     view: ToolCallView
-    input: list[ChatMessage] | None
-    agent_messages: list[ChatMessage] | None
-    history: list[ChatMessage] | None = field(default=None, kw_only=True)
-    human_decisions: tuple[HumanDecision, ...] | None = field(
+    input: Sequence[ChatMessage] | None
+    agent_messages: Sequence[ChatMessage] | None
+    history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
+    human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
         default=None, kw_only=True
     )
-    tools: list[ToolInfo] | None = None
+    tools: Sequence[ToolInfo] | None = None
     tool_choice: ToolChoice | None = None
     truncated: Truncation | Literal[False] | None = None
 
 
 Step: TypeAlias = BeforeGenerate | AfterGenerate | BeforeToolCall | AfterToolCall
+
+
+@dataclass(frozen=True)
+class ReplayStep:
+    id: str
+    stage: Literal["model_input", "model_output", "tool_call", "tool_result"]
+    step: Step
+    segment: tuple[str, int]
+    recorded_answers: Mapping[str, "HumanAnswer"] = field(default_factory=dict)
+
 
 STAGES: tuple[type[Step], ...] = (
     BeforeGenerate,
@@ -342,6 +383,11 @@ def _register(kind: Kind, factory: F, name: str | None, version: int) -> F:
             **{k: config_from_sentinel(v).model_dump() for k, v in nested.items()},
         }
         setattr(instance, _ENTRY, entry)
+        marked = getattr(factory, _SOURCE_REFERENCES, ())
+        origins = {
+            key: _origin(value) for key, value in arguments.items() if key in marked
+        }
+        setattr(instance, _ORIGINS, {k: v for k, v in origins.items() if v})
         return instance
 
     registry_add(create, info)
@@ -363,9 +409,14 @@ Sentinels: TypeAlias = Any
 
 @dataclass(frozen=True)
 class Group:
-    """A list or mapping of instances, as `resolve_sentinel` returns it."""
+    """The root `resolve_sentinel` makes of a list or mapping of instances, or of a lone instance that is not a protocol function, named as `inspect_sentinel`'s `concurrent()`."""
 
     members: tuple[tuple[str, object], ...]
+
+    __name__ = "concurrent"
+
+
+registry_add(Group, RegistryInfo(type="protocol", name="inspect_sentinel/concurrent"))
 
 
 def sentinel_from_config(config: str | SentinelConfig | Any) -> Sentinels:
@@ -390,6 +441,57 @@ def _build(
     return cast(Callable[..., object], factory)(**layer.params, **nested)
 
 
+_SOURCE_REFERENCES = "__fake_sentinel_source_references__"
+
+
+def source_references(*params: str) -> Callable[[F], F]:
+    """Mark params whose value is a `"<file>.py:name"` reference, relative to where the factory is called, as `inspect_sentinel` marks `human(channel=)`. Applied below `@monitor` or `@protocol`."""
+
+    def decorate(factory: F) -> F:
+        setattr(factory, _SOURCE_REFERENCES, params)
+        return factory
+
+    return decorate
+
+
+_ORIGINS = "__fake_sentinel_origins__"
+
+
+def _origin(reference: object) -> Path | None:
+    # the file a relative "<file>.py:name" reference names, resolved where the
+    # factory is called, as `inspect_sentinel` keeps it in memory
+    if not isinstance(reference, str):
+        return None
+    file = reference.rpartition(":")[0]
+    if not file.endswith(".py") or Path(file).is_absolute():
+        return None
+    return (Path.cwd() / file).resolve()
+
+
+def config_relative_to(sentinels: Sentinels, directory: str) -> SentinelConfig:
+    """`config_from_sentinel()` with each marked reference's file, resolved where its instance was made, relative to `directory` (absolute where there is no relative path), as `inspect_sentinel`'s `config_relative_to()`. Top-level instances only."""
+
+    def relative(entry: Any, instance: object) -> Any:
+        params = dict(entry["params"])
+        for key, origin in getattr(instance, _ORIGINS, {}).items():
+            try:
+                file = os.path.relpath(origin, Path(directory).resolve())
+            except ValueError:
+                file = str(origin)
+            params[key] = f"{Path(file).as_posix()}:{params[key].rpartition(':')[2]}"
+        return {**entry, "params": params}
+
+    layer: Any = config_from_sentinel(sentinels).model_dump()
+    if isinstance(sentinels, list):
+        layer = [relative(e, s) for e, s in zip(layer, cast(list[object], sentinels))]
+    elif isinstance(sentinels, Mapping):
+        mapping = cast(Mapping[str, object], sentinels)
+        layer = {name: relative(layer[name], s) for name, s in mapping.items()}
+    else:
+        layer = relative(layer, sentinels)
+    return SentinelConfig.model_validate(layer)
+
+
 def config_from_sentinel(sentinels: Sentinels) -> SentinelConfig:
     if isinstance(sentinels, list):
         layer: Any = [getattr(s, _ENTRY) for s in cast(list[object], sentinels)]
@@ -411,6 +513,11 @@ def resolve_sentinel(sentinels: Sentinels) -> object:
                 (registry_unqualified_name(s), s) for s in cast(list[object], sentinels)
             )
         )
+    if (
+        isinstance(sentinels, MonitorGroup | ProtocolGroup)
+        or registry_info(sentinels).type == "monitor"
+    ):
+        return Group(((registry_unqualified_name(sentinels), sentinels),))
     return sentinels
 
 
@@ -451,11 +558,18 @@ _PRECEDENCE: dict[SentinelAction, int] = {
 
 
 async def run_sentinel(root: object, host: HostContext, step: Step) -> Decision | None:
-    decisions = [
-        decision
-        for name, path, instance in _instances(root)
-        for decision in await _run_instance(name, path, instance, host, step)
-    ]
+    try:
+        decisions = [
+            decision
+            for name, path, instance in _instances(root)
+            for decision in await _run_instance(name, path, instance, host, step)
+        ]
+    except get_cancelled_exc_class():
+        # each layer a cancellation passes is recorded, the root included
+        if isinstance(root, Group):
+            context = Context(path="", host=host.host, store=host.store)
+            host.recorder.cancelled(context, registry_info(root).name, step, "")
+        raise
     return max(decisions, key=lambda d: _PRECEDENCE[d.action], default=None)
 
 
@@ -496,6 +610,33 @@ async def _run_instance(
     return decisions
 
 
+_channel_wait: ContextVar[Callable[[], AbstractAsyncContextManager[None]] | None] = (
+    ContextVar("fake_sentinel_channel_wait", default=None)
+)
+
+
+@contextmanager
+def watching_channels(
+    wait: Callable[[], AbstractAsyncContextManager[None]],
+) -> Iterator[None]:
+    token = _channel_wait.set(wait)
+    try:
+        yield
+    finally:
+        _channel_wait.reset(token)
+
+
+@asynccontextmanager
+async def channel_wait() -> AsyncIterator[None]:
+    """As `inspect_sentinel._host.channel_wait`, which `human()` enters around each call to a channel."""
+    wait = _channel_wait.get()
+    if wait is None:
+        yield
+        return
+    async with wait():
+        yield
+
+
 # the registry name of inspect_sentinel's `human()`; a test registers the
 # protocol that asks its person under it
 _HUMAN = "inspect_sentinel/human"
@@ -525,3 +666,19 @@ def supersedes(path: str, reported: Reported[Decision], kept: HumanDecision) -> 
     own = kept.decided.path
     above = path == "" or own == path or own.startswith(path + "/")
     return above and kept.decided.report.action == reported.report.action
+
+
+def report_version(
+    monkeypatch: pytest.MonkeyPatch, reported: str = SENTINEL_MIN_VERSION
+) -> None:
+    """Report `reported` as the installed inspect-sentinel to inspect_ai's version check.
+
+    The fake has no package metadata, so without this the check reads the
+    version of whichever inspect-sentinel is installed.
+    """
+
+    def version(package: str) -> str:
+        return reported if package == "inspect-sentinel" else metadata.version(package)
+
+    monkeypatch.setattr("inspect_ai._util.version.version", version)
+    monkeypatch.setattr("inspect_ai._sentinel._config.version", version)
