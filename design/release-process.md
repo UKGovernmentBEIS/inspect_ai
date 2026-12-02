@@ -174,6 +174,13 @@ recorded here, like the PyPI and npm trusted publishers above.
 An admin does this setup once. Replace `<ACCOUNT_ID>` in the trust policy with
 the id of the account that holds the bucket.
 
+Create the `sandbox-tools-release` environment, with its required reviewers and
+its `main`-only branch rule (admin bypass off), before you create the role, and
+set `SANDBOX_TOOLS_AWS_ROLE_ARN` after. GitHub creates a missing environment,
+unprotected, when a job names it, so while the role exists without the
+protected environment, anyone with write access could run a branch workflow
+that names it and assume the role with no approval.
+
 ### OIDC provider
 
 Add the GitHub Actions OIDC provider to the account if it is not there:
