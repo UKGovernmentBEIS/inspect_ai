@@ -69,10 +69,14 @@ The code anchors:
   (no interrupt, limit or enclosing cancel issued it) takes the errored
   transition as a `RuntimeError` with the cancellation as its cause (see
   [`foreign-cancellation-sample-error.md`](foreign-cancellation-sample-error.md)).
-  An error during initialization, before the sample starts (input media,
-  the resume-checkpoint probe, sandbox setup), skips scoring (even under
+  An error while preparing input media, probing a resume checkpoint or
+  entering the sandbox context skips scoring (even under
   `score_on_error`), `Task.cleanup` and the sample-start and attempt
   hooks: the sample is logged, or retried, with its error and no scores.
+  An error after sandbox entry but before the start hooks (publishing
+  sandbox connections, starting the realtime sample row) is caught inside
+  the sandbox context, so it is scored under `score_on_error` and runs
+  `Task.cleanup`, though no start hook fired.
 - **retrying.** An attempt that errored with retries remaining returns a
   `_SampleRetry` to `task_run_sample`'s loop (after releasing the
   semaphore), which advances the `SampleAttempt` — error appended, sample
