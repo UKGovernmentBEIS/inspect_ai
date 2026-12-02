@@ -341,15 +341,20 @@ A cell with no fixture yet is in one of two states:
   which the case applies.
 
 A fixture is eligible for a cell when it is on the cell's wire and its
-mode is the cell's streaming mode or `both`. Each scenario tests one
-case (the one its row names; rows 4 and 5 test `ok`, row 10 tests
-`max_tokens`) and runs once per eligible fixture of that case. Every
+mode is the cell's streaming mode or `both`. Each test has one fixture
+under test, of a case its row names as under test: rows 4 and 5 test
+`ok`, row 10 tests `max_tokens`, and row 3 tests both
+`mid_stream_error.transient` and `mid_stream_error.rate_limit`. A
+scenario runs once per eligible fixture of each case under test. Every
 other case it serves (the `ok` after an error, row 10's `ok` response)
 uses that case's unlabelled fixture for the cell's mode (see "Fixture
 format"), so each test is named by its fixture under test and its
-variant. A cell has a runnable test when the case under test has an
-eligible fixture and each other case it serves has an unlabelled
-eligible one. One check fails the suite when an applicable cell has no
+variant. A cell has a runnable test when a required case under test
+has an eligible fixture and each other case it serves has an unlabelled
+eligible one. Every case under test is required except
+`mid_stream_error.rate_limit`, which runs where a wire has one (see
+"Fixture format"); row 3's cell is missing without a transient fixture
+whatever rate-limit fixtures it has. One check fails the suite when an applicable cell has no
 runnable test and no entry, when a cell has a "missing" entry although
 it has a runnable test (so a non-streamed fixture does not conflict with
 a streamed cell's "missing" entry, and a streamed `max_tokens` without a
@@ -370,7 +375,7 @@ lands.
 ### Fixture format
 
 A fixture is a JSON file at
-`tests/model/provider_suite/fixtures/<wire>/<case>[.<label>].json`, parsed by a
+`tests/model/provider_suite/fixtures/<wire>/<case>[.<label>][.<mode>].json`, parsed by a
 strict schema: an unknown field, an unknown wire, an unknown case or a
 response that its wire's codec cannot encode fails test collection, not a
 test.
@@ -421,14 +426,17 @@ test.
   the evidence does not show a mode, none is guessed and the cell stays
   missing. Collection refuses a stream payload (`events`, or for
   `xai-grpc` a streamed message list) with any mode but `streamed`.
-- The loader takes case and mode only from these fields. The file name
-  is `<case>[.<label>][.<mode>].json`: the schema refuses a name that
-  does not begin with its `case`, or whose mode suffix differs from its
-  `mode`. The label is a free name for a further fixture of a case
-  (`content_filter.biorisk.non_streamed.json`). A case's unlabelled
-  fixture for a mode is `<case>.json` (mode `both`) or `<case>.<mode>.json`
-  (`ok.streamed.json`); the schema refuses a second unlabelled fixture
-  of a case that is eligible for the same mode. Every
+- The loader takes case and mode only from these fields; the file name
+  is validated against them. It is `<case>[.<label>].<mode>.json` for a
+  `streamed` or `non_streamed` fixture and `<case>[.<label>].json` for a
+  `both` fixture, and the schema refuses any other name: one that does
+  not begin with its `case`, a single-mode fixture without its mode
+  suffix, or a `both` fixture with one. The label is a free name for a
+  further fixture of a case (`content_filter.biorisk.non_streamed.json`).
+  A fixture without a label is the case's unlabelled fixture for its
+  modes (`rate_limit.json`, `ok.streamed.json`); the schema refuses a
+  second unlabelled fixture of a case eligible for the same mode (an
+  `ok.json` beside `ok.streamed.json`). Every
   wire needs `mid_stream_error.transient` for row 3. A
   `mid_stream_error.rate_limit` fixture is added only where an incident or
   the provider's documentation shows one (Bedrock's `throttlingException`
