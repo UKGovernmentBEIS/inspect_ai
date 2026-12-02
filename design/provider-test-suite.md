@@ -340,13 +340,19 @@ A cell with no fixture yet is in one of two states:
   per wire, and a wire's fixture fills only the cells of adapters for
   which the case applies.
 
-A fixture is eligible for a cell when it is on the cell's wire, has the
-cell's case, and its mode is the cell's streaming mode or `both`. One
-check fails the suite when an applicable cell has no eligible fixture
-and no entry, when a cell has a "missing" entry although it has an
-eligible fixture (so a non-streamed fixture does not conflict with a
-streamed cell's "missing" entry), or when an entry names a provider, scenario, fixture or
-variant that does not exist. A gap entry names the fixture and variant it applies to.
+A fixture is eligible for a cell when it is on the cell's wire and its
+mode is the cell's streaming mode or `both`. A test needs every case its
+scenario serves (row 1 a `rate_limit` and an `ok` fixture, row 10 `ok`
+and `max_tokens`), and is runnable in a cell only when each of those
+cases has an eligible fixture. One check fails the suite when an
+applicable cell has no runnable test and no entry, when a cell has a
+"missing" entry although it has a runnable test (so a non-streamed
+fixture does not conflict with a streamed cell's "missing" entry, and a
+streamed `ok` alone does not conflict with row 10's when streamed
+`max_tokens` is absent), or when an entry names a provider, scenario,
+fixture or variant that does not exist. A gap entry names the fixture
+and variant it applies to, and the check refuses one that is not a
+runnable test of that cell.
 Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
 adding a provider shows its whole row at once. A fix that adds a row
@@ -611,7 +617,13 @@ from real failures. The suite's README says which eval-log fields to copy:
 the provider's request ids with each attempt's HTTP status
 (`ModelEvent.request_ids`), the error text and traceback
 (`ModelEvent.error`, `ModelEvent.traceback`), and the raw call
-(`ModelCall.response`), which for many errors holds the error body. The
+(`ModelCall.response`), which for many errors holds the error body,
+and the request's streaming mode. The mode comes from evidence about the
+call, not its content: a logged stream flag (native OpenAI Chat records
+`stream` in `ModelCall.request`), or an endpoint or traceback that names
+a streaming or non-streaming call. Only the derived mode is kept, in
+`source.modes`; where the evidence does not establish it, no mode is
+guessed and the cell stays missing. The
 author builds the fixture from that evidence (the SDK's error text usually
 quotes the body and names the error code), adds the protocol headers the
 named error code implies on that wire (Bedrock's `x-amzn-errortype`, for
@@ -741,8 +753,9 @@ fixtures in the same PR.
   carries one.
 - **Incident fixtures** start from eval logs, which can hold users' prompts
   and outputs. The README's procedure copies only status, error body,
-  error text and identifiers, never message content from the call's
-  request, and the author replaces any content in the error body with
+  error text and identifiers, plus the streaming mode derived from the
+  request's stream flag or endpoint; it never copies the request's body,
+  headers or message content, and the author replaces any content in the error body with
   neutral text before committing. Provider request ids are kept; they
   identify a request to the provider and carry no credential.
 - The suite strengthens existing security fixes only where they are
