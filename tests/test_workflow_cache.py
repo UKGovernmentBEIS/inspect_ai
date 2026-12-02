@@ -48,6 +48,10 @@ CREDENTIAL_JOBS = [
     ("sandbox-tools-build.yml", "build"),
     ("sandbox-tools-build.yml", "attest"),
     ("sandbox-tools-build.yml", "validate"),
+    # Verifies the build the publish job uploads.
+    ("sandbox-tools-publish.yml", "check"),
+    # Holds the S3 upload credentials.
+    ("sandbox-tools-publish.yml", "publish"),
 ]
 
 # dist-validation is the only check tying the committed viewer bundle, which

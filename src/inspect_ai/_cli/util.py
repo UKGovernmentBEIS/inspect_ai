@@ -292,8 +292,8 @@ def parse_model_spec_cli_args(
         # Name a spec by its position and never by its content. The model args
         # of a spec can hold an api key, and its extra_headers can hold a token.
         # An error message reaches a terminal, a CI log, or a bug report.
-        # (model_args_for_log() redacts api keys from model args before a log
-        # records them; extra_headers is recorded verbatim.)
+        # (A log records model args and extra_headers with credentials dropped
+        # or redacted; see model_args_for_log() and generate_config_for_log().)
         label = f"--model-spec #{index}"
 
         try:
