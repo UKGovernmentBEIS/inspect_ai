@@ -25,6 +25,7 @@ from inspect_ai._util.package import (
 )
 from inspect_ai._util.path import cwd_relative_path
 from inspect_ai._util.registry import (
+    redact_model_dicts,
     registry_log_name,
     registry_lookup,
     registry_params,
@@ -59,6 +60,7 @@ from inspect_ai.log._recorders.buffer import SampleBufferDatabase
 from inspect_ai.log._recorders.recorder import SampleRecordKey
 from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.log._recover._api import sample_record_time
+from inspect_ai.log._sentinel_stats import eval_sentinel_stats
 from inspect_ai.model import (
     GenerateConfig,
     Model,
@@ -66,6 +68,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model import model_usage, role_usage
 from inspect_ai.model._model_config import (
+    base_url_for_log,
     model_args_for_log,
     model_roles_to_model_roles_config,
 )
@@ -299,14 +302,17 @@ class TaskLogger:
             task_description=task_description,
             task_attribs=task_attribs,
             task_args=task_args,
-            task_args_passed=task_args_passed,
+            # a retry replays these from a log, which can hold what logs once recorded
+            task_args_passed=redact_model_dicts(task_args_passed),
             solver=solver.solver if solver else None,
             tags=tags,
-            solver_args=solver.args if solver else None,
-            solver_args_passed=solver.args_passed if solver else None,
+            solver_args=redact_model_dicts(solver.args) if solver else None,
+            solver_args_passed=redact_model_dicts(solver.args_passed)
+            if solver
+            else None,
             model=f"{ModelName(model).api}/{model.name}",
             model_generate_config=model.config,
-            model_base_url=model.explicit_base_url,
+            model_base_url=base_url_for_log(model.explicit_base_url),
             model_roles=model_roles_to_model_roles_config(model_roles),
             dataset=EvalDataset(
                 name=dataset.name,
@@ -1310,6 +1316,14 @@ class TaskLogger:
             async with self._flush_lock:
                 if prune_unplanned and status == "success" and self._seeded_pending:
                     await self.recorder.log_prune(self.eval, set(self._seeded_pending))
+
+                # add up the samples' sentinel stats, over the samples the log
+                # holds; a log that holds none has them added up by the run
+                summaries = await self.recorder.sample_summaries(self.eval)
+                if summaries:
+                    stats.sentinel_stats = eval_sentinel_stats(
+                        summary.sentinel_stats for summary in summaries
+                    )
 
                 # finish and get log
                 log = await self.recorder.log_finish(

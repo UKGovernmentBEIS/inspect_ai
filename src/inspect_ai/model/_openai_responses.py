@@ -91,6 +91,7 @@ from openai.types.responses.response_input_item_param import (
     AdditionalTools,
     ComputerCallOutput,
     FunctionCallOutput,
+    ItemReference,
     Message,
     ToolSearchCall,
 )
@@ -414,9 +415,11 @@ async def _openai_input_item_from_chat_message(
             responses_tool_call is not None
             and responses_tool_call["type"] == "tool_search_call"
         ):
-            # client-resolved tool_search: replay the discovered tools (carried as
-            # JSON in the tool message content) as a native tool_search_output item
-            return [_tool_search_output_param_from_tool_message(message)]
+            return [
+                _tool_search_output_param_from_tool_message(
+                    message, responses_tool_call
+                )
+            ]
         elif (
             responses_tool_call is not None
             and responses_tool_call["type"] == "computer_call"
@@ -491,12 +494,20 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
 
 def _tool_search_output_param_from_tool_message(
     message: ChatMessageTool,
+    call: ToolSearchCall,
 ) -> ResponseToolSearchOutputItemParamParam:
+    # Hosted searches can omit call_id. The bridge's fallback item ID is
+    # useful for matching messages internally, but is not a provider call ID.
+    execution = call.get("execution", "client")
+    call_id = call.get("call_id")
+    if execution == "client" and call_id is None:
+        call_id = message.tool_call_id or str(message.function)
+
     return ResponseToolSearchOutputItemParamParam(
         type="tool_search_output",
-        call_id=message.tool_call_id or str(message.function),
+        call_id=call_id,
         tools=tool_search_output_tools(message),
-        execution="client",
+        execution=execution,
         status="completed",
     )
 
@@ -2533,6 +2544,14 @@ def is_additional_tools(
     # tolerate items without a "type" key (e.g. simple user messages) since this
     # is scanned over raw input items, some of which omit "type"
     return param.get("type") == "additional_tools"
+
+
+def is_item_reference(
+    param: ResponseInputItemParam,
+) -> TypeGuard[ItemReference]:
+    # tolerate items without a "type" key (e.g. simple user messages) since this
+    # is scanned over raw input items, some of which omit "type"
+    return param.get("type") == "item_reference"
 
 
 def is_agent_message(param: ResponseInputItemParam) -> bool:

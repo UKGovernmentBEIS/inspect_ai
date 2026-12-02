@@ -69,9 +69,9 @@ These events track the lifecycle of individual samples. Note the distinction bet
 | Method | Data | Called |
 |------------------|------------------|-----------------------------------|
 | `on_sample_init` | `SampleInit` | When a sample is scheduled, before its sandbox environments are created. Once per epoch; not called on retries. |
-| `on_sample_start` | `SampleStart` | When a sample is about to start executing. Once per epoch; not called on retries. |
-| `on_sample_attempt_start` | `SampleAttemptStart` | At the beginning of every attempt, including retries (`data.attempt` is 1-based). |
-| `on_sample_attempt_end` | `SampleAttemptEnd` | At the end of every attempt — `data.error` and `data.will_retry` describe the outcome. |
+| `on_sample_start` | `SampleStart` | When a sample is about to start executing, after its sandbox environments are created. Once per epoch, on the first attempt that starts. |
+| `on_sample_attempt_start` | `SampleAttemptStart` | At the beginning of every attempt that starts, including retries (`data.attempt` is 1-based). |
+| `on_sample_attempt_end` | `SampleAttemptEnd` | At the end of every attempt that started — `data.error` and `data.will_retry` describe the outcome. |
 | `on_sample_event` | `SampleEvent` | Each time a sample event (e.g. a `ModelEvent` or `ToolEvent`) is logged. Fires many times per sample. |
 | `on_sample_scoring` | `SampleScoring` | After the solver completes and before scoring begins. |
 | `on_sample_end` | `SampleEnd` | When a sample completes (or errors with no retries remaining). Once per epoch; `data.sample` is the full `EvalSample` (unless every hook [opts out](#skipping-full-sample-materialization)). |

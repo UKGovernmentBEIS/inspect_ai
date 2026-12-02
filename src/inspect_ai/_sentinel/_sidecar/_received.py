@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -120,6 +120,57 @@ def _unreadable(read: JudgingUsage, entry: dict[str, Any]) -> str | None:
         if value is not None and (not math.isfinite(value) or value < 0):
             return f"the {name} of {read.model} is {value!r}"
     return None
+
+
+class CancelledCall(NamedTuple):
+    """A call Inspect cancelled at the sidecar, and what the sidecar said of it then."""
+
+    request_id: str
+    looked: "Looked"
+
+
+class ResolvedReview(NamedTuple):
+    """The sidecar's record of a resolved question about a call, with the `x-irid` the call was asked about under when it was resolved."""
+
+    record: dict[str, Any]
+    request_id: str | None
+
+
+def keep_resolved_reviews(
+    received: "ReceivedCall", request_id: str, result: dict[str, Any]
+) -> None:
+    """Keep the sidecar's record of each resolved question in a `request_result` answer, for the eval's log.
+
+    Every answer is kept from, whatever it was asked for: a later one may fail, or no longer hold the records. A later record that leaves out what an earlier one held, as one that names the question and how it ended alone, adds to it and takes nothing away. One of another request, or that says the question ended another way, isn't added to it, so no record is one the sidecar never sent.
+
+    Args:
+        received: Inspect's record of the call.
+        request_id: The `x-irid` the sidecar was asked about.
+        result: The sidecar's answer.
+    """
+    listed = result.get("reviews")
+    if result.get("records") != "held" or not isinstance(listed, list):
+        return
+    for record in listed:
+        if isinstance(record, dict) and isinstance(record.get("id"), str):
+            id = record["id"]
+            said = {name: value for name, value in record.items() if value is not None}
+            earlier = received.reviews_resolved.get(id)
+            if (
+                earlier is not None
+                and earlier.request_id == request_id
+                and all(
+                    name not in said
+                    or name not in earlier.record
+                    or said[name] == earlier.record[name]
+                    for name in ("resolution", "decision", "cause")
+                )
+            ):
+                said = {**earlier.record, **said}
+            if "resolution" not in said:
+                # a question still open, as far as its record says
+                continue
+            received.reviews_resolved[id] = ResolvedReview(said, request_id)
 
 
 @dataclass
@@ -286,8 +337,16 @@ class ReceivedCall:
         Each entry is what the question was about, in words for a warning, and
         when the person answered, in seconds since the epoch.
         """
+        self.reviews_resolved: dict[str, ResolvedReview] = {}
+        """The sidecar's latest record of each resolved question about the call, by question id, from every answer of the sidecar's that held it."""
+        self.reviews_checked: set[str] = set()
+        """The ids of the resolved questions for which Inspect has checked whether a person's answer was used."""
+        self.cancelled: "CancelledCall | None" = None
+        """What the sidecar said of the call once Inspect had cancelled it there, or None for a call Inspect didn't cancel."""
+        self.reported = False
+        """Whether what the sidecar said of the call is in the transcript."""
         self.reviews_logged: set[str] = set()
-        """The ids of the resolved questions whose records are in the eval's log."""
+        """The ids of the resolved questions whose records are in the eval's log as info events."""
         self.warned_unknown_answers: set[str] = set()
         """The ids of the answered questions that Inspect has warned about.
 

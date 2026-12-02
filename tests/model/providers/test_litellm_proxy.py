@@ -461,6 +461,16 @@ def test_model_info_fetch_skipped(model_info_stub: ModelInfoStub) -> None:
     assert _stub_provider(model_info_stub, model_info=False)._deployments is None
     placeholder = _stub_provider(model_info_stub, api_key=MODEL_INFO_LOOKUP_API_KEY)
     assert placeholder._deployments is None
+    # headers read back from an eval log, which records them redacted
+    from_log = _stub_provider(
+        model_info_stub, default_headers={"x-gateway-token": "<redacted>"}
+    )
+    assert from_log._deployments is None
+    from_log = _stub_provider(
+        model_info_stub,
+        base_url=model_info_stub.url.replace("//", "//<redacted>@", 1),
+    )
+    assert from_log._deployments is None
     assert model_info_stub.requests == []
 
 
