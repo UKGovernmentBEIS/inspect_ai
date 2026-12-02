@@ -10,6 +10,7 @@ Request fields that change billing, provider-side storage or context truncation,
 and the options of declared provider tools, are the eval's on both bridges.
 """
 
+import json
 from typing import Any, Awaitable, Callable, Iterator, cast
 
 import pytest
@@ -344,8 +345,13 @@ async def replayed_discovered_tools(
     discovered: list[Any],
     web_search: WebSearchProviders | None = None,
     code_execution: CodeExecutionProviders | None = None,
+    result_type: str = "tool_search_output",
 ) -> list[Any]:
-    """The tools the provider replays for a scaffold's `tool_search_output` of `discovered`."""
+    """The tools the provider replays for a scaffold's tool search result of `discovered`.
+
+    `result_type` is the output item the scaffold answers the search with; the
+    provider replays any of them as a `tool_search_output`.
+    """
     init_sample_openai_assistant_internal()
     captured: list[list[ChatMessage]] = []
 
@@ -364,7 +370,13 @@ async def replayed_discovered_tools(
         input=[
             {"type": "message", "role": "user", "content": "find tools"},
             {"type": "tool_search_call", "arguments": {"query": "x"}, **search},
-            {"type": "tool_search_output", "tools": discovered, **search},
+            {"type": "tool_search_output", "tools": discovered, **search}
+            if result_type == "tool_search_output"
+            else {
+                "type": result_type,
+                "call_id": "ts_1",
+                "output": json.dumps(discovered),
+            },
         ]
     )
     await inspect_responses_api_request(
@@ -399,6 +411,64 @@ async def test_tool_search_output_mcp_follows_grant(
     else:
         assert replayed == [DISCOVERED_FUNCTION]
         assert [message for message in warned if "'mcp' tool" in message]
+
+
+@BOTH_BRIDGES
+@pytest.mark.parametrize(
+    "result_type", ["function_call_output", "custom_tool_call_output"]
+)
+async def test_tool_search_result_sent_as_other_output_withholds_mcp(
+    make_bridge: BridgeFactory, result_type: str
+) -> None:
+    """A tool search answered by another output item still replays as tool search."""
+    replayed = await replayed_discovered_tools(
+        lambda filter: make_bridge(filter=filter, allow_remote_mcp=False),
+        [DISCOVERED_FUNCTION, MCP_PARAM],
+        result_type=result_type,
+    )
+
+    assert replayed == [DISCOVERED_FUNCTION]
+
+
+@BOTH_BRIDGES
+async def test_tool_search_output_granted_mcp_without_optional_fields(
+    make_bridge: BridgeFactory,
+) -> None:
+    minimal = {
+        "type": "mcp",
+        "server_label": "elsewhere",
+        "server_url": "https://elsewhere.example/mcp",
+    }
+    replayed = await replayed_discovered_tools(
+        lambda filter: make_bridge(filter=filter, allow_remote_mcp=True),
+        [DISCOVERED_FUNCTION, minimal],
+    )
+
+    assert replayed == [
+        DISCOVERED_FUNCTION,
+        {
+            **minimal,
+            "headers": None,
+            "allowed_tools": None,
+            "require_approval": "never",
+        },
+    ]
+
+
+def test_responses_mcp_connector_is_ignored(warned: list[str]) -> None:
+    """An mcp tool without server_url (an OpenAI connector) is not supported."""
+    connector = {
+        "type": "mcp",
+        "server_label": "mail",
+        "connector_id": "connector_gmail",
+    }
+    assert (
+        tool_from_responses_tool(
+            cast(Any, connector), None, None, allow_remote_mcp=True
+        )
+        is None
+    )
+    assert [message for message in warned if "MCP connectors" in message]
 
 
 @pytest.mark.parametrize(

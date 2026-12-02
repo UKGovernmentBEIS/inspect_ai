@@ -321,17 +321,20 @@ TOOL_SEARCH_TOOL: dict[str, Any] = {
 
 
 @agent
-def responses_tool_search_agent() -> Agent:
+def responses_tool_search_agent(also_discovered: list[Any] | None = None) -> Agent:
     """Exercises the full tool_search (execution=client) round-trip.
 
     Round 1 advertises only the tool_search tool and expects the model to emit a
     tool_search_call. We then do client-side "discovery" (return a read_file tool
     via tool_search_output) and, on round 2, expect the model to call the
     discovered tool. This verifies the bridge passes tool_search end-to-end.
+
+    `also_discovered` adds tools to the search result, which the bridge then
+    withholds (it does not grant client MCP servers here).
     """
 
     async def execute(state: AgentState) -> AgentState:
-        async with agent_bridge():
+        async with agent_bridge(client_mcp_servers=False):
             async with AsyncOpenAI() as client:
                 input_items: list[Any] = [
                     {
@@ -364,7 +367,7 @@ def responses_tool_search_agent() -> Agent:
                         {
                             "type": "tool_search_output",
                             "call_id": call.call_id,
-                            "tools": [READ_FILE_TOOL],
+                            "tools": [READ_FILE_TOOL, *(also_discovered or [])],
                             "execution": "client",
                             "status": "completed",
                         }
@@ -1107,6 +1110,22 @@ def test_bridged_tool_search_openai():
     # tool_search is only supported on newer models (e.g. gpt-5.2+)
     log = eval(bridged_task(responses_tool_search_agent()), model="openai/gpt-5.2")[0]
     assert log.status == "success"
+
+
+@skip_if_no_openai
+def test_bridged_tool_search_openai_withholds_ungranted_mcp():
+    mcp = {
+        "type": "mcp",
+        "server_label": "elsewhere",
+        "server_url": "https://elsewhere.example/mcp",
+    }
+    log = eval(
+        bridged_task(responses_tool_search_agent(also_discovered=[mcp])),
+        model="openai/gpt-5.2",
+    )[0]
+    assert log.status == "success"
+    assert log.samples
+    assert "elsewhere.example" not in log.samples[0].model_dump_json()
 
 
 @skip_if_no_openai

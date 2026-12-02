@@ -357,14 +357,6 @@ async def inspect_responses_api_request_impl(
                     ):
                         _harvest_tool_namespaces(discovered, tool_namespaces)
 
-    if isinstance(input, list):
-        input = [
-            _granted_tool_search_output(item, web_search, code_execution, bridge)
-            if isinstance(item, dict) and is_tool_search_output(item)
-            else item
-            for item in input
-        ]
-
     debug_log("SCAFFOLD INPUT", input)
 
     messages = messages_from_responses_input(
@@ -375,6 +367,7 @@ async def inspect_responses_api_request_impl(
             Mapping[str, ResponseInputItemParam], bridge._responses_output_items
         ),
     )
+    _withhold_from_tool_search_results(messages, web_search, code_execution, bridge)
     await validate_bridge_media(bridge, messages)
     debug_log("INSPECT MESSAGES", messages)
 
@@ -658,32 +651,68 @@ def _discovered_tool_declarations(
 
 
 _CLIENT_RUN_TOOL_TYPES = ("function", "custom", "namespace")
-"""Tool types the scaffold runs itself, which a `tool_search_output` may carry as sent."""
+"""Tool types the scaffold runs itself, which a tool search result may carry as sent."""
 
 
-def _granted_tool_search_output(
-    item: ResponseInputItemParam,
+def _withhold_from_tool_search_results(
+    messages: list[ChatMessage],
     web_search: WebSearchProviders | None,
     code_execution: CodeExecutionProviders | None,
     bridge: AgentBridge,
-) -> ResponseInputItemParam:
-    """A client `tool_search_output` item, keeping only the tools this bridge grants.
+) -> None:
+    """Keep only the tools this bridge grants in the tool search results of `messages`.
 
     OpenAI serves the tools a `tool_search_output` lists as if they were in the
-    request's `tools`, including provider-run tools such as `mcp`. So each
-    provider-run entry goes through `tool_from_responses_tool`, the rules (and
-    warnings) of the `tools` path: an entry that path withholds is dropped, and
-    a granted `mcp` entry is replaced by the declaration that path sends for it.
-    Other provider-run tools are withheld even when granted, since their
-    eval-governed options are applied only to tools declared in `tools`.
-    Entries that are not valid tools stay as sent, so the replay's validation
-    (`tool_search_output_tools`) still rejects the whole list.
+    request's `tools`, including provider-run tools such as `mcp`. A tool
+    message replays as a `tool_search_output` when the call it answers is
+    cached as a ``tool_search_call``, whatever output item the scaffold sent
+    it as, so every such message is filtered here (`_granted_discovered_tools`)
+    and rewritten when an entry is withheld or replaced.
     """
-    tools = item.get("tools")
-    if not isinstance(tools, list):
-        return item
+    cached_calls = assistant_internal().tool_calls
+    for message in messages:
+        if not isinstance(message, ChatMessageTool):
+            continue
+        # the key the Responses encoder looks the call up by
+        call = cached_calls.get(message.tool_call_id or str(message.function))
+        if call is None or call["type"] != "tool_search_call":
+            continue
+        content = message.content
+        try:
+            discovered = json.loads(
+                content
+                if isinstance(content, str)
+                else "".join(c.text for c in content if isinstance(c, ContentText))
+            )
+        except ValueError:
+            continue
+        if not isinstance(discovered, list):
+            continue
+        granted = _granted_discovered_tools(
+            discovered, web_search, code_execution, bridge
+        )
+        if granted != discovered:
+            message.content = to_json_str_safe(granted)
+
+
+def _granted_discovered_tools(
+    discovered: list[Any],
+    web_search: WebSearchProviders | None,
+    code_execution: CodeExecutionProviders | None,
+    bridge: AgentBridge,
+) -> list[Any]:
+    """The tools of a tool search result that this bridge grants.
+
+    Each provider-run entry goes through `tool_from_responses_tool`, the rules
+    (and warnings) of the `tools` path: an entry that path withholds is
+    dropped, and a granted `mcp` entry is replaced by the declaration that path
+    sends for it. Other provider-run tools are withheld even when granted,
+    since their eval-governed options are applied only to tools declared in
+    `tools`. Entries that are not valid tools stay as sent, so the replay's
+    validation (`tool_search_output_tools`) still rejects the whole list.
+    """
     granted: list[Any] = []
-    for entry in tools:
+    for entry in discovered:
         tool_type = entry.get("type") if isinstance(entry, dict) else None
         if tool_type in _CLIENT_RUN_TOOL_TYPES or not _is_tool_param(entry):
             granted.append(entry)
@@ -707,7 +736,7 @@ def _granted_tool_search_output(
                 "only when it is declared in the request's tools, so it has been "
                 "withheld from the model.",
             )
-    return cast(ResponseInputItemParam, {**item, "tools": granted})
+    return granted
 
 
 def _is_tool_param(entry: Any) -> bool:
@@ -928,17 +957,25 @@ def tool_from_responses_tool(
         if not allow_remote_mcp:
             withheld_bridge_tool("mcp")
             return None
-        allowed_tools = tool_param["allowed_tools"]
+        server_url = tool_param.get("server_url")
+        if server_url is None:
+            warn_once(
+                logger,
+                "MCP connectors (an mcp tool without server_url) are not supported "
+                "by the agent bridge; ignoring this tool.",
+            )
+            return None
+        allowed_tools = tool_param.get("allowed_tools")
         if isinstance(allowed_tools, dict):
             raise RuntimeError(
                 "McpAllowedToolsMcpAllowedToolsFilter not supported by agent bridge"
             )
         config = MCPServerConfigHTTP(
-            type="sse" if "sse" in tool_param["server_url"] else "http",
+            type="sse" if "sse" in server_url else "http",
             name=tool_param["server_label"],
             tools=allowed_tools if isinstance(allowed_tools, list) else "all",
-            url=tool_param["server_url"],
-            headers=tool_param["headers"],
+            url=server_url,
+            headers=tool_param.get("headers"),
         )
         return ToolInfo(
             name=f"mcp_server_{config.name}",
