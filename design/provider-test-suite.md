@@ -232,7 +232,7 @@ never reads provider internals.
 |---|---|---|---|---|
 | 1 | Rate limit | both | `rate_limit` fixture, then `ok` | `generate` returns the `ok` output; the retry is reported as `rate_limit` |
 | 2 | Transient status | both | `transient` fixture (5xx or overloaded), then `ok` | returns the `ok` output; retry reported as `transient` |
-| 3 | Mid-stream error | streamed | `mid_stream_error.transient` (200, some events, then an error event or frame), then `ok`; likewise any `mid_stream_error.rate_limit` fixture the wire has | returns the `ok` output with none of the first attempt's partial content; retry reported with the same kind as scenarios 1 and 2 |
+| 3 | Mid-stream error | streamed | `mid_stream_error` (200, some events, then a transient error event or frame), then `ok` | returns the `ok` output with none of the first attempt's partial content; retry reported as `transient` |
 | 4 | Connection dropped | both | the connection closed (part-way through the `ok` body when the error must reach Inspect; before any response headers in the SDK-retry run), then `ok` | returns the `ok` output; retry reported as `transient` |
 | 5 | Empty stream | streamed | 200 with stream headers and no events, then `ok` | returns the `ok` output; retried |
 | 6 | Bad request | non-streamed | `bad_request` fixture | `generate` raises; exactly one request reached the player (no retry at any layer) |
@@ -308,9 +308,8 @@ own tests.
 ### The matrix is complete by construction
 
 A cell is a (provider, scenario, streaming mode). A scenario can run
-several fixtures in one cell (row 3 on Bedrock runs a transient and a
-rate-limit frame, and a case gains fixtures as new error shapes are
-added), and
+several fixtures in one cell (a case gains fixtures as new error shapes
+are added), and
 rows 1, 2 and 4 run two delivery variants (the error reaching Inspect, and
 the SDK retrying it). Each fixture and variant runs as its own test.
 Completeness is checked per cell; outcomes are recorded per test. Every
@@ -341,20 +340,15 @@ A cell with no fixture yet is in one of two states:
   which the case applies.
 
 A fixture is eligible for a cell when it is on the cell's wire and its
-mode is the cell's streaming mode or `both`. Each test has one fixture
-under test, of a case its row names as under test: rows 4 and 5 test
-`ok`, row 10 tests `max_tokens`, and row 3 tests both
-`mid_stream_error.transient` and `mid_stream_error.rate_limit`. A
-scenario runs once per eligible fixture of each case under test. Every
-other case it serves (the `ok` after an error, row 10's `ok` response)
-uses that case's unlabelled fixture for the cell's mode (see "Fixture
-format"), so each test is named by its fixture under test and its
-variant. A cell has a runnable test when a required case under test
-has an eligible fixture and each other case it serves has an unlabelled
-eligible one. Every case under test is required except
-`mid_stream_error.rate_limit`, which runs where a wire has one (see
-"Fixture format"); row 3's cell is missing without a transient fixture
-whatever rate-limit fixtures it has. One check fails the suite when an applicable cell has no
+mode is the cell's streaming mode or `both`. A wire has one `ok` fixture
+per streaming mode, and every row that serves an `ok` uses it: after an
+error, beside `max_tokens` in row 10, and as the response rows 4 and 5
+cut or replace, so those two rows run once per mode and variant. Each
+other row runs once per eligible fixture of the case it names (row 10
+of `max_tokens`), so each test is named by that fixture and its variant.
+A cell has a runnable test when the case its row names has an eligible
+fixture and, where the row serves an `ok`, the cell's mode has one. One
+check fails the suite when an applicable cell has no
 runnable test and no entry, when a cell has a "missing" entry although
 it has a runnable test (so a non-streamed fixture does not conflict with
 a streamed cell's "missing" entry, and a streamed `max_tokens` without a
@@ -375,7 +369,7 @@ lands.
 ### Fixture format
 
 A fixture is a JSON file at
-`tests/model/provider_suite/fixtures/<wire>/<case>[.<label>][.<mode>].json`, parsed by a
+`tests/model/provider_suite/fixtures/<wire>/<name>.json`, parsed by a
 strict schema: an unknown field, an unknown wire, an unknown case or a
 response that its wire's codec cannot encode fails test collection, not a
 test.
@@ -383,7 +377,7 @@ test.
 ```json
 {
   "wire": "anthropic-messages",
-  "case": "mid_stream_error.transient",
+  "case": "mid_stream_error",
   "mode": "streamed",
   "source": {
     "kind": "incident",
@@ -412,8 +406,8 @@ test.
   `openai-responses`, `anthropic-messages`, `google-genai`,
   `bedrock-converse` and `xai-grpc`.
 - `case` is one of the cases the scenarios use: `ok`, `rate_limit`,
-  `transient`, `mid_stream_error.transient`, `mid_stream_error.rate_limit`,
-  `bad_request`, `content_filter`, `model_length` and `max_tokens`.
+  `transient`, `mid_stream_error`, `bad_request`, `content_filter`,
+  `model_length` and `max_tokens`.
 - `mode` is `streamed`, `non_streamed` or `both`: the streaming modes
   whose cells the fixture fills. A case whose shape differs by mode has a
   fixture for each mode (OpenAI's biorisk block is a 400 when
@@ -426,22 +420,16 @@ test.
   the evidence does not show a mode, none is guessed and the cell stays
   missing. Collection refuses a stream payload (`events`, or for
   `xai-grpc` a streamed message list) with any mode but `streamed`.
-- The loader takes case and mode only from these fields; the file name
-  is validated against them. It is `<case>[.<label>].<mode>.json` for a
-  `streamed` or `non_streamed` fixture and `<case>[.<label>].json` for a
-  `both` fixture, and the schema refuses any other name: one that does
-  not begin with its `case`, a single-mode fixture without its mode
-  suffix, or a `both` fixture with one. The label is a free name for a
-  further fixture of a case (`content_filter.biorisk.non_streamed.json`).
-  A fixture without a label is the case's unlabelled fixture for its
-  modes (`rate_limit.json`, `ok.streamed.json`); the schema refuses a
-  second unlabelled fixture of a case eligible for the same mode (an
-  `ok.json` beside `ok.streamed.json`). Every
-  wire needs `mid_stream_error.transient` for row 3. A
-  `mid_stream_error.rate_limit` fixture is added only where an incident or
-  the provider's documentation shows one (Bedrock's `throttlingException`
-  frame today), under the append-only rule below, so the suite never asks
-  for an invented fixture.
+- The loader reads only the `case` and `mode` fields; the file name is
+  a convention the suite's README states (case, then a free label, then
+  the mode, as in `content_filter.biorisk.non_streamed.json`), not
+  something the schema checks. Collection refuses a second `ok` fixture
+  eligible for the same wire and mode. Every wire needs a
+  `mid_stream_error` fixture for row 3. If an adapter later needs a
+  second normal-response shape (Perplexity's citations, say), the README
+  says how to add it: an extra `ok` fixture, marked as extra so it is not
+  a second main `ok`, that runs only in rows 4, 5 and 10, while the
+  error rows keep using the wire's main `ok`.
 - `source.kind` is `recorded` (captured from the live API, with the date,
   model and SDK version that captured it), `incident` (reconstructed from a
   real failure, with its evidence: request id, log, date) or `documented`
@@ -595,14 +583,14 @@ is given.
 
 Each wire format needs about 11 fixture files: `ok`, `content_filter` and
 `max_tokens` with mode `streamed` and with mode `non_streamed`, and one file each for
-`rate_limit`, `transient`, `mid_stream_error.transient`, `bad_request` and
-`model_length`. Six wire formats make about 66 files, plus Bedrock's
-mid-stream rate-limit frame (fewer where a cell does not apply; the
-OpenAI-compatible adapter reuses the `openai-chat` files). Each adapter
+`rate_limit`, `transient`, `mid_stream_error`, `bad_request` and
+`model_length`. Six wire formats make about 66 files (fewer where a cell
+does not apply; the OpenAI-compatible adapter reuses the `openai-chat`
+files). Each adapter
 has 16 cells (six rows in both streaming modes, two streamed-only, two
 non-streamed), so the seven first-wave adapters have 112 cells. Rows 1, 2
 and 4 run two variants in each of their six cells, so an adapter runs 22
-tests and the first wave about 155.
+tests and the first wave about 154.
 
 ### Fixture capture and refresh
 
@@ -652,8 +640,7 @@ servers and proxies keep sending old shapes, so a new error shape is added
 as another fixture for the same case (for example
 `content_filter.biorisk.non_streamed.json` and
 `content_filter.biorisk.streamed.json`) rather than replacing the old one. A case
-with several fixtures runs its scenario once per fixture when it is the
-case under test.
+with several fixtures runs its scenario once per fixture.
 
 ### From a live failure to a check for every provider
 
@@ -820,6 +807,11 @@ None.
   central code in `Model`, the one provider bug of that kind (Grok's
   bare cancellation) has its own test, and the row would need real waits
   or a fake clock in every provider's run.
+- A mid-stream rate-limit case for row 3, to come back when a second wire
+  shows one. Today only Bedrock's `throttlingException` frame is known,
+  and `test_bedrock_stream_exception_frame_retries` in
+  `tests/model/providers/test_bedrock_streaming.py` already classifies
+  it from real wire bytes.
 - The issue's credential-refresh row (a refresh while another request is
   in flight). Among the first wave only the OpenAI, OpenAI-compatible and
   Anthropic providers share a client and can fail it, and
