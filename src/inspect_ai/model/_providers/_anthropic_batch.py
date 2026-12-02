@@ -1,5 +1,5 @@
 from typing import Any, TypeAlias, cast
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import httpx2
 from anthropic import (
@@ -126,9 +126,10 @@ async def _results_through_base_url(
     """Stream a batch's results through the client's `base_url`.
 
     The SDK requests the batch's `results_url` as it is. When `base_url` is a
-    proxy, `results_url` is still on Anthropic's host, so the request bypasses
-    the proxy and is sent with the proxy's credential. A `results_url` on
-    another host than `base_url` is requested by its path from `base_url`.
+    proxy that holds the Anthropic credential, `results_url` is still on
+    Anthropic's host, so the request bypasses the proxy and Anthropic rejects
+    the client's credential. A `results_url` on another host or port than
+    `base_url` is requested by its path from `base_url`.
     """
     batch = await client.messages.batches.retrieve(batch_id)
     if not batch.results_url:
@@ -136,7 +137,7 @@ async def _results_through_base_url(
             f"Batch {batch_id} has no results_url (status {batch.processing_status})"
         )
     url = urlsplit(batch.results_url)
-    if url.hostname == client.base_url.host:
+    if _host_and_port(url) == _host_and_port(urlsplit(str(client.base_url))):
         results_url = batch.results_url
     else:
         results_url = f"{url.path}?{url.query}" if url.query else url.path
@@ -146,6 +147,10 @@ async def _results_through_base_url(
         options={"headers": {"Accept": "application/binary"}},
         stream=True,
     )
+
+
+def _host_and_port(url: SplitResult) -> tuple[str | None, int | None]:
+    return url.hostname, url.port or {"https": 443, "http": 80}.get(url.scheme)
 
 
 def _get_individual_result(
