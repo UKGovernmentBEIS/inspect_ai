@@ -239,7 +239,7 @@ never reads provider internals.
 | 7 | Safety block | both | `content_filter` fixture | returns an output with `stop_reason="content_filter"`; no exception, no retry |
 | 8 | Prompt too long | non-streamed | `model_length` fixture | returns an output with `stop_reason="model_length"`; no exception, no retry |
 | 9 | Cut off at max tokens | both | `max_tokens` fixture | returns an output with `stop_reason="max_tokens"`, the partial text and the fixture's usage |
-| 10 | Concurrent requests stay separate | both | two requests held until both have arrived, one answered `ok` and the other `max_tokens` | each output carries only its own content, stop reason and usage |
+| 10 | Concurrent requests stay separate | both | two requests held until both have arrived, one answered `ok` and the other `max_tokens` | the two outputs are one complete `ok` output and one complete `max_tokens` output, in either order, each consistent in content, stop reason and usage |
 
 Rows 1, 3, 7, 8, 9 and 10 are six of the issue's eight. Its replay row is
 left out (see "Goals and non-goals"), and so is its credential-refresh
@@ -251,8 +251,13 @@ already checks with their real SDKs (see "Not this design"). Rows 2, 4,
 provider data beyond the `ok`, `transient` and `bad_request` fixtures, and
 cover failures that recurred in the analysis (retries on dropped
 connections, an empty stream, and permanent errors that must not loop).
-Row 10 checks outputs only, like the rest of the suite: a request that
-picked up another request's state shows in the output it returns.
+Row 10 checks outputs only, like the rest of the suite. The player does
+not tell the two requests apart, so it does not decide which caller gets
+which fixture, and the row asserts the pair rather than who received
+what. It catches state shared while handling responses (content, stop
+reason or usage from one response appearing in the other's output); a
+request setting leaked from one call into the other does not change the
+player's answer and is not caught here.
 
 Row 1 does not check the reported wait (`retry_after`), because nothing
 in Inspect consumes it today. Once `retry_after` feeds request backoff
@@ -330,12 +335,15 @@ A cell with no fixture yet is in one of two states:
   is never counted as passing;
 - **does not apply**: the provider cannot produce the case (for example a
   provider with no streaming API, or no server-side safety block), with a
-  one-line reason. The entry covers the whole cell.
+  one-line reason. The entry covers the whole cell, and stays valid when
+  another adapter on the same wire has that fixture: fixtures are shared
+  per wire, and a wire's fixture fills only the cells of adapters for
+  which the case applies.
 
-One check fails the suite when a cell has no fixture and no entry, when a
-cell has both a fixture and a "missing" or "does not apply" entry, or
-when an entry names a provider, scenario, fixture or variant that does
-not exist. A gap entry names the fixture and variant it applies to.
+One check fails the suite when an applicable cell has no fixture on its
+wire and no entry, when a cell has a "missing" entry although its wire
+has the fixture, or when an entry names a provider, scenario, fixture or
+variant that does not exist. A gap entry names the fixture and variant it applies to.
 Adding a scenario row therefore
 turns every provider's cell red until each has a fixture or an entry, and
 adding a provider shows its whole row at once. A fix that adds a row
@@ -465,12 +473,12 @@ guarantees:
 - It counts the requests it receives, for row 6's assertion. A request
   to an endpoint other than its wire's generate endpoints, or one it has
   no response for, fails the test with the request's path, rather than
-  hanging or being answered by a default. No first-wave provider calls
-  another endpoint on the suite's prompts, so there are no standing
-  answers for auxiliary endpoints.
-- It runs on its own thread with its own event loop, so a held response
-  never blocks the test's loop and the same player serves asyncio
-  SDKs and aiobotocore alike.
+  hanging or being answered by a default; the test fails even when the
+  provider swallows the error response it gets. With the adapters' call
+  setup (see "Provider adapters"), no first-wave provider calls another
+  endpoint on the suite's prompts, so there are no standing answers for
+  auxiliary endpoints.
+- Serving or holding a response never blocks the test's event loop.
 - No scenario waits for real backoff intervals or server-suggested waits.
   Sleeps are skipped, by a mechanism the implementation chooses, so a
   test does not wait. One exception is allowed: a retry timer
@@ -497,12 +505,22 @@ ordinary path.
 An adapter's call setup guarantees that every request the provider sends
 is the scenario's own: no capability probe or other auxiliary call may
 consume a scenario's fixture or enter row 10's barrier. Among the first
-wave this concerns the OpenAI Responses adapter: with a reasoning model
+wave this concerns two adapters. The OpenAI Responses adapter: with a
+reasoning model
 and `GenerateConfig.reasoning_summary` unset, `OpenAIAPI.generate` first
 probes `/responses` for reasoning-summary support, under a lock shared by
 concurrent calls. The adapter therefore passes
 `GenerateConfig(reasoning_summary="none")`, public configuration that
-skips the probe. The call setup also keeps each request sendable: the
+skips the probe. The Anthropic adapter: when a response carries a
+non-empty thinking block and its usage has no `output_tokens_details`,
+the provider counts the thinking text with a `/v1/messages/count_tokens`
+request (`model_output_from_message` in
+`src/inspect_ai/model/_providers/anthropic.py`). The adapter does not
+enable extended thinking, so its captured responses carry no thinking
+block. A fixture that does carry one keeps its usage exactly as the API
+sent it; if that usage lacks the details, the count request reaches the
+player and fails the test like any other unexpected request. The call
+setup also keeps each request sendable: the
 Anthropic adapter sets a small explicit `GenerateConfig.max_tokens`,
 consistent with its fixtures, because with the budget unset a current
 Claude model's default output limit trips the Anthropic SDK's
@@ -637,8 +655,8 @@ clients, HTTP hooks) is where some of the analysis's bugs were, and a
 path or an aiohttp mock, and Bedrock a botocore `Stubber` that skips event-
 stream decoding, so the suite would maintain three injection mechanisms
 instead of one server that every SDK already knows how to talk to. The cost
-of the loopback server is a thread per test and a fault vocabulary limited
-to what a real server can do; the second is intended.
+of the loopback server is a fault vocabulary limited to what a real
+server can do, which is intended.
 
 **A recording mode in the player.** The player could act as a reverse
 proxy to the live API and write fixtures as it forwards. It lost to a
