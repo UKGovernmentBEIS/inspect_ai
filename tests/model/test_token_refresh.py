@@ -32,6 +32,8 @@ from inspect_ai.model import (
     ModelAPI,
     ModelOutput,
     ModelUsage,
+    StreamEvent,
+    StreamTextEvent,
     get_model,
 )
 from inspect_ai.model._model_info import _get_model_info_direct
@@ -45,6 +47,7 @@ from inspect_ai.model._providers.providers import validate_openai_client
 from inspect_ai.model._providers.vllm import VLLMAPI
 from inspect_ai.model._providers.vllm_completions import VLLMCompletionsAPI
 from inspect_ai.model._registry import modelapi
+from inspect_ai.model._stream import report_model_stream_delta
 from inspect_ai.tool import ToolChoice, ToolInfo
 
 
@@ -265,6 +268,83 @@ async def test_rebuild_preserves_inflight_retry(
         assert first.api.call_count == 4
     finally:
         del _registry["modelapi:shared_refresh_test"]
+
+
+@pytest.mark.parametrize("queued_refresh", [False, True])
+async def test_nested_token_count_does_not_wait_for_its_own_request(
+    queued_refresh: bool,
+) -> None:
+    streaming = anyio.Event()
+    finished_streaming = anyio.Event()
+    refreshing = anyio.Event()
+    errors: list[str] = []
+
+    class StreamAPI(Mock401API):
+        async def generate(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            await report_model_stream_delta(StreamTextEvent(text="ok"))
+            return ModelOutput.from_content(self.model_name, "ok")
+
+        async def count_tokens(
+            self, input: str | list[ChatMessage], config: GenerateConfig | None = None
+        ) -> int:
+            if input != "valid" and self.initialize_count == 0:
+                raise Mock401Exception("expired")
+            return 1
+
+        async def refresh_credentials(self) -> None:
+            refreshing.set()
+            await super().refresh_credentials()
+
+    @modelapi(name="nested_refresh_test")
+    def nested_refresh_test() -> type[ModelAPI]:
+        return StreamAPI
+
+    try:
+        model = get_model(
+            "nested_refresh_test/test",
+            api_key="old",
+            config=GenerateConfig(max_retries=1),
+            memoize=False,
+        )
+
+        async def count_after_stream() -> None:
+            # This task inherits the callback's context, but outlives its request.
+            await finished_streaming.wait()
+            assert await model.count_tokens("after streaming") == 1
+
+        async def count_in_callback(event: StreamEvent) -> None:
+            if isinstance(event, StreamTextEvent):
+                streaming.set()
+                if queued_refresh:
+                    await refreshing.wait()
+                tasks.start_soon(count_after_stream)
+                assert await model.count_tokens("valid") == 1
+                try:
+                    await model.count_tokens("nested")
+                except RuntimeError as ex:
+                    errors.append(str(ex))
+
+        async def independent_count() -> None:
+            await streaming.wait()
+            assert await model.count_tokens("independent") == 1
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tasks:
+                if queued_refresh:
+                    tasks.start_soon(independent_count)
+                output = await model.generate("hi", on_stream=count_in_callback)
+                finished_streaming.set()
+            assert output.completion == "ok"
+            assert len(errors) == 1
+            assert "active request on the same model client" in errors[0]
+    finally:
+        del _registry["modelapi:nested_refresh_test"]
 
 
 async def test_cancelled_client_rebuild_finishes_reinitializing(

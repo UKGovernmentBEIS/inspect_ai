@@ -345,11 +345,18 @@ class RetryDecision:
         return cls(retry=True, kind="rate_limit", retry_after=retry_after)
 
 
+# Child tasks inherit their caller's request markers. A marker denotes
+# ownership only while it is still active on the same client.
+_client_request_context: ContextVar[tuple[object, ...]] = ContextVar(
+    "model_client_requests", default=()
+)
+
+
 class _ModelClientRequests:
     """Keep a provider's default close/reinitialize out of active requests."""
 
     def __init__(self) -> None:
-        self._active = 0
+        self._active: set[object] = set()
         self._rebuilds = 0
         self._available: anyio.Event | None = None
         self._drained: anyio.Event | None = None
@@ -360,22 +367,36 @@ class _ModelClientRequests:
 
     async def wait_available(self) -> None:
         while self._available is not None:
+            # A nested request can use the client its parent is already holding.
+            if self._in_active_request():
+                return
             with sample_wait():
                 await self._available.wait()
 
+    def _in_active_request(self) -> bool:
+        return not self._active.isdisjoint(_client_request_context.get())
+
     @contextlib.contextmanager
     def request(self) -> Iterator[None]:
-        self._active += 1
+        marker = object()
+        token = _client_request_context.set((*_client_request_context.get(), marker))
+        self._active.add(marker)
         try:
             yield
         finally:
-            self._active -= 1
-            if self._active == 0 and self._drained is not None:
+            self._active.remove(marker)
+            _client_request_context.reset(token)
+            if not self._active and self._drained is not None:
                 self._drained.set()
 
     @contextlib.asynccontextmanager
     async def rebuild(self) -> AsyncIterator[None]:
-        # Stop admitting requests until all queued rebuilds have finished.
+        if self._in_active_request():
+            raise RuntimeError(
+                "Cannot refresh credentials inside an active request on the same model client. "
+                "Retry the nested call after the outer request finishes."
+            )
+        # Stop admitting independent requests until queued rebuilds finish.
         if self._rebuilds == 0:
             self._available = anyio.Event()
             self._drained = anyio.Event() if self._active else None
