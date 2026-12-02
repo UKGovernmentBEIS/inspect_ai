@@ -475,6 +475,32 @@ def test_upload_runs_no_overwrite_check_before_any_upload(
     assert len(fake.puts) == 4
 
 
+def test_upload_runs_no_overwrite_check_when_nothing_to_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: dict(d))
+    checks: list[None] = []
+    monkeypatch.setattr(mod, "_check_no_overwrite", lambda: checks.append(None))
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--check-no-overwrite"])
+    mod.main()
+    assert len(checks) == 1
+    assert fake.puts == []
+
+
+def test_upload_rejects_no_overwrite_check_with_dry_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: {})
+    monkeypatch.setattr(mod, "_check_no_overwrite", lambda: pytest.fail("probed"))
+    monkeypatch.setattr(
+        sys, "argv", ["upload_to_s3.py", "36", "--dry-run", "--check-no-overwrite"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        mod.main()
+    assert exc.value.code == 2
+    assert fake.sums_written is None
+
+
 def test_upload_without_flag_skips_no_overwrite_check(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -489,3 +515,10 @@ def test_publish_workflow_checks_no_overwrite_with_the_environment_role() -> Non
     [aws] = [step for step in steps if _uses_aws_credentials(step)]
     assert aws["with"]["role-to-assume"] == "${{ vars.SANDBOX_TOOLS_AWS_ROLE_ARN }}"
     assert steps[-1]["run"].endswith('upload_to_s3.py "$VERSION" --check-no-overwrite')
+
+
+def test_publish_workflow_verifies_attestations_before_assuming_the_role() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    names = [step.get("name") for step in steps]
+    aws = next(i for i, step in enumerate(steps) if _uses_aws_credentials(step))
+    assert names.index("Verify attestations") < aws

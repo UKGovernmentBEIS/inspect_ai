@@ -87,10 +87,13 @@ Step by step:
    signing. The run is titled `Build sandbox tools at {SHA}`.
 4. Download and verify (stage 2): the wizard downloads the four artifacts and
    checks that each one's attestation names this run's first attempt.
-5. Upload (stage 3): the wizard re-checks main, then dispatches
+5. Upload (stage 3): the wizard re-checks main and runs the uploader with
+   `--dry-run`. If all four objects are already published with matching bytes,
+   it skips the dispatch. Otherwise it dispatches
    `sandbox-tools-publish.yml` with the build run id and the version and prints
-   the run URL as the approval link. A required reviewer approves the
-   `sandbox-tools-release` deployment; CI then re-checks the build run and its
+   the run URL as the approval link, with the built commit and the PR head. A
+   required reviewer checks that the built commit is the approved release PR's
+   head and approves the `sandbox-tools-release` deployment; CI then re-checks the build run and its
    attestations and runs `upload_to_s3.py` to upload. The uploader checks the
    version matches the committed file, hashes the four local artifacts, skips
    any already published with matching bytes, refuses any published with

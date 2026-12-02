@@ -156,6 +156,11 @@ def main() -> None:
         "The publish workflow passes this; an admin role fails it.",
     )
     args = parser.parse_args()
+    if args.dry_run and args.check_no_overwrite:
+        parser.error(
+            "--check-no-overwrite puts the probe object, which --dry-run never "
+            "does; pass one or the other."
+        )
 
     # Version guard: the sums file is keyed to the committed pinned version, so
     # uploading digests for any other version would desync the two.

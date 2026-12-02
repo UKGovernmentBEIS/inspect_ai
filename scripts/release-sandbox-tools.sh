@@ -525,10 +525,29 @@ else
   fetch_main
   require_main_merged "$MAIN_SHA"
 
+  # A re-run after a publish already succeeded (e.g. Ctrl-C during the watch)
+  # has nothing to publish. The dry run also stops a mismatch before dispatch.
+  note "Checking whether v$V is already published..."
+  PRECHECK_STATUS=0
+  PRECHECK=$("$PYTHON" src/inspect_ai/tool/_sandbox_tools_utils/upload_to_s3.py "$V" --dry-run) \
+    || PRECHECK_STATUS=$?
+  printf '%s\n' "$PRECHECK"
+  if [[ "$PRECHECK_STATUS" -ne 0 ]]; then
+    warn "Pre-publish checks failed. See above."
+    exit 1
+  fi
+  ALREADY_PUBLISHED=0
+  if grep -q "^Dry run: all four artifacts are already published" <<<"$PRECHECK"; then
+    ALREADY_PUBLISHED=1
+  fi
+
   # Don't dispatch a duplicate: a publish run for this build may still be
   # running (e.g. Ctrl-C while it waited for deployment approval, then re-run).
   PUBLISH_RUN=$(find_publish_run "$RUN_ID" "$V" '| select(.conclusion == "")')
-  if [[ -n "$PUBLISH_RUN" ]]; then
+  if [[ "$ALREADY_PUBLISHED" == 1 ]]; then
+    say "✓ All four v$V artifacts are already published with matching bytes"
+    say "  (an earlier publish run succeeded). Not dispatching the publish workflow."
+  elif [[ -n "$PUBLISH_RUN" ]]; then
     say "✓ A publish run for build $RUN_ID is already running; waiting on run $PUBLISH_RUN."
   else
     pause "Press Enter to start the publish workflow"
@@ -545,19 +564,26 @@ else
       exit 1
     fi
   fi
-  RUN_URL=$(gh run view "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --json url --jq .url)
-  say "Publish run: $RUN_URL"
-  warn "A required reviewer (jjallaire, dragonstyle, or epatey) must approve the"
-  warn "sandbox-tools-release deployment at that URL before the upload runs."
-  if ! gh run watch "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --exit-status; then
-    warn "Publish run failed, see $RUN_URL. If it hit the immutability guard (v$V"
-    warn "already published with different bytes), never force over it. If a build"
-    warn "input changed, bump the version and publish fresh. If the bytes are from"
-    warn "another valid CI build of these inputs, keep them and finish from that run,"
-    warn "no bump. Recovery: src/inspect_sandbox_tools/design/sandbox-tools-release-flow.md."
-    exit 1
+  if [[ "$ALREADY_PUBLISHED" == 0 ]]; then
+    RUN_URL=$(gh run view "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --json url --jq .url)
+    say "Publish run:  $RUN_URL"
+    say "Build run:    $RUN_ID, built commit $BUILT_COMMIT"
+    say "Release PR:   #$PR_NUMBER, head $HEAD_SHA"
+    warn "A required reviewer (jjallaire, dragonstyle, or epatey) must approve the"
+    warn "sandbox-tools-release deployment at that URL before the upload runs."
+    warn "Before approving, they check that the build run's built commit is the"
+    warn "approved release PR's head (or, for a reused build, an earlier commit with"
+    warn "the same build inputs)."
+    if ! gh run watch "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --exit-status; then
+      warn "Publish run failed, see $RUN_URL. If it hit the immutability guard (v$V"
+      warn "already published with different bytes), never force over it. If a build"
+      warn "input changed, bump the version and publish fresh. If the bytes are from"
+      warn "another valid CI build of these inputs, keep them and finish from that run,"
+      warn "no bump. Recovery: src/inspect_sandbox_tools/design/sandbox-tools-release-flow.md."
+      exit 1
+    fi
+    say "✓ Publish run succeeded; all four artifacts are on S3."
   fi
-  say "✓ Publish run succeeded; all four artifacts are on S3."
 
   # The real upload ran in CI, so write the committable SHA256SUMS here from the
   # stage-2 artifacts. --dry-run hashes them, confirms the now-published objects

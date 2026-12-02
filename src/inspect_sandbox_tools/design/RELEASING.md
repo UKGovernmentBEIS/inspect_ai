@@ -221,6 +221,17 @@ role cannot overwrite an object. The role is assumed in the last step, behind
 the `sandbox-tools-release` environment, so the upload waits for a required
 reviewer's approval. See `design/release-process.md` for the AWS setup.
 
+Before approving, the reviewer checks that the run's built commit is the
+approved release PR's head. The publish run's title names the build run, and
+the build run's title, `Build sandbox tools at {SHA}`, names the built commit.
+The wizard prints the built commit, the PR number and the PR head next to the
+approval URL. When the wizard reuses an earlier build, the built commit is an
+earlier commit with the same build inputs as the PR head.
+
+If all four objects are already published with matching bytes (for example,
+the wizard is re-run after a publish run succeeded), the wizard does not
+dispatch the publish workflow.
+
 `upload_to_s3.py` uploads all four artifacts (amd64/arm64 × glibc/musl) to the
 `inspect-sandbox-tools` bucket (us-east-2) with public-read ACL so runtime S3
 downloads work without credentials, using `aws s3api put-object
