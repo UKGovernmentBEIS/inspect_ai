@@ -756,6 +756,40 @@ async def test_tool_search_output_mcp_allowed_tools_filter(granted: bool) -> Non
         assert await replay == [DISCOVERED_FUNCTION]
 
 
+@BOTH_BRIDGES
+async def test_tool_search_result_is_not_converted_for_a_model_off_responses(
+    make_bridge: BridgeFactory,
+) -> None:
+    """Only the Responses encoder applies its MCP rules to a tool search result.
+
+    A target that is not sent Responses requests (here mockllm) answers as
+    usual, though the granted MCP entry would be refused if replayed there.
+    """
+    init_sample_openai_assistant_internal()
+    mcp = {**MCP_PARAM, "allowed_tools": {"tool_names": ["lookup"]}}
+    search = {"call_id": "ts_1", "execution": "client", "status": "completed"}
+
+    response = await inspect_responses_api_request(
+        responses_request(
+            input=[
+                {"type": "message", "role": "user", "content": "find tools"},
+                {"type": "tool_search_call", "arguments": {"query": "x"}, **search},
+                {
+                    "type": "tool_search_output",
+                    "tools": [DISCOVERED_FUNCTION, mcp],
+                    **search,
+                },
+            ]
+        ),
+        None,
+        None,
+        None,
+        make_bridge(allow_remote_mcp=True),
+    )
+
+    assert response.output_text
+
+
 @pytest.mark.parametrize(
     "tool,granted",
     [

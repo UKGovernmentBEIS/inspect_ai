@@ -20,7 +20,7 @@ def tool_search_tools_policy(
     """Apply `policy` to the tools of every `tool_search` result read in this context.
 
     The agent bridge uses it to keep only the discovered tools it grants. The
-    OpenAI Responses encoder applies it (`tool_search_output_tools`). This
+    OpenAI Responses encoder applies it to each result it replays to the model. This
     module does not import the OpenAI SDK, so callers that never reach that
     encoder can set the policy without it.
 

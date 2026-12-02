@@ -581,13 +581,18 @@ def _declarations_in_input(
     replays to the model (`tool_search_output_tools`): validated as a whole, so
     a result with any invalid entry (a filter's or the scaffold's rewrite)
     declares nothing, just as the model is then told nothing; no entry is
-    salvaged for grants alone.
+    salvaged for grants alone. Of those, only the client-run entries can declare
+    a tool, and they are the ones `granted_discovered_tools` replays as sent;
+    the provider-run entries it converts or withholds are skipped here, since
+    the target may not be sent Responses requests at all.
     """
     declarations: list[ToolInfo] = []
     for message in tool_search_results(messages):
         if message.error is not None:
             continue
         for discovered in tool_search_output_tools(message):
+            if discovered.get("type") not in _CLIENT_RUN_TOOL_TYPES:
+                continue
             declarations.extend(
                 _discovered_tool_declarations(
                     discovered, web_search, code_execution, bridge

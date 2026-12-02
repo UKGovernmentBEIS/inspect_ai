@@ -466,7 +466,7 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
     replayed to the model carries. Anything else that reasons about what the
     model was told by a tool-search result (the agent bridge's grant resolution)
     must go through this same function so it cannot disagree with the wire.
-    A policy set with `tool_search_tools_policy` is then applied to the list.
+    The encoder then applies a policy set with `tool_search_tools_policy`.
     """
     content = message.content
     tools_json = (
@@ -486,7 +486,7 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
         tools: list[Any] = tool_search_tools_adapter.dump_python(validated, mode="json")
     except (ValidationError, ValueError):
         tools = []
-    return apply_tool_search_tools_policy(tools)
+    return tools
 
 
 def _tool_search_output_param_from_tool_message(
@@ -503,7 +503,7 @@ def _tool_search_output_param_from_tool_message(
     return ResponseToolSearchOutputItemParamParam(
         type="tool_search_output",
         call_id=call_id,
-        tools=tool_search_output_tools(message),
+        tools=apply_tool_search_tools_policy(tool_search_output_tools(message)),
         execution=execution,
         status="completed",
     )
