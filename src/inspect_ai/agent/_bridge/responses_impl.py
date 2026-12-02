@@ -61,6 +61,12 @@ from openai.types.responses.response_output_item import (
     McpListTools,
     McpListToolsTool,
 )
+from openai.types.responses.response_output_text import (
+    Logprob as ResponsesLogprob,
+)
+from openai.types.responses.response_output_text import (
+    LogprobTopLogprob as ResponsesTopLogprob,
+)
 from pydantic import TypeAdapter
 from shortuuid import uuid
 
@@ -91,7 +97,7 @@ from inspect_ai.model._internal import (
     parse_content_with_internal_blocks,
 )
 from inspect_ai.model._model import Model, ModelName, tools_for_tool_choice
-from inspect_ai.model._model_output import StopReason
+from inspect_ai.model._model_output import Logprobs, StopReason
 from inspect_ai.model._openai_responses import (
     RESPONSES_NAMESPACE,
     RESPONSES_VERBATIM,
@@ -428,6 +434,7 @@ async def inspect_responses_api_request_impl(
     debug_log("INSPECT OUTPUT", output.message)
 
     # return response
+    output_logprobs = output.choices[0].logprobs if output.choices else None
     response = Response(
         id=output.message.id or uuid(),
         created_at=int(time()),
@@ -435,7 +442,7 @@ async def inspect_responses_api_request_impl(
         model=model_name,
         object="response",
         output=responses_output_items_from_assistant_message(
-            output.message, tool_namespaces
+            output.message, tool_namespaces, logprobs=output_logprobs
         ),
         parallel_tool_calls=parallel_tool_calls,
         tool_choice=responses_tool_choice_param_to_tool_choice(responses_tool_choice),
@@ -1535,11 +1542,38 @@ output_item_adapter = TypeAdapter(list[ResponseOutputItem])
 mcp_tool_adapter = TypeAdapter(list[McpListToolsTool])
 
 
+def _responses_logprobs(logprobs: Logprobs | None) -> list[ResponsesLogprob]:
+    if logprobs is None or not logprobs.content:
+        return []
+    return [
+        ResponsesLogprob(
+            token=lp.token,
+            bytes=list(lp.bytes)
+            if lp.bytes is not None
+            else list(lp.token.encode("utf-8")),
+            logprob=lp.logprob,
+            top_logprobs=[
+                ResponsesTopLogprob(
+                    token=tlp.token,
+                    bytes=list(tlp.bytes)
+                    if tlp.bytes is not None
+                    else list(tlp.token.encode("utf-8")),
+                    logprob=tlp.logprob,
+                )
+                for tlp in (lp.top_logprobs or [])
+            ],
+        )
+        for lp in logprobs.content
+    ]
+
+
 def responses_output_items_from_assistant_message(
     message: ChatMessageAssistant,
     tool_namespaces: dict[str, str] | None = None,
+    logprobs: Logprobs | None = None,
 ) -> list[ResponseOutputItem]:
     output: list[ResponseOutputItem] = []
+    remaining_logprobs = _responses_logprobs(logprobs)
     # normalize message content to list
     message_content = (
         [ContentText(text=message.content)]
@@ -1560,16 +1594,19 @@ def responses_output_items_from_assistant_message(
             # apply internal to content
             content_text = f"{content.text}{internal}"
 
-            output_content = (
-                ResponseOutputRefusal(type="refusal", refusal=content_text)
-                if content.refusal
-                else ResponseOutputText(
+            output_content: ResponseOutputText | ResponseOutputRefusal
+            if content.refusal:
+                output_content = ResponseOutputRefusal(
+                    type="refusal", refusal=content_text
+                )
+            else:
+                output_content = ResponseOutputText(
                     type="output_text",
                     text=content_text,
                     annotations=[],
-                    logprobs=[],
+                    logprobs=remaining_logprobs,
                 )
-            )
+                remaining_logprobs = []
             if pending_text_message is None:
                 pending_text_message = ResponseOutputMessage(
                     type="message",
