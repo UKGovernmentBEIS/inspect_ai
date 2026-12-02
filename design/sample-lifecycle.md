@@ -69,17 +69,10 @@ The code anchors:
   (no interrupt, limit or enclosing cancel issued it) takes the errored
   transition as a `RuntimeError` with the cancellation as its cause (see
   [`foreign-cancellation-sample-error.md`](foreign-cancellation-sample-error.md)).
-  An error while preparing input media, probing a resume checkpoint or
-  entering the sandbox context skips scoring (even under
-  `score_on_error`), `Task.cleanup` and the sample-start and attempt
-  hooks: the sample is logged, or retried, with its error and no scores.
-  An error after sandbox entry but before the start hooks (publishing
-  sandbox connections, starting the realtime sample row) is caught inside
-  the sandbox context, so it is scored under `score_on_error` and runs
-  `Task.cleanup`, though no start hook fired. The exception is a
-  `SandboxTimeoutError`: the sandbox context's handler re-raises it as a
-  `RuntimeError` to the outer handler, so a sandbox operation timeout
-  escaping initialization or the solvers skips scoring and cleanup too.
+  An attempt that fails during setup (input media, the resume-checkpoint
+  probe, sandbox entry) raises outside the sandbox context's handlers;
+  which callbacks that attempt skips is the rule in
+  [Handling Errors](../docs/handling-errors.qmd#scoring-errored-samples).
 - **retrying.** An attempt that errored with retries remaining returns a
   `_SampleRetry` to `task_run_sample`'s loop (after releasing the
   semaphore), which advances the `SampleAttempt` — error appended, sample

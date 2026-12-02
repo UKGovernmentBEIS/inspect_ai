@@ -120,7 +120,7 @@ When enabled:
 
 - When used inside `eval_set()`, errored-but-scored samples are still re-run on task-level retries (the previously-successful samples are reused as usual).
 
-- A sample that fails while its input or sandbox environment is being set up (for example, when its sandbox can't be created) is never scored. It is logged with its error and no scores, and is left out of metrics. The task's `cleanup` function and the `on_sample_start` and attempt hooks are not called for it. An error after the sandbox environment is created can still be scored and run `cleanup`, even if it comes before the solver runs. A sandbox operation timeout that escapes initialization or the solver skips both.
+- An attempt that fails while preparing its input or sandbox skips scoring, `cleanup`, and the start/attempt hooks for that attempt. If the final attempt fails during setup, the sample is logged with its error and no scores and is omitted from metrics. Earlier attempts that started may already have emitted hooks and run cleanup. An error after the sandbox is created can still reach scoring and `cleanup`, except a sandbox operation timeout, which skips both.
 
 ::: {.callout-note appearance="simple"}
 Your scorer must be able to run on a partial `TaskState`. The state passed to scorers reflects whatever was populated before the error was raised — it may not have a model output, may have an incomplete message history, etc. If your scorer would itself raise on a partial state, the sample will end up with an error and no score (the same as if `score_on_error` were off).

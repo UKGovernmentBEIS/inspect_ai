@@ -137,8 +137,8 @@ class Task:
             solver: Solver or list of solvers. Defaults to generate(), a normal call to the model.
             cleanup: Optional cleanup function for task. Called after
                 all solvers and scorers have run for each sample (including if an
-                exception occurs during the run). Not called for a sample that
-                fails while its input or sandbox environment is being set up.
+                exception occurs during the run). Not called for an attempt that
+                fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
             scorer: Scorer used to evaluate model output.
             metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
             model: Default model for task (Optional, defaults to eval model).
@@ -385,8 +385,8 @@ def task_with(
         solver: Solver or list of solvers. Defaults to generate(), a normal call to the model.
         cleanup: Optional cleanup function for task. Called after
             all solvers and scorers have run for each sample (including if an
-            exception occurs during the run). Not called for a sample that
-            fails while its input or sandbox environment is being set up.
+            exception occurs during the run). Not called for an attempt that
+            fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
         scorer: Scorer used to evaluate model output.
         metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
         model: Default model for task (Optional, defaults to eval model).
