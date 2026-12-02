@@ -341,7 +341,7 @@ A cell with no fixture yet is in one of two states:
   which the case applies.
 
 One check fails the suite when an applicable cell has no fixture on its
-wire and no entry, when a cell has a "missing" entry although its wire
+wire for its case and mode and no entry, when a cell has a "missing" entry although its wire
 has the fixture, or when an entry names a provider, scenario, fixture or
 variant that does not exist. A gap entry names the fixture and variant it applies to.
 Adding a scenario row therefore
@@ -356,7 +356,7 @@ lands.
 ### Fixture format
 
 A fixture is a JSON file at
-`tests/model/provider_suite/fixtures/<wire>/<case>.json`, parsed by a
+`tests/model/provider_suite/fixtures/<wire>/<case>[.<label>].json`, parsed by a
 strict schema: an unknown field, an unknown wire, an unknown case or a
 response that its wire's codec cannot encode fails test collection, not a
 test.
@@ -365,6 +365,7 @@ test.
 {
   "wire": "anthropic-messages",
   "case": "mid_stream_error.transient",
+  "mode": "streamed",
   "source": {
     "kind": "incident",
     "date": "2026-09-04",
@@ -393,9 +394,18 @@ test.
   `bedrock-converse` and `xai-grpc`.
 - `case` is one of the cases the scenarios use: `ok`, `rate_limit`,
   `transient`, `mid_stream_error.transient`, `mid_stream_error.rate_limit`,
-  `bad_request`, `content_filter`, `model_length` and `max_tokens`. A case
-  that differs by streaming mode has a `.streamed` and a `.non_streamed`
-  file (`ok.streamed.json`); a case with one file serves both modes. Every
+  `bad_request`, `content_filter`, `model_length` and `max_tokens`.
+- `mode` is `streamed`, `non_streamed` or `both`: the streaming modes
+  whose cells the fixture fills. A case whose shape differs by mode has a
+  fixture for each mode (OpenAI's biorisk block is a 400 when
+  non-streamed and an error event when streamed, so it is two fixtures);
+  a shape the server sends before choosing a mode, such as a 429, is one
+  fixture with `both`.
+- The loader takes case and mode only from these fields, never from the
+  file name. The file name is `<case>[.<label>].json`, where the label is
+  a free name telling apart fixtures of the same case on a wire
+  (`ok.streamed.json`, `content_filter.biorisk.non_streamed.json`); the
+  schema refuses a file whose name does not begin with its `case`. Every
   wire needs `mid_stream_error.transient` for row 3. A
   `mid_stream_error.rate_limit` fixture is added only where an incident or
   the provider's documentation shows one (Bedrock's `throttlingException`
@@ -553,7 +563,7 @@ is given.
 ### Size of the first wave
 
 Each wire format needs about 11 fixture files: `ok`, `content_filter` and
-`max_tokens` in a streamed and a non-streamed form, and one file each for
+`max_tokens` with mode `streamed` and with mode `non_streamed`, and one file each for
 `rate_limit`, `transient`, `mid_stream_error.transient`, `bad_request` and
 `model_length`. Six wire formats make about 66 files, plus Bedrock's
 mid-stream rate-limit frame (fewer where a cell does not apply; the
@@ -605,7 +615,8 @@ reasoning block, a new usage field); the re-capture is a reviewed diff in a
 PR like any other. Incident and documented fixtures are append-only:
 servers and proxies keep sending old shapes, so a new error shape is added
 as another fixture for the same case (for example
-`content_filter.biorisk.json`) rather than replacing the old one. A case
+`content_filter.biorisk.non_streamed.json` and
+`content_filter.biorisk.streamed.json`) rather than replacing the old one. A case
 with several fixtures runs its scenario once per fixture.
 
 ### From a live failure to a check for every provider
