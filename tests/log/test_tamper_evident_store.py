@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 import anyio
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+from click.testing import CliRunner
 from test_helpers.tamper_evident_agents import (
     agent_task,
     run,
@@ -43,6 +44,7 @@ from test_helpers.tamper_evident_moto import (
 )
 
 from inspect_ai import SampleSource, Task, eval, eval_retry, eval_set, score, task
+from inspect_ai._cli.validate import validate_command
 from inspect_ai._control.cancel import cancel_task
 from inspect_ai._control.eval_state import get_eval_states
 from inspect_ai._eval.score import (
@@ -50,6 +52,7 @@ from inspect_ai._eval.score import (
     _get_updated_events,
     _get_updated_scores,
 )
+from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.registry import _registry
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
@@ -95,10 +98,12 @@ from inspect_ai.log._tamper_evident._store import (
     put,
     put_start_and_check,
     sample_key_part,
+    store_from_url,
 )
 from inspect_ai.log._tamper_evident._validate import (
     FindingKind,
     ValidationReport,
+    _display_key,
     _event_version_problems,
     _read_eval,
     _rebuild_rows,
@@ -3666,6 +3671,51 @@ def test_empty_store_url_refused(evalhost_env: MotoStore, tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="No tamper-evident store"):
         run(agent_task(samples=1), tmp_path, tamper_evident_store="")
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("url", ["s3://", "s3:///prefix"])
+def test_s3_store_refuses_empty_bucket(url: str) -> None:
+    with pytest.raises(ValueError, match="no bucket"):
+        store_from_url(url)
+
+
+@pytest.mark.parametrize("prefix", ["evals", "a/b", "a?b#c"])
+def test_validator_shows_written_keys(prefix: str) -> None:
+    """``inspect validate`` shows each key as the S3 key the eval host wrote."""
+    store = S3Store(f"s3://bucket/{prefix}/")
+    assert _display_key(store, "e/start") == store._key("e/start")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["logs"], ["--nonce", "e"]],
+    ids=["validate", "nonce"],
+)
+@pytest.mark.parametrize("url", ["gopher://host/prefix", "s3://"])
+def test_validate_cli_bad_store_url(args: list[str], url: str) -> None:
+    """A bad --store URL is a usage error, not a traceback."""
+    result = CliRunner().invoke(validate_command, [*args, "--store", url])
+    assert result.exit_code == 2, result.output
+    assert "Invalid value for '--store'" in result.output
+
+
+def test_task_retry_drops_tamper_evident_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task retry does not keep the failed attempt's writer."""
+    spec = run(agent_task(samples=1), tmp_path).eval
+    logger = object.__new__(TaskLogger)
+    logger.eval = spec
+    logger._finished = True
+    logger.tamper_evident = EvalRecordWriter(S3Store("s3://b/p"), "e", "n")
+
+    async def nothing(*args: Any, **kwargs: Any) -> None:
+        pass
+
+    monkeypatch.setattr(logger, "_stop_stale_flush_timer", nothing)
+    monkeypatch.setattr(logger, "_release_buffer_db", nothing)
+    anyio.run(logger.reinit)
+    assert logger.tamper_evident is None
 
 
 # ------------------------------------------------------------------- writer

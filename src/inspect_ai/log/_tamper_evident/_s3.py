@@ -11,7 +11,12 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
+from ._store import (
+    RecordVersion,
+    TamperEvidentStore,
+    TamperEvidentStoreError,
+    url_path,
+)
 
 S3_MAX_ATTEMPTS = 8
 """Attempts per S3 call, with botocore's standard retries.
@@ -68,8 +73,10 @@ class S3Store(TamperEvidentStore):
         super().__init__(url)
         if not url.startswith("s3://"):
             raise ValueError(f"Tamper-evident store must be an s3:// URL: {url}")
-        self.bucket, _, prefix = url.removeprefix("s3://").partition("/")
-        self.prefix = prefix.strip("/")
+        self.bucket = url.removeprefix("s3://").partition("/")[0]
+        if not self.bucket:
+            raise ValueError(f"Tamper-evident store URL has no bucket: {url!r}")
+        self.prefix = url_path(url)
         if client is not None:
             self._client = client
 
@@ -92,7 +99,7 @@ class S3Store(TamperEvidentStore):
             self._client.put_object(
                 Bucket=self.bucket, Key=self._key(key), Body=body, IfNoneMatch="*"
             )
-        except Exception as ex:
+        except ClientError as ex:
             raise TamperEvidentStoreError(_put_error(key, ex)) from ex
 
     def check_setup(self, key: str, body: bytes) -> None:
@@ -255,9 +262,7 @@ def _compliance_lock(lock: dict[str, Any]) -> bool:
     return lock.get("ObjectLockEnabled") == "Enabled" and mode == "COMPLIANCE"
 
 
-def _put_error(key: str, ex: Exception) -> str:
-    if not isinstance(ex, ClientError):
-        return f"Tamper-evident store write failed for '{key}': {ex}"
+def _put_error(key: str, ex: ClientError) -> str:
     retried = ex.response.get("ResponseMetadata", {}).get("RetryAttempts", 0) > 0
     lost_put = (
         " The record may be this eval's own earlier put whose response was lost."

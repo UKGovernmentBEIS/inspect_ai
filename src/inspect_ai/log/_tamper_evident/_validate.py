@@ -25,7 +25,6 @@ from datetime import datetime
 from functools import reduce
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
-from urllib.parse import urlparse
 
 from pydantic import BaseModel, ValidationError
 
@@ -75,7 +74,7 @@ from ._records import (
     StartRecord,
     latest_marker,
 )
-from ._store import RecordVersion, TamperEvidentStore, sample_key_part
+from ._store import RecordVersion, TamperEvidentStore, sample_key_part, url_path
 
 FindingKind = Literal[
     "settings",
@@ -396,7 +395,7 @@ def read_eval_nonce(store: TamperEvidentStore, eval_id: str) -> str:
 
 def _display_key(store: TamperEvidentStore, key: str) -> str:
     """The key as findings show it: under the store URL's path (``<prefix>/<key>`` on S3)."""
-    path = urlparse(store.url).path.strip("/")
+    path = url_path(store.url)
     return f"{path}/{key}" if path else key
 
 

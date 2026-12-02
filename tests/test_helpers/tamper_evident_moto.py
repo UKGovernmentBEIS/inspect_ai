@@ -5,7 +5,8 @@ Runs moto server in a subprocess with IAM enforcement on (moto reads
 in-process server other tests use). Creates three users:
 
 - ``admin``: everything; creates the bucket (Object Lock, COMPLIANCE), and
-  a second bucket without Object Lock.
+  a second bucket without Object Lock. Tests make more buckets named
+  ``PAGED_BUCKET_PREFIX...``.
 - ``evalhost``: ``s3:PutObject`` only, plus the Object Lock settings read.
   moto files ``GET ?object-lock`` under ``s3:ListBucket`` (real S3:
   ``s3:GetBucketObjectLockConfiguration``), so the user also gets
@@ -44,11 +45,13 @@ from inspect_ai.log._tamper_evident._validate import (
 BUCKET = "tamper-evident-store"
 NO_LOCK_BUCKET = f"{BUCKET}-no-lock"
 """A bucket made without Object Lock (the same users' access as ``BUCKET``)."""
+PAGED_BUCKET_PREFIX = f"{BUCKET}-paged-"
+"""Buckets a test makes for itself (the same users' access as ``BUCKET``)."""
 REGION = "us-east-1"
 
 IF_NONE_MATCH_CONDITION: dict[str, Any] = {"Null": {"s3:if-none-match": "true"}}
 
-_BUCKETS = (BUCKET, NO_LOCK_BUCKET)
+_BUCKETS = (BUCKET, NO_LOCK_BUCKET, f"{PAGED_BUCKET_PREFIX}*")
 
 # create_user, put_user_policy, create_access_key for `admin`
 _UNAUTHENTICATED_ACTIONS = 3

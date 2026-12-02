@@ -121,6 +121,14 @@ def store_from_url(url: str) -> TamperEvidentStore:
             raise ValueError(f"No tamper-evident store for '{scheme}://': {url!r}")
 
 
+def url_path(url: str) -> str:
+    """The URL's text after its location, without outer slashes (on S3, the key prefix).
+
+    Taken as is, so ``?`` and ``#`` are part of it.
+    """
+    return url.partition("://")[2].partition("/")[2].strip("/")
+
+
 def sample_key_part(sample_id: str | int, epoch: int) -> str:
     """``<sample-id>.<epoch>`` with the sample id URL-encoded."""
     return f"{quote(str(sample_id), safe='')}.{epoch}"

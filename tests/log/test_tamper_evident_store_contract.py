@@ -7,6 +7,7 @@ run against the real service before it ships.
 """
 
 import json
+import re
 import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -22,6 +23,7 @@ from test_helpers.tamper_evident_moto import (
     BUCKET,
     IF_NONE_MATCH_CONDITION,
     NO_LOCK_BUCKET,
+    PAGED_BUCKET_PREFIX,
     REGION,
     Keys,
     MotoStore,
@@ -73,8 +75,8 @@ class Backend(Protocol):
 
     def wrong_settings(
         self, problem: SettingsProblem
-    ) -> AbstractContextManager[TamperEvidentStore]:
-        """A validator store whose settings must have a message."""
+    ) -> AbstractContextManager[tuple[TamperEvidentStore, str]]:
+        """A validator store whose settings must have one message, and a regex it matches."""
         ...
 
     def overwrite(self, key: str, body: bytes) -> None:
@@ -85,8 +87,8 @@ class Backend(Protocol):
         """Delete a record with the admin's credentials."""
         ...
 
-    def paged(self) -> AbstractContextManager["Backend"]:
-        """A backend whose validator lists one entry per page."""
+    def paged(self) -> "Backend":
+        """A backend at an empty location whose validator lists one entry per page."""
         ...
 
     def refused_validator(
@@ -208,17 +210,23 @@ class S3Backend:
         return Keys(key["AccessKeyId"], key["SecretAccessKey"])
 
     @contextmanager
-    def wrong_settings(self, problem: SettingsProblem) -> Iterator[TamperEvidentStore]:
+    def wrong_settings(
+        self, problem: SettingsProblem
+    ) -> Iterator[tuple[TamperEvidentStore, str]]:
         match problem:
             case "no_lock":
                 url = f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}"
                 with self._at(url)._policy_in_place():
-                    yield self.validator(url)
+                    yield self.validator(url), "Object Lock is not enabled"
             case "unreadable":
                 client = self.moto.client(self.moto.validator)
                 with self.configured():
-                    yield S3Store(
-                        self.url, _Refused(client, "get_bucket_policy", "AccessDenied")
+                    yield (
+                        S3Store(
+                            self.url,
+                            _Refused(client, "get_bucket_policy", "AccessDenied"),
+                        ),
+                        "Cannot read the bucket policy: AccessDenied",
                     )
             case "narrowed":
                 condition = {
@@ -226,7 +234,10 @@ class S3Backend:
                     "IpAddress": {"aws:SourceIp": "10.0.0.0/8"},
                 }
                 with self._at(None)._policy_in_place(condition=condition):
-                    yield self.validator()
+                    yield (
+                        self.validator(),
+                        "No bucket policy statement denies a put without If-None-Match",
+                    )
 
     def _admin_key(self, key: str) -> dict[str, str]:
         store = S3Store(self.url)
@@ -238,14 +249,16 @@ class S3Backend:
     def delete(self, key: str) -> None:
         self.moto.client(self.moto.admin).delete_object(**self._admin_key(key))
 
-    @contextmanager
-    def paged(self) -> Iterator[Backend]:
+    def paged(self) -> Backend:
         # moto's signature check fails on a "/" in the listing's key marker,
-        # so this lists the root of a bucket of its own, on a server of its own
-        with moto_tamper_evident_store() as moto:
-            yield S3Backend(
-                moto, self._monkeypatch, url=f"s3://{NO_LOCK_BUCKET}", paged=True
-            )
+        # so this lists the root of a bucket of its own
+        bucket = f"{PAGED_BUCKET_PREFIX}{uuid.uuid4().hex}"
+        admin = self.moto.client(self.moto.admin)
+        admin.create_bucket(Bucket=bucket)
+        admin.put_bucket_versioning(
+            Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+        )
+        return S3Backend(self.moto, self._monkeypatch, url=f"s3://{bucket}", paged=True)
 
     def refused_validator(
         self, scope: Literal["record", "store"]
@@ -372,8 +385,9 @@ async def test_settings_pass(backend: Backend) -> None:
 
 @pytest.mark.parametrize("problem", ["no_lock", "unreadable", "narrowed"])
 def test_settings_report_problem(backend: Backend, problem: SettingsProblem) -> None:
-    with backend.wrong_settings(problem) as validator:
-        assert len(validator.settings()) == 1
+    with backend.wrong_settings(problem) as (validator, message):
+        (reported,) = validator.settings()
+        assert re.search(message, reported), reported
 
 
 async def test_admin_overwrite_and_delete_are_listed(backend: Backend) -> None:
@@ -395,15 +409,15 @@ async def test_admin_overwrite_and_delete_are_listed(backend: Backend) -> None:
 
 async def test_earliest_and_current_across_pages(backend: Backend) -> None:
     """``read(key, versions[0].version)`` is the first body; ``read(key, None)`` the current one."""
-    with backend.paged() as paged:
-        await put(paged.host(), "start", b"first")
-        paged.overwrite("start", b"second")
-        paged.overwrite("start", b"third")
-        validator = paged.validator()
-        start = _live(validator.versions(), "start")
-        assert len(start) == 3
-        assert validator.read("start", start[0].version) == b"first"
-        assert validator.read("start", None) == b"third"
+    paged = backend.paged()
+    await put(paged.host(), "start", b"first")
+    paged.overwrite("start", b"second")
+    paged.overwrite("start", b"third")
+    validator = paged.validator()
+    start = _live(validator.versions(), "start")
+    assert len(start) == 3
+    assert validator.read("start", start[0].version) == b"first"
+    assert validator.read("start", None) == b"third"
 
 
 async def test_sibling_prefix_not_listed(backend: Backend) -> None:
@@ -433,7 +447,7 @@ def test_store_from_url_refuses_empty_and_unknown() -> None:
 async def test_building_a_store_does_no_io(backend: Backend) -> None:
     with backend.offline():
         store = store_from_url(backend.url)
-        with pytest.raises(TamperEvidentStoreError):
+        with pytest.raises(TamperEvidentStoreError, match="offline"):
             await put(store, "e/start", b"{}")
 
 

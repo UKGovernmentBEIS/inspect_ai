@@ -466,6 +466,7 @@ class TaskLogger:
         self._prior_created = self.eval.created
         self.eval = self.eval.model_copy(update=dict(eval_id=uuid(), created=iso_now()))
         self._samples_completed = 0
+        self.tamper_evident = None
         self._logged_sample_keys = set()
         self._cancelled_sample_keys = set()
         self.flush_pending = []
