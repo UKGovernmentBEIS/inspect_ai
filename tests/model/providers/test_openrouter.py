@@ -3,7 +3,9 @@
 import json
 from typing import Any
 
+import httpx2
 import pytest
+from openai import BadRequestError
 
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
@@ -962,3 +964,102 @@ async def test_openrouter_responses_api_does_not_send_explicit_cache_fields(
         if isinstance(content, list):
             for block in content:
                 assert "prompt_cache_breakpoint" not in block
+
+
+# -- Upstream provider errors wrapped in a 400 ----------------------------------
+
+# DeepInfra's body for meta-llama/llama-4-scout, as OpenRouter returned it
+DEEPINFRA_CONTEXT_OVERFLOW = (
+    "This model's maximum context length is 131072 tokens. However, you requested "
+    "65536 output tokens and your prompt contains at least 65537 input tokens, for a "
+    "total of at least 131073 tokens. Please reduce the length of the input prompt or "
+    "the number of requested output tokens. (parameter=input_tokens, value=65537)"
+)
+
+
+def _provider_returned_error(raw: Any) -> BadRequestError:
+    body = {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {"raw": raw, "provider_name": "DeepInfra", "is_byok": False},
+    }
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    return BadRequestError(
+        "Error code: 400 - Provider returned error",
+        response=httpx2.Response(400, request=request, json={"error": body}),
+        body=body,
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        json.dumps(
+            {
+                "error": {
+                    "message": DEEPINFRA_CONTEXT_OVERFLOW,
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": None,
+                }
+            }
+        ),
+        json.dumps({"error": DEEPINFRA_CONTEXT_OVERFLOW}),
+        json.dumps({"message": DEEPINFRA_CONTEXT_OVERFLOW}),
+        json.dumps({"error": "Bad Request", "message": DEEPINFRA_CONTEXT_OVERFLOW}),
+        DEEPINFRA_CONTEXT_OVERFLOW,
+    ],
+    ids=[
+        "openai-shape",
+        "error-string",
+        "message-only",
+        "error-string-and-message",
+        "plain-text",
+    ],
+)
+def test_upstream_context_overflow_is_model_length(raw: str) -> None:
+    api = _make_api("meta-llama/llama-4-scout")
+
+    output = api.handle_bad_request(_provider_returned_error(raw))
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == DEEPINFRA_CONTEXT_OVERFLOW
+
+
+def test_upstream_context_overflow_signalled_by_code_is_model_length() -> None:
+    message = "Please reduce the length of the messages or completion."
+    raw = json.dumps(
+        {
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        }
+    )
+    api = _make_api("openai/gpt-oss-120b")
+
+    output = api.handle_bad_request(_provider_returned_error(raw))
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == message
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        json.dumps({"error": {"message": "Unsupported value: 'temperature'"}}),
+        "upstream connect error",
+        "",
+        None,
+        {"error": {"message": DEEPINFRA_CONTEXT_OVERFLOW}},
+    ],
+    ids=["other-400", "plain-text", "empty", "missing", "not-a-string"],
+)
+def test_other_upstream_400_is_still_an_error(raw: Any) -> None:
+    api = _make_api("meta-llama/llama-4-scout")
+    ex = _provider_returned_error(raw)
+
+    assert api.handle_bad_request(ex) is ex

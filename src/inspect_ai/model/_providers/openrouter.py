@@ -2,6 +2,7 @@ import json
 from logging import getLogger
 from typing import Any, cast
 
+from openai import APIStatusError
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessageParam,
@@ -31,6 +32,7 @@ from inspect_ai.tool import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
 from .._generate_config import GenerateConfig
+from ._litellm_proxy_errors import CONTEXT_WINDOW_MARKERS, upstream_message
 from .openai_compatible import OpenAICompatibleAPI
 from .util import sample_cache_affinity_key
 
@@ -76,6 +78,17 @@ class OpenRouterError(Exception):
             if "metadata" in self.response
             else ""
         )
+
+
+def upstream_error_body(body: object) -> str | None:
+    """The upstream provider's error body in an OpenRouter error body.
+
+    OpenRouter puts the provider's response in `metadata.raw`, as a string that
+    is usually the provider's JSON error body.
+    """
+    metadata = body.get("metadata") if isinstance(body, dict) else None
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    return raw if isinstance(raw, str) and raw else None
 
 
 class OpenRouterAPI(OpenAICompatibleAPI):
@@ -270,6 +283,22 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             await openai_chat_message(message, "system", handle_reasoning_details)
             for message in input
         ]
+
+    @override
+    def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
+        # An upstream provider's error arrives with the message "Provider returned
+        # error" and the provider's own body in metadata.raw. Match the whole body:
+        # some providers signal the overflow in `code` and not in the message
+        upstream = upstream_error_body(ex.body)
+        if upstream is not None and any(
+            marker in upstream.lower() for marker in CONTEXT_WINDOW_MARKERS
+        ):
+            return ModelOutput.from_content(
+                self.model_name,
+                content=upstream_message(upstream),
+                stop_reason="model_length",
+            )
+        return super().handle_bad_request(ex)
 
     @override
     def on_response(self, response: dict[str, Any]) -> None:
