@@ -27,6 +27,7 @@ from inspect_ai._sentinel._sidecar._received import (
 )
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.http import parse_retry_after
+from inspect_ai._util.redact import redact_url_userinfo
 from inspect_ai._util.retry import report_http_retry
 
 if TYPE_CHECKING:
@@ -356,7 +357,7 @@ class ConverseHooks(HttpHooks):
         status = response_dict.get("status_code")
         if status is None:
             return
-        url = response_dict.get("url", "")
+        url = redact_url_userinfo(response_dict.get("url", ""))
         logger.log(HTTP, f"POST {url} - {status}")
         request_id = (
             context.get(self._CTX_REQUEST_ID) if isinstance(context, dict) else None
@@ -466,7 +467,9 @@ class HttpxHooks(HttpHooks):
             route_fetch_to_sidecar(request)
 
     async def response_hook(self, response: HttpxResponseLike) -> None:
-        message = f'{response.request.method} {response.request.url} "{response.http_version} {response.status_code} {response.reason_phrase}" '
+        # this message can be written to the eval log's transcript
+        url = redact_url_userinfo(str(response.request.url))
+        message = f'{response.request.method} {url} "{response.http_version} {response.status_code} {response.reason_phrase}" '
         logger.log(HTTP, message)
         # record status + Retry-After / x-ratelimit-reset-* for next retry classification
         request_id = response.request.headers.get(self.REQUEST_ID_HEADER, None)
