@@ -448,3 +448,34 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     charset = bundled.find(b"<meta charset")
     assert charset != -1
     assert bundled.index(b">", charset) < 1024
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["index.html", "robots.txt", "listing.json", CSP_FILENAME, "assets/index.js"],
+)
+def test_embed_replaces_a_linked_viewer_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_text("original")
+    (log_dir / name).parent.mkdir(parents=True)
+    try:
+        (log_dir / name).symlink_to(referent)
+    except (OSError, NotImplementedError) as ex:
+        pytest.skip(f"cannot create a symbolic link: {ex}")
+
+    embed_log_dir(str(log_dir))
+
+    assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in outside.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+    assert not list(log_dir.rglob(".inspect_tmp_*"))

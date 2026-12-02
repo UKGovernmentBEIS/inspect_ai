@@ -1,5 +1,6 @@
 import contextlib
 import gc
+import gzip
 import importlib
 import json
 import logging
@@ -51,6 +52,7 @@ from inspect_ai._eval.evalset import (
     as_previous_tasks,
     epochs_changed,
     eval_set,
+    eval_set_id_for_log_dir,
     latest_completed_task_eval_logs,
     list_all_eval_logs,
     log_samples_complete,
@@ -83,6 +85,7 @@ from inspect_ai.log._file import (
     list_eval_logs,
     read_eval_log,
     write_eval_log,
+    write_log_dir_file,
     write_log_dir_manifest,
     write_log_listing,
 )
@@ -656,6 +659,215 @@ def test_log_dir_manifest_keys_relative_to_listed_names(
     for manifest in ("logs.json", "listing.json"):
         keys = json.loads(fs.cat_file(f"/container/logs/{manifest}")).keys()
         assert list(keys) == [log]
+
+
+_METADATA_FILES = ["logs.json", "eval-set.json", ".eval-set-id", "listing.json"]
+
+
+def _link_metadata_file(log_dir: Path, name: str, referent_exists: bool) -> Path:
+    """Link `name` in `log_dir` to a file outside it, and return that file.
+
+    Skips where the platform does not let this user create links.
+    """
+    outside = log_dir.parent / "outside"
+    outside.mkdir(exist_ok=True)
+    referent = outside / "referent"
+    if referent_exists and not referent.exists():
+        referent.write_text("original")
+    log_dir.mkdir(exist_ok=True)
+    (log_dir / name).unlink(missing_ok=True)
+    try:
+        (log_dir / name).symlink_to(referent)
+    except (OSError, NotImplementedError) as ex:
+        pytest.skip(f"cannot create a symbolic link: {ex}")
+    return referent
+
+
+def _assert_link_not_followed(referent: Path, referent_exists: bool) -> None:
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in referent.parent.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+
+
+def _write_metadata_file(log_dir: str, name: str) -> None:
+    if name == "logs.json":
+        write_log_dir_manifest(log_dir)
+    elif name == "listing.json":
+        write_log_listing(log_dir)
+    elif name == "eval-set.json":
+        write_eval_set_info(
+            "eval-set-id",
+            log_dir,
+            tasks=[],
+            all_logs=[],
+            eval_set_args=EvalSetArgsInTaskIdentifier(config=GenerateConfig()),
+        )
+    else:
+        eval_set_id_for_log_dir(log_dir)
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize("name", _METADATA_FILES)
+def test_metadata_write_replaces_a_link(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, name, referent_exists)
+
+    _write_metadata_file(str(log_dir), name)
+
+    _assert_link_not_followed(referent, referent_exists)
+    if name == ".eval-set-id" and referent_exists:
+        # an existing id is read, not written
+        assert (log_dir / name).is_symlink()
+    else:
+        assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
+    assert [path.name for path in log_dir.iterdir()] == [name]
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize("name", ["logs.json", "eval-set.json", "listing.json"])
+def test_eval_set_replaces_a_linked_metadata_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = tmp_path / "outside" / "referent"
+
+    @solver
+    def link_again() -> Solver:
+        # the link is made again while the task runs, after the first writes
+        # (`eval-set.json` is not written again)
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if name != "eval-set.json":
+                _link_metadata_file(log_dir, name, referent_exists)
+            return state
+
+        return solve
+
+    _link_metadata_file(log_dir, name, referent_exists)
+    success, logs = eval_set(
+        Task(name="foo", dataset=[Sample(input="hi")], solver=link_again()),
+        log_dir=str(log_dir),
+        retry_attempts=0,
+        model="mockllm/model",
+        embed_viewer=name == "listing.json",
+    )
+
+    assert success and len(logs) == 1
+    _assert_link_not_followed(referent, referent_exists)
+    assert not (log_dir / name).is_symlink()
+    assert json.loads((log_dir / name).read_bytes())
+
+
+def test_eval_set_replaces_a_dangling_eval_set_id_link(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, ".eval-set-id", referent_exists=False)
+
+    success, _ = eval_set(
+        Task(name="foo", dataset=[Sample(input="hi")]),
+        log_dir=str(log_dir),
+        retry_attempts=0,
+        model="mockllm/model",
+    )
+
+    assert success
+    _assert_link_not_followed(referent, referent_exists=False)
+    assert not (log_dir / ".eval-set-id").is_symlink()
+    assert (
+        eval_set_id_for_log_dir(str(log_dir)) == (log_dir / ".eval-set-id").read_text()
+    )
+
+
+def test_metadata_files_are_written_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    try:
+        log_dir.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError) as ex:
+        pytest.skip(f"cannot create a symbolic link: {ex}")
+
+    for name in _METADATA_FILES:
+        _write_metadata_file(str(log_dir), name)
+
+    assert log_dir.is_symlink()
+    assert sorted(path.name for path in real.iterdir()) == sorted(_METADATA_FILES)
+    assert eval_set_id_for_log_dir(str(log_dir)) == (real / ".eval-set-id").read_text()
+
+
+def test_metadata_files_are_written_where_the_log_dir_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a percent sequence in a directory name is part of the name
+    log_dir = tmp_path / "logs%20dir"
+    monkeypatch.chdir(tmp_path)
+
+    for name in _METADATA_FILES:
+        _write_metadata_file("logs%20dir", name)
+
+    assert sorted(path.name for path in log_dir.iterdir()) == sorted(_METADATA_FILES)
+    assert [path.name for path in tmp_path.iterdir()] == ["logs%20dir"]
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.eval_set_id == "eval-set-id"
+    assert eval_set_id_for_log_dir(str(log_dir)) == eval_set_id_for_log_dir(
+        "logs%20dir"
+    )
+
+
+def test_log_dir_file_write_matches_a_plain_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a new file gets the mode a plain open gives it, in a directory that
+    # is created as a plain open through `file()` creates it
+    write_log_dir_file(str(tmp_path / "made" / "new"), b"{}")
+    (tmp_path / "plain").write_bytes(b"{}")
+    assert (tmp_path / "made" / "new").read_bytes() == b"{}"
+    assert (tmp_path / "made" / "new").stat().st_mode == (
+        tmp_path / "plain"
+    ).stat().st_mode
+    assert [path.name for path in (tmp_path / "made").iterdir()] == ["new"]
+
+    write_log_dir_file((tmp_path / "local" / "name").as_uri(), b"{}")
+    assert (tmp_path / "local" / "name").read_bytes() == b"{}"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    write_log_dir_file("~/home/name", b"{}")
+    assert (tmp_path / "home" / "name").read_bytes() == b"{}"
+
+    with pytest.raises(FileNotFoundError):
+        write_log_dir_file(
+            str(tmp_path / "missing" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert not (tmp_path / "missing").exists()
+
+
+def test_log_dir_file_write_honours_fs_options_that_change_the_open(
+    tmp_path: Path,
+) -> None:
+    write_log_dir_file(str(tmp_path / "packed"), b"{}", {"compression": "gzip"})
+    assert gzip.decompress((tmp_path / "packed").read_bytes()) == b"{}"
+
+    path = str(tmp_path / "name")
+    options = {"protocol": "memory"}
+    try:
+        write_log_dir_file(path, b"bytes", options)
+        assert filesystem(path, options).read_bytes(path) == b"bytes"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            filesystem(path, options).fs.rm(path)
+    assert not (tmp_path / "name").exists()
+
+
+def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:
+    path = f"memory://log-dir-file-{os.getpid()}/name"
+    try:
+        write_log_dir_file(path, b"bytes")
+        assert filesystem(path).read_bytes(path) == b"bytes"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            filesystem(path).fs.rm(path)
 
 
 def test_eval_set_retry_in_same_second_does_not_clobber_failed_log() -> None:

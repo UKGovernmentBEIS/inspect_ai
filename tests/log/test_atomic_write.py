@@ -310,29 +310,113 @@ class TestAtomicWriteInterruption:
         assert len(temp_files) == 0, "Ctrl-C should not leak a temp file"
 
 
-class TestAtomicWriteSymlinks:
-    """Writing through a symlinked target updates the referent."""
+def _link_outside(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> tuple[Path, Path]:
+    """Link `name` in a log directory to a file outside it.
 
-    @pytest.mark.skipif(
-        not hasattr(os, "symlink") or sys.platform == "win32",
-        reason="symlink creation is unreliable/privileged on Windows",
+    Skips where the platform does not let this user create links.
+    """
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_bytes(b"original")
+    link = log_dir / name
+    link.unlink(missing_ok=True)
+    try:
+        link.symlink_to(referent)
+    except (OSError, NotImplementedError) as ex:
+        pytest.skip(f"cannot create a symbolic link: {ex}")
+    return link, referent
+
+
+def _assert_replaced_not_followed(
+    link: Path, referent: Path, referent_exists: bool
+) -> None:
+    assert not link.is_symlink() and link.is_file()
+    if referent_exists:
+        assert referent.read_bytes() == b"original"
+    assert [path.name for path in referent.parent.iterdir()] == (
+        ["referent"] if referent_exists else []
     )
-    def test_write_through_symlink_updates_referent(self, tmp_path: Path) -> None:
-        # A symlinked log path should behave like open(path, "wb") did:
-        # follow the link and update the real file, not replace the link
-        # with a regular file.
-        real = tmp_path / "real.log"
-        real.write_bytes(b"old")
-        link = tmp_path / "link.log"
-        link.symlink_to(real)
+    assert not list(link.parent.glob(".inspect_tmp_*"))
+
+
+class TestAtomicWriteSymlinks:
+    """A link at the target is replaced by the file, never written through."""
+
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    def test_link_at_the_target_is_replaced(
+        self, tmp_path: Path, referent_exists: bool
+    ) -> None:
+        link, referent = _link_outside(tmp_path, "link.log", referent_exists)
 
         atomic_write_bytes(str(link), b"new")
 
-        assert link.is_symlink(), "the symlink itself must be preserved"
-        assert real.read_bytes() == b"new", "the referent must be updated"
         assert link.read_bytes() == b"new"
-        # temp file lands next to the real target and is cleaned up
-        assert not list(tmp_path.glob(".inspect_tmp_*"))
+        _assert_replaced_not_followed(link, referent, referent_exists)
+
+    def test_link_at_a_parent_directory_is_followed(self, tmp_path: Path) -> None:
+        real = tmp_path / "real"
+        real.mkdir()
+        log_dir = tmp_path / "logs"
+        try:
+            log_dir.symlink_to(real, target_is_directory=True)
+        except (OSError, NotImplementedError) as ex:
+            pytest.skip(f"cannot create a symbolic link: {ex}")
+
+        atomic_write_bytes(str(log_dir / "log.dat"), b"new")
+
+        assert log_dir.is_symlink()
+        assert (real / "log.dat").read_bytes() == b"new"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_not_inherited_through_a_link(self, tmp_path: Path) -> None:
+        link, referent = _link_outside(tmp_path, "link.log", referent_exists=True)
+        plain = tmp_path / "plain"
+        umask = os.umask(0o077)
+        try:
+            os.chmod(referent, 0o666)
+            atomic_write_bytes(str(link), b"new")
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(link.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+        assert stat.S_IMODE(referent.stat().st_mode) == 0o666
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_not_inherited_from_another_users_file(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "theirs.log"
+        target.write_bytes(b"old")
+        plain = tmp_path / "plain"
+        umask = os.umask(0o077)
+        try:
+            os.chmod(target, 0o666)
+            with mock.patch("os.geteuid", return_value=os.geteuid() + 1):
+                atomic_write_bytes(str(target), b"new")
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_set_on_the_open_file_not_by_name(self, tmp_path: Path) -> None:
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o640)
+
+        with mock.patch("os.chmod") as chmod:
+            atomic_write_bytes(str(target), b"new")
+
+        chmod.assert_not_called()
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
 
 @pytest.fixture
@@ -374,6 +458,44 @@ class TestRecorderIntegration:
             exclude={"location"}
         )
         assert not list(tmp_path.glob(".inspect_tmp_*"))
+
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    @pytest.mark.parametrize("format", ["eval", "json"])
+    def test_log_write_replaces_a_link_at_the_log_path(
+        self,
+        sample_log: EvalLog,
+        tmp_path: Path,
+        format: Literal["eval", "json"],
+        referent_exists: bool,
+    ) -> None:
+        link, referent = _link_outside(tmp_path, f"log.{format}", referent_exists)
+
+        write_eval_log(sample_log, str(link), format=format)
+
+        _assert_replaced_not_followed(link, referent, referent_exists)
+        written = read_eval_log(str(link), format=format)
+        assert written.eval.task == sample_log.eval.task
+
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    async def test_flush_replaces_a_link_made_since_the_last_flush(
+        self, tmp_path: Path, referent_exists: bool
+    ) -> None:
+        from inspect_ai.log._recorders.eval import ZipLogFile
+
+        log_file = tmp_path / "logs" / "log.eval"
+        log_file.parent.mkdir()
+        log = ZipLogFile(str(log_file))
+        await log.init(None, 0, [])
+        await log.flush(fsync=False)
+        assert log_file.is_file()
+
+        link, referent = _link_outside(tmp_path, "log.eval", referent_exists)
+        await log.flush(fsync=False)
+        _assert_replaced_not_followed(link, referent, referent_exists)
+
+        link, referent = _link_outside(tmp_path, "log.eval", referent_exists)
+        await log.flush(fsync=True)
+        _assert_replaced_not_followed(link, referent, referent_exists)
 
 
 class TestFlushDurability:

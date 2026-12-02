@@ -32,6 +32,7 @@ from pydantic import (
 from inspect_ai._util._async import current_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
+from inspect_ai._util.atomic_write import atomic_write_bytes
 from inspect_ai._util.azure import AzureAuthError, is_azure_listing_auth_error
 from inspect_ai._util.constants import ALL_LOG_FORMATS, EVAL_LOG_FORMAT
 from inspect_ai._util.dateutil import UtcDatetimeStr
@@ -559,6 +560,31 @@ async def write_eval_log_async(
     return WriteEvalLogResult(etag=etag)
 
 
+def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) -> None:
+    """Write a file that Inspect keeps at a fixed name in a log directory.
+
+    A local file is written beside `path` and renamed over it, so a symbolic
+    link at `path` is replaced by the file and never written through. Other
+    filesystems, and `fs_options` that change how the file is opened, write
+    as `file()` does.
+    """
+    fs = filesystem(path, fs_options)
+    if (
+        fs.is_local()
+        and fs_options.get("compression") is None
+        and fs_options.get("protocol") in (None, "file", "local")
+    ):
+        atomic_write_bytes(
+            str(fs.fs._strip_protocol(path)),
+            data,
+            fsync=False,
+            make_parents=fs_options.get("auto_mkdir", True),
+        )
+    else:
+        with file(path, "wb", fs_options=fs_options) as f:
+            f.write(data)
+
+
 def write_log_dir_manifest(
     log_dir: str,
     *,
@@ -596,9 +622,7 @@ def write_log_dir_manifest(
     output_dir = output_dir or log_dir
     fs = filesystem(output_dir)
     manifest = f"{output_dir}{fs.sep}{filename}"
-    manifest_json = to_json_safe(manifest_logs)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(manifest_json)
+    write_log_dir_file(manifest, to_json_safe(manifest_logs), fs_options)
 
 
 def read_eval_log(
@@ -1538,9 +1562,7 @@ def write_log_listing(
     output_dir = output_dir or log_dir
     fs = filesystem(output_dir)
     manifest = f"{output_dir}{fs.sep}{filename}"
-    manifest_json = to_json_safe(file_overviews)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(manifest_json)
+    write_log_dir_file(manifest, to_json_safe(file_overviews), fs_options)
 
 
 def to_overview(header: EvalLog) -> LogOverview:

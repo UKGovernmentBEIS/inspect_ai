@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from inspect_ai._util.atomic_write import atomic_write
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
@@ -422,7 +423,18 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
-            output_fs.put_file(src, dest)
+            if output_fs.is_local():
+                # renamed into place, so a link at the name is replaced and
+                # not written through
+                with (
+                    open(src, "rb") as source,
+                    atomic_write(
+                        str(output_fs.fs._strip_protocol(dest)), fsync=False
+                    ) as output,
+                ):
+                    shutil.copyfileobj(source, output)
+            else:
+                output_fs.put_file(src, dest)
 
 
 def embed_log_dir(
