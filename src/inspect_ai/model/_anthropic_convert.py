@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Union, cast
 
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageSystem
 
@@ -43,12 +43,18 @@ async def model_output_from_anthropic(
     """
     validate_anthropic_client("model_output_from_anthropic()")
 
+    from anthropic._models import construct_type
     from anthropic.types import Message
+    from anthropic.types.beta import BetaMessage
 
     from inspect_ai.model._providers.anthropic import model_output_from_message
 
     if isinstance(message, dict):
-        message = Message.model_validate(message)
+        # validate against the beta schema, which has every block type
+        # (e.g. the advisor's), then build the object the Anthropic client
+        # returns for a response
+        BetaMessage.model_validate(message)
+        message = cast(Message, construct_type(value=message, type_=Message))
 
     model_output, _ = await model_output_from_message(
         client=None, model=None, message=message, tools=[]
