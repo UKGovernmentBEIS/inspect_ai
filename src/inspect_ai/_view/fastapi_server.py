@@ -825,7 +825,28 @@ class OnlyDirAccessPolicy(AccessPolicy):
         except Exception:
             # Access validation must fail closed for malformed filesystem URIs.
             return False
-        return file_uri == self._dir_uri or file_uri.startswith(f"{self._dir_uri}/")
+        if not (file_uri == self._dir_uri or file_uri.startswith(f"{self._dir_uri}/")):
+            return False
+
+        return self._resolves_within_dir(file)
+
+    def _resolves_within_dir(self, file: str) -> bool:
+        # The check above compares paths as written. A symlink inside the
+        # directory can point anywhere, so for local files also require that
+        # the path stays inside the directory once symlinks are resolved.
+        try:
+            fs = filesystem(file)
+            if not fs.is_local():
+                return True
+            dir_fs = filesystem(self.dir)
+            real_file = os.path.realpath(fs.fs._strip_protocol(file))
+            real_dir = os.path.realpath(dir_fs.fs._strip_protocol(self.dir))
+            real_file = os.path.normcase(real_file)
+            real_dir = os.path.normcase(real_dir)
+            return bool(os.path.commonpath([real_file, real_dir]) == real_dir)
+        except Exception:
+            # fail closed (e.g. paths on different drives, symlink loops)
+            return False
 
     async def can_read(self, request: Request, file: str) -> bool:
         return self._validate_log_dir(file)
