@@ -244,7 +244,7 @@ leaves, and what a re-run does:
 |---|---|---|
 | Stage 1, preconditions | nothing | starts over |
 | Stage 2, build | perhaps a dispatched build run on `main`; nothing published | reuses the run if it finished successfully, waits on it if still running, or dispatches one if none exists |
-| Stage 3, upload | perhaps a publish run in progress or finished; perhaps some or all objects on S3; `SHA256SUMS` not yet written locally (the wizard writes it only after the run succeeds) | reuses the build, waits on an in-progress publish run or dispatches one, re-uploads idempotently in CI, then writes `SHA256SUMS` locally |
+| Stage 3, upload | perhaps a publish run in progress or finished; perhaps some or all objects on S3; `SHA256SUMS` rewritten locally but not committed (the pre-dispatch dry run writes it, and it is committable only after the run succeeds) | reuses the build, waits on an in-progress publish run or dispatches one, re-uploads idempotently in CI, then writes `SHA256SUMS` locally |
 | Stage 4, after the digest commit but before the push | a local digest commit sits ahead of the PR head | stage 1's head check fails ("This checkout is at ... but PR #N's head is"); push the existing commit, then re-run |
 | Stage 4, after the digest commit is pushed | `SHA256SUMS` committed and pushed; HEAD is now the digest commit | reuse still matches, since `SHA256SUMS` is not a build input; stage 3 re-upload is idempotent; stage 4 reports "digests are already committed" |
 | Stage 5-6 | published and committed | idempotent; re-verifies and watches the gate |
