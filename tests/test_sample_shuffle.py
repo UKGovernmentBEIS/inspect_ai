@@ -95,9 +95,9 @@ def test_sample_shuffle_false_does_not_shuffle():
 
 
 @solver
-def _fail_on_sample_2():
+def _fail_on_sample_11():
     async def solve(state, generate):
-        if os.environ.get("INSPECT_TEST_FAIL") == "1" and state.sample_id == 2:
+        if os.environ.get("INSPECT_TEST_FAIL") == "1" and state.sample_id == 11:
             raise RuntimeError("transient failure")
         return state
 
@@ -108,7 +108,7 @@ def _fail_on_sample_2():
 def shuffle_retry_task():
     return Task(
         dataset=[Sample(id=id, input=f"q{id}") for id in range(1, 21)],
-        solver=_fail_on_sample_2(),
+        solver=_fail_on_sample_11(),
     )
 
 
@@ -131,6 +131,7 @@ def test_eval_retry_reruns_same_samples_with_seed_zero(tmp_path: Path):
 
     retried = eval_retry(original, log_dir=str(tmp_path), display="none")[0]
 
+    assert original.status == "error"
     assert original.samples and retried.samples
     assert sorted(s.id for s in original.samples) == sorted(
         s.id for s in retried.samples
