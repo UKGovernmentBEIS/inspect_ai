@@ -638,14 +638,21 @@ async def test_tool_search_result_classified_when_replayed(
     assert search_results(replayed) == [[DISCOVERED_FUNCTION]]
 
 
-async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent() -> None:
-    """A result that replays as a function output is not filtered."""
+@pytest.mark.parametrize("granted", [False, True])
+async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent(
+    granted: bool,
+) -> None:
+    """A result that replays as a function output is not filtered or read as tools.
+
+    The data is an MCP tool with an `allowed_tools` filter object, which the
+    bridge refuses when a granted tool search result carries it.
+    """
     init_sample_openai_assistant_internal()
     assistant_internal().tool_calls["c1"] = cast(
         Any, {**TOOL_SEARCH_CALL, "id": "c1", "call_id": "c1"}
     )
     replayed: list[Any] = []
-    inventory = json.dumps([MCP_PARAM])
+    inventory = json.dumps([{**MCP_PARAM, "allowed_tools": {"tool_names": ["x"]}}])
 
     await inspect_responses_api_request(
         responses_request(
@@ -663,7 +670,7 @@ async def test_ordinary_result_under_a_cached_search_id_is_left_as_sent() -> Non
         None,
         None,
         None,
-        sandbox_bridge(filter=replay_input(replayed)),
+        sandbox_bridge(filter=replay_input(replayed), allow_remote_mcp=granted),
     )
 
     [output] = [item for item in replayed if item["type"] == "function_call_output"]
