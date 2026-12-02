@@ -3934,6 +3934,37 @@ def test_failed_eval_closing_write_warns(
     assert report.stopped == [eval_id]
 
 
+def test_failed_sample_closing_write_stops_eval(
+    evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the sample closing put fails: the eval stops, the sample is not logged."""
+    write = S3Store.write
+
+    def refuse_sample_closing(self: S3Store, key: str, body: bytes) -> None:
+        if key.count("/") == 3 and key.endswith(f"/{CLOSING}"):
+            raise TamperEvidentStoreError(f"refused {key}")
+        write(self, key, body)
+
+    monkeypatch.setattr(S3Store, "write", refuse_sample_closing)
+    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    eval_id = log.eval.eval_id
+    attempt = f"{eval_id}/s0.1/1"
+    assert log.status == "error"
+    assert log.error
+    assert (
+        log.error.message == f"TamperEvidentStoreError('refused {attempt}/{CLOSING}')"
+    )
+    assert "ExceptionGroup" not in log.error.traceback
+    assert log.error.traceback.rstrip().endswith(
+        f"TamperEvidentStoreError: refused {attempt}/{CLOSING}"
+    )
+    assert not log.samples
+
+    report = validate(evalhost_env, tmp_path)
+    assert report.findings == []
+    assert report.stopped == [attempt]
+
+
 @pytest.mark.parametrize("cancel_in", ["teardown", "put"])
 async def test_cancel_during_eval_closing_write_validates(
     evalhost_env: MotoStore,

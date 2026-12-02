@@ -476,7 +476,7 @@ not yet known whether the path gives a finding.
 |---|---|---|---|
 | Finish | `_eval/task/run.py`, `_tamper_evident/_writer.py` | nothing | `test_plain_eval_validates`, `test_agent_eval_validates` |
 | Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_validates` |
-| Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`, or `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_eval_closing_write_warns` |
+| Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
 | Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_validates` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
 | Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1764`, `_eval/evalset.py:1688`, `_cli/log.py:346`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `missing_eval_closing` and `unstored_sample` when it stays | `test_eval_retry_of_crashed_log` |
@@ -525,7 +525,7 @@ these cases. This section has the full text.
 
 - **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the validator reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the validator reports `missing_sample`. A finished `.eval` file must have its eval closing record, or the validator reports `missing_eval_closing`. Each attempt and eval with no closing record is also listed as `stopped`, and the validator still checks every record that it wrote.
 
-- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the validator reports `unstored_sample` for a run that was not changed. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) gives `missing_eval_closing` in the same way.
+- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the validator reports `unstored_sample` for a run that was not changed. If the failed write is one of the sample's last writes, in `close()` (its last rows or its closing record), the sample is not logged and the eval stops with status `error`. Its eval closing record is written, and the validator lists the attempt as `stopped` with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) gives `missing_eval_closing` in the same way.
 
 - **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `missing_eval_closing` (with its status) and `unstored_sample` for each of those samples. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then validates with no finding (`test_eval_retry_of_crashed_log`).
 
@@ -651,7 +651,9 @@ Rescores:
 
 Honest runs that give a finding:
 
-- A failed write to the store gives `unstored_sample`. In a retry that runs
+- A failed write to the store during a sample gives `unstored_sample`
+  (a failure of the sample's last writes, in `close()`, gives none: the
+  sample is not logged). In a retry that runs
   a sample again that the prior eval closed with an error, it gives
   `event_mismatch` "(reused from ...)" instead, because the retry's copy has
   no closed attempt.
