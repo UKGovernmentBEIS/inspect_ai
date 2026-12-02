@@ -463,6 +463,11 @@ class BedrockAPI(ModelAPI):
     @override
     def max_tokens(self) -> int | None:
         family = self.model_family().lower()
+        # Ergo always reasons, so the 2048 default stops it before it answers.
+        # 32,000 matches the anthropic provider's default for Claude 4+.
+        if self.is_ergo():
+            return 32_000
+
         if any(
             name in family
             for name in ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
@@ -569,6 +574,9 @@ class BedrockAPI(ModelAPI):
 
     def is_nova(self) -> bool:
         return "nova" in self.model_family().lower()
+
+    def is_ergo(self) -> bool:
+        return "amazon.ergo" in self.model_family().lower()
 
     def supports_nova_reasoning(self) -> bool:
         """Preserve reasoning unless the Nova model is known not to support it."""
