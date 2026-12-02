@@ -341,7 +341,9 @@ class TaskLogger:
         # the prior log's `eval.created`, which this attempt's must follow
         self._prior_created = prior_created
         self._tamper_evident_store = (
-            StoreLocation.parse(tamper_evident_store) if tamper_evident_store else None
+            StoreLocation.parse(tamper_evident_store)
+            if tamper_evident_store is not None
+            else None
         )
         self.header_only = header_only
 

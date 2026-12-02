@@ -3,6 +3,7 @@
 Tamper-evident logs. See design/tamper-evident-logs-findings.md.
 """
 
+from functools import cached_property
 from typing import Any, NamedTuple
 from urllib.parse import quote
 
@@ -77,7 +78,13 @@ class AddOnlyStore:
 
     def __init__(self, location: StoreLocation, client: Any | None = None) -> None:
         self.location = location
-        self._client = client if client is not None else s3_client()
+        if client is not None:
+            self._client = client
+
+    @cached_property
+    def _client(self) -> Any:
+        """Built on first use, in a put's worker thread: the credential lookup can block."""
+        return s3_client()
 
     async def put(self, key: str, body: bytes) -> None:
         """Put a record; botocore retries network errors, throttling and 5xx.
@@ -109,7 +116,12 @@ class AddOnlyStore:
         compromised host can report anything).
         """
         await self.put(key, body)
-        await anyio.to_thread.run_sync(self._check, key, body)
+        try:
+            await anyio.to_thread.run_sync(self._check, key, body)
+        except AddOnlyStoreError:
+            raise
+        except Exception as ex:
+            raise AddOnlyStoreError(f"Add-only store check failed: {ex}") from ex
 
     def _check(self, key: str, body: bytes) -> None:
         full_key = self.location.key(key)

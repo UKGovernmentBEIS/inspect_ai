@@ -4,7 +4,8 @@ Runs moto server in a subprocess with IAM enforcement on (moto reads
 ``INITIAL_NO_AUTH_ACTION_COUNT`` once per process, so it cannot share the
 in-process server other tests use). Creates three users:
 
-- ``admin``: everything; creates the bucket (Object Lock, COMPLIANCE).
+- ``admin``: everything; creates the bucket (Object Lock, COMPLIANCE), and
+  a second bucket without Object Lock.
 - ``evalhost``: ``s3:PutObject`` only, plus the Object Lock settings read.
   moto files ``GET ?object-lock`` under ``s3:ListBucket`` (real S3:
   ``s3:GetBucketObjectLockConfiguration``), so the user also gets
@@ -40,7 +41,13 @@ from inspect_ai.log._addonly._validate import (
 )
 
 BUCKET = "addonly-store"
+NO_LOCK_BUCKET = f"{BUCKET}-no-lock"
+"""A bucket made without Object Lock (the same users' access as ``BUCKET``)."""
 REGION = "us-east-1"
+
+IF_NONE_MATCH_CONDITION: dict[str, Any] = {"Null": {"s3:if-none-match": "true"}}
+
+_BUCKETS = (BUCKET, NO_LOCK_BUCKET)
 
 # create_user, put_user_policy, create_access_key for `admin`
 _UNAUTHENTICATED_ACTIONS = 3
@@ -106,8 +113,12 @@ class MotoStore:
     url: str = f"s3://{BUCKET}/evals"
 
     @property
+    def bucket(self) -> str:
+        return self.url.removeprefix("s3://").partition("/")[0]
+
+    @property
     def prefix(self) -> str:
-        return self.url.removeprefix(f"s3://{BUCKET}/")
+        return self.url.removeprefix("s3://").partition("/")[2]
 
     def client(self, keys: Keys) -> Any:
         return boto3.client(
@@ -126,10 +137,13 @@ class MotoStore:
         }
 
     def require_if_none_match_policy(
-        self, resource: str = f"arn:aws:s3:::{BUCKET}/*"
+        self,
+        resource: str | None = None,
+        condition: dict[str, Any] = IF_NONE_MATCH_CONDITION,
     ) -> None:
+        """Deny a put without If-None-Match (default Resource: every key in the bucket)."""
         self.client(self.admin).put_bucket_policy(
-            Bucket=BUCKET,
+            Bucket=self.bucket,
             Policy=json.dumps(
                 {
                     "Version": "2012-10-17",
@@ -139,8 +153,8 @@ class MotoStore:
                             "Effect": "Deny",
                             "Principal": "*",
                             "Action": "s3:PutObject",
-                            "Resource": resource,
-                            "Condition": {"Null": {"s3:if-none-match": "true"}},
+                            "Resource": resource or f"arn:aws:s3:::{self.bucket}/*",
+                            "Condition": condition,
                         }
                     ],
                 }
@@ -149,26 +163,32 @@ class MotoStore:
 
     @contextmanager
     def _policy_in_place(
-        self, resource: str = f"arn:aws:s3:::{BUCKET}/*"
+        self,
+        resource: str | None = None,
+        condition: dict[str, Any] = IF_NONE_MATCH_CONDITION,
     ) -> Iterator[None]:
         """The bucket policy, for the validator's settings check.
 
         moto refuses every put while it is in place, so it is removed after.
         """
-        self.require_if_none_match_policy(resource)
+        self.require_if_none_match_policy(resource, condition)
         try:
             yield
         finally:
-            self.client(self.admin).delete_bucket_policy(Bucket=BUCKET)
+            self.client(self.admin).delete_bucket_policy(Bucket=self.bucket)
 
     def validate(
-        self, log_dir: str | Path, resource: str = f"arn:aws:s3:::{BUCKET}/*"
+        self,
+        log_dir: str | Path,
+        resource: str | None = None,
+        condition: dict[str, Any] = IF_NONE_MATCH_CONDITION,
     ) -> ValidationReport:
         """Validate in process, with the validator's keys.
 
-        resource is the Resource of the policy that requires If-None-Match.
+        resource and condition are those of the policy that requires
+        If-None-Match.
         """
-        with self._policy_in_place(resource):
+        with self._policy_in_place(resource, condition):
             return validate_store(
                 self.url, str(log_dir), client=self.client(self.validator)
             )
@@ -290,12 +310,12 @@ def moto_addonly_store() -> Iterator[MotoStore]:
                 {
                     "Effect": "Allow",
                     "Action": "s3:PutObject",
-                    "Resource": f"arn:aws:s3:::{BUCKET}/*",
+                    "Resource": [f"arn:aws:s3:::{b}/*" for b in _BUCKETS],
                 },
                 {
                     "Effect": "Allow",
                     "Action": ["s3:GetBucketObjectLockConfiguration", "s3:ListBucket"],
-                    "Resource": f"arn:aws:s3:::{BUCKET}",
+                    "Resource": [f"arn:aws:s3:::{b}" for b in _BUCKETS],
                 },
             ),
         )
@@ -306,7 +326,11 @@ def moto_addonly_store() -> Iterator[MotoStore]:
                 {
                     "Effect": "Allow",
                     "Action": ["s3:Get*", "s3:List*"],
-                    "Resource": [f"arn:aws:s3:::{BUCKET}", f"arn:aws:s3:::{BUCKET}/*"],
+                    "Resource": [
+                        arn
+                        for b in _BUCKETS
+                        for arn in (f"arn:aws:s3:::{b}", f"arn:aws:s3:::{b}/*")
+                    ],
                 }
             ),
         )
@@ -319,6 +343,10 @@ def moto_addonly_store() -> Iterator[MotoStore]:
                 "ObjectLockEnabled": "Enabled",
                 "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 1}},
             },
+        )
+        s3.create_bucket(Bucket=NO_LOCK_BUCKET)
+        s3.put_bucket_versioning(
+            Bucket=NO_LOCK_BUCKET, VersioningConfiguration={"Status": "Enabled"}
         )
         yield store
     finally:

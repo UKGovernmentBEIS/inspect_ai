@@ -312,7 +312,7 @@ async def score_async(
     """
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
-    nonce = rescore_nonce() if tamper_evident_store else None
+    nonce = rescore_nonce() if tamper_evident_store is not None else None
 
     # resolve scorers
     resolved_scorers = resolve_scorer(scorers)
@@ -401,7 +401,7 @@ async def score_async(
             nonce,
             action,
         )
-        if tamper_evident_store and nonce
+        if tamper_evident_store is not None and nonce is not None
         else None
     )
 

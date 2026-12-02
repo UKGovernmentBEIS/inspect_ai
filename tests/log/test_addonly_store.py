@@ -35,6 +35,8 @@ from test_helpers.addonly_agents import (
 from test_helpers.addonly_gates import cancel_gates
 from test_helpers.addonly_moto import (
     BUCKET,
+    IF_NONE_MATCH_CONDITION,
+    NO_LOCK_BUCKET,
     CliResult,
     MotoStore,
     moto_addonly_store,
@@ -81,6 +83,7 @@ from inspect_ai.log._addonly._store import (
     AddOnlyStore,
     AddOnlyStoreError,
     StoreLocation,
+    s3_client,
     sample_key_part,
 )
 from inspect_ai.log._addonly._validate import (
@@ -2449,6 +2452,27 @@ def test_validate_nonce_prints_eval_nonce(clean_run: CleanRun) -> None:
         read_eval_nonce(store.url, "no-such-eval", store.client(store.validator))
 
 
+class _GetObjectUnreachable:
+    """A client whose ``get_object`` fails with a connection error, after botocore's retries."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def get_object(self, **kwargs: Any) -> Any:
+        raise EndpointConnectionError(endpoint_url="moto")
+
+
+def test_validate_nonce_read_error_is_value_error(clean_run: CleanRun) -> None:
+    """Any failed read of the start record is a ValueError, which the CLI prints without a traceback."""
+    store = clean_run.store
+    client = _GetObjectUnreachable(store.client(store.validator))
+    with pytest.raises(ValueError, match="Could not connect"):
+        read_eval_nonce(store.url, clean_run.eval_id, client)
+
+
 @pytest.mark.parametrize("version", [None, "1", 0, STORE_VERSION + 1])
 def test_validate_nonce_record_version(clean_run: CleanRun, version: Any) -> None:
     """`inspect validate --nonce` reads the start record's version as the validator does.
@@ -3329,6 +3353,52 @@ def test_policy_resource_covers_prefix(
     )
 
 
+def test_policy_deny_narrowed_by_another_condition(clean_run: CleanRun) -> None:
+    """A deny with a second condition does not count: AWS joins conditions with AND."""
+    condition = {
+        **IF_NONE_MATCH_CONDITION,
+        "IpAddress": {"aws:SourceIp": "10.0.0.0/8"},
+    }
+    findings = clean_run.store.validate(clean_run.log_dir, condition=condition).findings
+    assert [(f.kind, f.message) for f in findings] == [
+        ("settings", "No bucket policy statement denies a put without If-None-Match.")
+    ]
+
+
+def test_bucket_without_object_lock_is_a_finding(
+    moto_store: MotoStore, tmp_path: Path
+) -> None:
+    """The validator reports a bucket with no Object Lock; it does not stop."""
+    store = replace(moto_store, url=f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}")
+    findings = store.validate(tmp_path).findings
+    assert [(f.kind, f.message) for f in findings] == [
+        ("settings", "Object Lock is not enabled on the bucket.")
+    ]
+
+
+class _GetBucketPolicyRefused:
+    """The validator's client, with ``get_bucket_policy`` refused."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def get_bucket_policy(self, **kwargs: Any) -> Any:
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetBucketPolicy")
+
+
+def test_unreadable_policy_is_a_finding(clean_run: CleanRun) -> None:
+    """A validator that cannot read the bucket policy says so."""
+    store = clean_run.store
+    client = _GetBucketPolicyRefused(store.client(store.validator))
+    findings = validate_store(store.url, str(clean_run.log_dir), client=client).findings
+    assert [(f.kind, f.message) for f in findings] == [
+        ("settings", "Cannot read the bucket policy: AccessDenied.")
+    ]
+
+
 # ------------------------------------------------------------------ scope
 
 
@@ -3556,6 +3626,39 @@ async def test_put_retries_and_412_after_retry(
     else:
         await store.put("record", b"{}")
     assert len(sends) == 2
+
+
+async def test_start_check_error_is_a_store_error(evalhost_env: MotoStore) -> None:
+    """An error of any type in the start check stops the eval as a store error."""
+    client = _GetObjectUnreachable(evalhost_env.client(evalhost_env.evalhost))
+    store = AddOnlyStore(StoreLocation.parse(evalhost_env.url), client)
+    with pytest.raises(AddOnlyStoreError, match="Could not connect"):
+        await store.put_start_and_check(f"e/{START}", b"{}")
+
+
+async def test_client_built_in_put_worker_thread(
+    evalhost_env: MotoStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Building the store does no I/O; the first put builds the client off the event loop."""
+    threads: list[threading.Thread] = []
+    build = s3_client
+
+    def recording_build() -> Any:
+        threads.append(threading.current_thread())
+        return build()
+
+    monkeypatch.setattr("inspect_ai.log._addonly._store.s3_client", recording_build)
+    store = AddOnlyStore(StoreLocation.parse(evalhost_env.url))
+    assert threads == []
+    await store.put(f"e/{START}", b"{}")
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+def test_empty_store_url_refused(evalhost_env: MotoStore, tmp_path: Path) -> None:
+    """An empty store URL is an error before any sample, not tamper-evident logs off."""
+    with pytest.raises(ValueError, match="s3://"):
+        run(agent_task(samples=1), tmp_path, tamper_evident_store="")
+    assert list(tmp_path.iterdir()) == []
 
 
 # ------------------------------------------------------------------- writer

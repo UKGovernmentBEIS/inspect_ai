@@ -433,37 +433,49 @@ def read_eval_nonce(store: str, eval_id: str, client: Any | None = None) -> str:
     key = location.key(eval_id, START)
     try:
         body = s3.get_object(Bucket=location.bucket, Key=key)["Body"].read()
-    except ClientError as ex:
+    except Exception as ex:
+        reason = error_code(ex) if isinstance(ex, ClientError) else str(ex)
         raise ValueError(
-            f"Cannot read the start record of eval {eval_id}: {error_code(ex)}."
+            f"Cannot read the start record of eval {eval_id}: {reason}."
         ) from ex
     return _parse_record(StartRecord, key, body).nonce
 
 
 def _check_settings(s3: Any, location: StoreLocation) -> list[Finding]:
-    bucket = location.bucket
+    return [
+        Finding(kind="settings", message=message)
+        for message in [
+            *_lock_problems(s3, location.bucket),
+            *_policy_problems(s3, location),
+        ]
+    ]
 
-    def finding(message: str) -> Finding:
-        return Finding(kind="settings", message=message)
 
-    findings: list[Finding] = []
-    lock = s3.get_object_lock_configuration(Bucket=bucket).get(
-        "ObjectLockConfiguration", {}
-    )
+def _lock_problems(s3: Any, bucket: str) -> list[str]:
+    try:
+        lock = s3.get_object_lock_configuration(Bucket=bucket).get(
+            "ObjectLockConfiguration", {}
+        )
+    except ClientError as ex:
+        if error_code(ex) == "ObjectLockConfigurationNotFoundError":
+            return ["Object Lock is not enabled on the bucket."]
+        return [f"Cannot read the Object Lock settings: {error_code(ex)}."]
     mode = lock.get("Rule", {}).get("DefaultRetention", {}).get("Mode")
     if lock.get("ObjectLockEnabled") != "Enabled" or mode != "COMPLIANCE":
-        findings.append(finding(f"Object Lock is not in COMPLIANCE mode: {lock}"))
+        return [f"Object Lock is not in COMPLIANCE mode: {lock}"]
+    return []
+
+
+def _policy_problems(s3: Any, location: StoreLocation) -> list[str]:
     try:
-        policy = json.loads(s3.get_bucket_policy(Bucket=bucket)["Policy"])
-    except s3.exceptions.ClientError:
+        policy = json.loads(s3.get_bucket_policy(Bucket=location.bucket)["Policy"])
+    except ClientError as ex:
+        if error_code(ex) != "NoSuchBucketPolicy":
+            return [f"Cannot read the bucket policy: {error_code(ex)}."]
         policy = {}
-    if not any(
-        _requires_if_none_match(st, location) for st in policy.get("Statement", [])
-    ):
-        findings.append(
-            finding("No bucket policy statement denies a put without If-None-Match.")
-        )
-    return findings
+    if any(_requires_if_none_match(st, location) for st in policy.get("Statement", [])):
+        return []
+    return ["No bucket policy statement denies a put without If-None-Match."]
 
 
 def _requires_if_none_match(statement: dict[str, Any], location: StoreLocation) -> bool:
@@ -476,8 +488,9 @@ def _requires_if_none_match(statement: dict[str, Any], location: StoreLocation) 
         and statement.get("Principal") in ("*", {"AWS": "*"})
         and any(a in ("s3:PutObject", "s3:*", "*") for a in actions)
         and any(_covers_prefix(r, location) for r in resources)
-        and statement.get("Condition", {}).get("Null", {}).get("s3:if-none-match")
-        == "true"
+        # the whole condition: AWS joins conditions with AND, so any other
+        # one narrows the deny
+        and statement.get("Condition") == {"Null": {"s3:if-none-match": "true"}}
     )
 
 
