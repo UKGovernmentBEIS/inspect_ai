@@ -604,8 +604,36 @@ def _failing_sandbox_init(failures: int) -> Generator[None, None, None]:
         _FailingInitSandbox.calls = 0
 
 
+class OrderedSampleHooks(Hooks):
+    """Records sample lifecycle callbacks in the order they fire."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int | None]] = []
+
+    async def on_sample_init(self, data: SampleInit) -> None:
+        self.calls.append(("init", None))
+
+    async def on_sample_start(self, data: SampleStart) -> None:
+        self.calls.append(("start", None))
+
+    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+        self.calls.append(("attempt_start", data.attempt))
+
+    async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+        self.calls.append(("attempt_end", data.attempt))
+
+    async def on_sample_end(self, data: SampleEnd) -> None:
+        self.calls.append(("end", None))
+
+
+@pytest.fixture
+def ordered_sample_hooks() -> Generator[OrderedSampleHooks, None, None]:
+    yield from _create_mock_hooks("test_ordered_sample_hooks", OrderedSampleHooks)
+
+
 def test_sample_start_fires_on_first_attempt_that_starts(
     mock_hooks: MockHooks,
+    ordered_sample_hooks: OrderedSampleHooks,
 ) -> None:
     with _failing_sandbox_init(failures=1):
         log = eval(
@@ -629,6 +657,15 @@ def test_sample_start_fires_on_first_attempt_that_starts(
     assert len(mock_hooks.sample_end_events) == 1
     sample_uuid = mock_hooks.sample_init_events[0].sample_id
     assert mock_hooks.sample_start_events[0].sample_id == sample_uuid
+    assert ordered_sample_hooks.calls == [
+        ("init", None),
+        ("start", None),
+        ("attempt_start", 2),
+        ("attempt_end", 2),
+        ("attempt_start", 3),
+        ("attempt_end", 3),
+        ("end", None),
+    ]
 
 
 def test_sample_failing_before_start_is_not_scored_or_cleaned_up(

@@ -76,7 +76,10 @@ The code anchors:
   An error after sandbox entry but before the start hooks (publishing
   sandbox connections, starting the realtime sample row) is caught inside
   the sandbox context, so it is scored under `score_on_error` and runs
-  `Task.cleanup`, though no start hook fired.
+  `Task.cleanup`, though no start hook fired. The exception is a
+  `SandboxTimeoutError`: the sandbox context's handler re-raises it as a
+  `RuntimeError` to the outer handler, so a sandbox operation timeout
+  escaping initialization or the solvers skips scoring and cleanup too.
 - **retrying.** An attempt that errored with retries remaining returns a
   `_SampleRetry` to `task_run_sample`'s loop (after releasing the
   semaphore), which advances the `SampleAttempt` — error appended, sample
