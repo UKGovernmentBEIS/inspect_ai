@@ -425,9 +425,10 @@ class BedrockAPI(ModelAPI):
 
         # extract timeout settings from model_args (coerce CLI strings to int);
         # an unset read_timeout is resolved per request (see resolved_read_timeout)
-        read_timeout = model_args.pop("read_timeout", None)
         self.read_timeout: int | None = (
-            int(str(read_timeout)) if read_timeout is not None else None
+            int(str(model_args.pop("read_timeout")))
+            if "read_timeout" in model_args
+            else None
         )
         self.connect_timeout: int = int(str(model_args.pop("connect_timeout", 60)))
 
@@ -592,7 +593,8 @@ class BedrockAPI(ModelAPI):
         return "nova" in self.model_family().lower()
 
     def is_ergo(self) -> bool:
-        return "amazon.ergo" in self.model_family().lower()
+        family = self.model_family().lower()
+        return "amazon.ergo" in family or "amazon/ergo" in family
 
     def supports_nova_reasoning(self) -> bool:
         """Preserve reasoning unless the Nova model is known not to support it."""
