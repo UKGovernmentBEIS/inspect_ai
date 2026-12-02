@@ -517,15 +517,12 @@ the provider counts the thinking text with a `/v1/messages/count_tokens`
 request (`model_output_from_message` in
 `src/inspect_ai/model/_providers/anthropic.py`). Leaving thinking
 unconfigured does not avoid this: current models think adaptively by
-default, and some (Opus 5.5) cannot turn thinking off. So the guarantee
-rests on the fixtures, which keep their usage exactly as the API sent
-it: the `anthropic-messages` schema refuses a response with a non-empty
-thinking block and no `usage.output_tokens_details`, at collection like
-any other schema error. A capture that comes back that way is not
-stored; the capture script retries it with a configuration that returns
-no thinking (`reasoning_effort="none"` on a model that honours it) or
-stores a response whose usage reports the details. The schema never
-adds usage fields the API did not send. The call
+default, and some (Opus 5.5) cannot turn thinking off. So a completed
+Anthropic fixture carries no thinking block without
+`usage.output_tokens_details`, and the player's rule that fails any
+request to an endpoint other than its wire's generate endpoints (even
+one the provider swallows, as it does a failed `count_tokens`)
+enforces this at test time. The call
 setup also keeps each request sendable: the
 Anthropic adapter sets a small explicit `GenerateConfig.max_tokens`,
 consistent with its fixtures, because with the budget unset a current
