@@ -424,7 +424,12 @@ class BedrockAPI(ModelAPI):
         self.streaming: bool | None = normalize_stream_arg(streaming, "streaming")
 
         # extract timeout settings from model_args (coerce CLI strings to int)
-        self.read_timeout: int = int(str(model_args.pop("read_timeout", 60)))
+        # Ergo's 32,000-token default (see max_tokens) can take longer than 60s
+        # to generate, and Converse sends nothing until it finishes.
+        default_read_timeout = 300 if self.is_ergo() else 60
+        self.read_timeout: int = int(
+            str(model_args.pop("read_timeout", default_read_timeout))
+        )
         self.connect_timeout: int = int(str(model_args.pop("connect_timeout", 60)))
 
         # save model_args (filter out inference params that shouldn't go to session.create_client)

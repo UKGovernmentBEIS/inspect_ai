@@ -316,25 +316,32 @@ async def test_nova_generate_request(
 
 
 @pytest.mark.parametrize(
-    "model_name,max_tokens,expected_max_tokens",
+    "model_name,model_args,max_tokens,expected_max_tokens,expected_read_timeout",
     [
-        ("global.amazon.ergo-1.0", None, 32_000),
-        ("us.amazon.ergo-1.0", None, 32_000),
-        ("global.amazon.ergo-1.0", 4096, 4096),
-        ("amazon.nova-pro-v1:0", None, 2048),
+        ("global.amazon.ergo-1.0", {}, None, 32_000, 300),
+        ("us.amazon.ergo-1.0", {}, None, 32_000, 300),
+        ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
+        ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
     ],
 )
 @skip_if_trio
-async def test_ergo_default_max_tokens(
+async def test_ergo_default_max_tokens_and_read_timeout(
     monkeypatch: pytest.MonkeyPatch,
     model_name: str,
+    model_args: dict[str, Any],
     max_tokens: int | None,
     expected_max_tokens: int,
+    expected_read_timeout: int,
 ) -> None:
-    """Ergo always reasons, so the 2048 default truncated it before any answer."""
+    """Ergo always reasons, so the 2048 default stopped it before any answer.
+
+    The larger default takes longer than botocore's 60s read timeout to
+    generate without streaming, so Ergo's read timeout is raised with it.
+    """
     from inspect_ai.model import get_model
 
     captured: dict[str, Any] = {}
+    client_kwargs: dict[str, Any] = {}
 
     class Client:
         async def converse(self, **kwargs: Any) -> dict[str, Any]:
@@ -354,12 +361,17 @@ async def test_ergo_default_max_tokens(
         async def __aexit__(self, *exc: Any) -> None:
             return None
 
-    model = get_model(f"bedrock/{model_name}", streaming=False)
+    def create_client(**kwargs: Any) -> Client:
+        client_kwargs.update(kwargs)
+        return Client()
+
+    model = get_model(f"bedrock/{model_name}", streaming=False, **model_args)
     api = model.api
     assert isinstance(api, BedrockAPI)
-    monkeypatch.setattr(api.session, "create_client", lambda **kwargs: Client())
+    monkeypatch.setattr(api.session, "create_client", create_client)
     output = await model.generate(
         "What is 2 + 2?", config=GenerateConfig(max_tokens=max_tokens, cache=False)
     )
     assert output.completion == "4"
     assert captured["inferenceConfig"]["maxTokens"] == expected_max_tokens
+    assert client_kwargs["config"].read_timeout == expected_read_timeout
