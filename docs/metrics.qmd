@@ -143,6 +143,8 @@ The declaration is written to the eval log as `log.eval.headline_metric`, and th
 
 The `grouped()` function applies a given metric to subgroups of samples defined by a key in sample `metadata`, creating a separate metric for each group along with an `"all"` metric that aggregates across all samples or groups. Each sample must have a value for whatever key is used for grouping.
 
+The aggregate is listed first and supplies the default headline when `grouped()` is the first metric of the first score. Groups follow in order by the string form of their values. With `all=False`, declare a `headline_metric` to choose the group to display.
+
 For example, let's say you wanted to create a separate accuracy metric for each distinct "category" variable defined in `Sample` metadata:
 
 ``` python
@@ -199,7 +201,7 @@ from inspect_ai.scorer import value_to_float
 aggregate("verdict", mean(), to_float=value_to_float())
 ```
 
-Samples where the key is missing (or present but `None`) are routed through `on_missing`: `"error"` (the default) raises, `"skip"` excludes the sample, and `"zero"` counts it as `0.0`. A per-key `NaN` is always treated as unscored and skipped, matching how the framework handles NaN scores elsewhere. If every sample is filtered out, `aggregate()` returns `NaN`.
+Samples where the key is missing (or present but `None`) are routed through `on_missing`: `"error"` (the default) raises, `"skip"` excludes the sample, and `"zero"` counts it as `0.0`. A per-key `NaN` is always treated as unscored and skipped, matching how the framework handles NaN scores elsewhere. If every sample is filtered out, `aggregate()` returns `NaN`. Per-key metrics (`metrics={"key": [...]}`) have no `on_missing` setting and treat `None` as unscored; see [Missing and unscored values](scoring-policy.qmd#missing-and-unscored-values).
 
 ## Clustered Stderr
 
@@ -393,8 +395,10 @@ Inspect includes several built in reducers which are summarised below.
 
 : {tbl-colwidths="\[30,70\]"}
 
+Every built-in reducer leaves out unscored (`NaN`) values. The reducers that accept dictionary scores (all except `collect`, which takes scalar scores only) also leave out `None` values under a key. A key that is `None` in every epoch reduces to `None`, so `aggregate()` can still apply `on_missing` to it. Otherwise, a value with nothing left to reduce is unscored. `majority` counts left-out values toward the panel size, `pass_at_{k}` and `pass_k_{k}` are unscored when fewer than `k` values remain, and `at_least_{k}` reduces to `0` when at least one but fewer than `k` values remain. A custom `value_to_float` passed to a reducer should return `NaN` for a `NaN` value, so that the value stays left out. See [Missing and unscored values](scoring-policy.qmd#missing-and-unscored-values).
+
 ::: callout-note
-The built in reducers will compute a reduced `value` for the score and populate the fields `answer` and `explanation` only if their value is equal across all epochs. The `metadata` field will always be reduced to the value of `metadata` in the first epoch. If your custom metrics function needs differing behavior for reducing fields, you should also implement your own custom reducer and merge or preserve fields in some way.
+The built in reducers will compute a reduced `value` for the score and populate the fields `answer`, `explanation`, and `reason` only if their value is equal across all epochs. The `metadata` field will always be reduced to the value of `metadata` in the first epoch, except that `majority` sets a `panel` key in it that records each epoch's vote, replacing any `panel` key already there. If your custom metrics function needs differing behavior for reducing fields, you should also implement your own custom reducer and merge or preserve fields in some way.
 :::
 
 ### Custom Reducers

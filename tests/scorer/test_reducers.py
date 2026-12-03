@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from functools import reduce
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -17,12 +18,21 @@ from inspect_ai._eval.task.results import (
 )
 from inspect_ai._util.registry import registry_info
 from inspect_ai.dataset import Sample
-from inspect_ai.log import ProvenanceData, edit_score
+from inspect_ai.log import (
+    ProvenanceData,
+    edit_score,
+    read_eval_log,
+    recompute_metrics,
+    write_eval_log,
+)
 from inspect_ai.scorer import (
     SampleScore,
     Score,
     ScoreEdit,
+    Scorer,
     ScoreReducer,
+    ScoreReducers,
+    Target,
     Value,
     ValueToFloat,
     accuracy,
@@ -37,11 +47,13 @@ from inspect_ai.scorer import (
     median_score,
     mode_score,
     score_reducer,
+    scorer,
     value_to_float,
 )
 from inspect_ai.scorer._reducer import create_reducers
 from inspect_ai.scorer._reducer.reducer import pass_at, pass_k
 from inspect_ai.scorer._reducer.registry import reducer_log_name
+from inspect_ai.solver import TaskState
 
 avg_reducer = mean_score()
 median_reducer = median_score()
@@ -374,6 +386,90 @@ def test_dict_stat_nan_key_stays_nan_when_mixed_with_none() -> None:
     reduced = avg_reducer(scores).value
     assert isinstance(reduced, dict)
     assert _is_nan(reduced["x"])
+
+
+_NAN = float("nan")
+
+# Reduced value of one dict key across epochs for every built-in reducer that
+# accepts dict scores. Every reducer skips None, keeps an all-None key as None
+# (so aggregate(on_missing=...) still sees it as missing), and gives NaN when
+# only NaN is left. majority counts None and NaN toward the panel size.
+_NONE_REDUCTION_REDUCERS: dict[str, ScoreReducer] = {
+    "mean": mean_score(),
+    "median": median_score(),
+    "pass_at_1": pass_at(1),
+    "pass_k_1": pass_k(1),
+    "mode": mode_score(),
+    "majority": majority_score(),
+    "max": max_score(),
+    "at_least_1": at_least(1),
+}
+_NONE_REDUCTION_CASES: list[tuple[list[float | int | None], list[Any]]] = [
+    # epochs           mean  median pass@1 pass^1 mode  majority max   at_least_1
+    ([1, None], [1, 1, 1, 1, 1, _NAN, 1, 1]),
+    ([0, None], [0, 0, 0, 0, 0, _NAN, 0, 0]),
+    ([None, None], [None] * 8),
+    ([1, None, None], [1, 1, 1, 1, 1, _NAN, 1, 1]),
+    ([-1, None], [-1, -1, 0, 0, -1, _NAN, -1, 0]),
+    ([_NAN, None], [_NAN] * 8),
+]
+
+
+@pytest.mark.parametrize(
+    "epochs,expected",
+    _NONE_REDUCTION_CASES,
+    ids=[str(epochs) for epochs, _ in _NONE_REDUCTION_CASES],
+)
+def test_dict_reducers_treat_none_consistently(
+    epochs: list[float | int | None], expected: list[Any]
+) -> None:
+    scores = [Score(value={"k": value}) for value in epochs]
+    for (name, reducer), want in zip(_NONE_REDUCTION_REDUCERS.items(), expected):
+        reduced = reducer(scores).value
+        assert isinstance(reduced, dict)
+        got = reduced["k"]
+        if want is None:
+            assert got is None, name
+        elif _is_nan(want):
+            assert _is_nan(got), f"{name}: {got!r}"
+        else:
+            assert got == want, f"{name}: {got!r}"
+
+
+@pytest.mark.parametrize("name", list(_NONE_REDUCTION_REDUCERS))
+def test_root_unscored_epoch_with_none_key_is_unscored(name: str) -> None:
+    # Score.unscored() is NaN for every key, so it combines with a None key
+    # the same way a NaN under the key does.
+    reducer = _NONE_REDUCTION_REDUCERS[name]
+    reduced = reducer([Score.unscored(), Score(value={"k": None})]).value
+    assert isinstance(reduced, dict) and _is_nan(reduced["k"])
+
+
+def test_at_least_counts_only_usable_values() -> None:
+    # None and NaN can't count toward k, so too few usable values is a miss.
+    # A threshold of 0 would count None as a hit if it were converted to 0.0.
+    reduce = at_least(2, value=0)
+    for missing in [None, _NAN]:
+        scores = [Score(value={"k": 1}), Score(value={"k": missing})]
+        assert reduce(scores).value == {"k": 0}
+
+
+def test_dict_stat_leaves_out_nan_like_scalars_with_custom_converter() -> None:
+    # A converter that does not preserve NaN sees it in every shape, as before.
+    reduce = mean_score(value_to_float=lambda v: float(v == "pass"))
+    nan_epoch = Score(value={"k": _NAN})
+    assert reduce([Score(value={"k": "pass"}), nan_epoch]).value == {"k": 0.5}
+    assert reduce([Score(value="pass"), Score(value=_NAN)]).value == 0.5
+
+
+def test_majority_counts_none_toward_panel() -> None:
+    # None withholds a vote without lowering the bar: 2 of 3 is a majority,
+    # 1 of 3 is not, and None never wins.
+    reduce = majority_score()
+    assert reduce([Score(value={"k": v}) for v in [1, 1, None]]).value == {"k": 1}
+    for votes in ([1, None, None], [1, None, _NAN]):
+        reduced = reduce([Score(value={"k": v}) for v in votes]).value
+        assert isinstance(reduced, dict) and _is_nan(reduced["k"])
 
 
 def test_score_unscored() -> None:
@@ -878,7 +974,10 @@ def test_score_reducer():
     assert log.eval.config.epochs_reducer == ["max"]
 
     log = score(
-        eval_with_reducer(), match(), epochs_reducer=[mode_score(), mean_score()]
+        eval_with_reducer(),
+        match(),
+        epochs_reducer=[mode_score(), mean_score()],
+        action="overwrite",
     )
     assert log.eval.config.epochs_reducer == ["mode", "mean"]
 
@@ -886,6 +985,95 @@ def test_score_reducer():
 def test_score_no_reducer():
     log = score(eval_no_reducer(), match())
     assert log.eval.config.epochs_reducer == []
+
+
+@pytest.mark.parametrize(
+    ("recorded", "requested", "reason"),
+    [
+        ("mean", "max", "names"),
+        (None, "max", "names"),
+        ([], "mean", "disabled"),
+        ("at_least_2", at_least(3), "names"),
+        (["mean", "max"], ["max", "mean"], "names"),
+        (None, mean_score(value_to_float(correct="I")), "parameters"),
+        ("mean", mean_score(value_to_float(correct="I")), "parameters"),
+        (None, mean_score(value_to_float()), "parameters"),
+        ("at_least_3", at_least(3, value=0.5), "parameters"),
+    ],
+)
+def test_score_append_rejects_different_reducer_before_scoring(
+    recorded: str | list[str] | None, requested: ScoreReducers, reason: str
+) -> None:
+    task = Task(dataset=[Sample(input="hi", target="hello")], scorer=match())
+    log = eval(task, model="mockllm/model", epochs=Epochs(3, recorded))[0]
+    original_header = log.eval.config.epochs_reducer
+    calls: list[int] = []
+
+    @scorer(metrics=[accuracy()])
+    def counting_scorer() -> Scorer:
+        async def assess(state: TaskState, target: Target) -> Score:
+            calls.append(state.epoch)
+            return Score(value=1)
+
+        return assess
+
+    with pytest.raises(ValueError, match=reason):
+        score(log, counting_scorer(), epochs_reducer=requested, copy=False)
+
+    assert calls == []
+    assert log.eval.config.epochs_reducer == original_header
+
+
+@pytest.mark.parametrize(
+    ("recorded", "requested", "expected_accuracy"),
+    [
+        (None, "mean", 1 / 3),
+        (["mean"], mean_score(), 1 / 3),
+        (["at_least_2"], at_least(2), 0),
+        (["mean", "max"], [mean_score(), max_score()], 1 / 3),
+    ],
+)
+def test_score_append_matching_reducers_survive_recompute(
+    recorded: list[str] | None,
+    requested: ScoreReducers,
+    expected_accuracy: float,
+    tmp_path: Path,
+) -> None:
+    @scorer(metrics=[accuracy()])
+    def first_epoch_correct() -> Scorer:
+        async def assess(state: TaskState, target: Target) -> Score:
+            return Score(value="C" if state.epoch == 1 else "I")
+
+        return assess
+
+    task = Task(
+        dataset=[Sample(input="hi", target="hello")], scorer=first_epoch_correct()
+    )
+    log = eval(task, model="mockllm/model", epochs=Epochs(3, recorded))[0]
+    log = score(log, match(), epochs_reducer=requested)
+    path = tmp_path / "appended.eval"
+    write_eval_log(log, path)
+    log = read_eval_log(path)
+
+    assert log.eval.config.epochs_reducer == recorded
+    assert log.results is not None
+    scores = log.results.scores
+    expected_labels = recorded if recorded is not None else [None]
+    assert [row.reducer for row in scores] == expected_labels * 2
+    assert scores[0].metrics["accuracy"].value == pytest.approx(expected_accuracy)
+    reductions = log.reductions
+    recompute_metrics(log)
+    assert log.results.scores == scores
+    assert log.reductions == reductions
+
+
+def test_first_score_can_choose_reducer() -> None:
+    task = Task(dataset=[Sample(input="hi", target="hello")])
+    log = eval(task, model="mockllm/model", epochs=2)[0]
+    log = score(log, match(), epochs_reducer="max")
+    assert log.eval.config.epochs_reducer == ["max"]
+    assert log.results is not None
+    assert log.results.scores[0].reducer == "max"
 
 
 def test_main_reducer():

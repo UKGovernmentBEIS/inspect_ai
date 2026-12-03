@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 
 
 Scorers: TypeAlias = (
-    "Scorer" | "Scanner[Transcript]" | Sequence["Scorer" | "Scanner[Transcript]"]
+    "Scorer | Scanner[Transcript] | Sequence[Scorer | Scanner[Transcript]]"
 )
 """Set of scorers."""
 

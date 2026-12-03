@@ -25,6 +25,7 @@ from inspect_ai.log._log import (
 from inspect_ai.log._metric import LogMetrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
 from inspect_ai.log._recorders.eval import EvalRecorder, _sample_filename
+from inspect_ai.log._sentinel_stats import SentinelEvalStats, add_sample_sentinel_stats
 from inspect_ai.model._model_output import ModelUsage
 
 from ._read import CrashedEvalLog, read_flushed_sample
@@ -402,12 +403,15 @@ class _StatsAccumulator:
         self._started_at: str | None = crashed.eval.created
         self._model_usage: dict[str, ModelUsage] = {}
         self._role_usage: dict[str, ModelUsage] = {}
+        self._sentinel_stats: dict[str, SentinelEvalStats] = {}
 
     def add_sample(self, sample: EvalSample) -> None:
         self._add_stats(sample.started_at, sample.model_usage, sample.role_usage)
+        add_sample_sentinel_stats(self._sentinel_stats, sample.sentinel_stats)
 
     def add_summary(self, summary: EvalSampleSummary) -> None:
         self._add_stats(summary.started_at, summary.model_usage, summary.role_usage)
+        add_sample_sentinel_stats(self._sentinel_stats, summary.sentinel_stats)
 
     def _add_stats(
         self,
@@ -433,4 +437,5 @@ class _StatsAccumulator:
             completed_at=(completed_at or datetime.now(timezone.utc)).isoformat(),
             model_usage=self._model_usage,
             role_usage=self._role_usage,
+            sentinel_stats=self._sentinel_stats or None,
         )

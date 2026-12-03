@@ -1,1 +1,5 @@
 /.release-please-manifest.json   @jjallaire @dragonstyle @epatey
+
+# Sandbox tools release workflows. sandbox-tools-publish.yml holds the S3 upload credentials.
+/.github/workflows/sandbox-tools-build.yml   @dragonstyle @epatey @jjallaire @ransomr
+/.github/workflows/sandbox-tools-publish.yml @dragonstyle @epatey @jjallaire @ransomr

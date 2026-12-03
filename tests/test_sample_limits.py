@@ -392,18 +392,18 @@ def test_turn_limit():
     )
 
     log = eval(task, model=model)[0]
-    # turn_limit(2) allows 2 generations; the 3rd records the turn and exceeds.
+    # turn_limit(2) allows 2 generations; the 3rd is refused before dispatch.
     total_generations = sum(
         usage.total_tokens for usage in log.stats.model_usage.values()
     )
-    assert total_generations == 3
+    assert total_generations == 2
     check_limit_event(log, "turn")
     # The limit which halted the sample is recorded on the sample.
     assert log.samples
     assert log.samples[0].limit is not None
     assert log.samples[0].limit.type == "turn"
     assert log.samples[0].limit.limit == turn_limit
-    assert log.samples[0].limit.reason == "Turn limit exceeded. value: 3; limit: 2"
+    assert log.samples[0].limit.reason == "Turn limit reached. value: 2; limit: 2"
 
 
 def test_turn_limit_does_not_apply_to_scorer():
@@ -1752,4 +1752,4 @@ def test_live_anthropic_working_time() -> None:
 
 @skip_if_no_google
 def test_live_google_working_time() -> None:
-    _check_live_working_time("google/gemini-2.5-flash")
+    _check_live_working_time("google/gemini-3.5-flash-lite")

@@ -298,7 +298,9 @@ def _note_lost(received: ReceivedCall) -> None:
     sidecars = task_sidecars()
     active = sample_active()
     if sidecars is not None and active is not None:
-        sidecars.lost_monitor_state(active.sample_uuid, attempt_number(active))
+        sidecars.lost_monitor_state(
+            active.sample_uuid, attempt_number(active), received.sidecar.origin
+        )
 
 
 def _refusal(

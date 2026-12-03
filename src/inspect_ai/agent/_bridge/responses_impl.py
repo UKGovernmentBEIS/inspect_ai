@@ -1,7 +1,8 @@
+import copy
 import json
 from logging import getLogger
 from time import time
-from typing import Any, Iterable, Sequence, cast
+from typing import Any, Iterable, Mapping, Sequence, cast
 
 from openai.types.responses import (
     Response,
@@ -46,13 +47,14 @@ from openai.types.responses.response_custom_tool_call_output_param import (
 from openai.types.responses.response_function_web_search import (
     Action as WebSearchAction,
 )
+from openai.types.responses.response_input_item_param import (
+    ItemReference,
+    Message,
+    ToolSearchCall,
+)
 from openai.types.responses.response_input_item_param import McpCall as McpCallParam
 from openai.types.responses.response_input_item_param import (
     McpListTools as McpListToolsParam,
-)
-from openai.types.responses.response_input_item_param import (
-    Message,
-    ToolSearchCall,
 )
 from openai.types.responses.response_output_item import (
     McpCall,
@@ -108,6 +110,7 @@ from inspect_ai.model._openai_responses import (
     is_custom_tool_param,
     is_function_call_output,
     is_function_tool_param,
+    is_item_reference,
     is_mcp_tool_param,
     is_namespace_tool_param,
     is_response_code_interpreter_call,
@@ -354,7 +357,14 @@ async def inspect_responses_api_request_impl(
 
     debug_log("SCAFFOLD INPUT", input)
 
-    messages = messages_from_responses_input(input, tools, model_name)
+    messages = messages_from_responses_input(
+        input,
+        tools,
+        model_name,
+        output_items=cast(
+            Mapping[str, ResponseInputItemParam], bridge._responses_output_items
+        ),
+    )
     await validate_bridge_media(bridge, messages)
     debug_log("INSPECT MESSAGES", messages)
 
@@ -433,20 +443,31 @@ async def inspect_responses_api_request_impl(
         usage=responses_model_usage(output.usage),
     )
     debug_log("SCAFFOLD RESPONSE", response)
-    transported = messages_from_responses_input(
-        [
-            cast(
-                ResponseInputItemParam,
-                item.model_dump(mode="json", exclude_none=True),
+    output_item_params = [
+        cast(
+            ResponseInputItemParam,
+            item.model_dump(mode="json", exclude_none=True),
+        )
+        for item in response.output
+    ]
+    emitted_output_items: list[tuple[str, dict[str, Any]]] = []
+    for output_item in output_item_params:
+        item_id = output_item.get("id")
+        if isinstance(item_id, str) and item_id:
+            emitted_output_items.append(
+                (item_id, copy.deepcopy(cast(dict[str, Any], output_item)))
             )
-            for item in response.output
-        ],
+    transported = messages_from_responses_input(
+        output_item_params,
         tools,
         model_name,
     )
 
     # update state if we have more messages than the last generation
     await bridge._track_state(messages, output, [transported])
+
+    for item_id, output_item_copy in emitted_output_items:
+        bridge._responses_output_items[item_id] = output_item_copy
 
     return response
 
@@ -1017,10 +1038,31 @@ def generate_config_from_openai_responses(json_data: dict[str, Any]) -> Generate
     return config
 
 
+def _resolve_item_reference(
+    item: ItemReference,
+    output_items: Mapping[str, ResponseInputItemParam] | None,
+) -> ResponseInputItemParam:
+    """Resolve an `item_reference` against output items emitted by this bridge."""
+    item_id = item.get("id")
+    if (
+        isinstance(item_id, str)
+        and item_id
+        and output_items is not None
+        and item_id in output_items
+    ):
+        return copy.deepcopy(output_items[item_id])
+    raise BridgePolicyError(
+        f"item_reference id {item_id!r} is unknown to this agent bridge; "
+        "set store: false so the client resends full input items"
+    )
+
+
 def messages_from_responses_input(
     input: str | list[ResponseInputItemParam],
     tools: list[ToolInfo | Tool],
     model_name: str | None = None,
+    *,
+    output_items: Mapping[str, ResponseInputItemParam] | None = None,
 ) -> list[ChatMessage]:
     # enture input is a list
     if isinstance(input, str):
@@ -1278,6 +1320,9 @@ def messages_from_responses_input(
             pending_assistant_message_params.clear()
 
     for item in input:
+        if is_item_reference(item):
+            item = _resolve_item_reference(item, output_items)
+
         # accumulate assistant message params until we clear the assistant message
         if is_assistant_message_param(item):
             pending_assistant_message_params.append(item)
@@ -1417,7 +1462,6 @@ def messages_from_responses_input(
             # LocalShellCall
             # LocalShellCallOutput
             # ResponseFileSearchToolCallParam
-            # ItemReference
             raise RuntimeError(
                 f"Type {item['type']} is not supported by the agent bridge"
             )

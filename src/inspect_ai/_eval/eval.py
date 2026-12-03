@@ -110,6 +110,7 @@ from inspect_ai.util._display import (
     DisplayType,
     display_type,
     display_type_initialized,
+    init_call_display_type,
     init_display_type,
 )
 from inspect_ai.util._limit import TokenLimit, token_limit_fields
@@ -314,9 +315,9 @@ def eval(
             file on disk (defaults to None, which keeps all samples in memory).
         max_tasks: Maximum number of tasks to run in parallel
             (defaults to number of models being evaluated). A task cancelled
-            before it starts is started outside this limit and ends at once
-            with an error log reporting the cancellation, so it never takes a
-            slot.
+            before it starts (`inspect ctl task cancel` or `drain`) is started
+            outside this limit and ends at once with an error log reporting
+            the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to
             run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider)
@@ -602,9 +603,9 @@ async def eval_async(
             file on disk (defaults to None, which keeps all samples in memory).
         max_tasks: Maximum number of tasks to run in parallel
             (defaults to number of models being evaluated). A task cancelled
-            before it starts is started outside this limit and ends at once
-            with an error log reporting the cancellation, so it never takes a
-            slot.
+            before it starts (`inspect ctl task cancel` or `drain`) is started
+            outside this limit and ends at once with an error log reporting
+            the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
@@ -815,24 +816,33 @@ async def _eval_async_inner(
     if _eval_async_running:
         raise RuntimeError("Multiple concurrent calls to eval_async are not allowed.")
 
+    # before the running flag, which keeps the display type from changing
+    _init_full_display_without_task_app()
+
     _eval_async_running = True
 
-    # if we are called outside of eval() then set display type to "plain"
-    if not display_type_initialized():
-        init_display_type("plain")
+    # the main try/finally below clears the flag; clear it here if startup
+    # fails before reaching it
+    try:
+        # if we are called outside of eval() then set display type to "plain"
+        if not display_type_initialized():
+            init_display_type("plain")
 
-    # resolve model and task args
-    model_args = resolve_args(model_args)
-    task_args = resolve_args(task_args)
+        # resolve model and task args
+        model_args = resolve_args(model_args)
+        task_args = resolve_args(task_args)
 
-    # apply model cost config
-    if isinstance(model_cost_config, str):
-        cost_data = resolve_args(model_cost_config)
-        for cost_model_name, cost in cost_data.items():
-            set_model_cost(cost_model_name, ModelCost(**cost))
-    elif isinstance(model_cost_config, dict):
-        for k, v in model_cost_config.items():
-            set_model_cost(k, v)
+        # apply model cost config
+        if isinstance(model_cost_config, str):
+            cost_data = resolve_args(model_cost_config)
+            for cost_model_name, cost in cost_data.items():
+                set_model_cost(cost_model_name, ModelCost(**cost))
+        elif isinstance(model_cost_config, dict):
+            for k, v in model_cost_config.items():
+                set_model_cost(k, v)
+    except BaseException:
+        _eval_async_running = False
+        raise
 
     run_id = uuid()
 
@@ -888,6 +898,23 @@ async def _eval_async_inner(
             )
 
         resolve_model_costs(resolved_tasks, cost_limit)
+
+        # a model created from a log (eval-retry) can have redacted credentials:
+        # refuse them here rather than in every sample. A model passed as a
+        # task or solver argument is not checked: it refuses at its first
+        # request, which can be after the solver has run. A check here would
+        # also refuse a model the run never calls.
+        for resolved_task in resolved_tasks:
+            resolved_task.model._refuse_redacted_credentials(
+                resolved_task.model.config.merge(
+                    resolved_task.task.config.merge(GenerateConfig(**kwargs))
+                )
+            )
+            for role_models in (resolved_task.model_roles or {}).values():
+                for role_model in (
+                    role_models if isinstance(role_models, list) else [role_models]
+                ):
+                    role_model._refuse_redacted_credentials(role_model.config)
 
         # make every resolved task's model addressable by the model pause
         # directives up-front, ahead of the dispatcher's own registration
@@ -978,9 +1005,10 @@ async def _eval_async_inner(
             else None,
             approval=config_from_approval_policies(approval) if approval else None,
             review=config_from_review_policies(review) if review else None,
-            sentinel=sentinel_config(eval_sentinel)
+            sentinel=sentinel_config(eval_sentinel, relative_to=os.getcwd())
             if eval_sentinel is not None
             else None,
+            sentinel_proxy=sentinel_proxy,
             notification=notification,
             fail_on_error=fail_on_error,
             continue_on_fail=continue_on_fail,
@@ -1361,9 +1389,9 @@ def eval_retry(
             (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel
             (defaults to number of models being evaluated). A task cancelled
-            before it starts is started outside this limit and ends at once
-            with an error log reporting the cancellation, so it never takes a
-            slot.
+            before it starts (`inspect ctl task cancel` or `drain`) is started
+            outside this limit and ends at once with an error log reporting
+            the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to
             run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider)
@@ -1451,7 +1479,7 @@ def eval_retry(
             re-run). A finalized log lives at
             `<name>-recovered.eval` alongside the crashed log rather than in
             `log_dir`, so read its location from `EvalLog.location`.
-        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. Defaults to what the log records. Experimental: not yet a stable API; may change without notice.
         incomplete_max: Safety threshold for `incomplete_action="error"`
             (count if >= 1, or proportion of expected samples if strictly
             less than 1, so `1.0` means one sample, not 100%): when more
@@ -1617,9 +1645,9 @@ async def eval_retry_async(
         max_samples: Maximum number of samples to run in parallel within each task
            (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel (default is 1).
-            A task cancelled before it starts is started outside this limit and
-            ends at once with an error log reporting the cancellation, so it
-            never takes a slot.
+            A task cancelled before it starts (`inspect ctl task cancel` or
+            `drain`) is started outside this limit and ends at once with an
+            error log reporting the cancellation, so it never takes a slot.
         max_subprocesses: Maximum number of subprocesses to run in parallel (default is the number of processors available to the eval)
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         sandbox_cleanup: Cleanup sandbox environments after task completes
@@ -1685,7 +1713,7 @@ async def eval_retry_async(
             re-run). A finalized log lives at
             `<name>-recovered.eval` alongside the crashed log rather than in
             `log_dir`, so read its location from `EvalLog.location`.
-        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. Defaults to what the log records. Experimental: not yet a stable API; may change without notice.
         incomplete_max: Safety threshold for `incomplete_action="error"`
             (count if >= 1, or proportion of expected samples if strictly
             less than 1, so `1.0` means one sample, not 100%): when more
@@ -1857,6 +1885,11 @@ async def eval_retry_async(
         approval = eval_log.eval.config.approval
         review = eval_log.eval.config.review
         sentinel = eval_log.eval.config.sentinel
+        retry_sentinel_proxy = (
+            sentinel_proxy
+            if sentinel_proxy is not None
+            else eval_log.eval.config.sentinel_proxy
+        )
         notification: bool | str | None = eval_log.eval.config.notification
         message_limit = eval_log.eval.config.message_limit
         config_token_limit = eval_log.eval.config.token_limit
@@ -2007,7 +2040,7 @@ async def eval_retry_async(
                 approval=approval,
                 review=review,
                 sentinel=sentinel,
-                sentinel_proxy=sentinel_proxy,
+                sentinel_proxy=retry_sentinel_proxy,
                 notification=notification,
                 log_level=log_level,
                 log_level_transcript=log_level_transcript,
@@ -2178,6 +2211,40 @@ def eval_resolve_tasks(
     return resolved_tasks, approval, review
 
 
+def _init_full_display_without_task_app() -> None:
+    """Use "rich" in place of "full" when no textual task app is running.
+
+    The full (textual) display needs the task app that eval() runs. An
+    eval_async() or eval_retry_async() called outside eval() has none, so it
+    uses "rich". If that change is refused because other Rich output uses a
+    textual display, raises PrerequisiteError rather than run without the app.
+    """
+    from inspect_ai._display.core.active import active_display, display
+    from inspect_ai._display.textual.display import TextualDisplay
+
+    if not display_type_initialized() or display_type() != "full":
+        return
+
+    # "full" uses the textual display only on a terminal; its app stays on
+    # the display after eval() returns, so check that it is running
+    active = display()
+    if not isinstance(active, TextualDisplay):
+        return
+    app = getattr(active, "app", None)
+    if app is not None and app.is_running:
+        return
+
+    if init_display_type("rich") == "full" and isinstance(
+        active_display(), TextualDisplay
+    ):
+        raise PrerequisiteError(
+            "eval_async() can't use the 'full' display outside eval(), and "
+            "can't change to the 'rich' display while other Rich output is "
+            "open. Set INSPECT_DISPLAY to 'rich' or 'plain', or call "
+            "eval_async() after that output closes."
+        )
+
+
 def init_eval_display(
     display: DisplayType | None,
     trace: bool | None,
@@ -2197,9 +2264,12 @@ def init_eval_display(
     # apply default and init
     if not run_samples:
         display = "none"
-    else:
-        display = display or display_type()
-    init_display_type(display)
+    if display is None:
+        # the project .env can set INSPECT_DISPLAY
+        from inspect_ai._util.dotenv import init_dotenv
+
+        init_dotenv()
+    init_call_display_type(display)
 
     # adapt task/samples as required if we are in conversation mode
     if display_type() == "conversation":

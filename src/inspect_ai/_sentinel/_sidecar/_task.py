@@ -11,6 +11,7 @@ import anyio
 from pydantic_core import to_jsonable_python
 
 from inspect_ai._util.exception import SampleRefusedError
+from inspect_ai.log._sentinel_stats import SentinelStats
 from inspect_ai.model._model import Model, ModelAPI
 from inspect_ai.util._store import Store
 
@@ -26,7 +27,9 @@ from ._endpoint import (
     SidecarCallError,
     probe,
     proxy_client,
+    without_credentials,
 )
+from ._stats import AttemptTally, SampleTotals, parse_sample_totals
 
 if TYPE_CHECKING:
     from inspect_ai.log._samples import ActiveSample
@@ -101,12 +104,16 @@ class TaskSidecars:
         # other credentials reach the same sidecar, which keeps one token for
         # the eval
         self._access: dict[str, EvalAccess] = {}
+        # the name of each sidecar's sentinel, by its origin, for its stats' key
+        self._sentinels: dict[str, str | None] = {}
+        # each sidecar's number among those at its proxy's address, by origin
+        self._numbers: dict[str, int] = {}
         # the models each attempt at a sample called with no sidecar behind
         # them, by the sample's uuid, so each is noted in its transcript once
         self._unjudged: dict[str, set[tuple[int, str]]] = {}
         # the attempts at each sample whose monitor state a sidecar said it
         # lost, by the sample's uuid
-        self._lost: dict[str, set[int]] = {}
+        self._lost: dict[str, set[tuple[str, int]]] = {}
         # whether the task was warned that a sidecar withholds monitor state
         self._warned_withheld = False
 
@@ -153,16 +160,19 @@ class TaskSidecars:
                         ),
                         "metadata": to_jsonable_python(sample.metadata),
                     },
+                    first_attempt=attempt == 1,
                 )
             )
         return registration
 
-    def lost_monitor_state(self, sample_uuid: str, attempt_number: int) -> None:
+    def lost_monitor_state(
+        self, sample_uuid: str, attempt_number: int, origin: str
+    ) -> None:
         """Note that a sidecar said it lost an attempt's sample partway through, so the attempt's monitor state is never copied: what the sidecar holds for it began afresh.
 
         A sidecar can say so before the eval finds it restarted: it answers that it holds no sample it had accepted, or no record of a call it was required to judge. A restart the eval finds itself needs no note here.
         """
-        self._lost.setdefault(sample_uuid, set()).add(attempt_number)
+        self._lost.setdefault(sample_uuid, set()).add((origin, attempt_number))
 
     def note_unjudged(self, sample_uuid: str, attempt_number: int, model: str) -> bool:
         """Note that an attempt at a sample called a model with no sidecar behind it; whether this is the attempt's first such call to the model."""
@@ -209,7 +219,7 @@ class TaskSidecars:
                     )
                 except SidecarCallError as ex:
                     logger.warning(
-                        f"The sentinel sidecar at {origin} couldn't be told the sample {sample_uuid} ended: {ex}"
+                        f"The sentinel sidecar at {without_credentials(origin)} couldn't be told the sample {sample_uuid} ended: {ex}"
                     )
 
     async def copy_monitor_state(
@@ -225,7 +235,7 @@ class TaskSidecars:
 
         Two sentinels keeping one key fail the sample, since which one a scorer reads can't be told: two sidecars, or a sidecar and a sentinel inside Inspect. A key is taken for the sentinel inside Inspect's only when the task has one. A scorer that reads monitor state with `store_as()` before the sidecar has written any puts the model's defaults into the sample store, which the copy would otherwise take for another sentinel's state. With both kinds of sentinel on one task, such a key the sentinel inside Inspect doesn't keep still fails the sample.
         """
-        through = self._attempt_sidecars(sample_uuid, attempt_number)
+        through = self._attempt_registrations(sample_uuid, attempt_number)
         if not through:
             return
         self._raise_if_monitor_state_lost(sample_uuid, attempt_number, store)
@@ -248,55 +258,99 @@ class TaskSidecars:
         # a sidecar started with --no-eval-results withholds the state on
         # purpose, which is no failure: the sample is scored all the same
         withheld = True
-        for sidecar in through:
-            with anyio.move_on_after(CALL_TIMEOUT) as scope:
-                try:
-                    result = await _call_through_any(
-                        self._clients(sample_uuid, sidecar.origin, first=sidecar),
-                        "sample_result",
-                        {"sample_uuid": sample_uuid},
-                        CALL_TIMEOUT,
-                    )
-                except SidecarCallError as ex:
-                    failed = _copy_failure(sidecar, ex)
-                    withheld = withheld and ex.code == METHOD_NOT_FOUND
-                    continue
+        # the sidecars' totals, settled once the copy is known not to be of
+        # state that began afresh
+        began = {
+            id(registration): registration.tally.copy_began()
+            for registration in through
+        }
+        answered: list[tuple[AttemptRegistration, SampleTotals | str]] = []
 
-                # the answer always holds the store, if only an empty one: an
-                # answer without one is a failed copy, never an empty store
-                kept = result.get("store")
-                if not isinstance(kept, dict):
-                    failed = f"the sentinel sidecar at {sidecar.origin} answered without the sample's store"
-                    withheld = False
-                    continue
+        def settle_answered() -> None:
+            lost = self._lost_registrations(sample_uuid, attempt_number)
+            for registration, totals in answered:
+                if registration not in lost:
+                    registration.tally.copy_answered(began[id(registration)], totals)
 
-                for key, value in kept.items():
-                    # which sentinel a scorer reads can't be told, and a
-                    # sentinel inside Inspect would carry on from the copy
-                    conflict = None
-                    if key in written_by:
-                        conflict = f"The sentinels in the sidecars at {written_by[key]} and {sidecar.origin} both keep {key!r} for the sample."
-                    elif (
-                        self.in_process_sentinel and key in store and key not in copies
-                    ):
-                        conflict = f"The sentinel inside Inspect and the one in the sidecar at {sidecar.origin} both keep {key!r} for the sample."
-                    if conflict is not None:
-                        store.set(
-                            MONITOR_STATE_COPY,
-                            {
-                                "copied": False,
-                                "reason": conflict,
-                                "keys": sorted(copies),
-                            },
+        try:
+            for registration in through:
+                assert registration.latest_request is not None
+                sidecar = registration.latest_request.through
+                with anyio.move_on_after(CALL_TIMEOUT) as scope:
+                    try:
+                        result = await _call_through_any(
+                            self._clients(sample_uuid, sidecar.origin, first=sidecar),
+                            "sample_result",
+                            {"sample_uuid": sample_uuid},
+                            CALL_TIMEOUT,
                         )
-                        raise SentinelProxyError(conflict)
-                    written_by[key] = sidecar.origin
-                    copied[key] = value
-            if scope.cancel_called:
-                failed = (
-                    f"the sentinel sidecar at {sidecar.origin} didn't answer in time"
-                )
-                withheld = False
+                    except SidecarCallError as ex:
+                        failed = _copy_failure(sidecar, ex)
+                        withheld = withheld and ex.code == METHOD_NOT_FOUND
+                        registration.tally.copy_failed(
+                            began[id(registration)],
+                            failed,
+                            withheld=ex.code == METHOD_NOT_FOUND,
+                        )
+                        continue
+
+                    # an answer that names another sample is none: its store
+                    # and its counts are that sample's
+                    named = result.get("sample_uuid")
+                    if named is not None and named != sample_uuid:
+                        failed = f"the sentinel sidecar at {sidecar.proxy_url} answered for another sample"
+                        withheld = False
+                        registration.tally.copy_failed(began[id(registration)], failed)
+                        continue
+
+                    # the answer always holds the store, if only an empty one: an
+                    # answer without one is a failed copy, never an empty store
+                    kept = result.get("store")
+                    if not isinstance(kept, dict):
+                        failed = f"the sentinel sidecar at {sidecar.proxy_url} answered without the sample's store"
+                        withheld = False
+                        registration.tally.copy_failed(began[id(registration)], failed)
+                        continue
+                    answered.append((registration, parse_sample_totals(result)))
+
+                    for key, value in kept.items():
+                        # which sentinel a scorer reads can't be told, and a
+                        # sentinel inside Inspect would carry on from the copy
+                        conflict = None
+                        if key in written_by:
+                            conflict = f"The sentinels in the sidecars at {written_by[key]} and {sidecar.proxy_url} both keep {key!r} for the sample."
+                        elif (
+                            self.in_process_sentinel
+                            and key in store
+                            and key not in copies
+                        ):
+                            conflict = f"The sentinel inside Inspect and the one in the sidecar at {sidecar.proxy_url} both keep {key!r} for the sample."
+                        if conflict is not None:
+                            store.set(
+                                MONITOR_STATE_COPY,
+                                {
+                                    "copied": False,
+                                    "reason": conflict,
+                                    "keys": sorted(copies),
+                                },
+                            )
+                            raise SentinelProxyError(conflict)
+                        written_by[key] = sidecar.proxy_url
+                        copied[key] = value
+                if scope.cancel_called:
+                    failed = f"the sentinel sidecar at {sidecar.proxy_url} didn't answer in time"
+                    withheld = False
+                    answered = [
+                        (answering, totals)
+                        for answering, totals in answered
+                        if answering is not registration
+                    ]
+                    registration.tally.copy_failed(began[id(registration)], failed)
+        finally:
+            # whatever ended the copy, such as a cancellation while a later
+            # sidecar was asked, or another sidecar's loss of the sample, what
+            # the others answered stands
+            settle_answered()
         # Asked again, as a restart may have been found while the sidecars
         # answered, as by another sample: what one answered may then have
         # begun afresh.
@@ -327,22 +381,40 @@ class TaskSidecars:
         # answer fails the sample instead, and says why
         raise SentinelProxyError(_not_scored(failed))
 
-    def _raise_if_monitor_state_lost(
-        self, sample_uuid: str, attempt_number: int, store: Store
-    ) -> None:
-        restarted = any(
-            registration.restarted_since_first_request()
-            for (_, attempt), registration in self._registrations.get(
+    def _monitor_state_lost(self, sample_uuid: str, attempt_number: int) -> bool:
+        return bool(self._lost_registrations(sample_uuid, attempt_number)) or any(
+            attempt == attempt_number
+            for _, attempt in self._lost.get(sample_uuid, set())
+        )
+
+    def _lost_registrations(
+        self, sample_uuid: str, attempt_number: int
+    ) -> list["AttemptRegistration"]:
+        # the attempt's registrations at the sidecars that lost its sample
+        lost = self._lost.get(sample_uuid, set())
+        return [
+            registration
+            for (origin, attempt), registration in self._registrations.get(
                 sample_uuid, {}
             ).items()
             if attempt == attempt_number
-        )
-        if restarted or attempt_number in self._lost.get(sample_uuid, set()):
+            and (
+                (origin, attempt) in lost
+                or registration.restarted_since_first_request()
+            )
+        ]
+
+    def _raise_if_monitor_state_lost(
+        self, sample_uuid: str, attempt_number: int, store: Store
+    ) -> None:
+        if self._monitor_state_lost(sample_uuid, attempt_number):
             # what the sidecar holds began afresh after it lost the sample,
             # so it isn't the attempt's monitor state
             lost = (
                 "the sentinel sidecar lost the sample partway through, as on a restart"
             )
+            for registration in self._lost_registrations(sample_uuid, attempt_number):
+                registration.tally.copy_failed(registration.tally.copy_began(), lost)
             self.skip_monitor_state_copy(sample_uuid, attempt_number, store, lost)
             raise SentinelProxyError(_not_scored(lost))
 
@@ -360,11 +432,49 @@ class TaskSidecars:
                 },
             )
 
+    def sample_stats(
+        self,
+        sample_uuid: str,
+        attempt_number: int,
+        cancelled: bool,
+        resumed: bool = False,
+    ) -> list[tuple[Sidecar, SentinelStats]]:
+        """The stats of each sidecar a request of the sample's final attempt was sent through, once it won't be retried, before it is logged.
+
+        Args:
+            sample_uuid: The sample's uuid.
+            attempt_number: The final attempt's number.
+            cancelled: Whether the sample was cancelled: its teardown asks the sidecars nothing.
+            resumed: Whether the attempt resumed the sample from a checkpoint.
+        """
+        stats: list[tuple[Sidecar, SentinelStats]] = []
+        for registration in self._attempt_registrations(sample_uuid, attempt_number):
+            assert registration.latest_request is not None
+            sidecar = registration.latest_request.through
+            sidecar = replace(
+                sidecar,
+                sentinel=self._sentinels.get(sidecar.origin, sidecar.sentinel),
+            )
+            stats.append(
+                (sidecar, registration.tally.stats(sidecar, cancelled, resumed))
+            )
+        return stats
+
     def _attempt_sidecars(self, sample_uuid: str, attempt_number: int) -> list[Sidecar]:
-        # the sidecars a request of the attempt was sent through: one only an
-        # earlier attempt sent through still keeps that attempt's monitor state
         return [
             registration.latest_request.through
+            for registration in self._attempt_registrations(sample_uuid, attempt_number)
+            if registration.latest_request is not None
+        ]
+
+    def _attempt_registrations(
+        self, sample_uuid: str, attempt_number: int
+    ) -> list["AttemptRegistration"]:
+        # the attempt's registrations a request was sent through: a sidecar
+        # only an earlier attempt sent through still keeps that attempt's
+        # monitor state
+        return [
+            registration
             for (_, attempt), registration in self._registrations.get(
                 sample_uuid, {}
             ).items()
@@ -431,6 +541,18 @@ class TaskSidecars:
         async def probe_and_register() -> Sidecar | NoSidecar:
             found = await probe(client)
             if isinstance(found, Sidecar):
+                # One name for a sidecar, whichever client reaches it: the
+                # first its probes gave, or none once one client's URL holds
+                # a secret the name repeats.
+                named = self._sentinels.setdefault(found.origin, found.sentinel)
+                if named is not None and found.sentinel is None:
+                    self._sentinels[found.origin] = None
+                if found.origin not in self._numbers:
+                    self._numbers[found.origin] = 1 + sum(
+                        without_credentials(origin) == found.proxy_url
+                        for origin in self._numbers
+                    )
+                found.number = self._numbers[found.origin]
                 found.access = self._access.setdefault(
                     found.origin, EvalAccess(self.facts.eval_id)
                 )
@@ -530,10 +652,10 @@ class TaskSidecars:
             raise SentinelProxyError(_unauthorized(sidecar, ex)) from ex
         if ex.code == REGISTRATION_REFUSED:
             raise SentinelProxyError(
-                f"The sentinel sidecar at {sidecar.origin} runs only the tasks its admin registered, and the task {facts.task!r} isn't one."
+                f"The sentinel sidecar at {sidecar.proxy_url} runs only the tasks its admin registered, and the task {facts.task!r} isn't one."
             ) from ex
         raise SentinelProxyError(
-            f"The sentinel sidecar at {sidecar.origin} couldn't register the task {facts.task!r}: {ex}"
+            f"The sentinel sidecar at {sidecar.proxy_url} couldn't register the task {facts.task!r}: {ex}"
         ) from ex
 
 
@@ -572,6 +694,7 @@ class AttemptRegistration:
         access: EvalAccess | None,
         sample_id: str | int,
         params: dict[str, Any],
+        first_attempt: bool,
     ) -> None:
         self.origin = origin
         self.params = params
@@ -592,6 +715,8 @@ class AttemptRegistration:
 
         The sidecar judges the attempt from then. If the eval has found a restart of the sidecar since, the sidecar lost what it had judged.
         """
+        self.tally = AttemptTally(first_attempt)
+        """Inspect's count of the attempt's calls through the sidecar, and the sidecar's totals at the latest copy of monitor state."""
         self.latest_request: Sent | None = None
         """The latest request of the attempt to be sent through the sidecar, or None before any was.
 
@@ -620,7 +745,7 @@ class AttemptRegistration:
         with anyio.move_on_after(REGISTRATION_TIMEOUT):
             return await self._send_unless_held(sidecar)
         raise SentinelProxyError(
-            f"The sentinel sidecar at {sidecar.origin} didn't register the sample {self._sample_id!r} of the task {self._sidecars.facts.task!r} within {REGISTRATION_TIMEOUT:g} seconds."
+            f"The sentinel sidecar at {sidecar.proxy_url} didn't register the sample {self._sample_id!r} of the task {self._sidecars.facts.task!r} within {REGISTRATION_TIMEOUT:g} seconds."
         )
 
     async def _send_unless_held(self, sidecar: Sidecar) -> bool:
@@ -667,14 +792,16 @@ class AttemptRegistration:
                 # and the sidecar may have taken it after: sent again
             return held.fixed
 
-    def record_request(self, sidecar: Sidecar) -> None:
+    def record_request(self, sidecar: Sidecar, request_id: str) -> None:
         """Record that a request of the attempt is being sent through the sidecar, its registration made sure of.
 
         Args:
             sidecar: The sidecar as the model whose request is being sent reaches it.
+            request_id: The request's `x-irid`.
         """
         access = self._access
         assert access is not None
+        self.tally.sent(request_id)
         self.latest_request = Sent(sidecar, access.restarts_found)
         if self.first_request is None:
             self.first_request = self.latest_request
@@ -699,10 +826,10 @@ class AttemptRegistration:
             # the sidecar takes only the samples the task's registration
             # names, and would refuse this one again: never retried
             raise SampleRefusedError(
-                f"The sentinel sidecar at {sidecar.origin} takes only the samples the task's registration names, and the sample {self._sample_id!r} of the task {task!r} isn't one: {ex}"
+                f"The sentinel sidecar at {sidecar.proxy_url} takes only the samples the task's registration names, and the sample {self._sample_id!r} of the task {task!r} isn't one: {ex}"
             ) from ex
         raise SentinelProxyError(
-            f"The sentinel sidecar at {sidecar.origin} couldn't register the sample {self._sample_id!r} of the task {task!r}: {ex}"
+            f"The sentinel sidecar at {sidecar.proxy_url} couldn't register the sample {self._sample_id!r} of the task {task!r}: {ex}"
         ) from ex
 
 
@@ -795,7 +922,7 @@ async def _call_through_any(
 
 
 def _unauthorized(sidecar: Sidecar, ex: SidecarCallError) -> str:
-    return f"The sentinel sidecar at {sidecar.origin} won't take the eval's calls. Either it keeps another token for this eval, as when something else registered the eval with it first, or the clocks of Inspect's host and the sidecar's disagree by more than its timestamp window. {ex}"
+    return f"The sentinel sidecar at {sidecar.proxy_url} won't take the eval's calls. Either it keeps another token for this eval, as when something else registered the eval with it first, or the clocks of Inspect's host and the sidecar's disagree by more than its timestamp window. {ex}"
 
 
 def _copied_keys(store: Store) -> set[str]:
@@ -810,10 +937,12 @@ def _not_scored(reason: str) -> str:
 
 def _copy_failure(sidecar: Sidecar, ex: SidecarCallError) -> str:
     if ex.code == UNKNOWN_SAMPLE:
-        return f"the sentinel sidecar at {sidecar.origin} holds nothing for the sample"
+        return (
+            f"the sentinel sidecar at {sidecar.proxy_url} holds nothing for the sample"
+        )
     if ex.code == METHOD_NOT_FOUND:
-        return f"the sentinel sidecar at {sidecar.origin} doesn't send results (--no-eval-results)"
-    return f"the sentinel sidecar at {sidecar.origin} couldn't be asked: {ex}"
+        return f"the sentinel sidecar at {sidecar.proxy_url} doesn't send results (--no-eval-results)"
+    return f"the sentinel sidecar at {sidecar.proxy_url} couldn't be asked: {ex}"
 
 
 _task_sidecars: ContextVar[TaskSidecars | None] = ContextVar(

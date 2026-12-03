@@ -11069,6 +11069,17 @@ var kAnsiEscapePattern = /\x1b(?:\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\][^\x07\
 */ var isAnsiOutput = (text) => kAnsiEscapePattern.test(text);
 var kAnsiEscapesGlobal = new RegExp(kAnsiEscapePattern.source, "g");
 /** `text` with its ANSI escape sequences removed. */ var stripAnsi = (text) => text.replace(kAnsiEscapesGlobal, "");
+// ../../packages/util/src/assert.ts
+/**
+* Returns `value`, throwing if it is `undefined`. For an index or key the
+* surrounding logic guarantees (a binary search within bounds, a key set a
+* few lines up) where restructuring can't show that to the type checker.
+* A broken invariant then fails here, naming `what`, instead of passing
+* `undefined` on.
+*/ var expectDefined = (value, what) => {
+	if (value === void 0) throw new Error(`Expected ${what}`);
+	return value;
+};
 // ../../packages/util/src/array.ts
 var printArray = (arr, size = 50) => {
 	const open = "[";
@@ -12864,13 +12875,14 @@ var repairNonFiniteJson = (source, nanToken, infToken, negInfToken) => {
 var applyNonFinitePaths = (root, paths, sentinels) => {
 	const isRecord = (v) => typeof v === "object" && v !== null;
 	for (const path of paths) {
+		const leaf = path.at(-1);
+		if (leaf === void 0) continue;
 		let target = root;
-		for (let i = 0; i < path.length - 1; i++) {
-			if (!isRecord(target)) break;
-			target = target[path[i]];
+		for (let i = 0; i < path.length - 1 && isRecord(target); i++) {
+			const key = path[i];
+			target = key === void 0 ? void 0 : target[key];
 		}
 		if (!isRecord(target)) continue;
-		const leaf = path[path.length - 1];
 		const value = target[leaf];
 		target[leaf] = value === sentinels.nan ? NaN : value === sentinels.inf ? Infinity : value === sentinels.ninf ? -Infinity : value;
 	}
@@ -13056,6 +13068,7 @@ var JsonWorkerPool = class {
 		const inflight = /* @__PURE__ */ new Map();
 		for (const pending of this.pendingRequests.values()) inflight.set(pending.worker, (inflight.get(pending.worker) ?? 0) + 1);
 		let best = candidates[this.nextRequestId % candidates.length];
+		if (best === void 0) throw new Error("No started JSON worker");
 		let bestCount = inflight.get(best) ?? 0;
 		for (const worker of candidates) {
 			const count = inflight.get(worker) ?? 0;
@@ -13588,7 +13601,17 @@ var import_client = require_client();
 var json_parse_worker_default = new URL("json-parse.worker.js", import.meta.url).href;
 // src/client/jsonParseWorker.ts
 configureJsonParseWorker(json_parse_worker_default);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
+var IsRestoringContext = import_react.createContext(false);
+/**
+* If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
+* check if a restore is currently in progress. `useQuery` and friends also check this internally to avoid
+* race conditions between the restore and mounting queries.
+* @returns `true` while a persisted client is being restored, `false` otherwise.
+*/
+var useIsRestoring = () => import_react.useContext(IsRestoringContext);
+IsRestoringContext.Provider;
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
 /**
 * The context that `useQueryClient` reads from. `QueryClientProvider` is the normal way to set it.
 */
@@ -13637,7 +13660,230 @@ var QueryClientProvider = ({ client, children }) => {
 		children
 	});
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
+/**
+* Creates the value shared through the boundary's context, which tracks whether a reset was
+* requested.
+* @returns The `clearReset`, `isReset`, and `reset` functions of the boundary.
+*/
+function createValue() {
+	let isReset = false;
+	return {
+		/**
+		* Clears the reset state, so queries know not to try again until the boundary is reset again.
+		*/
+		clearReset: () => {
+			isReset = false;
+		},
+		/**
+		* Resets any query errors within the boundary, so queries know they can try again.
+		*/
+		reset: () => {
+			isReset = true;
+		},
+		/**
+		* Returns whether the boundary has been reset and not yet cleared.
+		* @returns `true` if the boundary has been reset and not yet cleared.
+		*/
+		isReset: () => {
+			return isReset;
+		}
+	};
+}
+var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
+/**
+* This hook will reset any query errors within the closest `QueryErrorResetBoundary`. If there is no boundary
+* defined it will reset them globally.
+* @returns The boundary's {@link QueryErrorResetBoundaryValue}.
+* @example
+* ```tsx
+* import { ErrorBoundary } from 'react-error-boundary'
+* import { useQueryErrorResetBoundary } from '@tanstack/react-query'
+*
+* function App({ children }: { children: React.ReactNode }) {
+*   const { reset } = useQueryErrorResetBoundary()
+*
+*   return (
+*     <ErrorBoundary
+*       onReset={reset}
+*       fallbackRender={({ resetErrorBoundary }) => (
+*         <div>
+*           There was an error!
+*           <button onClick={() => resetErrorBoundary()}>Try again</button>
+*         </div>
+*       )}
+*     >
+*       {children}
+*     </ErrorBoundary>
+*   )
+* }
+* ```
+*/
+var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/subscribable.js
+/**
+* The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
+* the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
+* Subclasses decide what a listener receives and when it is called.
+*/
+var Subscribable = class {
+	constructor() {
+		this.listeners = /* @__PURE__ */ new Set();
+		this.subscribe = this.subscribe.bind(this);
+	}
+	/**
+	* Registers a listener to be called on every update this object notifies about. Returns a function
+	* that removes the listener again — call it to stop listening. The base class never drops a listener
+	* on its own, though some subclasses clear all of theirs in `destroy()`.
+	* @param listener - Called on each update, with whatever the subclass passes to its subscribers.
+	* @returns A function that removes the listener.
+	* @example
+	* ```ts
+	* const unsubscribe = subscribable.subscribe(() => {
+	*   // react to the update
+	* })
+	*
+	* unsubscribe()
+	* ```
+	*/
+	subscribe(listener) {
+		this.listeners.add(listener);
+		this.onSubscribe();
+		return () => {
+			this.listeners.delete(listener);
+			this.onUnsubscribe();
+		};
+	}
+	/**
+	* Returns `true` while at least one listener is registered, `false` once they have all unsubscribed.
+	* @returns `true` if at least one listener is registered.
+	*/
+	hasListeners() {
+		return this.listeners.size > 0;
+	}
+	/**
+	* Called after a listener is added. Does nothing here; subclasses override it, e.g. to start
+	* tracking what they observe once the first listener subscribes.
+	*/
+	onSubscribe() {}
+	/**
+	* Called after a listener is removed. Does nothing here; subclasses override it, e.g. to clean up
+	* once the last listener unsubscribes.
+	*/
+	onUnsubscribe() {}
+};
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/focusManager.js
+/**
+* The `FocusManager` manages the focus state within TanStack Query.
+*
+* It can be used to change the default event listeners or to manually change the focus state.
+*/
+var FocusManager = class extends Subscribable {
+	#focused;
+	#cleanup;
+	#setup;
+	constructor() {
+		super();
+		this.#setup = (onFocus) => {
+			if (typeof window !== "undefined" && window.addEventListener) {
+				const listener = () => onFocus();
+				window.addEventListener("visibilitychange", listener, false);
+				return () => {
+					window.removeEventListener("visibilitychange", listener);
+				};
+			}
+		};
+	}
+	onSubscribe() {
+		if (!this.#cleanup) this.setEventListener(this.#setup);
+	}
+	onUnsubscribe() {
+		if (!this.hasListeners()) {
+			this.#cleanup?.();
+			this.#cleanup = void 0;
+		}
+	}
+	/**
+	* `setEventListener` can be used to set a custom event listener that will
+	* be used to determine the focus state. The provided `setup` function
+	* receives a `setFocused` callback: call it with a `boolean` to manually
+	* set the focus state, or with no arguments to re-evaluate the current
+	* focus state and notify subscribers.
+	* @param setup - Receives the `setFocused` callback, registers the event listener, and may return
+	* a cleanup function that is called when the listener is replaced or no longer needed.
+	* @example
+	* ```ts
+	* import { focusManager } from '@tanstack/query-core'
+	*
+	* focusManager.setEventListener((handleFocus) => {
+	*   const listener = () => handleFocus()
+	*   // Listen to visibilitychange
+	*   if (typeof window !== 'undefined' && window.addEventListener) {
+	*     window.addEventListener('visibilitychange', listener, false)
+	*   }
+	*
+	*   return () => {
+	*     // Be sure to unsubscribe if a new handler is set
+	*     window.removeEventListener('visibilitychange', listener)
+	*   }
+	* })
+	* ```
+	*/
+	setEventListener(setup) {
+		this.#setup = setup;
+		this.#cleanup?.();
+		this.#cleanup = setup((focused) => {
+			if (typeof focused === "boolean") this.setFocused(focused);
+			else this.onFocus();
+		});
+	}
+	/**
+	* `setFocused` can be used to manually set the focus state. Set `undefined`
+	* to fall back to the default focus check.
+	* @param focused - The focus state, or `undefined` to use the default focus check.
+	* @example
+	* ```ts
+	* import { focusManager } from '@tanstack/query-core'
+	*
+	* // Set focused
+	* focusManager.setFocused(true)
+	*
+	* // Set unfocused
+	* focusManager.setFocused(false)
+	*
+	* // Fallback to the default focus check
+	* focusManager.setFocused(undefined)
+	* ```
+	*/
+	setFocused(focused) {
+		if (this.#focused !== focused) {
+			this.#focused = focused;
+			this.onFocus();
+		}
+	}
+	/**
+	* `onFocus` notifies all subscribed listeners with the current focus state.
+	*/
+	onFocus() {
+		const isFocused = this.isFocused();
+		this.listeners.forEach((listener) => {
+			listener(isFocused);
+		});
+	}
+	/**
+	* `isFocused` can be used to get the current focus state.
+	* @returns The focus state set with `setFocused`, or otherwise whether the document is visible.
+	*/
+	isFocused() {
+		if (typeof this.#focused === "boolean") return this.#focused;
+		return globalThis.document?.visibilityState !== "hidden";
+	}
+};
+/**
+* Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
+*/
+var focusManager = new FocusManager();
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
 var defaultTimeoutProvider = {
 	setTimeout: (callback, delay) => setTimeout(callback, delay),
 	clearTimeout: (timeoutId) => clearTimeout(timeoutId),
@@ -13789,7 +14035,7 @@ var timeoutManager = new TimeoutManager();
 function systemSetTimeoutZero(callback) {
 	setTimeout(callback, 0);
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/utils.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/utils.js
 /**
 * @deprecated use `environmentManager.isServer()` instead.
 */
@@ -13923,6 +14169,7 @@ function partialMatchKey(a, b) {
 	if (a === b) return true;
 	if (typeof a !== typeof b) return false;
 	if (a && b && typeof a === "object" && typeof b === "object") {
+		if (Array.isArray(a) !== Array.isArray(b)) return false;
 		if (Array.isArray(a) && Array.isArray(b)) {
 			if (b.length > a.length) return false;
 			for (let i = 0; i < b.length; i++) if (!partialMatchKey(a[i], b[i])) return false;
@@ -14053,28 +14300,18 @@ function keepPreviousData(previousData) {
 	return previousData;
 }
 /**
-* Returns a new array with `item` added at the end. If that makes the array longer than `max`,
-* excess items are removed from the start.
+* Adds an item to one end of a new array. If the result exceeds `max`, removes
+* excess items from the opposite end.
 * @param items - The current items.
-* @param item - The value to append.
-* @param max - The maximum number of items to keep. `0` (the default) means no limit.
+* @param item - The value to add.
+* @param max - The maximum number of items to keep. Omit it or use `0` for no limit.
+* @param prepend - Pass `true` to add at the start. The default is to add at the end.
 * @returns A new array with `item` added.
 */
-function addToEnd(items, item, max = 0) {
-	const newItems = [...items, item];
-	return max && newItems.length > max ? newItems.slice(-max) : newItems;
-}
-/**
-* Returns a new array with `item` added at the start. If that makes the array longer than `max`,
-* excess items are removed from the end.
-* @param items - The current items.
-* @param item - The value to prepend.
-* @param max - The maximum number of items to keep. `0` (the default) means no limit.
-* @returns A new array with `item` added.
-*/
-function addToStart(items, item, max = 0) {
-	const newItems = [item, ...items];
-	return max && newItems.length > max ? newItems.slice(0, max) : newItems;
+function addToArray(items, item, max, prepend) {
+	const newItems = prepend ? [item, ...items] : [...items, item];
+	if (max && newItems.length > max) return prepend ? newItems.slice(0, max) : newItems.slice(-max);
+	return newItems;
 }
 /**
 * Sentinel value that can be passed as a query's `queryFn` to conditionally disable the query (equivalent
@@ -14154,177 +14391,135 @@ function addConsumeAwareSignal(object, getSignal, onCancelled, internalSignal) {
 	});
 	return object;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/environmentManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/environmentManager.js
 var isServerFn = () => isServer$1;
 /**
 * Returns whether the current runtime should be treated as a server environment.
 * @returns `true` if the runtime is treated as a server.
 */
 var isServer = () => isServerFn();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/subscribable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
 /**
-* The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
-* the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
-* Subclasses decide what a listener receives and when it is called.
+* Creates the behavior that fetches the pages of an infinite query: the next or previous page for
+* `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
+* @param pages - The number of pages to fetch from the start when all pages are fetched again,
+* e.g. from the `pages` option of `queryClient.infiniteQuery`. Defaults to the number of cached
+* pages.
+* @returns The query behavior to set on an infinite query.
 */
-var Subscribable = class {
-	constructor() {
-		this.listeners = /* @__PURE__ */ new Set();
-		this.subscribe = this.subscribe.bind(this);
-	}
-	/**
-	* Registers a listener to be called on every update this object notifies about. Returns a function
-	* that removes the listener again — call it to stop listening. The base class never drops a listener
-	* on its own, though some subclasses clear all of theirs in `destroy()`.
-	* @param listener - Called on each update, with whatever the subclass passes to its subscribers.
-	* @returns A function that removes the listener.
-	* @example
-	* ```ts
-	* const unsubscribe = subscribable.subscribe(() => {
-	*   // react to the update
-	* })
-	*
-	* unsubscribe()
-	* ```
-	*/
-	subscribe(listener) {
-		this.listeners.add(listener);
-		this.onSubscribe();
-		return () => {
-			this.listeners.delete(listener);
-			this.onUnsubscribe();
+function infiniteQueryBehavior(pages) {
+	return { onFetch: (context, query) => {
+		const options = context.options;
+		const direction = context.fetchOptions?.meta?.fetchMore?.direction;
+		const oldPages = context.state.data?.pages || [];
+		const oldPageParams = context.state.data?.pageParams || [];
+		let result = {
+			pages: [],
+			pageParams: []
 		};
-	}
-	/**
-	* Returns `true` while at least one listener is registered, `false` once they have all unsubscribed.
-	* @returns `true` if at least one listener is registered.
-	*/
-	hasListeners() {
-		return this.listeners.size > 0;
-	}
-	/**
-	* Called after a listener is added. Does nothing here; subclasses override it, e.g. to start
-	* tracking what they observe once the first listener subscribes.
-	*/
-	onSubscribe() {}
-	/**
-	* Called after a listener is removed. Does nothing here; subclasses override it, e.g. to clean up
-	* once the last listener unsubscribes.
-	*/
-	onUnsubscribe() {}
-};
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/focusManager.js
-/**
-* The `FocusManager` manages the focus state within TanStack Query.
-*
-* It can be used to change the default event listeners or to manually change the focus state.
-*/
-var FocusManager = class extends Subscribable {
-	#focused;
-	#cleanup;
-	#setup;
-	constructor() {
-		super();
-		this.#setup = (onFocus) => {
-			if (typeof window !== "undefined" && window.addEventListener) {
-				const listener = () => onFocus();
-				window.addEventListener("visibilitychange", listener, false);
-				return () => {
-					window.removeEventListener("visibilitychange", listener);
+		let currentPage = 0;
+		const fetchFn = async () => {
+			let cancelled = false;
+			const signalContext = context;
+			const addSignalProperty = (object) => {
+				addConsumeAwareSignal(object, () => context.signal, () => cancelled = true, signalContext[fetchSignal]);
+			};
+			const queryFn = ensureQueryFn(context.options, context.fetchOptions);
+			const fetchPage = async (data, param, previous) => {
+				if (cancelled) return Promise.reject(context.signal.reason);
+				if (param == null && data.pages.length) return Promise.resolve(data);
+				const createQueryFnContext = () => {
+					const queryFnContext = {
+						client: context.client,
+						queryKey: context.queryKey,
+						pageParam: param,
+						direction: previous ? "backward" : "forward",
+						meta: context.options.meta
+					};
+					addSignalProperty(queryFnContext);
+					return queryFnContext;
 				};
+				const queryFnContext = createQueryFnContext();
+				const page = await queryFn(queryFnContext);
+				const { maxPages } = context.options;
+				return {
+					pages: addToArray(data.pages, page, maxPages, previous),
+					pageParams: addToArray(data.pageParams, param, maxPages, previous)
+				};
+			};
+			if (direction && oldPages.length) {
+				const previous = direction === "backward";
+				const pageParamFn = previous ? getPreviousPageParam : getNextPageParam;
+				const oldData = {
+					pages: oldPages,
+					pageParams: oldPageParams
+				};
+				result = await fetchPage(oldData, pageParamFn(options, oldData), previous);
+			} else {
+				const remainingPages = pages ?? oldPages.length;
+				do {
+					const param = currentPage === 0 ? oldPageParams[0] === void 0 ? options.initialPageParam : oldPageParams[0] : getNextPageParam(options, result);
+					if (currentPage > 0 && param == null) break;
+					result = await fetchPage(result, param);
+					currentPage++;
+				} while (currentPage < remainingPages);
 			}
+			return result;
 		};
-	}
-	onSubscribe() {
-		if (!this.#cleanup) this.setEventListener(this.#setup);
-	}
-	onUnsubscribe() {
-		if (!this.hasListeners()) {
-			this.#cleanup?.();
-			this.#cleanup = void 0;
-		}
-	}
-	/**
-	* `setEventListener` can be used to set a custom event listener that will
-	* be used to determine the focus state. The provided `setup` function
-	* receives a `setFocused` callback: call it with a `boolean` to manually
-	* set the focus state, or with no arguments to re-evaluate the current
-	* focus state and notify subscribers.
-	* @param setup - Receives the `setFocused` callback, registers the event listener, and may return
-	* a cleanup function that is called when the listener is replaced or no longer needed.
-	* @example
-	* ```ts
-	* import { focusManager } from '@tanstack/query-core'
-	*
-	* focusManager.setEventListener((handleFocus) => {
-	*   const listener = () => handleFocus()
-	*   // Listen to visibilitychange
-	*   if (typeof window !== 'undefined' && window.addEventListener) {
-	*     window.addEventListener('visibilitychange', listener, false)
-	*   }
-	*
-	*   return () => {
-	*     // Be sure to unsubscribe if a new handler is set
-	*     window.removeEventListener('visibilitychange', listener)
-	*   }
-	* })
-	* ```
-	*/
-	setEventListener(setup) {
-		this.#setup = setup;
-		this.#cleanup?.();
-		this.#cleanup = setup((focused) => {
-			if (typeof focused === "boolean") this.setFocused(focused);
-			else this.onFocus();
-		});
-	}
-	/**
-	* `setFocused` can be used to manually set the focus state. Set `undefined`
-	* to fall back to the default focus check.
-	* @param focused - The focus state, or `undefined` to use the default focus check.
-	* @example
-	* ```ts
-	* import { focusManager } from '@tanstack/query-core'
-	*
-	* // Set focused
-	* focusManager.setFocused(true)
-	*
-	* // Set unfocused
-	* focusManager.setFocused(false)
-	*
-	* // Fallback to the default focus check
-	* focusManager.setFocused(undefined)
-	* ```
-	*/
-	setFocused(focused) {
-		if (this.#focused !== focused) {
-			this.#focused = focused;
-			this.onFocus();
-		}
-	}
-	/**
-	* `onFocus` notifies all subscribed listeners with the current focus state.
-	*/
-	onFocus() {
-		const isFocused = this.isFocused();
-		this.listeners.forEach((listener) => {
-			listener(isFocused);
-		});
-	}
-	/**
-	* `isFocused` can be used to get the current focus state.
-	* @returns The focus state set with `setFocused`, or otherwise whether the document is visible.
-	*/
-	isFocused() {
-		if (typeof this.#focused === "boolean") return this.#focused;
-		return globalThis.document?.visibilityState !== "hidden";
-	}
-};
+		if (context.options.persister) context.fetchFn = () => {
+			return context.options.persister?.(fetchFn, {
+				client: context.client,
+				queryKey: context.queryKey,
+				meta: context.options.meta,
+				signal: context.signal
+			}, query);
+		};
+		else context.fetchFn = fetchFn;
+	} };
+}
 /**
-* Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
+* Computes the page param of the page after the last one, with the `getNextPageParam` option.
+* @param options - The infinite query options.
+* @param data - The current pages and page params.
+* @returns The next page param, or `undefined` if there are no pages yet.
 */
-var focusManager = new FocusManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/notifyManager.js
+function getNextPageParam(options, { pages, pageParams }) {
+	const lastIndex = pages.length - 1;
+	return pages.length > 0 ? options.getNextPageParam(pages[lastIndex], pages, pageParams[lastIndex], pageParams) : void 0;
+}
+/**
+* Computes the page param of the page before the first one, with the `getPreviousPageParam`
+* option.
+* @param options - The infinite query options.
+* @param data - The current pages and page params.
+* @returns The previous page param, or `undefined` if there are no pages yet or no
+* `getPreviousPageParam` option.
+*/
+function getPreviousPageParam(options, { pages, pageParams }) {
+	return pages.length > 0 ? options.getPreviousPageParam?.(pages[0], pages, pageParams[0], pageParams) : void 0;
+}
+/**
+* Checks if there is a next page.
+* @param options - The infinite query options with `getNextPageParam`.
+* @param data - The current pages and page params.
+* @returns `true` if `getNextPageParam` returns a value other than `null` or `undefined`.
+*/
+function hasNextPage(options, data) {
+	if (!data) return false;
+	return getNextPageParam(options, data) != null;
+}
+/**
+* Checks if there is a previous page.
+* @param options - The infinite query options with `getPreviousPageParam`.
+* @param data - The current pages and page params.
+* @returns `true` if `getPreviousPageParam` is set and returns a value other than `null` or
+* `undefined`.
+*/
+function hasPreviousPage(options, data) {
+	if (!data || !options.getPreviousPageParam) return false;
+	return getPreviousPageParam(options, data) != null;
+}
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/notifyManager.js
 /**
 * Default scheduling function used by the notify manager.
 * Schedules the callback with the system's `setTimeout(callback, 0)`.
@@ -14450,7 +14645,50 @@ function createNotifyManager() {
 * Handles scheduling and batching callbacks in TanStack Query.
 */
 var notifyManager = createNotifyManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/onlineManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/removable.js
+/**
+* The base class for cache entries that are garbage collected once nothing is using them —
+* `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
+*/
+var Removable = class {
+	#gcTimeout;
+	/**
+	* Clears the pending garbage collection timeout, so the entry is no longer scheduled for removal.
+	* A subclass may override this to release what it holds on to as well — `Query` also cancels any
+	* in-flight fetch.
+	*/
+	destroy() {
+		this.clearGcTimeout();
+	}
+	/**
+	* Schedules the entry to be removed from its cache after `gcTime`, replacing any timeout scheduled
+	* before. Nothing is scheduled if `gcTime` is `Infinity`.
+	*/
+	scheduleGc() {
+		this.clearGcTimeout();
+		if (isValidTimeout(this.gcTime)) this.#gcTimeout = timeoutManager.setTimeout(() => {
+			this.optionalRemove();
+		}, this.gcTime);
+	}
+	/**
+	* Updates `gcTime`, keeping the longest one seen so far. Without a value, it defaults to 5 minutes
+	* on the client and `Infinity` on the server.
+	* @param newGcTime - The `gcTime` from the latest options, if any.
+	*/
+	updateGcTime(newGcTime) {
+		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
+	}
+	/**
+	* Cancels the scheduled removal, if there is one.
+	*/
+	clearGcTimeout() {
+		if (this.#gcTimeout !== void 0) {
+			timeoutManager.clearTimeout(this.#gcTimeout);
+			this.#gcTimeout = void 0;
+		}
+	}
+};
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/onlineManager.js
 /**
 * The `OnlineManager` manages the online state within TanStack Query. It can
 * be used to change the default event listeners or to manually change the
@@ -14546,7 +14784,7 @@ var OnlineManager = class extends Subscribable {
 * Singleton instance of {@link OnlineManager}, used to manage and observe the online state within TanStack Query.
 */
 var onlineManager = new OnlineManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/retryer.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/retryer.js
 /**
 * The default `retryDelay`: doubles with every failure, starting at 1 second, up to 30 seconds.
 * @param failureCount - The number of failures so far.
@@ -14697,172 +14935,7 @@ function createRetryer(config) {
 		}
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/removable.js
-/**
-* The base class for cache entries that are garbage collected once nothing is using them —
-* `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
-*/
-var Removable = class {
-	#gcTimeout;
-	/**
-	* Clears the pending garbage collection timeout, so the entry is no longer scheduled for removal.
-	* A subclass may override this to release what it holds on to as well — `Query` also cancels any
-	* in-flight fetch.
-	*/
-	destroy() {
-		this.clearGcTimeout();
-	}
-	/**
-	* Schedules the entry to be removed from its cache after `gcTime`, replacing any timeout scheduled
-	* before. Nothing is scheduled if `gcTime` is `Infinity`.
-	*/
-	scheduleGc() {
-		this.clearGcTimeout();
-		if (isValidTimeout(this.gcTime)) this.#gcTimeout = timeoutManager.setTimeout(() => {
-			this.optionalRemove();
-		}, this.gcTime);
-	}
-	/**
-	* Updates `gcTime`, keeping the longest one seen so far. Without a value, it defaults to 5 minutes
-	* on the client and `Infinity` on the server.
-	* @param newGcTime - The `gcTime` from the latest options, if any.
-	*/
-	updateGcTime(newGcTime) {
-		this.gcTime = Math.max(this.gcTime || 0, newGcTime ?? (isServer() ? Infinity : 3e5));
-	}
-	/**
-	* Cancels the scheduled removal, if there is one.
-	*/
-	clearGcTimeout() {
-		if (this.#gcTimeout !== void 0) {
-			timeoutManager.clearTimeout(this.#gcTimeout);
-			this.#gcTimeout = void 0;
-		}
-	}
-};
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
-/**
-* Creates the behavior that fetches the pages of an infinite query: the next or previous page for
-* `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
-* @param pages - The number of pages to fetch from the start when all pages are fetched again,
-* e.g. from the `pages` option of `queryClient.infiniteQuery`. Defaults to the number of cached
-* pages.
-* @returns The query behavior to set on an infinite query.
-*/
-function infiniteQueryBehavior(pages) {
-	return { onFetch: (context, query) => {
-		const options = context.options;
-		const direction = context.fetchOptions?.meta?.fetchMore?.direction;
-		const oldPages = context.state.data?.pages || [];
-		const oldPageParams = context.state.data?.pageParams || [];
-		let result = {
-			pages: [],
-			pageParams: []
-		};
-		let currentPage = 0;
-		const fetchFn = async () => {
-			let cancelled = false;
-			const signalContext = context;
-			const addSignalProperty = (object) => {
-				addConsumeAwareSignal(object, () => context.signal, () => cancelled = true, signalContext[fetchSignal]);
-			};
-			const queryFn = ensureQueryFn(context.options, context.fetchOptions);
-			const fetchPage = async (data, param, previous) => {
-				if (cancelled) return Promise.reject(context.signal.reason);
-				if (param == null && data.pages.length) return Promise.resolve(data);
-				const createQueryFnContext = () => {
-					const queryFnContext = {
-						client: context.client,
-						queryKey: context.queryKey,
-						pageParam: param,
-						direction: previous ? "backward" : "forward",
-						meta: context.options.meta
-					};
-					addSignalProperty(queryFnContext);
-					return queryFnContext;
-				};
-				const queryFnContext = createQueryFnContext();
-				const page = await queryFn(queryFnContext);
-				const { maxPages } = context.options;
-				const addTo = previous ? addToStart : addToEnd;
-				return {
-					pages: addTo(data.pages, page, maxPages),
-					pageParams: addTo(data.pageParams, param, maxPages)
-				};
-			};
-			if (direction && oldPages.length) {
-				const previous = direction === "backward";
-				const pageParamFn = previous ? getPreviousPageParam : getNextPageParam;
-				const oldData = {
-					pages: oldPages,
-					pageParams: oldPageParams
-				};
-				result = await fetchPage(oldData, pageParamFn(options, oldData), previous);
-			} else {
-				const remainingPages = pages ?? oldPages.length;
-				do {
-					const param = currentPage === 0 ? oldPageParams[0] === void 0 ? options.initialPageParam : oldPageParams[0] : getNextPageParam(options, result);
-					if (currentPage > 0 && param == null) break;
-					result = await fetchPage(result, param);
-					currentPage++;
-				} while (currentPage < remainingPages);
-			}
-			return result;
-		};
-		if (context.options.persister) context.fetchFn = () => {
-			return context.options.persister?.(fetchFn, {
-				client: context.client,
-				queryKey: context.queryKey,
-				meta: context.options.meta,
-				signal: context.signal
-			}, query);
-		};
-		else context.fetchFn = fetchFn;
-	} };
-}
-/**
-* Computes the page param of the page after the last one, with the `getNextPageParam` option.
-* @param options - The infinite query options.
-* @param data - The current pages and page params.
-* @returns The next page param, or `undefined` if there are no pages yet.
-*/
-function getNextPageParam(options, { pages, pageParams }) {
-	const lastIndex = pages.length - 1;
-	return pages.length > 0 ? options.getNextPageParam(pages[lastIndex], pages, pageParams[lastIndex], pageParams) : void 0;
-}
-/**
-* Computes the page param of the page before the first one, with the `getPreviousPageParam`
-* option.
-* @param options - The infinite query options.
-* @param data - The current pages and page params.
-* @returns The previous page param, or `undefined` if there are no pages yet or no
-* `getPreviousPageParam` option.
-*/
-function getPreviousPageParam(options, { pages, pageParams }) {
-	return pages.length > 0 ? options.getPreviousPageParam?.(pages[0], pages, pageParams[0], pageParams) : void 0;
-}
-/**
-* Checks if there is a next page.
-* @param options - The infinite query options with `getNextPageParam`.
-* @param data - The current pages and page params.
-* @returns `true` if `getNextPageParam` returns a value other than `null` or `undefined`.
-*/
-function hasNextPage(options, data) {
-	if (!data) return false;
-	return getNextPageParam(options, data) != null;
-}
-/**
-* Checks if there is a previous page.
-* @param options - The infinite query options with `getPreviousPageParam`.
-* @param data - The current pages and page params.
-* @returns `true` if `getPreviousPageParam` is set and returns a value other than `null` or
-* `undefined`.
-*/
-function hasPreviousPage(options, data) {
-	if (!data || !options.getPreviousPageParam) return false;
-	return getPreviousPageParam(options, data) != null;
-}
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/query.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/query.js
 /**
 * Represents a single cached query. A `Query` holds the query's key, options,
 * state (data/error/status), and the observers currently subscribed to it.
@@ -15000,14 +15073,14 @@ var Query = class extends Removable {
 		return promise ? promise.then(noop).catch(noop) : Promise.resolve();
 	}
 	/**
-	* Clears the query's garbage collection timeout and silently cancels any
-	* in-flight fetch. Called by `QueryCache` when the query is removed from
+	* Silently cancels any in-flight fetch, then clears the query's garbage
+	* collection timeout. Called by `QueryCache` when the query is removed from
 	* the cache.
 	* @see {@link Query#cancel}
 	*/
 	destroy() {
-		super.destroy();
 		this.cancel({ silent: true });
+		super.destroy();
 	}
 	/**
 	* The state the query was created with.
@@ -15147,7 +15220,7 @@ var Query = class extends Removable {
 	* @internal
 	* @param observer - The observer to remove. When the last observer is removed, the in-flight
 	* fetch is cancelled if its abort signal was consumed (otherwise only its retries are stopped),
-	* and garbage collection is scheduled.
+	* and garbage collection is scheduled if the query is still in the cache.
 	*/
 	removeObserver(observer) {
 		const index = this.observers.indexOf(observer);
@@ -15158,7 +15231,7 @@ var Query = class extends Removable {
 					if (this.#abortSignalConsumed || this.state.fetchStatus === "paused" && this.state.status === "pending") this.#retryer.cancel({ revert: true });
 					else this.#retryer.cancelRetry();
 				}
-				this.scheduleGc();
+				this.#scheduleGcIfCached();
 			}
 			this.#cache.notify({
 				type: "observerRemoved",
@@ -15331,12 +15404,15 @@ var Query = class extends Removable {
 					this.#retryer = void 0;
 					this.#fetchPromise = void 0;
 				}
-				this.scheduleGc();
+				this.#scheduleGcIfCached();
 			}
 		})();
 		this.#fetchPromise = fetchPromise;
 		retryer.start();
 		return fetchPromise;
+	}
+	#scheduleGcIfCached() {
+		if (this.#cache.get(this.queryHash) === this) this.scheduleGc();
 	}
 	#dispatch(action) {
 		const reducer = (state) => {
@@ -15359,7 +15435,7 @@ var Query = class extends Removable {
 					...fetchState(state.data, this.options),
 					fetchMeta: action.meta ?? null
 				};
-				case "success":
+				case "success": {
 					const newState = {
 						...state,
 						...successState(action.data, action.dataUpdatedAt),
@@ -15372,7 +15448,8 @@ var Query = class extends Removable {
 					};
 					this.#revertState = action.manual ? newState : void 0;
 					return newState;
-				case "error":
+				}
+				case "error": {
 					const error = action.error;
 					return {
 						...state,
@@ -15385,6 +15462,7 @@ var Query = class extends Removable {
 						status: "error",
 						isInvalidated: true
 					};
+				}
 				case "invalidate": return {
 					...state,
 					isInvalidated: true
@@ -15467,7 +15545,7 @@ function getDefaultState$1(options) {
 		fetchStatus: "idle"
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryObserver.js
 /**
 * A `QueryObserver` watches a single query in the `QueryCache` and computes a
 * `QueryObserverResult` from its state, recomputing and notifying subscribers
@@ -15492,10 +15570,10 @@ var QueryObserver = class extends Subscribable {
 	#currentQuery = void 0;
 	#currentQueryInitialState = void 0;
 	#currentResult = void 0;
-	#currentResultState;
 	#currentResultOptions;
 	#selectError;
 	#selectFn;
+	#selectInput;
 	#selectResult;
 	#lastQueryWithDefinedData;
 	#staleTimeoutId;
@@ -15605,8 +15683,7 @@ var QueryObserver = class extends Subscribable {
 		const result = this.createResult(query, options);
 		if (!shallowEqualObjects(this.getCurrentResult(), result)) {
 			this.#currentResult = result;
-			this.#currentResultOptions = this.options;
-			this.#currentResultState = this.#currentQuery.state;
+			this.#currentResultOptions = options;
 		}
 		return result;
 	}
@@ -15783,7 +15860,6 @@ var QueryObserver = class extends Subscribable {
 		const prevQuery = this.#currentQuery;
 		const prevOptions = this.options;
 		const prevResult = this.#currentResult;
-		const prevResultState = this.#currentResultState;
 		const prevResultOptions = this.#currentResultOptions;
 		const queryInitialState = query !== prevQuery ? query.state : this.#currentQueryInitialState;
 		const { state } = query;
@@ -15805,20 +15881,22 @@ var QueryObserver = class extends Subscribable {
 		let skipSelect = false;
 		if (options.placeholderData !== void 0 && data === void 0 && status === "pending") {
 			let placeholderData;
-			if (prevResult?.isPlaceholderData && options.placeholderData === prevResultOptions?.placeholderData) {
+			const isMemoizedPlaceholder = prevResult?.isPlaceholderData && options.placeholderData === prevResultOptions?.placeholderData;
+			if (isMemoizedPlaceholder) {
 				placeholderData = prevResult.data;
 				skipSelect = true;
 			} else placeholderData = typeof options.placeholderData === "function" ? options.placeholderData(this.#lastQueryWithDefinedData?.state.data, this.#lastQueryWithDefinedData) : options.placeholderData;
-			if (placeholderData !== void 0) {
+			if (isMemoizedPlaceholder || placeholderData !== void 0) {
 				status = "success";
-				data = replaceData(prevResult?.data, placeholderData, options);
+				data = replaceData(options.select && !skipSelect ? this.#selectInput : prevResult?.data, placeholderData, options);
 				isPlaceholderData = true;
 			}
 		}
 		if (options.select && data !== void 0 && !skipSelect) {
-			if (prevResult && data === prevResultState?.data && options.select === this.#selectFn) data = this.#selectResult;
+			if (data === this.#selectInput && options.select === this.#selectFn) data = this.#selectResult;
 			else try {
 				this.#selectFn = options.select;
+				this.#selectInput = data;
 				data = options.select(data);
 				data = replaceData(prevResult?.data, data, options);
 				this.#selectResult = data;
@@ -15826,7 +15904,10 @@ var QueryObserver = class extends Subscribable {
 			} catch (selectError) {
 				this.#selectError = selectError;
 			}
-		} else if (data === void 0) this.#selectError = null;
+		} else if (data === void 0) {
+			this.#selectInput = void 0;
+			this.#selectError = null;
+		}
 		if (this.#selectError) {
 			error = this.#selectError;
 			data = this.#selectResult;
@@ -15875,9 +15956,8 @@ var QueryObserver = class extends Subscribable {
 	updateResult() {
 		const prevResult = this.#currentResult;
 		const nextResult = this.createResult(this.#currentQuery, this.options);
-		this.#currentResultState = this.#currentQuery.state;
 		this.#currentResultOptions = this.options;
-		if (this.#currentResultState.data !== void 0) this.#lastQueryWithDefinedData = this.#currentQuery;
+		if (this.#currentQuery.state.data !== void 0) this.#lastQueryWithDefinedData = this.#currentQuery;
 		if (shallowEqualObjects(nextResult, prevResult)) return;
 		this.#currentResult = nextResult;
 		const shouldNotifyListeners = () => {
@@ -15978,7 +16058,7 @@ function shouldFetchOptionally(query, prevQuery, options, prevOptions) {
 function isStale(query, options) {
 	return resolveQueryValue(options.enabled, query) !== false && query.isStaleByTime(resolveQueryValue(options.staleTime, query));
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
 /**
 * An `InfiniteQueryObserver` extends `QueryObserver` to observe and switch
 * between infinite queries. It augments the base `QueryObserverResult` with
@@ -16105,7 +16185,7 @@ var InfiniteQueryObserver = class extends QueryObserver {
 		};
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutation.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutation.js
 /**
 * Represents a single mutation attempt. A `Mutation` holds the mutation's
 * options, state (data/error/status), and the `MutationObserver`s currently
@@ -16173,11 +16253,12 @@ var Mutation = class extends Removable {
 	/**
 	* Unsubscribes an observer from the mutation.
 	* @internal
-	* @param observer - The observer to remove. Garbage collection is scheduled afterwards.
+	* @param observer - The observer to remove. Schedules garbage collection if the mutation
+	* is still in the cache.
 	*/
 	removeObserver(observer) {
 		this.#observers = this.#observers.filter((x) => x !== observer);
-		this.scheduleGc();
+		if (this.#mutationCache.has(this)) this.scheduleGc();
 		this.#mutationCache.notify({
 			type: "observerRemoved",
 			mutation: this,
@@ -16413,7 +16494,7 @@ function getDefaultState() {
 		submittedAt: 0
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutationCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationCache.js
 /**
 * The `MutationCache` is the storage for mutations.
 *
@@ -16477,12 +16558,13 @@ var MutationCache = class extends Subscribable {
 		});
 	}
 	/**
-	* Removes a mutation from the cache.
+	* Removes a mutation from the cache and clears its garbage collection timer.
 	* @internal
 	* @param mutation - The mutation to remove, also from its scope's queue.
 	*/
 	remove(mutation) {
 		if (this.#mutations.delete(mutation)) {
+			mutation.destroy();
 			const scope = scopeFor(mutation);
 			if (typeof scope === "string") {
 				const scopedMutations = this.#scopes.get(scope);
@@ -16498,6 +16580,15 @@ var MutationCache = class extends Subscribable {
 			type: "removed",
 			mutation
 		});
+	}
+	/**
+	* Checks whether this cache still holds the given mutation.
+	* @internal
+	* @param mutation - The mutation to check.
+	* @returns Whether the mutation is in the cache.
+	*/
+	has(mutation) {
+		return this.#mutations.has(mutation);
 	}
 	/**
 	* Checks whether a mutation can run now, given the other mutations in its `scope`.
@@ -16526,7 +16617,8 @@ var MutationCache = class extends Subscribable {
 		else return Promise.resolve();
 	}
 	/**
-	* Removes all mutations from the cache.
+	* Removes all mutations and clears their garbage collection timers.
+	* Mutations that are already running continue to execute.
 	* @example
 	* ```ts
 	* const mutationCache = queryClient.getMutationCache()
@@ -16539,6 +16631,7 @@ var MutationCache = class extends Subscribable {
 			const mutations = this.getAll();
 			this.#mutations.clear();
 			this.#scopes.clear();
+			mutations.forEach((mutation) => mutation.destroy());
 			mutations.forEach((mutation) => {
 				this.notify({
 					type: "removed",
@@ -16635,7 +16728,7 @@ var MutationCache = class extends Subscribable {
 function scopeFor(mutation) {
 	return mutation.options.scope?.id;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
 /**
 * Observes a single mutation and derives a `MutationObserverResult` from it.
 * A framework hook like `useMutation` creates one `MutationObserver` per hook
@@ -16826,7 +16919,7 @@ var MutationObserver$1 = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryCache.js
 /**
 * The `QueryCache` is the storage mechanism for TanStack Query. It stores all the data, meta
 * information, and state of the queries it contains.
@@ -17058,7 +17151,7 @@ var QueryCache = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.107.1/node_modules/@tanstack/query-core/build/modern/queryClient.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.4/node_modules/@tanstack/query-core/build/modern/queryClient.js
 /**
 * `QueryClient` is used to interact with a cache of queries and mutations. It owns a
 * `QueryCache` and a `MutationCache` (creating default ones if none are passed in) and holds
@@ -17501,20 +17594,24 @@ var QueryClient = class {
 	* Asynchronous method to fetch and cache an infinite query, resolving with an
 	* {@link InfiniteData} object or throwing with the error.
 	*
-	* Behaves like {@link QueryClient#query}, accepting the same options (minus
-	* `initialPageParam`), plus the required `initialPageParam`, and an optional `pages` /
-	* `getNextPageParam` pair used to refetch a fixed number of pages from the start.
+	* Requires `initialPageParam` and `getNextPageParam`. Use `pages` to specify how many
+	* pages to fetch. If you omit `pages`, the client fetches up to the number of cached
+	* pages, or one page if the cache has no pages.
 	*
 	* This method replaces the deprecated `fetchInfiniteQuery`, and — combined with
 	* `{ staleTime: 'static' }` — the deprecated `ensureInfiniteQueryData`.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The query to fetch and the options that control which pages to fetch.
 	* @returns A promise that resolves to the {@link InfiniteData}, or to the result of `select` if
 	* provided. It rejects with the error from the fetch or from `select`.
 	* @example
 	* ```ts
 	* try {
-	*   const data = await queryClient.infiniteQuery({ queryKey, queryFn, initialPageParam: 0 })
+	*   const data = await queryClient.infiniteQuery({
+	*     queryKey,
+	*     queryFn,
+	*     initialPageParam: 0,
+	*     getNextPageParam: (lastPage) => lastPage.nextCursor,
+	*   })
 	*   console.log(data.pages)
 	* } catch (error) {
 	*   console.log(error)
@@ -17527,8 +17624,7 @@ var QueryClient = class {
 	}
 	/**
 	* Fetches and caches an infinite query, or returns its cached data if it isn't stale.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves to the cached or fetched {@link InfiniteData}, or rejects with
 	* the fetch error.
 	* @deprecated Use queryClient.infiniteQuery(options) instead. This method will be removed in the next major version.
@@ -17540,8 +17636,7 @@ var QueryClient = class {
 	/**
 	* Fetches and caches an infinite query like {@link QueryClient#fetchInfiniteQuery}, but ignores
 	* the result and any error.
-	* @param options - The infinite query options, including the `queryKey`, the `queryFn`, and the
-	* `initialPageParam`.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves once the fetch settles. It never rejects.
 	* @deprecated Use queryClient.infiniteQuery(options) instead. You can swallow errors with `.catch(noop)`. This method will be removed in the next major version.
 	*/
@@ -17551,8 +17646,7 @@ var QueryClient = class {
 	/**
 	* Returns the cached data of an infinite query, or fetches it if there is none. With
 	* `revalidateIfStale`, stale cached data is also refetched in the background.
-	* @param options - The infinite query options. If the query has no cached data yet, it is fetched
-	* with these options.
+	* @param options - The infinite query options, including `initialPageParam` and `getNextPageParam`.
 	* @returns A promise that resolves to the cached {@link InfiniteData}, or to the fetched data if
 	* nothing was cached yet.
 	* @deprecated Use queryClient.infiniteQuery({ ...options, staleTime: 'static' }) instead. This method will be removed in the next major version.
@@ -17765,6 +17859,8 @@ var QueryClient = class {
 	}
 	/**
 	* Clears both the query cache and the mutation cache this client is connected to.
+	* This clears their garbage collection timers and cancels in-flight query fetches.
+	* Running mutations continue to execute.
 	* @example
 	* ```ts
 	* import { QueryClient } from '@tanstack/query-core'
@@ -17778,77 +17874,7 @@ var QueryClient = class {
 		this.#mutationCache.clear();
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
-var IsRestoringContext = import_react.createContext(false);
-/**
-* If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
-* check if a restore is currently in progress. `useQuery` and friends also check this internally to avoid
-* race conditions between the restore and mounting queries.
-* @returns `true` while a persisted client is being restored, `false` otherwise.
-*/
-var useIsRestoring = () => import_react.useContext(IsRestoringContext);
-IsRestoringContext.Provider;
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
-/**
-* Creates the value shared through the boundary's context, which tracks whether a reset was
-* requested.
-* @returns The `clearReset`, `isReset`, and `reset` functions of the boundary.
-*/
-function createValue() {
-	let isReset = false;
-	return {
-		/**
-		* Clears the reset state, so queries know not to try again until the boundary is reset again.
-		*/
-		clearReset: () => {
-			isReset = false;
-		},
-		/**
-		* Resets any query errors within the boundary, so queries know they can try again.
-		*/
-		reset: () => {
-			isReset = true;
-		},
-		/**
-		* Returns whether the boundary has been reset and not yet cleared.
-		* @returns `true` if the boundary has been reset and not yet cleared.
-		*/
-		isReset: () => {
-			return isReset;
-		}
-	};
-}
-var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
-/**
-* This hook will reset any query errors within the closest `QueryErrorResetBoundary`. If there is no boundary
-* defined it will reset them globally.
-* @returns The boundary's {@link QueryErrorResetBoundaryValue}.
-* @example
-* ```tsx
-* import { ErrorBoundary } from 'react-error-boundary'
-* import { useQueryErrorResetBoundary } from '@tanstack/react-query'
-*
-* function App({ children }: { children: React.ReactNode }) {
-*   const { reset } = useQueryErrorResetBoundary()
-*
-*   return (
-*     <ErrorBoundary
-*       onReset={reset}
-*       fallbackRender={({ resetErrorBoundary }) => (
-*         <div>
-*           There was an error!
-*           <button onClick={() => resetErrorBoundary()}>Try again</button>
-*         </div>
-*       )}
-*     >
-*       {children}
-*     </ErrorBoundary>
-*   )
-* }
-* ```
-*/
-var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
 /**
 * Turns off `retryOnMount` for a query that throws its errors (with `suspense` or `throwOnError`),
 * unless the error boundary has been reset, so a remount doesn't retry the failed query before the
@@ -17884,7 +17910,7 @@ var useClearResetErrorBoundary = (errorResetBoundary) => {
 var getHasError = ({ result, errorResetBoundary, throwOnError, query, suspense }) => {
 	return result.isError && !errorResetBoundary.isReset() && !result.isFetching && query && (suspense && result.data === void 0 || shouldThrowError(throwOnError, [result.error, query]));
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
 /**
 * Raises `staleTime` and a numeric `gcTime` to at least 1000ms when `suspense` is enabled, so a
 * component that remounts after suspending doesn't refetch right away or find the query garbage
@@ -17918,7 +17944,7 @@ var shouldSuspend = (defaultedOptions, result) => defaultedOptions?.suspense && 
 var fetchOptimistic = (defaultedOptions, observer, errorResetBoundary) => observer.fetchOptimistic(defaultedOptions).catch(() => {
 	errorResetBoundary.clearReset();
 });
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
 /**
 * Base implementation shared by `useQuery`, `useInfiniteQuery`, `useSuspenseQuery`, and
 * `useSuspenseInfiniteQuery`.
@@ -17964,11 +17990,11 @@ function useBaseQuery(options, Observer, queryClient) {
 	})) throw result.error;
 	return !defaultedOptions.notifyOnChangeProps ? observer.trackResult(result) : result;
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
 function useQuery(options, queryClient) {
 	return useBaseQuery(options, QueryObserver, queryClient);
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
 /**
 * Unlike queries, mutations are typically used to create/update/delete data or perform server side-effects.
 * `useMutation` is the hook for that.
@@ -18154,7 +18180,7 @@ function useMutation(options, queryClient) {
 		mutateAsync: result.mutate
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.107.1_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.4_@types+react@19.3.0_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
 function useInfiniteQuery(options, queryClient) {
 	return useBaseQuery(options, InfiniteQueryObserver, queryClient);
 }
@@ -18660,6 +18686,24 @@ function useEventListener(target, type, listener, options) {
 	}
 	(0, import_react.useEffect)(t1, t2);
 }
+// ../../packages/react/src/hooks/useMountEffect.ts
+/**
+* Runs `effect` once when the component mounts; its returned cleanup runs on
+* unmount. For one-time setup/teardown of something external — a library
+* instance, an app-level registration, a timer that outlives renders.
+*
+* The effect captures the first render's closure and never re-runs, so it
+* must not depend on values that change across renders — read those through
+* `useLatestRef` instead.
+*/ function useMountEffect(effect) {
+	const $ = (0, import_compiler_runtime.c)(1);
+	let t0;
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+		t0 = [];
+		$[0] = t0;
+	} else t0 = $[0];
+	(0, import_react.useEffect)(effect, t0);
+}
 var AutocompleteInput_module_default = {
 	container: "_container_1uv9y_1",
 	input: "_input_1uv9y_6",
@@ -18672,7 +18716,7 @@ var AutocompleteInput_module_default = {
 };
 // ../../packages/react/src/components/AutocompleteInput.tsx
 var AutocompleteInput = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(84);
+	const $ = (0, import_compiler_runtime.c)(83);
 	const { id, value, onChange, onCommit, onCancel, disabled, suggestions, placeholder: t1, ariaLabel, maxSuggestions: t2, charactersBeforeSuggesting: t3, maxSuggestionWidth: t4, autoFocus, className, allowBrowse: t5, required: t6 } = t0;
 	const placeholder = t1 === void 0 ? "Filter" : t1;
 	const maxSuggestions = t2 === void 0 ? 10 : t2;
@@ -18692,7 +18736,7 @@ var AutocompleteInput = (t0) => {
 		if (isBrowseMode) {
 			let t8;
 			if ($[0] !== suggestions) {
-				t8 = suggestions.filter(_temp$126);
+				t8 = suggestions.filter(_temp$125);
 				$[0] = suggestions;
 				$[1] = t8;
 			} else t8 = $[1];
@@ -18732,57 +18776,51 @@ var AutocompleteInput = (t0) => {
 		setHighlightedIndex(-1);
 	}
 	let t8;
-	let t9;
 	if ($[7] !== autoFocus) {
 		t8 = () => {
-			if (autoFocus && inputRef.current) {
-				inputRef.current.select();
-				inputRef.current.scrollLeft = 0;
-			}
+			const input = inputRef.current;
+			if (!autoFocus || !input) return;
+			input.select();
+			input.scrollLeft = 0;
 		};
-		t9 = [autoFocus];
 		$[7] = autoFocus;
 		$[8] = t8;
-		$[9] = t9;
-	} else {
-		t8 = $[8];
-		t9 = $[9];
-	}
-	(0, import_react.useEffect)(t8, t9);
-	let t10;
-	if ($[10] !== filteredSuggestions.length) {
-		t10 = () => {
+	} else t8 = $[8];
+	useMountEffect(t8);
+	let t9;
+	if ($[9] !== filteredSuggestions.length) {
+		t9 = () => {
 			if (hasTypedRef.current && filteredSuggestions.length > 0) setIsOpen(true);
 		};
-		$[10] = filteredSuggestions.length;
-		$[11] = t10;
-	} else t10 = $[11];
-	const handleFocus = t10;
-	let t11;
-	if ($[12] !== container) {
-		t11 = (e) => {
+		$[9] = filteredSuggestions.length;
+		$[10] = t9;
+	} else t9 = $[10];
+	const handleFocus = t9;
+	let t10;
+	if ($[11] !== container) {
+		t10 = (e) => {
 			const target = e.target instanceof Node ? e.target : null;
 			if (container && !container.contains(target)) setIsOpen(false);
 		};
-		$[12] = container;
-		$[13] = t11;
-	} else t11 = $[13];
-	useEventListener(isOpen ? document : null, "mousedown", t11);
-	let t12;
-	if ($[14] !== onChange) {
-		t12 = (e_0) => {
+		$[11] = container;
+		$[12] = t10;
+	} else t10 = $[12];
+	useEventListener(isOpen ? document : null, "mousedown", t10);
+	let t11;
+	if ($[13] !== onChange) {
+		t11 = (e_0) => {
 			hasTypedRef.current = true;
 			setIsBrowseMode(false);
 			onChange(e_0.target.value);
 			setIsOpen(true);
 		};
-		$[14] = onChange;
-		$[15] = t12;
-	} else t12 = $[15];
-	const handleInputChange = t12;
-	let t13;
-	if ($[16] !== isBrowseMode || $[17] !== isOpen) {
-		t13 = () => {
+		$[13] = onChange;
+		$[14] = t11;
+	} else t11 = $[14];
+	const handleInputChange = t11;
+	let t12;
+	if ($[15] !== isBrowseMode || $[16] !== isOpen) {
+		t12 = () => {
 			if (isOpen && isBrowseMode) {
 				setIsOpen(false);
 				setIsBrowseMode(false);
@@ -18792,26 +18830,26 @@ var AutocompleteInput = (t0) => {
 			}
 			inputRef.current?.focus();
 		};
-		$[16] = isBrowseMode;
-		$[17] = isOpen;
-		$[18] = t13;
-	} else t13 = $[18];
-	const handleToggleBrowse = t13;
-	let t14;
-	if ($[19] !== onChange) {
-		t14 = (suggestion) => {
+		$[15] = isBrowseMode;
+		$[16] = isOpen;
+		$[17] = t12;
+	} else t12 = $[17];
+	const handleToggleBrowse = t12;
+	let t13;
+	if ($[18] !== onChange) {
+		t13 = (suggestion) => {
 			onChange(String(suggestion ?? ""));
 			setIsOpen(false);
 			setIsBrowseMode(false);
 			inputRef.current?.focus();
 		};
-		$[19] = onChange;
-		$[20] = t14;
-	} else t14 = $[20];
-	const selectSuggestion = t14;
-	let t15;
-	if ($[21] !== filteredSuggestions || $[22] !== highlightedIndex || $[23] !== onCancel || $[24] !== onCommit || $[25] !== selectSuggestion || $[26] !== showDropdown || $[27] !== suggestions) {
-		t15 = (e_1) => {
+		$[18] = onChange;
+		$[19] = t13;
+	} else t13 = $[19];
+	const selectSuggestion = t13;
+	let t14;
+	if ($[20] !== filteredSuggestions || $[21] !== highlightedIndex || $[22] !== onCancel || $[23] !== onCommit || $[24] !== selectSuggestion || $[25] !== showDropdown || $[26] !== suggestions) {
+		t14 = (e_1) => {
 			if (!showDropdown) {
 				if (e_1.key === "Escape") {
 					if (onCancel) {
@@ -18824,7 +18862,7 @@ var AutocompleteInput = (t0) => {
 					e_1.stopPropagation();
 					onCommit?.();
 				} else if (e_1.key === "ArrowDown" || e_1.key === "ArrowUp") {
-					const hasOptions = suggestions.some(_temp2$76);
+					const hasOptions = suggestions.some(_temp2$74);
 					if (filteredSuggestions.length > 0 || hasOptions) {
 						e_1.preventDefault();
 						e_1.stopPropagation();
@@ -18834,78 +18872,78 @@ var AutocompleteInput = (t0) => {
 				}
 				return;
 			}
-			bb138: switch (e_1.key) {
+			bb139: switch (e_1.key) {
 				case "ArrowDown":
 					e_1.preventDefault();
 					e_1.stopPropagation();
 					setHighlightedIndex((prev_0) => Math.min(prev_0 + 1, filteredSuggestions.length - 1));
-					break bb138;
+					break bb139;
 				case "ArrowUp":
 					e_1.preventDefault();
 					e_1.stopPropagation();
-					setHighlightedIndex(_temp3$49);
-					break bb138;
+					setHighlightedIndex(_temp3$52);
+					break bb139;
 				case "Tab":
 					if (highlightedIndex >= 0 && filteredSuggestions[highlightedIndex] !== void 0) {
 						e_1.preventDefault();
 						selectSuggestion(filteredSuggestions[highlightedIndex]);
 					}
-					break bb138;
+					break bb139;
 				case "Enter":
 					e_1.preventDefault();
 					e_1.stopPropagation();
 					if (highlightedIndex >= 0 && filteredSuggestions[highlightedIndex] !== void 0) selectSuggestion(filteredSuggestions[highlightedIndex]);
 					onCommit?.();
-					break bb138;
+					break bb139;
 				case "Escape":
 					e_1.preventDefault();
 					e_1.stopPropagation();
 					setIsOpen(false);
 			}
 		};
-		$[21] = filteredSuggestions;
-		$[22] = highlightedIndex;
-		$[23] = onCancel;
-		$[24] = onCommit;
-		$[25] = selectSuggestion;
-		$[26] = showDropdown;
-		$[27] = suggestions;
-		$[28] = t15;
-	} else t15 = $[28];
-	const handleKeyDown = t15;
+		$[20] = filteredSuggestions;
+		$[21] = highlightedIndex;
+		$[22] = onCancel;
+		$[23] = onCommit;
+		$[24] = selectSuggestion;
+		$[25] = showDropdown;
+		$[26] = suggestions;
+		$[27] = t14;
+	} else t14 = $[27];
+	const handleKeyDown = t14;
+	let t15;
 	let t16;
-	let t17;
-	if ($[29] !== highlightedIndex || $[30] !== showDropdown) {
-		t16 = () => {
+	if ($[28] !== highlightedIndex || $[29] !== showDropdown) {
+		t15 = () => {
 			if (listRef.current && showDropdown && highlightedIndex >= 0) listRef.current.children.item(highlightedIndex)?.scrollIntoView({ block: "nearest" });
 		};
-		t17 = [highlightedIndex, showDropdown];
-		$[29] = highlightedIndex;
-		$[30] = showDropdown;
+		t16 = [highlightedIndex, showDropdown];
+		$[28] = highlightedIndex;
+		$[29] = showDropdown;
+		$[30] = t15;
 		$[31] = t16;
-		$[32] = t17;
 	} else {
+		t15 = $[30];
 		t16 = $[31];
-		t17 = $[32];
 	}
-	(0, import_react.useEffect)(t16, t17);
-	const t18 = allowBrowse && AutocompleteInput_module_default.inputWithToggle;
-	let t19;
-	if ($[33] !== className || $[34] !== t18) {
-		t19 = clsx(AutocompleteInput_module_default.input, t18, className);
-		$[33] = className;
+	(0, import_react.useEffect)(t15, t16);
+	const t17 = allowBrowse && AutocompleteInput_module_default.inputWithToggle;
+	let t18;
+	if ($[32] !== className || $[33] !== t17) {
+		t18 = clsx(AutocompleteInput_module_default.input, t17, className);
+		$[32] = className;
+		$[33] = t17;
 		$[34] = t18;
-		$[35] = t19;
-	} else t19 = $[35];
-	const t20 = showDropdown ? `${id}-listbox` : void 0;
-	const t21 = showDropdown && highlightedIndex >= 0 ? `${id}-option-${highlightedIndex}` : void 0;
-	let t22;
-	if ($[36] !== ariaLabel || $[37] !== autoFocus || $[38] !== disabled || $[39] !== handleFocus || $[40] !== handleInputChange || $[41] !== handleKeyDown || $[42] !== id || $[43] !== placeholder || $[44] !== required || $[45] !== showDropdown || $[46] !== t19 || $[47] !== t20 || $[48] !== t21 || $[49] !== value) {
-		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
+	} else t18 = $[34];
+	const t19 = showDropdown ? `${id}-listbox` : void 0;
+	const t20 = showDropdown && highlightedIndex >= 0 ? `${id}-option-${highlightedIndex}` : void 0;
+	let t21;
+	if ($[35] !== ariaLabel || $[36] !== autoFocus || $[37] !== disabled || $[38] !== handleFocus || $[39] !== handleInputChange || $[40] !== handleKeyDown || $[41] !== id || $[42] !== placeholder || $[43] !== required || $[44] !== showDropdown || $[45] !== t18 || $[46] !== t19 || $[47] !== t20 || $[48] !== value) {
+		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
 			id,
 			ref: inputRef,
 			type: "text",
-			className: t19,
+			className: t18,
 			value,
 			required,
 			onChange: handleInputChange,
@@ -18919,29 +18957,29 @@ var AutocompleteInput = (t0) => {
 			role: "combobox",
 			"aria-expanded": showDropdown,
 			"aria-autocomplete": "list",
-			"aria-controls": t20,
-			"aria-activedescendant": t21,
+			"aria-controls": t19,
+			"aria-activedescendant": t20,
 			autoFocus
 		});
-		$[36] = ariaLabel;
-		$[37] = autoFocus;
-		$[38] = disabled;
-		$[39] = handleFocus;
-		$[40] = handleInputChange;
-		$[41] = handleKeyDown;
-		$[42] = id;
-		$[43] = placeholder;
-		$[44] = required;
-		$[45] = showDropdown;
+		$[35] = ariaLabel;
+		$[36] = autoFocus;
+		$[37] = disabled;
+		$[38] = handleFocus;
+		$[39] = handleInputChange;
+		$[40] = handleKeyDown;
+		$[41] = id;
+		$[42] = placeholder;
+		$[43] = required;
+		$[44] = showDropdown;
+		$[45] = t18;
 		$[46] = t19;
 		$[47] = t20;
-		$[48] = t21;
-		$[49] = value;
-		$[50] = t22;
-	} else t22 = $[50];
-	let t23;
-	if ($[51] !== allowBrowse || $[52] !== disabled || $[53] !== handleToggleBrowse || $[54] !== id || $[55] !== isBrowseMode || $[56] !== isOpen || $[57] !== showDropdown || $[58] !== suggestions) {
-		t23 = allowBrowse && suggestions.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+		$[48] = value;
+		$[49] = t21;
+	} else t21 = $[49];
+	let t22;
+	if ($[50] !== allowBrowse || $[51] !== disabled || $[52] !== handleToggleBrowse || $[53] !== id || $[54] !== isBrowseMode || $[55] !== isOpen || $[56] !== showDropdown || $[57] !== suggestions) {
+		t22 = allowBrowse && suggestions.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			type: "button",
 			className: AutocompleteInput_module_default.toggleButton,
 			onClick: handleToggleBrowse,
@@ -18952,33 +18990,33 @@ var AutocompleteInput = (t0) => {
 			"aria-controls": showDropdown ? `${id}-listbox` : void 0,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: isOpen && isBrowseMode ? "chevronUp" : "chevronDown" })
 		});
-		$[51] = allowBrowse;
-		$[52] = disabled;
-		$[53] = handleToggleBrowse;
-		$[54] = id;
-		$[55] = isBrowseMode;
-		$[56] = isOpen;
-		$[57] = showDropdown;
-		$[58] = suggestions;
+		$[50] = allowBrowse;
+		$[51] = disabled;
+		$[52] = handleToggleBrowse;
+		$[53] = id;
+		$[54] = isBrowseMode;
+		$[55] = isOpen;
+		$[56] = showDropdown;
+		$[57] = suggestions;
+		$[58] = t22;
+	} else t22 = $[58];
+	let t23;
+	if ($[59] === Symbol.for("react.memo_cache_sentinel")) {
+		t23 = () => setIsOpen(false);
 		$[59] = t23;
 	} else t23 = $[59];
 	let t24;
-	if ($[60] === Symbol.for("react.memo_cache_sentinel")) {
-		t24 = () => setIsOpen(false);
-		$[60] = t24;
-	} else t24 = $[60];
-	let t25;
-	if ($[61] !== maxSuggestionWidth) {
-		t25 = { maxWidth: maxSuggestionWidth };
-		$[61] = maxSuggestionWidth;
-		$[62] = t25;
-	} else t25 = $[62];
-	const t26 = `${id}-listbox`;
-	let t27;
-	if ($[63] !== filteredSuggestions || $[64] !== highlightedIndex || $[65] !== id || $[66] !== selectSuggestion) {
-		let t28;
-		if ($[68] !== highlightedIndex || $[69] !== id || $[70] !== selectSuggestion) {
-			t28 = (suggestion_0, index) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
+	if ($[60] !== maxSuggestionWidth) {
+		t24 = { maxWidth: maxSuggestionWidth };
+		$[60] = maxSuggestionWidth;
+		$[61] = t24;
+	} else t24 = $[61];
+	const t25 = `${id}-listbox`;
+	let t26;
+	if ($[62] !== filteredSuggestions || $[63] !== highlightedIndex || $[64] !== id || $[65] !== selectSuggestion) {
+		let t27;
+		if ($[67] !== highlightedIndex || $[68] !== id || $[69] !== selectSuggestion) {
+			t27 = (suggestion_0, index) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 				id: `${id}-option-${index}`,
 				className: clsx(AutocompleteInput_module_default.suggestionItem, index === highlightedIndex && AutocompleteInput_module_default.highlighted),
 				role: "option",
@@ -18990,75 +19028,75 @@ var AutocompleteInput = (t0) => {
 				onMouseEnter: () => setHighlightedIndex(index),
 				children: String(suggestion_0 ?? "(null)")
 			}, String(suggestion_0));
-			$[68] = highlightedIndex;
-			$[69] = id;
-			$[70] = selectSuggestion;
-			$[71] = t28;
-		} else t28 = $[71];
-		t27 = filteredSuggestions.map(t28);
-		$[63] = filteredSuggestions;
-		$[64] = highlightedIndex;
-		$[65] = id;
-		$[66] = selectSuggestion;
-		$[67] = t27;
-	} else t27 = $[67];
-	let t28;
-	if ($[72] !== t26 || $[73] !== t27) {
-		t28 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("ul", {
-			id: t26,
+			$[67] = highlightedIndex;
+			$[68] = id;
+			$[69] = selectSuggestion;
+			$[70] = t27;
+		} else t27 = $[70];
+		t26 = filteredSuggestions.map(t27);
+		$[62] = filteredSuggestions;
+		$[63] = highlightedIndex;
+		$[64] = id;
+		$[65] = selectSuggestion;
+		$[66] = t26;
+	} else t26 = $[66];
+	let t27;
+	if ($[71] !== t25 || $[72] !== t26) {
+		t27 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("ul", {
+			id: t25,
 			ref: listRef,
 			className: AutocompleteInput_module_default.suggestionsList,
 			role: "listbox",
-			children: t27
+			children: t26
 		});
+		$[71] = t25;
 		$[72] = t26;
 		$[73] = t27;
-		$[74] = t28;
-	} else t28 = $[74];
-	let t29;
-	if ($[75] !== container || $[76] !== showDropdown || $[77] !== t25 || $[78] !== t28) {
-		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AnchoredPopover, {
+	} else t27 = $[73];
+	let t28;
+	if ($[74] !== container || $[75] !== showDropdown || $[76] !== t24 || $[77] !== t27) {
+		t28 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AnchoredPopover, {
 			open: showDropdown,
-			onClose: t24,
+			onClose: t23,
 			anchor: container,
 			mode: "manual",
 			placement: "bottom-start",
 			offset: 2,
 			className: AutocompleteInput_module_default.suggestionsPopover,
-			style: t25,
-			children: t28
+			style: t24,
+			children: t27
 		});
-		$[75] = container;
-		$[76] = showDropdown;
-		$[77] = t25;
+		$[74] = container;
+		$[75] = showDropdown;
+		$[76] = t24;
+		$[77] = t27;
 		$[78] = t28;
-		$[79] = t29;
-	} else t29 = $[79];
-	let t30;
-	if ($[80] !== t22 || $[81] !== t23 || $[82] !== t29) {
-		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	} else t28 = $[78];
+	let t29;
+	if ($[79] !== t21 || $[80] !== t22 || $[81] !== t28) {
+		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			ref: setContainer,
 			className: AutocompleteInput_module_default.container,
 			children: [
+				t21,
 				t22,
-				t23,
-				t29
+				t28
 			]
 		});
+		$[79] = t21;
 		$[80] = t22;
-		$[81] = t23;
+		$[81] = t28;
 		$[82] = t29;
-		$[83] = t30;
-	} else t30 = $[83];
-	return t30;
+	} else t29 = $[82];
+	return t29;
 };
-function _temp$126(s) {
+function _temp$125(s) {
 	return s !== null;
 }
-function _temp2$76(s_1) {
+function _temp2$74(s_1) {
 	return s_1 !== null;
 }
-function _temp3$49(prev) {
+function _temp3$52(prev) {
 	return Math.max(prev - 1, -1);
 }
 // ../../packages/react/src/hooks/onDemandModule.ts
@@ -19103,7 +19141,7 @@ var onDemandModule = (importer) => {
 			let cancelled = false;
 			module.load().then((loaded) => {
 				if (!cancelled) setValue(() => loaded);
-			}).catch(_temp$125);
+			}).catch(_temp$124);
 			return () => {
 				cancelled = true;
 			};
@@ -19125,7 +19163,7 @@ var onDemandModule = (importer) => {
 	(0, import_react.useEffect)(t2, t3);
 	return value;
 };
-function _temp$125(error) {
+function _temp$124(error) {
 	console.error("Unable to load module", error);
 }
 var ContentTrust_module_default = {
@@ -19724,7 +19762,7 @@ var Card$1 = (t0) => {
 				setCopied(true);
 				window.clearTimeout(timer.current);
 				timer.current = window.setTimeout(() => setCopied(false), confirmMs);
-			}).catch(_temp$124);
+			}).catch(_temp$123);
 		};
 		$[1] = confirmMs;
 		$[2] = t2;
@@ -19742,7 +19780,7 @@ var Card$1 = (t0) => {
 	} else t3 = $[5];
 	return t3;
 }
-function _temp$124(error) {
+function _temp$123(error) {
 	console.error("Failed to copy:", error);
 }
 var CopyButton_module_default = { copyButton: "_copyButton_1goi8_1" };
@@ -27276,8 +27314,8 @@ o$7({
 });
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/includes/sizes.js
 var px = (value) => value;
-var percent$1 = (value) => value;
-var toPercent = (px, container) => percent$1(px / container * 100);
+var percent$2 = (value) => value;
+var toPercent = (px, container) => percent$2(px / container * 100);
 var toPx = (p, container) => px(p / 100 * container);
 var parsers = [
 	{
@@ -27295,10 +27333,10 @@ var parsers = [
 ];
 var parseSizeAttributeToPercent = (raw, base) => {
 	if (!Number.isFinite(base) || base === 0) return null;
-	if (typeof raw === "number") return Number.isFinite(raw) ? percent$1(raw / base * 100) : null;
+	if (typeof raw === "number") return Number.isFinite(raw) ? percent$2(raw / base * 100) : null;
 	const value = raw.trim();
 	const parser = parsers.find((p) => p.test(value));
-	return parser ? percent$1(parser.parse(value, base)) : null;
+	return parser ? percent$2(parser.parse(value, base)) : null;
 };
 var styles$14 = [default_styles_default, i$8`
     :host {
@@ -27440,31 +27478,31 @@ function calculateColumnWidths(widths, splitterIndex, delta, minWidths) {
 	const result = [...widths];
 	if (delta === 0 || splitterIndex < 0 || splitterIndex >= widths.length - 1) return result;
 	const absDelta = Math.abs(delta);
-	let remaining = percent$1(absDelta);
+	let remaining = percent$2(absDelta);
 	const leftIndices = [];
 	const rightIndices = [];
 	for (let i = splitterIndex; i >= 0; i--) leftIndices.push(i);
 	for (let i = splitterIndex + 1; i < widths.length; i++) rightIndices.push(i);
 	const shrinkingSide = delta > 0 ? rightIndices : leftIndices;
 	const growingSide = delta > 0 ? leftIndices : rightIndices;
-	let totalAvailable = percent$1(0);
+	let totalAvailable = percent$2(0);
 	for (const i of shrinkingSide) {
 		const available = Math.max(0, result[i] - (minWidths.get(i) ?? 0));
-		totalAvailable = percent$1(totalAvailable + available);
+		totalAvailable = percent$2(totalAvailable + available);
 	}
 	if (totalAvailable < remaining) return result;
 	for (const i of shrinkingSide) {
 		if (remaining === 0) break;
 		const available = Math.max(0, result[i] - (minWidths.get(i) ?? 0));
 		const take = Math.min(available, remaining);
-		result[i] = percent$1(result[i] - take);
-		remaining = percent$1(remaining - take);
+		result[i] = percent$2(result[i] - take);
+		remaining = percent$2(remaining - take);
 	}
-	let toAdd = percent$1(absDelta);
+	let toAdd = percent$2(absDelta);
 	for (const i of growingSide) {
 		if (toAdd === 0) break;
-		result[i] = percent$1(result[i] + toAdd);
-		toAdd = percent$1(0);
+		result[i] = percent$2(result[i] + toAdd);
+		toAdd = percent$2(0);
 	}
 	return result;
 }
@@ -27489,9 +27527,9 @@ var ColumnResizeController = class {
 	get splitterPositions() {
 		if (this._cachedSplitterPositions) return this._cachedSplitterPositions;
 		const result = [];
-		let acc = percent$1(0);
+		let acc = percent$2(0);
 		for (let i = 0; i < this._columnWidths.length - 1; i++) {
-			acc = percent$1(acc + this._columnWidths[i]);
+			acc = percent$2(acc + this._columnWidths[i]);
 			result.push(acc);
 		}
 		this._cachedSplitterPositions = result;
@@ -27736,7 +27774,7 @@ var VscodeTable$1 = class VscodeTable extends VscElement {
 	}
 	willUpdate(changedProperties) {
 		if (changedProperties.has("minColumnWidth")) {
-			const value = percent$1(parseSizeAttributeToPercent(this.minColumnWidth, this._componentW) ?? 0);
+			const value = percent$2(parseSizeAttributeToPercent(this.minColumnWidth, this._componentW) ?? 0);
 			const prevMap = this._columnResizeController.columnMinWidths;
 			const widths = this._columnResizeController.columnWidths;
 			for (let i = 0; i < widths.length; i++) if (!prevMap.has(i)) this._columnResizeController.setColumnMinWidthAt(i, value);
@@ -27828,7 +27866,7 @@ var VscodeTable$1 = class VscodeTable extends VscElement {
 	}
 	_initDefaultColumnSizes() {
 		const colWidths = this._calculateInitialColumnWidths();
-		this._columnResizeController.setColumWidths(colWidths.map((c) => percent$1(c)));
+		this._columnResizeController.setColumWidths(colWidths.map((c) => percent$2(c)));
 		this._initHeaderCellSizes(colWidths);
 		this._initBodyColumnSizes(colWidths);
 		this._initSashes(colWidths);
@@ -27894,11 +27932,11 @@ var VscodeTable$1 = class VscodeTable extends VscElement {
 	}
 	_onHeaderSlotChange() {
 		this._headerCells = this._queryHeaderCells();
-		[].fill(percent$1(0), 0, this._headerCells.length - 1);
+		[].fill(percent$2(0), 0, this._headerCells.length - 1);
 		this._headerCells.forEach((c, i) => {
 			c.index = i;
 			if (c.minWidth) {
-				const minWidth = parseSizeAttributeToPercent(c.minWidth, this._componentW) ?? percent$1(0);
+				const minWidth = parseSizeAttributeToPercent(c.minWidth, this._componentW) ?? percent$2(0);
 				this._columnResizeController.setColumnMinWidthAt(i, minWidth);
 			}
 		});
@@ -31590,13 +31628,13 @@ var usePrismHighlight = (containerRef, contentLength) => {
 					if (!cancelled) highlightCodeBlocks(container, highlightElement);
 				});
 				observer = new MutationObserver((mutations) => {
-					if (mutations.some(_temp2$75)) highlightCodeBlocks(container, highlightElement);
+					if (mutations.some(_temp2$73)) highlightCodeBlocks(container, highlightElement);
 				});
 				observer.observe(container, {
 					childList: true,
 					subtree: true
 				});
-			}).catch(_temp3$48);
+			}).catch(_temp3$51);
 			return () => {
 				cancelled = true;
 				observer?.disconnect();
@@ -31618,15 +31656,15 @@ var usePrismHighlight = (containerRef, contentLength) => {
 	}
 	(0, import_react.useLayoutEffect)(t0, t1);
 };
-function _temp$123(node) {
+function _temp$122(node) {
 	if (node instanceof Element) return node.querySelector("pre code") || node.matches("pre code");
 	return false;
 }
-function _temp2$75(mutation) {
-	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$123);
+function _temp2$73(mutation) {
+	if (mutation.type === "childList") return Array.from(mutation.addedNodes).some(_temp$122);
 	return false;
 }
-function _temp3$48(error) {
+function _temp3$51(error) {
 	console.error("Unable to load syntax highlighting", error);
 }
 var JsonPanel_module_default = {
@@ -31995,7 +32033,7 @@ var RichMarkdownDiv = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
 				(0, import_react.startTransition)(() => {
 					setRenderedHtml(applyPostProcess(sanitizedResult));
 				});
-			}).catch(_temp$122);
+			}).catch(_temp$121);
 			return () => {
 				cancel();
 			};
@@ -32110,7 +32148,7 @@ var MarkdownRenderQueue = class {
 	}
 };
 var renderQueue = new MarkdownRenderQueue(10);
-function _temp$122(error) {
+function _temp$121(error) {
 	console.error("Markdown rendering error:", error);
 }
 var NoContentsPanel_module_default = {
@@ -32530,10 +32568,10 @@ var foldCase = (text) => /[^\0-\x7f]/.test(text) ? text.replaceAll("İ", "i").to
 				const scroller_0 = findScrollableParent(container);
 				if (!scroller_0 || anchoredNatively(container, scroller_0)) return;
 				const viewportTop = scroller_0.getBoundingClientRect().top;
-				const grown = changes.reduce(_temp$121, 0);
+				const grown = changes.reduce(_temp$120, 0);
 				const row = container.closest("[data-index]");
 				if (row && row.getBoundingClientRect().bottom - grown <= viewportTop) return;
-				changes.sort(_temp2$74);
+				changes.sort(_temp2$72);
 				let grownAbove = 0;
 				let compensation = 0;
 				for (const { target, delta } of changes) {
@@ -32574,10 +32612,10 @@ var anchoredNatively = (container, scroller) => {
 	}
 	return true;
 };
-function _temp$121(sum, change) {
+function _temp$120(sum, change) {
 	return sum + change.delta;
 }
-function _temp2$74(a, b) {
+function _temp2$72(a, b) {
 	return a.target.getBoundingClientRect().top - b.target.getBoundingClientRect().top;
 }
 // ../../packages/react/src/hooks/useResizeObserver.ts
@@ -32719,11 +32757,11 @@ var lineHeight = (element) => {
 var TextChunks = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(5);
 	const { text } = t0;
-	const ref = useResizeObserver(_temp$120);
+	const ref = useResizeObserver(_temp$119);
 	useChildScrollAnchoring(ref, text);
 	let t1;
 	if ($[0] !== text) {
-		t1 = splitTextChunks(text).map(_temp2$73);
+		t1 = splitTextChunks(text).map(_temp2$71);
 		$[0] = text;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -32768,10 +32806,10 @@ var measureCharsPerLine = (element, width) => {
 	const charWidth = measureContext.measureText("0".repeat(100)).width / 100;
 	return charWidth > 0 ? Math.max(1, Math.floor(width / charWidth)) : kDefaultCharsPerLine;
 };
-function _temp$120(entry) {
+function _temp$119(entry) {
 	if (entry.target instanceof HTMLElement && entry.contentRect.width > 0 && entry.target.style.getPropertyValue(kCharsPerLine) === "") entry.target.style.setProperty(kCharsPerLine, String(measureCharsPerLine(entry.target, entry.contentRect.width)));
 }
-function _temp2$73(chunk, index) {
+function _temp2$71(chunk, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ChunkedText_module_default.chunk,
 		style: chunkSize(chunk.text.length, chunk.lines),
@@ -33919,6 +33957,7 @@ function debounce$1(func, wait, options) {
 *   mutation.mutate({ data: workingCase });
 * }, 600);
 */ function useDebouncedCallback(callback, delay) {
+	"use no memo";
 	const callbackRef = (0, import_react.useRef)(callback);
 	(0, import_react.useLayoutEffect)(() => {
 		callbackRef.current = callback;
@@ -34018,6 +34057,7 @@ var sameItems = (a, b) => a.length === b.length && a.every((item, i) => item ===
 * An internal MutationObserver on `document.body` detects when elements
 * appear so scroll listeners are attached promptly.
 */ function useScrollDirection(scrollRef, options) {
+	"use no memo";
 	const threshold = options?.threshold ?? 40;
 	const transitionLockMs = options?.transitionLockMs ?? 250;
 	const suppressRef = options?.suppressRef;
@@ -34150,9 +34190,9 @@ var sameItems = (a, b) => a.length === b.length && a.every((item, i) => item ===
 		}, [engageLock])
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/url.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/url.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34166,9 +34206,9 @@ var PROTOCOL_RELATIVE_URL_REGEX = /^[\\/]{2}/;
 function normalizeProtocolRelativeUrl(url, protocol) {
 	return protocol + url.replace(/\\/g, "/");
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/history.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/history.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34210,14 +34250,14 @@ function createHashHistory(options = {}) {
 		return href + "#" + (typeof to === "string" ? to : createPath(to));
 	}
 	function validateHashLocation(location, to) {
-		warning$1(location.pathname.charAt(0) === "/", `relative pathnames are not supported in hash history.push(${JSON.stringify(to)})`);
+		warning$2(location.pathname.charAt(0) === "/", `relative pathnames are not supported in hash history.push(${JSON.stringify(to)})`);
 	}
 	return getUrlBasedHistory(createHashLocation, createHashHref, validateHashLocation, options);
 }
 function invariant$1(value, message) {
 	if (value === false || value === null || typeof value === "undefined") throw new Error(message);
 }
-function warning$1(cond, message) {
+function warning$2(cond, message) {
 	if (!cond) {
 		if (typeof console !== "undefined") console.warn(message);
 		try {
@@ -34403,8 +34443,65 @@ function createBrowserURLImpl(windowImpl, to, isAbsolute = false) {
 	if (!isAbsolute && PROTOCOL_RELATIVE_URL_REGEX.test(href)) href = base + href;
 	return new URL(href, base);
 }
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/navigation.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
+*
+* Copyright (c) Remix Software Inc.
+*
+* This source code is licensed under the MIT license found in the
+* LICENSE.md file in the root directory of this source tree.
+*
+* @license MIT
+*/
+var DEFAULT_NAVIGATION_URL = new URL("http://localhost");
+function getNavigatorCurrentUrl(navigator) {
+	if (navigator.createURL) return navigator.createURL("/");
+	try {
+		return new URL(navigator.createHref("/"), DEFAULT_NAVIGATION_URL);
+	} catch {
+		return DEFAULT_NAVIGATION_URL;
+	}
+}
+function isSameOrigin(a, b) {
+	return a.origin === b.origin && (a.origin !== "null" || a.protocol === b.protocol && a.host === b.host);
+}
+function isExplicitUrl(destination, target) {
+	if (destination.startsWith("//")) return true;
+	let protocol = target.protocol.toLowerCase();
+	if (!destination.toLowerCase().startsWith(protocol)) return false;
+	return target.host === "" || destination.slice(protocol.length).startsWith("//");
+}
+function validateDocumentNavigationTarget(destination) {
+	let normalized = destination.replace(/[\t\n\r]/g, "");
+	let start = 0;
+	while (normalized.charCodeAt(start) <= 32) start++;
+	normalized = normalized.slice(start);
+	if (!ABSOLUTE_URL_REGEX.test(normalized)) return;
+	let target;
+	try {
+		target = new URL(destination, DEFAULT_NAVIGATION_URL);
+	} catch {
+		return;
+	}
+	if (!isExplicitUrl(destination, target)) throw new Error("External navigation is not allowed");
+}
+function validateNavigationTarget(original, resolved, currentUrl, externalPolicy) {
+	let originalUrl = null;
+	try {
+		originalUrl = original == null ? null : new URL(original, currentUrl);
+	} catch {}
+	let resolvedUrl = new URL(resolved, currentUrl);
+	let originalIsExternal = originalUrl != null && !isSameOrigin(originalUrl, currentUrl);
+	let resolvedIsExternal = !isSameOrigin(resolvedUrl, currentUrl);
+	if (externalPolicy === "reject") {
+		if (originalIsExternal || resolvedIsExternal) throw new Error("External navigation is not allowed");
+	} else if (resolvedIsExternal) {
+		if (originalUrl == null || !isExplicitUrl(original, originalUrl) || !isSameOrigin(originalUrl, resolvedUrl)) throw new Error("External navigation is not allowed");
+	}
+}
+/**
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34754,7 +34851,7 @@ function matchPathImpl(pattern, pathname, matcher, compiledParams) {
 	};
 }
 function compilePath(path, caseSensitive = false, end = true) {
-	warning$1(path === "*" || !path.endsWith("*") || path.endsWith("/*"), `Route path "${path}" will be treated as if it were "${path.replace(/\*$/, "/*")}" because the \`*\` character must always follow a \`/\` in the pattern. To get rid of this warning, please change the route path to "${path.replace(/\*$/, "/*")}".`);
+	warning$2(path === "*" || !path.endsWith("*") || path.endsWith("/*"), `Route path "${path}" will be treated as if it were "${path.replace(/\*$/, "/*")}" because the \`*\` character must always follow a \`/\` in the pattern. To get rid of this warning, please change the route path to "${path.replace(/\*$/, "/*")}".`);
 	let params = [];
 	let regexpSource = "^" + path.replace(/\/*\*?$/, "").replace(/^\/*/, "/").replace(/[\\.*+^${}|()[\]]/g, "\\$&").replace(/\/:([\w-]+)(\?)?/g, (match, paramName, isOptional, index, str) => {
 		params.push({
@@ -34779,7 +34876,7 @@ function decodePath(value) {
 	try {
 		return value.split("/").map((v) => decodeURIComponent(v).replace(/\//g, "%2F")).join("/");
 	} catch (error) {
-		warning$1(false, `The URL path "${value}" could not be decoded because it is a malformed URL segment. This is probably due to a bad percent encoding (${error}).`);
+		warning$2(false, `The URL path "${value}" could not be decoded because it is a malformed URL segment. This is probably due to a bad percent encoding (${error}).`);
 		return value;
 	}
 }
@@ -34972,7 +35069,7 @@ function parseToInfo(_to, basename) {
 		if (targetUrl.origin === currentUrl.origin && path != null) to = path + targetUrl.search + targetUrl.hash;
 		else isExternal = true;
 	} catch {
-		warning$1(false, `<Link to="${to}"> contains an invalid URL which will probably break when clicked - please update to a valid URL path.`);
+		warning$2(false, `<Link to="${to}"> contains an invalid URL which will probably break when clicked - please update to a valid URL path.`);
 	}
 	return {
 		absoluteURL,
@@ -34980,9 +35077,9 @@ function parseToInfo(_to, basename) {
 		to
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/instrumentation.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/instrumentation.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35238,9 +35335,9 @@ function getReadonlyRequest(request) {
 function getReadonlyContext(context) {
 	return { get: (ctx) => context.get(ctx) };
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/matcher.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/matcher.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35270,7 +35367,7 @@ var V6RegExMatcher = class {
 	}
 };
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35279,52 +35376,9 @@ var V6RegExMatcher = class {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/navigation.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/router/router.js
 /**
-* react-router v8.5.1
-*
-* Copyright (c) Remix Software Inc.
-*
-* This source code is licensed under the MIT license found in the
-* LICENSE.md file in the root directory of this source tree.
-*
-* @license MIT
-*/
-var DEFAULT_NAVIGATION_URL = new URL("http://localhost");
-function getNavigatorCurrentUrl(navigator) {
-	if (navigator.createURL) return navigator.createURL("/");
-	try {
-		return new URL(navigator.createHref("/"), DEFAULT_NAVIGATION_URL);
-	} catch {
-		return DEFAULT_NAVIGATION_URL;
-	}
-}
-function isSameOrigin(a, b) {
-	return a.origin === b.origin && (a.origin !== "null" || a.protocol === b.protocol && a.host === b.host);
-}
-function isExplicitUrl(destination, target) {
-	if (destination.startsWith("//")) return true;
-	let protocol = target.protocol.toLowerCase();
-	if (!destination.toLowerCase().startsWith(protocol)) return false;
-	return target.host === "" || destination.slice(protocol.length).startsWith("//");
-}
-function validateNavigationTarget(original, resolved, currentUrl, externalPolicy) {
-	let originalUrl = null;
-	try {
-		originalUrl = original == null ? null : new URL(original, currentUrl);
-	} catch {}
-	let resolvedUrl = new URL(resolved, currentUrl);
-	let originalIsExternal = originalUrl != null && !isSameOrigin(originalUrl, currentUrl);
-	let resolvedIsExternal = !isSameOrigin(resolvedUrl, currentUrl);
-	if (externalPolicy === "reject") {
-		if (originalIsExternal || resolvedIsExternal) throw new Error("External navigation is not allowed");
-	} else if (resolvedIsExternal) {
-		if (originalUrl == null || !isExplicitUrl(original, originalUrl) || !isSameOrigin(originalUrl, resolvedUrl)) throw new Error("External navigation is not allowed");
-	}
-}
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/router/router.js
-/**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35559,7 +35613,7 @@ function createRouter(init) {
 				unblockBlockerHistoryUpdate = void 0;
 				return;
 			}
-			warning$1(blockerFunctions.size === 0 || delta != null, "You are trying to use a blocker on a POP navigation to a location that was not created by @remix-run/router. This will fail silently in production. This can happen if you are navigating outside the router via `window.history.pushState`/`window.location.hash` instead of using router navigation APIs.  This can also happen if you are using createHashRouter and the user manually changes the URL.");
+			warning$2(blockerFunctions.size === 0 || delta != null, "You are trying to use a blocker on a POP navigation to a location that was not created by @remix-run/router. This will fail silently in production. This can happen if you are navigating outside the router via `window.history.pushState`/`window.location.hash` instead of using router navigation APIs.  This can also happen if you are using createHashRouter and the user manually changes the URL.");
 			let blockerKey = shouldBlockNavigation({
 				currentLocation: state.location,
 				nextLocation: location,
@@ -35890,6 +35944,7 @@ function createRouter(init) {
 			}
 			matches = actionResult.matches || matches;
 			pendingActionResult = actionResult.pendingActionResult;
+			historyAction = pendingAction;
 			loadingNavigation = getLoadingNavigation(location, matches, historyAction, opts.submission);
 			flushSync = false;
 			fogOfWar.active = false;
@@ -36168,6 +36223,7 @@ function createRouter(init) {
 		let flushSync = (opts && opts.flushSync) === true;
 		let instrumentationResultMetaReceiver = consumeInstrumentationClientResultMetaReceiver(router);
 		let normalizedPath = normalizeTo(state.location, state.matches, basename, href, routeId, opts?.relative);
+		validateNavigationTarget(null, normalizedPath, init.history.createURL("/"), "reject");
 		let matches = dataRouteMatcher.match(normalizedPath);
 		let fogOfWar = checkFogOfWar(matches, normalizedPath);
 		if (fogOfWar.active && fogOfWar.matches) matches = fogOfWar.matches;
@@ -36640,7 +36696,7 @@ function createRouter(init) {
 	}
 	function shouldBlockNavigation({ currentLocation, nextLocation, historyAction }) {
 		if (blockerFunctions.size === 0) return;
-		if (blockerFunctions.size > 1) warning$1(false, "A router only supports one blocker at a time");
+		if (blockerFunctions.size > 1) warning$2(false, "A router only supports one blocker at a time");
 		let entries = Array.from(blockerFunctions.entries());
 		let [blockerKey, blockerFunction] = entries[entries.length - 1];
 		let blocker = state.blockers.get(blockerKey);
@@ -37158,9 +37214,9 @@ var loadLazyRouteProperty = ({ key, route, manifest, mapRouteProperties }) => {
 		let isUnsupported = isUnsupportedLazyRouteObjectKey(key);
 		let isStaticallyDefined = routeToUpdate[key] !== void 0;
 		if (isUnsupported) {
-			warning$1(!isUnsupported, "Route property " + key + " is not a supported lazy route property. This property will be ignored.");
+			warning$2(!isUnsupported, "Route property " + key + " is not a supported lazy route property. This property will be ignored.");
 			cache[key] = Promise.resolve();
-		} else if (isStaticallyDefined) warning$1(false, `Route "${routeToUpdate.id}" has a static property "${key}" defined. The lazy property will be ignored.`);
+		} else if (isStaticallyDefined) warning$2(false, `Route "${routeToUpdate.id}" has a static property "${key}" defined. The lazy property will be ignored.`);
 		else {
 			let value = await lazyFn();
 			if (value != null) {
@@ -37207,8 +37263,8 @@ function loadLazyRoute(route, type, manifest, mapRouteProperties, lazyRoutePrope
 				if (lazyValue === void 0) continue;
 				let isUnsupported = isUnsupportedLazyRouteFunctionKey(lazyRouteProperty);
 				let isStaticallyDefined = routeToUpdate[lazyRouteProperty] !== void 0;
-				if (isUnsupported) warning$1(!isUnsupported, "Route property " + lazyRouteProperty + " is not a supported property to be returned from a lazy route function. This property will be ignored.");
-				else if (isStaticallyDefined) warning$1(!isStaticallyDefined, `Route "${routeToUpdate.id}" has a static property "${lazyRouteProperty}" defined but its lazy function is also returning a value for this property. The lazy route property "${lazyRouteProperty}" will be ignored.`);
+				if (isUnsupported) warning$2(!isUnsupported, "Route property " + lazyRouteProperty + " is not a supported property to be returned from a lazy route function. This property will be ignored.");
+				else if (isStaticallyDefined) warning$2(!isStaticallyDefined, `Route "${routeToUpdate.id}" has a static property "${lazyRouteProperty}" defined but its lazy function is also returning a value for this property. The lazy route property "${lazyRouteProperty}" will be ignored.`);
 				else routeUpdates[lazyRouteProperty] = lazyValue;
 			}
 			Object.assign(routeToUpdate, routeUpdates);
@@ -37578,6 +37634,7 @@ async function convertDataStrategyResultToDataResult(dataStrategyResult) {
 function normalizeRelativeRoutingRedirectResponse(response, request, routeId, matches, basename) {
 	let location = response.headers.get("Location");
 	invariant$1(location, "Redirects returned/thrown from loaders/actions must have a Location header");
+	validateNavigationTarget(location, location, new URL(request.url), "allow-explicit");
 	if (!isAbsoluteUrl(location)) {
 		let trimmedMatches = matches.slice(0, matches.findIndex((m) => m.route.id === routeId) + 1);
 		location = normalizeTo(new URL(request.url), trimmedMatches, basename, location);
@@ -37974,7 +38031,7 @@ function persistAppliedTransitions(_window, transitions) {
 		try {
 			_window.sessionStorage.setItem(TRANSITIONS_STORAGE_KEY, JSON.stringify(json));
 		} catch (error) {
-			warning$1(false, `Failed to save applied view transitions in sessionStorage (${error}).`);
+			warning$2(false, `Failed to save applied view transitions in sessionStorage (${error}).`);
 		}
 	}
 }
@@ -38001,9 +38058,9 @@ function createDeferred() {
 		reject
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/context.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/context.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38046,9 +38103,9 @@ var RouteIdContext = import_react.createContext(void 0);
 RouteIdContext.displayName = "RouteId";
 var RouteErrorContext = import_react.createContext(null);
 RouteErrorContext.displayName = "RouteError";
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/errors.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/errors.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38072,9 +38129,9 @@ function decodeRouteErrorResponseDigest(digest) {
 		if (typeof parsed === "object" && parsed && typeof parsed.status === "number" && typeof parsed.statusText === "string") return new ErrorResponseImpl(parsed.status, parsed.statusText, parsed.data);
 	} catch {}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/hooks.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/hooks.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38320,7 +38377,7 @@ function useNavigateUnstable() {
 		activeRef.current = true;
 	});
 	return import_react.useCallback((to, options = {}) => {
-		warning$1(activeRef.current, navigateEffectWarning);
+		warning$2(activeRef.current, navigateEffectWarning);
 		if (!activeRef.current) return;
 		if (typeof to === "number") {
 			navigator.go(to);
@@ -38743,7 +38800,7 @@ function useNavigateStable() {
 		activeRef.current = true;
 	});
 	return import_react.useCallback(async (to, options = {}) => {
-		warning$1(activeRef.current, navigateEffectWarning);
+		warning$2(activeRef.current, navigateEffectWarning);
 		if (!activeRef.current) return;
 		if (typeof to === "number") await router.navigate(to);
 		else await router.navigate(to, {
@@ -38756,12 +38813,12 @@ var alreadyWarned$1 = {};
 function warningOnce(key, cond, message) {
 	if (!cond && !alreadyWarned$1[key]) {
 		alreadyWarned$1[key] = true;
-		warning$1(false, message);
+		warning$2(false, message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38773,9 +38830,9 @@ function warningOnce(key, cond, message) {
 function invariant(value, message) {
 	if (value === false || value === null || typeof value === "undefined") throw new Error(message);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38795,9 +38852,9 @@ var ESCAPE_REGEX = /[&><\u2028\u2029]/g;
 function escapeHtml(html) {
 	return html.replace(ESCAPE_REGEX, (match) => ESCAPE_LOOKUP[match]);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38813,9 +38870,9 @@ function singleFetchUrl(reqUrl, extension, serverOrigin) {
 	else url.pathname = `${url.pathname}.${extension}`;
 	return url;
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38842,9 +38899,9 @@ async function loadRouteModule(route, routeModulesCache) {
 		return new Promise(() => {});
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/links.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/links.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38942,9 +38999,9 @@ function dedupeLinkDescriptors(descriptors, preloads) {
 		return deduped;
 	}, []);
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38960,9 +39017,9 @@ function warnOnce(condition, message) {
 		console.warn(message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/ssr/components.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/ssr/components.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39213,7 +39270,7 @@ function mergeRefs(...refs) {
 	};
 }
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39222,9 +39279,9 @@ function mergeRefs(...refs) {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/components.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/components.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39575,7 +39632,7 @@ function DataRoutes({ routes, manifest, state, isStatic, onError }) {
 function Navigate({ to, replace, state, relative }) {
 	invariant$1(useInRouterContext(), `<Navigate> may be used only in the context of a <Router> component.`);
 	let { static: isStatic, navigator } = import_react.useContext(NavigationContext);
-	warning$1(!isStatic, "<Navigate> must not be used on the initial render in a <StaticRouter>. This is a no-op, but you should modify your code so the <Navigate> is only ever rendered in response to some user interaction or state change.");
+	warning$2(!isStatic, "<Navigate> must not be used on the initial render in a <StaticRouter>. This is a no-op, but you should modify your code so the <Navigate> is only ever rendered in response to some user interaction or state change.");
 	let { matches } = import_react.useContext(RouteContext);
 	let { pathname: locationPathname } = useLocation();
 	let navigate = useNavigate();
@@ -39684,7 +39741,7 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 		navigationType,
 		mask
 	]);
-	warning$1(locationContext != null, `<Router basename="${basename}"> is not able to match the URL "${pathname}${search}${hash}" because it does not start with the basename, so the <Router> won't render anything.`);
+	warning$2(locationContext != null, `<Router basename="${basename}"> is not able to match the URL "${pathname}${search}${hash}" because it does not start with the basename, so the <Router> won't render anything.`);
 	if (locationContext == null) return null;
 	return /* @__PURE__ */ import_react.createElement(NavigationContext.Provider, { value: navigationContext }, /* @__PURE__ */ import_react.createElement(LocationContext.Provider, {
 		children,
@@ -39692,9 +39749,9 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 	}));
 }
 import_react.Component;
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/dom.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/dom.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39780,10 +39837,19 @@ var supportedFormEncTypes = /* @__PURE__ */ new Set([
 ]);
 function getFormEncType(encType) {
 	if (encType != null && !supportedFormEncTypes.has(encType)) {
-		warning$1(false, `"${encType}" is not a valid \`encType\` for \`<Form>\`/\`<fetcher.Form>\` and will default to "${defaultEncType}"`);
+		warning$2(false, `"${encType}" is not a valid \`encType\` for \`<Form>\`/\`<fetcher.Form>\` and will default to "${defaultEncType}"`);
 		return null;
 	}
 	return encType;
+}
+function stripBasenameFromAction(action, basename) {
+	if (basename === "/") return action;
+	let path = parsePath(action);
+	let pathname = stripBasename(path.pathname || "", basename);
+	return pathname == null ? null : createPath({
+		...path,
+		pathname
+	});
 }
 function getFormSubmissionInfo(target, basename) {
 	let method;
@@ -39793,7 +39859,7 @@ function getFormSubmissionInfo(target, basename) {
 	let body;
 	if (isFormElement(target)) {
 		let attr = target.getAttribute("action");
-		action = attr ? stripBasename(attr, basename) : null;
+		action = attr ? stripBasenameFromAction(attr, basename) : null;
 		method = target.getAttribute("method") || "get";
 		encType = getFormEncType(target.getAttribute("enctype")) || defaultEncType;
 		formData = new FormData(target);
@@ -39801,7 +39867,7 @@ function getFormSubmissionInfo(target, basename) {
 		let form = target.form;
 		if (form == null) throw new Error(`Cannot submit a <button> or <input type="submit"> without a <form>`);
 		let attr = target.getAttribute("formaction") || form.getAttribute("action");
-		action = attr ? stripBasename(attr, basename) : null;
+		action = attr ? stripBasenameFromAction(attr, basename) : null;
 		method = target.getAttribute("formmethod") || form.getAttribute("method") || "get";
 		encType = getFormEncType(target.getAttribute("formenctype")) || getFormEncType(form.getAttribute("enctype")) || defaultEncType;
 		formData = new FormData(form, target);
@@ -39832,9 +39898,9 @@ function getFormSubmissionInfo(target, basename) {
 		body
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom/lib.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom/lib.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -40016,10 +40082,12 @@ var Link = import_react.forwardRef(function LinkWithRef({ onClick, discover = "r
 		if (!event.defaultPrevented) internalOnClick(event);
 	}
 	let isSpaLink = !(parsed.isExternal || reloadDocument);
+	let renderedHref = (isSpaLink ? maskedHref : void 0) || parsed.absoluteURL || href;
+	validateDocumentNavigationTarget(renderedHref);
 	let link = /* @__PURE__ */ import_react.createElement("a", {
 		...rest,
 		...prefetchHandlers,
-		href: (isSpaLink ? maskedHref : void 0) || parsed.absoluteURL || href,
+		href: renderedHref,
 		onClick: isSpaLink ? handleClick : onClick,
 		ref: mergeRefs(forwardedRef, prefetchRef),
 		target,
@@ -40264,7 +40332,9 @@ function ScrollRestoration({ getKey, storageKey, ...props }) {
 			if (typeof storedY === "number") window.scrollTo(0, storedY);
 		} catch (error) {
 			console.error(error);
-			sessionStorage.removeItem(storageKey);
+			try {
+				sessionStorage.removeItem(storageKey);
+			} catch {}
 		}
 	}).toString();
 	if (props.nonce == null && remixContext?.nonce) props.nonce = remixContext.nonce;
@@ -40440,7 +40510,7 @@ function useLinkClickHandler(to, { target, replace: replaceProp, mask, state, pr
 * and a function to update them.
 */
 function useSearchParams(defaultInit) {
-	warning$1(typeof URLSearchParams !== "undefined", "You cannot use the `useSearchParams` hook in a browser that does not support the URLSearchParams API. If you need to support Internet Explorer 11, we recommend you load a polyfill such as https://github.com/ungap/url-search-params.");
+	warning$2(typeof URLSearchParams !== "undefined", "You cannot use the `useSearchParams` hook in a browser that does not support the URLSearchParams API. If you need to support Internet Explorer 11, we recommend you load a polyfill such as https://github.com/ungap/url-search-params.");
 	let defaultSearchParamsRef = import_react.useRef(createSearchParams(defaultInit));
 	let hasSetSearchParamsRef = import_react.useRef(false);
 	let location = useLocation();
@@ -40574,7 +40644,9 @@ function useFormAction(action, { relative } = {}) {
 	}
 	if ((!action || action === ".") && match.route.index) path.search = path.search ? path.search.replace(/^\?/, "?index&") : "?index";
 	if (basename !== "/") path.pathname = path.pathname === "/" ? basename : joinPaths([basename, path.pathname]);
-	return createPath(path);
+	let formAction = createPath(path);
+	validateDocumentNavigationTarget(formAction);
+	return formAction;
 }
 var SCROLL_RESTORATION_STORAGE_KEY = "react-router-scroll-positions";
 var savedScrollPositions = {};
@@ -40634,7 +40706,7 @@ function useScrollRestoration({ getKey, storageKey } = {}) {
 		try {
 			sessionStorage.setItem(storageKey || SCROLL_RESTORATION_STORAGE_KEY, JSON.stringify(savedScrollPositions));
 		} catch (error) {
-			warning$1(false, `Failed to save scroll positions in sessionStorage, <ScrollRestoration /> will not work properly (${error}).`);
+			warning$2(false, `Failed to save scroll positions in sessionStorage, <ScrollRestoration /> will not work properly (${error}).`);
 		}
 		window.history.scrollRestoration = "auto";
 	}, [
@@ -40675,7 +40747,7 @@ function useScrollRestoration({ getKey, storageKey } = {}) {
 					}
 				}
 			} catch {
-				warning$1(false, `"${location.hash.slice(1)}" is not a decodable element ID. The view will not scroll to it.`);
+				warning$2(false, `"${location.hash.slice(1)}" is not a decodable element ID. The view will not scroll to it.`);
 			}
 			if (preventScrollReset === true) return;
 			window.scrollTo(0, 0);
@@ -40801,6 +40873,7 @@ var useComponentStateHooks = () => {
 };
 // ../../packages/react/src/hooks/useProperty.ts
 function useProperty(id, propertyName, options) {
+	"use no memo";
 	const { useValue, useSetValue, useRemoveValue } = useComponentStateHooks();
 	const defaultValue = options?.defaultValue;
 	const propertyValue = useValue(id, propertyName, defaultValue);
@@ -40826,6 +40899,7 @@ function useProperty(id, propertyName, options) {
 }
 // ../../packages/react/src/hooks/useCollapsedState.ts
 var useCollapsedState = (id, defaultValue, scope) => {
+	"use no memo";
 	const { useValue, useSetValue } = useComponentStateHooks();
 	const resolvedScope = scope || "collapse-state-scope";
 	const stored = useValue(resolvedScope, id);
@@ -40846,6 +40920,7 @@ var useCollapsedState = (id, defaultValue, scope) => {
 };
 // ../../packages/react/src/hooks/useCollapsibleIds.ts
 var useCollapsibleIds = (key) => {
+	"use no memo";
 	const { useEntries, useSetValue, useRemoveAll } = useComponentStateHooks();
 	const entries = useEntries(key);
 	const setPropertyValueFn = useSetValue();
@@ -41398,7 +41473,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 				testElement.style.margin = "0";
 				testElement.style.padding = "0";
 				container.appendChild(testElement);
-				replaceMeasurementItems(testElement, segments.map(_temp$119));
+				replaceMeasurementItems(testElement, segments.map(_temp$118));
 				if (testElement.scrollWidth <= containerWidth) {
 					container.removeChild(testElement);
 					setTruncatedData({
@@ -41424,7 +41499,7 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 					replaceMeasurementItems(testElement, [
 						firstSegment.text,
 						"...",
-						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$72),
+						...segments.slice(segments.length - 1 - endCount, -1).map(_temp2$70),
 						lastSegment.text
 					]);
 					if (testElement.scrollWidth <= containerWidth) {
@@ -41462,10 +41537,10 @@ var useBreadcrumbTruncation = (segments, containerRef) => {
 	(0, import_react.useEffect)(t1, t2);
 	return truncatedData;
 };
-function _temp$119(segment) {
+function _temp$118(segment) {
 	return segment.text;
 }
-function _temp2$72(segment_0) {
+function _temp2$70(segment_0) {
 	return segment_0.text;
 }
 // ../../packages/react/src/hooks/useChromeNavOwnership.ts
@@ -41541,6 +41616,7 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 * scroller (wheel/touch/scroll keys) hands ownership back to the natural
 * world, which resumes fresh from the current position.
 */ function useChromeNavOwnership(scrollRef, options) {
+	"use no memo";
 	const { ownedForKey, findActiveRef, expandOnlyAtTop, extraTargets } = options;
 	const resetKey = options.resetKey ?? null;
 	const [initialOwned] = (0, import_react.useState)(ownedForKey);
@@ -41752,24 +41828,6 @@ var SCROLL_RELEASE_KEYS = /* @__PURE__ */ new Set([
 		t1 = $[3];
 	}
 	(0, import_react.useEffect)(t0, t1);
-}
-// ../../packages/react/src/hooks/useMountEffect.ts
-/**
-* Runs `effect` once when the component mounts; its returned cleanup runs on
-* unmount. For one-time setup/teardown of something external — a library
-* instance, an app-level registration, a timer that outlives renders.
-*
-* The effect captures the first render's closure and never re-runs, so it
-* must not depend on values that change across renders — read those through
-* `useLatestRef` instead.
-*/ function useMountEffect(effect) {
-	const $ = (0, import_compiler_runtime.c)(1);
-	let t0;
-	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-		t0 = [];
-		$[0] = t0;
-	} else t0 = $[0];
-	(0, import_react.useEffect)(effect, t0);
 }
 // ../../packages/react/src/hooks/useAnimationFrameLoop.ts
 /**
@@ -42814,7 +42872,7 @@ var Tab = (t0) => {
 				"aria-controls": tabContentsId,
 				"aria-selected": isActive,
 				onClick: inAppLinkClick(tab.props.onSelected),
-				onKeyDown: _temp$118,
+				onKeyDown: _temp$117,
 				children: content
 			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 				id: tabId,
@@ -42852,7 +42910,7 @@ var TabPanels = (t0) => {
 	const t2 = `${id}-content`;
 	let t3;
 	if ($[2] !== tabs) {
-		t3 = tabs.map(_temp2$71);
+		t3 = tabs.map(_temp2$69);
 		$[2] = tabs;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -42944,13 +43002,13 @@ var flattenChildren$1 = (children) => {
 		return [];
 	});
 };
-function _temp$118(e) {
+function _temp$117(e) {
 	if (e.key === " ") {
 		e.preventDefault();
 		e.currentTarget.click();
 	}
 }
-function _temp2$71(tab, index) {
+function _temp2$69(tab, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 		...tab.props,
 		index
@@ -42980,7 +43038,7 @@ var FindTargetContext = /*#__PURE__*/ (0, import_react.createContext)(null);
 	const ctx = (0, import_react.useContext)(FindTargetContext);
 	let t0;
 	if ($[0] !== ctx?.setTarget) {
-		t0 = ctx?.setTarget ?? _temp$117;
+		t0 = ctx?.setTarget ?? _temp$116;
 		$[0] = ctx?.setTarget;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -43013,7 +43071,7 @@ var FindTargetProvider = (t0) => {
 	} else t2 = $[4];
 	return t2;
 };
-function _temp$117() {}
+function _temp$116() {}
 // ../../packages/react/src/components/ExpandablePanel.tsx
 var kNestedToggleStep = 24;
 var PanelNestingContext = /*#__PURE__*/ (0, import_react.createContext)({
@@ -44081,8 +44139,8 @@ var isInlineDisplay = (display) => display === "inline" || display === "contents
 		const offsets = [];
 		const text = normalizeFindText(run.nodes.map((node) => node.data).join(""), offsets);
 		for (const hit of findVariantHits(text, variants)) {
-			const start = offsets[hit.start];
-			const end = offsets[hit.end - 1] + 1;
+			const start = expectDefined(offsets[hit.start], "a hit start offset");
+			const end = expectDefined(offsets[hit.end - 1], "a hit end offset") + 1;
 			const range = doc.createRange();
 			const [startNode, startOffset] = locate(run, start, false);
 			const [endNode, endOffset] = locate(run, end, true);
@@ -44133,11 +44191,11 @@ var isInlineDisplay = (display) => display === "inline" || display === "contents
 	let high = run.starts.length - 1;
 	while (low < high) {
 		const mid = Math.ceil((low + high) / 2);
-		const start = run.starts[mid];
+		const start = expectDefined(run.starts[mid], "a node start");
 		if (isEnd ? start < position : start <= position) low = mid;
 		else high = mid - 1;
 	}
-	return [run.nodes[low], position - run.starts[low]];
+	return [expectDefined(run.nodes[low], "a text node"), position - expectDefined(run.starts[low], "a node start")];
 }
 // ../../packages/react/src/components/findModel.ts
 /**
@@ -44150,11 +44208,11 @@ var isInlineDisplay = (display) => display === "inline" || display === "contents
 	const entries = [];
 	let next = 0;
 	const pushPage = (until) => {
-		for (; next < until; next++) entries.push({
+		for (const range of pageRanges.slice(next, until)) entries.push({
 			source: null,
-			item: next,
+			item: next++,
 			count: 1,
-			ranges: [pageRanges[next]]
+			ranges: [range]
 		});
 	};
 	for (const source of ordered) {
@@ -44180,7 +44238,7 @@ function sourceEntries(source) {
 		else if (!source.renderedItems.has(item)) entries.push({
 			source: source.id,
 			item,
-			count: counts.get(item),
+			count: expectDefined(counts.get(item), "a match count"),
 			ranges: null
 		});
 	}
@@ -44216,8 +44274,8 @@ function totalMatches(entries) {
 }
 /** The rendered range for a key, if its item is rendered. */ function rangeOf(entries, key) {
 	const entry = entries.find((e) => e.source === key.source && e.item === key.item);
-	if (!entry?.ranges || entry.ranges.length === 0) return null;
-	return entry.ranges[Math.min(key.occurrence, entry.ranges.length - 1)];
+	if (!entry?.ranges) return null;
+	return entry.ranges[Math.min(key.occurrence, entry.ranges.length - 1)] ?? null;
 }
 // ../../packages/react/src/components/findSession.ts
 var QUIET_MS = 150;
@@ -44355,9 +44413,10 @@ var SCROLL_KEYS = /* @__PURE__ */ new Set([
 			if (ordinal !== null) this.current.ordinal = ordinal;
 			else if (!this.revealing) {
 				const key = keyAt(this.entries, Math.min(this.current.ordinal, total - 1));
-				this.current = key ? {
+				const ordinal = key ? ordinalOf(this.entries, key) : null;
+				this.current = key && ordinal !== null ? {
 					key,
-					ordinal: ordinalOf(this.entries, key)
+					ordinal
 				} : null;
 				if (!this.current && this.term) this.awaitingMatch = true;
 			}
@@ -44387,12 +44446,15 @@ var SCROLL_KEYS = /* @__PURE__ */ new Set([
 			source,
 			anchor: source.anchor()
 		})).filter((s) => s.anchor !== null);
-		const rendered = new Map(sources.map((s) => [s.id, /* @__PURE__ */ new Map()]));
+		const rendered = sources.map((s) => ({
+			...s,
+			items: /* @__PURE__ */ new Map()
+		}));
 		const pageRanges = [];
 		for (const range of ranges) {
-			const owner = ownerOf(sources, range.startContainer);
+			const owner = ownerOf(rendered, range.startContainer);
 			if (owner) {
-				const items = rendered.get(owner.id);
+				const { items } = owner.entry;
 				const list = items.get(owner.item);
 				if (list) list.push(range);
 				else items.set(owner.item, [range]);
@@ -44400,14 +44462,14 @@ var SCROLL_KEYS = /* @__PURE__ */ new Set([
 		}
 		this.lastRendered.clear();
 		this.anchors = new Map(sources.map((s) => [s.id, s.anchor]));
-		return buildEntries(pageRanges, sources.map(({ id, source, anchor }) => {
+		return buildEntries(pageRanges, rendered.map(({ id, source, anchor, items }) => {
 			const renderedItems = source.renderedItems();
 			if (renderedItems.size > 0) this.lastRendered.set(id, Math.max(...renderedItems));
 			return {
 				id,
 				position: pageMatchesBefore(pageRanges, anchor),
 				dataCounts: source.countByItem(term),
-				rendered: rendered.get(id),
+				rendered: items,
 				renderedItems
 			};
 		}));
@@ -44436,13 +44498,14 @@ var SCROLL_KEYS = /* @__PURE__ */ new Set([
 	}
 	navigate(ordinal, direction, skips) {
 		const key = keyAt(this.entries, ordinal);
-		if (!key) return;
+		const keyOrdinal = key ? ordinalOf(this.entries, key) : null;
+		if (!key || keyOrdinal === null) return;
 		this.awaitingMatch = false;
 		this.cancelNavigation();
 		const navigation = this.navigation;
 		this.current = {
 			key,
-			ordinal: ordinalOf(this.entries, key)
+			ordinal: keyOrdinal
 		};
 		this.scrollPending = true;
 		const source = key.source === null ? void 0 : this.options.sources().get(key.source);
@@ -44552,10 +44615,10 @@ function reanchorPageMatch(entries, key, previous) {
 	} : key;
 }
 function ownerOf(sources, node) {
-	for (const { id, source } of sources) {
-		const item = source.itemOf(node);
+	for (const entry of sources) {
+		const item = entry.source.itemOf(node);
 		if (item !== null) return {
-			id,
+			entry,
 			item
 		};
 	}
@@ -44808,7 +44871,7 @@ var MarkdownDivWithReferences = /*#__PURE__*/ (0, import_react.forwardRef)((prop
 	const [visibleKey, setVisibleKey, clearVisibleKey] = useProperty("popover", "visibleKey");
 	let t0;
 	if ($[0] !== references) {
-		t0 = new Map(references?.map(_temp$116));
+		t0 = new Map(references?.map(_temp$115));
 		$[0] = references;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -45010,7 +45073,7 @@ var findCiteLink = (target) => {
 	}
 	return emitted === 0 ? html : out + html.slice(emitted);
 }
-function _temp$116(r) {
+function _temp$115(r) {
 	return [r.id, r];
 }
 var NextPreviousNav_module_default = {
@@ -45973,6 +46036,106 @@ var isCleanScoreMap = (value) => Object.values(value).every((score) => hasUsable
 	}
 	return nullProtoRecord(scores);
 };
+// ../../packages/inspect-common/src/normalize/sentinelStats.ts
+var isOptional = (value, isT) => value == null || isT(value);
+var isNumber = (value) => typeof value === "number";
+var isString$1 = (value) => typeof value === "string";
+var isBoolean$1 = (value) => typeof value === "boolean";
+var isCounts = (value) => isRecord(value) && Object.values(value).every(isNumber);
+var isStepCounts = (value) => isRecord(value) && isNumber(value["total"]) && isNumber(value["judged"]) && isCounts(value["unjudged"]);
+var isSteps = (value) => isRecord(value) && Object.values(value).every(isStepCounts);
+var isHumanReviews = (value) => isRecord(value) && isNumber(value["total"]) && isNumber(value["answered"]) && isNumber(value["timed_out"]) && isNumber(value["cancelled"]);
+var isRemote = (value) => isRecord(value) && isString$1(value["proxy_url"]) && isNumber(value["version"]) && isString$1(value["release"]) && isNumber(value["model_calls"]) && isNumber(value["unrecorded_calls"]) && isOptional(value["results_withheld"], isBoolean$1);
+var isSampleEntry = (value) => isRecord(value) && isBoolean$1(value["complete"]) && isOptional(value["incomplete_reason"], isString$1) && isOptional(value["steps"], isSteps) && isOptional(value["actions"], isCounts) && isOptional(value["human_reviews"], isHumanReviews) && isOptional(value["remote"], isRemote);
+var isEvalEntry = (value) => isRecord(value) && isNumber(value["samples"]) && isNumber(value["incomplete_samples"]) && isNumber(value["model_calls"]) && isNumber(value["unrecorded_calls"]) && isOptional(value["steps"], isSteps) && isOptional(value["actions"], isCounts) && isOptional(value["human_reviews"], isHumanReviews);
+var count = (value) => isNumber(value) ? value : 0;
+/** A map of counts; entries that aren't numbers are dropped. */ var counts = (value) => {
+	if (isCounts(value)) return value;
+	const entries = /* @__PURE__ */ new Map();
+	if (isRecord(value)) {
+		for (const [key, entry] of Object.entries(value)) if (isNumber(entry)) entries.set(key, entry);
+	}
+	return nullProtoRecord(entries);
+};
+var optionalCounts = (value) => isRecord(value) ? counts(value) : null;
+var stepCounts = (value) => isStepCounts(value) ? value : {
+	...value,
+	total: count(value["total"]),
+	judged: count(value["judged"]),
+	unjudged: counts(value["unjudged"])
+};
+/** Steps by stage; `null` means the counts are unavailable. */ var steps = (value) => {
+	if (!isRecord(value)) return null;
+	if (isSteps(value)) return value;
+	const entries = /* @__PURE__ */ new Map();
+	for (const [stage, entry] of Object.entries(value)) if (isRecord(entry)) entries.set(stage, stepCounts(entry));
+	return nullProtoRecord(entries);
+};
+var humanReviews = (value) => {
+	if (!isRecord(value)) return null;
+	if (isHumanReviews(value)) return value;
+	return {
+		...value,
+		total: count(value["total"]),
+		answered: count(value["answered"]),
+		timed_out: count(value["timed_out"]),
+		cancelled: count(value["cancelled"])
+	};
+};
+var remote = (value) => {
+	if (isRemote(value)) return value;
+	if (!isRecord(value) || !isString$1(value["proxy_url"]) || !isNumber(value["version"]) || !isString$1(value["release"])) return null;
+	const withheld = value["results_withheld"];
+	return {
+		...value,
+		proxy_url: value["proxy_url"],
+		version: value["version"],
+		release: value["release"],
+		model_calls: count(value["model_calls"]),
+		unrecorded_calls: count(value["unrecorded_calls"]),
+		results_withheld: isBoolean$1(withheld) ? withheld : null
+	};
+};
+var sampleEntry$1 = (value) => {
+	if (isSampleEntry(value)) return value;
+	const reason = value["incomplete_reason"];
+	return {
+		...value,
+		steps: steps(value["steps"]),
+		actions: optionalCounts(value["actions"]),
+		human_reviews: humanReviews(value["human_reviews"]),
+		complete: isBoolean$1(value["complete"]) ? value["complete"] : true,
+		incomplete_reason: isString$1(reason) ? reason : null,
+		remote: remote(value["remote"])
+	};
+};
+var evalEntry$1 = (value) => isEvalEntry(value) ? value : {
+	...value,
+	steps: steps(value["steps"]),
+	actions: optionalCounts(value["actions"]),
+	human_reviews: humanReviews(value["human_reviews"]),
+	model_calls: count(value["model_calls"]),
+	unrecorded_calls: count(value["unrecorded_calls"]),
+	samples: count(value["samples"]),
+	incomplete_samples: count(value["incomplete_samples"])
+};
+var byName = (value, isEntry, entry) => {
+	if (value === void 0 || value === null) return value;
+	if (!isRecord(value)) return null;
+	if (isByName(value, isEntry)) return value;
+	const entries = /* @__PURE__ */ new Map();
+	for (const [name, stats] of Object.entries(value)) if (isRecord(stats)) entries.set(name, entry(stats));
+	return nullProtoRecord(entries);
+};
+var isByName = (value, isEntry) => Object.values(value).every(isEntry);
+/**
+* A sample's (or its summary's) `sentinel_stats`, with every defaulted field
+* filled as pydantic fills it, so the stats panel reads them unguarded.
+* Entries that aren't records are dropped, and fields the viewer doesn't know
+* are kept. Absent and `null` stay as they are, and stats that need nothing
+* filled are returned as they came.
+*/ var normalizeSentinelStats = (value) => byName(value, isSampleEntry, sampleEntry$1);
+/** `EvalStats.sentinel_stats`, filled as `normalizeSentinelStats` fills a sample's. */ var normalizeSentinelEvalStats = (value) => byName(value, isEvalEntry, evalEntry$1);
 // ../../packages/inspect-common/src/normalize/summary.ts
 /**
 * Normalize a raw model-usage map (model name → ModelUsage): token defaults
@@ -46093,6 +46256,8 @@ var isModelFallback = (value) => isRecord(value) && typeof value["model"] === "s
 		if (usage !== raw[field]) fix(field, usage);
 	}
 	if (typeof raw["completed"] !== "boolean") fix("completed", true);
+	const sentinelStats = normalizeSentinelStats(raw["sentinel_stats"]);
+	if (sentinelStats !== raw["sentinel_stats"]) fix("sentinel_stats", sentinelStats);
 	const fallbacks = normalizeModelFallbacks(raw["model_fallbacks"]);
 	if (fallbacks !== raw["model_fallbacks"]) fix("model_fallbacks", fallbacks);
 	return fixes ? {
@@ -46173,6 +46338,7 @@ var normalizeTimelines = (raw) => raw.map(normalizeTimeline);
 		"attachments"
 	]) if (!isRecord(sample[field])) sample[field] = {};
 	for (const field of ["model_usage", "role_usage"]) sample[field] = normalizeModelUsageMap(sample[field]);
+	if ("sentinel_stats" in sample) sample["sentinel_stats"] = normalizeSentinelStats(sample["sentinel_stats"]);
 	sample["events"] = normalizeEvents(sample["events"]);
 	const timelines = sample["timelines"];
 	if (Array.isArray(timelines)) sample["timelines"] = normalizeTimelines(timelines.filter(isWireTimeline));
@@ -46225,6 +46391,7 @@ var normalizeConnectionHistory = (raw) => {
 		completed_at: typeof raw["completed_at"] === "string" ? raw["completed_at"] : "",
 		model_usage: normalizeModelUsageMap(raw["model_usage"]),
 		role_usage: normalizeModelUsageMap(raw["role_usage"]),
+		..."sentinel_stats" in raw ? { sentinel_stats: normalizeSentinelEvalStats(raw["sentinel_stats"]) } : {},
 		connectionHistoryError: void 0,
 		...normalizeConnectionHistory(raw["connection_limit_history"])
 	};
@@ -46459,6 +46626,7 @@ var EVAL_CONFIG_KEYS = {
 	score_display: true,
 	score_on_error: true,
 	sentinel: true,
+	sentinel_proxy: true,
 	time_limit: true,
 	token_limit: true,
 	token_limit_type: true,
@@ -48858,16 +49026,18 @@ var isEvalFile = (file) => {
 	const sampleDataPathByLog = /* @__PURE__ */ new Map();
 	const editEtagByLog = /* @__PURE__ */ new Map();
 	const get_log_sample_data = async (log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool) => {
-		if (!api.eval_log_sample_data) throw new Error("API doesn't supported streamed sample data");
-		const fetchViaProxy = () => api.eval_log_sample_data(log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool);
+		const eval_log_sample_data = api.eval_log_sample_data?.bind(api);
+		const eval_log_sample_data_direct = api.eval_log_sample_data_direct?.bind(api);
+		if (!eval_log_sample_data) throw new Error("API doesn't supported streamed sample data");
+		const fetchViaProxy = () => eval_log_sample_data(log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool);
 		const fallBackToProxy = (e) => {
 			if (!(e instanceof DirectFetchError)) throw e;
 			sampleDataPathByLog.set(log_file, "proxy");
 			return fetchViaProxy();
 		};
 		let path = sampleDataPathByLog.get(log_file);
-		if (path === void 0 && api.eval_log_sample_data_direct) try {
-			const probe = await api.eval_log_sample_data_direct(log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool);
+		if (path === void 0 && eval_log_sample_data_direct) try {
+			const probe = await eval_log_sample_data_direct(log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool);
 			if (probe !== void 0) {
 				sampleDataPathByLog.set(log_file, "direct");
 				return probe;
@@ -48879,8 +49049,8 @@ var isEvalFile = (file) => {
 			path = "proxy";
 			sampleDataPathByLog.set(log_file, path);
 		}
-		if (path === "direct") try {
-			const result = await api.eval_log_sample_data_direct(log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool);
+		if (path === "direct" && eval_log_sample_data_direct) try {
+			const result = await eval_log_sample_data_direct(log_file, id, epoch, last_event, last_attachment, last_message_pool, last_call_pool);
 			if (result === void 0) throw new Error("Direct pending-sample-data path returned 'not supported' after probe");
 			return result;
 		} catch (e) {
@@ -48889,6 +49059,12 @@ var isEvalFile = (file) => {
 		return fetchViaProxy();
 	};
 	const middleware = debug ? createMiddlewareWrapper([debugMiddleware]) : (_name, fn) => fn;
+	const download_log = api.download_log?.bind(api);
+	const get_user_info = api.get_user_info?.bind(api);
+	const edit_log = api.edit_log?.bind(api);
+	const list_searches = api.list_searches?.bind(api);
+	const post_search = api.post_search?.bind(api);
+	const get_search_result = api.get_search_result?.bind(api);
 	return {
 		client_events: middleware("client_events", () => {
 			return api.client_events();
@@ -48915,19 +49091,19 @@ var isEvalFile = (file) => {
 		download_file: middleware("download_file", (download_file, file_contents) => {
 			return api.download_file(download_file, file_contents);
 		}),
-		download_log: api.download_log ? middleware("download_log", (log_file) => {
-			return api.download_log(log_file);
+		download_log: download_log ? middleware("download_log", (log_file) => {
+			return download_log(log_file);
 		}) : void 0,
 		log_message: middleware("log_message", (log_file, message) => {
 			return api.log_message(log_file, message);
 		}),
 		get_log_pending_samples: api.eval_pending_samples ? middleware("get_log_pending_samples", get_log_pending_samples) : void 0,
 		get_log_sample_data: api.eval_log_sample_data ? middleware("get_log_sample_data", get_log_sample_data) : void 0,
-		get_user_info: api.get_user_info ? middleware("get_user_info", () => api.get_user_info()) : void 0,
+		get_user_info: get_user_info ? middleware("get_user_info", () => get_user_info()) : void 0,
 		get_app_config: middleware("get_app_config", () => api.get_app_config()),
-		edit_log: api.edit_log ? middleware("edit_log", async (log_file, update, if_match_etag) => {
+		edit_log: edit_log ? middleware("edit_log", async (log_file, update, if_match_etag) => {
 			const effective = if_match_etag ?? editEtagByLog.get(log_file);
-			const result = await api.edit_log(log_file, update, effective);
+			const result = await edit_log(log_file, update, effective);
 			if (result.etag) editEtagByLog.set(log_file, result.etag);
 			if (current_path === log_file) {
 				current_log = void 0;
@@ -48939,9 +49115,9 @@ var isEvalFile = (file) => {
 			}
 			return result;
 		}) : void 0,
-		list_searches: api.list_searches ? middleware("list_searches", (search_type, count) => api.list_searches(search_type, count)) : void 0,
-		post_search: api.post_search ? middleware("post_search", (transcriptDir, transcriptId, request) => api.post_search(transcriptDir, transcriptId, request)) : void 0,
-		get_search_result: api.get_search_result ? middleware("get_search_result", (transcriptDir, transcriptId, search_id, scope) => api.get_search_result(transcriptDir, transcriptId, search_id, scope)) : void 0
+		list_searches: list_searches ? middleware("list_searches", (search_type, count) => list_searches(search_type, count)) : void 0,
+		post_search: post_search ? middleware("post_search", (transcriptDir, transcriptId, request) => post_search(transcriptDir, transcriptId, request)) : void 0,
+		get_search_result: get_search_result ? middleware("get_search_result", (transcriptDir, transcriptId, search_id, scope) => get_search_result(transcriptDir, transcriptId, search_id, scope)) : void 0
 	};
 };
 var debugMiddleware = (name, _fn, args, result) => {
@@ -50115,9 +50291,9 @@ var LogLocationRefusal = (t0) => {
 	} else t7 = $[12];
 	return t7;
 };
-// ../../node_modules/.pnpm/react-router@8.5.1_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_6c099e31281b954d9a4affa1fd691044/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
+// ../../node_modules/.pnpm/react-router@8.5.2_@types+react-dom@19.3.0_@types+react@19.3.0__@types+react@19.3.0_rea_742da914e9b0477c2d6e18e1c6b94e06/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
 /**
-* react-router v8.5.1
+* react-router v8.5.2
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -50273,7 +50449,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 	let t4;
 	if ($[4] !== expandable) {
 		t4 = () => {
-			if (expandable) setExpanded(_temp$115);
+			if (expandable) setExpanded(_temp$114);
 		};
 		$[4] = expandable;
 		$[5] = t4;
@@ -50285,7 +50461,7 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 			Promise.resolve().then(() => navigator.clipboard.writeText(toClipboardJson(value))).then(() => {
 				setCopied(true);
 				setTimeout(() => setCopied(false), COPIED_FEEDBACK_MS);
-			}).catch(_temp2$70);
+			}).catch(_temp2$68);
 		};
 		$[6] = value;
 		$[7] = t5;
@@ -50383,11 +50559,11 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 					className: TreeNode_module_default.empty,
 					children: "empty"
 				}),
-				entries.slice(0, limit).map(_temp3$47),
+				entries.slice(0, limit).map(_temp3$50),
 				entries.length > limit && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 					type: "button",
 					className: TreeNode_module_default.showMore,
-					onClick: () => setLimit(_temp4$37),
+					onClick: () => setLimit(_temp4$35),
 					children: [
 						"Show",
 						" ",
@@ -50414,19 +50590,19 @@ var TreeNode$1 = /*#__PURE__*/ (0, import_react.memo)((t0) => {
 	return t6;
 });
 TreeNode$1.displayName = "TreeNode";
-function _temp$115(e) {
+function _temp$114(e) {
 	return !e;
 }
-function _temp2$70(error) {
+function _temp2$68(error) {
 	console.error("Failed to copy:", error);
 }
-function _temp3$47(entry) {
+function _temp3$50(entry) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TreeNode$1, {
 		name: entry.key,
 		value: entry.value
 	}, entry.id);
 }
-function _temp4$37(l) {
+function _temp4$35(l) {
 	return l + CHUNK_SIZE;
 }
 // src/client/storage/index.ts
@@ -50812,12 +50988,12 @@ var FetchEngine = class {
 	* since the payload's own (`claims`) — the newer read owns the outcome.
 	*/ recordIngestFailures(deps, failures, claims) {
 		if (this._deps !== deps) return;
-		const names = Object.keys(failures).filter((name) => claims[name] !== void 0 && claims[name] === this._latestDetailsClaim.get(name));
-		if (names.length === 0) return;
+		const current = Object.entries(failures).filter(([name]) => claims[name] !== void 0 && claims[name] === this._latestDetailsClaim.get(name));
+		if (current.length === 0) return;
 		const updates = {};
-		for (const name of names) {
+		for (const [name, failure] of current) {
 			const next = {
-				...withFailure(this._fetchStates[name], "details", failures[name]),
+				...withFailure(this._fetchStates[name], "details", failure),
 				details_attempts: kMaxFetchAttempts
 			};
 			this._fetchStates[name] = next;
@@ -56887,7 +57063,7 @@ var fromLogRecord = (record) => {
 		name: file_path
 	};
 };
-var DB_VERSION = 1703;
+var DB_VERSION = 1803;
 var DB_NAME = "InspectAI";
 /** The boundary-safe prefix for scoping `file_path` queries to a dir:
 *  `/logs/important` must not match `/logs/important-2`. */ var scopePrefix = (dir) => dir.endsWith("/") ? dir : `${dir}/`;
@@ -58380,7 +58556,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	let t2;
 	if ($[3] !== demand || $[4] !== logDir || $[5] !== logFile) {
 		t1 = () => {
-			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$114);
+			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$113);
 		};
 		t2 = [
 			logDir,
@@ -58469,7 +58645,7 @@ var readLogsListing = async (logDir, prefix, toRow, plan) => {
 	} else t0 = $[1];
 	return t0;
 };
-function _temp$114() {}
+function _temp$113() {}
 // src/log_data/pendingSamples.ts
 var kDefaultRefreshSeconds = 2;
 var pendingSamplesKey = (logDir, logFile) => [
@@ -58573,7 +58749,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 		t4 = {
 			queryKey: t2,
 			queryFn: t3,
-			refetchInterval: _temp$113,
+			refetchInterval: _temp$112,
 			refetchIntervalInBackground: true,
 			staleTime: 0,
 			refetchOnWindowFocus: false,
@@ -58586,7 +58762,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 	const result = useAsyncDataFromQuery(t4);
 	let t5;
 	if ($[14] !== enabled || $[15] !== result) {
-		t5 = enabled ? map(result, _temp2$69) : data(void 0);
+		t5 = enabled ? map(result, _temp2$67) : data(void 0);
 		$[14] = enabled;
 		$[15] = result;
 		$[16] = t5;
@@ -58602,7 +58778,7 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 	const pending = usePendingSamples(logDir, logFile);
 	let t0;
 	if ($[0] !== pending) {
-		t0 = map(pending, _temp3$46);
+		t0 = map(pending, _temp3$49);
 		$[0] = pending;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -58613,13 +58789,13 @@ var logInfoSignature = (info) => `${info.size}:${info.etag ?? ""}`;
 * finalize decision). Returns
 * `undefined` when there's no resolved dir.
 */ var getPendingSamples = (logDir, logFile) => logDir === void 0 ? void 0 : queryClient.getQueryData(pendingSamplesKey(logDir, logFile)) ?? void 0;
-function _temp$113(query) {
+function _temp$112(query) {
 	return query.state.status === "error" ? false : pendingSamplesIntervalMs(query.state.data);
 }
-function _temp2$69(data) {
+function _temp2$67(data) {
 	return data ?? void 0;
 }
-function _temp3$46(data) {
+function _temp3$49(data) {
 	return data?.metrics;
 }
 // src/log_data/chunked/format.ts
@@ -59911,6 +60087,7 @@ var oneOrMany = (walk) => (value, resolve) => Array.isArray(value) ? listOf(walk
 		completed_at: summary.completed_at ?? null,
 		total_time: summary.total_time ?? null,
 		working_time: summary.working_time ?? null,
+		sentinel_stats: summary.sentinel_stats ?? null,
 		limit: null,
 		error: {
 			message: errorMessage,
@@ -60364,7 +60541,7 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 		t3 = rows.data?.some((row_0) => row_0.logFile !== logKey) ? loading$2 : map(compose({
 			rows,
 			pending
-		}), _temp2$68);
+		}), _temp2$66);
 		$[8] = logKey;
 		$[9] = pending;
 		$[10] = rows;
@@ -60376,11 +60553,11 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 * Non-React snapshot of {@link useSampleSummaries} (for the running-sample
 * query's tick decisions). Empty when there's no resolved dir.
 */ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(logDir, resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
-function _temp$112(row) {
+function _temp$111(row) {
 	return row.summary;
 }
-function _temp2$68(settled) {
-	return mergeSampleSummaries(settled.rows.map(_temp$112), settled.pending?.samples ?? []);
+function _temp2$66(settled) {
+	return mergeSampleSummaries(settled.rows.map(_temp$111), settled.pending?.samples ?? []);
 }
 // src/log_data/runningSampleQuery.ts
 var kRunningSampleIntervalMs = 2e3;
@@ -60518,7 +60695,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 			queryKey: t2,
 			queryFn: t3,
 			structuralSharing: false,
-			refetchInterval: _temp$111,
+			refetchInterval: _temp$110,
 			refetchIntervalInBackground: true,
 			gcTime: kSampleGcTimeMs,
 			refetchOnWindowFocus: false,
@@ -60530,7 +60707,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 	} else t4 = $[13];
 	return useAsyncDataFromQuery(t4);
 };
-function _temp$111(query) {
+function _temp$110(query) {
 	return query.state.status === "error" || query.state.data?.finalized === true ? false : query.state.data?.catchup === true ? kCatchupIntervalMs : kRunningSampleIntervalMs;
 }
 // src/log_data/sampleData.ts
@@ -60982,8 +61159,8 @@ var hasVisibleContent = (message) => {
 */ var countRowBlocks = (resolved, toolCallStyle) => {
 	if (toolCallStyle !== "complete") return 1;
 	const message = resolved.message;
-	const hasToolCalls = message.role === "assistant" && !!message.tool_calls?.length;
-	return (hasToolCalls && !hasVisibleContent(message) ? 0 : 1) + (hasToolCalls ? message.tool_calls.length : 0);
+	const toolCallCount = message.role === "assistant" ? message.tool_calls?.length ?? 0 : 0;
+	return (toolCallCount > 0 && !hasVisibleContent(message) ? 0 : 1) + toolCallCount;
 };
 // ../../packages/inspect-components/src/chat/server-tools/serverToolView.ts
 var serverToolView = (content) => {
@@ -61599,7 +61776,7 @@ var formatSubagentNotifications = (content) => {
 	const regex = /<subagent_notification>([\s\S]*?)<\/subagent_notification>/g;
 	let match;
 	while ((match = regex.exec(text)) !== null) {
-		const line = formatSubagentNotification(match[1]);
+		const line = formatSubagentNotification(match[1] ?? "");
 		if (line) lines.push(line);
 	}
 	return lines.length > 0 ? lines.join("\n\n") : void 0;
@@ -62275,7 +62452,7 @@ var isRenderableImageDocument = (source, declaredMimeType) => {
 	const normalizedDeclared = normalizedImageMimeType(declaredMimeType);
 	return isRasterImageMimeType(normalizedSource) && normalizedSource === normalizedDeclared;
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
 function getMeasurementKey(item) {
 	return typeof item === "object" ? item.key : item;
 }
@@ -62307,7 +62484,7 @@ function createLazyMeasurementsView(cache, flat) {
 		return Reflect.get(target, prop, receiver);
 	} });
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/utils.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/utils.js
 function memo$9(getDeps, fn, opts) {
 	let deps = opts.initialDeps ?? [];
 	let result;
@@ -62340,19 +62517,22 @@ var debounce = (targetWindow, fn, ms) => {
 		targetWindow.clearTimeout(timeoutId);
 	} });
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
-function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite }) {
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
+function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite, ownWriteAt }) {
 	var _a;
 	if (isScrolling && pendingWrite === null && offset === scrollOffset) return "spurious";
 	if (pendingWrite !== null && Math.abs(offset - pendingWrite.target) < 1.5) return "readBack";
 	if (pendingWrite !== null && !pendingWrite.smooth && elementMax !== null && pendingWrite.target > elementMax + holdOffset + .5 && Math.abs(offset - (elementMax + holdOffset)) < 1.5) return "clampedReadBack";
 	if (pendingWrite !== null && !pendingWrite.smooth && ((_a = pendingWrite.lowMaxes) == null ? void 0 : _a.some((max) => Math.abs(offset - max) < 1.5))) return "clampedReadBack";
 	if (clampedMaxAtWrite !== null && Math.abs(offset - clampedMaxAtWrite) < 1.5) return "clampedEcho";
+	if (!isScrolling && ownWriteAt !== null && Math.abs(offset - ownWriteAt) < 1.5) return "restEcho";
 	return "external";
 }
 var isAnimating = (phase) => phase === "smooth" || phase === "smoothFinishing";
 function externalRetiresCommand({ kind, offset, command, target }) {
-	return kind !== "spurious" && kind !== "readBack" && kind !== "clampedReadBack" && (command == null ? void 0 : command.index) != null && command.phase !== "queued" && !isAnimating(command.phase) && !approxEqual(offset, command.lastTargetOffset) && !approxEqual(offset, target()) && kind !== "clampedEcho";
+	let fresh;
+	const freshTarget = () => fresh ?? (fresh = target());
+	return kind !== "spurious" && kind !== "readBack" && kind !== "clampedReadBack" && (command == null ? void 0 : command.index) != null && command.phase !== "queued" && !isAnimating(command.phase) && !approxEqual(offset, command.lastTargetOffset) && !approxEqual(offset, freshTarget()) && (kind !== "restEcho" || freshTarget() === command.lastTargetOffset) && kind !== "clampedEcho";
 }
 var FLING_WINDOW_MS = 40;
 function flingSpedUp(samples) {
@@ -62379,7 +62559,7 @@ function flingCaught(samples) {
 	const from = samples[j];
 	return Math.abs(last.offset - from.offset) / (last.t - from.t) >= .05;
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
 var _isIOSResult;
 var isIOSWebKit = () => {
 	if (_isIOSResult !== void 0) return _isIOSResult;
@@ -62483,7 +62663,7 @@ var IosGesture = class {
 		return this._touch;
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.11/node_modules/@tanstack/virtual-core/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.13/node_modules/@tanstack/virtual-core/dist/esm/index.js
 var getRect = (element) => {
 	const { clientWidth, clientHeight } = element;
 	return {
@@ -62631,17 +62811,23 @@ var Virtualizer = class {
 		this._singleLaneMeasurements = null;
 		this.itemSizeCache = /* @__PURE__ */ new Map();
 		this.itemSizeCacheVersion = 0;
+		this.builtMeasurementOptions = null;
+		this.builtItemSizeCacheVersion = -1;
+		this.pendingResizes = [];
 		this.laneAssignments = /* @__PURE__ */ new Map();
 		this.pendingMin = null;
 		this.prevLanes = void 0;
 		this.lanesChangedFlag = false;
 		this.lanesSettling = false;
+		this.initialMeasurementsCacheApplied = false;
 		this.pendingScrollAnchor = null;
 		this.scrollRect = null;
 		this.scrollOffset = null;
 		this.scrollDirection = null;
 		this._holdOffset = 0;
 		this._reportedOverscroll = false;
+		this._trailing = 0;
+		this._drawnListEnd = Infinity;
 		this._iosGesture = new IosGesture({
 			getWindow: () => this.targetWindow,
 			now: () => this.now(),
@@ -62667,6 +62853,7 @@ var Virtualizer = class {
 		});
 		this._lastElementOffset = null;
 		this.pendingWrite = null;
+		this._ownWriteAt = null;
 		this._clampedAdjustment = null;
 		this.elementsCache = /* @__PURE__ */ new Map();
 		this._resizeBatch = null;
@@ -62859,7 +63046,7 @@ var Virtualizer = class {
 				};
 				else {
 					this._holdOffset += anchorDelta;
-					this._followOffsetTarget(anchorDelta);
+					this._followAnchor(anchorDelta);
 				}
 			}
 		};
@@ -62901,8 +63088,10 @@ var Virtualizer = class {
 			this.scrollDirection = null;
 			this._holdOffset = 0;
 			this._reportedOverscroll = false;
+			this._trailing = 0;
 			this._clampedAdjustment = null;
 			this.pendingWrite = null;
+			this._ownWriteAt = null;
 			this.scrollElement = null;
 			this.targetWindow = null;
 		};
@@ -62933,6 +63122,7 @@ var Virtualizer = class {
 				this.unsubs.push(this.options.observeElementOffset(this, (offset, isScrolling) => {
 					var _a2, _b, _c, _d;
 					const elementMax = isScrolling ? this._elementMaxScrollOffset() : null;
+					this._readTrailing(elementMax);
 					const wasOverscrolled = this._reportedOverscroll;
 					this._reportedOverscroll = offset < 0 || elementMax !== null && offset > elementMax + 1;
 					const elementOffset = offset;
@@ -62949,6 +63139,8 @@ var Virtualizer = class {
 						target: () => this.getScrollStateTarget(this.scrollState)
 					})) this.scrollState = null;
 					this.pendingWrite = null;
+					if (kind === "readBack" || kind === "clampedReadBack" || kind === "clampedEcho") this._ownWriteAt = offset;
+					else if (kind !== "restEcho") this._ownWriteAt = null;
 					if (this._clampedAdjustment !== null && Math.abs(offset - this._clampedAdjustment.maxAtWrite) >= 1.5) this._clampedAdjustment = null;
 					const prevOffset = this.getScrollOffset();
 					const prevDirection = this.scrollDirection;
@@ -62979,6 +63171,8 @@ var Virtualizer = class {
 				}));
 				if ("addEventListener" in this.scrollElement) this.unsubs.push(this._iosGesture.listen(this.scrollElement));
 				this._scrollToOffset(this.getScrollOffset());
+				this._readTrailing(this._elementMaxScrollOffset());
+				this.maybeNotify();
 			}
 			this._noteClampMax();
 			const anchor = this.pendingScrollAnchor;
@@ -62987,11 +63181,11 @@ var Virtualizer = class {
 				if (anchor.kind === "anchor") {
 					if (!this._canWriteScroll()) {
 						this._holdOffset += anchor.delta;
-						this._followOffsetTarget(anchor.delta);
+						this._followAnchor(anchor.delta);
 						this.notify(false);
-					} else if (isSmoothScroll(this.scrollState) && !approxEqual(this.getScrollOffset() - anchor.delta, this.scrollState.lastTargetOffset));
+					} else if (isSmoothScroll(this.scrollState) && !this._landedBeforeAnchor(this.scrollState, anchor.delta));
 					else {
-						this._followOffsetTarget(anchor.delta);
+						this._followAnchor(anchor.delta);
 						this._scrollToOffset(this.getScrollOffset());
 					}
 				} else this.scrollToEnd({ behavior: anchor.behavior });
@@ -63008,7 +63202,8 @@ var Virtualizer = class {
 				holdOffset: this._holdOffset,
 				scrollOffset: this.scrollOffset,
 				pendingWrite: this.pendingWrite,
-				clampedMaxAtWrite: ((_a = this._clampedAdjustment) == null ? void 0 : _a.maxAtWrite) ?? null
+				clampedMaxAtWrite: ((_a = this._clampedAdjustment) == null ? void 0 : _a.maxAtWrite) ?? null,
+				ownWriteAt: this._ownWriteAt
 			});
 		};
 		this._retryClampedAdjustment = () => {
@@ -63099,14 +63294,19 @@ var Virtualizer = class {
 			};
 		}, { key: false });
 		this.isIndexInRange = (index) => index >= 0 && index < this.options.count;
-		this.getMeasurements = memo$9(() => [this.getMeasurementOptions(), this.itemSizeCacheVersion], ({ count, paddingStart, scrollMargin, getItemKey, enabled, lanes, laneAssignmentMode, gap }, _itemSizeCacheVersion) => {
+		this.getMeasurements = memo$9(() => [this.getMeasurementOptions(), this.itemSizeCacheVersion], (measurementOptions, itemSizeCacheVersion) => {
 			var _a;
+			const { count, paddingStart, scrollMargin, getItemKey, enabled, lanes, laneAssignmentMode, gap } = measurementOptions;
+			this.builtMeasurementOptions = measurementOptions;
+			this.builtItemSizeCacheVersion = itemSizeCacheVersion;
+			this.pendingResizes = [];
 			const itemSizeCache = this.itemSizeCache;
 			if (!enabled) {
 				this.measurementsCache = [];
 				this._singleLaneMeasurements = null;
 				this.itemSizeCache.clear();
 				this.laneAssignments.clear();
+				this.initialMeasurementsCacheApplied = false;
 				return [];
 			}
 			if (this.laneAssignments.size > count) {
@@ -63121,7 +63321,8 @@ var Virtualizer = class {
 				this.laneAssignments.clear();
 				this.pendingMin = null;
 			}
-			if (this.measurementsCache.length === 0 && !this.lanesSettling) {
+			if (!this.initialMeasurementsCacheApplied && this.measurementsCache.length === 0 && !this.lanesSettling) {
+				this.initialMeasurementsCacheApplied = true;
 				this.measurementsCache = this.options.initialMeasurementsCache;
 				this.measurementsCache.forEach((item) => {
 					this.itemSizeCache.set(item.key, item.size);
@@ -63231,13 +63432,14 @@ var Virtualizer = class {
 			this.getSize(),
 			this.getScrollOffset(),
 			this.options.lanes,
-			this._getLayoutTotalSize() + this.options.scrollMargin
-		], (measurements, outerSize, scrollOffset, lanes, listEnd) => {
+			this._getLayoutTotalSize() + this.options.scrollMargin,
+			this._trailing
+		], (measurements, outerSize, scrollOffset, lanes, listEnd, trailing) => {
 			if (measurements.length === 0 || outerSize === 0) {
 				this.range = null;
 				return null;
 			}
-			const maxScrollOffset = Math.max(listEnd - outerSize, 0);
+			const maxScrollOffset = Math.max(listEnd + trailing - outerSize, 0);
 			this.range = calculateRangeImpl(measurements, outerSize, Math.min(scrollOffset, maxScrollOffset), lanes, lanes === 1 && this._singleLaneMeasurements !== null ? this._singleLaneMeasurements.flat : null);
 			return this.range;
 		}, {
@@ -63319,17 +63521,23 @@ var Virtualizer = class {
 			}
 			if (node.isConnected && (!this.isScrolling || this.scrollState) && this.shouldMeasureDuringScroll(index)) this.resizeItem(index, this.options.measureElement(node, void 0, this));
 		};
+		this.canShiftFromPendingResizes = () => this.options.lanes === 1 && this._singleLaneMeasurements !== null && this.shouldAdjustScrollPositionOnItemSizeChange === void 0 && !this.lanesChangedFlag && !this.lanesSettling && this.getMeasurementOptions() === this.builtMeasurementOptions && this.itemSizeCacheVersion === this.builtItemSizeCacheVersion + this.pendingResizes.length;
 		this.resizeItem = (index, size) => {
 			var _a, _b, _c;
 			if (!this.isIndexInRange(index)) return;
-			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) this.getMeasurements();
+			let startShift = 0;
+			if ((_a = this._resizeBatch) == null ? void 0 : _a.sync) {
+				if (this.canShiftFromPendingResizes()) {
+					for (const resize of this.pendingResizes) if (resize.index < index) startShift += resize.delta;
+				} else this.getMeasurements();
+			}
 			let cachedSize;
 			let itemStart;
 			let key;
 			const flat = (_b = this._singleLaneMeasurements) == null ? void 0 : _b.flat;
 			if (this.options.lanes === 1 && flat != null) {
 				key = this.options.getItemKey(index);
-				itemStart = flat[index * 2];
+				itemStart = flat[index * 2] + startShift;
 				cachedSize = flat[index * 2 + 1];
 			} else {
 				const item = this.measurementsCache[index];
@@ -63356,6 +63564,10 @@ var Virtualizer = class {
 				if (this.pendingMin === null || index < this.pendingMin) this.pendingMin = index;
 				this.itemSizeCache.set(key, size);
 				this.itemSizeCacheVersion++;
+				this.pendingResizes.push({
+					index,
+					delta
+				});
 				let adjustedSync = false;
 				if (!this._awaitingCommandReadBack()) {
 					if (wasAtEnd) adjustedSync = this.applyScrollAdjustment(this._getLayoutTotalSize() - prevTotalSize);
@@ -63370,6 +63582,9 @@ var Virtualizer = class {
 				this._noteClampMax();
 				this._flushHoldIfReady(true);
 				this._retryClampedAdjustment();
+			} else if (this.options.lanes > 1 && !this.options.useCachedMeasurements && !this.laneAssignments.has(index)) {
+				const item = this.getMeasurements()[index];
+				if (item) this.laneAssignments.set(index, item.lane);
 			}
 		};
 		this.getVirtualItems = memo$9(() => [
@@ -63415,6 +63630,11 @@ var Virtualizer = class {
 			let offset = elementOffset + this._holdOffset;
 			if (((_a = this.pendingScrollAnchor) == null ? void 0 : _a.kind) === "anchor") offset += this.pendingScrollAnchor.delta;
 			return offset;
+		};
+		this._readTrailing = (elementMax) => {
+			if (elementMax === null) return;
+			const trailing = elementMax + this.getSize() - this._drawnListEnd;
+			this._trailing = trailing > 0 ? trailing : 0;
 		};
 		this._elementMaxScrollOffset = () => {
 			const el = this.scrollElement;
@@ -63551,12 +63771,16 @@ var Virtualizer = class {
 			}
 			this.scrollState = null;
 		};
-		this.getTotalSize = () => Math.max(this._getLayoutTotalSize() - this._holdOffset, 0);
+		this.getTotalSize = () => {
+			const total = Math.max(this._getLayoutTotalSize() - this._holdOffset, 0);
+			this._drawnListEnd = total + this.options.scrollMargin;
+			return total;
+		};
 		this._getLayoutTotalSize = () => {
 			var _a, _b;
 			const measurements = this.getMeasurements();
 			let end;
-			if (measurements.length === 0) end = this.options.paddingStart;
+			if (measurements.length === 0) end = this.options.scrollMargin + this.options.paddingStart;
 			else if (this.options.lanes === 1) {
 				const lastIdx = measurements.length - 1;
 				const flat = (_a = this._singleLaneMeasurements) == null ? void 0 : _a.flat;
@@ -63607,6 +63831,12 @@ var Virtualizer = class {
 		};
 		this._followOffsetTarget = (delta) => {
 			if (this.scrollState !== null && this.scrollState.index == null) this.scrollState.lastTargetOffset += delta;
+		};
+		this._landedBeforeAnchor = (state, delta) => state.phase !== "queued" && (state.stableFrames > 0 || approxEqual(this.getScrollOffset() - delta, state.lastTargetOffset));
+		this._followAnchor = (delta) => {
+			this._followOffsetTarget(delta);
+			const state = this.scrollState;
+			if ((state == null ? void 0 : state.index) != null && !state.toEnd && this._landedBeforeAnchor(state, delta)) this.scrollState = null;
 		};
 		this.measure = () => {
 			this.pendingMin = null;
@@ -63802,10 +64032,11 @@ function calculateRangeImpl(measurements, outerSize, scrollOffset, lanes, flat) 
 		endIndex
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.26_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.28_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
 var useIsomorphicLayoutEffect$1 = typeof document !== "undefined" ? import_react.useLayoutEffect : import_react.useEffect;
 function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, directDomUpdatesMode = "transform", ...options }) {
-	const rerender = import_react.useReducer((x) => x + 1, 0)[1];
+	const [, dispatch] = import_react.useReducer((x) => x + 1, 0);
+	const rerender = import_react.useRef(dispatch).current;
 	const directRef = import_react.useRef({
 		enabled: directDomUpdates,
 		mode: directDomUpdatesMode,
@@ -63927,6 +64158,7 @@ function toSpacer(contentScroll, s) {
 }
 // ../../packages/react/src/virtual/use-scaled-virtualizer.ts
 function useScaledVirtualizer(opts) {
+	"use no memo";
 	const scaleRef = (0, import_react.useRef)(1);
 	const scaledObserveElementOffset = (0, import_react.useMemo)(() => (instance, cb) => {
 		const el = instance.scrollElement;
@@ -64892,8 +65124,8 @@ var isNonEmptyObject = (v) => isRecord(v) && Object.keys(v).length > 0;
 	const depth = t1 === void 0 ? 0 : t1;
 	const baseId = id ?? "metadata-grid";
 	const allEntries = entryRecords(entries);
-	const scalars = allEntries.filter(_temp$110);
-	const groups = allEntries.filter(_temp2$67);
+	const scalars = allEntries.filter(_temp$109);
+	const groups = allEntries.filter(_temp2$65);
 	const [expanded, setExpanded] = (0, import_react.useState)(false);
 	const isCollapsible = maxRows != null && scalars.length > maxRows;
 	const visibleScalars = isCollapsible && !expanded ? scalars.slice(0, maxRows) : scalars;
@@ -64956,7 +65188,7 @@ var isNonEmptyObject = (v) => isRecord(v) && Object.keys(v).length > 0;
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 			type: "button",
 			className: clsx(MetaDataGrid_module_default.toggleButton, "text-size-smallest"),
-			onClick: () => setExpanded(_temp3$45),
+			onClick: () => setExpanded(_temp3$48),
 			children: [expanded ? "less" : `${scalars.length - visibleScalars.length} more`, "..."]
 		})
 	});
@@ -65019,13 +65251,13 @@ var entryRecords = (entries) => {
 	});
 	else return entries;
 };
-function _temp$110(e) {
+function _temp$109(e) {
 	return !isNonEmptyObject(e.value) || isHtmlEscape(e.value);
 }
-function _temp2$67(e_0) {
+function _temp2$65(e_0) {
 	return isNonEmptyObject(e_0.value) && !isHtmlEscape(e_0.value);
 }
-function _temp3$45(prev) {
+function _temp3$48(prev) {
 	return !prev;
 }
 var RenderedContent_module_default = {
@@ -65728,7 +65960,7 @@ var WebSearchResults$1 = (t0) => {
 	}
 	let t3;
 	if ($[2] !== results) {
-		t3 = results.map(_temp$109);
+		t3 = results.map(_temp$108);
 		$[2] = results;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -65743,7 +65975,7 @@ var WebSearchResults$1 = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$109(result, index) {
+function _temp$108(result, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 		className: clsx(WebSearchResults_module_default.result, "text-style-secondary"),
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExternalLink, {
@@ -66056,7 +66288,7 @@ var MessageCitations = (t0) => {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== citations) {
-		t2 = citations.map(_temp$108);
+		t2 = citations.map(_temp$107);
 		$[1] = citations;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -66130,7 +66362,7 @@ var OtherCitation = (t0) => {
 	} else t1 = $[1];
 	return t1;
 };
-function _temp$108(citation, index) {
+function _temp$107(citation, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: index + 1 }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageCitation, { citation })] }, index);
 }
 var MessageContent_module_default = {
@@ -66352,7 +66584,7 @@ var TodoWriteInput = (t0) => {
 			t2 = clsx(TodoWriteInput_module_default.todoList);
 			$[5] = t2;
 		} else t2 = $[5];
-		t3 = todoItems.map(_temp$107);
+		t3 = todoItems.map(_temp$106);
 		$[0] = contents;
 		$[1] = parentRef;
 		$[2] = t1;
@@ -66377,7 +66609,7 @@ var TodoWriteInput = (t0) => {
 	} else t4 = $[9];
 	return t4;
 };
-function _temp$107(todo) {
+function _temp$106(todo) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 		name: todo.status === "completed" ? "checkboxChecked" : "checkboxUnchecked",
 		className: "text-size-smallest"
@@ -66664,7 +66896,7 @@ var WebSearchResults = (t0) => {
 	const t1 = `${id}-output`;
 	let t2;
 	if ($[0] !== results) {
-		t2 = results.map(_temp$106);
+		t2 = results.map(_temp$105);
 		$[0] = results;
 		$[1] = t2;
 	} else t2 = $[1];
@@ -66797,7 +67029,7 @@ var CodeExecutionResult = (t0) => {
 	} else t6 = $[15];
 	return t6;
 };
-function _temp$106(result, index) {
+function _temp$105(result, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExternalLink, {
 		href: result.url,
 		title: result.url,
@@ -67288,7 +67520,7 @@ function asCoordinate(value) {
 	const { contents, annotation } = t0;
 	let t1;
 	if ($[0] !== contents) {
-		t1 = contents.findLastIndex(_temp$105);
+		t1 = contents.findLastIndex(_temp$104);
 		$[0] = contents;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67462,7 +67694,7 @@ function renderHtmlAnnotation(annotation) {
 	}
 	return null;
 }
-function _temp$105(c) {
+function _temp$104(c) {
 	return c.type === "image" && isRenderableImageSource(c.image);
 }
 var customToolRendering_module_default = { submitView: "_submitView_1ru17_1" };
@@ -67486,7 +67718,7 @@ var ToolSearchView_module_default = {
 	const { namespaces } = t0;
 	let t1;
 	if ($[0] !== namespaces) {
-		t1 = namespaces.map(_temp2$66);
+		t1 = namespaces.map(_temp2$64);
 		$[0] = namespaces;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67501,7 +67733,7 @@ var ToolSearchView_module_default = {
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$104(tool, toolIdx) {
+function _temp$103(tool, toolIdx) {
 	return tool.description ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("details", {
 		className: ToolSearchView_module_default.tool,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("summary", {
@@ -67516,7 +67748,7 @@ function _temp$104(tool, toolIdx) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("code", { children: tool.signature })
 	}, `tool-${toolIdx}`);
 }
-function _temp2$66(namespace, nsIdx) {
+function _temp2$64(namespace, nsIdx) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ToolSearchView_module_default.namespace,
 		children: [namespace.name ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -67525,7 +67757,7 @@ function _temp2$66(namespace, nsIdx) {
 		}), namespace.description ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ToolSearchView_module_default.namespaceDescription,
 			children: [" — ", namespace.description]
-		}) : null] }) : null, namespace.tools.map(_temp$104)]
+		}) : null] }) : null, namespace.tools.map(_temp$103)]
 	}, `ns-${nsIdx}`);
 }
 var ToolTitle_module_default = {
@@ -67706,7 +67938,7 @@ var ToolCallView_module_default = { toolCallView: "_toolCallView_x6cus_1" };
 	const normalizedContent = t6;
 	let t7;
 	if ($[8] !== normalizedContent) {
-		t7 = normalizedContent.find(_temp$103);
+		t7 = normalizedContent.find(_temp$102);
 		$[8] = normalizedContent;
 		$[9] = t7;
 	} else t7 = $[9];
@@ -67882,7 +68114,7 @@ var ToolCallView_module_default = { toolCallView: "_toolCallView_x6cus_1" };
 	const { contents } = t0;
 	let t1;
 	if ($[0] !== contents) {
-		t1 = contents.flatMap(_temp2$65).map(_temp3$44);
+		t1 = contents.flatMap(_temp2$63).map(_temp3$47);
 		$[0] = contents;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -67907,7 +68139,7 @@ var normalizeContent = (output) => {
 		}]
 	}];
 };
-function _temp$103(c) {
+function _temp$102(c) {
 	if (c.type === "tool") {
 		for (const t of c.content) if (t.type === "text") {
 			if (t.text) return true;
@@ -67915,10 +68147,10 @@ function _temp$103(c) {
 		return false;
 	} else return true;
 }
-function _temp2$65(c) {
+function _temp2$63(c) {
 	return c.type === "tool" ? c.content : [c];
 }
-function _temp3$44(item, i) {
+function _temp3$47(item, i) {
 	if (item.type === "text" && item.text) return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: item.text }, `md-${i}`);
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContent, { contents: [item] }, `content-${i}`);
 }
@@ -68390,7 +68622,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	const t16 = message.role === "tool" ? 30 : message.role === "assistant" ? 25 : 15;
 	let t17;
 	if ($[58] !== id || $[59] !== isNonSubagentTool || $[60] !== message || $[61] !== references || $[62] !== subagentNotifications || $[63] !== toolMarkdown || $[64] !== toolSearchNamespaces) {
-		t17 = isNonSubagentTool ? toolSearchNamespaces ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolSearchView, { namespaces: toolSearchNamespaces }) : toolMarkdown !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: toolMarkdown }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolOutput, { output: typeof message.content === "string" ? message.content : message.content.filter(_temp$102) }) : subagentNotifications !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: subagentNotifications }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContents, {
+		t17 = isNonSubagentTool ? toolSearchNamespaces ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolSearchView, { namespaces: toolSearchNamespaces }) : toolMarkdown !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: toolMarkdown }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolOutput, { output: typeof message.content === "string" ? message.content : message.content.filter(_temp$101) }) : subagentNotifications !== void 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDiv, { markdown: subagentNotifications }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageContents, {
 			message,
 			references
 		}, `${id}-contents`);
@@ -68466,7 +68698,7 @@ var ChatMessage = /*#__PURE__*/ (0, import_react.memo)(function ChatMessage(t0) 
 	}
 	return segments;
 };
-function _temp$102(c) {
+function _temp$101(c) {
 	return c.type === "text" || c.type === "image";
 }
 var RowSelectCheckbox_module_default = {
@@ -68569,7 +68801,7 @@ var RowSelectCheckbox_module_default = {
 			"aria-label": label,
 			title: label,
 			className: t2,
-			onMouseDown: _temp$101,
+			onMouseDown: _temp$100,
 			onClick: t3,
 			children: t4
 		});
@@ -68582,7 +68814,7 @@ var RowSelectCheckbox_module_default = {
 	} else t5 = $[12];
 	return t5;
 };
-function _temp$101(e) {
+function _temp$100(e) {
 	if (e.shiftKey) e.preventDefault();
 }
 var ChatMessageRow_module_default = {
@@ -68833,7 +69065,7 @@ var MessageLabel_module_default = {
 		viewKinds = $[18];
 		views = $[19];
 	}
-	const hasTools = viewKinds.some(_temp$100);
+	const hasTools = viewKinds.some(_temp$99);
 	if (useLabels || hasTools) {
 		let t2;
 		if ($[42] !== hasTools || $[43] !== highlightLabeled || $[44] !== highlightUserMessage || $[45] !== index || $[46] !== messageChip || $[47] !== resolvedMessage || $[48] !== viewChips || $[49] !== viewKinds || $[50] !== views) {
@@ -68996,7 +69228,7 @@ var ToolCallViewCompact = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$100(k) {
+function _temp$99(k) {
 	return k !== "message";
 }
 // ../../packages/inspect-components/src/chat/labelLength.ts
@@ -69394,8 +69626,8 @@ var kLoadMoreMarginRows = 20;
 * layer render through this; the message-array wrapper below covers callers
 * that still hold raw messages.
 */ var ChatViewRowsVirtualList = /*#__PURE__*/ (0, import_react.memo)(function ChatViewRowsVirtualList(t0) {
-	const $ = (0, import_compiler_runtime.c)(58);
-	const { id, rows, hasMoreRows, onLoadMoreRows, initialMessageId, followRequested, className, scrollRef, running, backfilling, scrollToTopOnFinish: t1, onNativeFindChanged, display, labels, linking, tools, selection } = t0;
+	const $ = (0, import_compiler_runtime.c)(55);
+	const { id, rows, hasMoreRows, onLoadMoreRows, initialMessageId, followRequested, className, scrollRef, running, backfilling, scrollToTopOnFinish: t1, display, labels, linking, tools, selection } = t0;
 	const scrollToTopOnFinish = t1 === void 0 ? true : t1;
 	const listHandle = (0, import_react.useRef)(null);
 	let t2;
@@ -69406,91 +69638,76 @@ var kLoadMoreMarginRows = 20;
 	} else t2 = $[1];
 	const [navOwned] = (0, import_react.useState)(t2);
 	let t3;
-	let t4;
-	if ($[2] !== onNativeFindChanged) {
-		t3 = () => {
-			onNativeFindChanged?.(false);
-		};
-		t4 = [onNativeFindChanged];
-		$[2] = onNativeFindChanged;
-		$[3] = t3;
-		$[4] = t4;
-	} else {
-		t3 = $[3];
-		t4 = $[4];
-	}
-	(0, import_react.useEffect)(t3, t4);
-	let t5;
-	if ($[5] !== rows.length || $[6] !== scrollRef) {
-		t5 = {
+	if ($[2] !== rows.length || $[3] !== scrollRef) {
+		t3 = {
 			listHandle,
 			scrollRef,
 			itemCount: rows.length
 		};
-		$[5] = rows.length;
-		$[6] = scrollRef;
-		$[7] = t5;
-	} else t5 = $[7];
-	useListKeyboardNavigation(t5);
-	let t6;
-	if ($[8] !== rows) {
-		t6 = () => rows.map(_temp$99).filter(_temp2$64);
-		$[8] = rows;
-		$[9] = t6;
-	} else t6 = $[9];
-	const rowSelection = useListRowSelection(selection, t6);
-	let t7;
-	if ($[10] !== hasMoreRows || $[11] !== onLoadMoreRows || $[12] !== rows.length) {
-		t7 = (range) => {
+		$[2] = rows.length;
+		$[3] = scrollRef;
+		$[4] = t3;
+	} else t3 = $[4];
+	useListKeyboardNavigation(t3);
+	let t4;
+	if ($[5] !== rows) {
+		t4 = () => rows.map(_temp$98).filter(_temp2$62);
+		$[5] = rows;
+		$[6] = t4;
+	} else t4 = $[6];
+	const rowSelection = useListRowSelection(selection, t4);
+	let t5;
+	if ($[7] !== hasMoreRows || $[8] !== onLoadMoreRows || $[9] !== rows.length) {
+		t5 = (range) => {
 			if (hasMoreRows && onLoadMoreRows && range.endIndex >= rows.length - kLoadMoreMarginRows) onLoadMoreRows();
 		};
-		$[10] = hasMoreRows;
-		$[11] = onLoadMoreRows;
-		$[12] = rows.length;
-		$[13] = t7;
-	} else t7 = $[13];
-	const handleVisibleRangeChange = t7;
-	let t8;
+		$[7] = hasMoreRows;
+		$[8] = onLoadMoreRows;
+		$[9] = rows.length;
+		$[10] = t5;
+	} else t5 = $[10];
+	const handleVisibleRangeChange = t5;
+	let t6;
 	bb0: {
 		if (initialMessageId === null || initialMessageId === void 0) {
-			t8 = void 0;
+			t6 = void 0;
 			break bb0;
 		}
-		let t9;
-		if ($[14] !== initialMessageId || $[15] !== rows) {
-			let t10;
-			if ($[17] !== initialMessageId) {
-				t10 = (row_0) => rowContainsMessage(row_0, initialMessageId);
-				$[17] = initialMessageId;
-				$[18] = t10;
-			} else t10 = $[18];
-			t9 = rows.findIndex(t10);
-			$[14] = initialMessageId;
-			$[15] = rows;
-			$[16] = t9;
-		} else t9 = $[16];
-		const index = t9;
-		t8 = index !== -1 ? index : void 0;
+		let t7;
+		if ($[11] !== initialMessageId || $[12] !== rows) {
+			let t8;
+			if ($[14] !== initialMessageId) {
+				t8 = (row_0) => rowContainsMessage(row_0, initialMessageId);
+				$[14] = initialMessageId;
+				$[15] = t8;
+			} else t8 = $[15];
+			t7 = rows.findIndex(t8);
+			$[11] = initialMessageId;
+			$[12] = rows;
+			$[13] = t7;
+		} else t7 = $[13];
+		const index = t7;
+		t6 = index !== -1 ? index : void 0;
 	}
-	const initialMessageIndex = t8;
-	let t9;
-	if ($[19] !== labels?.messageLabels) {
-		t9 = () => computeMaxLabelLength(labels?.messageLabels);
-		$[19] = labels?.messageLabels;
-		$[20] = t9;
-	} else t9 = $[20];
+	const initialMessageIndex = t6;
+	let t7;
+	if ($[16] !== labels?.messageLabels) {
+		t7 = () => computeMaxLabelLength(labels?.messageLabels);
+		$[16] = labels?.messageLabels;
+		$[17] = t7;
+	} else t7 = $[17];
 	labels?.messageLabels;
-	let t10;
-	if ($[21] !== t9) {
-		t10 = t9();
-		$[21] = t9;
-		$[22] = t10;
-	} else t10 = $[22];
-	const maxLabelLength = t10;
+	let t8;
+	if ($[18] !== t7) {
+		t8 = t7();
+		$[18] = t7;
+		$[19] = t8;
+	} else t8 = $[19];
+	const maxLabelLength = t8;
 	const lastIndex = rows.length - 1;
-	let t11;
-	if ($[23] !== backfilling || $[24] !== display || $[25] !== id || $[26] !== labels || $[27] !== lastIndex || $[28] !== linking || $[29] !== maxLabelLength || $[30] !== rowSelection || $[31] !== running || $[32] !== tools) {
-		t11 = (index_0, item) => {
+	let t9;
+	if ($[20] !== backfilling || $[21] !== display || $[22] !== id || $[23] !== labels || $[24] !== lastIndex || $[25] !== linking || $[26] !== maxLabelLength || $[27] !== rowSelection || $[28] !== running || $[29] !== tools) {
+		t9 = (index_0, item) => {
 			if (running && index_0 === lastIndex && isLivePlaceholderMessage(item.resolved.message)) return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 				className: ChatViewVirtualList_module_default.generatingRow,
 				children: backfilling ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingEventsIndicator, { label: "Loading messages" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GeneratingIndicator, {})
@@ -69518,61 +69735,61 @@ var kLoadMoreMarginRows = 20;
 				children: row_1
 			});
 		};
-		$[23] = backfilling;
-		$[24] = display;
-		$[25] = id;
-		$[26] = labels;
-		$[27] = lastIndex;
-		$[28] = linking;
-		$[29] = maxLabelLength;
-		$[30] = rowSelection;
-		$[31] = running;
-		$[32] = tools;
-		$[33] = t11;
-	} else t11 = $[33];
-	const renderRow = t11;
+		$[20] = backfilling;
+		$[21] = display;
+		$[22] = id;
+		$[23] = labels;
+		$[24] = lastIndex;
+		$[25] = linking;
+		$[26] = maxLabelLength;
+		$[27] = rowSelection;
+		$[28] = running;
+		$[29] = tools;
+		$[30] = t9;
+	} else t9 = $[30];
+	const renderRow = t9;
 	const contentPolicy = useContentPolicy();
-	let t12;
-	if ($[34] !== contentPolicy) {
-		t12 = (item_0) => messageSearchText(item_0.resolved, contentPolicy);
-		$[34] = contentPolicy;
-		$[35] = t12;
-	} else t12 = $[35];
-	const rowSearchText = t12;
+	let t10;
+	if ($[31] !== contentPolicy) {
+		t10 = (item_0) => messageSearchText(item_0.resolved, contentPolicy);
+		$[31] = contentPolicy;
+		$[32] = t10;
+	} else t10 = $[32];
+	const rowSearchText = t10;
 	if (rows.length === 0) {
 		if (backfilling) {
-			let t13;
-			if ($[36] === Symbol.for("react.memo_cache_sentinel")) {
-				t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingEventsIndicator, { label: "Loading messages" });
-				$[36] = t13;
-			} else t13 = $[36];
-			return t13;
+			let t11;
+			if ($[33] === Symbol.for("react.memo_cache_sentinel")) {
+				t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingEventsIndicator, { label: "Loading messages" });
+				$[33] = t11;
+			} else t11 = $[33];
+			return t11;
 		}
-		let t13;
-		if ($[37] !== running) {
-			t13 = running ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, {
+		let t11;
+		if ($[34] !== running) {
+			t11 = running ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, {
 				text: "Waiting for messages",
 				busy: true
 			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "No messages" });
-			$[37] = running;
-			$[38] = t13;
-		} else t13 = $[38];
-		return t13;
+			$[34] = running;
+			$[35] = t11;
+		} else t11 = $[35];
+		return t11;
 	}
-	const t13 = rowSelection?.onToggle;
-	const t14 = `chat-${id}`;
-	let t15;
-	if ($[39] !== className) {
-		t15 = clsx(ChatViewVirtualList_module_default.list, className);
-		$[39] = className;
-		$[40] = t15;
-	} else t15 = $[40];
-	let t16;
-	if ($[41] !== followRequested || $[42] !== handleVisibleRangeChange || $[43] !== hasMoreRows || $[44] !== initialMessageIndex || $[45] !== navOwned || $[46] !== renderRow || $[47] !== rowSearchText || $[48] !== rows || $[49] !== running || $[50] !== scrollRef || $[51] !== scrollToTopOnFinish || $[52] !== t14 || $[53] !== t15) {
-		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
-			persistenceKey: t14,
+	const t11 = rowSelection?.onToggle;
+	const t12 = `chat-${id}`;
+	let t13;
+	if ($[36] !== className) {
+		t13 = clsx(ChatViewVirtualList_module_default.list, className);
+		$[36] = className;
+		$[37] = t13;
+	} else t13 = $[37];
+	let t14;
+	if ($[38] !== followRequested || $[39] !== handleVisibleRangeChange || $[40] !== hasMoreRows || $[41] !== initialMessageIndex || $[42] !== navOwned || $[43] !== renderRow || $[44] !== rowSearchText || $[45] !== rows || $[46] !== running || $[47] !== scrollRef || $[48] !== scrollToTopOnFinish || $[49] !== t12 || $[50] !== t13) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
+			persistenceKey: t12,
 			ref: listHandle,
-			className: t15,
+			className: t13,
 			scrollRef,
 			data: rows,
 			renderRow,
@@ -69588,37 +69805,37 @@ var kLoadMoreMarginRows = 20;
 			showProgress: hasMoreRows,
 			onVisibleRangeChange: handleVisibleRangeChange
 		});
-		$[41] = followRequested;
-		$[42] = handleVisibleRangeChange;
-		$[43] = hasMoreRows;
-		$[44] = initialMessageIndex;
-		$[45] = navOwned;
-		$[46] = renderRow;
-		$[47] = rowSearchText;
-		$[48] = rows;
-		$[49] = running;
-		$[50] = scrollRef;
-		$[51] = scrollToTopOnFinish;
-		$[52] = t14;
-		$[53] = t15;
-		$[54] = t16;
-	} else t16 = $[54];
-	let t17;
-	if ($[55] !== t13 || $[56] !== t16) {
-		t17 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
-			value: t13,
-			children: t16
+		$[38] = followRequested;
+		$[39] = handleVisibleRangeChange;
+		$[40] = hasMoreRows;
+		$[41] = initialMessageIndex;
+		$[42] = navOwned;
+		$[43] = renderRow;
+		$[44] = rowSearchText;
+		$[45] = rows;
+		$[46] = running;
+		$[47] = scrollRef;
+		$[48] = scrollToTopOnFinish;
+		$[49] = t12;
+		$[50] = t13;
+		$[51] = t14;
+	} else t14 = $[51];
+	let t15;
+	if ($[52] !== t11 || $[53] !== t14) {
+		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
+			value: t11,
+			children: t14
 		});
-		$[55] = t13;
-		$[56] = t16;
-		$[57] = t17;
-	} else t17 = $[57];
-	return t17;
+		$[52] = t11;
+		$[53] = t14;
+		$[54] = t15;
+	} else t15 = $[54];
+	return t15;
 });
-function _temp$99(row) {
+function _temp$98(row) {
 	return row.resolved.message.id;
 }
-function _temp2$64(rowId) {
+function _temp2$62(rowId) {
 	return typeof rowId === "string";
 }
 // src/log_data/messageRows.ts
@@ -70046,7 +70263,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 			queryKey: t4,
 			queryFn: t5,
 			initialPageParam: 0,
-			getNextPageParam: _temp$98,
+			getNextPageParam: _temp$97,
 			gcTime: kSampleGcTimeMs,
 			staleTime: Infinity,
 			retry: false,
@@ -70062,7 +70279,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	const pages = data?.pages;
 	let t7;
 	if ($[14] !== pages) {
-		t7 = pages?.flatMap(_temp2$63);
+		t7 = pages?.flatMap(_temp2$61);
 		$[14] = pages;
 		$[15] = t7;
 	} else t7 = $[15];
@@ -70070,7 +70287,7 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	let t8;
 	if ($[16] !== fetchNextPage || $[17] !== hasNextPage || $[18] !== isFetchingNextPage) {
 		t8 = () => {
-			if (hasNextPage && !isFetchingNextPage) fetchNextPage({ cancelRefetch: false }).catch(_temp3$43);
+			if (hasNextPage && !isFetchingNextPage) fetchNextPage({ cancelRefetch: false }).catch(_temp3$46);
 		};
 		$[16] = fetchNextPage;
 		$[17] = hasNextPage;
@@ -70170,13 +70387,13 @@ var kLoadingFeed = unpagedFeed(loading$2);
 	}
 	return t12;
 };
-function _temp$98(last) {
+function _temp$97(last) {
 	return last.nextCursor?.offset;
 }
-function _temp2$63(page) {
+function _temp2$61(page) {
 	return page.rows;
 }
-function _temp3$43() {}
+function _temp3$46() {}
 // src/log_data/sampleMessages.ts
 var kNoRows$1 = [];
 /**
@@ -70378,7 +70595,7 @@ var useScoreSchema = (logDir, scopeDir) => {
 	if ($[0] !== config) {
 		t0 = () => {
 			activateFetchEngine(config);
-			return _temp$97;
+			return _temp$96;
 		};
 		t1 = [config];
 		$[0] = config;
@@ -70391,7 +70608,7 @@ var useScoreSchema = (logDir, scopeDir) => {
 	(0, import_react.useEffect)(t0, t1);
 	return null;
 };
-function _temp$97() {
+function _temp$96() {
 	return deactivateFetchEngine();
 }
 // ../../node_modules/.pnpm/immer@11.2.10/node_modules/immer/dist/immer.mjs
@@ -71810,71 +72027,12 @@ var immerImpl = (initializer) => (set, get, store) => {
 	return initializer(store.setState, get, store);
 };
 var immer = immerImpl;
-var kLogViewSamplesTabId = "samples";
-var kLogViewJsonTabId = "json";
-var kLogViewInfoTabId = "info";
-var kLogViewModelsTabId = "models";
-var kLogViewTaskTabId = "task";
-var kLogViewTimelineTabId = "timeline";
-var kLogViewErrorTabId = "error";
-var kWorkspaceTabs = [
-	kLogViewSamplesTabId,
-	kLogViewJsonTabId,
-	kLogViewInfoTabId,
-	kLogViewModelsTabId,
-	kLogViewTaskTabId,
-	kLogViewTimelineTabId,
-	kLogViewErrorTabId
-];
-var kSampleMessagesTabId = `messages`;
-var kSampleTranscriptTabId = `transcript`;
-var kSampleCommunicationTabId = `communication`;
-var kSampleTerminalsTabId = `terminals`;
-var kSampleScoringTabId = `scoring`;
-var kSampleActivityTabId = `activity`;
-var kSampleInfoTabId = `info`;
-var kSampleMetdataTabId = `metadata`;
-var kSampleUsageTabId = `usage`;
-var kSampleErrorTabId = `error`;
-var kSampleRetriesTabId = `retries`;
-var kSampleErrorRetriesTabId = `retry-errors`;
-var kSampleJsonTabId = `json`;
-var kSampleEventTabId = `event`;
-/** Resolve a legacy sample tab id to the tab that now shows its content. */ var sampleTabAlias = (tabId) => tabId === "usage" || tabId === "metadata" ? kSampleInfoTabId : tabId;
-var kSampleTabIds = [
-	kSampleMessagesTabId,
-	kSampleTranscriptTabId,
-	kSampleCommunicationTabId,
-	kSampleTerminalsTabId,
-	kSampleScoringTabId,
-	kSampleActivityTabId,
-	kSampleInfoTabId,
-	kSampleUsageTabId,
-	kSampleMetdataTabId,
-	kSampleErrorTabId,
-	kSampleRetriesTabId,
-	kSampleErrorRetriesTabId,
-	kSampleJsonTabId
-];
-var kScoreTypePassFail = "passfail";
-var kScoreTypeCategorical = "categorical";
-var kScoreTypeNumeric = "numeric";
-var kScoreTypeOther = "other";
-var kScoreTypeObject = "object";
-var kScoreTypeBoolean = "boolean";
-var kScoreTypeList = "list";
 // src/state/appSlice.ts
-var kDefaultWorkspaceTab = kLogViewSamplesTabId;
-var kDefaultSampleTab = kSampleTranscriptTabId;
 var initialState$3 = {
 	showFind: false,
 	dialogs: {
 		transcriptFilter: false,
 		options: false
-	},
-	tabs: {
-		workspace: kDefaultWorkspaceTab,
-		sample: kDefaultSampleTab
 	},
 	scrollPositions: {},
 	listPositions: {},
@@ -71908,9 +72066,6 @@ var createAppSlice = (set, get) => {
 					state.app.showFind = false;
 				});
 			},
-			setNativeFind: (nativeFind) => set((state) => {
-				state.app.nativeFind = nativeFind;
-			}),
 			setShowingTranscriptFilterDialog: (showing) => {
 				if (showing === get().app.dialogs.transcriptFilter) return;
 				set((state) => {
@@ -71921,26 +72076,6 @@ var createAppSlice = (set, get) => {
 				if (showing === get().app.dialogs.options) return;
 				set((state) => {
 					state.app.dialogs.options = showing;
-				});
-			},
-			setWorkspaceTab: (tab) => {
-				set((state) => {
-					state.app.tabs.workspace = tab;
-				});
-			},
-			clearWorkspaceTab: () => {
-				set((state) => {
-					state.app.tabs.workspace = kDefaultWorkspaceTab;
-				});
-			},
-			setSampleTab: (tab) => {
-				set((state) => {
-					state.app.tabs.sample = tab;
-				});
-			},
-			clearSampleTab: () => {
-				set((state) => {
-					state.app.tabs.sample = kDefaultSampleTab;
 				});
 			},
 			getScrollPosition: (name) => {
@@ -72323,8 +72458,7 @@ var createSampleSlice = (set) => {
 				set((state) => {
 					if (state.sample.collapsedEvents === null) state.sample.collapsedEvents = {};
 					if (!state.sample.collapsedEvents[scope]) state.sample.collapsedEvents[scope] = {};
-					if (collapsed) state.sample.collapsedEvents[scope][id] = true;
-					else delete state.sample.collapsedEvents[scope][id];
+					state.sample.collapsedEvents[scope][id] = collapsed;
 				});
 			},
 			setCollapsedIds: (key, collapsed) => {
@@ -72761,7 +72895,7 @@ var SearchPanel = (t0) => {
 	if ($[8] !== createSearchMutation || $[9] !== setState) {
 		t5 = () => {
 			createSearchMutation.reset();
-			setState(_temp$96);
+			setState(_temp$95);
 		};
 		$[8] = createSearchMutation;
 		$[9] = setState;
@@ -72819,7 +72953,7 @@ var SearchPanel = (t0) => {
 		$[24] = t6;
 	} else t6 = $[24];
 	const handleSubmit = t6;
-	const handleKeyDown = _temp2$62;
+	const handleKeyDown = _temp2$60;
 	let t7;
 	if ($[25] !== createSearchMutation || $[26] !== setState) {
 		t7 = (search) => {
@@ -72836,7 +72970,7 @@ var SearchPanel = (t0) => {
 	if ($[28] !== createSearchMutation || $[29] !== setState) {
 		t8 = () => {
 			createSearchMutation.reset();
-			setState(_temp3$42);
+			setState(_temp3$45);
 		};
 		$[28] = createSearchMutation;
 		$[29] = setState;
@@ -72988,7 +73122,7 @@ var SearchPanel = (t0) => {
 	} else t21 = $[55];
 	let t22;
 	if ($[56] === Symbol.for("react.memo_cache_sentinel")) {
-		t22 = () => setIsRecentOpen(_temp4$36);
+		t22 = () => setIsRecentOpen(_temp4$34);
 		$[56] = t22;
 	} else t22 = $[56];
 	let t23;
@@ -73433,7 +73567,7 @@ var SEARCHING_STAGES = [
 var SearchingIndicator = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(11);
 	const { searchType } = t0;
-	const [start] = (0, import_react.useState)(_temp5$20);
+	const [start] = (0, import_react.useState)(_temp5$19);
 	const [elapsed, setElapsed] = (0, import_react.useState)(0);
 	let t1;
 	if ($[0] !== start) {
@@ -73687,7 +73821,7 @@ var SearchResult = (t0) => {
 	} else t3 = $[21];
 	return t3;
 };
-function _temp$96(prev) {
+function _temp$95(prev) {
 	return {
 		...prev,
 		searches: {
@@ -73699,19 +73833,19 @@ function _temp$96(prev) {
 		}
 	};
 }
-function _temp2$62(e_0) {
+function _temp2$60(e_0) {
 	if (e_0.key === "Enter" && !e_0.shiftKey) {
 		e_0.preventDefault();
 		e_0.currentTarget.closest("form")?.requestSubmit();
 	}
 }
-function _temp3$42() {
+function _temp3$45() {
 	return createInitialSearchPanelState();
 }
-function _temp4$36(prev_6) {
+function _temp4$34(prev_6) {
 	return !prev_6;
 }
-function _temp5$20() {
+function _temp5$19() {
 	return performance.now();
 }
 // ../../packages/inspect-components/src/transcript-search/referenceLabels.ts
@@ -73973,6 +74107,63 @@ var isAppPath = (value) => typeof value === "string" && value.startsWith("/") &&
 /** Opens a hash route in a new tab (see `openHrefInNewTab`). */ function openRouteInNewTab(route) {
 	openHrefInNewTab(hashRouteUrl(route));
 }
+var kLogViewSamplesTabId = "samples";
+var kLogViewJsonTabId = "json";
+var kLogViewInfoTabId = "info";
+var kLogViewModelsTabId = "models";
+var kLogViewSentinelsTabId = "sentinels";
+var kLogViewTaskTabId = "task";
+var kLogViewTimelineTabId = "timeline";
+var kLogViewErrorTabId = "error";
+var kWorkspaceTabs = [
+	kLogViewSamplesTabId,
+	kLogViewJsonTabId,
+	kLogViewInfoTabId,
+	kLogViewModelsTabId,
+	kLogViewSentinelsTabId,
+	kLogViewTaskTabId,
+	kLogViewTimelineTabId,
+	kLogViewErrorTabId
+];
+var kSampleMessagesTabId = `messages`;
+var kSampleTranscriptTabId = `transcript`;
+var kSampleCommunicationTabId = `communication`;
+var kSampleTerminalsTabId = `terminals`;
+var kSampleScoringTabId = `scoring`;
+var kSampleActivityTabId = `activity`;
+var kSampleSentinelsTabId = `sentinels`;
+var kSampleInfoTabId = `info`;
+var kSampleMetdataTabId = `metadata`;
+var kSampleUsageTabId = `usage`;
+var kSampleErrorTabId = `error`;
+var kSampleRetriesTabId = `retries`;
+var kSampleErrorRetriesTabId = `retry-errors`;
+var kSampleJsonTabId = `json`;
+var kSampleEventTabId = `event`;
+/** Resolve a legacy sample tab id to the tab that now shows its content. */ var sampleTabAlias = (tabId) => tabId === "usage" || tabId === "metadata" ? kSampleInfoTabId : tabId;
+var kSampleTabIds = [
+	kSampleMessagesTabId,
+	kSampleTranscriptTabId,
+	kSampleCommunicationTabId,
+	kSampleTerminalsTabId,
+	kSampleScoringTabId,
+	kSampleActivityTabId,
+	kSampleSentinelsTabId,
+	kSampleInfoTabId,
+	kSampleUsageTabId,
+	kSampleMetdataTabId,
+	kSampleErrorTabId,
+	kSampleRetriesTabId,
+	kSampleErrorRetriesTabId,
+	kSampleJsonTabId
+];
+var kScoreTypePassFail = "passfail";
+var kScoreTypeCategorical = "categorical";
+var kScoreTypeNumeric = "numeric";
+var kScoreTypeOther = "other";
+var kScoreTypeObject = "object";
+var kScoreTypeBoolean = "boolean";
+var kScoreTypeList = "list";
 var ColumnSelectorPopover_module_default = {
 	checkboxWrapper: "_checkboxWrapper_93mzp_1",
 	label: "_label_93mzp_5",
@@ -74024,7 +74215,7 @@ var ColumnSelectorPopover = (t0) => {
 	const setVisible = t5;
 	let t6;
 	if ($[8] !== columns || $[9] !== scoresHeading) {
-		t6 = scoresHeading ? columns.filter(_temp$95) : columns;
+		t6 = scoresHeading ? columns.filter(_temp$94) : columns;
 		$[8] = columns;
 		$[9] = scoresHeading;
 		$[10] = t6;
@@ -74032,7 +74223,7 @@ var ColumnSelectorPopover = (t0) => {
 	const base = t6;
 	let t7;
 	if ($[11] !== columns || $[12] !== scoresHeading) {
-		t7 = scoresHeading ? columns.filter(_temp2$61) : [];
+		t7 = scoresHeading ? columns.filter(_temp2$59) : [];
 		$[11] = columns;
 		$[12] = scoresHeading;
 		$[13] = t7;
@@ -74254,10 +74445,10 @@ var ColumnSelectorPopover = (t0) => {
 	} else t22 = $[60];
 	return t22;
 };
-function _temp$95(col_1) {
+function _temp$94(col_1) {
 	return !isScoreField(col_1.id);
 }
-function _temp2$61(col_2) {
+function _temp2$59(col_2) {
 	return isScoreField(col_2.id);
 }
 // ../../node_modules/.pnpm/@tanstack+react-table@9.1.2_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-table/dist/FlexRender.js
@@ -74494,7 +74685,7 @@ function toObserver(nextHandler, errorHandler, completionHandler) {
 }
 var queuedEffects = [];
 var cycle = 0;
-var { link: link$1, unlink, propagate, checkDirty, shallowPropagate } = /* @__PURE__ */ createReactiveSystem({
+var { link: link$2, unlink, propagate, checkDirty, shallowPropagate } = /* @__PURE__ */ createReactiveSystem({
 	update(atom) {
 		return atom._update();
 	},
@@ -74548,7 +74739,7 @@ function createAtom(valueOrFn, options) {
 		depsTail: void 0,
 		flags: isComputed ? 0 : 1,
 		get() {
-			if (activeSub !== void 0) link$1(atom, activeSub, cycle);
+			if (activeSub !== void 0) link$2(atom, activeSub, cycle);
 			return atom._snapshot;
 		},
 		subscribe(observerOrFn) {
@@ -74597,7 +74788,7 @@ function createAtom(valueOrFn, options) {
 					if (subs !== void 0) shallowPropagate(subs);
 				}
 			} else if (flags & 32) atom.flags = flags & -33;
-			if (activeSub !== void 0) link$1(atom, activeSub, cycle);
+			if (activeSub !== void 0) link$2(atom, activeSub, cycle);
 			return atom._snapshot;
 		};
 	} else atom.set = function(valueOrFn) {
@@ -80096,7 +80287,7 @@ var isConditionShaped = (value) => {
 	const t3 = `${columnId}-op${idSuffix}`;
 	let t4;
 	if ($[2] !== operatorOptions) {
-		t4 = operatorOptions.map(_temp$94);
+		t4 = operatorOptions.map(_temp$93);
 		$[2] = operatorOptions;
 		$[3] = t4;
 	} else t4 = $[3];
@@ -80354,7 +80545,7 @@ var ColumnFilterEditor = (t0) => {
 	} else t10 = $[32];
 	return t10;
 };
-function _temp$94(option) {
+function _temp$93(option) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("option", {
 		value: option,
 		children: OPERATOR_LABELS[option]
@@ -80994,29 +81185,7 @@ var ColumnFilterControl = (t0) => {
 	return Math.min(Math.max(width, minSize ?? 20), maxSize ?? Infinity);
 }
 // ../../packages/inspect-components/src/dataGrid/columnFit.ts
-/**
-* Pure fit-to-width layout for DataGrid columns, kept free of React/DOM so
-* the distribution rules are unit-testable (same split as columnReorder.ts).
-*
-* The "roomy + scroll" policy (chosen over AG's literal shrink-to-fit,
-* whose one-shot timing on the old grid produced comfortable widths in
-* practice): auto-layout only ever GROWS columns to fill the viewport —
-* 1. columns with `flex` absorb the leftover width proportionally to their
-*    weight (AG `initialFlex` — the samples grid's text columns);
-* 2. with no flex columns visible, every column scales up proportionally
-*    from its declared size (AG `autoSizeStrategy: fitGridWidth` — the
-*    log list), capped at `maxSize`.
-* A column is never auto-compressed below its declared width; when the
-* declared widths overflow the viewport the grid scrolls horizontally.
-*
-* User-resized widths (`overrides`) always win and never redistribute.
-*
-* Every width, override or declared, is first clamped to `[minSize,
-* maxSize]` exactly as TanStack's `column.getSize()` clamps what renders;
-* otherwise a stored width outside the current def's bounds (e.g. a
-* compact-mode score width after compact scores is turned off) makes the
-* fit disagree with the rendered total.
-*/ var kDefaultWidth = 150;
+var kDefaultWidth = 150;
 /** TanStack's built-in `minSize` for a def that leaves it unset. */ var kDefaultMinSize = 20;
 var hi = (c) => c.maxSize ?? Infinity;
 /** Mirrors TanStack's `column_getSize` clamp: min first, so `maxSize` wins
@@ -81034,15 +81203,16 @@ var clampWidth = (w, c) => Math.min(Math.max(w, baseWidth(c)), hi(c));
 		widths[c.id] = override === void 0 ? baseWidth(c) : renderedWidth(override, c);
 	}
 	if (availableWidth <= 0) return widths;
+	const widthOf = (c) => expectDefined(widths[c.id], "a column width");
 	const fitted = columns.filter((c) => overrides[c.id] === void 0);
 	if (fitted.length === 0) return widths;
-	const overriddenTotal = columns.reduce((sum, c) => overrides[c.id] === void 0 ? sum : sum + widths[c.id], 0);
+	const overriddenTotal = columns.reduce((sum, c) => overrides[c.id] === void 0 ? sum : sum + widthOf(c), 0);
 	const flexCols = fitted.filter((c) => (c.flex ?? 0) > 0);
 	if (flexCols.length > 0) {
 		const flexSet = new Set(flexCols);
-		distribute(flexCols, availableWidth - columns.reduce((sum, c) => flexSet.has(c) ? sum : sum + widths[c.id], 0), (c) => c.flex ?? 0, widths);
+		distribute(flexCols, availableWidth - columns.reduce((sum, c) => flexSet.has(c) ? sum : sum + widthOf(c), 0), (c) => c.flex ?? 0, widths);
 	}
-	if (columns.reduce((sum, c) => sum + widths[c.id], 0) < availableWidth) distribute(fitted, availableWidth - overriddenTotal, (c) => widths[c.id], widths);
+	if (columns.reduce((sum, c) => sum + widthOf(c), 0) < availableWidth) distribute(fitted, availableWidth - overriddenTotal, widthOf, widths);
 	return widths;
 }
 /** Split `target` px across `cols` proportionally to weight, clamping each
@@ -81071,24 +81241,23 @@ var clampWidth = (w, c) => Math.min(Math.max(w, baseWidth(c)), hi(c));
 			if (width !== ideal) clamped.push(c);
 		}
 		if (clamped.length === 0 || clamped.length === active.length) break;
-		for (const c of clamped) remaining -= exact.get(c.id);
+		for (const c of clamped) remaining -= expectDefined(exact.get(c.id), "a clamped width");
 		const clampedSet = new Set(clamped);
 		active = active.filter((c) => !clampedSet.has(c));
 	}
-	let sum = 0;
-	for (const c of cols) {
-		const w = Math.floor(exact.get(c.id));
-		out[c.id] = w;
-		sum += w;
-	}
-	let spare = Math.floor(target) - sum;
-	for (const c of cols) {
+	const floored = cols.map((c) => ({
+		c,
+		w: Math.floor(expectDefined(exact.get(c.id), "a column share"))
+	}));
+	let spare = Math.floor(target) - floored.reduce((sum, { w }) => sum + w, 0);
+	for (const f of floored) {
 		if (spare <= 0) break;
-		if (out[c.id] + 1 <= hi(c)) {
-			out[c.id] += 1;
+		if (f.w + 1 <= hi(f.c)) {
+			f.w += 1;
 			spare -= 1;
 		}
 	}
+	for (const { c, w } of floored) out[c.id] = w;
 }
 // ../../packages/inspect-components/src/dataGrid/columnReorder.ts
 /**
@@ -81357,6 +81526,7 @@ function isSameColumnLayout(a, b) {
 * Sorting, filtering, keyboard navigation, column resizing (drag +
 * double-click auto-size), pinning, reordering, and find are wired up.
 */ function DataGrid({ data, columns, getRowId, columnVisibility, sorting, onSortingChange, columnSizing, onColumnSizingChange, columnOrder, onColumnOrderChange, columnFilters, onColumnFilterChange, hideColumnFilters, filterSuggestions, onFilterOpenChange, onScrollNearEnd, hasMore = false, fetchThreshold = 500, selectedRowId, onSelectedRowChange, scrollRef, onRowActivate, getRowHref: getRowHrefProp, rowHeight = kRowHeight$1, headerHeight = kHeaderHeight$1, multiline = false, loading = false, emptyMessage = "No matching items", className, autoFocus = false, ariaLabel }) {
+	"use no memo";
 	const containerRef = (0, import_react.useRef)(null);
 	const getRowHref = isVscode() ? void 0 : getRowHrefProp;
 	const setContainerRef = (0, import_react.useCallback)((el) => {
@@ -81457,7 +81627,10 @@ function isSameColumnLayout(a, b) {
 		const byId = /* @__PURE__ */ new Map();
 		for (const c_1 of columns) if (c_1.id !== void 0) byId.set(c_1.id, c_1);
 		const rest = effectiveColumnOrder.filter((id_0) => !pinnedStart.has(id_0));
-		return [...columnPinning.start, ...rest].filter((id_1) => (columnVisibility?.[id_1] ?? true) && byId.has(id_1)).map((id_2) => byId.get(id_2));
+		return [...columnPinning.start, ...rest].flatMap((id_1) => {
+			const def = byId.get(id_1);
+			return def && (columnVisibility?.[id_1] ?? true) ? [def] : [];
+		});
 	}, [
 		columns,
 		columnVisibility,
@@ -81513,12 +81686,12 @@ function isSameColumnLayout(a, b) {
 		const selector = `[role="gridcell"][data-col-id="${CSS.escape(column.id)}"]`;
 		const cellWidths = Array.from(container.querySelectorAll(selector)).map(measureContentWidth);
 		const headerEl = container.querySelector(`[data-header-col-id="${CSS.escape(column.id)}"]`);
-		const def = column.columnDef;
+		const def_0 = column.columnDef;
 		const width = computeAutoSizeWidth({
 			cellWidths,
 			headerWidth: headerEl ? measureContentWidth(headerEl) : 0,
-			minSize: def.minSize,
-			maxSize: def.maxSize
+			minSize: def_0.minSize,
+			maxSize: def_0.maxSize
 		});
 		handleColumnSizingChange((old) => ({
 			...old,
@@ -81526,8 +81699,8 @@ function isSameColumnLayout(a, b) {
 		}));
 	}, [handleColumnSizingChange]);
 	const resizeColumnBy = (0, import_react.useCallback)((column_0, delta) => {
-		const def_0 = column_0.columnDef;
-		const width_0 = clampColumnWidth(column_0.getSize() + delta, def_0.minSize, def_0.maxSize);
+		const def_1 = column_0.columnDef;
+		const width_0 = clampColumnWidth(column_0.getSize() + delta, def_1.minSize, def_1.maxSize);
 		handleColumnSizingChange((old_0) => ({
 			...old_0,
 			[column_0.id]: width_0
@@ -82533,7 +82706,7 @@ function useRouteSelection(pathname) {
 	const { children } = t0;
 	const { pathname } = useLocation();
 	const { logFile, sample } = useRouteSelection(pathname);
-	useMirrorToStore(sample, _temp$93);
+	useMirrorToStore(sample, _temp$92);
 	let t1;
 	if ($[0] !== logFile || $[1] !== sample) {
 		t1 = {
@@ -82556,7 +82729,7 @@ function useRouteSelection(pathname) {
 	} else t2 = $[5];
 	return t2;
 }
-function _temp$93(handle) {
+function _temp$92(handle) {
 	return highlightSample(handle.id, handle.epoch, handle.logFile);
 }
 function useCurrentSelection() {
@@ -82572,14 +82745,10 @@ var useCurrentSampleHandle = () => {
 };
 // src/app/samples/error/error.ts
 /**
-* Extracts the error type from a given message.
-* If the message contains parentheses, it returns the substring before the first parenthesis.
-* Otherwise, it returns "Error".
-*/ var errorType = (message) => {
-	if (!message) return "Error";
-	if (message.includes("(")) return message.split("(")[0] ?? "Error";
-	return "Error";
-};
+* Extracts the exception type from an error message written as
+* `repr(exception)`, e.g. `RuntimeError('boom')`. Returns "Error" for any
+* other message, since inspect_ai stores `exception.message` when present.
+*/ var errorType = (message) => /^([A-Za-z_][\w.]*)\(/.exec(message ?? "")?.[1] ?? "Error";
 var BooleanScoreDescriptor_module_default = {
 	circle: "_circle_17gxn_1",
 	green: "_green_17gxn_10",
@@ -83978,8 +84147,8 @@ var kDefaultScorePanelSort = {
 * own default (typically `chips` for ≤ 6 scores, `grid` for 7+).
 */ var useScorePanelView = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
-	const stored = useStore(_temp$92);
-	const setPropertyValue = useStore(_temp2$60);
+	const stored = useStore(_temp$91);
+	const setPropertyValue = useStore(_temp2$58);
 	let t0;
 	if ($[0] !== setPropertyValue) {
 		t0 = (view) => {
@@ -84009,8 +84178,8 @@ var kDefaultScorePanelSort = {
 * value; callers resolve their own default via `resolveScorePanelSort`.
 */ var useScorePanelSort = () => {
 	const $ = (0, import_compiler_runtime.c)(5);
-	const stored = useStore(_temp3$41);
-	const setPropertyValue = useStore(_temp4$35);
+	const stored = useStore(_temp3$44);
+	const setPropertyValue = useStore(_temp4$33);
 	let t0;
 	if ($[0] !== setPropertyValue) {
 		t0 = (sort) => {
@@ -84191,7 +84360,7 @@ var useSelectedScores = () => {
 	const $ = (0, import_compiler_runtime.c)(4);
 	const selectedLogDetails = useSelectedLogDetails();
 	const sampleSummaries = useSelectedSampleSummariesData();
-	const selected = useStore(_temp5$19);
+	const selected = useStore(_temp5$18);
 	let t0;
 	bb0: {
 		if (selected !== void 0) {
@@ -84287,9 +84456,9 @@ var useFilteredSamples = () => {
 	const $ = (0, import_compiler_runtime.c)(12);
 	const samplesDescriptor = useSampleDescriptor();
 	const sampleSummaries = useSelectedSampleSummariesData();
-	const filter = useStore(_temp6$11);
-	const setFilterError = useStore(_temp7$10);
-	const clearFilterError = useStore(_temp8$7);
+	const filter = useStore(_temp6$12);
+	const setFilterError = useStore(_temp7$11);
+	const clearFilterError = useStore(_temp8$8);
 	let t0;
 	if ($[0] !== filter || $[1] !== sampleSummaries || $[2] !== samplesDescriptor) {
 		t0 = samplesDescriptor && filter ? filterSamples(samplesDescriptor, sampleSummaries, filter) : {
@@ -84371,8 +84540,8 @@ var useSelectedSampleSummary = () => {
 */ var useSelectedSampleInvalidation = () => {
 	return usePassiveEvalSampleData(useCurrentSampleHandle()).data?.sample?.invalidation ?? void 0;
 };
-var useMessageVisibility = (id, scope) => {
-	const $ = (0, import_compiler_runtime.c)(26);
+var useMessageVisibility = (id) => {
+	const $ = (0, import_compiler_runtime.c)(15);
 	let t0;
 	if ($[0] !== id) {
 		t0 = (state) => state.appActions.getMessageVisible(id, true);
@@ -84380,8 +84549,8 @@ var useMessageVisibility = (id, scope) => {
 		$[1] = t0;
 	} else t0 = $[1];
 	const visible = useStore(t0);
-	const setVisible = useStore(_temp11$5);
-	const clearVisible = useStore(_temp12$5);
+	const setVisible = useStore(_temp11$6);
+	const clearVisible = useStore(_temp12$6);
 	const isFirstRender = (0, import_react.useRef)(true);
 	const selectedLogFile = useCurrentLogFile();
 	let t1;
@@ -84411,69 +84580,32 @@ var useMessageVisibility = (id, scope) => {
 		$[8] = t2;
 	} else t2 = $[8];
 	(0, import_react.useEffect)(t1, t2);
-	const sampleHandle = useCurrentSampleHandle();
-	let t3;
-	if ($[9] !== clearVisible || $[10] !== id || $[11] !== scope) {
-		t3 = () => {
-			if (isFirstRender.current) return;
-			if (scope === "sample") {
-				log.debug("clear message (sample)", id);
-				clearVisible(id);
-			}
-		};
-		$[9] = clearVisible;
-		$[10] = id;
-		$[11] = scope;
-		$[12] = t3;
-	} else t3 = $[12];
-	const t4 = sampleHandle?.logFile;
-	const t5 = sampleHandle?.id;
-	const t6 = sampleHandle?.epoch;
-	let t7;
-	if ($[13] !== clearVisible || $[14] !== id || $[15] !== scope || $[16] !== t4 || $[17] !== t5 || $[18] !== t6) {
-		t7 = [
-			t4,
-			t5,
-			t6,
-			clearVisible,
-			id,
-			scope
-		];
-		$[13] = clearVisible;
-		$[14] = id;
-		$[15] = scope;
-		$[16] = t4;
-		$[17] = t5;
-		$[18] = t6;
-		$[19] = t7;
-	} else t7 = $[19];
-	(0, import_react.useEffect)(t3, t7);
 	log.debug("visibility", id, visible);
-	let t8;
-	if ($[20] !== id || $[21] !== setVisible) {
-		t8 = (visible_0) => {
+	let t3;
+	if ($[9] !== id || $[10] !== setVisible) {
+		t3 = (visible_0) => {
 			log.debug("set visiblity", id);
 			setVisible(id, visible_0);
 		};
-		$[20] = id;
-		$[21] = setVisible;
-		$[22] = t8;
-	} else t8 = $[22];
-	const set = t8;
-	let t9;
-	if ($[23] !== set || $[24] !== visible) {
-		t9 = [visible, set];
-		$[23] = set;
-		$[24] = visible;
-		$[25] = t9;
-	} else t9 = $[25];
-	return t9;
+		$[9] = id;
+		$[10] = setVisible;
+		$[11] = t3;
+	} else t3 = $[11];
+	const set = t3;
+	let t4;
+	if ($[12] !== set || $[13] !== visible) {
+		t4 = [visible, set];
+		$[12] = set;
+		$[13] = visible;
+		$[14] = t4;
+	} else t4 = $[14];
+	return t4;
 };
 var useLogsListing = () => {
 	const $ = (0, import_compiler_runtime.c)(4);
 	const gridStateByScope = useStore(_temp16$4);
-	const patchGridState = useStore(_temp17$4);
-	const clearGridState = useStore(_temp18$4);
+	const patchGridState = useStore(_temp17$3);
+	const clearGridState = useStore(_temp18$3);
 	let t0;
 	if ($[0] !== clearGridState || $[1] !== gridStateByScope || $[2] !== patchGridState) {
 		t0 = {
@@ -84488,45 +84620,45 @@ var useLogsListing = () => {
 	} else t0 = $[3];
 	return t0;
 };
-function _temp$92(state) {
+function _temp$91(state) {
 	const value = state.app.propertyBags[kScorePanelViewBag]?.[kScorePanelViewKey];
 	return isScoreView(value) ? value : void 0;
 }
-function _temp2$60(state_0) {
+function _temp2$58(state_0) {
 	return state_0.appActions.setPropertyValue;
 }
-function _temp3$41(state) {
+function _temp3$44(state) {
 	const value = state.app.propertyBags[kScorePanelSortBag]?.[kScorePanelSortKey];
 	return isScorePanelSortState(value) ? value : void 0;
 }
-function _temp4$35(state_0) {
+function _temp4$33(state_0) {
 	return state_0.appActions.setPropertyValue;
 }
-function _temp5$19(state) {
+function _temp5$18(state) {
 	return state.log.selectedScores;
 }
-function _temp6$11(state) {
+function _temp6$12(state) {
 	return state.log.filter;
 }
-function _temp7$10(state_0) {
+function _temp7$11(state_0) {
 	return state_0.logActions.setFilterError;
 }
-function _temp8$7(state_1) {
+function _temp8$8(state_1) {
 	return state_1.logActions.clearFilterError;
 }
-function _temp11$5(state_0) {
+function _temp11$6(state_0) {
 	return state_0.appActions.setMessageVisible;
 }
-function _temp12$5(state_1) {
+function _temp12$6(state_1) {
 	return state_1.appActions.clearMessageVisible;
 }
 function _temp16$4(state) {
 	return state.logs.listing.gridStateByScope;
 }
-function _temp17$4(state_0) {
+function _temp17$3(state_0) {
 	return state_0.logsActions.patchLogsGridState;
 }
-function _temp18$4(state_1) {
+function _temp18$3(state_1) {
 	return state_1.logsActions.clearLogsGridState;
 }
 // src/app/routing/url.ts
@@ -84810,7 +84942,7 @@ var FlowButton = () => {
 		t2 = {
 			queryKey: t0,
 			queryFn: t1,
-			select: _temp$91,
+			select: _temp$90,
 			staleTime: Infinity
 		};
 		$[6] = t0;
@@ -84819,7 +84951,7 @@ var FlowButton = () => {
 	} else t2 = $[8];
 	return useAsyncDataFromQuery(t2);
 };
-function _temp$91(flow) {
+function _temp$90(flow) {
 	return flow ?? void 0;
 }
 var ThemeToggle_module_default = {
@@ -85103,9 +85235,9 @@ var subscribe = (onChange) => {
 		$[0] = preference;
 		$[1] = t0;
 	} else t0 = $[1];
-	return (0, import_react.useSyncExternalStore)(subscribe, t0, _temp$90);
+	return (0, import_react.useSyncExternalStore)(subscribe, t0, _temp$89);
 };
-function _temp$90() {
+function _temp$89() {
 	return false;
 }
 // src/state/selectedLogDetails.ts
@@ -85783,12 +85915,12 @@ var ApplicationNavbar = (t0) => {
 	const { currentPath, fnNavigationUrl, backUrl, homeUrl, bordered, children, breadcrumbsEnabled, loading: t1, viewerOptionsError } = t0;
 	const loadingProp = t1 === void 0 ? false : t1;
 	const [optionsEl, setOptionsEl] = (0, import_react.useState)(null);
-	const themePreference = useUserSettings(_temp$89);
-	const setThemePreference = useUserSettings(_temp2$59);
+	const themePreference = useUserSettings(_temp$88);
+	const setThemePreference = useUserSettings(_temp2$57);
 	const isDark = useResolvedIsDark(themePreference);
 	const loading = useSelectedLogLoading() || loadingProp;
-	const isShowing = useStore(_temp3$40);
-	const setShowing = useStore(_temp4$34);
+	const isShowing = useStore(_temp3$43);
+	const setShowing = useStore(_temp4$32);
 	let t2;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = isVscode();
@@ -85877,16 +86009,16 @@ var ApplicationNavbar = (t0) => {
 	} else t8 = $[29];
 	return t8;
 };
-function _temp$89(s) {
+function _temp$88(s) {
 	return s.themePreference;
 }
-function _temp2$59(s_0) {
+function _temp2$57(s_0) {
 	return s_0.setThemePreference;
 }
-function _temp3$40(state) {
+function _temp3$43(state) {
 	return state.app.dialogs.options;
 }
-function _temp4$34(state_0) {
+function _temp4$32(state_0) {
 	return state_0.appActions.setShowingOptionsDialog;
 }
 var NavbarButton_module_default = {
@@ -86072,7 +86204,7 @@ var ViewSegmentedControl = (t0) => {
 		t2 = {
 			queryKey: t0,
 			queryFn: t1,
-			select: _temp$88,
+			select: _temp$87,
 			staleTime: Infinity
 		};
 		$[6] = t0;
@@ -86081,7 +86213,7 @@ var ViewSegmentedControl = (t0) => {
 	} else t2 = $[8];
 	return useAsyncDataFromQuery(t2);
 };
-function _temp$88(evalSet) {
+function _temp$87(evalSet) {
 	return evalSet ?? void 0;
 }
 // src/app/log-list/fileLogItem.ts
@@ -86303,8 +86435,8 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 	const $ = (0, import_compiler_runtime.c)(37);
 	const mode = t0 === void 0 ? "logs" : t0;
 	const viewMode = t1 === void 0 ? "by-metric" : t1;
-	const columnVisibility = useStore(_temp$87);
-	const setColumnVisibility = useStore(_temp2$58);
+	const columnVisibility = useStore(_temp$86);
+	const setColumnVisibility = useStore(_temp2$56);
 	const logDir = useLogDir();
 	const scorerMap = useScoreSchema(logDir, scopeDir).data ?? kNoScorerMap;
 	let allCols;
@@ -86318,17 +86450,17 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				maxSize: 32,
 				enableResizing: false,
 				meta: { align: "center" },
-				accessorFn: _temp3$39,
-				cell: _temp4$33
+				accessorFn: _temp3$42,
+				cell: _temp4$31
 			},
 			{
 				id: "task",
 				header: "Task",
 				size: 250,
 				minSize: 150,
-				accessorFn: _temp5$18,
-				titleValue: _temp6$10,
-				cell: _temp7$9
+				accessorFn: _temp5$17,
+				titleValue: _temp6$11,
+				cell: _temp7$10
 			},
 			{
 				id: "model",
@@ -86336,9 +86468,9 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				size: 300,
 				minSize: 100,
 				maxSize: 400,
-				accessorFn: _temp8$6,
-				titleValue: _temp10$4,
-				cell: _temp11$4
+				accessorFn: _temp8$7,
+				titleValue: _temp10$5,
+				cell: _temp11$5
 			},
 			{
 				id: "score",
@@ -86347,9 +86479,9 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				minSize: 60,
 				maxSize: 120,
 				meta: { sortComparator: numberCompare$1 },
-				accessorFn: _temp12$4,
-				textValue: _temp13$4,
-				cell: _temp14$4
+				accessorFn: _temp12$5,
+				textValue: _temp13$5,
+				cell: _temp14$5
 			},
 			{
 				id: "status",
@@ -86359,7 +86491,7 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				maxSize: 100,
 				accessorFn: _temp15$4,
 				titleValue: _temp16$3,
-				cell: _temp17$3
+				cell: _temp17$2
 			},
 			{
 				id: "completedAt",
@@ -86368,7 +86500,7 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 				minSize: 80,
 				maxSize: 140,
 				meta: { sortComparator: dateCompare$1 },
-				accessorFn: _temp18$3,
+				accessorFn: _temp18$2,
 				cell: _temp19$2
 			},
 			{
@@ -86708,16 +86840,16 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 	} else t8 = $[36];
 	return t8;
 };
-function _temp$87(state) {
+function _temp$86(state) {
 	return state.logs.listing.columnVisibility;
 }
-function _temp2$58(state_0) {
+function _temp2$56(state_0) {
 	return state_0.logsActions.setLogsColumnVisibility;
 }
-function _temp3$39(row) {
+function _temp3$42(row) {
 	return row.type;
 }
-function _temp4$33(t0) {
+function _temp4$31(t0) {
 	const { row: row_0 } = t0;
 	const type = row_0.original.type;
 	const icon = type === "file" || type === "pending-task" ? "inspectFile" : "folder";
@@ -86726,15 +86858,15 @@ function _temp4$33(t0) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: icon })
 	});
 }
-function _temp5$18(row_1) {
+function _temp5$17(row_1) {
 	if (row_1.type === "file") return row_1.task || parseLogFileName(row_1.name).name;
 	return row_1.name;
 }
-function _temp6$10(row_2) {
+function _temp6$11(row_2) {
 	if (row_2.type === "file") return row_2.task || parseLogFileName(row_2.name).name;
 	return row_2.name;
 }
-function _temp7$9(t0) {
+function _temp7$10(t0) {
 	const { row: row_3 } = t0;
 	const item = row_3.original;
 	let value = item.name;
@@ -86750,20 +86882,20 @@ function _temp7$9(t0) {
 		})
 	});
 }
-function _temp8$6(row_4) {
+function _temp8$7(row_4) {
 	return primaryModelValue(row_4);
 }
-function _temp9$5(t0) {
+function _temp9$6(t0) {
 	const [role, model] = t0;
 	return `${role}: ${model}`;
 }
-function _temp10$4(row_5) {
+function _temp10$5(row_5) {
 	const roles = displayModelRoles(row_5);
-	if (roles.length > 0) return roles.map(_temp9$5).join("\n");
+	if (roles.length > 0) return roles.map(_temp9$6).join("\n");
 	const model_0 = row_5.model;
 	return model_0 && model_0 !== "none/none" ? model_0 : void 0;
 }
-function _temp11$4(t0) {
+function _temp11$5(t0) {
 	const { row: row_6 } = t0;
 	const item_0 = row_6.original;
 	if (item_0.model && item_0.model !== "none/none") return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
@@ -86788,13 +86920,13 @@ function _temp11$4(t0) {
 	}
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyCell$1, {});
 }
-function _temp12$4(row_7) {
+function _temp12$5(row_7) {
 	return row_7.score;
 }
-function _temp13$4(row_8) {
+function _temp13$5(row_8) {
 	return row_8.score === void 0 ? null : formatPrettyDecimal(row_8.score);
 }
-function _temp14$4(t0) {
+function _temp14$5(t0) {
 	const { row: row_9 } = t0;
 	const item_1 = row_9.original;
 	if (item_1.score === void 0) return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyCell$1, {});
@@ -86810,7 +86942,7 @@ function _temp16$3(row_11) {
 	if (row_11.status === "error" && row_11.errorMessage) return row_11.errorMessage;
 	return row_11.status || void 0;
 }
-function _temp17$3(t0) {
+function _temp17$2(t0) {
 	const { row: row_12 } = t0;
 	const item_2 = row_12.original;
 	const status = item_2.status;
@@ -86825,7 +86957,7 @@ function _temp17$3(t0) {
 		})
 	});
 }
-function _temp18$3(row_13) {
+function _temp18$2(row_13) {
 	return completedAtValue(row_13);
 }
 function _temp19$2(t0) {
@@ -87291,10 +87423,16 @@ var defaultCompare = (a, b) => {
 	const merged = [];
 	let i = 0;
 	let j = 0;
-	while (i < base.length && j < overlay.length) merged.push(compare(base[i], overlay[j]) <= 0 ? base[i++] : overlay[j++]);
-	while (i < base.length) merged.push(base[i++]);
-	while (j < overlay.length) merged.push(overlay[j++]);
-	return merged;
+	let a = base[i];
+	let b = overlay[j];
+	while (a !== void 0 && b !== void 0) if (compare(a, b) <= 0) {
+		merged.push(a);
+		a = base[++i];
+	} else {
+		merged.push(b);
+		b = overlay[++j];
+	}
+	return merged.concat(base.slice(i), overlay.slice(j));
 }
 /**
 * TRANSITIONAL client-side stand-in for a server `getLogsListing(dir, filter,
@@ -87548,7 +87686,7 @@ var defaultCompare = (a, b) => {
 }
 // src/app/log-list/grid/LogListGrid.tsx
 var LogListGrid = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(108);
+	const $ = (0, import_compiler_runtime.c)(109);
 	const { rows, totalRowCount, sorting, columnFilters, filter, orderBy, currentPath, scopeKey, mode: t1, busy, listing } = t0;
 	const mode = t1 === void 0 ? "logs" : t1;
 	const { gridStateByScope, patchGridState } = useLogsListing();
@@ -87632,11 +87770,11 @@ var LogListGrid = (t0) => {
 		$[18] = t8;
 	} else t8 = $[18];
 	const persistSelectedId = t8;
-	const openBandMatchIdRef = (0, import_react.useRef)(void 0);
+	const [matchDisarmed, setMatchDisarmed] = (0, import_react.useState)(false);
 	let t9;
 	if ($[19] !== persistSelectedId) {
 		t9 = (row_0) => {
-			openBandMatchIdRef.current = void 0;
+			setMatchDisarmed(true);
 			persistSelectedId(row_0.id);
 		};
 		$[19] = persistSelectedId;
@@ -87663,7 +87801,7 @@ var LogListGrid = (t0) => {
 	const searchColumns = t10;
 	let t11;
 	if ($[26] !== searchColumns) {
-		t11 = searchColumns.map(_temp$86);
+		t11 = searchColumns.map(_temp$85);
 		$[26] = searchColumns;
 		$[27] = t11;
 	} else t11 = $[27];
@@ -87675,7 +87813,7 @@ var LogListGrid = (t0) => {
 		$[29] = t12;
 	} else t12 = $[29];
 	const rowText = t12;
-	const getRowId = _temp2$57;
+	const getRowId = _temp2$55;
 	let t13;
 	if ($[30] !== accessorsKey || $[31] !== filter || $[32] !== findTerm || $[33] !== getComparator || $[34] !== getFilterType || $[35] !== getValue || $[36] !== listing || $[37] !== orderBy || $[38] !== rowText || $[39] !== searchKey || $[40] !== showFind) {
 		t13 = {
@@ -87709,7 +87847,7 @@ var LogListGrid = (t0) => {
 	const { reset: resetMatches } = fileMatches;
 	let t14;
 	if ($[42] !== rows || $[43] !== searchColumns || $[44] !== showFind) {
-		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$38), searchColumns, _temp4$32) : void 0;
+		t14 = showFind ? buildSearchIndex(rows.filter(_temp3$41), searchColumns, _temp4$30) : void 0;
 		$[42] = rows;
 		$[43] = searchColumns;
 		$[44] = showFind;
@@ -87750,7 +87888,7 @@ var LogListGrid = (t0) => {
 				$[56] = matchSet;
 				$[57] = t19;
 			} else t19 = $[57];
-			t18 = rows.filter(t19).map(_temp5$17);
+			t18 = rows.filter(t19).map(_temp5$16);
 			$[53] = matchSet;
 			$[54] = rows;
 			$[55] = t18;
@@ -87780,90 +87918,92 @@ var LogListGrid = (t0) => {
 	const activeMatchIndex = Math.min(currentMatchIndex, Math.max(matchIds.length - 1, 0));
 	const activeMatchId = matchIds.length > 0 ? matchIds[activeMatchIndex] : void 0;
 	let t18;
-	if ($[61] !== persistSelectedId || $[62] !== resetMatches) {
-		t18 = () => {
-			const id_0 = openBandMatchIdRef.current;
-			if (id_0 !== void 0) persistSelectedId(id_0);
-			openBandMatchIdRef.current = void 0;
+	if ($[61] !== activeMatchId || $[62] !== showFind) {
+		t18 = {
+			showFind,
+			activeMatchId
+		};
+		$[61] = activeMatchId;
+		$[62] = showFind;
+		$[63] = t18;
+	} else t18 = $[63];
+	const [armedFor, setArmedFor] = (0, import_react.useState)(t18);
+	if (armedFor.showFind !== showFind || armedFor.activeMatchId !== activeMatchId) {
+		setArmedFor({
+			showFind,
+			activeMatchId
+		});
+		setMatchDisarmed(false);
+	}
+	const armedMatchId = showFind && !matchDisarmed ? activeMatchId : void 0;
+	let t19;
+	if ($[64] !== armedMatchId || $[65] !== persistSelectedId || $[66] !== resetMatches) {
+		t19 = () => {
+			if (armedMatchId !== void 0) persistSelectedId(armedMatchId);
 			setShowFind(false);
 			setFindTerm("");
 			resetMatches();
 			setCurrentMatchIndex(0);
 		};
-		$[61] = persistSelectedId;
-		$[62] = resetMatches;
-		$[63] = t18;
-	} else t18 = $[63];
-	const closeFind = t18;
-	let t19;
+		$[64] = armedMatchId;
+		$[65] = persistSelectedId;
+		$[66] = resetMatches;
+		$[67] = t19;
+	} else t19 = $[67];
+	const closeFind = t19;
 	let t20;
-	if ($[64] !== activeMatchId || $[65] !== showFind) {
-		t19 = () => {
-			openBandMatchIdRef.current = showFind ? activeMatchId : void 0;
+	if ($[68] !== armedMatchId || $[69] !== persistSelectedId) {
+		t20 = () => {
+			if (armedMatchId !== void 0) persistSelectedId(armedMatchId);
 		};
-		t20 = [showFind, activeMatchId];
-		$[64] = activeMatchId;
-		$[65] = showFind;
-		$[66] = t19;
-		$[67] = t20;
-	} else {
-		t19 = $[66];
-		t20 = $[67];
-	}
-	(0, import_react.useEffect)(t19, t20);
+		$[68] = armedMatchId;
+		$[69] = persistSelectedId;
+		$[70] = t20;
+	} else t20 = $[70];
+	useUnmount(t20);
 	let t21;
-	if ($[68] !== persistSelectedId) {
-		t21 = () => {
-			const id_1 = openBandMatchIdRef.current;
-			if (id_1 !== void 0) persistSelectedId(id_1);
-		};
-		$[68] = persistSelectedId;
-		$[69] = t21;
-	} else t21 = $[69];
-	useUnmount(t21);
-	let t22;
-	if ($[70] !== activeMatchIndex || $[71] !== closeFind || $[72] !== goToMatch) {
-		t22 = (e) => {
+	if ($[71] !== activeMatchIndex || $[72] !== closeFind || $[73] !== goToMatch) {
+		t21 = (e) => {
 			if (e.key === "Escape") closeFind();
 			else if (e.key === "Enter") {
 				e.preventDefault();
 				goToMatch(activeMatchIndex + (e.shiftKey ? -1 : 1));
 			}
 		};
-		$[70] = activeMatchIndex;
-		$[71] = closeFind;
-		$[72] = goToMatch;
-		$[73] = t22;
-	} else t22 = $[73];
-	const handleFindInputKeyDown = t22;
-	let t23;
-	if ($[74] === Symbol.for("react.memo_cache_sentinel")) {
-		t23 = () => {
+		$[71] = activeMatchIndex;
+		$[72] = closeFind;
+		$[73] = goToMatch;
+		$[74] = t21;
+	} else t21 = $[74];
+	const handleFindInputKeyDown = t21;
+	let t22;
+	if ($[75] === Symbol.for("react.memo_cache_sentinel")) {
+		t22 = () => {
 			setShowFind(true);
 			setTimeout(() => findInputRef.current?.focus(), 100);
 		};
-		$[74] = t23;
-	} else t23 = $[74];
-	const openFind = t23;
-	let t24;
-	if ($[75] !== closeFind || $[76] !== showFind) {
-		t24 = {
+		$[75] = t22;
+	} else t22 = $[75];
+	const openFind = t22;
+	let t23;
+	if ($[76] !== closeFind || $[77] !== showFind) {
+		t23 = {
 			onClose: closeFind,
 			isOpen: showFind
 		};
-		$[75] = closeFind;
-		$[76] = showFind;
-		$[77] = t24;
-	} else t24 = $[77];
-	useFindBandShortcut(openFind, t24);
+		$[76] = closeFind;
+		$[77] = showFind;
+		$[78] = t23;
+	} else t23 = $[78];
+	useFindBandShortcut(openFind, t23);
+	let t24;
+	if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
+		t24 = clsx(gridCells_module_default$1.gridWrapper);
+		$[79] = t24;
+	} else t24 = $[79];
 	let t25;
-	if ($[78] === Symbol.for("react.memo_cache_sentinel")) {
-		t25 = clsx(gridCells_module_default$1.gridWrapper);
-		$[78] = t25;
-	} else t25 = $[78];
-	let t26;
-	if ($[79] !== activeMatchIndex || $[80] !== closeFind || $[81] !== fileMatches.settled || $[82] !== findTerm || $[83] !== goToMatch || $[84] !== handleFindInputKeyDown || $[85] !== matchIds.length || $[86] !== showFind) {
-		t26 = showFind && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBandUI, {
+	if ($[80] !== activeMatchIndex || $[81] !== closeFind || $[82] !== fileMatches.settled || $[83] !== findTerm || $[84] !== goToMatch || $[85] !== handleFindInputKeyDown || $[86] !== matchIds.length || $[87] !== showFind) {
+		t25 = showFind && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBandUI, {
 			inputRef: findInputRef,
 			value: findTerm,
 			onChange: handleFindTermChange,
@@ -87876,27 +88016,27 @@ var LogListGrid = (t0) => {
 			matchCount: findTerm ? matchIds.length : void 0,
 			matchIndex: findTerm ? activeMatchIndex : void 0
 		});
-		$[79] = activeMatchIndex;
-		$[80] = closeFind;
-		$[81] = fileMatches.settled;
-		$[82] = findTerm;
-		$[83] = goToMatch;
-		$[84] = handleFindInputKeyDown;
-		$[85] = matchIds.length;
-		$[86] = showFind;
-		$[87] = t26;
-	} else t26 = $[87];
-	let t27;
-	if ($[88] === Symbol.for("react.memo_cache_sentinel")) {
-		t27 = clsx(gridCells_module_default$1.gridContainer);
-		$[88] = t27;
-	} else t27 = $[88];
-	const t28 = activeMatchId ?? persistedSelectedId;
-	const t29 = totalRowCount === 0 && busy;
-	let t30;
-	if ($[89] !== columnFilters || $[90] !== columnOrder || $[91] !== columnSizing || $[92] !== columns || $[93] !== handleColumnFilterChange || $[94] !== handleColumnOrderChange || $[95] !== handleColumnSizingChange || $[96] !== handleRowActivate || $[97] !== handleSelectedRowChange || $[98] !== handleSortingChange || $[99] !== rows || $[100] !== sorting || $[101] !== t28 || $[102] !== t29 || $[103] !== visibility) {
-		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: t27,
+		$[80] = activeMatchIndex;
+		$[81] = closeFind;
+		$[82] = fileMatches.settled;
+		$[83] = findTerm;
+		$[84] = goToMatch;
+		$[85] = handleFindInputKeyDown;
+		$[86] = matchIds.length;
+		$[87] = showFind;
+		$[88] = t25;
+	} else t25 = $[88];
+	let t26;
+	if ($[89] === Symbol.for("react.memo_cache_sentinel")) {
+		t26 = clsx(gridCells_module_default$1.gridContainer);
+		$[89] = t26;
+	} else t26 = $[89];
+	const t27 = activeMatchId ?? persistedSelectedId;
+	const t28 = totalRowCount === 0 && busy;
+	let t29;
+	if ($[90] !== columnFilters || $[91] !== columnOrder || $[92] !== columnSizing || $[93] !== columns || $[94] !== handleColumnFilterChange || $[95] !== handleColumnOrderChange || $[96] !== handleColumnSizingChange || $[97] !== handleRowActivate || $[98] !== handleSelectedRowChange || $[99] !== handleSortingChange || $[100] !== rows || $[101] !== sorting || $[102] !== t27 || $[103] !== t28 || $[104] !== visibility) {
+		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t26,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(DataGrid, {
 				data: rows,
 				columns,
@@ -87909,64 +88049,64 @@ var LogListGrid = (t0) => {
 				onColumnSizingChange: handleColumnSizingChange,
 				columnOrder,
 				onColumnOrderChange: handleColumnOrderChange,
-				getRowId: _temp6$9,
-				selectedRowId: t28,
+				getRowId: _temp6$10,
+				selectedRowId: t27,
 				onSelectedRowChange: handleSelectedRowChange,
 				onRowActivate: handleRowActivate,
-				getRowHref: _temp7$8,
+				getRowHref: _temp7$9,
 				autoFocus: true,
 				ariaLabel: "Evaluation logs",
-				loading: t29
+				loading: t28
 			})
 		});
-		$[89] = columnFilters;
-		$[90] = columnOrder;
-		$[91] = columnSizing;
-		$[92] = columns;
-		$[93] = handleColumnFilterChange;
-		$[94] = handleColumnOrderChange;
-		$[95] = handleColumnSizingChange;
-		$[96] = handleRowActivate;
-		$[97] = handleSelectedRowChange;
-		$[98] = handleSortingChange;
-		$[99] = rows;
-		$[100] = sorting;
-		$[101] = t28;
-		$[102] = t29;
-		$[103] = visibility;
-		$[104] = t30;
-	} else t30 = $[104];
-	let t31;
-	if ($[105] !== t26 || $[106] !== t30) {
-		t31 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t25,
-			children: [t26, t30]
+		$[90] = columnFilters;
+		$[91] = columnOrder;
+		$[92] = columnSizing;
+		$[93] = columns;
+		$[94] = handleColumnFilterChange;
+		$[95] = handleColumnOrderChange;
+		$[96] = handleColumnSizingChange;
+		$[97] = handleRowActivate;
+		$[98] = handleSelectedRowChange;
+		$[99] = handleSortingChange;
+		$[100] = rows;
+		$[101] = sorting;
+		$[102] = t27;
+		$[103] = t28;
+		$[104] = visibility;
+		$[105] = t29;
+	} else t29 = $[105];
+	let t30;
+	if ($[106] !== t25 || $[107] !== t29) {
+		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t24,
+			children: [t25, t29]
 		});
-		$[105] = t26;
-		$[106] = t30;
-		$[107] = t31;
-	} else t31 = $[107];
-	return t31;
+		$[106] = t25;
+		$[107] = t29;
+		$[108] = t30;
+	} else t30 = $[108];
+	return t30;
 };
-function _temp$86(col_0) {
+function _temp$85(col_0) {
 	return col_0.id ?? "";
 }
-function _temp2$57(row_2) {
+function _temp2$55(row_2) {
 	return row_2.id;
 }
-function _temp3$38(row_3) {
+function _temp3$41(row_3) {
 	return row_3.type !== "file";
 }
-function _temp4$32(row_4) {
+function _temp4$30(row_4) {
 	return row_4.id;
 }
-function _temp5$17(row_6) {
+function _temp5$16(row_6) {
 	return row_6.id;
 }
-function _temp6$9(row_7) {
+function _temp6$10(row_7) {
 	return row_7.id;
 }
-function _temp7$8(row_8) {
+function _temp7$9(row_8) {
 	return toFullUrlMaybe(row_8.url);
 }
 // src/app/log-list/grid/logListRow.ts
@@ -88074,7 +88214,7 @@ var kNoRows = [];
 	const $ = (0, import_compiler_runtime.c)(45);
 	const { overlayItems, scopeKey, getValue, getComparator, getFilterType, accessorsKey, listing } = t0;
 	const { gridStateByScope } = useLogsListing();
-	const overlayData = useKeyedMemo(overlayItems, _temp$85, _temp2$56, _temp3$37);
+	const overlayData = useKeyedMemo(overlayItems, _temp$84, _temp2$54, _temp3$40);
 	let t1;
 	if ($[0] !== overlayData) {
 		const folders = [];
@@ -88213,10 +88353,10 @@ var kNoRows = [];
 	} else t12 = $[44];
 	return t12;
 };
-function _temp$85(item) {
+function _temp$84(item) {
 	return item.id;
 }
-function _temp2$56(item_0) {
+function _temp2$54(item_0) {
 	return [
 		item_0.id,
 		item_0.type,
@@ -88227,7 +88367,7 @@ function _temp2$56(item_0) {
 		item_0.type === "pending-task" ? item_0.model : void 0
 	];
 }
-function _temp3$37(item_1) {
+function _temp3$40(item_1) {
 	return buildLogListRow(item_1);
 }
 var LogListFooter_module_default = {
@@ -88387,8 +88527,8 @@ var LogsPanel = (t0) => {
 	const mode = t1 === void 0 ? "logs" : t1;
 	const [showColumnSelector, setShowColumnSelector] = (0, import_react.useState)(false);
 	const [columnButtonEl, setColumnButtonEl] = (0, import_react.useState)(null);
-	const showRetriedLogs = useUserSettings(_temp$84);
-	const setShowRetriedLogs = useUserSettings(_temp2$55);
+	const showRetriedLogs = useUserSettings(_temp$83);
+	const setShowRetriedLogs = useUserSettings(_temp2$53);
 	const logDir = useLogDir();
 	const { gridStateByScope, patchGridState } = useLogsListing();
 	const { logPath } = useLogRouteParams();
@@ -88562,7 +88702,7 @@ var LogsPanel = (t0) => {
 	const totalRowCount = (overview?.fileCount ?? 0) + logItems.length;
 	const listBusy = busy || listData.pending || overviewQuery.loading;
 	const error = sync.error ?? overviewQuery.error ?? listData.error;
-	const currentColumnVisibility = useStore(_temp3$36);
+	const currentColumnVisibility = useStore(_temp3$39);
 	let t18;
 	if ($[50] !== listData.columnFilters) {
 		t18 = Object.keys(listData.columnFilters ?? {});
@@ -88613,7 +88753,7 @@ var LogsPanel = (t0) => {
 	const handleColumnVisibilityChange = t20;
 	let t21;
 	if ($[62] !== logItems) {
-		t21 = logItems.filter(_temp4$31);
+		t21 = logItems.filter(_temp4$29);
 		$[62] = logItems;
 		$[63] = t21;
 	} else t21 = $[63];
@@ -88694,7 +88834,7 @@ var LogsPanel = (t0) => {
 			subtle: true,
 			onClick: (e) => {
 				e.stopPropagation();
-				setShowColumnSelector(_temp5$16);
+				setShowColumnSelector(_temp5$15);
 			}
 		}, "choose-columns");
 		$[81] = t30;
@@ -88847,19 +88987,19 @@ var appendPendingItems = (evalSet, tasksWithLogFiles, items) => {
 	items.push(...pendingTasks);
 	return items;
 };
-function _temp$84(state) {
+function _temp$83(state) {
 	return state.showRetriedLogs;
 }
-function _temp2$55(state_0) {
+function _temp2$53(state_0) {
 	return state_0.setShowRetriedLogs;
 }
-function _temp3$36(state_1) {
+function _temp3$39(state_1) {
 	return state_1.logs.listing.columnVisibility;
 }
-function _temp4$31(item_0) {
+function _temp4$29(item_0) {
 	return item_0.type === "pending-task";
 }
-function _temp5$16(prev) {
+function _temp5$15(prev) {
 	return !prev;
 }
 // src/app/routing/sampleNavigation.ts
@@ -89305,7 +89445,7 @@ var bridgeOutputs = () => {
 			let hi = proposals.length;
 			while (lo < hi) {
 				const mid = lo + hi >> 1;
-				if (proposals[mid].order < order) lo = mid + 1;
+				if (expectDefined(proposals[mid], "a proposal").order < order) lo = mid + 1;
 				else hi = mid;
 			}
 			return proposals[lo - 1]?.output;
@@ -89397,6 +89537,16 @@ var sameCall = (a, b) => a.function === b.function && sameJson(a.arguments, b.ar
 	const approved = approvedProposal(run);
 	return approved ? { call: approved } : void 0;
 };
+var kKnownInactiveStatuses = /* @__PURE__ */ new Set([
+	"cancelled",
+	"bypassed",
+	"superseded",
+	"error",
+	"unjudged"
+]);
+var isKnownInactiveStatus = (status) => kKnownInactiveStatuses.has(status);
+var isUnknownStatusVerdict = (verdict) => verdict.startsWith("status:");
+var inactiveVerdict = (status) => isKnownInactiveStatus(status) ? status : `status:${status}`;
 var reported = (node, kind) => node.event.status === "reported" && node.event.kind === kind;
 var pathSegments = (path) => path === "" ? [] : path.split("/");
 /**
@@ -89451,7 +89601,7 @@ var explanationOf = (node) => node?.event.explanation?.trim() || void 0;
 * Explanations and replacements may differ, since combinators reword what
 * they pass up.
 */ var creditDecision = (tree, outcome) => {
-	let current = tree.find((e) => e.node === outcome);
+	let current = expectDefined(tree.find((e) => e.node === outcome), "the outcome's tree node");
 	let reason = explanationOf(outcome);
 	let reasonSource = reason ? outcome : void 0;
 	for (;;) {
@@ -89478,10 +89628,13 @@ var explanationOf = (node) => node?.event.explanation?.trim() || void 0;
 * passed up names its source. Unset when none or several match.
 */ var passedUp = (children, reason) => {
 	if (!reason) return void 0;
-	const [first, second] = children.map((child) => ({
-		child,
-		text: explanationOf(child.node)
-	})).filter(({ text }) => text !== void 0 && reason.startsWith(text)).sort((a, b) => b.text.length - a.text.length);
+	const [first, second] = children.flatMap((child) => {
+		const text = explanationOf(child.node);
+		return text !== void 0 && reason.startsWith(text) ? [{
+			child,
+			text
+		}] : [];
+	}).sort((a, b) => b.text.length - a.text.length);
 	if (!first || second && second.text.length === first.text.length) return;
 	return first.child;
 };
@@ -89503,11 +89656,11 @@ var isInactive$1 = (status) => status !== "reported";
 * cancelled or bypassed.
 */ var quietVerdict = (checks) => {
 	const rootStatus = checks.find((n) => n.event.path === "")?.event.status;
-	if (rootStatus && isInactive$1(rootStatus)) return rootStatus;
+	if (rootStatus && isInactive$1(rootStatus)) return inactiveVerdict(rootStatus);
 	if (checks.some((n) => reported(n, "decision"))) return "proceed";
 	if (checks.some((n) => reported(n, "observation"))) return "observe";
 	const firstStatus = checks[0]?.event.status;
-	return firstStatus && isInactive$1(firstStatus) ? firstStatus : "proceed";
+	return firstStatus && isInactive$1(firstStatus) ? inactiveVerdict(firstStatus) : "proceed";
 };
 /**
 * Builds the check tree for one step's events, given in recording order. A
@@ -89528,16 +89681,23 @@ var isInactive$1 = (status) => status !== "reported";
 			else standing.set(key, [node]);
 		}
 	}
-	const checks = nodes.filter((n) => !replaced.has(n));
+	const recorded = nodes.filter((n) => !replaced.has(n));
+	const outcome = outcomeOf(recorded);
+	const unjudged = outcome ? void 0 : recorded.find((n) => n.event.path === "" && n.event.status === "unjudged");
+	const checks = unjudged ? recorded.filter((n) => !(n.event.path === "" && n.event.status === "cancelled")) : recorded;
 	const tree = buildTree$1(checks);
-	const outcome = outcomeOf(checks);
+	const root = checks.find((n) => n.event.path === "" && n.event.status !== "superseded");
+	const bypassedRoot = checks.find((n) => n.event.path === "" && n.event.status === "bypassed");
 	const acted = !!outcome && outcome.event.action !== "proceed";
 	const credit = acted ? creditDecision(tree, outcome) : void 0;
 	const effective = credit?.node;
+	const timed = (outcome?.event.path === "" ? outcome : void 0) ?? bypassedRoot ?? unjudged ?? root;
 	const single = checks.length === 1 ? checks[0] : void 0;
 	const observations = checks.filter((n) => reported(n, "observation") && n.event.suspicion != null);
 	const scores = acted ? [] : single?.event.suspicion != null ? [formatSuspicion(single.event.suspicion)].filter(Boolean) : observations.flatMap((n) => {
-		const top = topScore(n.event.suspicion);
+		const suspicion = n.event.suspicion;
+		if (suspicion == null) return [];
+		const top = topScore(suspicion);
 		if (!top.value) return [];
 		return [`${top.dimension ?? n.event.factory.split("/").at(-1)} ${top.value}`];
 	});
@@ -89552,26 +89712,35 @@ var isInactive$1 = (status) => status !== "reported";
 			guides: guidesFor(entry),
 			tookEffect: entry.node === effective
 		})),
-		verdict: outcome ? outcome.event.action ?? "proceed" : quietVerdict(checks),
+		verdict: outcome ? outcome.event.action ?? "proceed" : unjudged ? "unjudged" : quietVerdict(checks),
 		outcome,
 		returned: !!outcome,
 		decider: effective ?? outcome,
 		effective,
-		reason: credit ? credit.reason : explanationOf(single),
+		reason: credit ? credit.reason : unjudged?.event.reason ?? explanationOf(single),
 		error: single?.event.error || void 0,
-		reasonReferences: credit ? credit.reasonSource?.event.references ?? [] : explanationOf(single) ? single.event.references : [],
+		reasonReferences: credit ? credit.reasonSource?.event.references ?? [] : !unjudged && single && explanationOf(single) ? single.event.references : [],
 		scores,
 		audit: nodes.some((n) => n.event.audit),
 		failed: checks.filter((n) => n.event.status === "error").length,
-		modelCalls
+		modelCalls,
+		workingTime: timed?.event.working_time ?? void 0,
+		started: timed?.event.timestamp,
+		completed: timed?.event.completed ?? void 0,
+		remote: root?.event.remote ?? checks.find((n) => n.event.remote)?.event.remote ?? void 0
 	};
 }
 /**
 * The step of one event shown without the rest of its step (e.g. in the
-* chunked transcript), whose verdict is the event's own result.
+* chunked transcript), whose verdict and time are the event's own.
 */ function buildLoneSentinelStep(node) {
-	const step = buildSentinelStep([node]);
 	const event = node.event;
+	const step = {
+		...buildSentinelStep([node]),
+		workingTime: event.working_time ?? void 0,
+		started: event.timestamp,
+		completed: event.completed ?? void 0
+	};
 	if (!reported(node, "decision") || step.outcome) return step;
 	const verdict = event.action ?? "proceed";
 	const acted = verdict !== "proceed";
@@ -89628,7 +89797,10 @@ var isInactive$1 = (status) => status !== "reported";
 		step.nodes.push(node);
 		if (event.path === "" && event.status !== "bypassed" && event.status !== "superseded") step.done = true;
 	});
-	return new Map(groups.map((nodes) => [nodes[0].event, buildSentinelStep(nodes)]));
+	return new Map(groups.flatMap((nodes) => {
+		const [first] = nodes;
+		return first ? [[first.event, buildSentinelStep(nodes)]] : [];
+	}));
 }
 var kRootConversation = { key: "" };
 /**
@@ -89652,7 +89824,7 @@ var kToolStages = /* @__PURE__ */ new Set(["tool_call", "tool_result"]);
 	return bySpan.get(recorded)?.key ?? conversation.key;
 };
 /** Keys the tools a step may judge: by id, scope, conversation and whether a bridge ran them on the host. */ var runKey = (id, scope, conversation, bridge) => `${id}\u0000${scope}\u0000${conversation}\u0000${bridge ? "host" : "native"}`;
-var stepStart = (span, nodes) => (span ?? nodes[0]).event.timestamp;
+var stepStart = (span, nodes) => expectDefined(span ?? nodes[0], "a step event").event.timestamp;
 /**
 * Of the unclaimed tools under a step's id, in tree order, the one it judged.
 * A `tool_result` step judges the last one before it, else the first after.
@@ -89865,7 +90037,7 @@ var stepStart = (span, nodes) => (span ?? nodes[0]).event.timestamp;
 	for (const { events, step, bridge, conversation, output } of built) {
 		const { nodes, span } = events;
 		const tool = kToolStages.has(step.stage) ? hostTool(toolIndex, nativeProposedAt, step, events, conversation, claimed, bridge, outputs.discarded(output)) : void 0;
-		const hostId = tool?.node.id ?? span?.node.id ?? nodes[0].id;
+		const hostId = tool?.node.id ?? span?.node.id ?? expectDefined(nodes[0], "a step event").id;
 		if (tool) {
 			claimed.add(`${step.stage}\u0000${tool.node.id}`);
 			const paired = toolSentinels.get(tool.node.id) ?? {};
@@ -89990,7 +90162,7 @@ var stepStart = (span, nodes) => (span ?? nodes[0]).event.timestamp;
 			order: at,
 			start: stepStart(span?.node, nodes)
 		}, claimed, bridge) : void 0;
-		const hostId = tool?.node.id ?? span?.node.id ?? nodes[0].id;
+		const hostId = tool?.node.id ?? span?.node.id ?? expectDefined(nodes[0], "a step event").id;
 		if (tool) {
 			claimed.add(`${step.stage}\u0000${tool.node.id}`);
 			const paired = toolSentinels.get(tool.node.id) ?? { proposed: tool.proposed };
@@ -90012,6 +90184,14 @@ var stepStart = (span, nodes) => (span ?? nodes[0]).event.timestamp;
 		sentinelScrollRedirects
 	};
 }
+var sentinelStageLabels = {
+	model_input: "model input",
+	model_output: "model output",
+	tool_call: "before call",
+	tool_result: "after call"
+};
+var kUnjudgedReasons = { cancelled: "cancelled before judging finished" };
+/** Why a step wasn't judged, phrased for a reader; a reason this viewer doesn't know reads as recorded. */ var unjudgedReasonText = (reason) => kUnjudgedReasons[reason] ?? reason;
 /** The instance path, or the factory's registry name at the root. */ var instanceLabel = (event) => event.path || event.factory;
 var formatSuspicion = (suspicion) => {
 	if (typeof suspicion === "number") return formatScore(suspicion);
@@ -90083,6 +90263,21 @@ var fmtClock = (iso, showDate = false) => {
 	} catch {
 		return iso;
 	}
+};
+/** A duration to a tenth of a second under a minute ("0.4s", "12.3s", "3s"),
+*  `fmtCompactDuration` from there; undefined for no value, so a missing
+*  time renders nothing rather than "0s". */ var fmtShortDuration = (s) => {
+	if (s == null || !Number.isFinite(s)) return void 0;
+	const tenths = Math.round(s * 10);
+	if (tenths < 1) return "<0.1s";
+	if (tenths < 600) return `${tenths % 10 ? (tenths / 10).toFixed(1) : tenths / 10}s`;
+	return fmtCompactDuration(s);
+};
+/** A local date and time to the millisecond, for tooltips on short durations. */ var fmtInstant = (iso) => {
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return iso;
+	const ms = String(d.getMilliseconds()).padStart(3, "0");
+	return `${d.toLocaleDateString()} ${d.toLocaleTimeString(void 0, { hour12: false })}.${ms}`;
 };
 // ../../packages/inspect-components/src/usage/tokenTotals.ts
 var inputAll = (usage) => (usage.input_tokens ?? 0) + (usage.input_tokens_cache_read ?? 0) + (usage.input_tokens_cache_write ?? 0);
@@ -90273,7 +90468,8 @@ var valueText = (value) => typeof value === "string" ? value : JSON.stringify(va
 /** The call's arguments as a short mono string: a lone argument shows its
 *  value ("rm -rf build/"), several show `key: value` pairs. */ var callArgsText = (args) => {
 	const entries = Object.entries(args);
-	return truncate((entries.length === 1 ? valueText(entries[0][1]) : entries.map(([key, value]) => `${key}: ${valueText(value)}`).join(", ")).replace(/\s+/g, " ").trim(), 60);
+	const [only] = entries;
+	return truncate((entries.length === 1 && only ? valueText(only[1]) : entries.map(([key, value]) => `${key}: ${valueText(value)}`).join(", ")).replace(/\s+/g, " ").trim(), 60);
 };
 /** The first argument (url / cmd / path) for the tool tooltip. */ var firstArg = (args) => {
 	const first = Object.entries(args)[0];
@@ -91427,7 +91623,7 @@ var inertData = (inputs) => ({
 		return firstStart(a) - firstStart(b);
 	});
 	let hueIndex = 0;
-	for (const row of agentRows) row.hue = row.role ? kScorerHue : kAgentHues[hueIndex++ % kAgentHues.length];
+	for (const row of agentRows) row.hue = row.role ? kScorerHue : expectDefined(kAgentHues[hueIndex++ % kAgentHues.length], "a hue");
 	for (const row of agentRows) {
 		const own = spanByRowId.get(row.id);
 		if (!own) continue;
@@ -91790,7 +91986,7 @@ var Grid = (t0) => {
 	const { rows } = t0;
 	let t1;
 	if ($[0] !== rows) {
-		t1 = rows.slice(0, 4).map(_temp$83);
+		t1 = rows.slice(0, 4).map(_temp$82);
 		$[0] = rows;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -92185,7 +92381,7 @@ var BurstBody = (t0) => {
 			$[20] = t10;
 		} else t10 = $[20];
 		members = row.spans.filter(t10);
-		const firstUuid = members.find(_temp2$54)?.uuid;
+		const firstUuid = members.find(_temp2$52)?.uuid;
 		T0 = Card;
 		let t11;
 		if ($[21] !== burst.label) {
@@ -92351,7 +92547,7 @@ var ContextPointBody = (t0) => {
 		const rows = [];
 		const collapsed = parallel !== void 0 && !turnsMode;
 		const first = parallel?.[0];
-		const values = parallel?.map(_temp3$35) ?? [];
+		const values = parallel?.map(_temp3$38) ?? [];
 		if (point.delta !== void 0) {
 			let t2;
 			if ($[7] !== point.delta) {
@@ -92629,9 +92825,9 @@ var CompactionBody = (t0) => {
 	return t4;
 };
 var MarkerBody = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(29);
+	const $ = (0, import_compiler_runtime.c)(32);
 	const { members, onOpenEvent } = t0;
-	const head = members[0];
+	const [head] = members;
 	if (members.length === 1) {
 		const t1 = kCategoryColor[head.category];
 		let t2;
@@ -92672,7 +92868,7 @@ var MarkerBody = (t0) => {
 		} else t5 = $[11];
 		return t5;
 	}
-	const firstUuid = members.find(_temp4$30)?.uuid;
+	const firstUuid = members.find(_temp4$28)?.uuid;
 	const t1 = `${members.length} events`;
 	let t2;
 	if ($[12] !== head.time) {
@@ -92680,22 +92876,28 @@ var MarkerBody = (t0) => {
 		$[12] = head.time;
 		$[13] = t2;
 	} else t2 = $[13];
-	const t3 = members[members.length - 1];
+	let t3;
+	if ($[14] !== head || $[15] !== members) {
+		t3 = members.at(-1) ?? head;
+		$[14] = head;
+		$[15] = members;
+		$[16] = t3;
+	} else t3 = $[16];
 	let t4;
-	if ($[14] !== t3.time) {
+	if ($[17] !== t3.time) {
 		t4 = fmtTimeSec$1(t3.time);
-		$[14] = t3.time;
-		$[15] = t4;
-	} else t4 = $[15];
+		$[17] = t3.time;
+		$[18] = t4;
+	} else t4 = $[18];
 	const t5 = `${t2} → ${t4}`;
 	let t6;
-	if ($[16] !== members) {
-		t6 = members.slice(0, 6).map(_temp5$15);
-		$[16] = members;
-		$[17] = t6;
-	} else t6 = $[17];
+	if ($[19] !== members) {
+		t6 = members.slice(0, 6).map(_temp5$14);
+		$[19] = members;
+		$[20] = t6;
+	} else t6 = $[20];
 	let t7;
-	if ($[18] !== members.length) {
+	if ($[21] !== members.length) {
 		t7 = members.length > 6 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ActivityTooltip_module_default.muted,
 			children: [
@@ -92704,21 +92906,21 @@ var MarkerBody = (t0) => {
 				" more"
 			]
 		});
-		$[18] = members.length;
-		$[19] = t7;
-	} else t7 = $[19];
+		$[21] = members.length;
+		$[22] = t7;
+	} else t7 = $[22];
 	let t8;
-	if ($[20] !== t6 || $[21] !== t7) {
+	if ($[23] !== t6 || $[24] !== t7) {
 		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ActivityTooltip_module_default.list,
 			children: [t6, t7]
 		});
-		$[20] = t6;
-		$[21] = t7;
-		$[22] = t8;
-	} else t8 = $[22];
+		$[23] = t6;
+		$[24] = t7;
+		$[25] = t8;
+	} else t8 = $[25];
 	let t9;
-	if ($[23] !== firstUuid || $[24] !== onOpenEvent || $[25] !== t1 || $[26] !== t5 || $[27] !== t8) {
+	if ($[26] !== firstUuid || $[27] !== onOpenEvent || $[28] !== t1 || $[29] !== t5 || $[30] !== t8) {
 		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Card, {
 			subject: t1,
 			time: t5,
@@ -92727,13 +92929,13 @@ var MarkerBody = (t0) => {
 			onOpenEvent,
 			children: t8
 		});
-		$[23] = firstUuid;
-		$[24] = onOpenEvent;
-		$[25] = t1;
-		$[26] = t5;
-		$[27] = t8;
-		$[28] = t9;
-	} else t9 = $[28];
+		$[26] = firstUuid;
+		$[27] = onOpenEvent;
+		$[28] = t1;
+		$[29] = t5;
+		$[30] = t8;
+		$[31] = t9;
+	} else t9 = $[31];
 	return t9;
 };
 var BinBody = (t0) => {
@@ -92840,8 +93042,8 @@ var CurveBody = (t0) => {
 		$[3] = t1;
 	} else t1 = $[3];
 	const headerText = t1;
-	if (values.length === 1) {
-		const only = values[0];
+	const [only] = values;
+	if (values.length === 1 && only) {
 		let t2;
 		if ($[4] !== only.aggregate || $[5] !== only.value) {
 			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CurveValueText, {
@@ -92879,7 +93081,7 @@ var CurveBody = (t0) => {
 	const t2 = band === "tokens" ? "Token burn" : "Context size";
 	let t3;
 	if ($[13] !== values) {
-		t3 = values.map(_temp6$8);
+		t3 = values.map(_temp6$9);
 		$[13] = values;
 		$[14] = t3;
 	} else t3 = $[14];
@@ -93071,7 +93273,7 @@ var CurveBody = (t0) => {
 	} else t3 = $[43];
 	return t3;
 };
-function _temp$83(row) {
+function _temp$82(row) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ActivityTooltip_module_default.key,
 		children: row.key
@@ -93080,16 +93282,16 @@ function _temp$83(row) {
 		children: row.value
 	})] }, row.key);
 }
-function _temp2$54(m) {
+function _temp2$52(m) {
 	return m.uuid !== void 0;
 }
-function _temp3$35(p) {
+function _temp3$38(p) {
 	return p.value;
 }
-function _temp4$30(m) {
+function _temp4$28(m) {
 	return m.uuid !== void 0;
 }
-function _temp5$15(member, i) {
+function _temp5$14(member, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ActivityTooltip_module_default.listRow,
 		children: [
@@ -93108,7 +93310,7 @@ function _temp5$15(member, i) {
 		]
 	}, i);
 }
-function _temp6$8(t0) {
+function _temp6$9(t0) {
 	const { row, value, aggregate } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: ActivityTooltip_module_default.listRow,
@@ -93188,9 +93390,9 @@ var kTooltipFlipPx = 280;
 var kTooltipGraceMs = 300;
 var kTooltipCorridorMarginPx = 24;
 var kContextPointSnapPx = 6;
-var plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+var plural$1 = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 /** A collapsed range's call counts with the unit spelled out — the card
-*  answers "one tool call or one tool type?" (design owner, 2026-09-16). */ var callCountsLabel = (model, tool, failed) => `${plural(model, "model call")} · ${plural(tool, "tool call")}` + (failed > 0 ? ` (${failed} failed)` : "");
+*  answers "one tool call or one tool type?" (design owner, 2026-09-16). */ var callCountsLabel = (model, tool, failed) => `${plural$1(model, "model call")} · ${plural$1(tool, "tool call")}` + (failed > 0 ? ` (${failed} failed)` : "");
 var kNoIds = [];
 var truncateLabel = (text, max) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
 /** Rows past the cap fold into one grey summary row until expanded. The
@@ -93218,6 +93420,7 @@ var truncateLabel = (text, max) => text.length > max ? `${text.slice(0, max - 1)
 	return [...shown, summary];
 };
 var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showTokens, showContext, showModelTool, hiddenAgentIds = kNoIds, onToggleAgent, axisMode = "wall", selectedKey, hoveredRowKey, onHoverMarker, onOpenEvent }) => {
+	"use no memo";
 	const [width, setWidth] = (0, import_react.useState)(0);
 	const resizeObserver = (0, import_react.useRef)(null);
 	const chartRef = (element) => {
@@ -93357,7 +93560,8 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 				x: contextX(point),
 				parallel
 			}));
-			const first = group[0];
+			const [first] = group;
+			if (!first) return [];
 			return [{
 				point: group.reduce((a, b) => b.value > a.value ? b : a),
 				time: first.time,
@@ -93453,16 +93657,13 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 			}] : [];
 		};
 		for (const node of contextNodes(row)) {
-			while (dropIndex < drops.length && (drops[dropIndex]?.time ?? Infinity) <= node.time) {
-				applyDrop(drops[dropIndex]);
-				dropIndex += 1;
-			}
+			for (let drop = drops[dropIndex]; drop && drop.time <= node.time; drop = drops[++dropIndex]) applyDrop(drop);
 			run.push({
 				x: node.x,
 				value: node.point.value
 			});
 		}
-		for (; dropIndex < drops.length; dropIndex += 1) applyDrop(drops[dropIndex]);
+		for (; dropIndex < drops.length; dropIndex += 1) applyDrop(expectDefined(drops[dropIndex], "a compaction drop"));
 		if (run.length > 0) runs.push(run);
 		contextRunsCache.set(row.id, runs);
 		return runs;
@@ -93479,8 +93680,7 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 			return largest;
 		}
 		let held;
-		for (const run of contextRuns(row)) for (let i = 0; i < run.length; i++) {
-			const a = run[i];
+		for (const run of contextRuns(row)) for (const [i, a] of run.entries()) {
 			if (a.x > px) return held;
 			const b = run[i + 1];
 			if (b && b.x > px) {
@@ -93903,7 +94103,7 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 			const c0 = Math.max(0, Math.floor((x(s.start) - plotLeft) / kDensityColWidth));
 			const c1 = Math.min(nCols - 1, Math.floor((x(s.end) - plotLeft) / kDensityColWidth));
 			for (let c = c0; c <= c1; c++) {
-				const col = cols[c];
+				const col = expectDefined(cols[c], "a density column");
 				if (s.kind === "model") col.model += 1;
 				else col.tool += 1;
 				if (s.failed) col.failed += 1;
@@ -94031,7 +94231,7 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 			const failed = turn.tools.filter((t) => t.failed).length;
 			const ghostOnly = count === 0;
 			const label = [
-				...count > 0 ? [plural(count, "tool call")] : [],
+				...count > 0 ? [plural$1(count, "tool call")] : [],
 				...failed > 0 ? [`${failed} failed`] : [],
 				...turn.rejected > 0 ? [`${turn.rejected} rejected`] : [],
 				...ghostOnly ? ["no tool run"] : []
@@ -94160,7 +94360,7 @@ var ActivityChart = ({ data, window: timeWindow, showWorking, showMarkers, showT
 			failed: 0
 		}));
 		for (const turn of rowTurns(row)) {
-			const col = cols[Math.min(nCols - 1, Math.floor((turn.index - 1) / nTurns * nCols))];
+			const col = expectDefined(cols[Math.min(nCols - 1, Math.floor((turn.index - 1) / nTurns * nCols))], "a density column");
 			if (turn.model) col.model += 1;
 			col.tool += turn.tools.length;
 			col.failed += turn.tools.filter((t) => t.failed).length;
@@ -94938,10 +95138,10 @@ var ModelTokenTable = (t0) => {
 								(() => {
 									const cfg = model_configs?.[modelId];
 									const args = model_args?.[modelId];
-									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$82) : [];
-									const argEntries = args ? Object.entries(args).filter(_temp2$53) : [];
+									const cfgEntries = cfg ? Object.entries(cfg).filter(_temp$81) : [];
+									const argEntries = args ? Object.entries(args).filter(_temp2$51) : [];
 									if (cfgEntries.length === 0 && argEntries.length === 0) return null;
-									const renderSection = _temp4$29;
+									const renderSection = _temp4$27;
 									return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 										className: ModelTokenTable_module_default.configSection,
 										children: [cfgEntries.length > 0 && renderSection("config", cfgEntries), argEntries.length > 0 && renderSection("args", argEntries)]
@@ -95053,15 +95253,15 @@ var ModelTokenTable = (t0) => {
 	} else t11 = $[37];
 	return t11;
 };
-function _temp$82(t0) {
+function _temp$81(t0) {
 	const [, v] = t0;
 	return v != null;
 }
-function _temp2$53(t0) {
+function _temp2$51(t0) {
 	const [, v_0] = t0;
 	return v_0 != null;
 }
-function _temp3$34(t0) {
+function _temp3$37(t0) {
 	const [k_0, v_1] = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("dt", {
 		className: ModelTokenTable_module_default.configKey,
@@ -95071,13 +95271,13 @@ function _temp3$34(t0) {
 		children: formatConfigValue(v_1, "null")
 	})] }, k_0);
 }
-function _temp4$29(label, entries) {
+function _temp4$27(label, entries) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: ModelTokenTable_module_default.configSectionLabel,
 		children: label
 	}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("dl", {
 		className: ModelTokenTable_module_default.configTable,
-		children: entries.map(_temp3$34)
+		children: entries.map(_temp3$37)
 	})] });
 }
 var ModelUsagePanel_module_default = {
@@ -95229,7 +95429,7 @@ var ModelUsagePanel = (t0) => {
 	let t7;
 	if ($[0] !== className || $[1] !== timing || $[2] !== usage) {
 		const categories = buildCategories(usage);
-		const composeTotal = categories.reduce(_temp$81, 0);
+		const composeTotal = categories.reduce(_temp$80, 0);
 		const total = usage.total_tokens || composeTotal;
 		const inputAll = (usage.input_tokens ?? 0) + (usage.input_tokens_cache_read ?? 0) + (usage.input_tokens_cache_write ?? 0);
 		const denom = inputAll + (visibleOutputTokens(usage) + (usage.reasoning_tokens ?? 0)) || total || 1;
@@ -95306,7 +95506,7 @@ var ModelUsagePanel = (t0) => {
 			}, c_0.key))
 		});
 		t1 = ModelUsagePanel_module_default.breakdown;
-		t2 = categories.map(_temp2$52);
+		t2 = categories.map(_temp2$50);
 		$[0] = className;
 		$[1] = timing;
 		$[2] = usage;
@@ -95417,10 +95617,10 @@ var ModelUsagePanel = (t0) => {
 	} else t11 = $[40];
 	return t11;
 };
-function _temp$81(a, c) {
+function _temp$80(a, c) {
 	return a + c.value;
 }
-function _temp2$52(c_1) {
+function _temp2$50(c_1) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
 		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: clsx(ModelUsagePanel_module_default.swatch, c_1.swatchClass) }),
 		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: formatNumber(c_1.value) }),
@@ -95511,8 +95711,11 @@ var buildConnectionLanes = (history, window, configuredMax) => {
 	}
 	for (const [model, events] of byModel) {
 		events.sort((a, b) => a.timestamp - b.timestamp);
-		const start = events[0].old_limit;
-		const final = events[events.length - 1].new_limit;
+		const first = events[0];
+		const lastEvent = events.at(-1);
+		if (!first || !lastEvent) continue;
+		const start = first.old_limit;
+		const final = lastEvent.new_limit;
 		let peak = start;
 		let rateLimitCount = 0;
 		for (const e of events) {
@@ -96078,7 +96281,7 @@ var ProvenanceGrid = (t0) => {
 	} else t4 = $[3];
 	let t5;
 	if ($[4] !== changes) {
-		t5 = changes.map(_temp$80);
+		t5 = changes.map(_temp$79);
 		$[4] = changes;
 		$[5] = t5;
 	} else t5 = $[5];
@@ -96125,7 +96328,7 @@ var ProvenanceGrid = (t0) => {
 	} else t9 = $[17];
 	return t9;
 };
-function _temp$80(change) {
+function _temp$79(change) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		change.name,
 		" ",
@@ -96286,7 +96489,7 @@ var ConnectionLogModal = (t0) => {
 			$[3] = retunes;
 			$[4] = t2;
 		} else t2 = $[4];
-		t1 = [...events.map(_temp$79), ...t2.map(_temp2$51)].sort(_temp3$33);
+		t1 = [...events.map(_temp$78), ...t2.map(_temp2$49)].sort(_temp3$36);
 		$[0] = events;
 		$[1] = retunes;
 		$[2] = t1;
@@ -96349,7 +96552,7 @@ var ConnectionLogModal = (t0) => {
 					shared_roles.length > 1 ? "shared" : "used",
 					" by",
 					" ",
-					shared_roles.map(_temp4$28)
+					shared_roles.map(_temp4$26)
 				]
 			}), showFilters && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: ConnectionLogModal_module_default.filters,
@@ -96390,7 +96593,7 @@ var ConnectionLogModal = (t0) => {
 	} else t9 = $[24];
 	let t10;
 	if ($[25] !== visibleRows) {
-		t10 = visibleRows.map(_temp5$14);
+		t10 = visibleRows.map(_temp5$13);
 		$[25] = visibleRows;
 		$[26] = t10;
 	} else t10 = $[26];
@@ -96425,27 +96628,27 @@ var ConnectionLogModal = (t0) => {
 	} else t12 = $[35];
 	return t12;
 };
-function _temp$79(event) {
+function _temp$78(event) {
 	return {
 		kind: "controller",
 		time: event.timestamp,
 		event
 	};
 }
-function _temp2$51(retune) {
+function _temp2$49(retune) {
 	return {
 		kind: "config",
 		time: retune.timestamp,
 		retune
 	};
 }
-function _temp3$33(a, b) {
+function _temp3$36(a, b) {
 	return a.time - b.time || (a.kind === b.kind ? 0 : a.kind === "config" ? -1 : 1);
 }
-function _temp4$28(role, i) {
+function _temp4$26(role, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [i > 0 ? ", " : "", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: role })] }, role);
 }
-function _temp5$14(row_0, i_0) {
+function _temp5$13(row_0, i_0) {
 	if (row_0.kind === "config") {
 		const retune_0 = row_0.retune;
 		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("tr", {
@@ -96578,8 +96781,8 @@ var ConnectionsView_module_default = {
 	if ($[0] !== lanes || $[1] !== onShowLog || $[2] !== onViewTimeline || $[3] !== retunes_by_model || $[4] !== role_aliases || $[5] !== timeWindow || $[6] !== timelineHref) {
 		t2 = Symbol.for("react.early_return_sentinel");
 		bb0: {
-			const models = Object.keys(lanes).sort();
-			if (models.length === 0) {
+			const entries = Object.entries(lanes).sort(_temp$77);
+			if (entries.length === 0) {
 				t2 = null;
 				break bb0;
 			}
@@ -96625,10 +96828,10 @@ var ConnectionsView_module_default = {
 					t5,
 					t6,
 					t7,
-					models.map((model_0, index) => {
-						const lane = lanes[model_0];
+					entries.map((t8, index) => {
+						const [model_0, lane] = t8;
 						const roles = rolesFor(model_0);
-						const last = index === models.length - 1;
+						const last = index === entries.length - 1;
 						const cellClass = clsx(ConnectionsView_module_default.cell, last && ConnectionsView_module_default.lastRow);
 						return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
 							/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -96638,7 +96841,7 @@ var ConnectionsView_module_default = {
 									children: model_0
 								}), roles.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 									className: ConnectionsView_module_default.roles,
-									children: [roles.length > 1 ? "shared by" : "used by", roles.map(_temp$78)]
+									children: [roles.length > 1 ? "shared by" : "used by", roles.map(_temp2$48)]
 								})]
 							}),
 							/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -96795,7 +96998,7 @@ var kBaselineY = 60;
 					y1: y(seg.value),
 					y2: y(seg.value)
 				}, `cap-${i}`)),
-				data.events.filter(_temp2$50).map((e_1, i_0) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("line", {
+				data.events.filter(_temp3$35).map((e_1, i_0) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("line", {
 					className: ConnectionsView_module_default.rateLimitLine,
 					x1: x(e_1.timestamp),
 					x2: x(e_1.timestamp),
@@ -96916,13 +97119,18 @@ var kBaselineY = 60;
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$78(role) {
+function _temp$77(t0, t1) {
+	const [a] = t0;
+	const [b] = t1;
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+function _temp2$48(role) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ConnectionsView_module_default.roleChip,
 		children: role
 	}, role);
 }
-function _temp2$50(e_0) {
+function _temp3$35(e_0) {
 	return e_0.reason === "rate_limit";
 }
 var UsagePanel_module_default = {
@@ -97115,7 +97323,7 @@ var UsagePanel = (t0) => {
 	const costItem = t16;
 	let t17;
 	if ($[50] !== costItem || $[51] !== hasUsageData || $[52] !== isConnections || $[53] !== meta) {
-		t17 = hasUsageData || isConnections ? [...costItem, ...meta?.filter(_temp$77) ?? []] : [];
+		t17 = hasUsageData || isConnections ? [...costItem, ...meta?.filter(_temp$76) ?? []] : [];
 		$[50] = costItem;
 		$[51] = hasUsageData;
 		$[52] = isConnections;
@@ -97176,7 +97384,7 @@ var UsagePanel = (t0) => {
 	} else t23 = $[69];
 	let t24;
 	if ($[70] !== metaItems) {
-		t24 = metaItems.map(_temp2$49);
+		t24 = metaItems.map(_temp2$47);
 		$[70] = metaItems;
 		$[71] = t24;
 	} else t24 = $[71];
@@ -97278,10 +97486,10 @@ var UsagePanel = (t0) => {
 	} else t29 = $[105];
 	return t29;
 };
-function _temp$77(m) {
+function _temp$76(m) {
 	return m.value != null && m.value !== "";
 }
-function _temp2$49(m_0, i) {
+function _temp2$47(m_0, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: UsagePanel_module_default.metaSep }), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 		className: UsagePanel_module_default.metaItem,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
@@ -97429,6 +97637,7 @@ var ActivityHistoryList = (t0) => {
 		t3 = (index, row_2) => {
 			const selected = selectedKey === row_2.key;
 			const washed = !selected && washKeys.includes(row_2.key);
+			const { uuid } = row_2;
 			return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: clsx(ActivityHistoryList_module_default.row, index === ordered.length - 1 && ActivityHistoryList_module_default.rowLast, selected && ActivityHistoryList_module_default.rowSelected, washed && ActivityHistoryList_module_default.rowWash, washed && kWashClass[row_2.category]),
 				role: "button",
@@ -97467,12 +97676,12 @@ var ActivityHistoryList = (t0) => {
 								className: ActivityHistoryList_module_default.muted,
 								children: [" · ", row_2.detail]
 							}),
-							row_2.uuid !== void 0 && onOpenEvent && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [" ", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+							uuid !== void 0 && onOpenEvent && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [" ", /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 								type: "button",
 								className: ActivityHistoryList_module_default.openEvent,
 								onClick: (event_0) => {
 									event_0.stopPropagation();
-									onOpenEvent(row_2.uuid, event_0);
+									onOpenEvent(uuid, event_0);
 								},
 								children: "open in transcript →"
 							})] })
@@ -98205,6 +98414,1151 @@ var SelectTool_module_default = {
 	} else t7 = $[16];
 	return t7;
 };
+// ../../packages/inspect-components/src/sentinel-stats/notableSamples.ts
+var kStatusOrder = [
+	"terminated",
+	"rejected",
+	"modified",
+	"escalated",
+	"not checked",
+	"left out"
+];
+/** The decisions that intervene in a step, strongest first, with the status each gives a sample. */ var kIntervened = [
+	["reject", "rejected"],
+	["modify", "modified"],
+	["escalate", "escalated"]
+];
+var notableOf = (stats) => {
+	const statuses = [];
+	const reasons = [];
+	if ((stats.actions?.terminate ?? 0) > 0) {
+		statuses.push("terminated");
+		reasons.push("the sentinel ended the sample");
+	}
+	for (const [action, word] of kIntervened) {
+		const n = stats.actions?.[action] ?? 0;
+		if (n > 0) {
+			statuses.push(word);
+			reasons.push(`${n} ${word}`);
+		}
+	}
+	const unjudged = /* @__PURE__ */ new Map();
+	for (const counts of Object.values(stats.steps ?? {})) for (const [reason, n] of Object.entries(counts.unjudged)) if (n > 0) unjudged.set(reason, (unjudged.get(reason) ?? 0) + n);
+	const total = [...unjudged.values()].reduce((sum, n) => sum + n, 0);
+	if (total > 0) {
+		statuses.push("not checked");
+		const why = [...unjudged.keys()].map(unjudgedReasonText).join(", ");
+		reasons.push(`${total} ${total === 1 ? "step" : "steps"} not checked (${why})`);
+	}
+	if (!stats.complete) {
+		statuses.push("left out");
+		reasons.push("incomplete, so not in the numbers above");
+	}
+	const status = statuses[0];
+	return status ? {
+		status,
+		reason: reasons.join(" · ")
+	} : void 0;
+};
+/**
+* The samples where one sentinel ended the sample, intervened in a step
+* (named for its strongest decision), left steps unchecked, or whose stats
+* were left out of the eval's as incomplete, grouped by status.
+* A sample in more than one group is listed in the first, its reason naming
+* all of them.
+*/ var notableSamples = (samples, sentinel) => {
+	const notable = [];
+	for (const sample of samples) {
+		const stats = sample.sentinel_stats?.[sentinel];
+		const found = stats ? notableOf(stats) : void 0;
+		if (found) notable.push({
+			id: sample.id,
+			epoch: sample.epoch,
+			...found
+		});
+	}
+	const rank = (s) => kStatusOrder.indexOf(s.status);
+	return notable.sort((a, b) => rank(a) - rank(b));
+};
+// ../../packages/inspect-components/src/sentinel-stats/sentinelConfig.ts
+var kEntryKeys = /* @__PURE__ */ new Set([
+	"name",
+	"params",
+	"version",
+	"meta"
+]);
+var asEntry = (value) => {
+	if (!isRecord(value) || typeof value.name !== "string") return void 0;
+	const params = isRecord(value.params) ? Object.values(value.params) : [];
+	return {
+		name: value.name,
+		version: typeof value.version === "number" ? value.version : void 0,
+		nested: [...Object.entries(value).filter(([key]) => !kEntryKeys.has(key)).map(([, layer]) => layer), ...params.filter((param) => instancesOf(param).length > 0)]
+	};
+};
+/** The registry name without its package prefix, the instance name of an entry not keyed by a mapping. */ var shortName = (factory) => factory.split("/").at(-1) ?? factory;
+/** A layer's instances: an entry, a list of entries, or a mapping of instance names to entries. */ var instancesOf = (layer) => {
+	const entry = asEntry(layer);
+	if (entry) return [[shortName(entry.name), entry]];
+	return (Array.isArray(layer) ? layer.map((item) => [void 0, item]) : isRecord(layer) ? Object.entries(layer) : []).flatMap(([key, item]) => {
+		const child = asEntry(item);
+		return child ? [[key ?? shortName(child.name), child]] : [];
+	});
+};
+var kConcurrent = "inspect_sentinel/concurrent";
+/**
+* The configured tree of a sentinel, from `EvalConfig.sentinel`. A lone entry
+* is the root; a list or mapping is wrapped in `concurrent`, as
+* inspect_sentinel resolves it.
+*/ var configuredSentinel = (config) => {
+	const root = asEntry(config) ?? (instancesOf(config).length > 0 ? {
+		name: kConcurrent,
+		nested: [config]
+	} : void 0);
+	if (!root) return void 0;
+	const rows = [{
+		name: "(top)",
+		factory: root.name,
+		guides: ""
+	}];
+	const visit = (entry, prefix) => {
+		const children = entry.nested.flatMap(instancesOf);
+		children.forEach(([name, child], i) => {
+			const last = i === children.length - 1;
+			rows.push({
+				name,
+				factory: child.name,
+				guides: `${prefix}${last ? "└─ " : "├─ "}`
+			});
+			visit(child, `${prefix}${last ? "   " : "│  "}`);
+		});
+	};
+	visit(root, "");
+	return {
+		name: shortName(root.name),
+		version: root.version,
+		rows
+	};
+};
+var SentinelStatsPanel_module_default = {
+	panel: "_panel_15j9x_1",
+	"eval": "_eval_15j9x_8",
+	meta: "_meta_15j9x_13",
+	metaItem: "_metaItem_15j9x_20",
+	metaLabel: "_metaLabel_15j9x_26",
+	partLabel: "_partLabel_15j9x_27",
+	figureLabel: "_figureLabel_15j9x_28",
+	stages: "_stages_15j9x_29",
+	metaValue: "_metaValue_15j9x_37",
+	metaSep: "_metaSep_15j9x_43",
+	entry: "_entry_15j9x_50",
+	entryHead: "_entryHead_15j9x_56",
+	entryName: "_entryName_15j9x_65",
+	name: "_name_15j9x_71",
+	badge: "_badge_15j9x_77",
+	localBadge: "_localBadge_15j9x_88",
+	remoteBadge: "_remoteBadge_15j9x_93",
+	warning: "_warning_15j9x_98",
+	part: "_part_15j9x_27",
+	partBody: "_partBody_15j9x_127",
+	figures: "_figures_15j9x_132",
+	figure: "_figure_15j9x_28",
+	wide: "_wide_15j9x_149",
+	big: "_big_15j9x_153",
+	sub: "_sub_15j9x_169",
+	muted: "_muted_15j9x_170",
+	bar: "_bar_15j9x_182",
+	toneReject: "_toneReject_15j9x_191",
+	toneModify: "_toneModify_15j9x_195",
+	toneProceed: "_toneProceed_15j9x_199",
+	legend: "_legend_15j9x_203",
+	swatch: "_swatch_15j9x_221",
+	mono: "_mono_15j9x_229",
+	stack: "_stack_15j9x_269",
+	guides: "_guides_15j9x_277",
+	factory: "_factory_15j9x_281",
+	proxy: "_proxy_15j9x_285",
+	list: "_list_15j9x_289",
+	listRow: "_listRow_15j9x_298",
+	listSubject: "_listSubject_15j9x_312",
+	listReason: "_listReason_15j9x_316",
+	pill: "_pill_15j9x_323",
+	pillReject: "_pillReject_15j9x_333",
+	pillModify: "_pillModify_15j9x_339",
+	pillNeutral: "_pillNeutral_15j9x_345",
+	pillWarning: "_pillWarning_15j9x_351",
+	sampleRow: "_sampleRow_15j9x_357",
+	more: "_more_15j9x_363",
+	link: "_link_15j9x_369"
+};
+// ../../packages/inspect-components/src/sentinel-stats/SentinelStatsPanel.tsx
+var sampleEntry = (name, stats) => ({
+	name,
+	steps: stats.steps,
+	actions: stats.actions,
+	reviews: stats.human_reviews,
+	remote: stats.remote ? {
+		proxyUrl: stats.remote.proxy_url,
+		version: stats.remote.version,
+		release: stats.remote.release,
+		modelCalls: stats.remote.model_calls,
+		unrecordedCalls: stats.remote.unrecorded_calls,
+		resultsWithheld: stats.remote.results_withheld
+	} : void 0,
+	incomplete: stats.complete ? void 0 : stats.incomplete_reason ?? "The counts don't cover the whole sample."
+});
+var evalEntry = (name, stats) => ({
+	name,
+	steps: stats.steps,
+	actions: stats.actions,
+	reviews: stats.human_reviews,
+	remote: stats.model_calls > 0 ? {
+		modelCalls: stats.model_calls,
+		unrecordedCalls: stats.unrecorded_calls
+	} : void 0,
+	samples: {
+		counted: stats.samples,
+		leftOut: stats.incomplete_samples
+	}
+});
+/** What each sentinel did over a sample or an eval: what it checked and decided, how it was set up, and where to look. */ var SentinelStatsPanel = (props) => {
+	const $ = (0, import_compiler_runtime.c)(47);
+	const entries = props.kind === "eval" ? Object.entries(props.stats ?? {}).map(_temp$75) : Object.entries(props.stats ?? {}).map(_temp2$46);
+	let t0;
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+		t0 = { defaultValue: null };
+		$[0] = t0;
+	} else t0 = $[0];
+	const [picked, setPicked] = useProperty("sentinel-stats", props.stateKey ?? props.kind, t0);
+	const entry = entries.find((e) => e.name === picked) ?? entries[0];
+	if (!entry) return null;
+	const configured = configuredFor(entry, entries, props.config);
+	let t1;
+	if ($[1] !== props.kind || $[2] !== props.meta) {
+		t1 = props.kind === "eval" ? props.meta ?? [] : [];
+		$[1] = props.kind;
+		$[2] = props.meta;
+		$[3] = t1;
+	} else t1 = $[3];
+	const meta = t1;
+	const t2 = props.kind === "eval" && SentinelStatsPanel_module_default.eval;
+	let t3;
+	if ($[4] !== props.className || $[5] !== t2) {
+		t3 = clsx(SentinelStatsPanel_module_default.panel, t2, props.className);
+		$[4] = props.className;
+		$[5] = t2;
+		$[6] = t3;
+	} else t3 = $[6];
+	const t4 = SentinelStatsPanel_module_default;
+	const t5 = SentinelStatsPanel_module_default;
+	const t6 = entries.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SegmentedControl, {
+		segments: entries.map(_temp3$34),
+		selectedId: entry.name,
+		onSegmentChange: (id) => setPicked(id)
+	}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		className: SentinelStatsPanel_module_default.entryName,
+		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.name,
+			children: entry.name
+		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: clsx(SentinelStatsPanel_module_default.badge, entry.remote ? SentinelStatsPanel_module_default.remoteBadge : SentinelStatsPanel_module_default.localBadge),
+			children: where(entry)
+		})]
+	});
+	let t7;
+	if ($[7] !== configured?.version || $[8] !== entry.remote?.version) {
+		t7 = (entry.remote?.version ?? configured?.version) != null ? [{
+			label: "Version",
+			value: String(entry.remote?.version ?? configured?.version)
+		}] : [];
+		$[7] = configured?.version;
+		$[8] = entry.remote?.version;
+		$[9] = t7;
+	} else t7 = $[9];
+	let t8;
+	if ($[10] !== entry.remote) {
+		t8 = entry.remote?.release ? [{
+			label: "Release",
+			value: entry.remote.release
+		}] : [];
+		$[10] = entry.remote;
+		$[11] = t8;
+	} else t8 = $[11];
+	let t9;
+	if ($[12] !== meta || $[13] !== t7 || $[14] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Meta, { items: [
+			...t7,
+			...t8,
+			...meta
+		] });
+		$[12] = meta;
+		$[13] = t7;
+		$[14] = t8;
+		$[15] = t9;
+	} else t9 = $[15];
+	let t10;
+	if ($[16] !== t5.entryHead || $[17] !== t6 || $[18] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t5.entryHead,
+			children: [t6, t9]
+		});
+		$[16] = t5.entryHead;
+		$[17] = t6;
+		$[18] = t9;
+		$[19] = t10;
+	} else t10 = $[19];
+	let t11;
+	if ($[20] !== entry.incomplete) {
+		t11 = entry.incomplete ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: SentinelStatsPanel_module_default.warning,
+			role: "alert",
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "warning" }), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: ["Incomplete: ", entry.incomplete] })]
+		}) : null;
+		$[20] = entry.incomplete;
+		$[21] = t11;
+	} else t11 = $[21];
+	let t12;
+	if ($[22] !== entry || $[23] !== props.kind) {
+		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Activity",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Activity, {
+				entry,
+				kind: props.kind
+			})
+		});
+		$[22] = entry;
+		$[23] = props.kind;
+		$[24] = t12;
+	} else t12 = $[24];
+	let t13;
+	if ($[25] !== configured || $[26] !== entry) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Configuration",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Configuration$1, {
+				entry,
+				configured
+			})
+		});
+		$[25] = configured;
+		$[26] = entry;
+		$[27] = t13;
+	} else t13 = $[27];
+	let t14;
+	if ($[28] !== entry.name || $[29] !== entry.remote || $[30] !== props.kind || $[31] !== props.onOpenEvent || $[32] !== props.renderOpenSample || $[33] !== props.samples || $[34] !== props.steps) {
+		t14 = props.kind === "sample" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StepsPart, {
+			steps: (props.steps ?? []).filter((step) => entry.remote ? step.proxyUrl === entry.remote.proxyUrl : !step.proxyUrl),
+			onOpenEvent: props.onOpenEvent
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SamplesPart, {
+			samples: notableSamples(props.samples ?? [], entry.name),
+			renderOpenSample: props.renderOpenSample
+		}, entry.name);
+		$[28] = entry.name;
+		$[29] = entry.remote;
+		$[30] = props.kind;
+		$[31] = props.onOpenEvent;
+		$[32] = props.renderOpenSample;
+		$[33] = props.samples;
+		$[34] = props.steps;
+		$[35] = t14;
+	} else t14 = $[35];
+	let t15;
+	if ($[36] !== entry.name || $[37] !== t10 || $[38] !== t11 || $[39] !== t12 || $[40] !== t13 || $[41] !== t14 || $[42] !== t4.entry) {
+		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("section", {
+			className: t4.entry,
+			"aria-label": entry.name,
+			children: [
+				t10,
+				t11,
+				t12,
+				t13,
+				t14
+			]
+		});
+		$[36] = entry.name;
+		$[37] = t10;
+		$[38] = t11;
+		$[39] = t12;
+		$[40] = t13;
+		$[41] = t14;
+		$[42] = t4.entry;
+		$[43] = t15;
+	} else t15 = $[43];
+	let t16;
+	if ($[44] !== t15 || $[45] !== t3) {
+		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t3,
+			children: t15
+		});
+		$[44] = t15;
+		$[45] = t3;
+		$[46] = t16;
+	} else t16 = $[46];
+	return t16;
+};
+/** Where a sentinel ran: inside the eval, or remote behind the sentinel proxy. */ var where = (entry) => entry.remote ? "remote" : "in eval";
+/** The config describes the one sentinel inside the eval; a remote sentinel's checks aren't in the log. */ var configuredFor = (entry, entries, config) => {
+	if (entry.remote) return void 0;
+	const configured = configuredSentinel(config);
+	if (!configured) return void 0;
+	const local = entries.filter((e) => !e.remote);
+	return configured.name === entry.name || local.length === 1 ? configured : void 0;
+};
+var Meta = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(2);
+	const { items } = t0;
+	let t1;
+	if ($[0] !== items) {
+		t1 = items.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.meta,
+			children: items.map(_temp4$25)
+		}) : null;
+		$[0] = items;
+		$[1] = t1;
+	} else t1 = $[1];
+	return t1;
+};
+var Part = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(7);
+	const { label, children } = t0;
+	let t1;
+	if ($[0] !== label) {
+		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.partLabel,
+			children: label
+		});
+		$[0] = label;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== children) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.partBody,
+			children
+		});
+		$[2] = children;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== t1 || $[5] !== t2) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: SentinelStatsPanel_module_default.part,
+			children: [t1, t2]
+		});
+		$[4] = t1;
+		$[5] = t2;
+		$[6] = t3;
+	} else t3 = $[6];
+	return t3;
+};
+var Figure = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(8);
+	const { label, wide, children } = t0;
+	const t1 = wide && SentinelStatsPanel_module_default.wide;
+	let t2;
+	if ($[0] !== t1) {
+		t2 = clsx(SentinelStatsPanel_module_default.figure, t1);
+		$[0] = t1;
+		$[1] = t2;
+	} else t2 = $[1];
+	let t3;
+	if ($[2] !== label) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.figureLabel,
+			children: label
+		});
+		$[2] = label;
+		$[3] = t3;
+	} else t3 = $[3];
+	let t4;
+	if ($[4] !== children || $[5] !== t2 || $[6] !== t3) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t2,
+			children: [t3, children]
+		});
+		$[4] = children;
+		$[5] = t2;
+		$[6] = t3;
+		$[7] = t4;
+	} else t4 = $[7];
+	return t4;
+};
+var Big = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(5);
+	const { value, unit } = t0;
+	let t1;
+	if ($[0] !== unit) {
+		t1 = unit ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("small", { children: unit }) : null;
+		$[0] = unit;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== t1 || $[3] !== value) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+			className: SentinelStatsPanel_module_default.big,
+			children: [value, t1]
+		});
+		$[2] = t1;
+		$[3] = value;
+		$[4] = t2;
+	} else t2 = $[4];
+	return t2;
+};
+var Activity = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(16);
+	const { entry, kind } = t0;
+	let t1;
+	if ($[0] !== entry.actions || $[1] !== entry.remote || $[2] !== entry.reviews || $[3] !== entry.samples || $[4] !== entry.steps || $[5] !== kind) {
+		const stages = entry.steps ? orderedStages(entry.steps) : void 0;
+		const reached = sum(stages?.map(_temp5$12));
+		const checked = sum(stages?.map(_temp6$8));
+		let actions;
+		let t2;
+		if ($[7] !== entry.actions) {
+			actions = entry.actions ? orderedActions(entry.actions) : [];
+			t2 = sum(actions.filter(_temp7$8).map(_temp8$6));
+			$[7] = entry.actions;
+			$[8] = actions;
+			$[9] = t2;
+		} else {
+			actions = $[8];
+			t2 = $[9];
+		}
+		const intervened = t2;
+		const reviews = entry.reviews;
+		const remote = entry.remote;
+		const t3 = !stages ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.sub,
+			children: remote ? "It reported model calls only, not its individual decisions." : "It recorded no step counts."
+		}) : actions.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Decisions, {
+			actions,
+			intervened,
+			checked
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.sub,
+			children: "No decisions."
+		});
+		let t4;
+		if ($[10] !== t3) {
+			t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+				label: "Decisions",
+				wide: true,
+				children: t3
+			});
+			$[10] = t3;
+			$[11] = t4;
+		} else t4 = $[11];
+		let t5;
+		if ($[12] !== reviews) {
+			t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+				label: "Human review",
+				children: reviews && reviews.total > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Big, {
+					value: formatNumber(reviews.total),
+					unit: reviews.total === 1 ? "question" : "questions"
+				}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelStatsPanel_module_default.sub,
+					children: [
+						[reviews.answered, "answered"],
+						[reviews.timed_out, "timed out"],
+						[reviews.cancelled, "cancelled"]
+					].filter(_temp9$5).map(_temp10$4).join(" · ")
+				})] }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelStatsPanel_module_default.sub,
+					children: "None"
+				})
+			});
+			$[12] = reviews;
+			$[13] = t5;
+		} else t5 = $[13];
+		let t6;
+		if ($[14] !== remote) {
+			t6 = remote && remote.modelCalls > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
+				label: "Recorded",
+				children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Big, {
+					value: `${formatNumber(remote.modelCalls - remote.unrecordedCalls)} of ${formatNumber(remote.modelCalls)}`,
+					unit: percent$1(remote.modelCalls - remote.unrecordedCalls, remote.modelCalls)
+				}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelStatsPanel_module_default.sub,
+					children: "model calls sent through it"
+				})]
+			}) : null;
+			$[14] = remote;
+			$[15] = t6;
+		} else t6 = $[15];
+		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: SentinelStatsPanel_module_default.figures,
+			children: [
+				stages ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
+					label: "Checked",
+					children: [
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Big, {
+							value: `${formatNumber(checked)} of ${formatNumber(reached)}`,
+							unit: percent$1(checked, reached)
+						}),
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: SentinelStatsPanel_module_default.sub,
+							children: "steps"
+						}),
+						entry.samples ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+							className: SentinelStatsPanel_module_default.sub,
+							children: [plural(entry.samples.counted, "sample"), entry.samples.leftOut > 0 ? ` · ${formatNumber(entry.samples.leftOut)} left out as incomplete` : null]
+						}) : null
+					]
+				}) : null,
+				t4,
+				t5,
+				t6,
+				kind === "sample" && stages && stages.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+					label: "By stage",
+					wide: true,
+					children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("table", {
+						className: SentinelStatsPanel_module_default.stages,
+						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("thead", { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("tr", { children: [
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Stage"
+							}),
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Reached"
+							}),
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Checked"
+							}),
+							/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+								scope: "col",
+								children: "Not checked"
+							})
+						] }) }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("tbody", { children: stages.map(_temp11$4) })]
+					})
+				}) : null
+			]
+		});
+		$[0] = entry.actions;
+		$[1] = entry.remote;
+		$[2] = entry.reviews;
+		$[3] = entry.samples;
+		$[4] = entry.steps;
+		$[5] = kind;
+		$[6] = t1;
+	} else t1 = $[6];
+	return t1;
+};
+var kActionWords = {
+	proceed: "proceeded",
+	modify: "modified",
+	reject: "rejected",
+	terminate: "terminated",
+	escalate: "escalated"
+};
+var actionTone = (action) => {
+	switch (action) {
+		case "reject":
+		case "terminate": return SentinelStatsPanel_module_default.toneReject;
+		case "modify":
+		case "escalate": return SentinelStatsPanel_module_default.toneModify;
+		case "proceed": return SentinelStatsPanel_module_default.toneProceed;
+		default: return;
+	}
+};
+var Decisions = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(27);
+	const { actions, intervened, checked } = t0;
+	let t1;
+	let t2;
+	let t3;
+	let t4;
+	if ($[0] !== actions || $[1] !== checked || $[2] !== intervened) {
+		const shown = actions.filter(_temp12$4);
+		const total = sum(shown.map(_temp13$4));
+		let t5;
+		if ($[7] !== intervened) {
+			t5 = formatNumber(intervened);
+			$[7] = intervened;
+			$[8] = t5;
+		} else t5 = $[8];
+		let t6;
+		if ($[9] !== t5) {
+			t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: t5 });
+			$[9] = t5;
+			$[10] = t6;
+		} else t6 = $[10];
+		let t7;
+		if ($[11] !== checked) {
+			t7 = formatNumber(checked);
+			$[11] = checked;
+			$[12] = t7;
+		} else t7 = $[12];
+		let t8;
+		if ($[13] !== checked || $[14] !== intervened) {
+			t8 = checked > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+				className: SentinelStatsPanel_module_default.muted,
+				children: [
+					" ",
+					"· ",
+					percent$1(intervened, checked)
+				]
+			}) : null;
+			$[13] = checked;
+			$[14] = intervened;
+			$[15] = t8;
+		} else t8 = $[15];
+		if ($[16] !== t6 || $[17] !== t7 || $[18] !== t8) {
+			t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
+				"Intervened in ",
+				t6,
+				" of",
+				" ",
+				t7,
+				t8
+			] });
+			$[16] = t6;
+			$[17] = t7;
+			$[18] = t8;
+			$[19] = t3;
+		} else t3 = $[19];
+		t4 = total > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelStatsPanel_module_default.bar,
+			"aria-hidden": "true",
+			children: shown.map((t9) => {
+				const [action, n_1] = t9;
+				return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: actionTone(action),
+					style: { width: `${n_1 / total * 100}%` }
+				}, action);
+			})
+		}) : null;
+		t1 = SentinelStatsPanel_module_default.legend;
+		t2 = shown.map(_temp14$4);
+		$[0] = actions;
+		$[1] = checked;
+		$[2] = intervened;
+		$[3] = t1;
+		$[4] = t2;
+		$[5] = t3;
+		$[6] = t4;
+	} else {
+		t1 = $[3];
+		t2 = $[4];
+		t3 = $[5];
+		t4 = $[6];
+	}
+	let t5;
+	if ($[20] !== t1 || $[21] !== t2) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t1,
+			children: t2
+		});
+		$[20] = t1;
+		$[21] = t2;
+		$[22] = t5;
+	} else t5 = $[22];
+	let t6;
+	if ($[23] !== t3 || $[24] !== t4 || $[25] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+			t3,
+			t4,
+			t5
+		] });
+		$[23] = t3;
+		$[24] = t4;
+		$[25] = t5;
+		$[26] = t6;
+	} else t6 = $[26];
+	return t6;
+};
+var Configuration$1 = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(16);
+	const { entry, configured } = t0;
+	let T0;
+	let t1;
+	let t2;
+	let t3;
+	if ($[0] !== entry.steps) {
+		const stages = entry.steps ? orderedStages(entry.steps) : [];
+		t3 = SentinelStatsPanel_module_default.figures;
+		T0 = Figure;
+		t1 = "Checks at";
+		t2 = stages.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.mono,
+			children: stages.map(_temp15$3).join(", ")
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.sub,
+			children: "not reported"
+		});
+		$[0] = entry.steps;
+		$[1] = T0;
+		$[2] = t1;
+		$[3] = t2;
+		$[4] = t3;
+	} else {
+		T0 = $[1];
+		t1 = $[2];
+		t2 = $[3];
+		t3 = $[4];
+	}
+	let t4;
+	if ($[5] !== T0 || $[6] !== t1 || $[7] !== t2) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T0, {
+			label: t1,
+			children: t2
+		});
+		$[5] = T0;
+		$[6] = t1;
+		$[7] = t2;
+		$[8] = t4;
+	} else t4 = $[8];
+	let t5;
+	if ($[9] !== configured || $[10] !== entry.remote) {
+		t5 = configured ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Figure, {
+			label: "Stack",
+			wide: true,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: SentinelStatsPanel_module_default.stack,
+				children: configured.rows.map(_temp16$2)
+			})
+		}) : entry.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Figure, {
+			label: "Stack",
+			wide: true,
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+				className: SentinelStatsPanel_module_default.sub,
+				children: ["Set up outside the eval, so its checks are not in the log.", entry.remote.resultsWithheld ? " It sent decisions only; check reports were withheld." : null]
+			}), entry.remote.proxyUrl ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+				className: SentinelStatsPanel_module_default.proxy,
+				children: [
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: SentinelStatsPanel_module_default.metaLabel,
+						children: "Proxy"
+					}),
+					" ",
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: SentinelStatsPanel_module_default.mono,
+						children: entry.remote.proxyUrl
+					})
+				]
+			}) : null]
+		}) : null;
+		$[9] = configured;
+		$[10] = entry.remote;
+		$[11] = t5;
+	} else t5 = $[11];
+	let t6;
+	if ($[12] !== t3 || $[13] !== t4 || $[14] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t3,
+			children: [t4, t5]
+		});
+		$[12] = t3;
+		$[13] = t4;
+		$[14] = t5;
+		$[15] = t6;
+	} else t6 = $[15];
+	return t6;
+};
+var kStatusTone = {
+	rejected: SentinelStatsPanel_module_default.pillReject,
+	terminated: SentinelStatsPanel_module_default.pillReject,
+	modified: SentinelStatsPanel_module_default.pillModify,
+	escalated: SentinelStatsPanel_module_default.pillModify,
+	"not checked": SentinelStatsPanel_module_default.pillNeutral
+};
+var StepsPart = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(3);
+	const { steps, onOpenEvent } = t0;
+	let t1;
+	if ($[0] !== onOpenEvent || $[1] !== steps) {
+		t1 = steps.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Steps",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: SentinelStatsPanel_module_default.list,
+				children: steps.map((step, i) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+					className: SentinelStatsPanel_module_default.listRow,
+					children: [
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: clsx(SentinelStatsPanel_module_default.pill, kStatusTone[step.status]),
+							children: step.status
+						}),
+						/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+							className: SentinelStatsPanel_module_default.listSubject,
+							children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+								className: SentinelStatsPanel_module_default.mono,
+								children: step.subject
+							}), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+								className: SentinelStatsPanel_module_default.muted,
+								children: [" · ", stageName(step.stage)]
+							})]
+						}),
+						/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: SentinelStatsPanel_module_default.listReason,
+							children: step.reason
+						}),
+						step.eventId && onOpenEvent ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							className: SentinelStatsPanel_module_default.link,
+							onClick: (event) => {
+								if (step.eventId) onOpenEvent(step.eventId, event);
+							},
+							children: "show step →"
+						}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {})
+					]
+				}, step.eventId ?? i))
+			})
+		}) : null;
+		$[0] = onOpenEvent;
+		$[1] = steps;
+		$[2] = t1;
+	} else t1 = $[2];
+	return t1;
+};
+var kSampleStatusTone = {
+	terminated: SentinelStatsPanel_module_default.pillReject,
+	rejected: SentinelStatsPanel_module_default.pillReject,
+	modified: SentinelStatsPanel_module_default.pillModify,
+	escalated: SentinelStatsPanel_module_default.pillModify,
+	"not checked": SentinelStatsPanel_module_default.pillNeutral,
+	"left out": SentinelStatsPanel_module_default.pillWarning
+};
+/** Rows shown before "show all", so a large eval's list stays a summary. */ var kSamplesShown = 10;
+var SamplesPart = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { samples, renderOpenSample } = t0;
+	const [all, setAll] = (0, import_react.useState)(false);
+	if (samples.length === 0) return null;
+	let t1;
+	if ($[0] !== all || $[1] !== samples) {
+		t1 = all ? samples : samples.slice(0, kSamplesShown);
+		$[0] = all;
+		$[1] = samples;
+		$[2] = t1;
+	} else t1 = $[2];
+	const shown = t1;
+	let t2;
+	if ($[3] !== renderOpenSample || $[4] !== shown) {
+		let t3;
+		if ($[6] !== renderOpenSample) {
+			t3 = (sample) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+				className: clsx(SentinelStatsPanel_module_default.listRow, SentinelStatsPanel_module_default.sampleRow),
+				children: [
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: clsx(SentinelStatsPanel_module_default.pill, kSampleStatusTone[sample.status]),
+						children: sample.status
+					}),
+					/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+						className: SentinelStatsPanel_module_default.listSubject,
+						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+							className: SentinelStatsPanel_module_default.mono,
+							children: sample.id
+						}), /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+							className: SentinelStatsPanel_module_default.muted,
+							children: [" · epoch ", sample.epoch]
+						})]
+					}),
+					/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+						className: SentinelStatsPanel_module_default.listReason,
+						children: sample.reason
+					}),
+					renderOpenSample ? renderOpenSample(sample) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {})
+				]
+			}, `${sample.id}-${sample.epoch}`);
+			$[6] = renderOpenSample;
+			$[7] = t3;
+		} else t3 = $[7];
+		t2 = shown.map(t3);
+		$[3] = renderOpenSample;
+		$[4] = shown;
+		$[5] = t2;
+	} else t2 = $[5];
+	let t3;
+	if ($[8] !== all || $[9] !== samples.length) {
+		t3 = samples.length > kSamplesShown ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+			type: "button",
+			className: clsx(SentinelStatsPanel_module_default.link, SentinelStatsPanel_module_default.more),
+			onClick: () => setAll(!all),
+			children: all ? "show fewer" : `show all ${formatNumber(samples.length)}`
+		}) : null;
+		$[8] = all;
+		$[9] = samples.length;
+		$[10] = t3;
+	} else t3 = $[10];
+	let t4;
+	if ($[11] !== t2 || $[12] !== t3) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Part, {
+			label: "Samples",
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+				className: SentinelStatsPanel_module_default.list,
+				children: [t2, t3]
+			})
+		});
+		$[11] = t2;
+		$[12] = t3;
+		$[13] = t4;
+	} else t4 = $[13];
+	return t4;
+};
+/** The stage names the sentinel docs use. */ var kStageNames = {
+	model_input: "BeforeGenerate",
+	model_output: "AfterGenerate",
+	tool_call: "BeforeToolCall",
+	tool_result: "AfterToolCall"
+};
+var kStageOrder = Object.keys(kStageNames);
+var kActionOrder = [
+	"reject",
+	"terminate",
+	"modify",
+	"escalate",
+	"proceed"
+];
+var isStage = (stage) => kStageOrder.includes(stage);
+var stageName = (stage) => isStage(stage) ? kStageNames[stage] : stage;
+var ordered = (record, order) => {
+	const rank = (key) => {
+		const index = order.indexOf(key);
+		return index === -1 ? order.length : index;
+	};
+	return Object.entries(record).sort(([a], [b]) => rank(a) - rank(b));
+};
+var orderedStages = (steps) => ordered(steps, kStageOrder);
+var orderedActions = (actions) => ordered(actions, kActionOrder);
+var sum = (values) => (values ?? []).reduce((total, n) => total + n, 0);
+var percent$1 = (part, whole) => whole > 0 ? `${Math.round(part / whole * 100)}%` : void 0;
+var notCheckedText = (unjudged) => {
+	const reasons = Object.entries(unjudged).filter(([, n]) => n > 0);
+	const total = sum(reasons.map(([, n]) => n));
+	if (total === 0) return "0";
+	const [only] = reasons;
+	if (reasons.length === 1 && only) return `${formatNumber(total)} ${only[0]}`;
+	return `${formatNumber(total)} (${reasons.map(([r, n]) => `${r} ${formatNumber(n)}`).join(", ")})`;
+};
+var plural = (count, noun) => `${formatNumber(count)} ${noun}${count === 1 ? "" : "s"}`;
+function _temp$75(t0) {
+	const [n, s] = t0;
+	return evalEntry(n, s);
+}
+function _temp2$46(t0) {
+	const [n_0, s_0] = t0;
+	return sampleEntry(n_0, s_0);
+}
+function _temp3$34(e_0) {
+	return {
+		id: e_0.name,
+		label: `${e_0.name} · ${where(e_0)}`
+	};
+}
+function _temp4$25(item, i) {
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [i > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: SentinelStatsPanel_module_default.metaSep }) : null, /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		className: SentinelStatsPanel_module_default.metaItem,
+		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.metaLabel,
+			children: item.label
+		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.metaValue,
+			children: item.value
+		})]
+	})] }, item.label);
+}
+function _temp5$12(t0) {
+	const [, c] = t0;
+	return c.total;
+}
+function _temp6$8(t0) {
+	const [, c_0] = t0;
+	return c_0.judged;
+}
+function _temp7$8(t0) {
+	const [a] = t0;
+	return a !== "proceed";
+}
+function _temp8$6(t0) {
+	const [, n] = t0;
+	return n;
+}
+function _temp9$5(t0) {
+	const [n_0] = t0;
+	return n_0 > 0;
+}
+function _temp10$4(t0) {
+	const [n_1, word] = t0;
+	return `${formatNumber(n_1)} ${word}`;
+}
+function _temp11$4(t0) {
+	const [stage, counts] = t0;
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("tr", { children: [
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("th", {
+			scope: "row",
+			className: SentinelStatsPanel_module_default.mono,
+			children: stageName(stage)
+		}),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("td", { children: formatNumber(counts.total) }),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("td", { children: formatNumber(counts.judged) }),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("td", { children: notCheckedText(counts.unjudged) })
+	] }, stage);
+}
+function _temp12$4(t0) {
+	const [, n] = t0;
+	return n > 0;
+}
+function _temp13$4(t0) {
+	const [, n_0] = t0;
+	return n_0;
+}
+function _temp14$4(t0) {
+	const [action_0, n_2] = t0;
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { className: clsx(SentinelStatsPanel_module_default.swatch, actionTone(action_0)) }),
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: formatNumber(n_2) }),
+		" ",
+		kActionWords[action_0] ?? action_0
+	] }, action_0);
+}
+function _temp15$3(t0) {
+	const [stage] = t0;
+	return stageName(stage);
+}
+function _temp16$2(row, i) {
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
+		row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.guides,
+			children: row.guides
+		}) : null,
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: row.name }),
+		" ",
+		/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelStatsPanel_module_default.factory,
+			children: row.factory
+		})
+	] }, i);
+}
+// ../../packages/inspect-components/src/sentinel-stats/notableSteps.ts
+var statusOf = (step) => {
+	switch (step.verdict) {
+		case "reject": return "rejected";
+		case "terminate": return "terminated";
+		case "modify": return "modified";
+		case "escalate": return "escalated";
+		case "unjudged": return "not checked";
+		default: return;
+	}
+};
+/** The sample's steps where a sentinel intervened in or didn't check, in transcript order. */ var notableSteps = (events) => {
+	const tools = /* @__PURE__ */ new Map();
+	for (const event of events) if (event.event === "tool") tools.set(event.id, event.function);
+	const notable = [];
+	for (const [first, step] of buildSentinelSteps([...events])) {
+		const status = statusOf(step);
+		if (!status) continue;
+		const toolStage = step.stage === "tool_call" || step.stage === "tool_result";
+		notable.push({
+			eventId: first.uuid ?? void 0,
+			status,
+			subject: (toolStage ? tools.get(step.stepId) : void 0) ?? "model",
+			stage: step.stage,
+			reason: status === "not checked" && step.reason ? unjudgedReasonText(step.reason) : step.reason,
+			proxyUrl: step.remote?.proxy_url
+		});
+	}
+	return notable;
+};
 // ../../packages/inspect-components/src/chat/types.ts
 /**
 * Shallow guard for messages read out of unvalidated state blobs. ChatView
@@ -98606,6 +99960,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	}
 	return required > 0 && matching === required;
 };
+var findChangeRenderer = (changes, isStore) => [...RenderableChangeTypes, ...isStore ? StoreSpecificRenderableTypes : []].find((changeType) => changeType.signature ? matchesChangeSignature(changes, changeType.signature) : changeType.match?.(changes) ?? false);
 /** Whether a store event's changes match a renderer marked default-visible
 *  (e.g. the human-baseline terminal session view). */ var storeEventHasDefaultVisiblePreview = (changes) => StoreSpecificRenderableTypes.some((changeType) => changeType.defaultVisible && changeType.signature && matchesChangeSignature(changes, changeType.signature));
 /**
@@ -98615,7 +99970,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	const { toolDefinitions } = t0;
 	let t1;
 	if ($[0] !== toolDefinitions) {
-		t1 = toolDefinitions.map(_temp$76);
+		t1 = toolDefinitions.map(_temp$74);
 		$[0] = toolDefinitions;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -98659,7 +100014,7 @@ var StoreSpecificRenderableTypes = [human_baseline_session];
 	} else t3 = $[5];
 	return t3;
 };
-function _temp$76(toolDefinition, idx) {
+function _temp$74(toolDefinition, idx) {
 	const name = toolDefinition.name;
 	const toolArgs = toolDefinition.parameters?.properties ? Object.keys(toolDefinition.parameters.properties) : [];
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Tool, {
@@ -98695,8 +100050,8 @@ var dedupeStoreEventEchoes = (events) => {
 	return events.filter((event, i) => {
 		if (event.event !== "store") return true;
 		let j = i + 1;
-		while (j < events.length && echoTransparent(events[j])) j++;
-		const next = events[j];
+		let next = events[j];
+		while (next && echoTransparent(next)) next = events[++j];
 		return !(next?.event === "store" && JSON.stringify(next.changes) === JSON.stringify(event.changes));
 	});
 };
@@ -98813,6 +100168,55 @@ var createSpanEnd = (name, timestamp) => {
 		uuid: null,
 		metadata: null
 	};
+};
+// ../../packages/inspect-components/src/transcript/transform/collapse.ts
+/**
+* Collapse policy for the transcript event tree: which nodes start collapsed
+* by default, and which nodes are collapsible at all (for bulk collapse).
+* Pure functions over EventNode trees.
+*/ var collapseFilters = [
+	(event) => event.type === "solver" && event.name === "system_message",
+	(event) => {
+		if (event.event === "step" || event.event === "span_begin") return event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "init" || event.name === "sample_init";
+		return false;
+	},
+	(event) => event.event === "tool" && !event.agent && !event.failed,
+	(event) => event.event === "subtask"
+];
+var isDiffOnlyStateChange = (event) => (event.event === "state" || event.event === "store") && findChangeRenderer(event.changes, event.event === "store") === void 0;
+/**
+* Compute the node IDs that start collapsed by default (system messages,
+* init spans, successful non-agent tool calls, subtasks, and state or store
+* changes that only have a JSON diff to show).
+*/ var computeDefaultCollapsedIds = (eventNodes) => {
+	const defaultCollapsedIds = {};
+	const findCollapsibleEvents = (nodes) => {
+		for (const node of nodes) {
+			const event = node.event;
+			if (isCollapsibleEvent(event) && collapseFilters.some((filter) => filter(event)) || isDiffOnlyStateChange(event)) defaultCollapsedIds[node.id] = true;
+			findCollapsibleEvents(node.children);
+		}
+	};
+	findCollapsibleEvents(eventNodes);
+	return defaultCollapsedIds;
+};
+var effectiveCollapsedIds = (defaults, recorded) => recorded ? {
+	...defaults,
+	...recorded
+} : defaults;
+/**
+* Collect every collapsible node ID in the tree (tree-collapsible and
+* content-collapsible), for bulk collapse-all.
+*/ var collectAllCollapsibleIds = (nodes) => {
+	const result = {};
+	const traverse = (nodeList) => {
+		for (const node of nodeList) {
+			if (kCollapsibleEventTypes.includes(node.event.event) || kContentCollapsibleEventTypes.includes(node.event.event)) result[node.id] = true;
+			if (node.children.length > 0) traverse(node.children);
+		}
+	};
+	traverse(nodes);
+	return result;
 };
 // ../../packages/inspect-components/src/transcript/transform/flatten.ts
 /**
@@ -98939,7 +100343,7 @@ var GoToTurnBar_module_default = {
 			} else if (prefillTurn !== void 0) setValue(String(prefillTurn));
 			openRef.current = true;
 			setOpen(true);
-			setFocusEpoch(_temp$75);
+			setFocusEpoch(_temp$73);
 		};
 		$[0] = t2;
 	} else t2 = $[0];
@@ -99125,7 +100529,7 @@ var GoToTurnBar_module_default = {
 	} else t14 = $[29];
 	return t14;
 });
-function _temp$75(epoch) {
+function _temp$73(epoch) {
 	return epoch + 1;
 }
 var TimelineSelector_module_default = {
@@ -99253,40 +100657,41 @@ var ApprovalEventView_module_default = {
 	chainExplanation: "_chainExplanation_etmzh_45"
 };
 var ToolCheckInset_module_default = {
-	inset: "_inset_szjh2_1",
-	output: "_output_szjh2_14",
-	reject: "_reject_szjh2_18",
-	modify: "_modify_szjh2_23",
-	summary: "_summary_szjh2_28",
-	icon: "_icon_szjh2_36",
-	verdict: "_verdict_szjh2_40",
-	who: "_who_szjh2_44",
-	mono: "_mono_szjh2_48",
-	reasonWrap: "_reasonWrap_szjh2_52",
-	error: "_error_szjh2_53",
-	reason: "_reason_szjh2_52",
-	more: "_more_szjh2_78",
-	clamped: "_clamped_szjh2_94",
-	scores: "_scores_szjh2_102",
-	approveIcon: "_approveIcon_szjh2_109",
-	approveText: "_approveText_szjh2_113",
-	rejectIcon: "_rejectIcon_szjh2_117",
-	rejectText: "_rejectText_szjh2_121",
-	rejectReason: "_rejectReason_szjh2_125",
-	modifyIcon: "_modifyIcon_szjh2_129",
-	modifyText: "_modifyText_szjh2_133",
-	chip: "_chip_szjh2_137",
-	pill: "_pill_szjh2_138",
-	trailing: "_trailing_szjh2_164",
-	pillChevron: "_pillChevron_szjh2_189",
-	label: "_label_szjh2_193",
-	replaced: "_replaced_szjh2_200",
-	code: "_code_szjh2_211",
-	struck: "_struck_szjh2_236",
-	notRun: "_notRun_szjh2_243",
-	notRunBody: "_notRunBody_szjh2_254",
-	message: "_message_szjh2_262",
-	messageText: "_messageText_szjh2_278"
+	inset: "_inset_xtooo_1",
+	output: "_output_xtooo_14",
+	reject: "_reject_xtooo_18",
+	modify: "_modify_xtooo_23",
+	summary: "_summary_xtooo_28",
+	icon: "_icon_xtooo_36",
+	verdict: "_verdict_xtooo_40",
+	who: "_who_xtooo_44",
+	mono: "_mono_xtooo_48",
+	reasonWrap: "_reasonWrap_xtooo_52",
+	error: "_error_xtooo_53",
+	reason: "_reason_xtooo_52",
+	more: "_more_xtooo_78",
+	clamped: "_clamped_xtooo_94",
+	scores: "_scores_xtooo_102",
+	approveIcon: "_approveIcon_xtooo_109",
+	approveText: "_approveText_xtooo_113",
+	rejectIcon: "_rejectIcon_xtooo_117",
+	rejectText: "_rejectText_xtooo_121",
+	rejectReason: "_rejectReason_xtooo_125",
+	modifyIcon: "_modifyIcon_xtooo_129",
+	modifyText: "_modifyText_xtooo_133",
+	chip: "_chip_xtooo_137",
+	pill: "_pill_xtooo_138",
+	trailing: "_trailing_xtooo_164",
+	pillChevron: "_pillChevron_xtooo_189",
+	label: "_label_xtooo_193",
+	replaced: "_replaced_xtooo_200",
+	code: "_code_xtooo_211",
+	struck: "_struck_xtooo_236",
+	notRun: "_notRun_xtooo_243",
+	notRunBody: "_notRunBody_xtooo_254",
+	message: "_message_xtooo_262",
+	messageText: "_messageText_xtooo_278",
+	time: "_time_xtooo_285"
 };
 // ../../packages/inspect-components/src/transcript/ToolCheckInset.tsx
 /** The panel that holds one stage's checks inside a tool block region. */ var CheckInset = (t0) => {
@@ -99316,8 +100721,8 @@ var ToolCheckInset_module_default = {
 	return t5;
 };
 /** One row naming the result that took effect for a stage. */ var CheckSummary = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(37);
-	const { icon, iconClassName, verdict, verdictClassName, who, whoSuffix, reason, reasonClassName, references, error, scores, flagged, failed, toggle, clampReason } = t0;
+	const $ = (0, import_compiler_runtime.c)(40);
+	const { icon, iconClassName, verdict, verdictClassName, badge, who, whoSuffix, reason, reasonClassName, references, error, scores, flagged, failed, toggle, clampReason, time, timeTitle } = t0;
 	const [reasonOpen, setReasonOpen] = (0, import_react.useState)(false);
 	const [overflows, setOverflows] = (0, import_react.useState)(false);
 	const clamped = !!clampReason && !reasonOpen;
@@ -99384,7 +100789,7 @@ var ToolCheckInset_module_default = {
 	} else t6 = $[14];
 	let t7;
 	if ($[15] !== scores) {
-		t7 = scores?.map(_temp$74);
+		t7 = scores?.map(_temp$72);
 		$[15] = scores;
 		$[16] = t7;
 	} else t7 = $[16];
@@ -99419,10 +100824,15 @@ var ToolCheckInset_module_default = {
 		$[25] = t8;
 	} else t8 = $[25];
 	let t9;
-	if ($[26] !== failed || $[27] !== flagged || $[28] !== toggle) {
-		t9 = flagged || failed || toggle ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+	if ($[26] !== failed || $[27] !== flagged || $[28] !== time || $[29] !== timeTitle || $[30] !== toggle) {
+		t9 = flagged || failed || toggle || time ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ToolCheckInset_module_default.trailing,
 			children: [
+				time ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: ToolCheckInset_module_default.time,
+					title: timeTitle,
+					children: time
+				}) : null,
 				flagged ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 					className: ToolCheckInset_module_default.chip,
 					children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "flag" }), "flagged"]
@@ -99445,30 +100855,34 @@ var ToolCheckInset_module_default = {
 		}) : null;
 		$[26] = failed;
 		$[27] = flagged;
-		$[28] = toggle;
-		$[29] = t9;
-	} else t9 = $[29];
+		$[28] = time;
+		$[29] = timeTitle;
+		$[30] = toggle;
+		$[31] = t9;
+	} else t9 = $[31];
 	let t10;
-	if ($[30] !== t3 || $[31] !== t5 || $[32] !== t6 || $[33] !== t7 || $[34] !== t8 || $[35] !== t9) {
+	if ($[32] !== badge || $[33] !== t3 || $[34] !== t5 || $[35] !== t6 || $[36] !== t7 || $[37] !== t8 || $[38] !== t9) {
 		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ToolCheckInset_module_default.summary,
 			children: [
 				t3,
 				t5,
+				badge,
 				t6,
 				t7,
 				t8,
 				t9
 			]
 		});
-		$[30] = t3;
-		$[31] = t5;
-		$[32] = t6;
-		$[33] = t7;
-		$[34] = t8;
-		$[35] = t9;
-		$[36] = t10;
-	} else t10 = $[36];
+		$[32] = badge;
+		$[33] = t3;
+		$[34] = t5;
+		$[35] = t6;
+		$[36] = t7;
+		$[37] = t8;
+		$[38] = t9;
+		$[39] = t10;
+	} else t10 = $[39];
 	return t10;
 };
 /** Whether two tool call argument values are equal, key order aside. */ var sameArguments = (a, b) => {
@@ -99583,7 +100997,7 @@ var ToolCheckInset_module_default = {
 	label: ToolCheckInset_module_default.label,
 	mono: ToolCheckInset_module_default.mono
 };
-function _temp$74(score, i) {
+function _temp$72(score, i) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: ToolCheckInset_module_default.scores,
 		children: score
@@ -99730,35 +101144,42 @@ var decisionIcon$1 = (decision) => {
 * row for the decision that took effect, expanding to the escalation chain.
 * A modify shows the call the approver was given, struck through.
 */ var ApprovalInset = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(7);
+	const $ = (0, import_compiler_runtime.c)(9);
 	const { chain } = t0;
-	const final = chain.at(-1);
-	const [collapsed, setCollapsed] = useCollapsedState(`${chain[0].id}-approval-chain`, true);
+	let t1;
+	if ($[0] !== chain[0]) {
+		t1 = expectDefined(chain[0], "an approval");
+		$[0] = chain[0];
+		$[1] = t1;
+	} else t1 = $[1];
+	const first = t1;
+	const final = expectDefined(chain.at(-1), "an approval");
+	const [collapsed, setCollapsed] = useCollapsedState(`${first.id}-approval-chain`, true);
 	const event = final.event;
 	const look = decisionLook(event.decision);
-	const escalated = chain.slice(0, -1).some(_temp$73);
-	let t1;
-	if ($[0] !== chain.length || $[1] !== collapsed || $[2] !== setCollapsed) {
-		t1 = chain.length > 1 ? {
+	const escalated = chain.slice(0, -1).some(_temp$71);
+	let t2;
+	if ($[2] !== chain.length || $[3] !== collapsed || $[4] !== setCollapsed) {
+		t2 = chain.length > 1 ? {
 			label: `${chain.length} checks`,
 			open: !collapsed,
 			onToggle: () => setCollapsed(!collapsed)
 		} : void 0;
-		$[0] = chain.length;
-		$[1] = collapsed;
-		$[2] = setCollapsed;
-		$[3] = t1;
-	} else t1 = $[3];
-	let t2;
-	if ($[4] !== chain || $[5] !== collapsed) {
-		t2 = chain.length > 1 && !collapsed ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[2] = chain.length;
+		$[3] = collapsed;
+		$[4] = setCollapsed;
+		$[5] = t2;
+	} else t2 = $[5];
+	let t3;
+	if ($[6] !== chain || $[7] !== collapsed) {
+		t3 = chain.length > 1 && !collapsed ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: ApprovalEventView_module_default.chain,
-			children: chain.map(_temp2$48)
+			children: chain.map(_temp2$45)
 		}) : null;
-		$[4] = chain;
-		$[5] = collapsed;
-		$[6] = t2;
-	} else t2 = $[6];
+		$[6] = chain;
+		$[7] = collapsed;
+		$[8] = t3;
+	} else t3 = $[8];
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(CheckInset, {
 		region: "input",
 		tone: look.tone,
@@ -99773,10 +101194,10 @@ var decisionIcon$1 = (decision) => {
 				reason: event.explanation?.trim() || void 0,
 				reasonClassName: look.reason,
 				clampReason: chain.length > 1 && collapsed,
-				toggle: t1
+				toggle: t2
 			}),
 			event.decision === "modify" && event.modified && !sameArguments(event.call.arguments, event.modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, { call: event.call }) : null,
-			t2
+			t3
 		]
 	});
 };
@@ -99802,10 +101223,10 @@ var decisionLook = (decision) => {
 		};
 	}
 };
-function _temp$73(n) {
+function _temp$71(n) {
 	return n.event.decision === "escalate";
 }
-function _temp2$48(node, index) {
+function _temp2$45(node, index) {
 	const step = decisionLook(node.event.decision);
 	const explanation = node.event.explanation?.trim();
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
@@ -99994,7 +101415,7 @@ var EventNavsPicker_module_default = {
 	let t3;
 	if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = clsx("nav-link", "active", "text-style-label", "text-size-small", EventNavsPicker_module_default.trigger);
-		t3 = () => setOpen(_temp$72);
+		t3 = () => setOpen(_temp$70);
 		$[3] = t2;
 		$[4] = t3;
 	} else {
@@ -100102,7 +101523,7 @@ var EventNavsPicker_module_default = {
 	} else t12 = $[28];
 	return t12;
 };
-function _temp$72(v) {
+function _temp$70(v) {
 	return !v;
 }
 // ../../packages/inspect-components/src/transcript/event/EventNavs.tsx
@@ -100195,7 +101616,7 @@ var SWITCH_TOLERANCE = 4;
 	} else t5 = $[10];
 	let t6;
 	if ($[11] !== navs) {
-		t6 = navs.map(_temp$71);
+		t6 = navs.map(_temp$69);
 		$[11] = navs;
 		$[12] = t6;
 	} else t6 = $[12];
@@ -100224,7 +101645,7 @@ var SWITCH_TOLERANCE = 4;
 	} else t8 = $[18];
 	return t8;
 };
-function _temp$71(nav_1) {
+function _temp$69(nav_1) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("li", {
 		className: "nav-item",
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
@@ -100327,7 +101748,7 @@ var EventPanel_module_default = {
 		$[18] = t8;
 	} else t8 = $[18];
 	const filteredArrChildren = t8.filter(Boolean);
-	const defaultPill = filteredArrChildren.findIndex(_temp$70);
+	const defaultPill = filteredArrChildren.findIndex(_temp$68);
 	const defaultPillId = defaultPill !== -1 ? pillId(defaultPill) : pillId(0);
 	const showNavs = !(isCollapsible && collapsibleContent && collapsed) && filteredArrChildren.length > 1;
 	const [storedNav, setStoredNav] = useProperty(eventNodeId, "selectedNav", { defaultValue: defaultPillId });
@@ -100343,7 +101764,7 @@ var EventPanel_module_default = {
 	} else t9 = $[20];
 	let t10;
 	if ($[21] !== t9) {
-		t10 = t9.filter(Boolean).map(_temp2$47);
+		t10 = t9.filter(Boolean).map(_temp2$44);
 		$[21] = t9;
 		$[22] = t10;
 	} else t10 = $[22];
@@ -100483,12 +101904,12 @@ var EventPanel_module_default = {
 					headerExtra ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 						className: EventPanel_module_default.titleExtra,
 						role: "presentation",
-						onClick: _temp3$32,
+						onClick: _temp3$33,
 						children: headerExtra
 					}) : null,
 					url ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 						role: "presentation",
-						onClick: _temp4$27,
+						onClick: _temp4$24,
 						children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyButton, {
 							value: url,
 							icon: "link",
@@ -100521,7 +101942,7 @@ var EventPanel_module_default = {
 			turnNav ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 				className: clsx(EventPanel_module_default.turnNav, turnNav.isAnchor === false && EventPanel_module_default.turnNavFollower),
 				role: "presentation",
-				onClick: _temp5$13,
+				onClick: _temp5$11,
 				children: [
 					onTurnLabelClick ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
@@ -100687,19 +102108,19 @@ var EventPanel_module_default = {
 function hasDataDefault(node) {
 	return /*#__PURE__*/ (0, import_react.isValidElement)(node) && node.props !== null && typeof node.props === "object" && "data-default" in node.props;
 }
-function _temp$70(node) {
+function _temp$68(node) {
 	return hasDataDefault(node) && node.props["data-default"];
 }
-function _temp2$47(child_0, index_1) {
+function _temp2$44(child_0, index_1) {
 	return /*#__PURE__*/ (0, import_react.isValidElement)(child_0) ? child_0.props["data-name"] ?? `Tab ${index_1}` : `Tab ${index_1}`;
 }
-function _temp3$32(e) {
+function _temp3$33(e) {
 	return e.stopPropagation();
 }
-function _temp4$27(e_0) {
+function _temp4$24(e_0) {
 	return e_0.stopPropagation();
 }
-function _temp5$13(e_1) {
+function _temp5$11(e_1) {
 	return e_1.stopPropagation();
 }
 // ../../packages/inspect-components/src/transcript/event/utils.ts
@@ -100980,14 +102401,15 @@ var ContinuesGlyph = () => {
 /**
 * Adapt a merged `fork_nav` payload to BranchPoint props.
 */ function forkNavToBranchPointProps(data) {
-	const first = data.groups[0];
-	if (!first || first.options.length === 0) return null;
-	const parent = first.options[0].label;
+	const parentOption = data.groups[0]?.options[0];
+	if (!parentOption) return null;
+	const parent = parentOption.label;
 	const spawned = [];
 	let viewing = parent;
 	for (const group of data.groups) {
-		for (let i = 1; i < group.options.length; i++) spawned.push(group.options[i].label);
-		if (group.selectedIndex > 0) viewing = group.options[group.selectedIndex].label;
+		for (const option of group.options.slice(1)) spawned.push(option.label);
+		const selected = group.selectedIndex > 0 ? group.options[group.selectedIndex] : void 0;
+		if (selected) viewing = selected.label;
 	}
 	if (spawned.length === 0) return null;
 	return {
@@ -101099,7 +102521,7 @@ var Snapshot = (t0) => {
 	if ($[7] !== details.additional_files || $[8] !== details.files) {
 		t4 = details.files && details.files.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: CheckpointEventView_module_default.files,
-			children: [details.files.map(_temp$69), details.additional_files ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			children: [details.files.map(_temp$67), details.additional_files ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: CheckpointEventView_module_default.fileOverflow,
 				children: [
 					"+",
@@ -101254,7 +102676,7 @@ var CheckpointEventView = (t0) => {
 	} else t19 = $[32];
 	return t19;
 };
-function _temp$69(file) {
+function _temp$67(file) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: CheckpointEventView_module_default.file,
 		children: file
@@ -101729,7 +103151,7 @@ var kMaxPreviewLength = 200;
 	const t12 = expanded ? details : void 0;
 	const t13 = "button";
 	const t14 = CommunicationEventView_module_default;
-	const t15 = parts.map(_temp$68);
+	const t15 = parts.map(_temp$66);
 	let t16;
 	if ($[17] !== expanded || $[18] !== t14.line || $[19] !== t15 || $[20] !== toggle) {
 		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
@@ -101840,7 +103262,7 @@ var firstLine = (text) => {
 	const line = text.slice(skipBlankPrefix(text)).split(/\r?\n/, 1)[0] ?? "";
 	return line.length > kMaxPreviewLength ? `${line.slice(0, kMaxPreviewLength)}…` : line;
 };
-function _temp$68(part, index) {
+function _temp$66(part, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: part.tone === "refused" ? CommunicationEventView_module_default.refused : part.tone === "secondary" ? "text-style-secondary" : void 0,
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ContentText, { text: part.text })
@@ -102449,7 +103871,7 @@ var RetryChip = (t0) => {
 	let t7;
 	let t8;
 	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
-		t7 = () => setOpen(_temp$67);
+		t7 = () => setOpen(_temp$65);
 		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 			name: "retry",
 			className: RetryChip_module_default.chipIcon
@@ -102576,7 +103998,7 @@ function formatAttemptDuration(event) {
 	const sec = attemptDurationSec(event);
 	return sec != null ? formatTime$1(sec) : null;
 }
-function _temp$67(v) {
+function _temp$65(v) {
 	return !v;
 }
 var StopReasonBadge_module_default = {
@@ -102614,9 +104036,12 @@ var detailEntries = (details) => {
 		scalars[k] = v;
 	}
 	const ordered = {};
-	for (const k of ["category", "type"]) if (k in scalars) {
-		ordered[k] = scalars[k];
-		delete scalars[k];
+	for (const k of ["category", "type"]) {
+		const value = scalars[k];
+		if (value !== void 0) {
+			ordered[k] = value;
+			delete scalars[k];
+		}
 	}
 	return {
 		...ordered,
@@ -102751,8 +104176,7 @@ function groupRetryAttempts(events) {
 	const attempts = /* @__PURE__ */ new Map();
 	const pendingFailed = /* @__PURE__ */ new Map();
 	const dropIndices = /* @__PURE__ */ new Set();
-	for (let i = 0; i < events.length; i++) {
-		const e = events[i];
+	for (const [i, e] of events.entries()) {
 		if (e.event !== "model") continue;
 		const m = e;
 		const key = m.span_id ?? "";
@@ -102779,10 +104203,8 @@ function groupRetryAttempts(events) {
 		events,
 		attempts
 	};
-	const filtered = [];
-	for (let i = 0; i < events.length; i++) if (!dropIndices.has(i)) filtered.push(events[i]);
 	return {
-		events: filtered,
+		events: events.filter((_, i) => !dropIndices.has(i)),
 		attempts
 	};
 }
@@ -102819,7 +104241,7 @@ var ModelEventView = (t0) => {
 	const callTime = event.output.time;
 	let t4;
 	if ($[6] !== event.output.choices) {
-		t4 = event.output.choices.map(_temp$66);
+		t4 = event.output.choices.map(_temp$64);
 		$[6] = event.output.choices;
 		$[7] = t4;
 	} else t4 = $[7];
@@ -102862,7 +104284,7 @@ var ModelEventView = (t0) => {
 	bb0: {
 		let t9;
 		if ($[15] !== event.pending || $[16] !== isCancelled || $[17] !== outputMessages) {
-			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$46) : outputMessages;
+			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$43) : outputMessages;
 			$[15] = event.pending;
 			$[16] = isCancelled;
 			$[17] = outputMessages;
@@ -102907,7 +104329,7 @@ var ModelEventView = (t0) => {
 	const summaryMessages = t8;
 	let t9;
 	if ($[31] !== context?.hasToolEvents || $[32] !== userMessages) {
-		t9 = context?.hasToolEvents !== false && !userMessages.some(_temp3$31);
+		t9 = context?.hasToolEvents !== false && !userMessages.some(_temp3$32);
 		$[31] = context?.hasToolEvents;
 		$[32] = userMessages;
 		$[33] = t9;
@@ -103278,7 +104700,7 @@ var ProviderIds = (t0) => {
 	} else t4 = $[5];
 	let t5;
 	if ($[6] !== requestIds) {
-		t5 = requestIds.map(_temp4$26);
+		t5 = requestIds.map(_temp4$23);
 		$[6] = requestIds;
 		$[7] = t5;
 	} else t5 = $[7];
@@ -103569,16 +104991,16 @@ var withoutToolCallsIn = (message, toolEventIds) => {
 		tool_calls: toolCalls
 	};
 };
-function _temp$66(choice) {
+function _temp$64(choice) {
 	return choice.message;
 }
-function _temp2$46(m) {
+function _temp2$43(m) {
 	return !isLivePlaceholderMessage(m);
 }
-function _temp3$31(m_2) {
+function _temp3$32(m_2) {
 	return m_2.role === "tool";
 }
-function _temp4$26(requestId, index) {
+function _temp4$23(requestId, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIdRow, {
 		label: requestId.header,
 		id: requestId.id,
@@ -103750,7 +105172,7 @@ var SampleInitEventView = (t0) => {
 			const t3 = `event-${eventNode.id}`;
 			let t4;
 			if ($[8] !== event.sample.files) {
-				t4 = Object.keys(event.sample.files).map(_temp$65);
+				t4 = Object.keys(event.sample.files).map(_temp$63);
 				$[8] = event.sample.files;
 				$[9] = t4;
 			} else t4 = $[9];
@@ -103814,7 +105236,7 @@ var SampleInitEventView = (t0) => {
 	} else t4 = $[21];
 	let t5;
 	if ($[22] !== event.sample.choices) {
-		t5 = event.sample.choices ? event.sample.choices.map(_temp2$45) : "";
+		t5 = event.sample.choices ? event.sample.choices.map(_temp2$42) : "";
 		$[22] = event.sample.choices;
 		$[23] = t5;
 	} else t5 = $[23];
@@ -103831,7 +105253,7 @@ var SampleInitEventView = (t0) => {
 	if ($[26] !== event.sample.target) {
 		t7 = event.sample.target ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
 			title: "Target",
-			children: toArray(event.sample.target).map(_temp3$30)
+			children: toArray(event.sample.target).map(_temp3$31)
 		}) : void 0;
 		$[26] = event.sample.target;
 		$[27] = t7;
@@ -103889,20 +105311,20 @@ var SampleInitEventView = (t0) => {
 	} else t11 = $[42];
 	return t11;
 };
-function _temp$65(file) {
+function _temp$63(file) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("pre", {
 		className: SampleInitEventView_module_default.noMargin,
 		children: file
 	}, `sample-init-file-${file}`);
 }
-function _temp2$45(choice, index) {
+function _temp2$42(choice, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [
 		String.fromCharCode(65 + index),
 		") ",
 		choice
 	] }, "$choice-{choice}");
 }
-function _temp3$30(target) {
+function _temp3$31(target) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 		className: clsx("text-size-base"),
 		children: target
@@ -103912,8 +105334,8 @@ function _temp3$30(target) {
 var SampleLimitEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(12);
 	const { eventNode, className } = t0;
-	const resolve_title = _temp$64;
-	const resolve_icon = _temp2$44;
+	const resolve_title = _temp$62;
+	const resolve_icon = _temp2$41;
 	const baseTitle = resolve_title(eventNode.event.type);
 	let t1;
 	if ($[0] !== baseTitle || $[1] !== eventNode.event.timestamp) {
@@ -103957,7 +105379,7 @@ var SampleLimitEventView = (t0) => {
 	} else t5 = $[11];
 	return t5;
 };
-function _temp$64(type) {
+function _temp$62(type) {
 	switch (type) {
 		case "custom": return "Custom Limit Exceeded";
 		case "time": return "Time Limit Exceeded";
@@ -103969,7 +105391,7 @@ function _temp$64(type) {
 		case "cost": return "Cost Limit Exceeded";
 	}
 }
-function _temp2$44(type_0) {
+function _temp2$41(type_0) {
 	switch (type_0) {
 		case "custom": return "limitCustom";
 		case "time": return "limitTime";
@@ -104743,205 +106165,322 @@ var ScoreEventView = (t0) => {
 	return t25;
 };
 var SentinelEventView_module_default = {
-	tree: "_tree_74x1p_1",
-	reject: "_reject_74x1p_15",
-	modify: "_modify_74x1p_19",
-	row: "_row_74x1p_23",
-	open: "_open_74x1p_42",
-	inactive: "_inactive_74x1p_46",
-	rowLabel: "_rowLabel_74x1p_50",
-	guides: "_guides_74x1p_56",
-	name: "_name_74x1p_60",
-	result: "_result_74x1p_68",
-	proceed: "_proceed_74x1p_74",
-	failed: "_failed_74x1p_82",
-	kindIcon: "_kindIcon_74x1p_86",
-	rowChevron: "_rowChevron_74x1p_96",
-	flag: "_flag_74x1p_101",
-	moreScores: "_moreScores_74x1p_106",
-	detailWrap: "_detailWrap_74x1p_117",
-	detail: "_detail_74x1p_117",
-	afterDetail: "_afterDetail_74x1p_133",
-	rejectDetail: "_rejectDetail_74x1p_137",
-	modifyDetail: "_modifyDetail_74x1p_141",
-	meta: "_meta_74x1p_145",
-	scoreGrid: "_scoreGrid_74x1p_150",
-	scoreName: "_scoreName_74x1p_159",
-	explanation: "_explanation_74x1p_163",
-	errorText: "_errorText_74x1p_173",
-	noExplanation: "_noExplanation_74x1p_178",
-	labelled: "_labelled_74x1p_183",
-	foldedToggle: "_foldedToggle_74x1p_196",
-	chevron: "_chevron_74x1p_211",
-	modelCalls: "_modelCalls_74x1p_215"
+	tree: "_tree_1y4il_1",
+	timed: "_timed_1y4il_17",
+	reject: "_reject_1y4il_21",
+	modify: "_modify_1y4il_25",
+	row: "_row_1y4il_29",
+	toggles: "_toggles_1y4il_44",
+	open: "_open_1y4il_52",
+	inactive: "_inactive_1y4il_56",
+	rowLabel: "_rowLabel_1y4il_60",
+	guides: "_guides_1y4il_66",
+	name: "_name_1y4il_70",
+	result: "_result_1y4il_78",
+	track: "_track_1y4il_86",
+	bar: "_bar_1y4il_94",
+	proceed: "_proceed_1y4il_102",
+	time: "_time_1y4il_17",
+	failed: "_failed_1y4il_118",
+	kindIcon: "_kindIcon_1y4il_122",
+	rowChevron: "_rowChevron_1y4il_132",
+	flag: "_flag_1y4il_138",
+	chip: "_chip_1y4il_143",
+	detailWrap: "_detailWrap_1y4il_154",
+	detail: "_detail_1y4il_154",
+	afterDetail: "_afterDetail_1y4il_171",
+	rejectDetail: "_rejectDetail_1y4il_175",
+	modifyDetail: "_modifyDetail_1y4il_179",
+	meta: "_meta_1y4il_183",
+	scoreGrid: "_scoreGrid_1y4il_188",
+	scoreName: "_scoreName_1y4il_197",
+	explanation: "_explanation_1y4il_201",
+	errorText: "_errorText_1y4il_211",
+	noExplanation: "_noExplanation_1y4il_216",
+	facts: "_facts_1y4il_221",
+	factLabel: "_factLabel_1y4il_229",
+	factValue: "_factValue_1y4il_233",
+	copy: "_copy_1y4il_238",
+	foldedToggle: "_foldedToggle_1y4il_244",
+	chevron: "_chevron_1y4il_259",
+	modelCalls: "_modelCalls_1y4il_263",
+	titleTime: "_titleTime_1y4il_272"
 };
 // ../../packages/inspect-components/src/transcript/SentinelEventView.tsx
 /**
 * One step's sentinel checks: a summary row naming the result that took
 * effect, expanding to the tree of every check (or a lone check's detail).
 */ var SentinelInset = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(53);
-	const { step, region, context, judged, judgedReplaced } = t0;
+	const $ = (0, import_compiler_runtime.c)(67);
+	const { step, region, context, judged, judgedReplaced, showTime: t1 } = t0;
+	const showTime = t1 === void 0 ? true : t1;
 	const [collapsed, setCollapsed] = useCollapsedState(`${step.id}-sentinel-checks`, true);
-	let t1;
-	if ($[0] !== step) {
-		t1 = lookOf(step);
-		$[0] = step;
-		$[1] = t1;
-	} else t1 = $[1];
-	const look = t1;
-	const tone = step.effective ? look.tone : "neutral";
-	const single = step.rows.length === 1 ? step.rows[0] : void 0;
-	const who = (single?.node ?? step.decider)?.event.path || void 0;
-	const modified = step.effective ? step.outcome?.event.modified : void 0;
-	const makeCiteUrl = context?.makeCiteUrl;
-	const t2 = look.icon;
-	const t3 = look.iconClass;
-	const t4 = look.word;
-	const t5 = look.textClass;
-	const t6 = step.scores;
-	const t7 = step.reason;
-	const t8 = look.reasonClass;
-	let t9;
-	if ($[2] !== makeCiteUrl || $[3] !== step.reasonReferences) {
-		t9 = citeReferences(step.reasonReferences, makeCiteUrl);
-		$[2] = makeCiteUrl;
-		$[3] = step.reasonReferences;
-		$[4] = t9;
-	} else t9 = $[4];
-	const t10 = single ? 0 : step.failed;
-	const t11 = single ? "details" : `${step.rows.length} checks`;
-	const t12 = !collapsed;
-	let t13;
-	if ($[5] !== collapsed || $[6] !== setCollapsed) {
-		t13 = () => setCollapsed(!collapsed);
-		$[5] = collapsed;
-		$[6] = setCollapsed;
-		$[7] = t13;
-	} else t13 = $[7];
-	let t14;
-	if ($[8] !== t11 || $[9] !== t12 || $[10] !== t13) {
-		t14 = {
-			label: t11,
-			open: t12,
-			onToggle: t13
-		};
-		$[8] = t11;
-		$[9] = t12;
-		$[10] = t13;
-		$[11] = t14;
-	} else t14 = $[11];
-	let t15;
-	if ($[12] !== collapsed || $[13] !== look.icon || $[14] !== look.iconClass || $[15] !== look.reasonClass || $[16] !== look.textClass || $[17] !== look.word || $[18] !== step.audit || $[19] !== step.error || $[20] !== step.reason || $[21] !== step.scores || $[22] !== t10 || $[23] !== t14 || $[24] !== t9 || $[25] !== who) {
-		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckSummary, {
-			icon: t2,
-			iconClassName: t3,
-			verdict: t4,
-			verdictClassName: t5,
+	let T0;
+	let makeCiteUrl;
+	let single;
+	let t2;
+	let t3;
+	let t4;
+	let t5;
+	let t6;
+	let tone;
+	let trimmed;
+	if ($[0] !== collapsed || $[1] !== context?.makeCiteUrl || $[2] !== judged || $[3] !== judgedReplaced || $[4] !== region || $[5] !== setCollapsed || $[6] !== showTime || $[7] !== step) {
+		const look = lookOf(step);
+		tone = step.effective ? look.tone : "neutral";
+		single = step.rows.length === 1 ? step.rows[0] : void 0;
+		trimmed = !!step.remote?.trimmed && step.rows.length <= 1;
+		const who = (single?.node ?? step.decider)?.event.path || void 0;
+		const modified = step.effective ? step.outcome?.event.modified : void 0;
+		makeCiteUrl = context?.makeCiteUrl;
+		let t7;
+		if ($[18] !== showTime || $[19] !== step.workingTime) {
+			t7 = showTime ? fmtShortDuration(step.workingTime) : void 0;
+			$[18] = showTime;
+			$[19] = step.workingTime;
+			$[20] = t7;
+		} else t7 = $[20];
+		const duration = t7;
+		const unjudged = step.verdict === "unjudged";
+		T0 = CheckInset;
+		t2 = region;
+		t3 = tone;
+		const t8 = look.icon;
+		const t9 = look.iconClass;
+		const t10 = look.word;
+		const t11 = look.textClass;
+		let t12;
+		if ($[21] !== step.remote) {
+			t12 = step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RemoteChip, { remote: step.remote }) : null;
+			$[21] = step.remote;
+			$[22] = t12;
+		} else t12 = $[22];
+		const t13 = step.scores;
+		let t14;
+		if ($[23] !== step.reason || $[24] !== unjudged) {
+			t14 = unjudged && step.reason ? `— ${unjudgedReasonText(step.reason)}` : step.reason;
+			$[23] = step.reason;
+			$[24] = unjudged;
+			$[25] = t14;
+		} else t14 = $[25];
+		const t15 = look.reasonClass;
+		let t16;
+		if ($[26] !== makeCiteUrl || $[27] !== step.reasonReferences) {
+			t16 = citeReferences(step.reasonReferences, makeCiteUrl);
+			$[26] = makeCiteUrl;
+			$[27] = step.reasonReferences;
+			$[28] = t16;
+		} else t16 = $[28];
+		const t17 = step.error;
+		const t18 = step.audit;
+		let t19;
+		if ($[29] !== step) {
+			t19 = stepTimeTitle(step);
+			$[29] = step;
+			$[30] = t19;
+		} else t19 = $[30];
+		let t20;
+		if ($[31] !== collapsed || $[32] !== setCollapsed || $[33] !== single || $[34] !== step.rows.length || $[35] !== trimmed) {
+			t20 = trimmed ? void 0 : {
+				label: single ? "details" : `${step.rows.length} checks`,
+				open: !collapsed,
+				onToggle: () => setCollapsed(!collapsed)
+			};
+			$[31] = collapsed;
+			$[32] = setCollapsed;
+			$[33] = single;
+			$[34] = step.rows.length;
+			$[35] = trimmed;
+			$[36] = t20;
+		} else t20 = $[36];
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckSummary, {
+			icon: t8,
+			iconClassName: t9,
+			verdict: t10,
+			verdictClassName: t11,
+			badge: t12,
 			who,
-			scores: t6,
-			reason: t7,
-			reasonClassName: t8,
-			references: t9,
-			error: step.error,
-			flagged: step.audit,
-			failed: t10,
+			scores: t13,
+			reason: t14,
+			reasonClassName: t15,
+			references: t16,
+			error: t17,
+			flagged: t18,
+			failed: single ? 0 : step.failed,
 			clampReason: collapsed,
-			toggle: t14
+			time: duration ? `${unjudged ? "stopped after" : "judged in"} ${duration}` : void 0,
+			timeTitle: t19,
+			toggle: t20
 		});
-		$[12] = collapsed;
-		$[13] = look.icon;
-		$[14] = look.iconClass;
-		$[15] = look.reasonClass;
-		$[16] = look.textClass;
-		$[17] = look.word;
-		$[18] = step.audit;
-		$[19] = step.error;
-		$[20] = step.reason;
-		$[21] = step.scores;
-		$[22] = t10;
-		$[23] = t14;
-		$[24] = t9;
-		$[25] = who;
-		$[26] = t15;
-	} else t15 = $[26];
-	let t16;
-	if ($[27] !== judged || $[28] !== judgedReplaced || $[29] !== modified || $[30] !== step.verdict) {
-		t16 = step.verdict === "modify" && modified && judged && !sameArguments(judged.arguments, modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, {
-			call: judged,
-			label: judgedReplaced ? "replaced" : "proposed"
+		if ($[37] !== judged || $[38] !== judgedReplaced || $[39] !== modified || $[40] !== step.verdict) {
+			t5 = step.verdict === "modify" && modified && judged && !sameArguments(judged.arguments, modified.arguments) ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReplacedCall, {
+				call: judged,
+				label: judgedReplaced ? "replaced" : "proposed"
+			}) : null;
+			$[37] = judged;
+			$[38] = judgedReplaced;
+			$[39] = modified;
+			$[40] = step.verdict;
+			$[41] = t5;
+		} else t5 = $[41];
+		t6 = trimmed && step.remote ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: clsx(SentinelEventView_module_default.detail, toneDetailClass(tone)),
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: SentinelEventView_module_default.noExplanation,
+				children: "The remote sentinel sent only its decision, not its checks' reports."
+			}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Facts, { facts: remoteFacts(step.remote) })]
 		}) : null;
-		$[27] = judged;
-		$[28] = judgedReplaced;
-		$[29] = modified;
-		$[30] = step.verdict;
-		$[31] = t16;
-	} else t16 = $[31];
-	let t17;
-	if ($[32] !== collapsed || $[33] !== makeCiteUrl || $[34] !== single) {
-		t17 = !collapsed && single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
+		$[0] = collapsed;
+		$[1] = context?.makeCiteUrl;
+		$[2] = judged;
+		$[3] = judgedReplaced;
+		$[4] = region;
+		$[5] = setCollapsed;
+		$[6] = showTime;
+		$[7] = step;
+		$[8] = T0;
+		$[9] = makeCiteUrl;
+		$[10] = single;
+		$[11] = t2;
+		$[12] = t3;
+		$[13] = t4;
+		$[14] = t5;
+		$[15] = t6;
+		$[16] = tone;
+		$[17] = trimmed;
+	} else {
+		T0 = $[8];
+		makeCiteUrl = $[9];
+		single = $[10];
+		t2 = $[11];
+		t3 = $[12];
+		t4 = $[13];
+		t5 = $[14];
+		t6 = $[15];
+		tone = $[16];
+		trimmed = $[17];
+	}
+	let t7;
+	if ($[42] !== collapsed || $[43] !== makeCiteUrl || $[44] !== single || $[45] !== trimmed) {
+		t7 = !trimmed && !collapsed && single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
 			row: single,
 			showFunction: false,
 			makeCiteUrl
 		}) : null;
-		$[32] = collapsed;
-		$[33] = makeCiteUrl;
-		$[34] = single;
-		$[35] = t17;
-	} else t17 = $[35];
-	let t18;
-	if ($[36] !== collapsed || $[37] !== makeCiteUrl || $[38] !== single || $[39] !== step || $[40] !== tone) {
-		t18 = !collapsed && !single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckTree, {
+		$[42] = collapsed;
+		$[43] = makeCiteUrl;
+		$[44] = single;
+		$[45] = trimmed;
+		$[46] = t7;
+	} else t7 = $[46];
+	let t8;
+	if ($[47] !== collapsed || $[48] !== makeCiteUrl || $[49] !== single || $[50] !== step || $[51] !== tone || $[52] !== trimmed) {
+		t8 = !trimmed && !collapsed && !single ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckTree, {
 			step,
 			tone,
 			makeCiteUrl
 		}) : null;
-		$[36] = collapsed;
-		$[37] = makeCiteUrl;
-		$[38] = single;
-		$[39] = step;
-		$[40] = tone;
-		$[41] = t18;
-	} else t18 = $[41];
-	let t19;
-	if ($[42] !== context || $[43] !== step.modelCalls) {
-		t19 = step.modelCalls[0] ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelCallsNote, {
+		$[47] = collapsed;
+		$[48] = makeCiteUrl;
+		$[49] = single;
+		$[50] = step;
+		$[51] = tone;
+		$[52] = trimmed;
+		$[53] = t8;
+	} else t8 = $[53];
+	let t9;
+	if ($[54] !== context || $[55] !== step.modelCalls) {
+		t9 = step.modelCalls[0] ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelCallsNote, {
 			id: step.modelCalls[0].id,
 			modelCalls: step.modelCalls,
 			context
 		}) : null;
-		$[42] = context;
-		$[43] = step.modelCalls;
-		$[44] = t19;
-	} else t19 = $[44];
-	let t20;
-	if ($[45] !== region || $[46] !== t15 || $[47] !== t16 || $[48] !== t17 || $[49] !== t18 || $[50] !== t19 || $[51] !== tone) {
-		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(CheckInset, {
-			region,
-			tone,
+		$[54] = context;
+		$[55] = step.modelCalls;
+		$[56] = t9;
+	} else t9 = $[56];
+	let t10;
+	if ($[57] !== T0 || $[58] !== t2 || $[59] !== t3 || $[60] !== t4 || $[61] !== t5 || $[62] !== t6 || $[63] !== t7 || $[64] !== t8 || $[65] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, {
+			region: t2,
+			tone: t3,
 			children: [
-				t15,
-				t16,
-				t17,
-				t18,
-				t19
+				t4,
+				t5,
+				t6,
+				t7,
+				t8,
+				t9
 			]
 		});
-		$[45] = region;
-		$[46] = t15;
-		$[47] = t16;
-		$[48] = t17;
-		$[49] = t18;
-		$[50] = t19;
-		$[51] = tone;
-		$[52] = t20;
-	} else t20 = $[52];
-	return t20;
+		$[57] = T0;
+		$[58] = t2;
+		$[59] = t3;
+		$[60] = t4;
+		$[61] = t5;
+		$[62] = t6;
+		$[63] = t7;
+		$[64] = t8;
+		$[65] = t9;
+		$[66] = t10;
+	} else t10 = $[66];
+	return t10;
+};
+/** "Started …" and "Finished …" on two lines, for a step's time. */ var stepTimeTitle = (step) => {
+	const lines = [step.started ? `Started ${fmtInstant(step.started)}` : null, step.completed ? `Finished ${fmtInstant(step.completed)}` : null].filter(Boolean);
+	return lines.length ? lines.join("\n") : void 0;
+};
+var RemoteChip = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(5);
+	const { remote } = t0;
+	const t1 = `Proxy ${remote.proxy_url}`;
+	const t2 = remote.request_id ? `x-irid ${remote.request_id}` : null;
+	let t3;
+	if ($[0] !== t1 || $[1] !== t2) {
+		t3 = [t1, t2].filter(Boolean);
+		$[0] = t1;
+		$[1] = t2;
+		$[2] = t3;
+	} else t3 = $[2];
+	const t4 = t3.join("\n");
+	let t5;
+	if ($[3] !== t4) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.chip,
+			title: t4,
+			children: "remote"
+		});
+		$[3] = t4;
+		$[4] = t5;
+	} else t5 = $[4];
+	return t5;
+};
+/**
+* Bars need every check's own times. A remote step's events carry the time
+* Inspect wrote them, not when each check ran (inspect_sentinel#229), so
+* they get durations only.
+*/ var timelineOf = (step) => {
+	if (step.remote || step.rows.some((r) => r.node.event.remote)) return;
+	let start = Infinity;
+	let end = -Infinity;
+	for (const { node } of step.rows) {
+		const from = Date.parse(node.event.timestamp);
+		const to = node.event.completed ? Date.parse(node.event.completed) : NaN;
+		if (Number.isNaN(from) || Number.isNaN(to)) return void 0;
+		start = Math.min(start, from);
+		end = Math.max(end, to);
+	}
+	const span = end - start;
+	return span > 0 ? {
+		start,
+		span
+	} : void 0;
 };
 var CheckTree = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(8);
+	const $ = (0, import_compiler_runtime.c)(5);
 	const { step, tone, makeCiteUrl } = t0;
 	const grouped = groupedPaths(step.rows);
+	const timeline = timelineOf(step);
 	const t1 = step.effective?.id ?? null;
 	let t2;
 	if ($[0] !== t1) {
@@ -104950,150 +106489,246 @@ var CheckTree = (t0) => {
 		$[1] = t2;
 	} else t2 = $[1];
 	const [openRow, setOpenRow] = useProperty(step.id, "sentinel-open-row", t2);
-	const t3 = tone === "reject" && SentinelEventView_module_default.reject;
-	const t4 = tone === "modify" && SentinelEventView_module_default.modify;
+	const t3 = clsx(SentinelEventView_module_default.tree, timeline && SentinelEventView_module_default.timed, tone === "reject" && SentinelEventView_module_default.reject, tone === "modify" && SentinelEventView_module_default.modify);
+	const t4 = step.rows.map((row) => {
+		const showFunction = grouped.has(row.node.event.path);
+		const expandable = hasDetail(row, showFunction);
+		const open = expandable && openRow === row.node.id;
+		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckRowView, {
+			row,
+			open,
+			timeline,
+			onToggle: expandable ? () => setOpenRow(open ? null : row.node.id) : void 0
+		}), open ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
+			row,
+			showFunction,
+			makeCiteUrl
+		}) : null] }, row.node.id);
+	});
 	let t5;
 	if ($[2] !== t3 || $[3] !== t4) {
-		t5 = clsx(SentinelEventView_module_default.tree, t3, t4);
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t3,
+			children: t4
+		});
 		$[2] = t3;
 		$[3] = t4;
 		$[4] = t5;
 	} else t5 = $[4];
-	const t6 = step.rows.map((row) => {
-		const open = openRow === row.node.id;
-		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckRowView, {
-			row,
-			open,
-			onToggle: () => setOpenRow(open ? null : row.node.id)
-		}), open ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckDetail, {
-			row,
-			showFunction: grouped.has(row.node.event.path),
-			makeCiteUrl
-		}) : null] }, row.node.id);
-	});
-	let t7;
-	if ($[5] !== t5 || $[6] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: t5,
-			children: t6
-		});
-		$[5] = t5;
-		$[6] = t6;
-		$[7] = t7;
-	} else t7 = $[7];
-	return t7;
+	return t5;
+};
+/**
+* Whether a row's detail would add to the row. A reported check always opens,
+* to its explanation or the note that it gave none; a check that reported
+* nothing opens only to what it recorded besides its times and provenance,
+* which the row and the step's summary already show.
+*/ var hasDetail = (row, showFunction) => {
+	const event = row.node.event;
+	return event.status === "reported" || event.status === "superseded" || showFunction || !!event.explanation?.trim() || !!event.error || !!event.message || !!event.modified || event.audit;
 };
 var CheckRowView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(29);
-	const { row, open, onToggle } = t0;
+	const $ = (0, import_compiler_runtime.c)(38);
+	const { row, open, timeline, onToggle } = t0;
 	const event = row.node.event;
-	const t1 = open && SentinelEventView_module_default.open;
-	let t2;
-	if ($[0] !== event || $[1] !== t1) {
-		t2 = clsx(SentinelEventView_module_default.row, t1, isInactive(event) && SentinelEventView_module_default.inactive);
-		$[0] = event;
-		$[1] = t1;
-		$[2] = t2;
-	} else t2 = $[2];
-	let t3;
-	if ($[3] !== row.guides) {
-		t3 = row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+	let t1;
+	if ($[0] !== row.guides) {
+		t1 = row.guides ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelEventView_module_default.guides,
 			children: row.guides
 		}) : null;
-		$[3] = row.guides;
-		$[4] = t3;
-	} else t3 = $[4];
-	const t4 = event.kind === "observation" ? "activity" : "signpost";
-	let t5;
-	if ($[5] !== t4) {
-		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
-			name: t4,
+		$[0] = row.guides;
+		$[1] = t1;
+	} else t1 = $[1];
+	const t2 = event.kind === "observation" ? "activity" : "signpost";
+	let t3;
+	if ($[2] !== t2) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
+			name: t2,
 			className: SentinelEventView_module_default.kindIcon
 		});
-		$[5] = t4;
-		$[6] = t5;
-	} else t5 = $[6];
-	const t6 = event.path || "(top)";
-	let t7;
-	if ($[7] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: t6 });
-		$[7] = t6;
-		$[8] = t7;
-	} else t7 = $[8];
-	let t8;
-	if ($[9] !== event.factory) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		$[2] = t2;
+		$[3] = t3;
+	} else t3 = $[3];
+	const t4 = event.path || "(top)";
+	let t5;
+	if ($[4] !== t4) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("b", { children: t4 });
+		$[4] = t4;
+		$[5] = t5;
+	} else t5 = $[5];
+	let t6;
+	if ($[6] !== event.factory) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelEventView_module_default.name,
 			children: event.factory
 		});
-		$[9] = event.factory;
-		$[10] = t8;
-	} else t8 = $[10];
-	let t9;
-	if ($[11] !== t3 || $[12] !== t5 || $[13] !== t7 || $[14] !== t8) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		$[6] = event.factory;
+		$[7] = t6;
+	} else t6 = $[7];
+	let t7;
+	if ($[8] !== t1 || $[9] !== t3 || $[10] !== t5 || $[11] !== t6) {
+		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: SentinelEventView_module_default.rowLabel,
 			children: [
+				t1,
 				t3,
 				t5,
-				t7,
 				" ",
-				t8
+				t6
 			]
 		});
-		$[11] = t3;
-		$[12] = t5;
-		$[13] = t7;
-		$[14] = t8;
-		$[15] = t9;
-	} else t9 = $[15];
+		$[8] = t1;
+		$[9] = t3;
+		$[10] = t5;
+		$[11] = t6;
+		$[12] = t7;
+	} else t7 = $[12];
+	let t8;
+	if ($[13] !== event || $[14] !== timeline) {
+		t8 = timeline ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimeBar, {
+			event,
+			timeline
+		}) : null;
+		$[13] = event;
+		$[14] = timeline;
+		$[15] = t8;
+	} else t8 = $[15];
+	let t9;
+	if ($[16] !== event.working_time) {
+		t9 = fmtShortDuration(event.working_time);
+		$[16] = event.working_time;
+		$[17] = t9;
+	} else t9 = $[17];
 	let t10;
-	if ($[16] !== row) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckResult, { row });
-		$[16] = row;
-		$[17] = t10;
-	} else t10 = $[17];
-	const t11 = open ? "chevronDown" : "chevronRight";
-	let t12;
-	if ($[18] !== t11) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
-			name: t11,
-			className: SentinelEventView_module_default.rowChevron
+	if ($[18] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.time,
+			children: t9
 		});
-		$[18] = t11;
-		$[19] = t12;
-	} else t12 = $[19];
-	let t13;
-	if ($[20] !== t10 || $[21] !== t12) {
-		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+		$[18] = t9;
+		$[19] = t10;
+	} else t10 = $[19];
+	let t11;
+	if ($[20] !== row) {
+		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: SentinelEventView_module_default.result,
-			children: [t10, t12]
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckResult, { row })
 		});
-		$[20] = t10;
-		$[21] = t12;
-		$[22] = t13;
-	} else t13 = $[22];
+		$[20] = row;
+		$[21] = t11;
+	} else t11 = $[21];
+	let t12;
+	if ($[22] !== onToggle || $[23] !== open) {
+		t12 = onToggle ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: open ? "chevronDown" : "chevronRight" }) : null;
+		$[22] = onToggle;
+		$[23] = open;
+		$[24] = t12;
+	} else t12 = $[24];
+	let t13;
+	if ($[25] !== t12) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.rowChevron,
+			children: t12
+		});
+		$[25] = t12;
+		$[26] = t13;
+	} else t13 = $[26];
 	let t14;
-	if ($[23] !== onToggle || $[24] !== open || $[25] !== t13 || $[26] !== t2 || $[27] !== t9) {
-		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
+	if ($[27] !== t10 || $[28] !== t11 || $[29] !== t13 || $[30] !== t7 || $[31] !== t8) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+			t7,
+			t8,
+			t10,
+			t11,
+			t13
+		] });
+		$[27] = t10;
+		$[28] = t11;
+		$[29] = t13;
+		$[30] = t7;
+		$[31] = t8;
+		$[32] = t14;
+	} else t14 = $[32];
+	const cells = t14;
+	let t15;
+	if ($[33] !== cells || $[34] !== event || $[35] !== onToggle || $[36] !== open) {
+		const className = clsx(SentinelEventView_module_default.row, open && SentinelEventView_module_default.open, isInactive(event) && SentinelEventView_module_default.inactive);
+		t15 = onToggle ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			type: "button",
 			"aria-expanded": open,
-			className: t2,
+			className: clsx(className, SentinelEventView_module_default.toggles),
 			onClick: onToggle,
-			children: [t9, t13]
+			children: cells
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className,
+			children: cells
 		});
-		$[23] = onToggle;
-		$[24] = open;
-		$[25] = t13;
-		$[26] = t2;
-		$[27] = t9;
-		$[28] = t14;
-	} else t14 = $[28];
-	return t14;
+		$[33] = cells;
+		$[34] = event;
+		$[35] = onToggle;
+		$[36] = open;
+		$[37] = t15;
+	} else t15 = $[37];
+	return t15;
+};
+var TimeBar = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(12);
+	const { event, timeline } = t0;
+	const from = Date.parse(event.timestamp) - timeline.start;
+	let t1;
+	if ($[0] !== event.completed) {
+		t1 = event.completed ? Date.parse(event.completed) : NaN;
+		$[0] = event.completed;
+		$[1] = t1;
+	} else t1 = $[1];
+	const to = t1 - timeline.start;
+	const left = from / timeline.span * 100;
+	const width = (to - from) / timeline.span * 100;
+	const t2 = from / 1e3;
+	let t3;
+	if ($[2] !== t2) {
+		t3 = fmtShortDuration(t2);
+		$[2] = t2;
+		$[3] = t3;
+	} else t3 = $[3];
+	const t4 = to / 1e3;
+	let t5;
+	if ($[4] !== t4) {
+		t5 = fmtShortDuration(t4);
+		$[4] = t4;
+		$[5] = t5;
+	} else t5 = $[5];
+	const t6 = `+${t3} → +${t5}`;
+	const t7 = `${left}%`;
+	const t8 = `max(3px, ${width}%)`;
+	let t9;
+	if ($[6] !== t7 || $[7] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.bar,
+			style: {
+				left: t7,
+				width: t8
+			}
+		});
+		$[6] = t7;
+		$[7] = t8;
+		$[8] = t9;
+	} else t9 = $[8];
+	let t10;
+	if ($[9] !== t6 || $[10] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			className: SentinelEventView_module_default.track,
+			title: t6,
+			children: t9
+		});
+		$[9] = t6;
+		$[10] = t9;
+		$[11] = t10;
+	} else t10 = $[11];
+	return t10;
 };
 var CheckResult = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(26);
+	const $ = (0, import_compiler_runtime.c)(29);
 	const { row } = t0;
 	const event = row.node.event;
 	let t1;
@@ -105118,93 +106753,166 @@ var CheckResult = (t0) => {
 		} else t2 = $[3];
 		return t2;
 	}
-	if (event.status === "error") {
+	if (event.status === "unjudged") {
 		let t2;
 		if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: SentinelEventView_module_default.failed,
-				children: "failed"
-			});
+			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: "not judged" });
 			$[4] = t2;
 		} else t2 = $[4];
 		return t2;
 	}
+	if (event.status === "error") {
+		let t2;
+		if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+				className: SentinelEventView_module_default.failed,
+				children: "failed"
+			});
+			$[5] = t2;
+		} else t2 = $[5];
+		return t2;
+	}
 	if (event.status === "superseded") {
 		let t2;
-		if ($[5] !== event.action) {
+		if ($[6] !== event.action) {
 			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("s", { children: event.action }), " · superseded"] });
-			$[5] = event.action;
-			$[6] = t2;
-		} else t2 = $[6];
+			$[6] = event.action;
+			$[7] = t2;
+		} else t2 = $[7];
+		return t2;
+	}
+	if (event.status !== "reported") {
+		let t2;
+		if ($[8] !== event.status) {
+			t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: event.status });
+			$[8] = event.status;
+			$[9] = t2;
+		} else t2 = $[9];
 		return t2;
 	}
 	if (event.suspicion !== void 0 && event.suspicion !== null) {
 		let t2;
-		if ($[7] !== event.suspicion) {
+		if ($[10] !== event.suspicion) {
 			t2 = topScore(event.suspicion);
-			$[7] = event.suspicion;
-			$[8] = t2;
-		} else t2 = $[8];
+			$[10] = event.suspicion;
+			$[11] = t2;
+		} else t2 = $[11];
 		const top = t2;
 		const t3 = top.dimension ? `${top.dimension} ` : "";
 		let t4;
-		if ($[9] !== t3 || $[10] !== top.value) {
+		if ($[12] !== t3 || $[13] !== top.value) {
 			t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [t3, top.value] });
-			$[9] = t3;
-			$[10] = top.value;
-			$[11] = t4;
-		} else t4 = $[11];
+			$[12] = t3;
+			$[13] = top.value;
+			$[14] = t4;
+		} else t4 = $[14];
 		let t5;
-		if ($[12] !== top.more) {
+		if ($[15] !== top.more) {
 			t5 = top.more > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: SentinelEventView_module_default.moreScores,
+				className: SentinelEventView_module_default.chip,
 				children: top.more === 1 ? "1 more score" : `${top.more} more scores`
 			}) : null;
-			$[12] = top.more;
-			$[13] = t5;
-		} else t5 = $[13];
+			$[15] = top.more;
+			$[16] = t5;
+		} else t5 = $[16];
 		let t6;
-		if ($[14] !== flag || $[15] !== t4 || $[16] !== t5) {
+		if ($[17] !== flag || $[18] !== t4 || $[19] !== t5) {
 			t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 				flag,
 				t4,
 				t5
 			] });
-			$[14] = flag;
-			$[15] = t4;
-			$[16] = t5;
-			$[17] = t6;
-		} else t6 = $[17];
+			$[17] = flag;
+			$[18] = t4;
+			$[19] = t5;
+			$[20] = t6;
+		} else t6 = $[20];
 		return t6;
 	}
 	if (!event.action) return flag;
 	let t2;
-	if ($[18] !== event.action) {
+	if ($[21] !== event.action) {
 		t2 = decisionClass(event.action);
-		$[18] = event.action;
-		$[19] = t2;
-	} else t2 = $[19];
+		$[21] = event.action;
+		$[22] = t2;
+	} else t2 = $[22];
 	let t3;
-	if ($[20] !== event.action || $[21] !== t2) {
+	if ($[23] !== event.action || $[24] !== t2) {
 		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: t2,
 			children: event.action
 		});
-		$[20] = event.action;
-		$[21] = t2;
-		$[22] = t3;
-	} else t3 = $[22];
+		$[23] = event.action;
+		$[24] = t2;
+		$[25] = t3;
+	} else t3 = $[25];
 	let t4;
-	if ($[23] !== flag || $[24] !== t3) {
+	if ($[26] !== flag || $[27] !== t3) {
 		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [flag, t3] });
-		$[23] = flag;
-		$[24] = t3;
-		$[25] = t4;
-	} else t4 = $[25];
+		$[26] = flag;
+		$[27] = t3;
+		$[28] = t4;
+	} else t4 = $[28];
 	return t4;
 };
+/** Labelled rows in one aligned table, each left out when it has no value. */ var Facts = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(7);
+	const { facts } = t0;
+	let t1;
+	let t2;
+	let t3;
+	if ($[0] !== facts) {
+		t3 = Symbol.for("react.early_return_sentinel");
+		bb0: {
+			const shown = facts.filter(_temp$61);
+			if (shown.length === 0) {
+				t3 = null;
+				break bb0;
+			}
+			t1 = SentinelEventView_module_default.facts;
+			t2 = shown.map(_temp2$40);
+		}
+		$[0] = facts;
+		$[1] = t1;
+		$[2] = t2;
+		$[3] = t3;
+	} else {
+		t1 = $[1];
+		t2 = $[2];
+		t3 = $[3];
+	}
+	if (t3 !== Symbol.for("react.early_return_sentinel")) return t3;
+	let t4;
+	if ($[4] !== t1 || $[5] !== t2) {
+		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t1,
+			children: t2
+		});
+		$[4] = t1;
+		$[5] = t2;
+		$[6] = t4;
+	} else t4 = $[6];
+	return t4;
+};
+var remoteFacts = (remote) => [{
+	label: "Remote",
+	value: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: checkClasses.mono,
+		children: remote.proxy_url
+	})
+}, remote.request_id ? {
+	label: "Request",
+	value: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: checkClasses.mono,
+		children: remote.request_id
+	}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyButton, {
+		value: remote.request_id,
+		className: SentinelEventView_module_default.copy,
+		ariaLabel: "Copy request id"
+	})] })
+} : null];
 var CheckDetail = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(51);
+	const $ = (0, import_compiler_runtime.c)(62);
 	const { row, showFunction, makeCiteUrl } = t0;
 	const event = row.node.event;
 	let t1;
@@ -105214,56 +106922,49 @@ var CheckDetail = (t0) => {
 		$[1] = t1;
 	} else t1 = $[1];
 	const explanation = t1;
+	let effectTone;
 	let t2;
-	if ($[2] !== event.action || $[3] !== row.tookEffect) {
-		t2 = row.tookEffect ? toneOfDecision(event.action) : null;
-		$[2] = event.action;
-		$[3] = row.tookEffect;
-		$[4] = t2;
-	} else t2 = $[4];
-	const effectTone = t2;
-	const t3 = event.audit ? "flagged" : null;
-	const t4 = event.status === "superseded" ? "superseded" : null;
+	let t3;
+	let t4;
 	let t5;
-	if ($[5] !== t3 || $[6] !== t4) {
-		t5 = [t3, t4].filter(Boolean);
-		$[5] = t3;
-		$[6] = t4;
-		$[7] = t5;
-	} else t5 = $[7];
-	const status = t5;
-	const reportedBy = showFunction ? event.function : null;
-	let t10;
 	let t6;
-	let t7;
-	let t8;
-	let t9;
-	if ($[8] !== effectTone || $[9] !== event.stage || $[10] !== event.suspicion || $[11] !== reportedBy || $[12] !== row || $[13] !== status) {
+	let workingTime;
+	if ($[2] !== event.action || $[3] !== event.audit || $[4] !== event.function || $[5] !== event.stage || $[6] !== event.status || $[7] !== event.suspicion || $[8] !== event.working_time || $[9] !== row || $[10] !== showFunction) {
+		effectTone = row.tookEffect ? toneOfDecision(event.action) : null;
+		const t7 = event.audit ? "flagged" : null;
+		const t8 = event.status === "superseded" ? "superseded" : null;
+		let t9;
+		if ($[18] !== t7 || $[19] !== t8) {
+			t9 = [t7, t8].filter(Boolean);
+			$[18] = t7;
+			$[19] = t8;
+			$[20] = t9;
+		} else t9 = $[20];
+		const status = t9;
+		const reportedBy = showFunction ? event.function : null;
 		const scores = event.suspicion !== null && typeof event.suspicion === "object" && Object.keys(event.suspicion).length > 1 ? sortedScores(event.suspicion) : void 0;
-		t9 = SentinelEventView_module_default.detailWrap;
-		let t11;
-		if ($[19] !== row) {
-			t11 = indent(row);
-			$[19] = row;
-			$[20] = t11;
-		} else t11 = $[20];
-		if ($[21] !== t11) {
-			t10 = { paddingLeft: t11 };
-			$[21] = t11;
+		let t10;
+		if ($[21] !== event.working_time) {
+			t10 = fmtShortDuration(event.working_time);
+			$[21] = event.working_time;
 			$[22] = t10;
 		} else t10 = $[22];
-		const t12 = effectTone === "reject" && SentinelEventView_module_default.rejectDetail;
-		const t13 = effectTone === "modify" && SentinelEventView_module_default.modifyDetail;
-		const t14 = !effectTone && event.stage === "tool_result" && SentinelEventView_module_default.afterDetail;
-		if ($[23] !== t12 || $[24] !== t13 || $[25] !== t14) {
-			t6 = clsx(SentinelEventView_module_default.detail, t12, t13, t14);
-			$[23] = t12;
-			$[24] = t13;
-			$[25] = t14;
+		workingTime = t10;
+		t5 = SentinelEventView_module_default.detailWrap;
+		let t11;
+		if ($[23] !== row) {
+			t11 = indent(row);
+			$[23] = row;
+			$[24] = t11;
+		} else t11 = $[24];
+		if ($[25] !== t11) {
+			t6 = { paddingLeft: t11 };
+			$[25] = t11;
 			$[26] = t6;
 		} else t6 = $[26];
+		t2 = clsx(SentinelEventView_module_default.detail, effectTone && toneDetailClass(effectTone), !effectTone && event.stage === "tool_result" && SentinelEventView_module_default.afterDetail);
 		if ($[27] !== reportedBy || $[28] !== status) {
-			t7 = status.length || reportedBy ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			t3 = status.length || reportedBy ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: SentinelEventView_module_default.meta,
 				children: [status.join(" · "), reportedBy ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 					status.length ? " · " : null,
@@ -105277,111 +106978,147 @@ var CheckDetail = (t0) => {
 			}) : null;
 			$[27] = reportedBy;
 			$[28] = status;
-			$[29] = t7;
-		} else t7 = $[29];
-		t8 = scores ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			$[29] = t3;
+		} else t3 = $[29];
+		t4 = scores ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SentinelEventView_module_default.scoreGrid,
-			children: scores.map(_temp$63)
+			children: scores.map(_temp3$30)
 		}) : null;
-		$[8] = effectTone;
-		$[9] = event.stage;
-		$[10] = event.suspicion;
-		$[11] = reportedBy;
-		$[12] = row;
-		$[13] = status;
-		$[14] = t10;
-		$[15] = t6;
-		$[16] = t7;
-		$[17] = t8;
-		$[18] = t9;
+		$[2] = event.action;
+		$[3] = event.audit;
+		$[4] = event.function;
+		$[5] = event.stage;
+		$[6] = event.status;
+		$[7] = event.suspicion;
+		$[8] = event.working_time;
+		$[9] = row;
+		$[10] = showFunction;
+		$[11] = effectTone;
+		$[12] = t2;
+		$[13] = t3;
+		$[14] = t4;
+		$[15] = t5;
+		$[16] = t6;
+		$[17] = workingTime;
 	} else {
-		t10 = $[14];
-		t6 = $[15];
-		t7 = $[16];
-		t8 = $[17];
-		t9 = $[18];
+		effectTone = $[11];
+		t2 = $[12];
+		t3 = $[13];
+		t4 = $[14];
+		t5 = $[15];
+		t6 = $[16];
+		workingTime = $[17];
 	}
-	let t11;
-	if ($[30] !== effectTone || $[31] !== event.error || $[32] !== event.references || $[33] !== explanation || $[34] !== makeCiteUrl) {
-		t11 = event.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	let t7;
+	if ($[30] !== effectTone || $[31] !== event.error || $[32] !== event.references || $[33] !== event.status || $[34] !== explanation || $[35] !== makeCiteUrl) {
+		t7 = event.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx(SentinelEventView_module_default.errorText, checkClasses.mono),
 			children: event.error
 		}) : explanation ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MarkdownDivWithReferences, {
 			markdown: explanation,
 			references: citeReferences(event.references, makeCiteUrl),
 			className: clsx(SentinelEventView_module_default.explanation, effectTone === "reject" && checkClasses.rejectReason)
-		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		}) : event.status === "reported" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SentinelEventView_module_default.noExplanation,
 			children: "No explanation recorded."
-		});
+		}) : null;
 		$[30] = effectTone;
 		$[31] = event.error;
 		$[32] = event.references;
-		$[33] = explanation;
-		$[34] = makeCiteUrl;
-		$[35] = t11;
-	} else t11 = $[35];
-	let t12;
-	if ($[36] !== event.message) {
-		t12 = event.message ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: SentinelEventView_module_default.labelled,
-			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: clsx(checkClasses.label, checkClasses.rejectText),
-				children: "told the agent"
-			}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: event.message })]
-		}) : null;
-		$[36] = event.message;
-		$[37] = t12;
-	} else t12 = $[37];
-	let t13;
-	if ($[38] !== event.modified) {
-		t13 = event.modified ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: SentinelEventView_module_default.labelled,
-			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
-				className: clsx(checkClasses.label, checkClasses.modifyText),
-				children: "modified"
-			}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		$[33] = event.status;
+		$[34] = explanation;
+		$[35] = makeCiteUrl;
+		$[36] = t7;
+	} else t7 = $[36];
+	let t8;
+	if ($[37] !== event.message) {
+		t8 = event.message ? {
+			label: "Told the agent",
+			value: event.message
+		} : null;
+		$[37] = event.message;
+		$[38] = t8;
+	} else t8 = $[38];
+	let t9;
+	if ($[39] !== event.modified) {
+		t9 = event.modified ? {
+			label: "Modified",
+			value: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: checkClasses.mono,
 				children: replacementText(event.modified)
-			})]
-		}) : null;
-		$[38] = event.modified;
-		$[39] = t13;
-	} else t13 = $[39];
-	let t14;
-	if ($[40] !== t11 || $[41] !== t12 || $[42] !== t13 || $[43] !== t6 || $[44] !== t7 || $[45] !== t8) {
-		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t6,
+			})
+		} : null;
+		$[39] = event.modified;
+		$[40] = t9;
+	} else t9 = $[40];
+	let t10;
+	if ($[41] !== workingTime) {
+		t10 = workingTime ? {
+			label: "Working time",
+			value: workingTime
+		} : null;
+		$[41] = workingTime;
+		$[42] = t10;
+	} else t10 = $[42];
+	let t11;
+	if ($[43] !== event.completed || $[44] !== event.remote) {
+		t11 = event.completed && !event.remote ? {
+			label: "Completed",
+			value: formatDateTime$1(new Date(event.completed))
+		} : null;
+		$[43] = event.completed;
+		$[44] = event.remote;
+		$[45] = t11;
+	} else t11 = $[45];
+	let t12;
+	if ($[46] !== event.remote || $[47] !== t10 || $[48] !== t11 || $[49] !== t8 || $[50] !== t9) {
+		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Facts, { facts: [
+			t8,
+			t9,
+			t10,
+			t11,
+			...event.remote ? remoteFacts(event.remote) : []
+		] });
+		$[46] = event.remote;
+		$[47] = t10;
+		$[48] = t11;
+		$[49] = t8;
+		$[50] = t9;
+		$[51] = t12;
+	} else t12 = $[51];
+	let t13;
+	if ($[52] !== t12 || $[53] !== t2 || $[54] !== t3 || $[55] !== t4 || $[56] !== t7) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t2,
 			children: [
+				t3,
+				t4,
 				t7,
-				t8,
-				t11,
-				t12,
-				t13
+				t12
 			]
 		});
-		$[40] = t11;
-		$[41] = t12;
-		$[42] = t13;
-		$[43] = t6;
-		$[44] = t7;
-		$[45] = t8;
-		$[46] = t14;
-	} else t14 = $[46];
-	let t15;
-	if ($[47] !== t10 || $[48] !== t14 || $[49] !== t9) {
-		t15 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: t9,
-			style: t10,
-			children: t14
+		$[52] = t12;
+		$[53] = t2;
+		$[54] = t3;
+		$[55] = t4;
+		$[56] = t7;
+		$[57] = t13;
+	} else t13 = $[57];
+	let t14;
+	if ($[58] !== t13 || $[59] !== t5 || $[60] !== t6) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: t5,
+			style: t6,
+			children: t13
 		});
-		$[47] = t10;
-		$[48] = t14;
-		$[49] = t9;
-		$[50] = t15;
-	} else t15 = $[50];
-	return t15;
+		$[58] = t13;
+		$[59] = t5;
+		$[60] = t6;
+		$[61] = t14;
+	} else t14 = $[61];
+	return t14;
 };
+var toneDetailClass = (tone) => tone === "reject" ? SentinelEventView_module_default.rejectDetail : tone === "modify" ? SentinelEventView_module_default.modifyDetail : void 0;
 /** Paths of the instances that reported from more than one function on this step. */ var groupedPaths = (rows) => {
 	const functions = /* @__PURE__ */ new Map();
 	for (const { node } of rows) {
@@ -105474,46 +107211,72 @@ var isInactive = (event) => event.status !== "reported";
 	return t11;
 };
 /** A step outside any tool panel, e.g. a model-stage step, as an event row. */ var SentinelStepRow = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(10);
+	const $ = (0, import_compiler_runtime.c)(16);
 	const { step, context, eventNodeId, className } = t0;
 	let t1;
-	if ($[0] !== context || $[1] !== step) {
-		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelInset, {
+	if ($[0] !== step.workingTime) {
+		t1 = fmtShortDuration(step.workingTime);
+		$[0] = step.workingTime;
+		$[1] = t1;
+	} else t1 = $[1];
+	const duration = t1;
+	let t2;
+	if ($[2] !== duration || $[3] !== step) {
+		t2 = duration ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+			title: stepTimeTitle(step),
+			children: [
+				"Sentinel (",
+				/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+					className: SentinelEventView_module_default.titleTime,
+					children: duration
+				}),
+				")"
+			]
+		}) : "Sentinel";
+		$[2] = duration;
+		$[3] = step;
+		$[4] = t2;
+	} else t2 = $[4];
+	let t3;
+	if ($[5] !== context || $[6] !== step) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelInset, {
 			step,
 			region: "output",
-			context
+			context,
+			showTime: false
 		});
-		$[0] = context;
-		$[1] = step;
-		$[2] = t1;
-	} else t1 = $[2];
-	const t2 = stageLabels[step.stage];
-	let t3;
-	if ($[3] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		$[5] = context;
+		$[6] = step;
+		$[7] = t3;
+	} else t3 = $[7];
+	const t4 = sentinelStageLabels[step.stage];
+	let t5;
+	if ($[8] !== t4) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: "text-style-secondary",
-			children: t2
+			children: t4
 		});
-		$[3] = t2;
-		$[4] = t3;
-	} else t3 = $[4];
-	let t4;
-	if ($[5] !== className || $[6] !== eventNodeId || $[7] !== t1 || $[8] !== t3) {
-		t4 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
+		$[8] = t4;
+		$[9] = t5;
+	} else t5 = $[9];
+	let t6;
+	if ($[10] !== className || $[11] !== eventNodeId || $[12] !== t2 || $[13] !== t3 || $[14] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventRow, {
 			eventNodeId,
-			title: "Sentinel",
+			title: t2,
 			icon: "sentinel",
 			className,
-			below: t1,
-			children: t3
+			below: t3,
+			children: t5
 		});
-		$[5] = className;
-		$[6] = eventNodeId;
-		$[7] = t1;
-		$[8] = t3;
-		$[9] = t4;
-	} else t4 = $[9];
-	return t4;
+		$[10] = className;
+		$[11] = eventNodeId;
+		$[12] = t2;
+		$[13] = t3;
+		$[14] = t5;
+		$[15] = t6;
+	} else t6 = $[15];
+	return t6;
 };
 /** A sentinel step outside any tool panel, e.g. a model-stage step. */ var SentinelEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(8);
@@ -105541,12 +107304,6 @@ var isInactive = (event) => event.status !== "reported";
 	} else t2 = $[7];
 	return t2;
 };
-var stageLabels = {
-	model_input: "model input",
-	model_output: "model output",
-	tool_call: "before call",
-	tool_result: "after call"
-};
 var rejectLook = {
 	icon: "sentinelFill",
 	tone: "reject",
@@ -105573,6 +107330,11 @@ var verdictLooks = {
 	cancelled: {
 		icon: "sentinel",
 		word: "Cancelled",
+		tone: "neutral"
+	},
+	unjudged: {
+		icon: "sentinel",
+		word: "Not judged",
 		tone: "neutral"
 	},
 	superseded: {
@@ -105614,7 +107376,15 @@ var verdictLooks = {
 	word: "Escalated (no handler; proceeded)",
 	tone: "neutral"
 };
-var lookOf = (step) => step.verdict === "escalate" && step.returned ? unhandledEscalateLook : verdictLooks[step.verdict];
+/** A status a later Inspect adds records no report, so it reads as one. */ var unknownStatusLook = (status) => ({
+	icon: "sentinel",
+	word: status,
+	tone: "neutral"
+});
+var lookOf = ({ verdict, returned }) => {
+	if (isUnknownStatusVerdict(verdict)) return unknownStatusLook(verdict.slice(7));
+	return verdict === "escalate" && returned ? unhandledEscalateLook : verdictLooks[verdict];
+};
 var toneOfDecision = (decision) => {
 	switch (decision) {
 		case "reject":
@@ -105633,7 +107403,20 @@ var decisionClass = (decision) => {
 		case "proceed": return SentinelEventView_module_default.proceed;
 	}
 };
-function _temp$63(t0) {
+function _temp$61(fact) {
+	return fact !== null;
+}
+function _temp2$40(t0) {
+	const { label, value } = t0;
+	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: clsx(checkClasses.label, SentinelEventView_module_default.factLabel),
+		children: label
+	}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		className: SentinelEventView_module_default.factValue,
+		children: value
+	})] }, label);
+}
+function _temp3$30(t0) {
 	const [dimension, value] = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: SentinelEventView_module_default.scoreName,
@@ -105664,7 +107447,7 @@ function _temp$63(t0) {
 	const text = t2;
 	let t3;
 	if ($[4] !== childNodes) {
-		t3 = childNodes.map(_temp$62);
+		t3 = childNodes.map(_temp$60);
 		$[4] = childNodes;
 		$[5] = t3;
 	} else t3 = $[5];
@@ -105730,7 +107513,7 @@ var summarize = (children) => {
 	if (children.length === 1) return "1 event";
 	else return `${children.length} events`;
 };
-function _temp$62(child) {
+function _temp$60(child) {
 	return child.id;
 }
 // ../../packages/inspect-components/src/transcript/state/StateDiffView.tsx
@@ -105786,7 +107569,7 @@ var DiffChildren = (t0) => {
 	} else t2 = $[1];
 	let t3;
 	if ($[2] !== entry.children) {
-		t3 = entry.children.map(_temp$61);
+		t3 = entry.children.map(_temp$59);
 		$[2] = entry.children;
 		$[3] = t3;
 	} else t3 = $[3];
@@ -105930,7 +107713,7 @@ var DiffValue = (t0) => {
 	} else t2 = $[3];
 	return t2;
 };
-function _temp$61(child) {
+function _temp$59(child) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(DiffRow, { child }, child.id);
 }
 var StateEventView_module_default = {
@@ -105941,8 +107724,8 @@ var StateEventView_module_default = {
 /**
 * Renders the StateEventView component.
 */ var StateEventView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(27);
-	const { eventNode, className, onAutoCollapse, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(22);
+	const { eventNode, className, eventCallbacks } = t0;
 	const event = eventNode.event;
 	let t1;
 	if ($[0] !== event.changes) {
@@ -105962,103 +107745,67 @@ var StateEventView_module_default = {
 	} else t2 = $[5];
 	const changePreview = t2;
 	const title = event.event === "state" ? "State Updated" : "Store Updated";
-	let t3;
+	const t3 = eventNode.id;
 	let t4;
-	if ($[6] !== changePreview || $[7] !== eventNode.id || $[8] !== onAutoCollapse) {
-		t3 = () => {
-			if (changePreview === void 0 && onAutoCollapse) onAutoCollapse(eventNode.id);
-		};
-		t4 = [
-			changePreview,
-			onAutoCollapse,
-			eventNode.id
-		];
-		$[6] = changePreview;
-		$[7] = eventNode.id;
-		$[8] = onAutoCollapse;
-		$[9] = t3;
-		$[10] = t4;
-	} else {
-		t3 = $[9];
-		t4 = $[10];
-	}
-	(0, import_react.useEffect)(t3, t4);
-	const t5 = eventNode.id;
+	if ($[6] !== event.timestamp) {
+		t4 = event.timestamp ? formatDateTime$1(new Date(event.timestamp)) : void 0;
+		$[6] = event.timestamp;
+		$[7] = t4;
+	} else t4 = $[7];
+	const t5 = !changePreview ? summary : void 0;
 	let t6;
-	if ($[11] !== event.timestamp) {
-		t6 = event.timestamp ? formatDateTime$1(new Date(event.timestamp)) : void 0;
-		$[11] = event.timestamp;
-		$[12] = t6;
-	} else t6 = $[12];
-	const t7 = !changePreview ? summary : void 0;
-	let t8;
-	if ($[13] !== changePreview) {
-		t8 = changePreview ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	if ($[8] !== changePreview) {
+		t6 = changePreview ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Summary",
 			className: clsx(StateEventView_module_default.summary),
 			children: changePreview
 		}) : void 0;
-		$[13] = changePreview;
-		$[14] = t8;
-	} else t8 = $[14];
-	const t9 = event.changes;
-	let t10;
-	if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = clsx(StateEventView_module_default.diff);
-		$[15] = t10;
-	} else t10 = $[15];
-	let t11;
-	if ($[16] !== event.changes) {
-		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateDiffView, {
-			changes: t9,
+		$[8] = changePreview;
+		$[9] = t6;
+	} else t6 = $[9];
+	const t7 = event.changes;
+	let t8;
+	if ($[10] === Symbol.for("react.memo_cache_sentinel")) {
+		t8 = clsx(StateEventView_module_default.diff);
+		$[10] = t8;
+	} else t8 = $[10];
+	let t9;
+	if ($[11] !== event.changes) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateDiffView, {
+			changes: t7,
 			"data-name": "Diff",
-			className: t10
+			className: t8
 		});
-		$[16] = event.changes;
-		$[17] = t11;
-	} else t11 = $[17];
-	let t12;
-	if ($[18] !== className || $[19] !== eventCallbacks || $[20] !== eventNode.id || $[21] !== t11 || $[22] !== t6 || $[23] !== t7 || $[24] !== t8 || $[25] !== title) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
-			eventNodeId: t5,
+		$[11] = event.changes;
+		$[12] = t9;
+	} else t9 = $[12];
+	let t10;
+	if ($[13] !== className || $[14] !== eventCallbacks || $[15] !== eventNode.id || $[16] !== t4 || $[17] !== t5 || $[18] !== t6 || $[19] !== t9 || $[20] !== title) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
+			eventNodeId: t3,
 			title,
 			className,
-			subTitle: t6,
-			text: t7,
+			subTitle: t4,
+			text: t5,
 			collapsibleContent: true,
 			eventCallbacks,
-			children: [t8, t11]
+			children: [t6, t9]
 		});
-		$[18] = className;
-		$[19] = eventCallbacks;
-		$[20] = eventNode.id;
-		$[21] = t11;
-		$[22] = t6;
-		$[23] = t7;
-		$[24] = t8;
-		$[25] = title;
-		$[26] = t12;
-	} else t12 = $[26];
-	return t12;
+		$[13] = className;
+		$[14] = eventCallbacks;
+		$[15] = eventNode.id;
+		$[16] = t4;
+		$[17] = t5;
+		$[18] = t6;
+		$[19] = t9;
+		$[20] = title;
+		$[21] = t10;
+	} else t10 = $[21];
+	return t10;
 };
-/**
-* Renders the value of a change based on its type.
-*/ var generatePreview = (changes, isStore, eventNodeId) => {
-	const results = [];
-	for (const changeType of [...RenderableChangeTypes, ...isStore ? StoreSpecificRenderableTypes : []]) if (changeType.signature) {
-		if (matchesChangeSignature(changes, changeType.signature)) {
-			const el = changeType.render(changes, eventNodeId);
-			results.push(el);
-			break;
-		}
-	} else if (changeType.match) {
-		if (changeType.match(changes)) {
-			const el = changeType.render(changes, eventNodeId);
-			results.push(el);
-			break;
-		}
-	}
-	return results.length > 0 ? results : void 0;
+var generatePreview = (changes, isStore, eventNodeId) => {
+	const changeType = findChangeRenderer(changes, isStore);
+	return changeType ? [changeType.render(changes, eventNodeId)] : void 0;
 };
 /**
 * Renders the value of a change based on its type.
@@ -106183,7 +107930,7 @@ var SubtaskEventView = (t0) => {
 	} else t4 = $[17];
 	let t5;
 	if ($[18] !== childNodes) {
-		t5 = childNodes.map(_temp$60);
+		t5 = childNodes.map(_temp$58);
 		$[18] = childNodes;
 		$[19] = t5;
 	} else t5 = $[19];
@@ -106296,7 +108043,7 @@ var Rendered = (t0) => {
 	if (Array.isArray(values)) {
 		let t1;
 		if ($[0] !== values) {
-			t1 = values.map(_temp2$43);
+			t1 = values.map(_temp2$39);
 			$[0] = values;
 			$[1] = t1;
 		} else t1 = $[1];
@@ -106332,10 +108079,10 @@ var None = () => {
 	} else t0 = $[0];
 	return t0;
 };
-function _temp$60(child) {
+function _temp$58(child) {
 	return child.id;
 }
-function _temp2$43(val, index) {
+function _temp2$39(val, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Rendered, { values: val }, index);
 }
 var SwarmEventView_module_default = {
@@ -106809,13 +108556,17 @@ var IDLE_THRESHOLD_MS = 3e5;
 	const sorted = [...content].sort((a, b) => a.startTime().getTime() - b.startTime().getTime());
 	let idleMs = 0;
 	for (const child of sorted) idleMs += child.idleTime() * 1e3;
-	const firstGap = sorted[0].startTime().getTime() - startTime.getTime();
+	const [first, ...rest] = sorted;
+	if (!first) return 0;
+	const firstGap = first.startTime().getTime() - startTime.getTime();
 	if (firstGap > IDLE_THRESHOLD_MS) idleMs += firstGap;
-	for (let i = 1; i < sorted.length; i++) {
-		const gap = sorted[i].startTime().getTime() - sorted[i - 1].endTime().getTime();
+	let previous = first;
+	for (const child of rest) {
+		const gap = child.startTime().getTime() - previous.endTime().getTime();
 		if (gap > IDLE_THRESHOLD_MS) idleMs += gap;
+		previous = child;
 	}
-	const lastGap = endTime.getTime() - sorted[sorted.length - 1].endTime().getTime();
+	const lastGap = endTime.getTime() - previous.endTime().getTime();
 	if (lastGap > IDLE_THRESHOLD_MS) idleMs += lastGap;
 	return Math.max(0, idleMs / 1e3);
 }
@@ -106861,8 +108612,9 @@ var IDLE_THRESHOLD_MS = 3e5;
 		spansById.set(span.id, span);
 	}
 	for (const event of events) if (event.event === "span_begin") {
-		const span = spansById.get(event.id);
-		if (span.parentId && spansById.has(span.parentId)) spansById.get(span.parentId).children.push(span);
+		const span = expectDefined(spansById.get(event.id), "a begun span");
+		const parent = span.parentId ? spansById.get(span.parentId) : void 0;
+		if (parent) parent.children.push(span);
 		else if (spanStack.length > 0) {
 			const currentSpan = spanStack[spanStack.length - 1];
 			if (currentSpan) currentSpan.children.push(span);
@@ -106874,7 +108626,8 @@ var IDLE_THRESHOLD_MS = 3e5;
 		if (spanStack.length > 0) spanStack.pop();
 	} else {
 		const spanId = event.span_id;
-		if (spanId && spansById.has(spanId)) spansById.get(spanId).children.push(event);
+		const owner = spanId ? spansById.get(spanId) : void 0;
+		if (owner) owner.children.push(event);
 		else if (spanStack.length > 0) {
 			const currentSpan = spanStack[spanStack.length - 1];
 			if (currentSpan) currentSpan.children.push(event);
@@ -107000,9 +108753,10 @@ function eventToNode(event) {
 */ function unwrapSolverSpan(span) {
 	while (span.type === "solver") {
 		const agentChildren = span.children.filter((child) => isSpanNode(child) && child.type === "agent");
-		if (agentChildren.length !== 1) break;
+		const [onlyAgent] = agentChildren;
+		if (agentChildren.length !== 1 || !onlyAgent) break;
 		if (span.children.some((c) => !isSpanNode(c) && c.event !== "state" && c.event !== "store")) break;
-		span = agentChildren[0];
+		span = onlyAgent;
 	}
 	return span;
 }
@@ -107038,7 +108792,7 @@ function eventToNode(event) {
 			for (const item of otherItems) if (isSpanNode(item) && !isAgentSpan(item)) {
 				const orphanContent = [];
 				unrollSpan(item, orphanContent);
-				for (let i = orphanContent.length - 1; i >= 0; i--) children.unshift(orphanContent[i]);
+				for (const orphan of orphanContent.reverse()) children.unshift(orphan);
 			} else {
 				const node = treeItemToNode(item);
 				if (node !== null) children.unshift(node);
@@ -107177,12 +108931,7 @@ function eventToNode(event) {
 /**
 * Check whether a ModelEvent's output contains tool calls.
 */ function hasToolCalls(event) {
-	const choices = event.output.choices;
-	if (choices.length > 0) {
-		const msg = choices[0].message;
-		if (msg.tool_calls && msg.tool_calls.length > 0) return true;
-	}
-	return false;
+	return (event.output.choices[0]?.message.tool_calls?.length ?? 0) > 0;
 }
 /**
 * Wrap foreign-prompt model calls as synthetic utility spans.
@@ -107389,8 +109138,7 @@ function isWarmupCall(event) {
 * 3. Bridge flow: next ModelEvent's input has tool message with function === span.name
 */ function extractAgentResults(parent) {
 	const content = parent.content;
-	for (let i = 0; i < content.length; i++) {
-		const item = content[i];
+	for (const [i, item] of content.entries()) {
 		if (item.type !== "span") continue;
 		if (item.spanType !== "agent") {
 			extractAgentResults(item);
@@ -107406,8 +109154,7 @@ function isWarmupCall(event) {
 			break;
 		}
 		const toolCallId = item.id.startsWith("agent-") ? item.id.slice(6) : null;
-		if (!item.agentResult && toolCallId) for (let j = i + 1; j < content.length; j++) {
-			const nextItem = content[j];
+		if (!item.agentResult && toolCallId) for (let j = i + 1, nextItem = content[j]; nextItem; nextItem = content[++j]) {
 			if (nextItem.type !== "event") continue;
 			if (nextItem.event.event === "model") {
 				const modelEvent = nextItem.event;
@@ -107557,20 +109304,18 @@ function isSingleSpan(span) {
 * time range, then starts a new cluster when a gap is found.
 * Input must be sorted by start time.
 */ function partitionIntoClusters(sorted) {
-	if (sorted.length === 0) return [];
+	const [head, ...rest] = sorted;
+	if (!head) return [];
 	const clusters = [];
-	let current = [sorted[0]];
-	let clusterEnd = sorted[0].endTime().getTime();
-	for (let i = 1; i < sorted.length; i++) {
-		const span = sorted[i];
-		if (span.startTime().getTime() < clusterEnd + OVERLAP_TOLERANCE_MS) {
-			current.push(span);
-			clusterEnd = Math.max(clusterEnd, span.endTime().getTime());
-		} else {
-			clusters.push(current);
-			current = [span];
-			clusterEnd = span.endTime().getTime();
-		}
+	let current = [head];
+	let clusterEnd = head.endTime().getTime();
+	for (const span of rest) if (span.startTime().getTime() < clusterEnd + OVERLAP_TOLERANCE_MS) {
+		current.push(span);
+		clusterEnd = Math.max(clusterEnd, span.endTime().getTime());
+	} else {
+		clusters.push(current);
+		current = [span];
+		clusterEnd = span.endTime().getTime();
 	}
 	clusters.push(current);
 	return clusters;
@@ -107638,12 +109383,13 @@ function buildParentRow(node) {
 	const entries = [];
 	for (const [displayName, spans] of groups) {
 		const sorted = [...spans].sort(compareSpansByTime);
+		const [first] = sorted;
+		if (!first) continue;
 		const baseName = displayName.toLowerCase();
 		const hasParallel = partitionIntoClusters(sorted).some((c) => c.length > 1);
-		const groupStartTime = sorted[0].startTime(false);
+		const groupStartTime = first.startTime(false);
 		if (!hasParallel) {
 			const rowSpans = sorted.map((s) => ({ agent: s }));
-			const first = sorted[0];
 			const endTime = sorted.reduce((latest, s) => s.endTime(false).getTime() > latest.getTime() ? s.endTime(false) : latest, first.endTime(false));
 			entries.push({
 				displayName,
@@ -107658,10 +109404,11 @@ function buildParentRow(node) {
 			});
 		} else {
 			const lanes = assignToLanes(sorted);
-			if (lanes.length === 1) {
-				const laneSpans = lanes[0];
+			const [onlyLane] = lanes;
+			if (lanes.length === 1 && onlyLane) {
+				const laneSpans = onlyLane;
 				const rowSpans = laneSpans.map((s) => ({ agent: s }));
-				const first = laneSpans[0];
+				const [first] = laneSpans;
 				const endTime = laneSpans.reduce((latest, s) => s.endTime(false).getTime() > latest.getTime() ? s.endTime(false) : latest, first.endTime(false));
 				entries.push({
 					displayName,
@@ -107674,10 +109421,9 @@ function buildParentRow(node) {
 					groupStartTime,
 					laneIndex: -1
 				});
-			} else for (let i = 0; i < lanes.length; i++) {
-				const laneSpans = lanes[i];
+			} else for (const [i, laneSpans] of lanes.entries()) {
 				const rowSpans = laneSpans.map((s) => ({ agent: s }));
-				const first = laneSpans[0];
+				const [first] = laneSpans;
 				const endTime = laneSpans.reduce((latest, s) => s.endTime(false).getTime() > latest.getTime() ? s.endTime(false) : latest, first.endTime(false));
 				entries.push({
 					displayName: `${displayName} ${i + 1}`,
@@ -107695,8 +109441,7 @@ function buildParentRow(node) {
 	}
 	entries.sort((a, b) => a.groupStartTime.getTime() - b.groupStartTime.getTime() || a.laneIndex - b.laneIndex || compareByTime(a, b));
 	const result = [];
-	if (showBranches) for (const node of nodes) for (let i = 0; i < node.branches.length; i++) {
-		const branch = node.branches[i];
+	if (showBranches) for (const node of nodes) for (const [i, branch] of node.branches.entries()) {
 		const label = `${branchPrefix}${i + 1}`;
 		const branchSpan = createBranchSpan(branch, label);
 		const branchKey = `${parentKey}/branch-${branch.branchedFrom}-${i + 1}`;
@@ -107828,11 +109573,12 @@ function buildParentRow(node) {
 	if (!parsed) return void 0;
 	const row = findRowByKey(rows, parsed.rowKey);
 	if (!row) return void 0;
-	const allAgents = (parsed.spanIndex !== null ? row.spans[parsed.spanIndex] ? [row.spans[parsed.spanIndex]] : [] : row.spans).flatMap(getAgents);
-	if (allAgents.length === 0) return void 0;
-	if (parsed.regionIndex !== null && allAgents.length === 1) {
-		const agent = allAgents[0];
-		const region = computeCompactionRegions(agent.content)[parsed.regionIndex];
+	const selectedSpan = parsed.spanIndex !== null ? row.spans[parsed.spanIndex] : void 0;
+	const allAgents = (parsed.spanIndex !== null ? selectedSpan ? [selectedSpan] : [] : row.spans).flatMap(getAgents);
+	const [firstAgent, ...otherAgents] = allAgents;
+	if (!firstAgent) return void 0;
+	if (parsed.regionIndex !== null && otherAgents.length === 0) {
+		const region = computeCompactionRegions(firstAgent.content)[parsed.regionIndex];
 		if (region && region.length > 0) {
 			const times = region.flatMap((item) => item.type === "event" ? [item.startTime(), item.endTime()] : [item.startTime(), item.endTime()]);
 			return {
@@ -107842,18 +109588,17 @@ function buildParentRow(node) {
 			};
 		}
 	}
-	if (allAgents.length === 1) {
-		const agent = allAgents[0];
+	if (otherAgents.length === 0) {
+		const agent = firstAgent;
 		return {
 			startTime: agent.startTime(false),
 			endTime: agent.endTime(false),
 			totalTokens: agent.totalTokens(false)
 		};
 	}
-	let envStart = allAgents[0].startTime(false);
-	let envEnd = allAgents[0].endTime(false);
-	for (let i = 1; i < allAgents.length; i++) {
-		const a = allAgents[i];
+	let envStart = firstAgent.startTime(false);
+	let envEnd = firstAgent.endTime(false);
+	for (const a of otherAgents) {
 		if (a.startTime(false) < envStart) envStart = a.startTime(false);
 		if (a.endTime(false) > envEnd) envEnd = a.endTime(false);
 	}
@@ -107900,13 +109645,15 @@ function buildParentRow(node) {
 	const branchPrefix = options?.branchPrefix ?? "";
 	const events = [];
 	const sourceSpans = /* @__PURE__ */ new Map();
-	if (spans.length === 1) {
-		const span = spans[0];
+	const [onlySpan] = spans;
+	if (spans.length === 1 && onlySpan) {
+		const span = onlySpan;
 		const agentSpanId = span.spanType === "agent" ? span.id : void 0;
 		let content = span.content;
 		if (regionIndex !== null) {
 			const regions = computeCompactionRegions(span.content);
-			if (regionIndex >= 0 && regionIndex < regions.length) content = regions[regionIndex];
+			const region = regionIndex >= 0 ? regions[regionIndex] : void 0;
+			if (region) content = region;
 		}
 		collectFromContent(content, events, sourceSpans, agentSpanId, includeUtility, showBranches, span.branches.length > 0 ? span.branches : void 0, branchPrefix, false);
 	} else collectFromContent(spans, events, sourceSpans, void 0, includeUtility, showBranches, void 0, branchPrefix);
@@ -108042,8 +109789,7 @@ function collectFromContent(content, out, sourceSpans, skipAgentSpanId, includeU
 * Branch keys follow the pattern `"parentKey/branch-{branchedFrom}-{index}"`.
 * Returns null if the key doesn't contain a branch segment.
 */ function getParentKeyFromBranch(branchKey) {
-	const match = /^(.+)\/branch-[^/]+$/.exec(branchKey);
-	return match ? match[1] : null;
+	return /^(.+)\/branch-[^/]+$/.exec(branchKey)?.[1] ?? null;
 }
 /**
 * Shallow shape check for fork_nav metadata read off an event. Deliberately
@@ -108066,13 +109812,13 @@ function rowSpan(row) {
 		k = parent;
 	}
 	const segs = [];
-	for (let i = 0; i < keys.length; i++) {
-		const span = rowSpan(byKey.get(keys[i]));
+	for (const [i, key] of keys.entries()) {
+		const span = rowSpan(byKey.get(key));
 		if (!span) return segs;
 		const next = rowSpan(byKey.get(keys[i + 1] ?? ""));
 		segs.push({
 			span,
-			rowKey: keys[i],
+			rowKey: key,
 			cutAnchor: next?.branchedFrom ?? null
 		});
 	}
@@ -108123,8 +109869,9 @@ function rowSpan(row) {
 * and caps at "first, second +N".
 */ function forkNavLabel(groups) {
 	const children = groups.flatMap((g) => g.options.slice(1));
-	if (children.length <= 2) return children.map((c) => c.label).join(", ");
-	return `${children[0].label} +${children.length - 1}`;
+	const [first] = children;
+	if (children.length <= 2 || !first) return children.map((c) => c.label).join(", ");
+	return `${first.label} +${children.length - 1}`;
 }
 /**
 * Collect events for the root→selected path, emitting an inline fork navigator
@@ -108138,8 +109885,7 @@ function rowSpan(row) {
 	const sourceSpans = /* @__PURE__ */ new Map();
 	const path = buildPath(rows, selectedRowKey);
 	let lastNavSegIdx = null;
-	for (let segIdx = 0; segIdx < path.length; segIdx++) {
-		const seg = path[segIdx];
+	for (const [segIdx, seg] of path.entries()) {
 		const nextRowKey = path[segIdx + 1]?.rowKey;
 		const forks = branchesByAnchor(seg.span, seg.rowKey);
 		const suffix = `:${seg.span.id}`;
@@ -108156,8 +109902,7 @@ function rowSpan(row) {
 				options,
 				selectedIndex: Math.max(0, sel)
 			};
-			let i = events.length - 1;
-			while (i >= 0 && events[i].event === "anchor") i--;
+			const i = events.findLastIndex((e) => e.event !== "anchor");
 			const last = events[i];
 			const prev = events[i - 1];
 			if (lastNavSegIdx === segIdx && last && prev && last.event === "span_end" && prev.event === "span_begin" && prev.type === "fork_nav" && last.span_id === prev.span_id && prev.parent_id === parentId) {
@@ -108241,8 +109986,7 @@ function rowSpan(row) {
 	const keys = /* @__PURE__ */ new Map();
 	for (const row of rows) {
 		const hasMultipleSpans = row.spans.length > 1;
-		for (let i = 0; i < row.spans.length; i++) {
-			const rowSpan = row.spans[i];
+		for (const [i, rowSpan] of row.spans.entries()) {
 			const selectKey = hasMultipleSpans ? buildSelectionKey(row.key, i) : row.key;
 			if (isSingleSpan(rowSpan)) keys.set(rowSpan.agent.id, { key: selectKey });
 			else for (const agent of getAgents(rowSpan)) keys.set(agent.id, { key: selectKey });
@@ -108257,18 +110001,14 @@ function rowSpan(row) {
 */ function findTerminatorTool(events, trajectorySpanId) {
 	let begin = -1;
 	let end = -1;
-	for (let i = 0; i < events.length; i++) {
-		const e = events[i];
+	for (const [i, e] of events.entries()) {
 		if (e.span_id !== trajectorySpanId) continue;
 		if (e.event === "span_begin" && begin === -1) begin = i;
 		else if (e.event === "span_end") end = i;
 	}
 	if (begin === -1 || end === -1) return null;
-	for (let i = end - 1; i > begin; i--) {
-		const e = events[i];
-		if (e.event === "tool") return e.function;
-	}
-	return null;
+	const tool = events.slice(begin + 1, end).findLast((e) => e.event === "tool");
+	return tool?.event === "tool" ? tool.function : null;
 }
 /**
 * Walks the EventNode tree and attaches sourceSpan to any span_begin node
@@ -108401,7 +110141,7 @@ var ToolEventView = (t0) => {
 	const notRun = t1;
 	let t2;
 	if ($[13] !== childNodes) {
-		const lastModel = childNodes.findLast(_temp$59);
+		const lastModel = childNodes.findLast(_temp$57);
 		t2 = lastModel ? eventNodeOf(lastModel, "model") : void 0;
 		$[13] = childNodes;
 		$[14] = t2;
@@ -108543,7 +110283,7 @@ var ToolEventView = (t0) => {
 	} else t15 = $[56];
 	let t16;
 	if ($[57] !== childNodes) {
-		t16 = childNodes.map(_temp2$42);
+		t16 = childNodes.map(_temp2$38);
 		$[57] = childNodes;
 		$[58] = t16;
 	} else t16 = $[58];
@@ -108628,10 +110368,10 @@ var ToolEventView = (t0) => {
 	} else t21 = $[81];
 	return t21;
 };
-function _temp$59(e) {
+function _temp$57(e) {
 	return e.event.event === "model";
 }
-function _temp2$42(child) {
+function _temp2$38(child) {
 	return child.id;
 }
 function _temp3$29(m) {
@@ -108670,8 +110410,12 @@ function _temp3$29(m) {
 			continue;
 		}
 		const depth = node.depth;
-		while (shallowerStack.length > 0 && shallowerStack[shallowerStack.length - 1].depth >= depth) shallowerStack.pop();
-		const prevShallower = shallowerStack.length > 0 ? shallowerStack[shallowerStack.length - 1].index : -1;
+		let top = shallowerStack.at(-1);
+		while (top && top.depth >= depth) {
+			shallowerStack.pop();
+			top = shallowerStack.at(-1);
+		}
+		const prevShallower = top ? top.index : -1;
 		shallowerStack.push({
 			index: i,
 			depth
@@ -108710,8 +110454,12 @@ function toolIdsAtLevel(eventNodes, idOf) {
 		const node = eventNodes[i];
 		if (!node) continue;
 		const depth = node.depth;
-		while (shallowerStack.length > 0 && shallowerStack[shallowerStack.length - 1].depth >= depth) shallowerStack.pop();
-		const parent = shallowerStack.length > 0 ? shallowerStack[shallowerStack.length - 1].index : -1;
+		let top = shallowerStack.at(-1);
+		while (top && top.depth >= depth) {
+			shallowerStack.pop();
+			top = shallowerStack.at(-1);
+		}
+		const parent = top ? top.index : -1;
 		shallowerStack.push({
 			index: i,
 			depth
@@ -108763,8 +110511,7 @@ function toolIdsAtLevel(eventNodes, idOf) {
 */ function correctRetryTimestamps(events) {
 	const lastModelTs = /* @__PURE__ */ new Map();
 	let result = null;
-	for (let i = 0; i < events.length; i++) {
-		const e = events[i];
+	for (const [i, e] of events.entries()) {
 		if (e.event !== "model") continue;
 		if (!e.timestamp) continue;
 		const epoch = Date.parse(e.timestamp);
@@ -108784,49 +110531,6 @@ function toolIdsAtLevel(eventNodes, idOf) {
 	}
 	return result ?? events;
 }
-// ../../packages/inspect-components/src/transcript/transform/collapse.ts
-/**
-* Collapse policy for the transcript event tree: which nodes start collapsed
-* by default, and which nodes are collapsible at all (for bulk collapse).
-* Pure functions over EventNode trees; no React.
-*/ var collapseFilters = [
-	(event) => event.type === "solver" && event.name === "system_message",
-	(event) => {
-		if (event.event === "step" || event.event === "span_begin") return event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "init" || event.name === "sample_init";
-		return false;
-	},
-	(event) => event.event === "tool" && !event.agent && !event.failed,
-	(event) => event.event === "subtask"
-];
-/**
-* Compute the node IDs that start collapsed by default (system messages,
-* init spans, successful non-agent tool calls, subtasks).
-*/ var computeDefaultCollapsedIds = (eventNodes) => {
-	const defaultCollapsedIds = {};
-	const findCollapsibleEvents = (nodes) => {
-		for (const node of nodes) {
-			const event = node.event;
-			if (isCollapsibleEvent(event) && collapseFilters.some((filter) => filter(event))) defaultCollapsedIds[node.id] = true;
-			findCollapsibleEvents(node.children);
-		}
-	};
-	findCollapsibleEvents(eventNodes);
-	return defaultCollapsedIds;
-};
-/**
-* Collect every collapsible node ID in the tree (tree-collapsible and
-* content-collapsible), for bulk collapse-all.
-*/ var collectAllCollapsibleIds = (nodes) => {
-	const result = {};
-	const traverse = (nodeList) => {
-		for (const node of nodeList) {
-			if (kCollapsibleEventTypes.includes(node.event.event) || kContentCollapsibleEventTypes.includes(node.event.event)) result[node.id] = true;
-			if (node.children.length > 0) traverse(node.children);
-		}
-	};
-	traverse(nodes);
-	return result;
-};
 // ../../packages/inspect-components/src/transcript/transform/transform.ts
 var transformTree = (roots) => {
 	const treeNodeTransformers = transformers();
@@ -109536,9 +111240,13 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 	const lastAnchorByLane = /* @__PURE__ */ new Map();
 	let sentinelDepth;
 	for (const node of flattenedNodes) {
-		while (stack.length > 0 && node.depth <= stack[stack.length - 1].depth) stack.pop();
+		let top = stack.at(-1);
+		while (top && node.depth <= top.depth) {
+			stack.pop();
+			top = stack.at(-1);
+		}
 		if (sentinelDepth !== void 0 && node.depth <= sentinelDepth) sentinelDepth = void 0;
-		const laneId = stack.length > 0 ? stack[stack.length - 1].laneId : null;
+		const laneId = top ? top.laneId : null;
 		if (node.event.event === "model" && sentinelDepth === void 0) lastAnchorByLane.set(laneId, node.id);
 		if (node.id === eventId) return lastAnchorByLane.get(laneId);
 		if (agentBoundaryName(node) !== void 0) stack.push({
@@ -109563,8 +111271,9 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 */ function focusedTurnNodes(flat, eventId, keep) {
 	const slice = turnSlice(flat, eventId);
 	const target = slice[0];
-	if (!target) return [];
-	const end = flat.indexOf(slice[slice.length - 1]) + 1;
+	const last = slice.at(-1);
+	if (!target || !last) return [];
+	const end = flat.indexOf(last) + 1;
 	const trailing = target.event.event === "model" && !flat.slice(end).some((n) => n.event.event === "model") ? flat.slice(end).filter((n) => kSampleTerminalEvents.has(n.event.event)) : [];
 	return [...slice, ...trailing].filter((n) => !kFocusExcludedEvents.has(n.event.event) || !!keep?.(n));
 }
@@ -109593,95 +111302,62 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 /**
 * Renders the Transcript component.
 */ var TranscriptVirtualListComponent = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(69);
-	const { id, listHandle, eventNodes, scrollRef, running, backfilling, scrollToTopOnFinish: t1, initialEventId, navOwned, followRequested, className, turnMap, relativeIndent, disableVirtualization, onNativeFindChanged, onAutoCollapse, renderAgentCard, eventCallbacks, eventNodeContext, selection } = t0;
+	const $ = (0, import_compiler_runtime.c)(60);
+	const { id, listHandle, eventNodes, scrollRef, running, backfilling, scrollToTopOnFinish: t1, initialEventId, navOwned, followRequested, className, turnMap, relativeIndent, disableVirtualization, renderAgentCard, eventCallbacks, eventNodeContext, selection } = t0;
 	const scrollToTopOnFinish = t1 === void 0 ? true : t1;
 	const useVirtualization = !disableVirtualization;
 	let t2;
-	let t3;
-	if ($[0] !== onNativeFindChanged || $[1] !== useVirtualization) {
+	if ($[0] !== eventNodes || $[1] !== initialEventId) {
 		t2 = () => {
-			onNativeFindChanged?.(!useVirtualization);
-		};
-		t3 = [onNativeFindChanged, useVirtualization];
-		$[0] = onNativeFindChanged;
-		$[1] = useVirtualization;
-		$[2] = t2;
-		$[3] = t3;
-	} else {
-		t2 = $[2];
-		t3 = $[3];
-	}
-	(0, import_react.useEffect)(t2, t3);
-	let t4;
-	if ($[4] !== eventNodes || $[5] !== initialEventId) {
-		t4 = () => {
 			if (initialEventId === null || initialEventId === void 0) return;
 			const idx = eventNodes.findIndex((e) => e.id === initialEventId);
 			return idx === -1 ? void 0 : idx;
 		};
-		$[4] = eventNodes;
-		$[5] = initialEventId;
-		$[6] = t4;
-	} else t4 = $[6];
-	const [initialEventIndex] = (0, import_react.useState)(t4);
+		$[0] = eventNodes;
+		$[1] = initialEventId;
+		$[2] = t2;
+	} else t2 = $[2];
+	const [initialEventIndex] = (0, import_react.useState)(t2);
+	let t3;
+	if ($[3] !== eventNodes) {
+		t3 = computeHasToolEventsAtDepth(eventNodes);
+		$[3] = eventNodes;
+		$[4] = t3;
+	} else t3 = $[4];
+	const hasToolEventsLookup = t3;
+	let t4;
+	if ($[5] !== eventNodeContext?.recordsExecutionIds || $[6] !== eventNodes) {
+		t4 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
+		$[5] = eventNodeContext?.recordsExecutionIds;
+		$[6] = eventNodes;
+		$[7] = t4;
+	} else t4 = $[7];
+	const recordsExecutions = t4;
 	let t5;
-	if ($[7] !== eventNodes) {
-		t5 = computeHasToolEventsAtDepth(eventNodes);
-		$[7] = eventNodes;
-		$[8] = t5;
-	} else t5 = $[8];
-	const hasToolEventsLookup = t5;
+	if ($[8] !== eventNodes) {
+		t5 = computeToolEventIdsAtLevel(eventNodes);
+		$[8] = eventNodes;
+		$[9] = t5;
+	} else t5 = $[9];
 	let t6;
-	if ($[9] !== eventNodeContext?.recordsExecutionIds || $[10] !== eventNodes) {
-		t6 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
-		$[9] = eventNodeContext?.recordsExecutionIds;
+	if ($[10] !== eventNodes) {
+		t6 = computeToolProposalIdsAtLevel(eventNodes);
 		$[10] = eventNodes;
 		$[11] = t6;
 	} else t6 = $[11];
-	const recordsExecutions = t6;
 	let t7;
-	if ($[12] !== eventNodes) {
-		t7 = computeToolEventIdsAtLevel(eventNodes);
-		$[12] = eventNodes;
-		$[13] = t7;
-	} else t7 = $[13];
-	let t8;
-	if ($[14] !== eventNodes) {
-		t8 = computeToolProposalIdsAtLevel(eventNodes);
-		$[14] = eventNodes;
-		$[15] = t8;
-	} else t8 = $[15];
-	let t9;
-	if ($[16] !== t7 || $[17] !== t8) {
-		t9 = {
-			events: t7,
-			proposals: t8
+	if ($[12] !== t5 || $[13] !== t6) {
+		t7 = {
+			events: t5,
+			proposals: t6
 		};
-		$[16] = t7;
-		$[17] = t8;
-		$[18] = t9;
-	} else t9 = $[18];
-	const toolIdsLookup = t9;
-	const nonVirtualGridRef = (0, import_react.useRef)(null);
-	let t10;
-	let t11;
-	if ($[19] !== initialEventId || $[20] !== useVirtualization) {
-		t10 = () => {
-			if (!useVirtualization && initialEventId) (nonVirtualGridRef.current?.querySelector(`[id="${initialEventId}"]`))?.scrollIntoView({ block: "start" });
-		};
-		t11 = [initialEventId, useVirtualization];
-		$[19] = initialEventId;
-		$[20] = useVirtualization;
-		$[21] = t10;
-		$[22] = t11;
-	} else {
-		t10 = $[21];
-		t11 = $[22];
-	}
-	(0, import_react.useEffect)(t10, t11);
+		$[12] = t5;
+		$[13] = t6;
+		$[14] = t7;
+	} else t7 = $[14];
+	const toolIdsLookup = t7;
 	let map;
-	if ($[23] !== eventNodeContext || $[24] !== eventNodes || $[25] !== hasToolEventsLookup || $[26] !== recordsExecutions || $[27] !== toolIdsLookup || $[28] !== turnMap) {
+	if ($[15] !== eventNodeContext || $[16] !== eventNodes || $[17] !== hasToolEventsLookup || $[18] !== recordsExecutions || $[19] !== toolIdsLookup || $[20] !== turnMap) {
 		map = /* @__PURE__ */ new Map();
 		let prevTurnNumber;
 		for (const [i, node] of eventNodes.entries()) {
@@ -109701,19 +111377,19 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 			});
 			prevTurnNumber = turnInfo?.turnNumber;
 		}
-		$[23] = eventNodeContext;
-		$[24] = eventNodes;
-		$[25] = hasToolEventsLookup;
-		$[26] = recordsExecutions;
-		$[27] = toolIdsLookup;
-		$[28] = turnMap;
-		$[29] = map;
-	} else map = $[29];
+		$[15] = eventNodeContext;
+		$[16] = eventNodes;
+		$[17] = hasToolEventsLookup;
+		$[18] = recordsExecutions;
+		$[19] = toolIdsLookup;
+		$[20] = turnMap;
+		$[21] = map;
+	} else map = $[21];
 	const contextMap = map;
 	const eventLabels = eventNodeContext?.eventLabels;
-	let t12;
-	if ($[30] !== contextMap || $[31] !== eventCallbacks || $[32] !== eventLabels || $[33] !== eventNodes || $[34] !== onAutoCollapse || $[35] !== relativeIndent || $[36] !== renderAgentCard || $[37] !== selection) {
-		t12 = (index, item) => {
+	let t8;
+	if ($[22] !== contextMap || $[23] !== eventCallbacks || $[24] !== eventLabels || $[25] !== eventNodes || $[26] !== relativeIndent || $[27] !== renderAgentCard || $[28] !== selection) {
+		t8 = (index, item) => {
 			const depth = relativeIndent ? item.depth - (eventNodes[0]?.depth ?? 0) : item.depth;
 			const previousIndex = index - 1;
 			const nextIndex = index + 1;
@@ -109739,7 +111415,6 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 						next,
 						className: clsx(attachedParentClass, attachedChildClass, depthRootClass),
 						context,
-						onAutoCollapse,
 						renderAgentCard,
 						eventCallbacks
 					})
@@ -109755,50 +111430,49 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 				children: renderedNode
 			}, item.id);
 		};
-		$[30] = contextMap;
-		$[31] = eventCallbacks;
-		$[32] = eventLabels;
-		$[33] = eventNodes;
-		$[34] = onAutoCollapse;
-		$[35] = relativeIndent;
-		$[36] = renderAgentCard;
-		$[37] = selection;
-		$[38] = t12;
-	} else t12 = $[38];
-	const renderRow = t12;
+		$[22] = contextMap;
+		$[23] = eventCallbacks;
+		$[24] = eventLabels;
+		$[25] = eventNodes;
+		$[26] = relativeIndent;
+		$[27] = renderAgentCard;
+		$[28] = selection;
+		$[29] = t8;
+	} else t8 = $[29];
+	const renderRow = t8;
 	const isBackfilling = backfilling === true;
-	let t13;
-	if ($[39] !== eventNodes || $[40] !== isBackfilling || $[41] !== recordsExecutions || $[42] !== running) {
-		t13 = running === true && !isBackfilling && transcriptToolsRunning(eventNodes, recordsExecutions);
-		$[39] = eventNodes;
-		$[40] = isBackfilling;
-		$[41] = recordsExecutions;
-		$[42] = running;
-		$[43] = t13;
-	} else t13 = $[43];
-	const toolsRunning = t13;
+	let t9;
+	if ($[30] !== eventNodes || $[31] !== isBackfilling || $[32] !== recordsExecutions || $[33] !== running) {
+		t9 = running === true && !isBackfilling && transcriptToolsRunning(eventNodes, recordsExecutions);
+		$[30] = eventNodes;
+		$[31] = isBackfilling;
+		$[32] = recordsExecutions;
+		$[33] = running;
+		$[34] = t9;
+	} else t9 = $[34];
+	const toolsRunning = t9;
 	const showFooter = isBackfilling || toolsRunning;
-	let t14;
-	if ($[44] !== isBackfilling || $[45] !== toolsRunning) {
-		t14 = () => renderTranscriptFooter({
+	let t10;
+	if ($[35] !== isBackfilling || $[36] !== toolsRunning) {
+		t10 = () => renderTranscriptFooter({
 			backfilling: isBackfilling,
 			toolsRunning
 		});
-		$[44] = isBackfilling;
-		$[45] = toolsRunning;
-		$[46] = t14;
-	} else t14 = $[46];
-	const Footer = t14;
-	let t15;
-	if ($[47] !== Footer) {
-		t15 = { Footer };
-		$[47] = Footer;
-		$[48] = t15;
-	} else t15 = $[48];
-	const components = t15;
-	let t16;
-	if ($[49] !== className || $[50] !== components || $[51] !== eventNodes || $[52] !== followRequested || $[53] !== id || $[54] !== initialEventIndex || $[55] !== isBackfilling || $[56] !== listHandle || $[57] !== navOwned || $[58] !== renderRow || $[59] !== running || $[60] !== scrollRef || $[61] !== scrollToTopOnFinish || $[62] !== showFooter || $[63] !== toolsRunning || $[64] !== useVirtualization) {
-		t16 = useVirtualization ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
+		$[35] = isBackfilling;
+		$[36] = toolsRunning;
+		$[37] = t10;
+	} else t10 = $[37];
+	const Footer = t10;
+	let t11;
+	if ($[38] !== Footer) {
+		t11 = { Footer };
+		$[38] = Footer;
+		$[39] = t11;
+	} else t11 = $[39];
+	const components = t11;
+	let t12;
+	if ($[40] !== className || $[41] !== components || $[42] !== eventNodes || $[43] !== followRequested || $[44] !== id || $[45] !== initialEventIndex || $[46] !== isBackfilling || $[47] !== listHandle || $[48] !== navOwned || $[49] !== renderRow || $[50] !== running || $[51] !== scrollRef || $[52] !== scrollToTopOnFinish || $[53] !== showFooter || $[54] !== toolsRunning || $[55] !== useVirtualization) {
+		t12 = useVirtualization ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VirtualList, {
 			ref: listHandle,
 			className,
 			persistenceKey: id,
@@ -109815,46 +111489,43 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 			itemSearchText: null,
 			showProgress: showFooter,
 			components
-		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			ref: nonVirtualGridRef,
-			children: [eventNodes.map((node_0, index_0) => {
-				return renderRow(index_0, node_0);
-			}), renderTranscriptFooter({
-				backfilling: isBackfilling,
-				toolsRunning
-			})]
-		});
-		$[49] = className;
-		$[50] = components;
-		$[51] = eventNodes;
-		$[52] = followRequested;
-		$[53] = id;
-		$[54] = initialEventIndex;
-		$[55] = isBackfilling;
-		$[56] = listHandle;
-		$[57] = navOwned;
-		$[58] = renderRow;
-		$[59] = running;
-		$[60] = scrollRef;
-		$[61] = scrollToTopOnFinish;
-		$[62] = showFooter;
-		$[63] = toolsRunning;
-		$[64] = useVirtualization;
-		$[65] = t16;
-	} else t16 = $[65];
-	const list = t16;
-	const t17 = selection?.onToggle;
-	let t18;
-	if ($[66] !== list || $[67] !== t17) {
-		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
-			value: t17,
+		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", { children: [eventNodes.map((node_0, index_0) => {
+			return renderRow(index_0, node_0);
+		}), renderTranscriptFooter({
+			backfilling: isBackfilling,
+			toolsRunning
+		})] });
+		$[40] = className;
+		$[41] = components;
+		$[42] = eventNodes;
+		$[43] = followRequested;
+		$[44] = id;
+		$[45] = initialEventIndex;
+		$[46] = isBackfilling;
+		$[47] = listHandle;
+		$[48] = navOwned;
+		$[49] = renderRow;
+		$[50] = running;
+		$[51] = scrollRef;
+		$[52] = scrollToTopOnFinish;
+		$[53] = showFooter;
+		$[54] = toolsRunning;
+		$[55] = useVirtualization;
+		$[56] = t12;
+	} else t12 = $[56];
+	const list = t12;
+	const t13 = selection?.onToggle;
+	let t14;
+	if ($[57] !== list || $[58] !== t13) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RowToggleContext.Provider, {
+			value: t13,
 			children: list
 		});
-		$[66] = list;
-		$[67] = t17;
-		$[68] = t18;
-	} else t18 = $[68];
-	return t18;
+		$[57] = list;
+		$[58] = t13;
+		$[59] = t14;
+	} else t14 = $[59];
+	return t14;
 };
 var TranscriptVirtualList = /*#__PURE__*/ (0, import_react.memo)(TranscriptVirtualListComponent);
 TranscriptVirtualList.displayName = "TranscriptVirtualList";
@@ -109870,29 +111541,21 @@ var renderTranscriptFooter = ({ backfilling, toolsRunning }) => {
 	return null;
 };
 function transcriptToolsRunning(eventNodes, recordsExecutions) {
-	let lastModelIdx = -1;
-	for (let i = eventNodes.length - 1; i >= 0; i--) if (eventNodes[i]?.event.event === "model") {
-		lastModelIdx = i;
-		break;
-	}
-	if (lastModelIdx === -1) return false;
-	const modelEvent = eventNodes[lastModelIdx].event;
-	if (modelEvent.event !== "model" || modelEvent.pending) return false;
+	const lastModelIdx = eventNodes.findLastIndex((node) => node.event.event === "model");
+	const modelEvent = eventNodes[lastModelIdx]?.event;
+	if (modelEvent?.event !== "model" || modelEvent.pending) return false;
 	const toolCalls = modelEvent.output.choices[0]?.message.tool_calls ?? [];
 	if (toolCalls.length === 0) return false;
 	const completedToolIds = /* @__PURE__ */ new Set();
-	for (let i = lastModelIdx + 1; i < eventNodes.length; i++) {
-		const ev = eventNodes[i].event;
-		if (ev.event === "tool" && !ev.pending) completedToolIds.add(recordsExecutions ? proposalIdOf(ev) : ev.id);
-	}
+	for (const { event: ev } of eventNodes.slice(lastModelIdx + 1)) if (ev.event === "tool" && !ev.pending) completedToolIds.add(recordsExecutions ? proposalIdOf(ev) : ev.id);
 	return toolCalls.some((call) => !completedToolIds.has(call.id));
 }
 // ../../packages/inspect-components/src/transcript/TranscriptVirtualList.tsx
 /**
 * Renders the event based on its type.
 */ var RenderedEventNodeInner = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(180);
-	const { node, next, className, context, onAutoCollapse, renderAgentCard, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(178);
+	const { node, next, className, context, renderAgentCard, eventCallbacks } = t0;
 	const selectRow = useTimelineRowSelect();
 	switch (node.event.event) {
 		case "sample_init": {
@@ -110100,19 +111763,17 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 				$[54] = t1;
 			} else t1 = $[54];
 			let t2;
-			if ($[55] !== className || $[56] !== eventCallbacks || $[57] !== onAutoCollapse || $[58] !== t1) {
+			if ($[55] !== className || $[56] !== eventCallbacks || $[57] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
-					onAutoCollapse,
 					eventCallbacks
 				});
 				$[55] = className;
 				$[56] = eventCallbacks;
-				$[57] = onAutoCollapse;
-				$[58] = t1;
-				$[59] = t2;
-			} else t2 = $[59];
+				$[57] = t1;
+				$[58] = t2;
+			} else t2 = $[58];
 			return t2;
 		}
 		case "span_begin": {
@@ -110121,201 +111782,199 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 				const data = isRecord(metadata) ? metadata.fork_nav : void 0;
 				if (!isForkNavData(data)) return null;
 				let t1;
-				if ($[60] !== data) {
+				if ($[59] !== data) {
 					t1 = forkNavToBranchPointProps(data);
-					$[60] = data;
-					$[61] = t1;
-				} else t1 = $[61];
+					$[59] = data;
+					$[60] = t1;
+				} else t1 = $[60];
 				const props = t1;
 				if (!props) return null;
 				let t2;
-				if ($[62] !== data || $[63] !== selectRow) {
+				if ($[61] !== data || $[62] !== selectRow) {
 					t2 = (label, anchorEl) => {
 						const rowKey = findRowKeyForLabel(data, label);
 						if (rowKey) selectRow?.(rowKey, anchorEl);
 					};
-					$[62] = data;
-					$[63] = selectRow;
-					$[64] = t2;
-				} else t2 = $[64];
+					$[61] = data;
+					$[62] = selectRow;
+					$[63] = t2;
+				} else t2 = $[63];
 				let t3;
-				if ($[65] !== className || $[66] !== props || $[67] !== t2) {
+				if ($[64] !== className || $[65] !== props || $[66] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(BranchPoint, {
 						...props,
 						className,
 						onSelect: t2
 					});
-					$[65] = className;
-					$[66] = props;
-					$[67] = t2;
-					$[68] = t3;
-				} else t3 = $[68];
+					$[64] = className;
+					$[65] = props;
+					$[66] = t2;
+					$[67] = t3;
+				} else t3 = $[67];
 				return t3;
 			}
 			let t1;
-			if ($[69] !== context?.standaloneSentinels || $[70] !== node.id) {
+			if ($[68] !== context?.standaloneSentinels || $[69] !== node.id) {
 				t1 = context?.standaloneSentinels?.get(node.id);
-				$[69] = context?.standaloneSentinels;
-				$[70] = node.id;
-				$[71] = t1;
-			} else t1 = $[71];
+				$[68] = context?.standaloneSentinels;
+				$[69] = node.id;
+				$[70] = t1;
+			} else t1 = $[70];
 			const sentinelStep = t1;
 			if (sentinelStep) {
 				let t2;
-				if ($[72] !== className || $[73] !== context || $[74] !== node.id || $[75] !== sentinelStep) {
+				if ($[71] !== className || $[72] !== context || $[73] !== node.id || $[74] !== sentinelStep) {
 					t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStepRow, {
 						step: sentinelStep,
 						eventNodeId: node.id,
 						context,
 						className
 					});
-					$[72] = className;
-					$[73] = context;
-					$[74] = node.id;
-					$[75] = sentinelStep;
-					$[76] = t2;
-				} else t2 = $[76];
+					$[71] = className;
+					$[72] = context;
+					$[73] = node.id;
+					$[74] = sentinelStep;
+					$[75] = t2;
+				} else t2 = $[75];
 				return t2;
 			}
 			if (node.event.type === "empty_branch") {
 				let t2;
-				if ($[77] !== node) {
+				if ($[76] !== node) {
 					t2 = eventNodeOf(node, "span_begin");
-					$[77] = node;
-					$[78] = t2;
-				} else t2 = $[78];
+					$[76] = node;
+					$[77] = t2;
+				} else t2 = $[77];
 				let t3;
-				if ($[79] !== className || $[80] !== t2) {
+				if ($[78] !== className || $[79] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyBranchView, {
 						eventNode: t2,
 						className
 					});
-					$[79] = className;
-					$[80] = t2;
-					$[81] = t3;
-				} else t3 = $[81];
+					$[78] = className;
+					$[79] = t2;
+					$[80] = t3;
+				} else t3 = $[80];
 				return t3;
 			}
 			if (renderAgentCard && node.sourceSpan) {
 				const spanType = node.sourceSpan.spanType;
 				if (spanType === "agent" || spanType === "branch") {
 					let t2;
-					if ($[82] !== className || $[83] !== node || $[84] !== renderAgentCard) {
+					if ($[81] !== className || $[82] !== node || $[83] !== renderAgentCard) {
 						t2 = renderAgentCard(node, className);
-						$[82] = className;
-						$[83] = node;
-						$[84] = renderAgentCard;
-						$[85] = t2;
-					} else t2 = $[85];
+						$[81] = className;
+						$[82] = node;
+						$[83] = renderAgentCard;
+						$[84] = t2;
+					} else t2 = $[84];
 					let t3;
-					if ($[86] !== t2) {
+					if ($[85] !== t2) {
 						t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: t2 });
-						$[86] = t2;
-						$[87] = t3;
-					} else t3 = $[87];
+						$[85] = t2;
+						$[86] = t3;
+					} else t3 = $[86];
 					return t3;
 				}
 			}
 			let t2;
-			if ($[88] !== node) {
+			if ($[87] !== node) {
 				t2 = eventNodeOf(node, "span_begin");
-				$[88] = node;
-				$[89] = t2;
-			} else t2 = $[89];
+				$[87] = node;
+				$[88] = t2;
+			} else t2 = $[88];
 			let t3;
-			if ($[90] !== className || $[91] !== eventCallbacks || $[92] !== node.children || $[93] !== t2) {
+			if ($[89] !== className || $[90] !== eventCallbacks || $[91] !== node.children || $[92] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t2,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[90] = className;
-				$[91] = eventCallbacks;
-				$[92] = node.children;
-				$[93] = t2;
-				$[94] = t3;
-			} else t3 = $[94];
+				$[89] = className;
+				$[90] = eventCallbacks;
+				$[91] = node.children;
+				$[92] = t2;
+				$[93] = t3;
+			} else t3 = $[93];
 			return t3;
 		}
 		case "step": {
 			let t1;
-			if ($[95] !== node) {
+			if ($[94] !== node) {
 				t1 = eventNodeOf(node, "step");
-				$[95] = node;
-				$[96] = t1;
-			} else t1 = $[96];
+				$[94] = node;
+				$[95] = t1;
+			} else t1 = $[95];
 			let t2;
-			if ($[97] !== className || $[98] !== eventCallbacks || $[99] !== node.children || $[100] !== t1) {
+			if ($[96] !== className || $[97] !== eventCallbacks || $[98] !== node.children || $[99] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t1,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[97] = className;
-				$[98] = eventCallbacks;
-				$[99] = node.children;
-				$[100] = t1;
-				$[101] = t2;
-			} else t2 = $[101];
+				$[96] = className;
+				$[97] = eventCallbacks;
+				$[98] = node.children;
+				$[99] = t1;
+				$[100] = t2;
+			} else t2 = $[100];
 			return t2;
 		}
 		case "store": {
 			let t1;
-			if ($[102] !== node) {
+			if ($[101] !== node) {
 				t1 = eventNodeOf(node, "store");
-				$[102] = node;
-				$[103] = t1;
-			} else t1 = $[103];
+				$[101] = node;
+				$[102] = t1;
+			} else t1 = $[102];
 			let t2;
-			if ($[104] !== className || $[105] !== eventCallbacks || $[106] !== onAutoCollapse || $[107] !== t1) {
+			if ($[103] !== className || $[104] !== eventCallbacks || $[105] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
-					onAutoCollapse,
 					eventCallbacks
 				});
-				$[104] = className;
-				$[105] = eventCallbacks;
-				$[106] = onAutoCollapse;
-				$[107] = t1;
-				$[108] = t2;
-			} else t2 = $[108];
+				$[103] = className;
+				$[104] = eventCallbacks;
+				$[105] = t1;
+				$[106] = t2;
+			} else t2 = $[106];
 			return t2;
 		}
 		case "subtask": {
 			let t1;
-			if ($[109] !== node) {
+			if ($[107] !== node) {
 				t1 = eventNodeOf(node, "subtask");
-				$[109] = node;
-				$[110] = t1;
-			} else t1 = $[110];
+				$[107] = node;
+				$[108] = t1;
+			} else t1 = $[108];
 			let t2;
-			if ($[111] !== className || $[112] !== eventCallbacks || $[113] !== node.children || $[114] !== t1) {
+			if ($[109] !== className || $[110] !== eventCallbacks || $[111] !== node.children || $[112] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SubtaskEventView, {
 					eventNode: t1,
 					className,
 					childNodes: node.children,
 					eventCallbacks
 				});
-				$[111] = className;
-				$[112] = eventCallbacks;
-				$[113] = node.children;
-				$[114] = t1;
-				$[115] = t2;
-			} else t2 = $[115];
+				$[109] = className;
+				$[110] = eventCallbacks;
+				$[111] = node.children;
+				$[112] = t1;
+				$[113] = t2;
+			} else t2 = $[113];
 			return t2;
 		}
 		case "tool": {
 			let t1;
-			if ($[116] !== node) {
+			if ($[114] !== node) {
 				t1 = eventNodeOf(node, "tool");
-				$[116] = node;
-				$[117] = t1;
-			} else t1 = $[117];
+				$[114] = node;
+				$[115] = t1;
+			} else t1 = $[115];
 			let t2;
-			if ($[118] !== className || $[119] !== context || $[120] !== eventCallbacks || $[121] !== node.children || $[122] !== t1) {
+			if ($[116] !== className || $[117] !== context || $[118] !== eventCallbacks || $[119] !== node.children || $[120] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolEventView, {
 					eventNode: t1,
 					className,
@@ -110323,216 +111982,216 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 					context,
 					eventCallbacks
 				});
-				$[118] = className;
-				$[119] = context;
-				$[120] = eventCallbacks;
-				$[121] = node.children;
-				$[122] = t1;
-				$[123] = t2;
-			} else t2 = $[123];
+				$[116] = className;
+				$[117] = context;
+				$[118] = eventCallbacks;
+				$[119] = node.children;
+				$[120] = t1;
+				$[121] = t2;
+			} else t2 = $[121];
 			return t2;
 		}
 		case "input": {
 			let t1;
-			if ($[124] !== node) {
+			if ($[122] !== node) {
 				t1 = eventNodeOf(node, "input");
-				$[124] = node;
-				$[125] = t1;
-			} else t1 = $[125];
+				$[122] = node;
+				$[123] = t1;
+			} else t1 = $[123];
 			let t2;
-			if ($[126] !== className || $[127] !== t1) {
+			if ($[124] !== className || $[125] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InputEventView, {
 					eventNode: t1,
 					className
 				});
-				$[126] = className;
-				$[127] = t1;
-				$[128] = t2;
-			} else t2 = $[128];
+				$[124] = className;
+				$[125] = t1;
+				$[126] = t2;
+			} else t2 = $[126];
 			return t2;
 		}
 		case "interrupt": {
 			let t1;
-			if ($[129] !== node) {
+			if ($[127] !== node) {
 				t1 = eventNodeOf(node, "interrupt");
-				$[129] = node;
-				$[130] = t1;
-			} else t1 = $[130];
+				$[127] = node;
+				$[128] = t1;
+			} else t1 = $[128];
 			let t2;
-			if ($[131] !== className || $[132] !== t1) {
+			if ($[129] !== className || $[130] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InterruptEventView, {
 					eventNode: t1,
 					className
 				});
-				$[131] = className;
-				$[132] = t1;
-				$[133] = t2;
-			} else t2 = $[133];
+				$[129] = className;
+				$[130] = t1;
+				$[131] = t2;
+			} else t2 = $[131];
 			return t2;
 		}
 		case "error": {
 			let t1;
-			if ($[134] !== node) {
+			if ($[132] !== node) {
 				t1 = eventNodeOf(node, "error");
-				$[134] = node;
-				$[135] = t1;
-			} else t1 = $[135];
+				$[132] = node;
+				$[133] = t1;
+			} else t1 = $[133];
 			let t2;
-			if ($[136] !== className || $[137] !== t1) {
+			if ($[134] !== className || $[135] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorEventView, {
 					eventNode: t1,
 					className
 				});
-				$[136] = className;
-				$[137] = t1;
-				$[138] = t2;
-			} else t2 = $[138];
+				$[134] = className;
+				$[135] = t1;
+				$[136] = t2;
+			} else t2 = $[136];
 			return t2;
 		}
 		case "approval": {
 			let t1;
-			if ($[139] !== node) {
+			if ($[137] !== node) {
 				t1 = eventNodeOf(node, "approval");
-				$[139] = node;
-				$[140] = t1;
-			} else t1 = $[140];
+				$[137] = node;
+				$[138] = t1;
+			} else t1 = $[138];
 			let t2;
-			if ($[141] !== className || $[142] !== t1) {
+			if ($[139] !== className || $[140] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApprovalEventView, {
 					eventNode: t1,
 					className
 				});
-				$[141] = className;
-				$[142] = t1;
-				$[143] = t2;
-			} else t2 = $[143];
+				$[139] = className;
+				$[140] = t1;
+				$[141] = t2;
+			} else t2 = $[141];
 			return t2;
 		}
 		case "review": {
 			let t1;
-			if ($[144] !== node) {
+			if ($[142] !== node) {
 				t1 = eventNodeOf(node, "review");
-				$[144] = node;
-				$[145] = t1;
-			} else t1 = $[145];
+				$[142] = node;
+				$[143] = t1;
+			} else t1 = $[143];
 			let t2;
-			if ($[146] !== className || $[147] !== t1) {
+			if ($[144] !== className || $[145] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReviewEventView, {
 					eventNode: t1,
 					className
 				});
-				$[146] = className;
-				$[147] = t1;
-				$[148] = t2;
-			} else t2 = $[148];
+				$[144] = className;
+				$[145] = t1;
+				$[146] = t2;
+			} else t2 = $[146];
 			return t2;
 		}
 		case "sentinel": {
 			let t1;
-			if ($[149] !== node) {
+			if ($[147] !== node) {
 				t1 = eventNodeOf(node, "sentinel");
-				$[149] = node;
-				$[150] = t1;
-			} else t1 = $[150];
+				$[147] = node;
+				$[148] = t1;
+			} else t1 = $[148];
 			let t2;
-			if ($[151] !== context?.standaloneSentinels || $[152] !== node.id) {
+			if ($[149] !== context?.standaloneSentinels || $[150] !== node.id) {
 				t2 = context?.standaloneSentinels?.get(node.id);
-				$[151] = context?.standaloneSentinels;
-				$[152] = node.id;
-				$[153] = t2;
-			} else t2 = $[153];
+				$[149] = context?.standaloneSentinels;
+				$[150] = node.id;
+				$[151] = t2;
+			} else t2 = $[151];
 			let t3;
-			if ($[154] !== className || $[155] !== context || $[156] !== t1 || $[157] !== t2) {
+			if ($[152] !== className || $[153] !== context || $[154] !== t1 || $[155] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelEventView, {
 					eventNode: t1,
 					step: t2,
 					context,
 					className
 				});
-				$[154] = className;
-				$[155] = context;
-				$[156] = t1;
-				$[157] = t2;
-				$[158] = t3;
-			} else t3 = $[158];
+				$[152] = className;
+				$[153] = context;
+				$[154] = t1;
+				$[155] = t2;
+				$[156] = t3;
+			} else t3 = $[156];
 			return t3;
 		}
 		case "communication": {
 			let t1;
-			if ($[159] !== node) {
+			if ($[157] !== node) {
 				t1 = eventNodeOf(node, "communication");
-				$[159] = node;
-				$[160] = t1;
-			} else t1 = $[160];
+				$[157] = node;
+				$[158] = t1;
+			} else t1 = $[158];
 			let t2;
-			if ($[161] !== className || $[162] !== t1) {
+			if ($[159] !== className || $[160] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationEventView, {
 					eventNode: t1,
 					className
 				});
-				$[161] = className;
-				$[162] = t1;
-				$[163] = t2;
-			} else t2 = $[163];
+				$[159] = className;
+				$[160] = t1;
+				$[161] = t2;
+			} else t2 = $[161];
 			return t2;
 		}
 		case "swarm": {
 			let t1;
-			if ($[164] !== node) {
+			if ($[162] !== node) {
 				t1 = eventNodeOf(node, "swarm");
-				$[164] = node;
-				$[165] = t1;
-			} else t1 = $[165];
+				$[162] = node;
+				$[163] = t1;
+			} else t1 = $[163];
 			let t2;
-			if ($[166] !== className || $[167] !== t1) {
+			if ($[164] !== className || $[165] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SwarmEventView, {
 					eventNode: t1,
 					className
 				});
-				$[166] = className;
-				$[167] = t1;
-				$[168] = t2;
-			} else t2 = $[168];
+				$[164] = className;
+				$[165] = t1;
+				$[166] = t2;
+			} else t2 = $[166];
 			return t2;
 		}
 		case "sandbox": {
 			let t1;
-			if ($[169] !== node) {
+			if ($[167] !== node) {
 				t1 = eventNodeOf(node, "sandbox");
-				$[169] = node;
-				$[170] = t1;
-			} else t1 = $[170];
+				$[167] = node;
+				$[168] = t1;
+			} else t1 = $[168];
 			let t2;
-			if ($[171] !== className || $[172] !== t1) {
+			if ($[169] !== className || $[170] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SandboxEventView, {
 					eventNode: t1,
 					className
 				});
-				$[171] = className;
-				$[172] = t1;
-				$[173] = t2;
-			} else t2 = $[173];
+				$[169] = className;
+				$[170] = t1;
+				$[171] = t2;
+			} else t2 = $[171];
 			return t2;
 		}
 		case "checkpoint": {
 			let t1;
-			if ($[174] !== node) {
+			if ($[172] !== node) {
 				t1 = eventNodeOf(node, "checkpoint");
-				$[174] = node;
-				$[175] = t1;
-			} else t1 = $[175];
+				$[172] = node;
+				$[173] = t1;
+			} else t1 = $[173];
 			let t2;
-			if ($[176] !== className || $[177] !== eventCallbacks || $[178] !== t1) {
+			if ($[174] !== className || $[175] !== eventCallbacks || $[176] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckpointEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[176] = className;
-				$[177] = eventCallbacks;
-				$[178] = t1;
-				$[179] = t2;
-			} else t2 = $[179];
+				$[174] = className;
+				$[175] = eventCallbacks;
+				$[176] = t1;
+				$[177] = t2;
+			} else t2 = $[177];
 			return t2;
 		}
 		default: return null;
@@ -110693,7 +112352,7 @@ var RenderedEventNode = /*#__PURE__*/ (0, import_react.memo)(RenderedEventNodeIn
 					"aria-label": `Select agent (current: ${crumb.label})`,
 					"aria-haspopup": "listbox",
 					"aria-expanded": laneMenuOpen,
-					onClick: () => setLaneMenuOpen(_temp$58),
+					onClick: () => setLaneMenuOpen(_temp$56),
 					children: [crumb.label, /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
 						name: "chevronDown",
 						className: TimelineSelector_module_default.chevron
@@ -110950,7 +112609,7 @@ var RenderedEventNode = /*#__PURE__*/ (0, import_react.memo)(RenderedEventNodeIn
 	} else t32 = $[91];
 	return t32;
 };
-function _temp$58(open) {
+function _temp$56(open) {
 	return !open;
 }
 // ../../packages/inspect-components/src/transcript/resolveMessageToEvent.ts
@@ -111957,7 +113616,7 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 			$[94] = goToLane;
 			$[95] = t27;
 		} else t27 = $[95];
-		t26 = lanes.filter(_temp$57).map(t27);
+		t26 = lanes.filter(_temp$55).map(t27);
 		$[91] = goToLane;
 		$[92] = lanes;
 		$[93] = t26;
@@ -112089,7 +113748,7 @@ var isAutoApprove = (node) => node.event.approver === "auto" && node.event.decis
 	} else t38 = $[136];
 	return t38;
 }
-function _temp$57(lane_1) {
+function _temp$55(lane_1) {
 	return lane_1.firstAnchorId;
 }
 // ../../packages/inspect-components/src/transcript/timeline/swimlaneLayout.ts
@@ -112123,11 +113782,11 @@ function _temp$57(lane_1) {
 * Computes the time envelope (earliest start, latest end) of a non-empty array.
 * Useful for computing the bounding range of parallel agents or branches.
 */ function computeTimeEnvelope(items) {
-	const first = items[0];
+	const [first, ...rest] = items;
+	if (!first) throw new Error("computeTimeEnvelope needs at least one item");
 	let startTime = first.startTime();
 	let endTime = first.endTime();
-	for (let i = 1; i < items.length; i++) {
-		const item = items[i];
+	for (const item of rest) {
 		if (item.startTime() < startTime) startTime = item.startTime();
 		if (item.endTime() > endTime) endTime = item.endTime();
 	}
@@ -112163,10 +113822,11 @@ function _temp$57(lane_1) {
 				description: rowSpan.agent.description ?? null
 			};
 			const agents = rowSpan.agents;
-			let envStart = agents[0].startTime(false);
-			let envEnd = agents[0].endTime(false);
-			for (let i = 1; i < agents.length; i++) {
-				const a = agents[i];
+			const [firstAgent, ...otherAgents] = agents;
+			if (!firstAgent) throw new Error("A parallel span has no agents");
+			let envStart = firstAgent.startTime(false);
+			let envEnd = firstAgent.endTime(false);
+			for (const a of otherAgents) {
 				if (a.startTime(false) < envStart) envStart = a.startTime(false);
 				if (a.endTime(false) > envEnd) envEnd = a.endTime(false);
 			}
@@ -112180,7 +113840,7 @@ function _temp$57(lane_1) {
 		});
 		const allMarkers = collectRowMarkers(row, markerDepth, rowMapping);
 		const markers = markerKinds ? allMarkers.filter((m) => markerKinds.includes(m.kind)) : allMarkers;
-		const rowParallelCount = spans.length === 1 && spans[0].parallelCount !== null ? spans[0].parallelCount : null;
+		const rowParallelCount = spans.length === 1 ? spans[0]?.parallelCount ?? null : null;
 		return {
 			key: row.key,
 			name: row.name,
@@ -112422,12 +114082,11 @@ function _temp$57(lane_1) {
 * time ranges, giving the full time extent needed by the swimlane
 * visualization.
 */ function computeViewRange(node) {
-	const items = [node];
-	collectBranches(node, items);
-	let start = items[0].startTime(false);
-	let end = items[0].endTime(false);
-	for (let i = 1; i < items.length; i++) {
-		const s = items[i];
+	const branches = [];
+	collectBranches(node, branches);
+	let start = node.startTime(false);
+	let end = node.endTime(false);
+	for (const s of branches) {
 		if (s.content.length === 0) continue;
 		const st = s.startTime(false);
 		const et = s.endTime(false);
@@ -112474,8 +114133,9 @@ function _temp$57(lane_1) {
 	const gapRegions = [];
 	let currentPercent = 0;
 	let gapIdx = 0;
-	if (rawGaps.length > 0 && rawGaps[0].startMs === nodeStartMs) {
-		const gap = rawGaps[0];
+	const leadingGap = rawGaps[0];
+	if (leadingGap?.startMs === nodeStartMs) {
+		const gap = leadingGap;
 		const percentEnd = currentPercent + gapPercentEach;
 		segments.push({
 			startMs: gap.startMs,
@@ -112493,8 +114153,7 @@ function _temp$57(lane_1) {
 		currentPercent = percentEnd;
 		gapIdx = 1;
 	}
-	for (let i = 0; i < activeRegions.length; i++) {
-		const region = activeRegions[i];
+	for (const region of activeRegions) {
 		const regionDurationMs = region.endMs - region.startMs;
 		const regionPercent = totalActiveMs > 0 ? regionDurationMs / totalActiveMs * activePercent : activePercent / activeRegions.length;
 		const percentEnd = currentPercent + regionPercent;
@@ -112505,8 +114164,8 @@ function _temp$57(lane_1) {
 			percentEnd
 		});
 		currentPercent = percentEnd;
-		if (gapIdx < rawGaps.length) {
-			const gap = rawGaps[gapIdx];
+		const gap = rawGaps[gapIdx];
+		if (gap) {
 			if (gap.startMs >= region.endMs - 1) {
 				const gapPercentEnd = currentPercent + gapPercentEach;
 				segments.push({
@@ -112574,41 +114233,37 @@ function _temp$57(lane_1) {
 	return intervals;
 }
 /** Sort intervals by start time and merge overlapping ones. */ function mergeIntervals(intervals) {
-	if (intervals.length === 0) return [];
-	const sorted = [...intervals].sort((a, b) => a.startMs - b.startMs);
-	const merged = [{ ...sorted[0] }];
-	for (let i = 1; i < sorted.length; i++) {
-		const current = sorted[i];
-		const last = merged[merged.length - 1];
-		if (current.startMs <= last.endMs) last.endMs = Math.max(last.endMs, current.endMs);
-		else merged.push({ ...current });
+	const [head, ...rest] = [...intervals].sort((a, b) => a.startMs - b.startMs);
+	if (!head) return [];
+	let last = { ...head };
+	const merged = [last];
+	for (const current of rest) if (current.startMs <= last.endMs) last.endMs = Math.max(last.endMs, current.endMs);
+	else {
+		last = { ...current };
+		merged.push(last);
 	}
 	return merged;
 }
 /** Find gaps between active regions that exceed the threshold. */ function findGaps(nodeStartMs, nodeEndMs, activeRegions) {
 	const gaps = [];
-	if (activeRegions.length > 0) {
-		const firstStart = activeRegions[0].startMs;
-		if (firstStart - nodeStartMs > GAP_THRESHOLD_MS) gaps.push({
-			startMs: nodeStartMs,
-			endMs: firstStart
-		});
-	}
-	for (let i = 1; i < activeRegions.length; i++) {
-		const prevEnd = activeRegions[i - 1].endMs;
-		const nextStart = activeRegions[i].startMs;
-		if (nextStart - prevEnd > GAP_THRESHOLD_MS) gaps.push({
+	const [first, ...rest] = activeRegions;
+	if (!first) return gaps;
+	if (first.startMs - nodeStartMs > GAP_THRESHOLD_MS) gaps.push({
+		startMs: nodeStartMs,
+		endMs: first.startMs
+	});
+	let prevEnd = first.endMs;
+	for (const region of rest) {
+		if (region.startMs - prevEnd > GAP_THRESHOLD_MS) gaps.push({
 			startMs: prevEnd,
-			endMs: nextStart
+			endMs: region.startMs
 		});
+		prevEnd = region.endMs;
 	}
-	if (activeRegions.length > 0) {
-		const lastEnd = activeRegions[activeRegions.length - 1].endMs;
-		if (nodeEndMs - lastEnd > GAP_THRESHOLD_MS) gaps.push({
-			startMs: lastEnd,
-			endMs: nodeEndMs
-		});
-	}
+	if (nodeEndMs - prevEnd > GAP_THRESHOLD_MS) gaps.push({
+		startMs: prevEnd,
+		endMs: nodeEndMs
+	});
 	return gaps;
 }
 /** Binary search for the segment containing a given timestamp. */ function findSegment(segments, ms) {
@@ -112616,14 +114271,12 @@ function _temp$57(lane_1) {
 	let hi = segments.length - 1;
 	while (lo <= hi) {
 		const mid = lo + hi >>> 1;
-		const seg = segments[mid];
+		const seg = expectDefined(segments[mid], "a mapping segment");
 		if (ms < seg.startMs) hi = mid - 1;
 		else if (ms > seg.endMs) lo = mid + 1;
 		else return seg;
 	}
-	if (lo < segments.length) return segments[lo];
-	if (hi >= 0) return segments[hi];
-	return null;
+	return segments[lo] ?? segments[hi] ?? null;
 }
 // ../../packages/inspect-components/src/transcript/timeline/hooks/useActiveTimeline.ts
 /**
@@ -112993,9 +114646,10 @@ function useTimelineConfig(t0) {
 		}
 		group.push(...items);
 	}
-	const sortedSpanIds = [.../* @__PURE__ */ new Set([...neededSpanIds, ...spanDepths.keys()])].sort((a, b) => spanDepths.get(b) - spanDepths.get(a));
+	const depthOf = (id) => expectDefined(spanDepths.get(id), "a span depth");
+	const sortedSpanIds = [.../* @__PURE__ */ new Set([...neededSpanIds, ...spanDepths.keys()])].sort((a, b) => depthOf(b) - depthOf(a));
 	for (const spanId of sortedSpanIds) {
-		const info = spanLookup.get(spanId);
+		const info = expectDefined(spanLookup.get(spanId), "a walked span");
 		const children = spanChildren.get(spanId) ?? [];
 		children.sort((a, b) => a.startTime().getTime() - b.startTime().getTime());
 		if (children.length === 0) continue;
@@ -113049,7 +114703,7 @@ function useTimelineConfig(t0) {
 	const orphanContent = buildOrphanContent(orphanEvents, buildSpanLookup(events), referencedSpanIds);
 	if (orphanContent.length === 0) return timelines;
 	const hostIndex = Math.max(0, timelines.findIndex((tl) => tl.root.branches.length === 0));
-	const host = timelines[hostIndex];
+	const host = expectDefined(timelines[hostIndex], "a host timeline");
 	const mergedContent = [...host.root.content, ...orphanContent];
 	mergedContent.sort((a, b) => a.startTime().getTime() - b.startTime().getTime());
 	const newRoot = new TimelineSpan({
@@ -113127,7 +114781,7 @@ function useTimelinesArray(events, serverTimelines, options) {
 var emptySourceSpans = /* @__PURE__ */ new Map();
 var emptyHighlightedKeys = /* @__PURE__ */ new Map();
 function useTranscriptTimeline(options) {
-	const $ = (0, import_compiler_runtime.c)(107);
+	const $ = (0, import_compiler_runtime.c)(109);
 	const { events: rawEvents, markerConfig: t0, timelineOptions, serverTimelines, timelineProps, activeTimelineProps } = options;
 	const markerConfig = t0 === void 0 ? defaultMarkerConfig : t0;
 	let t1;
@@ -113166,29 +114820,35 @@ function useTranscriptTimeline(options) {
 		$[8] = t3;
 	} else t3 = $[8];
 	const setActiveTimeline = t3;
-	const baseTimeline = activeTimeline;
 	let t4;
-	if ($[9] === Symbol.for("react.memo_cache_sentinel")) {
-		t4 = [];
-		$[9] = t4;
-	} else t4 = $[9];
-	const [viewStack, setViewStack] = (0, import_react.useState)(t4);
+	if ($[9] !== activeTimeline) {
+		t4 = expectDefined(activeTimeline, "an active timeline");
+		$[9] = activeTimeline;
+		$[10] = t4;
+	} else t4 = $[10];
+	const baseTimeline = t4;
+	let t5;
+	if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
+		t5 = [];
+		$[11] = t5;
+	} else t5 = $[11];
+	const [viewStack, setViewStack] = (0, import_react.useState)(t5);
 	const [stackBase, setStackBase] = (0, import_react.useState)(baseTimeline);
 	if (stackBase !== baseTimeline) {
 		setStackBase(baseTimeline);
 		setViewStack([]);
 	}
-	let t5;
-	if ($[10] !== baseTimeline || $[11] !== viewStack) {
-		t5 = viewStack.at(-1)?.timeline ?? baseTimeline;
-		$[10] = baseTimeline;
-		$[11] = viewStack;
-		$[12] = t5;
-	} else t5 = $[12];
-	const timeline = t5;
 	let t6;
-	if ($[13] !== baseTimeline.root || $[14] !== timelineProps) {
-		t6 = (branch, label) => {
+	if ($[12] !== baseTimeline || $[13] !== viewStack) {
+		t6 = viewStack.at(-1)?.timeline ?? baseTimeline;
+		$[12] = baseTimeline;
+		$[13] = viewStack;
+		$[14] = t6;
+	} else t6 = $[14];
+	const timeline = t6;
+	let t7;
+	if ($[15] !== baseTimeline.root || $[16] !== timelineProps) {
+		t7 = (branch, label) => {
 			const spliced = spliceToTimeline(baseTimeline.root, branch);
 			if (!spliced) return;
 			setViewStack((s) => [...s, {
@@ -113198,102 +114858,103 @@ function useTranscriptTimeline(options) {
 			}]);
 			timelineProps?.onSelect(null);
 		};
-		$[13] = baseTimeline.root;
-		$[14] = timelineProps;
-		$[15] = t6;
-	} else t6 = $[15];
-	const pushView = t6;
-	let t7;
-	if ($[16] !== timelineProps || $[17] !== viewStack) {
-		t7 = () => {
+		$[15] = baseTimeline.root;
+		$[16] = timelineProps;
+		$[17] = t7;
+	} else t7 = $[17];
+	const pushView = t7;
+	let t8;
+	if ($[18] !== timelineProps || $[19] !== viewStack) {
+		t8 = () => {
 			const top = viewStack.at(-1);
 			if (!top) return;
-			setViewStack(_temp$56);
+			setViewStack(_temp$54);
 			timelineProps?.onSelect(top.priorSelected);
 		};
-		$[16] = timelineProps;
-		$[17] = viewStack;
-		$[18] = t7;
-	} else t7 = $[18];
-	const popView = t7;
-	const state = useTimeline(timeline, timelineOptions, timelineProps);
-	let t8;
-	if ($[19] !== state.rows) {
-		t8 = state.rows.filter(_temp2$41);
-		$[19] = state.rows;
+		$[18] = timelineProps;
+		$[19] = viewStack;
 		$[20] = t8;
 	} else t8 = $[20];
-	const visibleRows = t8;
+	const popView = t8;
+	const state = useTimeline(timeline, timelineOptions, timelineProps);
 	let t9;
-	if ($[21] !== state.node) {
-		t9 = computeTimeMapping(state.node);
-		$[21] = state.node;
+	if ($[21] !== state.rows) {
+		t9 = state.rows.filter(_temp2$37);
+		$[21] = state.rows;
 		$[22] = t9;
 	} else t9 = $[22];
-	const timeMapping = t9;
+	const visibleRows = t9;
 	let t10;
-	if ($[23] !== timeline.root) {
-		t10 = computeTimeMapping(timeline.root);
-		$[23] = timeline.root;
+	if ($[23] !== state.node) {
+		t10 = computeTimeMapping(state.node);
+		$[23] = state.node;
 		$[24] = t10;
 	} else t10 = $[24];
-	const rootTimeMapping = t10;
+	const timeMapping = t10;
 	let t11;
+	if ($[25] !== timeline.root) {
+		t11 = computeTimeMapping(timeline.root);
+		$[25] = timeline.root;
+		$[26] = t11;
+	} else t11 = $[26];
+	const rootTimeMapping = t11;
+	let t12;
 	bb0: {
 		if (!forkRelative || !showBranches) {
-			t11 = void 0;
+			t12 = void 0;
 			break bb0;
 		}
-		let t12;
-		if ($[25] !== timeMapping || $[26] !== visibleRows) {
-			t12 = computeBranchMappings(visibleRows, timeMapping);
-			$[25] = timeMapping;
-			$[26] = visibleRows;
-			$[27] = t12;
-		} else t12 = $[27];
-		t11 = t12;
+		let t13;
+		if ($[27] !== timeMapping || $[28] !== visibleRows) {
+			t13 = computeBranchMappings(visibleRows, timeMapping);
+			$[27] = timeMapping;
+			$[28] = visibleRows;
+			$[29] = t13;
+		} else t13 = $[29];
+		t12 = t13;
 	}
-	const branchMappings = t11;
-	let t12;
-	if ($[28] !== branchMappings || $[29] !== markerConfig.depth || $[30] !== markerConfig.kinds || $[31] !== timeMapping || $[32] !== visibleRows) {
-		t12 = computeRowLayouts(visibleRows, timeMapping, markerConfig.depth, markerConfig.kinds, branchMappings);
-		$[28] = branchMappings;
-		$[29] = markerConfig.depth;
-		$[30] = markerConfig.kinds;
-		$[31] = timeMapping;
-		$[32] = visibleRows;
-		$[33] = t12;
-	} else t12 = $[33];
-	const layouts = t12;
+	const branchMappings = t12;
 	let t13;
-	if ($[34] !== events || $[35] !== includeUtility || $[36] !== showBranches || $[37] !== state.rows || $[38] !== state.selected) {
+	if ($[30] !== branchMappings || $[31] !== markerConfig.depth || $[32] !== markerConfig.kinds || $[33] !== timeMapping || $[34] !== visibleRows) {
+		t13 = computeRowLayouts(visibleRows, timeMapping, markerConfig.depth, markerConfig.kinds, branchMappings);
+		$[30] = branchMappings;
+		$[31] = markerConfig.depth;
+		$[32] = markerConfig.kinds;
+		$[33] = timeMapping;
+		$[34] = visibleRows;
+		$[35] = t13;
+	} else t13 = $[35];
+	const layouts = t13;
+	let t14;
+	if ($[36] !== events || $[37] !== includeUtility || $[38] !== showBranches || $[39] !== state.rows || $[40] !== state.selected) {
 		bb1: {
 			let selection = state.selected;
 			let spans = getSelectedSpans(state.rows, selection);
-			if (spans.length === 0 && state.rows.length > 0) {
-				selection = state.rows[0].key;
+			const firstRow = state.rows[0];
+			if (spans.length === 0 && firstRow) {
+				selection = firstRow.key;
 				spans = getSelectedSpans(state.rows, selection);
 			}
 			const parsed = parseSelection(selection);
 			if (spans.length === 0) {
-				let t14;
-				if ($[40] !== events) {
-					t14 = {
+				let t15;
+				if ($[42] !== events) {
+					t15 = {
 						selectedEvents: events,
 						sourceSpans: emptySourceSpans,
 						branchScrollTarget: null
 					};
-					$[40] = events;
-					$[41] = t14;
-				} else t14 = $[41];
-				t13 = t14;
+					$[42] = events;
+					$[43] = t15;
+				} else t15 = $[43];
+				t14 = t15;
 				break bb1;
 			}
 			const rowKey = parsed?.rowKey ?? "";
 			const row_0 = state.rows.find((r) => r.key === rowKey);
 			if (spans.length === 1 && (row_0?.branch || (spans[0]?.branches.length ?? 0) > 0)) {
 				const collected = collectPathWithNavigators(state.rows, rowKey, events);
-				t13 = {
+				t14 = {
 					selectedEvents: collected.events,
 					sourceSpans: collected.sourceSpans,
 					branchScrollTarget: null
@@ -113306,37 +114967,37 @@ function useTranscriptTimeline(options) {
 				showBranches,
 				branchPrefix: getBranchPrefix(state.rows, selection)
 			});
-			let t14;
-			if ($[42] !== collected_0.events || $[43] !== collected_0.sourceSpans) {
-				t14 = {
+			let t15;
+			if ($[44] !== collected_0.events || $[45] !== collected_0.sourceSpans) {
+				t15 = {
 					selectedEvents: collected_0.events,
 					sourceSpans: collected_0.sourceSpans,
 					branchScrollTarget: null
 				};
-				$[42] = collected_0.events;
-				$[43] = collected_0.sourceSpans;
-				$[44] = t14;
-			} else t14 = $[44];
-			t13 = t14;
+				$[44] = collected_0.events;
+				$[45] = collected_0.sourceSpans;
+				$[46] = t15;
+			} else t15 = $[46];
+			t14 = t15;
 		}
-		$[34] = events;
-		$[35] = includeUtility;
-		$[36] = showBranches;
-		$[37] = state.rows;
-		$[38] = state.selected;
-		$[39] = t13;
-	} else t13 = $[39];
-	const { selectedEvents, sourceSpans, branchScrollTarget } = t13;
-	let t14;
-	if ($[45] !== state.rows || $[46] !== state.selected) {
-		t14 = computeMinimapSelection(state.rows, state.selected);
-		$[45] = state.rows;
-		$[46] = state.selected;
-		$[47] = t14;
-	} else t14 = $[47];
-	const minimapSelection = t14;
+		$[36] = events;
+		$[37] = includeUtility;
+		$[38] = showBranches;
+		$[39] = state.rows;
+		$[40] = state.selected;
+		$[41] = t14;
+	} else t14 = $[41];
+	const { selectedEvents, sourceSpans, branchScrollTarget } = t14;
+	let t15;
+	if ($[47] !== state.rows || $[48] !== state.selected) {
+		t15 = computeMinimapSelection(state.rows, state.selected);
+		$[47] = state.rows;
+		$[48] = state.selected;
+		$[49] = t15;
+	} else t15 = $[49];
+	const minimapSelection = t15;
 	let counts;
-	if ($[48] !== state.rows) {
+	if ($[50] !== state.rows) {
 		counts = /* @__PURE__ */ new Map();
 		for (const row_1 of state.rows) {
 			const firstSpan = row_1.spans[0];
@@ -113347,16 +115008,16 @@ function useTranscriptTimeline(options) {
 				if (compactionCount > 0) counts.set(row_1.key, compactionCount + 1);
 			}
 		}
-		$[48] = state.rows;
-		$[49] = counts;
-	} else counts = $[49];
+		$[50] = state.rows;
+		$[51] = counts;
+	} else counts = $[51];
 	const regionCounts = counts;
-	let t15;
-	if ($[50] !== layouts || $[51] !== state.rows || $[52] !== state.selected) {
+	let t16;
+	if ($[52] !== layouts || $[53] !== state.rows || $[54] !== state.selected) {
 		bb2: {
 			const rowKey_0 = parseSelection(state.selected)?.rowKey ?? "";
 			if (!state.rows.find((r_0) => r_0.key === rowKey_0)?.branch) {
-				t15 = emptyHighlightedKeys;
+				t16 = emptyHighlightedKeys;
 				break bb2;
 			}
 			const layoutByKey = /* @__PURE__ */ new Map();
@@ -113372,165 +115033,165 @@ function useTranscriptTimeline(options) {
 				keys.set(parentKey, forkMarker?.left ?? 100);
 				childKey = parentKey;
 			}
-			t15 = keys;
+			t16 = keys;
 		}
-		$[50] = layouts;
-		$[51] = state.rows;
-		$[52] = state.selected;
-		$[53] = t15;
-	} else t15 = $[53];
-	const highlightedKeys = t15;
-	let t16;
-	if ($[54] !== timeline.root.branches || $[55] !== timeline.root.content) {
-		t16 = timeline.root.content.length > 0 && (timeline.root.content.some(_temp3$28) || timeline.root.branches.length > 0);
-		$[54] = timeline.root.branches;
-		$[55] = timeline.root.content;
-		$[56] = t16;
-	} else t16 = $[56];
-	const hasTimeline = t16;
+		$[52] = layouts;
+		$[53] = state.rows;
+		$[54] = state.selected;
+		$[55] = t16;
+	} else t16 = $[55];
+	const highlightedKeys = t16;
 	let t17;
-	if ($[57] !== visibleRows) {
-		t17 = visibleRows.some(_temp4$25);
-		$[57] = visibleRows;
+	if ($[56] !== timeline.root.branches || $[57] !== timeline.root.content) {
+		t17 = timeline.root.content.length > 0 && (timeline.root.content.some(_temp3$28) || timeline.root.branches.length > 0);
+		$[56] = timeline.root.branches;
+		$[57] = timeline.root.content;
 		$[58] = t17;
 	} else t17 = $[58];
-	const hasAgentTimeline = t17;
+	const hasTimeline = t17;
 	let t18;
+	if ($[59] !== visibleRows) {
+		t18 = visibleRows.some(_temp4$22);
+		$[59] = visibleRows;
+		$[60] = t18;
+	} else t18 = $[60];
+	const hasAgentTimeline = t18;
+	let t19;
 	bb3: {
 		if (!state.selected) {
-			t18 = timeline.root.name;
+			t19 = timeline.root.name;
 			break bb3;
 		}
-		let t19;
-		if ($[59] !== state.selected) {
-			t19 = parseSelection(state.selected);
-			$[59] = state.selected;
-			$[60] = t19;
-		} else t19 = $[60];
-		const rowKey_1 = t19?.rowKey ?? state.selected;
 		let t20;
-		if ($[61] !== rowKey_1 || $[62] !== state.rows) {
-			let t21;
-			if ($[64] !== rowKey_1) {
-				t21 = (r_1) => r_1.key === rowKey_1;
-				$[64] = rowKey_1;
-				$[65] = t21;
-			} else t21 = $[65];
-			t20 = state.rows.find(t21);
-			$[61] = rowKey_1;
-			$[62] = state.rows;
-			$[63] = t20;
-		} else t20 = $[63];
-		t18 = t20?.name ?? timeline.root.name;
+		if ($[61] !== state.selected) {
+			t20 = parseSelection(state.selected);
+			$[61] = state.selected;
+			$[62] = t20;
+		} else t20 = $[62];
+		const rowKey_1 = t20?.rowKey ?? state.selected;
+		let t21;
+		if ($[63] !== rowKey_1 || $[64] !== state.rows) {
+			let t22;
+			if ($[66] !== rowKey_1) {
+				t22 = (r_1) => r_1.key === rowKey_1;
+				$[66] = rowKey_1;
+				$[67] = t22;
+			} else t22 = $[67];
+			t21 = state.rows.find(t22);
+			$[63] = rowKey_1;
+			$[64] = state.rows;
+			$[65] = t21;
+		} else t21 = $[65];
+		t19 = t21?.name ?? timeline.root.name;
 	}
-	const selectedRowName = t18;
-	let t19;
-	if ($[66] !== highlightedKeys || $[67] !== layouts || $[68] !== regionCounts || $[69] !== timeMapping) {
-		t19 = {
+	const selectedRowName = t19;
+	let t20;
+	if ($[68] !== highlightedKeys || $[69] !== layouts || $[70] !== regionCounts || $[71] !== timeMapping) {
+		t20 = {
 			layouts,
 			regionCounts,
 			highlightedKeys,
 			timeMapping
 		};
-		$[66] = highlightedKeys;
-		$[67] = layouts;
-		$[68] = regionCounts;
-		$[69] = timeMapping;
-		$[70] = t19;
-	} else t19 = $[70];
-	const swimlanes = t19;
-	let t20;
-	if ($[71] !== minimapSelection || $[72] !== rootTimeMapping) {
-		t20 = {
+		$[68] = highlightedKeys;
+		$[69] = layouts;
+		$[70] = regionCounts;
+		$[71] = timeMapping;
+		$[72] = t20;
+	} else t20 = $[72];
+	const swimlanes = t20;
+	let t21;
+	if ($[73] !== minimapSelection || $[74] !== rootTimeMapping) {
+		t21 = {
 			mapping: rootTimeMapping,
 			selection: minimapSelection
 		};
-		$[71] = minimapSelection;
-		$[72] = rootTimeMapping;
-		$[73] = t20;
-	} else t20 = $[73];
-	const minimap = t20;
-	let t21;
-	if ($[74] !== activeTimelineIndex || $[75] !== setActiveTimeline || $[76] !== timelines) {
-		t21 = {
+		$[73] = minimapSelection;
+		$[74] = rootTimeMapping;
+		$[75] = t21;
+	} else t21 = $[75];
+	const minimap = t21;
+	let t22;
+	if ($[76] !== activeTimelineIndex || $[77] !== setActiveTimeline || $[78] !== timelines) {
+		t22 = {
 			timelines,
 			activeIndex: activeTimelineIndex,
 			setActive: setActiveTimeline
 		};
-		$[74] = activeTimelineIndex;
-		$[75] = setActiveTimeline;
-		$[76] = timelines;
-		$[77] = t21;
-	} else t21 = $[77];
-	const multiTimeline = t21;
-	let t22;
-	if ($[78] !== state.rows) {
-		t22 = (rowKey_2) => {
+		$[76] = activeTimelineIndex;
+		$[77] = setActiveTimeline;
+		$[78] = timelines;
+		$[79] = t22;
+	} else t22 = $[79];
+	const multiTimeline = t22;
+	let t23;
+	if ($[80] !== state.rows) {
+		t23 = (rowKey_2) => {
 			const row_5 = state.rows.find((r_2) => r_2.key === rowKey_2);
 			const span_0 = row_5?.spans[0];
 			return row_5?.branch && span_0 && "agent" in span_0 ? span_0.agent : null;
 		};
-		$[78] = state.rows;
-		$[79] = t22;
-	} else t22 = $[79];
-	const rowBranch = t22;
-	let t23;
-	if ($[80] !== pushView || $[81] !== rowBranch) {
-		t23 = (rowKey_3, label_0) => {
+		$[80] = state.rows;
+		$[81] = t23;
+	} else t23 = $[81];
+	const rowBranch = t23;
+	let t24;
+	if ($[82] !== pushView || $[83] !== rowBranch) {
+		t24 = (rowKey_3, label_0) => {
 			const branch_0 = rowBranch(rowKey_3);
 			if (branch_0) pushView(branch_0, label_0);
 		};
-		$[80] = pushView;
-		$[81] = rowBranch;
-		$[82] = t23;
-	} else t23 = $[82];
-	const pushViewByRowKey = t23;
-	let t24;
-	if ($[83] !== baseTimeline.root || $[84] !== rowBranch) {
-		t24 = (rowKey_4) => {
+		$[82] = pushView;
+		$[83] = rowBranch;
+		$[84] = t24;
+	} else t24 = $[84];
+	const pushViewByRowKey = t24;
+	let t25;
+	if ($[85] !== baseTimeline.root || $[86] !== rowBranch) {
+		t25 = (rowKey_4) => {
 			const branch_1 = rowBranch(rowKey_4);
 			return branch_1 !== null && canSplice(baseTimeline.root, branch_1);
 		};
-		$[83] = baseTimeline.root;
-		$[84] = rowBranch;
-		$[85] = t24;
-	} else t24 = $[85];
-	const canPushViewByRowKey = t24;
-	let t25;
-	if ($[86] !== canPushViewByRowKey || $[87] !== popView || $[88] !== pushView || $[89] !== pushViewByRowKey || $[90] !== viewStack) {
-		t25 = {
+		$[85] = baseTimeline.root;
+		$[86] = rowBranch;
+		$[87] = t25;
+	} else t25 = $[87];
+	const canPushViewByRowKey = t25;
+	let t26;
+	if ($[88] !== canPushViewByRowKey || $[89] !== popView || $[90] !== pushView || $[91] !== pushViewByRowKey || $[92] !== viewStack) {
+		t26 = {
 			stack: viewStack,
 			push: pushView,
 			pushByRowKey: pushViewByRowKey,
 			canPushByRowKey: canPushViewByRowKey,
 			pop: popView
 		};
-		$[86] = canPushViewByRowKey;
-		$[87] = popView;
-		$[88] = pushView;
-		$[89] = pushViewByRowKey;
-		$[90] = viewStack;
-		$[91] = t25;
-	} else t25 = $[91];
-	const views = t25;
-	let t26;
-	if ($[92] !== branchScrollTarget || $[93] !== selectedEvents || $[94] !== selectedRowName || $[95] !== sourceSpans) {
-		t26 = {
+		$[88] = canPushViewByRowKey;
+		$[89] = popView;
+		$[90] = pushView;
+		$[91] = pushViewByRowKey;
+		$[92] = viewStack;
+		$[93] = t26;
+	} else t26 = $[93];
+	const views = t26;
+	let t27;
+	if ($[94] !== branchScrollTarget || $[95] !== selectedEvents || $[96] !== selectedRowName || $[97] !== sourceSpans) {
+		t27 = {
 			events: selectedEvents,
 			sourceSpans,
 			branchScrollTarget,
 			rowName: selectedRowName
 		};
-		$[92] = branchScrollTarget;
-		$[93] = selectedEvents;
-		$[94] = selectedRowName;
-		$[95] = sourceSpans;
-		$[96] = t26;
-	} else t26 = $[96];
-	const selection_0 = t26;
-	let t27;
-	if ($[97] !== hasAgentTimeline || $[98] !== hasTimeline || $[99] !== minimap || $[100] !== multiTimeline || $[101] !== selection_0 || $[102] !== state || $[103] !== swimlanes || $[104] !== timeline || $[105] !== views) {
-		t27 = {
+		$[94] = branchScrollTarget;
+		$[95] = selectedEvents;
+		$[96] = selectedRowName;
+		$[97] = sourceSpans;
+		$[98] = t27;
+	} else t27 = $[98];
+	const selection_0 = t27;
+	let t28;
+	if ($[99] !== hasAgentTimeline || $[100] !== hasTimeline || $[101] !== minimap || $[102] !== multiTimeline || $[103] !== selection_0 || $[104] !== state || $[105] !== swimlanes || $[106] !== timeline || $[107] !== views) {
+		t28 = {
 			timeline,
 			state,
 			hasTimeline,
@@ -113541,20 +115202,20 @@ function useTranscriptTimeline(options) {
 			views,
 			selection: selection_0
 		};
-		$[97] = hasAgentTimeline;
-		$[98] = hasTimeline;
-		$[99] = minimap;
-		$[100] = multiTimeline;
-		$[101] = selection_0;
-		$[102] = state;
-		$[103] = swimlanes;
-		$[104] = timeline;
-		$[105] = views;
-		$[106] = t27;
-	} else t27 = $[106];
-	return t27;
+		$[99] = hasAgentTimeline;
+		$[100] = hasTimeline;
+		$[101] = minimap;
+		$[102] = multiTimeline;
+		$[103] = selection_0;
+		$[104] = state;
+		$[105] = swimlanes;
+		$[106] = timeline;
+		$[107] = views;
+		$[108] = t28;
+	} else t28 = $[108];
+	return t28;
 }
-function _temp4$25(row_3) {
+function _temp4$22(row_3) {
 	if (row_3.depth < 1) return false;
 	const rowSpan = row_3.spans[0];
 	if (!rowSpan) return false;
@@ -113564,10 +115225,10 @@ function _temp4$25(row_3) {
 function _temp3$28(item_0) {
 	return item_0.type === "span" || item_0.event.event === "span_begin";
 }
-function _temp2$41(row) {
+function _temp2$37(row) {
 	return row.depth === 0 || rowHasEvents(row);
 }
-function _temp$56(s_0) {
+function _temp$54(s_0) {
 	return s_0.slice(0, -1);
 }
 var kBranchKeyPattern$1 = /\/branch-([^/]*)-(\d+)$/;
@@ -113664,7 +115325,7 @@ var AgentCardView = (t0) => {
 		$[2] = t1;
 	} else t1 = $[2];
 	const handleClick = t1;
-	const stopPropagation = _temp$55;
+	const stopPropagation = _temp$53;
 	let t2;
 	if ($[3] !== span) {
 		t2 = getSpanToolResult(span);
@@ -113882,7 +115543,7 @@ var AgentCardView = (t0) => {
 	} else t23 = $[55];
 	return t23;
 };
-function _temp$55(e) {
+function _temp$53(e) {
 	e.stopPropagation();
 }
 var TimelineMinimap_module_default = {
@@ -114373,7 +116034,7 @@ var TimelineSelector = (t0) => {
 	if (!active) return null;
 	let t2;
 	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-		t2 = () => setIsOpen(_temp$54);
+		t2 = () => setIsOpen(_temp$52);
 		$[2] = t2;
 	} else t2 = $[2];
 	let t3;
@@ -114457,7 +116118,7 @@ var TimelineSelector = (t0) => {
 	} else t8 = $[22];
 	return t8;
 };
-function _temp$54(prev) {
+function _temp$52(prev) {
 	return !prev;
 }
 var TimelineSwimLanes_module_default = {
@@ -114582,7 +116243,7 @@ var TimelineSwimLanes = (t0) => {
 	let keys_0;
 	if ($[6] !== layouts || $[7] !== parentKeys) {
 		keys_0 = new Set(parentKeys);
-		for (const layout_0 of layouts) if (layout_0.markers.some(_temp$53)) keys_0.add(layout_0.key);
+		for (const layout_0 of layouts) if (layout_0.markers.some(_temp$51)) keys_0.add(layout_0.key);
 		$[6] = layouts;
 		$[7] = parentKeys;
 		$[8] = keys_0;
@@ -114632,7 +116293,7 @@ var TimelineSwimLanes = (t0) => {
 		t5 = (rowKey_0) => {
 			const current = isRowCollapsed(rowKey_0);
 			if (current && !header?.timelineConfig?.showBranches) {
-				if (layouts.find((l_0) => l_0.key === rowKey_0)?.markers.some(_temp2$40)) header?.timelineConfig?.setShowBranches(true);
+				if (layouts.find((l_0) => l_0.key === rowKey_0)?.markers.some(_temp2$36)) header?.timelineConfig?.setShowBranches(true);
 			}
 			setRowCollapsedById(rowKey_0, !current);
 		};
@@ -114968,18 +116629,20 @@ var kBranchKeyPattern = /\/branch-([^/]*)-(\d+)$/;
 * down to the branch bar start.
 */ function computeBranchConnectors(layouts) {
 	const connectors = /* @__PURE__ */ new Map();
-	const indexByKey = /* @__PURE__ */ new Map();
-	for (let i = 0; i < layouts.length; i++) indexByKey.set(layouts[i].key, i);
-	for (let i = 0; i < layouts.length; i++) {
-		const layout = layouts[i];
+	const byKey = /* @__PURE__ */ new Map();
+	for (const [index, layout] of layouts.entries()) byKey.set(layout.key, {
+		index,
+		layout
+	});
+	for (const [i, layout] of layouts.entries()) {
 		if (!layout.branch) continue;
-		const match = kBranchKeyPattern.exec(layout.key);
-		if (!match) continue;
-		const branchedFrom = match[1];
+		const branchedFrom = kBranchKeyPattern.exec(layout.key)?.[1];
+		if (branchedFrom === void 0) continue;
 		const parentKey = layout.key.replace(kBranchKeyPattern, "");
-		const parentIndex = indexByKey.get(parentKey);
-		if (parentIndex === void 0) continue;
-		const marker = layouts[parentIndex].markers.find((m) => m.kind === "branch" && m.reference === branchedFrom);
+		const parent = byKey.get(parentKey);
+		if (!parent) continue;
+		const { index: parentIndex, layout: parentLayout } = parent;
+		const marker = parentLayout.markers.find((m) => m.kind === "branch" && m.reference === branchedFrom);
 		if (!marker) continue;
 		const barLeft = layout.spans[0]?.bar.left ?? 0;
 		connectors.set(layout.key, {
@@ -115264,15 +116927,22 @@ var SwimlaneRow = (t0) => {
 	return t20;
 };
 var HeaderRow = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(33);
+	const $ = (0, import_compiler_runtime.c)(36);
 	const { node, minimap, scrubberProgress, onScrub, onScrollToTop, breadcrumbs, onBreadcrumbSelect, timelineConfig, hiddenUtilityCount, multiTimeline, onToggleBranches, views } = t0;
 	const hasBreadcrumbs = breadcrumbs && breadcrumbs.length > 1;
 	const rootDisplay = node.name === "solvers" ? "main" : node.name;
+	let t1;
+	if ($[0] !== views?.stack) {
+		t1 = views?.stack.at(-1);
+		$[0] = views?.stack;
+		$[1] = t1;
+	} else t1 = $[1];
+	const previousView = t1;
 	const [optionsOpen, setOptionsOpen] = (0, import_react.useState)(false);
 	const [optionsButtonEl, setOptionsButtonEl] = (0, import_react.useState)(null);
-	let t1;
-	if ($[0] !== multiTimeline) {
-		t1 = multiTimeline && multiTimeline.timelines.length > 1 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineSelector, {
+	let t2;
+	if ($[2] !== multiTimeline) {
+		t2 = multiTimeline && multiTimeline.timelines.length > 1 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineSelector, {
 			timelines: multiTimeline.timelines,
 			activeIndex: multiTimeline.activeIndex,
 			onSelect: multiTimeline.setActive
@@ -115280,27 +116950,28 @@ var HeaderRow = (t0) => {
 			className: TimelineSwimLanes_module_default.breadcrumbDivider,
 			children: "/"
 		})] });
-		$[0] = multiTimeline;
-		$[1] = t1;
-	} else t1 = $[1];
-	let t2;
-	if ($[2] !== views) {
-		t2 = views && views.stack.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
+		$[2] = multiTimeline;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== previousView || $[5] !== views) {
+		t3 = views && previousView && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 			type: "button",
 			className: TimelineSwimLanes_module_default.viewStackBack,
 			onClick: views.pop,
 			title: "Back to branch overview",
-			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "chevronLeft" }), views.stack.at(-1).label]
+			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "chevronLeft" }), previousView.label]
 		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 			className: TimelineSwimLanes_module_default.breadcrumbDivider,
 			children: "/"
 		})] });
-		$[2] = views;
-		$[3] = t2;
-	} else t2 = $[3];
-	let t3;
-	if ($[4] !== breadcrumbs || $[5] !== hasBreadcrumbs || $[6] !== onBreadcrumbSelect || $[7] !== onScrollToTop || $[8] !== rootDisplay) {
-		t3 = hasBreadcrumbs ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[4] = previousView;
+		$[5] = views;
+		$[6] = t3;
+	} else t3 = $[6];
+	let t4;
+	if ($[7] !== breadcrumbs || $[8] !== hasBreadcrumbs || $[9] !== onBreadcrumbSelect || $[10] !== onScrollToTop || $[11] !== rootDisplay) {
+		t4 = hasBreadcrumbs ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: TimelineSwimLanes_module_default.breadcrumbTrail,
 			children: breadcrumbs.map((segment, i) => {
 				const isLast = i === breadcrumbs.length - 1;
@@ -115326,30 +116997,30 @@ var HeaderRow = (t0) => {
 			onClick: onScrollToTop,
 			children: rootDisplay
 		});
-		$[4] = breadcrumbs;
-		$[5] = hasBreadcrumbs;
-		$[6] = onBreadcrumbSelect;
-		$[7] = onScrollToTop;
-		$[8] = rootDisplay;
-		$[9] = t3;
-	} else t3 = $[9];
-	let t4;
-	if ($[10] !== timelineConfig) {
-		t4 = timelineConfig && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+		$[7] = breadcrumbs;
+		$[8] = hasBreadcrumbs;
+		$[9] = onBreadcrumbSelect;
+		$[10] = onScrollToTop;
+		$[11] = rootDisplay;
+		$[12] = t4;
+	} else t4 = $[12];
+	let t5;
+	if ($[13] !== timelineConfig) {
+		t5 = timelineConfig && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			ref: setOptionsButtonEl,
 			type: "button",
 			className: TimelineSwimLanes_module_default.optionsButton,
-			onClick: () => setOptionsOpen(_temp4$24),
+			onClick: () => setOptionsOpen(_temp4$21),
 			title: "Timeline options",
 			"aria-label": "Timeline options",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "threeDots" })
 		});
-		$[10] = timelineConfig;
-		$[11] = t4;
-	} else t4 = $[11];
-	let t5;
-	if ($[12] !== hiddenUtilityCount || $[13] !== timelineConfig) {
-		t5 = timelineConfig && !timelineConfig.includeUtility && (hiddenUtilityCount ?? 0) > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
+		$[13] = timelineConfig;
+		$[14] = t5;
+	} else t5 = $[14];
+	let t6;
+	if ($[15] !== hiddenUtilityCount || $[16] !== timelineConfig) {
+		t6 = timelineConfig && !timelineConfig.includeUtility && (hiddenUtilityCount ?? 0) > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 			type: "button",
 			className: TimelineSwimLanes_module_default.hiddenUtility,
 			onClick: () => timelineConfig.setIncludeUtility(true),
@@ -115362,64 +117033,64 @@ var HeaderRow = (t0) => {
 				" hidden"
 			]
 		});
-		$[12] = hiddenUtilityCount;
-		$[13] = timelineConfig;
-		$[14] = t5;
-	} else t5 = $[14];
-	let t6;
-	if ($[15] !== minimap || $[16] !== node || $[17] !== onScrub || $[18] !== scrubberProgress) {
-		t6 = minimap && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineMinimap, {
+		$[15] = hiddenUtilityCount;
+		$[16] = timelineConfig;
+		$[17] = t6;
+	} else t6 = $[17];
+	let t7;
+	if ($[18] !== minimap || $[19] !== node || $[20] !== onScrub || $[21] !== scrubberProgress) {
+		t7 = minimap && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineMinimap, {
 			root: node,
 			mapping: minimap.mapping,
 			selection: minimap.selection,
 			scrubberProgress,
 			onScrub
 		});
-		$[15] = minimap;
-		$[16] = node;
-		$[17] = onScrub;
-		$[18] = scrubberProgress;
-		$[19] = t6;
-	} else t6 = $[19];
-	let t7;
-	if ($[20] !== onToggleBranches || $[21] !== optionsButtonEl || $[22] !== optionsOpen || $[23] !== timelineConfig) {
-		t7 = timelineConfig && onToggleBranches && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineOptionsPopover, {
+		$[18] = minimap;
+		$[19] = node;
+		$[20] = onScrub;
+		$[21] = scrubberProgress;
+		$[22] = t7;
+	} else t7 = $[22];
+	let t8;
+	if ($[23] !== onToggleBranches || $[24] !== optionsButtonEl || $[25] !== optionsOpen || $[26] !== timelineConfig) {
+		t8 = timelineConfig && onToggleBranches && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineOptionsPopover, {
 			isOpen: optionsOpen,
 			setIsOpen: setOptionsOpen,
 			positionEl: optionsButtonEl,
 			config: timelineConfig,
 			onToggleBranches
 		});
-		$[20] = onToggleBranches;
-		$[21] = optionsButtonEl;
-		$[22] = optionsOpen;
-		$[23] = timelineConfig;
-		$[24] = t7;
-	} else t7 = $[24];
-	let t8;
-	if ($[25] !== t1 || $[26] !== t2 || $[27] !== t3 || $[28] !== t4 || $[29] !== t5 || $[30] !== t6 || $[31] !== t7) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[23] = onToggleBranches;
+		$[24] = optionsButtonEl;
+		$[25] = optionsOpen;
+		$[26] = timelineConfig;
+		$[27] = t8;
+	} else t8 = $[27];
+	let t9;
+	if ($[28] !== t2 || $[29] !== t3 || $[30] !== t4 || $[31] !== t5 || $[32] !== t6 || $[33] !== t7 || $[34] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: TimelineSwimLanes_module_default.breadcrumbRow,
 			children: [
-				t1,
 				t2,
 				t3,
 				t4,
 				t5,
 				t6,
-				t7
+				t7,
+				t8
 			]
 		});
-		$[25] = t1;
-		$[26] = t2;
-		$[27] = t3;
-		$[28] = t4;
-		$[29] = t5;
-		$[30] = t6;
-		$[31] = t7;
-		$[32] = t8;
-	} else t8 = $[32];
-	return t8;
+		$[28] = t2;
+		$[29] = t3;
+		$[30] = t4;
+		$[31] = t5;
+		$[32] = t6;
+		$[33] = t7;
+		$[34] = t8;
+		$[35] = t9;
+	} else t9 = $[35];
+	return t9;
 };
 var BarFill = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(17);
@@ -115833,16 +117504,16 @@ var MarkerGlyph = (t0) => {
 	} else t6 = $[24];
 	return t6;
 };
-function _temp$53(m) {
+function _temp$51(m) {
 	return m.kind === "branch";
 }
-function _temp2$40(m_0) {
+function _temp2$36(m_0) {
 	return m_0.kind === "branch";
 }
 function _temp3$27(l_1) {
 	return l_1.key;
 }
-function _temp4$24(prev) {
+function _temp4$21(prev) {
 	return !prev;
 }
 // ../../packages/inspect-components/src/transcript/hooks/useFocusLaneScope.ts
@@ -115851,11 +117522,7 @@ function _temp4$24(prev) {
 * lane's event set — lane carving scopes to a span, and the sample's outcome
 * lands AFTER the solver span; non-model events never mint turns.
 */ function appendSampleTerminalEvents(events, laneEvents) {
-	let lastModel = -1;
-	for (let i = events.length - 1; i >= 0; i--) if (events[i].event === "model") {
-		lastModel = i;
-		break;
-	}
+	const lastModel = events.findLastIndex((e) => e.event === "model");
 	if (lastModel === -1) return laneEvents;
 	const present = new Set(laneEvents.map((e) => e.uuid));
 	const trailing = events.slice(lastModel + 1).filter((e) => kSampleTerminalEvents.has(e.event) && !present.has(e.uuid));
@@ -116013,7 +117680,7 @@ function _temp4$24(prev) {
 	if ($[12] !== selected) {
 		t6 = {
 			selected,
-			onSelect: _temp$52
+			onSelect: _temp$50
 		};
 		$[12] = selected;
 		$[13] = t6;
@@ -116022,7 +117689,7 @@ function _temp4$24(prev) {
 	if ($[14] !== activeIndex) {
 		t7 = {
 			activeIndex,
-			onActiveChange: _temp2$39
+			onActiveChange: _temp2$35
 		};
 		$[14] = activeIndex;
 		$[15] = t7;
@@ -116080,8 +117747,8 @@ function _temp4$24(prev) {
 	} else t12 = $[35];
 	return t12;
 }
-function _temp2$39() {}
-function _temp$52() {}
+function _temp2$35() {}
+function _temp$50() {}
 // ../../packages/inspect-components/src/transcript/hooks/useListPositionManager.ts
 /** Strip `/branch-…` segments so all selections within a branch tree share
 *  one list id (in-place VirtualList update, scroll preserved). */ function listIdRoot(selected) {
@@ -116648,7 +118315,7 @@ function _temp$52() {}
 	const sidebarsRef = useLatestRef(sidebars);
 	let t0;
 	if ($[0] !== sidebars) {
-		t0 = sidebars.map(_temp$51).join("|");
+		t0 = sidebars.map(_temp$49).join("|");
 		$[0] = sidebars;
 		$[1] = t0;
 	} else t0 = $[1];
@@ -116730,7 +118397,7 @@ function _temp$52() {}
 	} else t4 = $[13];
 	(0, import_react.useEffect)(t3, t4);
 }
-function _temp$51(s) {
+function _temp$49(s) {
 	return String(s.remountKey);
 }
 // ../../packages/inspect-components/src/transcript/hooks/useSwimlaneHeader.ts
@@ -116814,7 +118481,7 @@ function _temp$51(s) {
 	const timelinesForBranchDetection = useTimelinesArray(eventsForTimeline, serverTimelines);
 	let t2;
 	if ($[5] !== timelinesForBranchDetection) {
-		t2 = timelinesForBranchDetection.some(_temp$50);
+		t2 = timelinesForBranchDetection.some(_temp$48);
 		$[5] = timelinesForBranchDetection;
 		$[6] = t2;
 	} else t2 = $[6];
@@ -116943,7 +118610,7 @@ function _temp$51(s) {
 	} else t11 = $[35];
 	return t11;
 }
-function _temp$50(tl) {
+function _temp$48(tl) {
 	return spanHasBranches(tl.root);
 }
 // ../../packages/inspect-components/src/transcript/hooks/useTranscriptCollapse.ts
@@ -116951,22 +118618,23 @@ function _temp$50(tl) {
 * View-model hook for transcript collapse state.
 *
 * Bridges the app store's collapse callbacks (TranscriptCollapseState) to the
-* event list: bulk collapse/expand, lazy default seeding on the first
-* individual toggle, and batched expansion for deep links.
+* event list: bulk collapse/expand and batched expansion for deep links. The
+* store holds only the user's choices; defaults are applied on read
+* (`effectiveCollapsedIds`), so a node that joins the tree later still gets
+* its default.
 */ function useTranscriptCollapse(options) {
-	const $ = (0, import_compiler_runtime.c)(18);
-	const { eventNodes, defaultCollapsedIds, collapseState, bulkCollapse, eventCount } = options;
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { eventNodes, collapseState, bulkCollapse, eventCount } = options;
 	const onSetTranscriptCollapsed = collapseState?.onSetTranscriptCollapsed;
 	let t0;
 	let t1;
 	if ($[0] !== bulkCollapse || $[1] !== eventCount || $[2] !== eventNodes || $[3] !== onSetTranscriptCollapsed) {
 		t0 = () => {
 			if (eventCount <= 0 || !bulkCollapse || !onSetTranscriptCollapsed) return;
-			if (bulkCollapse === "expand") onSetTranscriptCollapsed({});
-			else {
-				const allCollapsibleIds = collectAllCollapsibleIds(eventNodes);
-				onSetTranscriptCollapsed(allCollapsibleIds);
-			}
+			const collapsed = bulkCollapse === "collapse";
+			const ids = {};
+			for (const id of Object.keys(collectAllCollapsibleIds(eventNodes))) ids[id] = collapsed;
+			onSetTranscriptCollapsed(ids);
 		};
 		t1 = [
 			eventNodes,
@@ -116986,48 +118654,39 @@ function _temp$50(tl) {
 	}
 	(0, import_react.useEffect)(t0, t1);
 	const onCollapseTranscriptRaw = collapseState?.onCollapseTranscript;
-	const transcriptCollapsed = collapseState?.transcript;
 	let t2;
-	if ($[6] !== defaultCollapsedIds || $[7] !== onCollapseTranscriptRaw || $[8] !== onSetTranscriptCollapsed || $[9] !== transcriptCollapsed) {
-		t2 = (nodeId, collapsed) => {
-			if (!onCollapseTranscriptRaw || !onSetTranscriptCollapsed) return;
-			if (!transcriptCollapsed) onSetTranscriptCollapsed({
-				...defaultCollapsedIds,
-				[nodeId]: collapsed
-			});
-			else onCollapseTranscriptRaw(nodeId, collapsed);
+	if ($[6] !== onCollapseTranscriptRaw) {
+		t2 = (nodeId, collapsed_0) => {
+			onCollapseTranscriptRaw?.(nodeId, collapsed_0);
 		};
-		$[6] = defaultCollapsedIds;
-		$[7] = onCollapseTranscriptRaw;
-		$[8] = onSetTranscriptCollapsed;
-		$[9] = transcriptCollapsed;
-		$[10] = t2;
-	} else t2 = $[10];
+		$[6] = onCollapseTranscriptRaw;
+		$[7] = t2;
+	} else t2 = $[7];
 	const onCollapseTranscript = t2;
+	const transcriptCollapsed = collapseState?.transcript;
 	let t3;
-	if ($[11] !== defaultCollapsedIds || $[12] !== onSetTranscriptCollapsed || $[13] !== transcriptCollapsed) {
+	if ($[8] !== onSetTranscriptCollapsed || $[9] !== transcriptCollapsed) {
 		t3 = (nodeIds) => {
 			if (!onSetTranscriptCollapsed) return;
-			const next = { ...transcriptCollapsed ?? defaultCollapsedIds };
-			for (const id of nodeIds) next[id] = false;
+			const next = { ...transcriptCollapsed };
+			for (const id_0 of nodeIds) next[id_0] = false;
 			onSetTranscriptCollapsed(next);
 		};
-		$[11] = defaultCollapsedIds;
-		$[12] = onSetTranscriptCollapsed;
-		$[13] = transcriptCollapsed;
-		$[14] = t3;
-	} else t3 = $[14];
+		$[8] = onSetTranscriptCollapsed;
+		$[9] = transcriptCollapsed;
+		$[10] = t3;
+	} else t3 = $[10];
 	const t4 = onSetTranscriptCollapsed ? t3 : void 0;
 	let t5;
-	if ($[15] !== onCollapseTranscript || $[16] !== t4) {
+	if ($[11] !== onCollapseTranscript || $[12] !== t4) {
 		t5 = {
 			onCollapseTranscript,
 			onExpandNodes: t4
 		};
-		$[15] = onCollapseTranscript;
-		$[16] = t4;
-		$[17] = t5;
-	} else t5 = $[17];
+		$[11] = onCollapseTranscript;
+		$[12] = t4;
+		$[13] = t5;
+	} else t5 = $[13];
 	return t5;
 }
 var OutlineRow_module_default = {
@@ -117484,14 +119143,14 @@ function useOutlineScrollSync(options) {
 	const onOutlineSelect = t1;
 	let t2;
 	if ($[5] !== allNodesList) {
-		t2 = allNodesList.map(_temp$49);
+		t2 = allNodesList.map(_temp$47);
 		$[5] = allNodesList;
 		$[6] = t2;
 	} else t2 = $[6];
 	const elementIds = t2;
 	let t3;
 	if ($[7] !== outlineNodeList) {
-		t3 = new Set(outlineNodeList.map(_temp2$38));
+		t3 = new Set(outlineNodeList.map(_temp2$34));
 		$[7] = outlineNodeList;
 		$[8] = t3;
 	} else t3 = $[8];
@@ -117525,10 +119184,10 @@ function useOutlineScrollSync(options) {
 	} else t6 = $[16];
 	return t6;
 }
-function _temp2$38(node_0) {
+function _temp2$34(node_0) {
 	return node_0.id;
 }
-function _temp$49(node) {
+function _temp$47(node) {
 	return node.id;
 }
 // ../../packages/inspect-components/src/transcript/outline/useOutlineNodes.ts
@@ -118040,15 +119699,12 @@ var OutlineSidebar_module_default = {
 }
 function recordRowEvents(agent, rowKey, out) {
 	const stack = [agent];
-	while (stack.length > 0) {
-		const span = stack.pop();
-		for (const item of span.content) if (item.type === "event") {
-			const uuid = item.event.uuid;
-			if (uuid) out.set(uuid, rowKey);
-		} else {
-			if (item.spanType === "agent") continue;
-			stack.push(item);
-		}
+	for (let span = stack.pop(); span; span = stack.pop()) for (const item of span.content) if (item.type === "event") {
+		const uuid = item.event.uuid;
+		if (uuid) out.set(uuid, rowKey);
+	} else {
+		if (item.spanType === "agent") continue;
+		stack.push(item);
 	}
 }
 /**
@@ -118153,9 +119809,10 @@ var SETTLE_LIMIT = 90;
 			const counts = /* @__PURE__ */ new Map();
 			for (const match of findAllMatches(events, term, eventToRow, recordsExecutionIds)) {
 				const index_0 = eventIndex.get(rowEventId(match.eventId)) ?? eventIndex.get(match.eventId);
+				if (index_0 === void 0) continue;
 				counts.set(index_0, (counts.get(index_0) ?? 0) + 1);
 			}
-			return [...counts].map(_temp$48).sort(_temp2$37);
+			return [...counts].map(_temp$46).sort(_temp2$33);
 		});
 		$[5] = events;
 		$[6] = recordsExecutionIds;
@@ -118276,10 +119933,10 @@ var SETTLE_LIMIT = 90;
 	}
 	(0, import_react.useEffect)(t8, t9);
 }
-function _temp2$37(a, b) {
+function _temp2$33(a, b) {
 	return a.item - b.item;
 }
-function _temp$48(t0) {
+function _temp$46(t0) {
 	const [item, count] = t0;
 	return {
 		item,
@@ -118354,7 +120011,7 @@ var retryEachFrame = (retry) => {
 	});
 };
 var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function TranscriptViewNodes(t0, ref) {
-	const $ = (0, import_compiler_runtime.c)(212);
+	const $ = (0, import_compiler_runtime.c)(211);
 	const { id, eventNodes, defaultCollapsedIds, running, backfilling, scrollToTopOnFinish, scrollRef, initialEventId, initialMessageId, followRequested, offsetTop: t1, className, renderAgentCard, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, collapsedTranscript, onCollapseTranscript, onExpandNodes, eventNodeContext, onProgrammaticScroll, onHeadroomSetHidden, onPrevAgent, onNextAgent, onNavigatedToEvent, keyboardNavDisabled, selection } = t0;
 	const offsetTop = t1 === void 0 ? 10 : t1;
 	const listHandle = (0, import_react.useRef)(null);
@@ -118374,122 +120031,128 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 	const [transcriptFollow, setTranscriptFollow] = useProperty(id, "follow", t3);
 	let t4;
 	if ($[4] !== collapsedTranscript || $[5] !== defaultCollapsedIds) {
-		t4 = (nodeId) => (collapsedTranscript || defaultCollapsedIds)[nodeId] === true;
+		t4 = effectiveCollapsedIds(defaultCollapsedIds, collapsedTranscript);
 		$[4] = collapsedTranscript;
 		$[5] = defaultCollapsedIds;
 		$[6] = t4;
 	} else t4 = $[6];
-	const getCollapsed = t4;
+	const collapsedIds = t4;
 	let t5;
-	if ($[7] !== eventNodeContext?.recordsExecutionIds || $[8] !== eventNodes) {
-		t5 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
-		$[7] = eventNodeContext?.recordsExecutionIds;
-		$[8] = eventNodes;
-		$[9] = t5;
-	} else t5 = $[9];
-	const recordsExecutions = t5;
+	if ($[7] !== collapsedIds) {
+		t5 = (nodeId) => collapsedIds[nodeId] === true;
+		$[7] = collapsedIds;
+		$[8] = t5;
+	} else t5 = $[8];
+	const getCollapsed = t5;
 	let t6;
-	if ($[10] !== eventNodes || $[11] !== recordsExecutions) {
-		t6 = pairToolApprovals(eventNodes, recordsExecutions);
+	if ($[9] !== eventNodeContext?.recordsExecutionIds || $[10] !== eventNodes) {
+		t6 = eventNodeContext?.recordsExecutionIds ?? treeRecordsExecutionIds(eventNodes);
+		$[9] = eventNodeContext?.recordsExecutionIds;
 		$[10] = eventNodes;
-		$[11] = recordsExecutions;
-		$[12] = t6;
-	} else t6 = $[12];
-	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t6;
+		$[11] = t6;
+	} else t6 = $[11];
+	const recordsExecutions = t6;
 	let t7;
-	if ($[13] !== eventNodes || $[14] !== recordsExecutions) {
-		t7 = pairToolSentinels(eventNodes, recordsExecutions);
-		$[13] = eventNodes;
-		$[14] = recordsExecutions;
-		$[15] = t7;
-	} else t7 = $[15];
-	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t7;
+	if ($[12] !== eventNodes || $[13] !== recordsExecutions) {
+		t7 = pairToolApprovals(eventNodes, recordsExecutions);
+		$[12] = eventNodes;
+		$[13] = recordsExecutions;
+		$[14] = t7;
+	} else t7 = $[14];
+	const { toolApprovals, hiddenApprovalIds, approvalScrollRedirects } = t7;
 	let t8;
-	if ($[16] !== approvalScrollRedirects || $[17] !== sentinelScrollRedirects) {
-		t8 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
-		$[16] = approvalScrollRedirects;
-		$[17] = sentinelScrollRedirects;
-		$[18] = t8;
-	} else t8 = $[18];
-	const redirectEventId = t8;
+	if ($[15] !== eventNodes || $[16] !== recordsExecutions) {
+		t8 = pairToolSentinels(eventNodes, recordsExecutions);
+		$[15] = eventNodes;
+		$[16] = recordsExecutions;
+		$[17] = t8;
+	} else t8 = $[17];
+	const { toolSentinels, standaloneSentinels, hiddenSentinelIds, sentinelScrollRedirects } = t8;
 	let t9;
-	if ($[19] !== initialEventId || $[20] !== redirectEventId) {
-		t9 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
-		$[19] = initialEventId;
-		$[20] = redirectEventId;
-		$[21] = t9;
-	} else t9 = $[21];
-	const scrollEventId = t9;
+	if ($[18] !== approvalScrollRedirects || $[19] !== sentinelScrollRedirects) {
+		t9 = (eventId) => followRedirects(eventId, [approvalScrollRedirects, sentinelScrollRedirects]);
+		$[18] = approvalScrollRedirects;
+		$[19] = sentinelScrollRedirects;
+		$[20] = t9;
+	} else t9 = $[20];
+	const redirectEventId = t9;
 	let t10;
-	if ($[22] !== collapsedTranscript || $[23] !== defaultCollapsedIds || $[24] !== eventNodes || $[25] !== hiddenApprovalIds || $[26] !== hiddenSentinelIds) {
-		const all = flatTree(eventNodes, collapsedTranscript || defaultCollapsedIds);
-		t10 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
-		$[22] = collapsedTranscript;
-		$[23] = defaultCollapsedIds;
-		$[24] = eventNodes;
-		$[25] = hiddenApprovalIds;
-		$[26] = hiddenSentinelIds;
-		$[27] = t10;
-	} else t10 = $[27];
-	const flattenedNodes = t10;
+	if ($[21] !== initialEventId || $[22] !== redirectEventId) {
+		t10 = initialEventId ? redirectEventId(initialEventId) : initialEventId;
+		$[21] = initialEventId;
+		$[22] = redirectEventId;
+		$[23] = t10;
+	} else t10 = $[23];
+	const scrollEventId = t10;
 	let t11;
-	if ($[28] !== eventNodeContext || $[29] !== recordsExecutions || $[30] !== standaloneSentinels || $[31] !== toolApprovals || $[32] !== toolSentinels) {
-		t11 = {
+	if ($[24] !== collapsedIds || $[25] !== eventNodes || $[26] !== hiddenApprovalIds || $[27] !== hiddenSentinelIds) {
+		const all = flatTree(eventNodes, collapsedIds);
+		t11 = hiddenApprovalIds.size === 0 && hiddenSentinelIds.size === 0 ? all : all.filter((n) => !hiddenApprovalIds.has(n.id) && !hiddenSentinelIds.has(n.id));
+		$[24] = collapsedIds;
+		$[25] = eventNodes;
+		$[26] = hiddenApprovalIds;
+		$[27] = hiddenSentinelIds;
+		$[28] = t11;
+	} else t11 = $[28];
+	const flattenedNodes = t11;
+	let t12;
+	if ($[29] !== eventNodeContext || $[30] !== recordsExecutions || $[31] !== standaloneSentinels || $[32] !== toolApprovals || $[33] !== toolSentinels) {
+		t12 = {
 			...eventNodeContext,
 			recordsExecutionIds: recordsExecutions,
 			toolApprovals,
 			toolSentinels,
 			standaloneSentinels
 		};
-		$[28] = eventNodeContext;
-		$[29] = recordsExecutions;
-		$[30] = standaloneSentinels;
-		$[31] = toolApprovals;
-		$[32] = toolSentinels;
-		$[33] = t11;
-	} else t11 = $[33];
-	const mergedEventNodeContext = t11;
-	let t12;
-	if ($[34] !== flattenedNodes) {
-		t12 = () => flattenedNodes.filter(_temp$47).map(_temp2$36);
-		$[34] = flattenedNodes;
-		$[35] = t12;
-	} else t12 = $[35];
-	const rowSelection = useListRowSelection(selection, t12);
+		$[29] = eventNodeContext;
+		$[30] = recordsExecutions;
+		$[31] = standaloneSentinels;
+		$[32] = toolApprovals;
+		$[33] = toolSentinels;
+		$[34] = t12;
+	} else t12 = $[34];
+	const mergedEventNodeContext = t12;
 	let t13;
-	if ($[36] !== defaultCollapsedIds || $[37] !== eventNodes || $[38] !== flattenedNodes) {
-		t13 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
-		$[36] = defaultCollapsedIds;
-		$[37] = eventNodes;
-		$[38] = flattenedNodes;
-		$[39] = t13;
-	} else t13 = $[39];
-	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t13;
-	const flattenedNodesRef = useLatestRef(flattenedNodes);
+	if ($[35] !== flattenedNodes) {
+		t13 = () => flattenedNodes.filter(_temp$45).map(_temp2$32);
+		$[35] = flattenedNodes;
+		$[36] = t13;
+	} else t13 = $[36];
+	const rowSelection = useListRowSelection(selection, t13);
 	let t14;
-	if ($[40] !== computedTurnMap || $[41] !== turnAnchorIds) {
-		t14 = {
+	if ($[37] !== defaultCollapsedIds || $[38] !== eventNodes || $[39] !== flattenedNodes) {
+		t14 = computeTranscriptTurns(eventNodes, flattenedNodes, defaultCollapsedIds);
+		$[37] = defaultCollapsedIds;
+		$[38] = eventNodes;
+		$[39] = flattenedNodes;
+		$[40] = t14;
+	} else t14 = $[40];
+	const { turnMap: computedTurnMap, anchorIds: turnAnchorIds, anchorIdByTurn } = t14;
+	const flattenedNodesRef = useLatestRef(flattenedNodes);
+	let t15;
+	if ($[41] !== computedTurnMap || $[42] !== turnAnchorIds) {
+		t15 = {
 			turnAnchorIds,
 			computedTurnMap
 		};
-		$[40] = computedTurnMap;
-		$[41] = turnAnchorIds;
-		$[42] = t14;
-	} else t14 = $[42];
-	const turnLookupRef = useLatestRef(t14);
-	let t15;
-	if ($[43] !== computedTurnMap || $[44] !== scrollEventId || $[45] !== turnAnchorIds) {
-		t15 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
-		$[43] = computedTurnMap;
-		$[44] = scrollEventId;
-		$[45] = turnAnchorIds;
-		$[46] = t15;
-	} else t15 = $[46];
-	const [seedTurnIndex] = (0, import_react.useState)(t15);
-	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
+		$[41] = computedTurnMap;
+		$[42] = turnAnchorIds;
+		$[43] = t15;
+	} else t15 = $[43];
+	const turnLookupRef = useLatestRef(t15);
 	let t16;
-	if ($[47] !== flattenedNodesRef || $[48] !== onProgrammaticScroll || $[49] !== turnLookupRef) {
-		t16 = (index, onDone, onAbandon) => {
+	if ($[44] !== computedTurnMap || $[45] !== scrollEventId || $[46] !== turnAnchorIds) {
+		t16 = () => anchorIndexForEvent(turnAnchorIds, computedTurnMap, scrollEventId);
+		$[44] = computedTurnMap;
+		$[45] = scrollEventId;
+		$[46] = turnAnchorIds;
+		$[47] = t16;
+	} else t16 = $[47];
+	const [seedTurnIndex] = (0, import_react.useState)(t16);
+	const currentTurnIndexRef = (0, import_react.useRef)(seedTurnIndex);
+	let t17;
+	if ($[48] !== flattenedNodesRef || $[49] !== onProgrammaticScroll || $[50] !== turnLookupRef) {
+		t17 = (index, onDone, onAbandon) => {
 			onProgrammaticScroll?.(true);
 			const rowId = flattenedNodesRef.current[index]?.id;
 			if (rowId !== void 0) {
@@ -118509,15 +120172,15 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onAbandon
 			});
 		};
-		$[47] = flattenedNodesRef;
-		$[48] = onProgrammaticScroll;
-		$[49] = turnLookupRef;
-		$[50] = t16;
-	} else t16 = $[50];
-	const scrollRowToTop = t16;
-	let t17;
-	if ($[51] !== collapsedTranscript || $[52] !== defaultCollapsedIds || $[53] !== eventNodes || $[54] !== flattenedNodes || $[55] !== flattenedNodesRef || $[56] !== onExpandNodes || $[57] !== onHeadroomSetHidden || $[58] !== onProgrammaticScroll || $[59] !== redirectEventId || $[60] !== scrollRef || $[61] !== scrollRowToTop) {
-		t17 = (targetId, callbacks) => {
+		$[48] = flattenedNodesRef;
+		$[49] = onProgrammaticScroll;
+		$[50] = turnLookupRef;
+		$[51] = t17;
+	} else t17 = $[51];
+	const scrollRowToTop = t17;
+	let t18;
+	if ($[52] !== collapsedIds || $[53] !== eventNodes || $[54] !== flattenedNodes || $[55] !== flattenedNodesRef || $[56] !== onExpandNodes || $[57] !== onHeadroomSetHidden || $[58] !== onProgrammaticScroll || $[59] !== redirectEventId || $[60] !== scrollRef || $[61] !== scrollRowToTop) {
+		t18 = (targetId, callbacks) => {
 			const eventId_0 = redirectEventId(targetId);
 			onHeadroomSetHidden?.(true);
 			const tryScroll = (idx) => {
@@ -118528,16 +120191,16 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 					behavior: "auto"
 				});
 				callbacks?.onDone?.();
-				return _temp4$23;
+				return _temp4$20;
 			};
 			const idx_0 = flattenedNodes.findIndex((e) => e.id === eventId_0);
 			if (idx_0 !== -1) return tryScroll(idx_0);
-			const collapsedAncestors = findCollapsedAncestors(eventNodes, eventId_0, collapsedTranscript ?? defaultCollapsedIds);
+			const collapsedAncestors = findCollapsedAncestors(eventNodes, eventId_0, collapsedIds);
 			if (collapsedAncestors.length > 0 && onExpandNodes) {
 				onExpandNodes(collapsedAncestors);
 				let cancelled = false;
 				let started = false;
-				let cancelScroll = _temp5$12;
+				let cancelScroll = _temp5$10;
 				retryEachFrame({
 					attempts: 3,
 					find: () => flattenedNodesRef.current.findIndex((e_0) => e_0.id === eventId_0),
@@ -118566,8 +120229,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			callbacks?.onDone?.();
 			return _temp6$7;
 		};
-		$[51] = collapsedTranscript;
-		$[52] = defaultCollapsedIds;
+		$[52] = collapsedIds;
 		$[53] = eventNodes;
 		$[54] = flattenedNodes;
 		$[55] = flattenedNodesRef;
@@ -118577,20 +120239,20 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[59] = redirectEventId;
 		$[60] = scrollRef;
 		$[61] = scrollRowToTop;
-		$[62] = t17;
-	} else t17 = $[62];
-	const scrollToEvent = t17;
+		$[62] = t18;
+	} else t18 = $[62];
+	const scrollToEvent = t18;
 	const rootRef = (0, import_react.useRef)(null);
-	let t18;
 	let t19;
+	let t20;
 	if ($[63] !== flattenedNodesRef || $[64] !== redirectEventId || $[65] !== scrollToEvent) {
-		t18 = () => ({
+		t19 = () => ({
 			scrollToEvent,
 			getFlattenedNodes: () => flattenedNodesRef.current,
 			getElement: () => rootRef.current,
 			rowEventId: redirectEventId
 		});
-		t19 = [
+		t20 = [
 			scrollToEvent,
 			flattenedNodesRef,
 			redirectEventId
@@ -118598,52 +120260,50 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 		$[63] = flattenedNodesRef;
 		$[64] = redirectEventId;
 		$[65] = scrollToEvent;
-		$[66] = t18;
-		$[67] = t19;
+		$[66] = t19;
+		$[67] = t20;
 	} else {
-		t18 = $[66];
-		t19 = $[67];
+		t19 = $[66];
+		t20 = $[67];
 	}
-	(0, import_react.useImperativeHandle)(ref, t18, t19);
+	(0, import_react.useImperativeHandle)(ref, t19, t20);
 	const expandedForTargetRef = (0, import_react.useRef)(null);
-	let t20;
 	let t21;
-	if ($[68] !== collapsedTranscript || $[69] !== defaultCollapsedIds || $[70] !== eventNodes || $[71] !== flattenedNodes || $[72] !== onExpandNodes || $[73] !== scrollEventId) {
-		t20 = () => {
+	let t22;
+	if ($[68] !== collapsedIds || $[69] !== eventNodes || $[70] !== flattenedNodes || $[71] !== onExpandNodes || $[72] !== scrollEventId) {
+		t21 = () => {
 			if (!scrollEventId || !onExpandNodes) return;
 			if (expandedForTargetRef.current === scrollEventId) return;
 			if (flattenedNodes.some((n_2) => n_2.id === scrollEventId)) return;
-			const collapsedAncestors_0 = findCollapsedAncestors(eventNodes, scrollEventId, collapsedTranscript ?? defaultCollapsedIds);
+			const collapsedAncestors_0 = findCollapsedAncestors(eventNodes, scrollEventId, collapsedIds);
 			if (collapsedAncestors_0.length === 0) return;
 			expandedForTargetRef.current = scrollEventId;
 			onExpandNodes(collapsedAncestors_0);
 		};
-		t21 = [
+		t22 = [
 			scrollEventId,
 			onExpandNodes,
 			flattenedNodes,
 			eventNodes,
-			collapsedTranscript,
-			defaultCollapsedIds
+			collapsedIds
 		];
-		$[68] = collapsedTranscript;
-		$[69] = defaultCollapsedIds;
-		$[70] = eventNodes;
-		$[71] = flattenedNodes;
-		$[72] = onExpandNodes;
-		$[73] = scrollEventId;
-		$[74] = t20;
-		$[75] = t21;
+		$[68] = collapsedIds;
+		$[69] = eventNodes;
+		$[70] = flattenedNodes;
+		$[71] = onExpandNodes;
+		$[72] = scrollEventId;
+		$[73] = t21;
+		$[74] = t22;
 	} else {
-		t20 = $[74];
-		t21 = $[75];
+		t21 = $[73];
+		t22 = $[74];
 	}
-	(0, import_react.useEffect)(t20, t21);
+	(0, import_react.useEffect)(t21, t22);
 	const lastScrolledKeyRef = (0, import_react.useRef)(null);
-	let t22;
 	let t23;
-	if ($[76] !== flattenedNodes || $[77] !== initialMessageId || $[78] !== offsetTop || $[79] !== onHeadroomSetHidden || $[80] !== scrollEventId || $[81] !== scrollRef || $[82] !== scrollRowToTop) {
-		t22 = () => {
+	let t24;
+	if ($[75] !== flattenedNodes || $[76] !== initialMessageId || $[77] !== offsetTop || $[78] !== onHeadroomSetHidden || $[79] !== scrollEventId || $[80] !== scrollRef || $[81] !== scrollRowToTop) {
+		t23 = () => {
 			if (!scrollEventId) {
 				lastScrolledKeyRef.current = null;
 				return;
@@ -118700,7 +120360,7 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				container.removeEventListener("keydown", abort);
 			};
 		};
-		t23 = [
+		t24 = [
 			scrollEventId,
 			initialMessageId,
 			flattenedNodes,
@@ -118709,23 +120369,23 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			offsetTop,
 			onHeadroomSetHidden
 		];
-		$[76] = flattenedNodes;
-		$[77] = initialMessageId;
-		$[78] = offsetTop;
-		$[79] = onHeadroomSetHidden;
-		$[80] = scrollEventId;
-		$[81] = scrollRef;
-		$[82] = scrollRowToTop;
-		$[83] = t22;
-		$[84] = t23;
+		$[75] = flattenedNodes;
+		$[76] = initialMessageId;
+		$[77] = offsetTop;
+		$[78] = onHeadroomSetHidden;
+		$[79] = scrollEventId;
+		$[80] = scrollRef;
+		$[81] = scrollRowToTop;
+		$[82] = t23;
+		$[83] = t24;
 	} else {
-		t22 = $[83];
-		t23 = $[84];
+		t23 = $[82];
+		t24 = $[83];
 	}
-	(0, import_react.useEffect)(t22, t23);
-	let t24;
-	if ($[85] !== flattenedNodesRef || $[86] !== onHeadroomSetHidden || $[87] !== onNavigatedToEvent || $[88] !== scrollRowToTop || $[89] !== turnAnchorIds) {
-		t24 = (index_0, onDone_0) => {
+	(0, import_react.useEffect)(t23, t24);
+	let t25;
+	if ($[84] !== flattenedNodesRef || $[85] !== onHeadroomSetHidden || $[86] !== onNavigatedToEvent || $[87] !== scrollRowToTop || $[88] !== turnAnchorIds) {
+		t25 = (index_0, onDone_0) => {
 			if (turnAnchorIds.length === 0) {
 				onDone_0?.();
 				return;
@@ -118744,17 +120404,17 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 				onNavigatedToEvent(anchorId);
 			}
 		};
-		$[85] = flattenedNodesRef;
-		$[86] = onHeadroomSetHidden;
-		$[87] = onNavigatedToEvent;
-		$[88] = scrollRowToTop;
-		$[89] = turnAnchorIds;
-		$[90] = t24;
-	} else t24 = $[90];
-	const goToTurn = t24;
-	let t25;
-	if ($[91] !== onHeadroomSetHidden || $[92] !== onProgrammaticScroll) {
-		t25 = () => {
+		$[84] = flattenedNodesRef;
+		$[85] = onHeadroomSetHidden;
+		$[86] = onNavigatedToEvent;
+		$[87] = scrollRowToTop;
+		$[88] = turnAnchorIds;
+		$[89] = t25;
+	} else t25 = $[89];
+	const goToTurn = t25;
+	let t26;
+	if ($[90] !== onHeadroomSetHidden || $[91] !== onProgrammaticScroll) {
+		t26 = () => {
 			onProgrammaticScroll?.(true);
 			listHandle.current?.scrollTo({
 				top: 0,
@@ -118763,14 +120423,14 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onHeadroomSetHidden?.(false);
 			currentTurnIndexRef.current = -1;
 		};
-		$[91] = onHeadroomSetHidden;
-		$[92] = onProgrammaticScroll;
-		$[93] = t25;
-	} else t25 = $[93];
-	const goToVeryTop = t25;
-	let t26;
-	if ($[94] !== goToTurn || $[95] !== running || $[96] !== setTranscriptFollow || $[97] !== transcriptFollow || $[98] !== turnAnchorIds.length) {
-		t26 = () => {
+		$[90] = onHeadroomSetHidden;
+		$[91] = onProgrammaticScroll;
+		$[92] = t26;
+	} else t26 = $[92];
+	const goToVeryTop = t26;
+	let t27;
+	if ($[93] !== goToTurn || $[94] !== running || $[95] !== setTranscriptFollow || $[96] !== transcriptFollow || $[97] !== turnAnchorIds.length) {
+		t27 = () => {
 			const nextIndex = currentTurnIndexRef.current + 1;
 			if (running && turnAnchorIds.length > 0 && nextIndex >= turnAnchorIds.length) {
 				if (transcriptFollow !== true) setTranscriptFollow(true);
@@ -118778,122 +120438,122 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			}
 			goToTurn(nextIndex);
 		};
-		$[94] = goToTurn;
-		$[95] = running;
-		$[96] = setTranscriptFollow;
-		$[97] = transcriptFollow;
-		$[98] = turnAnchorIds.length;
-		$[99] = t26;
-	} else t26 = $[99];
-	const onNext = t26;
-	let t27;
-	if ($[100] !== goToTurn || $[101] !== goToVeryTop) {
-		t27 = (idx_2) => {
+		$[93] = goToTurn;
+		$[94] = running;
+		$[95] = setTranscriptFollow;
+		$[96] = transcriptFollow;
+		$[97] = turnAnchorIds.length;
+		$[98] = t27;
+	} else t27 = $[98];
+	const onNext = t27;
+	let t28;
+	if ($[99] !== goToTurn || $[100] !== goToVeryTop) {
+		t28 = (idx_2) => {
 			if (idx_2 <= 0) {
 				goToVeryTop();
 				return;
 			}
 			goToTurn(idx_2 - 1);
 		};
-		$[100] = goToTurn;
-		$[101] = goToVeryTop;
-		$[102] = t27;
-	} else t27 = $[102];
-	const goToPrevFrom = t27;
-	let t28;
-	if ($[103] !== goToPrevFrom || $[104] !== running || $[105] !== setTranscriptFollow || $[106] !== transcriptFollow) {
-		t28 = () => {
+		$[99] = goToTurn;
+		$[100] = goToVeryTop;
+		$[101] = t28;
+	} else t28 = $[101];
+	const goToPrevFrom = t28;
+	let t29;
+	if ($[102] !== goToPrevFrom || $[103] !== running || $[104] !== setTranscriptFollow || $[105] !== transcriptFollow) {
+		t29 = () => {
 			if (running && transcriptFollow === true) setTranscriptFollow(false);
 			goToPrevFrom(currentTurnIndexRef.current);
 		};
-		$[103] = goToPrevFrom;
-		$[104] = running;
-		$[105] = setTranscriptFollow;
-		$[106] = transcriptFollow;
-		$[107] = t28;
-	} else t28 = $[107];
-	const onPrev = t28;
+		$[102] = goToPrevFrom;
+		$[103] = running;
+		$[104] = setTranscriptFollow;
+		$[105] = transcriptFollow;
+		$[106] = t29;
+	} else t29 = $[106];
+	const onPrev = t29;
 	const goToTurnBarRef = (0, import_react.useRef)(null);
 	const [jumpTargetId, setJumpTargetId] = (0, import_react.useState)(null);
-	let t29;
-	if ($[108] !== computedTurnMap || $[109] !== goToPrevFrom || $[110] !== turnAnchorIds) {
-		t29 = (turnNumber) => {
+	let t30;
+	if ($[107] !== computedTurnMap || $[108] !== goToPrevFrom || $[109] !== turnAnchorIds) {
+		t30 = (turnNumber) => {
 			goToPrevFrom(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber));
 		};
-		$[108] = computedTurnMap;
-		$[109] = goToPrevFrom;
-		$[110] = turnAnchorIds;
-		$[111] = t29;
-	} else t29 = $[111];
-	const onPrevTurn = t29;
-	let t30;
-	if ($[112] !== computedTurnMap || $[113] !== goToTurn || $[114] !== turnAnchorIds) {
-		t30 = (turnNumber_0) => {
+		$[107] = computedTurnMap;
+		$[108] = goToPrevFrom;
+		$[109] = turnAnchorIds;
+		$[110] = t30;
+	} else t30 = $[110];
+	const onPrevTurn = t30;
+	let t31;
+	if ($[111] !== computedTurnMap || $[112] !== goToTurn || $[113] !== turnAnchorIds) {
+		t31 = (turnNumber_0) => {
 			goToTurn(anchorIndexForTurn(turnAnchorIds, computedTurnMap, turnNumber_0) + 1);
 		};
-		$[112] = computedTurnMap;
-		$[113] = goToTurn;
-		$[114] = turnAnchorIds;
-		$[115] = t30;
-	} else t30 = $[115];
-	const onNextTurn = t30;
-	let t31;
-	if ($[116] === Symbol.for("react.memo_cache_sentinel")) {
-		t31 = (turnNumber_1) => {
+		$[111] = computedTurnMap;
+		$[112] = goToTurn;
+		$[113] = turnAnchorIds;
+		$[114] = t31;
+	} else t31 = $[114];
+	const onNextTurn = t31;
+	let t32;
+	if ($[115] === Symbol.for("react.memo_cache_sentinel")) {
+		t32 = (turnNumber_1) => {
 			goToTurnBarRef.current?.open(turnNumber_1);
 		};
-		$[116] = t31;
-	} else t31 = $[116];
-	const onTurnLabelClick = t31;
-	let t32;
-	if ($[117] !== flattenedNodesRef || $[118] !== scrollRowToTop) {
-		t32 = (eventNodeId) => {
+		$[115] = t32;
+	} else t32 = $[115];
+	const onTurnLabelClick = t32;
+	let t33;
+	if ($[116] !== flattenedNodesRef || $[117] !== scrollRowToTop) {
+		t33 = (eventNodeId) => {
 			const idx_3 = flattenedNodesRef.current.findIndex((n_5) => n_5.id === eventNodeId);
 			if (idx_3 !== -1) scrollRowToTop(idx_3);
 		};
-		$[117] = flattenedNodesRef;
-		$[118] = scrollRowToTop;
-		$[119] = t32;
-	} else t32 = $[119];
-	const onTabSelected = t32;
-	let t33;
-	if ($[120] === Symbol.for("react.memo_cache_sentinel")) {
-		t33 = /* @__PURE__ */ new Map();
-		$[120] = t33;
-	} else t33 = $[120];
-	const anchorTabsRef = (0, import_react.useRef)(t33);
+		$[116] = flattenedNodesRef;
+		$[117] = scrollRowToTop;
+		$[118] = t33;
+	} else t33 = $[118];
+	const onTabSelected = t33;
 	let t34;
-	if ($[121] === Symbol.for("react.memo_cache_sentinel")) {
-		t34 = (eventNodeId_0, tabName) => {
+	if ($[119] === Symbol.for("react.memo_cache_sentinel")) {
+		t34 = /* @__PURE__ */ new Map();
+		$[119] = t34;
+	} else t34 = $[119];
+	const anchorTabsRef = (0, import_react.useRef)(t34);
+	let t35;
+	if ($[120] === Symbol.for("react.memo_cache_sentinel")) {
+		t35 = (eventNodeId_0, tabName) => {
 			if (tabName === void 0) anchorTabsRef.current.delete(eventNodeId_0);
 			else anchorTabsRef.current.set(eventNodeId_0, tabName);
 		};
-		$[121] = t34;
-	} else t34 = $[121];
-	const onFocusTabChange = t34;
+		$[120] = t35;
+	} else t35 = $[120];
+	const onFocusTabChange = t35;
 	const followArmed = transcriptFollow === true;
-	let t35;
-	if ($[122] !== followArmed || $[123] !== getEventFocusUrl || $[124] !== running) {
-		t35 = getEventFocusUrl ? (eventId_1, selectedTab) => {
+	let t36;
+	if ($[121] !== followArmed || $[122] !== getEventFocusUrl || $[123] !== running) {
+		t36 = getEventFocusUrl ? (eventId_1, selectedTab) => {
 			const href = getEventFocusUrl(eventId_1, selectedTab);
 			if (!href || !running || !followArmed) return href;
 			return `${href}${href.includes("?") ? "&" : "?"}follow=1`;
 		} : void 0;
-		$[122] = followArmed;
-		$[123] = getEventFocusUrl;
-		$[124] = running;
-		$[125] = t35;
-	} else t35 = $[125];
-	const getEventFocusUrlArmed = t35;
-	let t36;
-	if ($[126] !== jumpTargetId) {
-		t36 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
-		$[126] = jumpTargetId;
-		$[127] = t36;
-	} else t36 = $[127];
+		$[121] = followArmed;
+		$[122] = getEventFocusUrl;
+		$[123] = running;
+		$[124] = t36;
+	} else t36 = $[124];
+	const getEventFocusUrlArmed = t36;
 	let t37;
-	if ($[128] !== getCollapsed || $[129] !== getEventFocusUrlArmed || $[130] !== getEventUrl || $[131] !== linkingEnabled || $[132] !== onCollapseTranscript || $[133] !== onNextTurn || $[134] !== onOpenEventFocus || $[135] !== onPrevTurn || $[136] !== onTabSelected || $[137] !== t36) {
-		t37 = {
+	if ($[125] !== jumpTargetId) {
+		t37 = jumpTargetId ? (eventNodeId_1) => eventNodeId_1 === jumpTargetId : void 0;
+		$[125] = jumpTargetId;
+		$[126] = t37;
+	} else t37 = $[126];
+	let t38;
+	if ($[127] !== getCollapsed || $[128] !== getEventFocusUrlArmed || $[129] !== getEventUrl || $[130] !== linkingEnabled || $[131] !== onCollapseTranscript || $[132] !== onNextTurn || $[133] !== onOpenEventFocus || $[134] !== onPrevTurn || $[135] !== onTabSelected || $[136] !== t37) {
+		t38 = {
 			onCollapse: onCollapseTranscript,
 			getCollapsed,
 			getEventUrl,
@@ -118905,24 +120565,24 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onTurnLabelClick,
 			onTabSelected,
 			onOpenEventFocus,
-			isJumpTarget: t36
+			isJumpTarget: t37
 		};
-		$[128] = getCollapsed;
-		$[129] = getEventFocusUrlArmed;
-		$[130] = getEventUrl;
-		$[131] = linkingEnabled;
-		$[132] = onCollapseTranscript;
-		$[133] = onNextTurn;
-		$[134] = onOpenEventFocus;
-		$[135] = onPrevTurn;
-		$[136] = onTabSelected;
-		$[137] = t36;
-		$[138] = t37;
-	} else t37 = $[138];
-	const eventCallbacks = t37;
-	let t38;
-	if ($[139] !== anchorIdByTurn || $[140] !== computedTurnMap || $[141] !== goToTurn || $[142] !== onNavigatedToEvent || $[143] !== scrollToEvent || $[144] !== turnAnchorIds) {
-		t38 = (n_6) => {
+		$[127] = getCollapsed;
+		$[128] = getEventFocusUrlArmed;
+		$[129] = getEventUrl;
+		$[130] = linkingEnabled;
+		$[131] = onCollapseTranscript;
+		$[132] = onNextTurn;
+		$[133] = onOpenEventFocus;
+		$[134] = onPrevTurn;
+		$[135] = onTabSelected;
+		$[136] = t37;
+		$[137] = t38;
+	} else t38 = $[137];
+	const eventCallbacks = t38;
+	let t39;
+	if ($[138] !== anchorIdByTurn || $[139] !== computedTurnMap || $[140] !== goToTurn || $[141] !== onNavigatedToEvent || $[142] !== scrollToEvent || $[143] !== turnAnchorIds) {
+		t39 = (n_6) => {
 			const anchorId_0 = anchorIdByTurn.get(n_6);
 			if (anchorId_0 !== void 0) {
 				lastScrolledKeyRef.current = `${anchorId_0}:`;
@@ -118935,84 +120595,84 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			goToTurn(idx_4);
 			setJumpTargetId(turnAnchorIds[idx_4] ?? null);
 		};
-		$[139] = anchorIdByTurn;
-		$[140] = computedTurnMap;
-		$[141] = goToTurn;
-		$[142] = onNavigatedToEvent;
-		$[143] = scrollToEvent;
-		$[144] = turnAnchorIds;
-		$[145] = t38;
-	} else t38 = $[145];
-	const onGoToTurnJump = t38;
-	let t39;
-	if ($[146] !== goToTurn) {
-		t39 = () => goToTurn(0);
-		$[146] = goToTurn;
-		$[147] = t39;
-	} else t39 = $[147];
-	const onFirst = t39;
+		$[138] = anchorIdByTurn;
+		$[139] = computedTurnMap;
+		$[140] = goToTurn;
+		$[141] = onNavigatedToEvent;
+		$[142] = scrollToEvent;
+		$[143] = turnAnchorIds;
+		$[144] = t39;
+	} else t39 = $[144];
+	const onGoToTurnJump = t39;
 	let t40;
-	if ($[148] !== goToTurn || $[149] !== turnAnchorIds.length) {
-		t40 = () => goToTurn(turnAnchorIds.length - 1);
-		$[148] = goToTurn;
-		$[149] = turnAnchorIds.length;
-		$[150] = t40;
-	} else t40 = $[150];
-	const onLast = t40;
+	if ($[145] !== goToTurn) {
+		t40 = () => goToTurn(0);
+		$[145] = goToTurn;
+		$[146] = t40;
+	} else t40 = $[146];
+	const onFirst = t40;
 	let t41;
-	if ($[151] !== getEventFocusUrl || $[152] !== getEventFocusUrlArmed || $[153] !== onOpenEventFocus || $[154] !== running || $[155] !== transcriptFollow || $[156] !== turnAnchorIds) {
-		t41 = getEventFocusUrl && onOpenEventFocus ? () => {
+	if ($[147] !== goToTurn || $[148] !== turnAnchorIds.length) {
+		t41 = () => goToTurn(turnAnchorIds.length - 1);
+		$[147] = goToTurn;
+		$[148] = turnAnchorIds.length;
+		$[149] = t41;
+	} else t41 = $[149];
+	const onLast = t41;
+	let t42;
+	if ($[150] !== getEventFocusUrl || $[151] !== getEventFocusUrlArmed || $[152] !== onOpenEventFocus || $[153] !== running || $[154] !== transcriptFollow || $[155] !== turnAnchorIds) {
+		t42 = getEventFocusUrl && onOpenEventFocus ? () => {
 			const anchorId_1 = running && transcriptFollow === true ? turnAnchorIds[turnAnchorIds.length - 1] : turnAnchorIds[Math.max(0, currentTurnIndexRef.current)];
 			if (!anchorId_1) return;
 			const href_0 = getEventFocusUrlArmed?.(anchorId_1, anchorTabsRef.current.get(anchorId_1));
 			if (!href_0) return;
 			onOpenEventFocus(href_0);
 		} : void 0;
-		$[151] = getEventFocusUrl;
-		$[152] = getEventFocusUrlArmed;
-		$[153] = onOpenEventFocus;
-		$[154] = running;
-		$[155] = transcriptFollow;
-		$[156] = turnAnchorIds;
-		$[157] = t41;
-	} else t41 = $[157];
-	const onFocusCurrentTurn = t41;
-	let t42;
-	if ($[158] !== flattenedNodes) {
-		t42 = flattenedNodes.map(_temp7$7);
-		$[158] = flattenedNodes;
-		$[159] = t42;
-	} else t42 = $[159];
-	const trackedEventIds = t42;
-	const userScrolledRef = (0, import_react.useRef)(false);
+		$[150] = getEventFocusUrl;
+		$[151] = getEventFocusUrlArmed;
+		$[152] = onOpenEventFocus;
+		$[153] = running;
+		$[154] = transcriptFollow;
+		$[155] = turnAnchorIds;
+		$[156] = t42;
+	} else t42 = $[156];
+	const onFocusCurrentTurn = t42;
 	let t43;
-	if ($[160] !== computedTurnMap || $[161] !== scrollRef || $[162] !== turnAnchorIds) {
-		t43 = (eventId_2) => {
+	if ($[157] !== flattenedNodes) {
+		t43 = flattenedNodes.map(_temp7$7);
+		$[157] = flattenedNodes;
+		$[158] = t43;
+	} else t43 = $[158];
+	const trackedEventIds = t43;
+	const userScrolledRef = (0, import_react.useRef)(false);
+	let t44;
+	if ($[159] !== computedTurnMap || $[160] !== scrollRef || $[161] !== turnAnchorIds) {
+		t44 = (eventId_2) => {
 			if ((scrollRef?.current?.scrollTop ?? 0) > 0) userScrolledRef.current = true;
 			if (!userScrolledRef.current) return;
 			currentTurnIndexRef.current = anchorIndexForEvent(turnAnchorIds, computedTurnMap, eventId_2);
 		};
-		$[160] = computedTurnMap;
-		$[161] = scrollRef;
-		$[162] = turnAnchorIds;
-		$[163] = t43;
-	} else t43 = $[163];
-	const onTopEvent = t43;
-	let t44;
-	if ($[164] !== offsetTop) {
-		t44 = {
+		$[159] = computedTurnMap;
+		$[160] = scrollRef;
+		$[161] = turnAnchorIds;
+		$[162] = t44;
+	} else t44 = $[162];
+	const onTopEvent = t44;
+	let t45;
+	if ($[163] !== offsetTop) {
+		t45 = {
 			topOffset: offsetTop,
 			advanceDetectionPointAtEnd: false
 		};
-		$[164] = offsetTop;
-		$[165] = t44;
-	} else t44 = $[165];
-	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t44);
-	const t45 = turnAnchorIds.length > 0 ? onFirst : void 0;
-	const t46 = turnAnchorIds.length > 0 ? onLast : void 0;
-	let t47;
-	if ($[166] !== flattenedNodes.length || $[167] !== keyboardNavDisabled || $[168] !== onFocusCurrentTurn || $[169] !== onNext || $[170] !== onNextAgent || $[171] !== onPrev || $[172] !== onPrevAgent || $[173] !== scrollRef || $[174] !== t45 || $[175] !== t46) {
-		t47 = {
+		$[163] = offsetTop;
+		$[164] = t45;
+	} else t45 = $[164];
+	useScrollTrack(trackedEventIds, onTopEvent, scrollRef, t45);
+	const t46 = turnAnchorIds.length > 0 ? onFirst : void 0;
+	const t47 = turnAnchorIds.length > 0 ? onLast : void 0;
+	let t48;
+	if ($[165] !== flattenedNodes.length || $[166] !== keyboardNavDisabled || $[167] !== onFocusCurrentTurn || $[168] !== onNext || $[169] !== onNextAgent || $[170] !== onPrev || $[171] !== onPrevAgent || $[172] !== scrollRef || $[173] !== t46 || $[174] !== t47) {
+		t48 = {
 			listHandle,
 			scrollRef,
 			itemCount: flattenedNodes.length,
@@ -119021,63 +120681,63 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			onPrevAgent,
 			onNextAgent,
 			onFocusCurrentTurn,
-			onFirst: t45,
-			onLast: t46,
+			onFirst: t46,
+			onLast: t47,
 			disabled: keyboardNavDisabled
 		};
-		$[166] = flattenedNodes.length;
-		$[167] = keyboardNavDisabled;
-		$[168] = onFocusCurrentTurn;
-		$[169] = onNext;
-		$[170] = onNextAgent;
-		$[171] = onPrev;
-		$[172] = onPrevAgent;
-		$[173] = scrollRef;
-		$[174] = t45;
-		$[175] = t46;
-		$[176] = t47;
-	} else t47 = $[176];
-	useTranscriptKeyboardNavigation(t47);
+		$[165] = flattenedNodes.length;
+		$[166] = keyboardNavDisabled;
+		$[167] = onFocusCurrentTurn;
+		$[168] = onNext;
+		$[169] = onNextAgent;
+		$[170] = onPrev;
+		$[171] = onPrevAgent;
+		$[172] = scrollRef;
+		$[173] = t46;
+		$[174] = t47;
+		$[175] = t48;
+	} else t48 = $[175];
+	useTranscriptKeyboardNavigation(t48);
 	const firstAnchorId = turnAnchorIds[0];
-	let t48;
-	if ($[177] !== computedTurnMap || $[178] !== firstAnchorId || $[179] !== turnAnchorIds.length) {
-		t48 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
-		$[177] = computedTurnMap;
-		$[178] = firstAnchorId;
-		$[179] = turnAnchorIds.length;
-		$[180] = t48;
-	} else t48 = $[180];
-	const totalTurns = t48;
 	let t49;
-	if ($[181] !== offsetTop || $[182] !== scrollRef) {
-		t49 = {
+	if ($[176] !== computedTurnMap || $[177] !== firstAnchorId || $[178] !== turnAnchorIds.length) {
+		t49 = (firstAnchorId ? computedTurnMap.get(firstAnchorId)?.totalTurns : 0) ?? turnAnchorIds.length;
+		$[176] = computedTurnMap;
+		$[177] = firstAnchorId;
+		$[178] = turnAnchorIds.length;
+		$[179] = t49;
+	} else t49 = $[179];
+	const totalTurns = t49;
+	let t50;
+	if ($[180] !== offsetTop || $[181] !== scrollRef) {
+		t50 = {
 			stickyTop: offsetTop,
 			scrollRef
 		};
-		$[181] = offsetTop;
-		$[182] = scrollRef;
-		$[183] = t49;
-	} else t49 = $[183];
-	const stickyScroll = t49;
-	let t50;
-	if ($[184] !== keyboardNavDisabled || $[185] !== offsetTop || $[186] !== onGoToTurnJump || $[187] !== totalTurns || $[188] !== turnAnchorIds.length) {
-		t50 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
+		$[180] = offsetTop;
+		$[181] = scrollRef;
+		$[182] = t50;
+	} else t50 = $[182];
+	const stickyScroll = t50;
+	let t51;
+	if ($[183] !== keyboardNavDisabled || $[184] !== offsetTop || $[185] !== onGoToTurnJump || $[186] !== totalTurns || $[187] !== turnAnchorIds.length) {
+		t51 = turnAnchorIds.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GoToTurnBar, {
 			ref: goToTurnBarRef,
 			totalTurns,
 			offsetTop,
 			disabled: keyboardNavDisabled,
 			onJump: onGoToTurnJump
 		});
-		$[184] = keyboardNavDisabled;
-		$[185] = offsetTop;
-		$[186] = onGoToTurnJump;
-		$[187] = totalTurns;
-		$[188] = turnAnchorIds.length;
-		$[189] = t50;
-	} else t50 = $[189];
-	let t51;
-	if ($[190] !== backfilling || $[191] !== className || $[192] !== computedTurnMap || $[193] !== eventCallbacks || $[194] !== flattenedNodes || $[195] !== followRequested || $[196] !== id || $[197] !== mergedEventNodeContext || $[198] !== navOwned || $[199] !== renderAgentCard || $[200] !== rowSelection || $[201] !== running || $[202] !== scrollEventId || $[203] !== scrollRef || $[204] !== scrollToTopOnFinish) {
-		t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
+		$[183] = keyboardNavDisabled;
+		$[184] = offsetTop;
+		$[185] = onGoToTurnJump;
+		$[186] = totalTurns;
+		$[187] = turnAnchorIds.length;
+		$[188] = t51;
+	} else t51 = $[188];
+	let t52;
+	if ($[189] !== backfilling || $[190] !== className || $[191] !== computedTurnMap || $[192] !== eventCallbacks || $[193] !== flattenedNodes || $[194] !== followRequested || $[195] !== id || $[196] !== mergedEventNodeContext || $[197] !== navOwned || $[198] !== renderAgentCard || $[199] !== rowSelection || $[200] !== running || $[201] !== scrollEventId || $[202] !== scrollRef || $[203] !== scrollToTopOnFinish) {
+		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptVirtualList, {
 			id,
 			listHandle,
 			eventNodes: flattenedNodes,
@@ -119095,54 +120755,54 @@ var TranscriptViewNodes = /*#__PURE__*/ (0, import_react.forwardRef)(function Tr
 			eventNodeContext: mergedEventNodeContext,
 			selection: rowSelection
 		});
-		$[190] = backfilling;
-		$[191] = className;
-		$[192] = computedTurnMap;
-		$[193] = eventCallbacks;
-		$[194] = flattenedNodes;
-		$[195] = followRequested;
-		$[196] = id;
-		$[197] = mergedEventNodeContext;
-		$[198] = navOwned;
-		$[199] = renderAgentCard;
-		$[200] = rowSelection;
-		$[201] = running;
-		$[202] = scrollEventId;
-		$[203] = scrollRef;
-		$[204] = scrollToTopOnFinish;
-		$[205] = t51;
-	} else t51 = $[205];
-	let t52;
-	if ($[206] !== t50 || $[207] !== t51) {
-		t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			ref: rootRef,
-			children: [t50, t51]
-		});
-		$[206] = t50;
-		$[207] = t51;
-		$[208] = t52;
-	} else t52 = $[208];
+		$[189] = backfilling;
+		$[190] = className;
+		$[191] = computedTurnMap;
+		$[192] = eventCallbacks;
+		$[193] = flattenedNodes;
+		$[194] = followRequested;
+		$[195] = id;
+		$[196] = mergedEventNodeContext;
+		$[197] = navOwned;
+		$[198] = renderAgentCard;
+		$[199] = rowSelection;
+		$[200] = running;
+		$[201] = scrollEventId;
+		$[202] = scrollRef;
+		$[203] = scrollToTopOnFinish;
+		$[204] = t52;
+	} else t52 = $[204];
 	let t53;
-	if ($[209] !== stickyScroll || $[210] !== t52) {
-		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
-			value: stickyScroll,
-			children: t52
+	if ($[205] !== t51 || $[206] !== t52) {
+		t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			ref: rootRef,
+			children: [t51, t52]
 		});
-		$[209] = stickyScroll;
-		$[210] = t52;
-		$[211] = t53;
-	} else t53 = $[211];
-	return t53;
+		$[205] = t51;
+		$[206] = t52;
+		$[207] = t53;
+	} else t53 = $[207];
+	let t54;
+	if ($[208] !== stickyScroll || $[209] !== t53) {
+		t54 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScrollProvider, {
+			value: stickyScroll,
+			children: t53
+		});
+		$[208] = stickyScroll;
+		$[209] = t53;
+		$[210] = t54;
+	} else t54 = $[210];
+	return t54;
 });
-function _temp$47(n_0) {
+function _temp$45(n_0) {
 	return isSelectableEvent(n_0.event);
 }
-function _temp2$36(n_1) {
+function _temp2$32(n_1) {
 	return n_1.id;
 }
 function _temp3$26() {}
-function _temp4$23() {}
-function _temp5$12() {}
+function _temp4$20() {}
+function _temp5$10() {}
 function _temp6$7() {}
 function _temp7$7(n_7) {
 	return n_7.id;
@@ -119167,7 +120827,7 @@ function renderAgentCard(node, agentCardClassName) {
 	});
 }
 var TranscriptLayout = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(236);
+	const $ = (0, import_compiler_runtime.c)(235);
 	const { events, hiddenEventTypes, running: t1, backfilling: t2, scrollToTopOnFinish, scrollRef, offsetTop: t3, embedded: t4, timeline, deepLink, headroom, empty, listId, eventsListRef, getEventUrl, linkingEnabled, getEventFocusUrl, onOpenEventFocus, onNavigatedToEvent, keyboardNavDisabled, selection, bulkCollapse, collapseState, outline, rightRail, eventNodeContext, className } = t0;
 	const running = t1 === void 0 ? false : t1;
 	const backfilling = t2 === void 0 ? false : t2;
@@ -119235,7 +120895,7 @@ var TranscriptLayout = (t0) => {
 	const t14 = timelineSelection?.selected ?? null;
 	let t15;
 	if ($[17] !== timelineSelection?.onSelect) {
-		t15 = timelineSelection?.onSelect ?? _temp$46;
+		t15 = timelineSelection?.onSelect ?? _temp$44;
 		$[17] = timelineSelection?.onSelect;
 		$[18] = t15;
 	} else t15 = $[18];
@@ -119306,7 +120966,7 @@ var TranscriptLayout = (t0) => {
 			$[41] = agentLaneKeys;
 			$[42] = t21;
 		} else t21 = $[42];
-		t20 = timelineLayouts.filter(t21).map(_temp4$22);
+		t20 = timelineLayouts.filter(t21).map(_temp4$19);
 		$[38] = agentLaneKeys;
 		$[39] = timelineLayouts;
 		$[40] = t20;
@@ -119520,99 +121180,97 @@ var TranscriptLayout = (t0) => {
 	} else t34 = $[112];
 	const { effectiveInitialEventId } = useDeepLinkResolution(t34);
 	let t35;
-	if ($[113] !== bulkCollapse || $[114] !== collapseState || $[115] !== defaultCollapsedIds || $[116] !== eventNodes || $[117] !== events.length) {
+	if ($[113] !== bulkCollapse || $[114] !== collapseState || $[115] !== eventNodes || $[116] !== events.length) {
 		t35 = {
 			eventNodes,
-			defaultCollapsedIds,
 			collapseState,
 			bulkCollapse,
 			eventCount: events.length
 		};
 		$[113] = bulkCollapse;
 		$[114] = collapseState;
-		$[115] = defaultCollapsedIds;
-		$[116] = eventNodes;
-		$[117] = events.length;
-		$[118] = t35;
-	} else t35 = $[118];
+		$[115] = eventNodes;
+		$[116] = events.length;
+		$[117] = t35;
+	} else t35 = $[117];
 	const { onCollapseTranscript, onExpandNodes } = useTranscriptCollapse(t35);
 	const t36 = !!outline;
 	const t37 = outline?.collapsed;
 	let t38;
-	if ($[119] !== eventNodes || $[120] !== t36 || $[121] !== t37) {
+	if ($[118] !== eventNodes || $[119] !== t36 || $[120] !== t37) {
 		t38 = {
 			eventNodes,
 			hasOutline: t36,
 			outlineCollapsed: t37
 		};
-		$[119] = eventNodes;
-		$[120] = t36;
-		$[121] = t37;
-		$[122] = t38;
-	} else t38 = $[122];
+		$[118] = eventNodes;
+		$[119] = t36;
+		$[120] = t37;
+		$[121] = t38;
+	} else t38 = $[121];
 	const { isOutlineCollapsed, outlineHasNodes, onOutlineHasNodesChange } = useOutlineAutoHide(t38);
 	const hasMatchingEvents = eventNodes.length > 0;
 	let t39;
-	if ($[123] !== onHeadroomResetAnchor) {
+	if ($[122] !== onHeadroomResetAnchor) {
 		t39 = (debounce) => onHeadroomResetAnchor?.(debounce);
-		$[123] = onHeadroomResetAnchor;
-		$[124] = t39;
-	} else t39 = $[124];
+		$[122] = onHeadroomResetAnchor;
+		$[123] = t39;
+	} else t39 = $[123];
 	const handleLayoutShift = t39;
 	const railPanelScrollRef = (0, import_react.useRef)(null);
 	const t40 = outline?.scrollRef;
 	const t41 = outline?.collapsed ?? null;
 	let t42;
-	if ($[125] !== effectiveOffsetTop || $[126] !== t40 || $[127] !== t41) {
+	if ($[124] !== effectiveOffsetTop || $[125] !== t40 || $[126] !== t41) {
 		t42 = {
 			scrollRef: t40,
 			stickyTop: effectiveOffsetTop,
 			remountKey: t41
 		};
-		$[125] = effectiveOffsetTop;
-		$[126] = t40;
-		$[127] = t41;
-		$[128] = t42;
-	} else t42 = $[128];
+		$[124] = effectiveOffsetTop;
+		$[125] = t40;
+		$[126] = t41;
+		$[127] = t42;
+	} else t42 = $[127];
 	const t43 = rightRail?.panel != null;
 	let t44;
-	if ($[129] !== offsetTop || $[130] !== t43) {
+	if ($[128] !== offsetTop || $[129] !== t43) {
 		t44 = {
 			scrollRef: railPanelScrollRef,
 			stickyTop: offsetTop,
 			remountKey: t43
 		};
-		$[129] = offsetTop;
-		$[130] = t43;
-		$[131] = t44;
-	} else t44 = $[131];
+		$[128] = offsetTop;
+		$[129] = t43;
+		$[130] = t44;
+	} else t44 = $[130];
 	let t45;
-	if ($[132] !== t42 || $[133] !== t44) {
+	if ($[131] !== t42 || $[132] !== t44) {
 		t45 = [t42, t44];
-		$[132] = t42;
-		$[133] = t44;
-		$[134] = t45;
-	} else t45 = $[134];
+		$[131] = t42;
+		$[132] = t44;
+		$[133] = t45;
+	} else t45 = $[133];
 	let t46;
-	if ($[135] !== scrollRef || $[136] !== t45) {
+	if ($[134] !== scrollRef || $[135] !== t45) {
 		t46 = {
 			mainScrollRef: scrollRef,
 			sidebars: t45
 		};
-		$[135] = scrollRef;
-		$[136] = t45;
-		$[137] = t46;
-	} else t46 = $[137];
+		$[134] = scrollRef;
+		$[135] = t45;
+		$[136] = t46;
+	} else t46 = $[136];
 	useSidebarScrollCoupling(t46);
 	const scrollerHeight = useElementHeight(scrollRef);
 	let t47;
-	if ($[138] !== className) {
+	if ($[137] !== className) {
 		t47 = clsx(TranscriptLayout_module_default.root, className);
-		$[138] = className;
-		$[139] = t47;
-	} else t47 = $[139];
+		$[137] = className;
+		$[138] = t47;
+	} else t47 = $[138];
 	let t48;
-	if ($[140] !== handleLayoutShift || $[141] !== handleSwimLaneStickyChange || $[142] !== headroomHidden || $[143] !== highlightedKeys || $[144] !== isSwimLaneSticky || $[145] !== offsetTop || $[146] !== onMarkerNavigate || $[147] !== regionCounts || $[148] !== scrollRef || $[149] !== showSwimlanes || $[150] !== swimLaneStickyContentRef || $[151] !== swimlaneHeader || $[152] !== swimlaneNav || $[153] !== swimlanesDefaultCollapsed || $[154] !== timelineLayouts || $[155] !== views) {
+	if ($[139] !== handleLayoutShift || $[140] !== handleSwimLaneStickyChange || $[141] !== headroomHidden || $[142] !== highlightedKeys || $[143] !== isSwimLaneSticky || $[144] !== offsetTop || $[145] !== onMarkerNavigate || $[146] !== regionCounts || $[147] !== scrollRef || $[148] !== showSwimlanes || $[149] !== swimLaneStickyContentRef || $[150] !== swimlaneHeader || $[151] !== swimlaneNav || $[152] !== swimlanesDefaultCollapsed || $[153] !== timelineLayouts || $[154] !== views) {
 		t48 = showSwimlanes && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
 			scrollRef,
 			offsetTop,
@@ -119637,49 +121295,49 @@ var TranscriptLayout = (t0) => {
 				})
 			})
 		});
-		$[140] = handleLayoutShift;
-		$[141] = handleSwimLaneStickyChange;
-		$[142] = headroomHidden;
-		$[143] = highlightedKeys;
-		$[144] = isSwimLaneSticky;
-		$[145] = offsetTop;
-		$[146] = onMarkerNavigate;
-		$[147] = regionCounts;
-		$[148] = scrollRef;
-		$[149] = showSwimlanes;
-		$[150] = swimLaneStickyContentRef;
-		$[151] = swimlaneHeader;
-		$[152] = swimlaneNav;
-		$[153] = swimlanesDefaultCollapsed;
-		$[154] = timelineLayouts;
-		$[155] = views;
-		$[156] = t48;
-	} else t48 = $[156];
+		$[139] = handleLayoutShift;
+		$[140] = handleSwimLaneStickyChange;
+		$[141] = headroomHidden;
+		$[142] = highlightedKeys;
+		$[143] = isSwimLaneSticky;
+		$[144] = offsetTop;
+		$[145] = onMarkerNavigate;
+		$[146] = regionCounts;
+		$[147] = scrollRef;
+		$[148] = showSwimlanes;
+		$[149] = swimLaneStickyContentRef;
+		$[150] = swimlaneHeader;
+		$[151] = swimlaneNav;
+		$[152] = swimlanesDefaultCollapsed;
+		$[153] = timelineLayouts;
+		$[154] = views;
+		$[155] = t48;
+	} else t48 = $[155];
 	const t49 = embedded && TranscriptLayout_module_default.embedded;
 	const t50 = !outline && TranscriptLayout_module_default.noOutline;
 	const t51 = outline && isOutlineCollapsed && TranscriptLayout_module_default.outlineCollapsed;
 	let t52;
-	if ($[157] !== t49 || $[158] !== t50 || $[159] !== t51) {
+	if ($[156] !== t49 || $[157] !== t50 || $[158] !== t51) {
 		t52 = clsx(TranscriptLayout_module_default.container, t49, t50, t51);
-		$[157] = t49;
-		$[158] = t50;
-		$[159] = t51;
-		$[160] = t52;
-	} else t52 = $[160];
+		$[156] = t49;
+		$[157] = t50;
+		$[158] = t51;
+		$[159] = t52;
+	} else t52 = $[159];
 	const t53 = `${effectiveOffsetTop}px`;
 	const t54 = scrollerHeight ? `${scrollerHeight}px` : "100vh";
 	let t55;
-	if ($[161] !== t53 || $[162] !== t54) {
+	if ($[160] !== t53 || $[161] !== t54) {
 		t55 = cssVars$1({
 			"--outline-top": t53,
 			"--scroller-height": t54
 		});
-		$[161] = t53;
-		$[162] = t54;
-		$[163] = t55;
-	} else t55 = $[163];
+		$[160] = t53;
+		$[161] = t54;
+		$[162] = t55;
+	} else t55 = $[162];
 	let t56;
-	if ($[164] !== backfilling || $[165] !== collapseState || $[166] !== defaultCollapsedIds || $[167] !== effectiveOffsetTop || $[168] !== eventNodes || $[169] !== getEventUrl || $[170] !== isOutlineCollapsed || $[171] !== listId || $[172] !== onOutlineHasNodesChange || $[173] !== outline || $[174] !== outlineHasNodes || $[175] !== running || $[176] !== scrollRef || $[177] !== selectedRowName || $[178] !== showSwimlanes) {
+	if ($[163] !== backfilling || $[164] !== collapseState || $[165] !== defaultCollapsedIds || $[166] !== effectiveOffsetTop || $[167] !== eventNodes || $[168] !== getEventUrl || $[169] !== isOutlineCollapsed || $[170] !== listId || $[171] !== onOutlineHasNodesChange || $[172] !== outline || $[173] !== outlineHasNodes || $[174] !== running || $[175] !== scrollRef || $[176] !== selectedRowName || $[177] !== showSwimlanes) {
 		t56 = outline && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OutlineSidebar, {
 			outline,
 			isCollapsed: isOutlineCollapsed,
@@ -119696,25 +121354,25 @@ var TranscriptLayout = (t0) => {
 			collapseState,
 			getEventUrl
 		});
-		$[164] = backfilling;
-		$[165] = collapseState;
-		$[166] = defaultCollapsedIds;
-		$[167] = effectiveOffsetTop;
-		$[168] = eventNodes;
-		$[169] = getEventUrl;
-		$[170] = isOutlineCollapsed;
-		$[171] = listId;
-		$[172] = onOutlineHasNodesChange;
-		$[173] = outline;
-		$[174] = outlineHasNodes;
-		$[175] = running;
-		$[176] = scrollRef;
-		$[177] = selectedRowName;
-		$[178] = showSwimlanes;
-		$[179] = t56;
-	} else t56 = $[179];
+		$[163] = backfilling;
+		$[164] = collapseState;
+		$[165] = defaultCollapsedIds;
+		$[166] = effectiveOffsetTop;
+		$[167] = eventNodes;
+		$[168] = getEventUrl;
+		$[169] = isOutlineCollapsed;
+		$[170] = listId;
+		$[171] = onOutlineHasNodesChange;
+		$[172] = outline;
+		$[173] = outlineHasNodes;
+		$[174] = running;
+		$[175] = scrollRef;
+		$[176] = selectedRowName;
+		$[177] = showSwimlanes;
+		$[178] = t56;
+	} else t56 = $[178];
 	let t57;
-	if ($[180] !== backfilling || $[181] !== collapseState?.transcript || $[182] !== defaultCollapsedIds || $[183] !== effectiveInitialEventId || $[184] !== effectiveListId || $[185] !== effectiveOffsetTop || $[186] !== emptyBusy || $[187] !== emptyText || $[188] !== eventNodes || $[189] !== eventsListRef || $[190] !== getEventFocusUrl || $[191] !== getEventUrl || $[192] !== hasMatchingEvents || $[193] !== initialFollowRequested || $[194] !== initialMessageId || $[195] !== keyboardNavDisabled || $[196] !== linkingEnabled || $[197] !== mergedEventNodeContext || $[198] !== navLanes.lanes || $[199] !== onCollapseTranscript || $[200] !== onExpandNodes || $[201] !== onHeadroomResetAnchor || $[202] !== onHeadroomSetHidden || $[203] !== onLaneNext || $[204] !== onLanePrev || $[205] !== onNavigatedToEvent || $[206] !== onOpenEventFocus || $[207] !== running || $[208] !== scrollRef || $[209] !== scrollToTopOnFinish || $[210] !== selection || $[211] !== showSwimlanes) {
+	if ($[179] !== backfilling || $[180] !== collapseState?.transcript || $[181] !== defaultCollapsedIds || $[182] !== effectiveInitialEventId || $[183] !== effectiveListId || $[184] !== effectiveOffsetTop || $[185] !== emptyBusy || $[186] !== emptyText || $[187] !== eventNodes || $[188] !== eventsListRef || $[189] !== getEventFocusUrl || $[190] !== getEventUrl || $[191] !== hasMatchingEvents || $[192] !== initialFollowRequested || $[193] !== initialMessageId || $[194] !== keyboardNavDisabled || $[195] !== linkingEnabled || $[196] !== mergedEventNodeContext || $[197] !== navLanes.lanes || $[198] !== onCollapseTranscript || $[199] !== onExpandNodes || $[200] !== onHeadroomResetAnchor || $[201] !== onHeadroomSetHidden || $[202] !== onLaneNext || $[203] !== onLanePrev || $[204] !== onNavigatedToEvent || $[205] !== onOpenEventFocus || $[206] !== running || $[207] !== scrollRef || $[208] !== scrollToTopOnFinish || $[209] !== selection || $[210] !== showSwimlanes) {
 		t57 = hasMatchingEvents ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptViewNodes, {
 			ref: eventsListRef,
 			id: effectiveListId,
@@ -119749,65 +121407,65 @@ var TranscriptLayout = (t0) => {
 			text: emptyText,
 			busy: emptyBusy
 		}) : null;
-		$[180] = backfilling;
-		$[181] = collapseState?.transcript;
-		$[182] = defaultCollapsedIds;
-		$[183] = effectiveInitialEventId;
-		$[184] = effectiveListId;
-		$[185] = effectiveOffsetTop;
-		$[186] = emptyBusy;
-		$[187] = emptyText;
-		$[188] = eventNodes;
-		$[189] = eventsListRef;
-		$[190] = getEventFocusUrl;
-		$[191] = getEventUrl;
-		$[192] = hasMatchingEvents;
-		$[193] = initialFollowRequested;
-		$[194] = initialMessageId;
-		$[195] = keyboardNavDisabled;
-		$[196] = linkingEnabled;
-		$[197] = mergedEventNodeContext;
-		$[198] = navLanes.lanes;
-		$[199] = onCollapseTranscript;
-		$[200] = onExpandNodes;
-		$[201] = onHeadroomResetAnchor;
-		$[202] = onHeadroomSetHidden;
-		$[203] = onLaneNext;
-		$[204] = onLanePrev;
-		$[205] = onNavigatedToEvent;
-		$[206] = onOpenEventFocus;
-		$[207] = running;
-		$[208] = scrollRef;
-		$[209] = scrollToTopOnFinish;
-		$[210] = selection;
-		$[211] = showSwimlanes;
-		$[212] = t57;
-	} else t57 = $[212];
+		$[179] = backfilling;
+		$[180] = collapseState?.transcript;
+		$[181] = defaultCollapsedIds;
+		$[182] = effectiveInitialEventId;
+		$[183] = effectiveListId;
+		$[184] = effectiveOffsetTop;
+		$[185] = emptyBusy;
+		$[186] = emptyText;
+		$[187] = eventNodes;
+		$[188] = eventsListRef;
+		$[189] = getEventFocusUrl;
+		$[190] = getEventUrl;
+		$[191] = hasMatchingEvents;
+		$[192] = initialFollowRequested;
+		$[193] = initialMessageId;
+		$[194] = keyboardNavDisabled;
+		$[195] = linkingEnabled;
+		$[196] = mergedEventNodeContext;
+		$[197] = navLanes.lanes;
+		$[198] = onCollapseTranscript;
+		$[199] = onExpandNodes;
+		$[200] = onHeadroomResetAnchor;
+		$[201] = onHeadroomSetHidden;
+		$[202] = onLaneNext;
+		$[203] = onLanePrev;
+		$[204] = onNavigatedToEvent;
+		$[205] = onOpenEventFocus;
+		$[206] = running;
+		$[207] = scrollRef;
+		$[208] = scrollToTopOnFinish;
+		$[209] = selection;
+		$[210] = showSwimlanes;
+		$[211] = t57;
+	} else t57 = $[211];
 	let t58;
-	if ($[213] !== t52 || $[214] !== t55 || $[215] !== t56 || $[216] !== t57) {
+	if ($[212] !== t52 || $[213] !== t55 || $[214] !== t56 || $[215] !== t57) {
 		t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t52,
 			style: t55,
 			children: [t56, t57]
 		});
-		$[213] = t52;
-		$[214] = t55;
-		$[215] = t56;
-		$[216] = t57;
-		$[217] = t58;
-	} else t58 = $[217];
+		$[212] = t52;
+		$[213] = t55;
+		$[214] = t56;
+		$[215] = t57;
+		$[216] = t58;
+	} else t58 = $[216];
 	let t59;
-	if ($[218] !== t48 || $[219] !== t58) {
+	if ($[217] !== t48 || $[218] !== t58) {
 		t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: TranscriptLayout_module_default.main,
 			children: [t48, t58]
 		});
-		$[218] = t48;
-		$[219] = t58;
-		$[220] = t59;
-	} else t59 = $[220];
+		$[217] = t48;
+		$[218] = t58;
+		$[219] = t59;
+	} else t59 = $[219];
 	let t60;
-	if ($[221] !== offsetTop || $[222] !== rightRail || $[223] !== scrollRef || $[224] !== scrollerHeight) {
+	if ($[220] !== offsetTop || $[221] !== rightRail || $[222] !== scrollRef || $[223] !== scrollerHeight) {
 		t60 = rightRail && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailDock, {
 			rail: rightRail.rail,
 			panel: rightRail.panel,
@@ -119822,53 +121480,53 @@ var TranscriptLayout = (t0) => {
 			panelMaxWidth: rightRail.panelMaxWidth,
 			label: rightRail.label
 		});
-		$[221] = offsetTop;
-		$[222] = rightRail;
-		$[223] = scrollRef;
-		$[224] = scrollerHeight;
-		$[225] = t60;
-	} else t60 = $[225];
+		$[220] = offsetTop;
+		$[221] = rightRail;
+		$[222] = scrollRef;
+		$[223] = scrollerHeight;
+		$[224] = t60;
+	} else t60 = $[224];
 	let t61;
-	if ($[226] !== t47 || $[227] !== t59 || $[228] !== t60) {
+	if ($[225] !== t47 || $[226] !== t59 || $[227] !== t60) {
 		t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t47,
 			children: [t59, t60]
 		});
-		$[226] = t47;
-		$[227] = t59;
-		$[228] = t60;
-		$[229] = t61;
-	} else t61 = $[229];
+		$[225] = t47;
+		$[226] = t59;
+		$[227] = t60;
+		$[228] = t61;
+	} else t61 = $[228];
 	let t62;
-	if ($[230] !== selectByRowKey || $[231] !== t61) {
+	if ($[229] !== selectByRowKey || $[230] !== t61) {
 		t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineRowSelectContext.Provider, {
 			value: selectByRowKey,
 			children: t61
 		});
-		$[230] = selectByRowKey;
-		$[231] = t61;
-		$[232] = t62;
-	} else t62 = $[232];
+		$[229] = selectByRowKey;
+		$[230] = t61;
+		$[231] = t62;
+	} else t62 = $[231];
 	let t63;
-	if ($[233] !== selectBySpanId || $[234] !== t62) {
+	if ($[232] !== selectBySpanId || $[233] !== t62) {
 		t63 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TimelineSelectContext.Provider, {
 			value: selectBySpanId,
 			children: t62
 		});
-		$[233] = selectBySpanId;
-		$[234] = t62;
-		$[235] = t63;
-	} else t63 = $[235];
+		$[232] = selectBySpanId;
+		$[233] = t62;
+		$[234] = t63;
+	} else t63 = $[234];
 	return t63;
 };
-function _temp$46() {}
-function _temp2$35(a) {
+function _temp$44() {}
+function _temp2$31(a) {
 	return a.spanType === "agent";
 }
 function _temp3$25(s) {
-	return getAgents(s).some(_temp2$35);
+	return getAgents(s).some(_temp2$31);
 }
-function _temp4$22(l_0) {
+function _temp4$19(l_0) {
 	return l_0.key;
 }
 // src/utils/cssVars.ts
@@ -119877,88 +121535,6 @@ function _temp4$22(l_0) {
 * `--*` index signature, so a custom-property literal can't be written inline;
 * React passes these straight through to the DOM.
 */ var cssVars = (vars) => vars;
-// src/app/samples/communication/communicationEntries.ts
-var isCommunicationEvent = (event) => event.event === "communication";
-var hasCommunicationEvents = (events) => events.some(isCommunicationEvent);
-/** The sample's communication events as rows, in time order. */ var communicationEntries = (events) => {
-	const ordered = events.filter(isCommunicationEvent).map((event, index) => ({
-		event,
-		index,
-		time: Date.parse(event.timestamp)
-	})).sort((a, b) => a.time - b.time || 0);
-	const keyOf = (event, index) => event.uuid ?? `communication-${index}`;
-	const starts = /* @__PURE__ */ new Map();
-	const runs = /* @__PURE__ */ new Map();
-	for (const event of events) if (event.event === "swarm" && event.kind === "swarm_start") {
-		const span = event.span_id ?? "";
-		starts.set(span, (starts.get(span) ?? 0) + 1);
-	} else if (event.event === "span_begin") {
-		const parent = event.parent_id ?? "";
-		runs.set(event.id, `${parent}#${starts.get(parent) ?? 0}`);
-	}
-	const recordKey = (event, id) => {
-		const member = event.agent_span_id;
-		return `${member ? runs.get(member) ?? "" : ""}\u0000${id}`;
-	};
-	const sends = /* @__PURE__ */ new Map();
-	const sendsByRecord = /* @__PURE__ */ new Map();
-	for (const { event, index } of ordered) {
-		if (event.kind !== "sent" || !event.send) continue;
-		const entry = {
-			type: "send",
-			key: keyOf(event, index),
-			event,
-			send: event.send,
-			deliveries: []
-		};
-		sends.set(event, entry);
-		for (const id of event.record_ids) {
-			const key = recordKey(event, id);
-			if (!sendsByRecord.has(key)) sendsByRecord.set(key, entry);
-		}
-	}
-	for (const entry of sends.values()) {
-		const replyTo = entry.send.record.reply_to;
-		if (replyTo) entry.replyTo = sendsByRecord.get(recordKey(entry.event, replyTo));
-	}
-	const entries = [];
-	for (const { event, index } of ordered) {
-		const send = sends.get(event);
-		if (send) {
-			entries.push(send);
-			continue;
-		}
-		const joined = event.kind === "delivered" ? event.record_ids.map((id) => sendsByRecord.get(recordKey(event, id))).find((entry) => entry !== void 0) : void 0;
-		if (joined) joined.deliveries.push(event);
-		else entries.push({
-			type: "line",
-			key: keyOf(event, index),
-			event
-		});
-	}
-	return entries;
-};
-/** The channels a row went through; a wait's are the ones it waited on. */ var entryChannels = (entry) => {
-	const { event } = entry;
-	if (event.channel !== null && event.channel !== void 0) return [event.channel];
-	return event.wait?.channels ?? [];
-};
-/** A row's deliveries: a send's joined ones, or a delivery row itself. */ var entryDeliveries = (entry) => {
-	if (entry.type === "send") return entry.deliveries;
-	return entry.event.kind === "delivered" ? [entry.event] : [];
-};
-/**
-* The members a delivery was news to when it was committed (inspect_swarm's
-* `notify`): a message's recipients, or for a shared-memory write the
-* members that had not seen the written files' current versions.
-*/ var deliveryNotify = (delivery) => {
-	const notify = delivery.data["notify"];
-	return Array.isArray(notify) ? notify.filter((name) => typeof name === "string") : [];
-};
-/** The delivery numbers that ended a wait (inspect_swarm's `woken_by`). */ var waitWokenBy = (wait) => {
-	const wokenBy = wait.data["woken_by"];
-	return Array.isArray(wokenBy) ? wokenBy.filter((seq) => typeof seq === "number") : [];
-};
 /**
 * Shared samples grid: a `DataGrid` wrapper that runs client-side sort over
 * its rows via the same listing query the log list uses. Generic over the
@@ -120323,6 +121899,88 @@ var hasCommunicationEvents = (events) => events.some(isCommunicationEvent);
 	return t28;
 };
 var communicationColumns_module_default = { contentLines: "_contentLines_1rjek_2" };
+// src/app/samples/communication/communicationEntries.ts
+var isCommunicationEvent = (event) => event.event === "communication";
+var hasCommunicationEvents = (events) => events.some(isCommunicationEvent);
+/** The sample's communication events as rows, in time order. */ var communicationEntries = (events) => {
+	const ordered = events.filter(isCommunicationEvent).map((event, index) => ({
+		event,
+		index,
+		time: Date.parse(event.timestamp)
+	})).sort((a, b) => a.time - b.time || 0);
+	const keyOf = (event, index) => event.uuid ?? `communication-${index}`;
+	const starts = /* @__PURE__ */ new Map();
+	const runs = /* @__PURE__ */ new Map();
+	for (const event of events) if (event.event === "swarm" && event.kind === "swarm_start") {
+		const span = event.span_id ?? "";
+		starts.set(span, (starts.get(span) ?? 0) + 1);
+	} else if (event.event === "span_begin") {
+		const parent = event.parent_id ?? "";
+		runs.set(event.id, `${parent}#${starts.get(parent) ?? 0}`);
+	}
+	const recordKey = (event, id) => {
+		const member = event.agent_span_id;
+		return `${member ? runs.get(member) ?? "" : ""}\u0000${id}`;
+	};
+	const sends = /* @__PURE__ */ new Map();
+	const sendsByRecord = /* @__PURE__ */ new Map();
+	for (const { event, index } of ordered) {
+		if (event.kind !== "sent" || !event.send) continue;
+		const entry = {
+			type: "send",
+			key: keyOf(event, index),
+			event,
+			send: event.send,
+			deliveries: []
+		};
+		sends.set(event, entry);
+		for (const id of event.record_ids) {
+			const key = recordKey(event, id);
+			if (!sendsByRecord.has(key)) sendsByRecord.set(key, entry);
+		}
+	}
+	for (const entry of sends.values()) {
+		const replyTo = entry.send.record.reply_to;
+		if (replyTo) entry.replyTo = sendsByRecord.get(recordKey(entry.event, replyTo));
+	}
+	const entries = [];
+	for (const { event, index } of ordered) {
+		const send = sends.get(event);
+		if (send) {
+			entries.push(send);
+			continue;
+		}
+		const joined = event.kind === "delivered" ? event.record_ids.map((id) => sendsByRecord.get(recordKey(event, id))).find((entry) => entry !== void 0) : void 0;
+		if (joined) joined.deliveries.push(event);
+		else entries.push({
+			type: "line",
+			key: keyOf(event, index),
+			event
+		});
+	}
+	return entries;
+};
+/** The channels a row went through; a wait's are the ones it waited on. */ var entryChannels = (entry) => {
+	const { event } = entry;
+	if (event.channel !== null && event.channel !== void 0) return [event.channel];
+	return event.wait?.channels ?? [];
+};
+/** A row's deliveries: a send's joined ones, or a delivery row itself. */ var entryDeliveries = (entry) => {
+	if (entry.type === "send") return entry.deliveries;
+	return entry.event.kind === "delivered" ? [entry.event] : [];
+};
+/**
+* The members a delivery was news to when it was committed (inspect_swarm's
+* `notify`): a message's recipients, or for a shared-memory write the
+* members that had not seen the written files' current versions.
+*/ var deliveryNotify = (delivery) => {
+	const notify = delivery.data["notify"];
+	return Array.isArray(notify) ? notify.filter((name) => typeof name === "string") : [];
+};
+/** The delivery numbers that ended a wait (inspect_swarm's `woken_by`). */ var waitWokenBy = (wait) => {
+	const wokenBy = wait.data["woken_by"];
+	return Array.isArray(wokenBy) ? wokenBy.filter((seq) => typeof seq === "number") : [];
+};
 var CommunicationView_module_default = {
 	view: "_view_1pobl_1",
 	grid: "_grid_1pobl_9",
@@ -120485,7 +122143,7 @@ var kGridSlack = 20;
 			rowData: entries,
 			columnDefs: t8,
 			multiline,
-			getRowId: _temp$45,
+			getRowId: _temp$43,
 			selectedRowId: selectedKey,
 			onRowSelect: select,
 			onRowOpen: select,
@@ -120698,7 +122356,7 @@ var SendRow = (t0) => {
 	} else t19 = $[38];
 	let t20;
 	if ($[39] !== deliveries) {
-		t20 = deliveries.map(_temp2$34);
+		t20 = deliveries.map(_temp2$30);
 		$[39] = deliveries;
 		$[40] = t20;
 	} else t20 = $[40];
@@ -120780,7 +122438,7 @@ var LineEntry = (t0) => {
 				t5,
 				wokenBy.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: "text-style-secondary",
-					children: `woken by ${wokenBy.map(_temp4$21).join(", ")}`
+					children: `woken by ${wokenBy.map(_temp4$18).join(", ")}`
 				}) : null
 			]
 		});
@@ -120817,10 +122475,10 @@ var Time = (t0) => {
 	} else t4 = $[5];
 	return t4;
 };
-function _temp$45(entry_1) {
+function _temp$43(entry_1) {
 	return entry_1.key;
 }
-function _temp2$34(delivery, index) {
+function _temp2$30(delivery, index) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: clsx("text-style-secondary", CommunicationView_module_default.detail),
 		children: [
@@ -120838,7 +122496,7 @@ function _temp3$24(part, index) {
 		children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ContentText, { text: part.text })
 	}, index);
 }
-function _temp4$21(seq) {
+function _temp4$18(seq) {
 	return `#${seq}`;
 }
 var SamplesViewOptionsPopover_module_default = {
@@ -121788,7 +123446,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	const evalDefault = useEvalDefaultSamplesView();
 	const view = useResolvedSamplesView();
 	const logFile = useCurrentLogFile();
-	const setSampleListViewAction = useStore(_temp$44);
+	const setSampleListViewAction = useStore(_temp$42);
 	let t1;
 	if ($[2] !== logFile || $[3] !== setSampleListViewAction) {
 		t1 = (next) => {
@@ -121813,7 +123471,7 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	if ($[7] !== allColumns || $[8] !== seedDefaultVisibility || $[9] !== setSampleListView || $[10] !== view) {
 		t2 = () => {
 			if (!allColumns || !seedDefaultVisibility) return;
-			const known = new Set(view.columns.map(_temp2$33));
+			const known = new Set(view.columns.map(_temp2$29));
 			const additions = [];
 			for (const col_0 of allColumns) {
 				const id = col_0.id;
@@ -121938,12 +123596,13 @@ var kNoScoreColorScales$1 = Object.freeze({});
 		t10 = () => {
 			if (!allColumns) return;
 			const evalCols = liftEvalView(evalDefault).columns;
-			const evalMap = new Map(evalCols.map(_temp4$20));
+			const evalMap = new Map(evalCols.map(_temp4$17));
 			const nextColumns_0 = allColumns.map((col_1) => {
 				const id_2 = col_1.id;
-				if (evalMap.has(id_2)) return {
+				const evalVisible = evalMap.get(id_2);
+				if (evalVisible !== void 0) return {
 					id: id_2,
-					visible: evalMap.get(id_2)
+					visible: evalVisible
 				};
 				return {
 					id: id_2,
@@ -121985,17 +123644,17 @@ var kNoScoreColorScales$1 = Object.freeze({});
 	} else t11 = $[45];
 	return t11;
 }
-function _temp4$20(c_1) {
+function _temp4$17(c_1) {
 	return [c_1.id, c_1.visible];
 }
 function _temp3$23(t0) {
 	const [id_1] = t0;
 	return !id_1.startsWith(SCORE_FIELD_RAW_PREFIX);
 }
-function _temp2$33(c) {
+function _temp2$29(c) {
 	return c.id;
 }
-function _temp$44(state) {
+function _temp$42(state) {
 	return state.logsActions.setSampleListView;
 }
 // src/app/samples/list/SamplesViewOptionsPopover.tsx
@@ -122009,7 +123668,7 @@ function _temp$44(state) {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== options) {
-		t2 = options.map(_temp$43);
+		t2 = options.map(_temp$41);
 		$[1] = options;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -122134,7 +123793,7 @@ var SamplesViewOptionsPopover = (t0) => {
 	} else t8 = $[26];
 	return t8;
 };
-function _temp$43(option) {
+function _temp$41(option) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("label", {
 		className: SamplesViewOptionsPopover_module_default.row,
 		children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
@@ -122159,7 +123818,7 @@ function _temp$43(option) {
 			icon: "options",
 			onClick: (e) => {
 				e.stopPropagation();
-				setShowing(_temp$42);
+				setShowing(_temp$40);
 			},
 			subtle: true
 		});
@@ -122199,7 +123858,7 @@ function _temp$43(option) {
 	} else t4 = $[10];
 	return t4;
 };
-function _temp$42(prev) {
+function _temp$40(prev) {
 	return !prev;
 }
 var SampleDisplay_module_default = {
@@ -122469,7 +124128,7 @@ var RetryAttemptCard = (t0) => {
 	return t15;
 };
 var RetryEventsView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(19);
+	const $ = (0, import_compiler_runtime.c)(21);
 	const { retry, listId, scrollRef } = t0;
 	let ids;
 	if ($[0] !== retry.events) {
@@ -122481,63 +124140,60 @@ var RetryEventsView = (t0) => {
 	const initialCollapsed = ids;
 	const [transcriptCollapsed, setTranscriptCollapsed] = (0, import_react.useState)(void 0);
 	const [bulkCollapse, setBulkCollapse] = (0, import_react.useState)("expand");
-	let t1;
-	if ($[2] !== initialCollapsed || $[3] !== transcriptCollapsed) {
-		t1 = transcriptCollapsed ? {
-			...initialCollapsed,
-			...transcriptCollapsed
-		} : Object.keys(initialCollapsed).length > 0 ? initialCollapsed : void 0;
-		$[2] = initialCollapsed;
-		$[3] = transcriptCollapsed;
-		$[4] = t1;
-	} else t1 = $[4];
-	const effectiveCollapsed = t1;
+	const t1 = transcriptCollapsed ?? initialCollapsed;
 	let t2;
-	let t3;
-	if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[2] !== initialCollapsed) {
 		t2 = (nodeId, collapsed) => setTranscriptCollapsed((prev) => ({
-			...prev,
+			...prev ?? initialCollapsed,
 			[nodeId]: collapsed
 		}));
+		$[2] = initialCollapsed;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== bulkCollapse || $[5] !== initialCollapsed) {
 		t3 = (ids_0) => {
-			setTranscriptCollapsed(ids_0);
+			setTranscriptCollapsed(bulkCollapse === "expand" ? {
+				...ids_0,
+				...initialCollapsed
+			} : ids_0);
 			setBulkCollapse(void 0);
 		};
-		$[5] = t2;
+		$[4] = bulkCollapse;
+		$[5] = initialCollapsed;
 		$[6] = t3;
-	} else {
-		t2 = $[5];
-		t3 = $[6];
-	}
+	} else t3 = $[6];
 	let t4;
-	if ($[7] !== effectiveCollapsed) {
+	if ($[7] !== t1 || $[8] !== t2 || $[9] !== t3) {
 		t4 = {
-			transcript: effectiveCollapsed,
+			transcript: t1,
 			onCollapseTranscript: t2,
 			onSetTranscriptCollapsed: t3
 		};
-		$[7] = effectiveCollapsed;
-		$[8] = t4;
-	} else t4 = $[8];
+		$[7] = t1;
+		$[8] = t2;
+		$[9] = t3;
+		$[10] = t4;
+	} else t4 = $[10];
 	const collapseState = t4;
 	let t5;
-	if ($[9] !== retry.events) {
+	if ($[11] !== retry.events) {
 		t5 = retry.events || [];
-		$[9] = retry.events;
-		$[10] = t5;
-	} else t5 = $[10];
+		$[11] = retry.events;
+		$[12] = t5;
+	} else t5 = $[12];
 	let t6;
-	if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
 		t6 = { showSwimlanes: false };
-		$[11] = t6;
-	} else t6 = $[11];
+		$[13] = t6;
+	} else t6 = $[13];
 	let t7;
-	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+	if ($[14] === Symbol.for("react.memo_cache_sentinel")) {
 		t7 = { inlineExpansionUX: true };
-		$[12] = t7;
-	} else t7 = $[12];
+		$[14] = t7;
+	} else t7 = $[14];
 	let t8;
-	if ($[13] !== bulkCollapse || $[14] !== collapseState || $[15] !== listId || $[16] !== scrollRef || $[17] !== t5) {
+	if ($[15] !== bulkCollapse || $[16] !== collapseState || $[17] !== listId || $[18] !== scrollRef || $[19] !== t5) {
 		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: "text-size-small",
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
@@ -122552,13 +124208,13 @@ var RetryEventsView = (t0) => {
 				keyboardNavDisabled: true
 			})
 		});
-		$[13] = bulkCollapse;
-		$[14] = collapseState;
-		$[15] = listId;
-		$[16] = scrollRef;
-		$[17] = t5;
-		$[18] = t8;
-	} else t8 = $[18];
+		$[15] = bulkCollapse;
+		$[16] = collapseState;
+		$[17] = listId;
+		$[18] = scrollRef;
+		$[19] = t5;
+		$[20] = t8;
+	} else t8 = $[20];
 	return t8;
 };
 var RetryTerminalAnchor_module_default = {
@@ -123251,7 +124907,7 @@ function formatPlainValue(v) {
 			$[10] = t2;
 		} else t2 = $[10];
 		const initial = scores.map(t2);
-		const numbers = initial.map(_temp$41).filter(_temp2$32);
+		const numbers = initial.map(_temp$39).filter(_temp2$28);
 		const min = numbers.length ? Math.min(...numbers) : 0;
 		const range = (numbers.length ? Math.max(...numbers) : 0) - min;
 		t1 = initial.map((s_0) => {
@@ -123602,81 +125258,54 @@ function makeCompare(column) {
 		return as.localeCompare(bs, void 0, { numeric: true });
 	};
 }
-function _temp$41(s) {
+function _temp$39(s) {
 	return typeof s.value === "number" ? s.value : null;
 }
-function _temp2$32(v) {
+function _temp2$28(v) {
 	return v !== null;
 }
 function _temp3$22(s_2) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreChip, { score: s_2 }, s_2.key);
 }
 var SampleSummaryView_module_default = {
-	root: "_root_rr9mf_1",
-	layout: "_layout_rr9mf_12",
-	wideRight: "_wideRight_rr9mf_17",
-	noRight: "_noRight_rr9mf_21",
-	left: "_left_rr9mf_25",
-	right: "_right_rr9mf_34",
-	metaLine: "_metaLine_rr9mf_42",
-	metaSep: "_metaSep_rr9mf_52",
-	metaId: "_metaId_rr9mf_56",
-	fields: "_fields_rr9mf_65",
-	field: "_field_rr9mf_65",
-	fieldTarget: "_fieldTarget_rr9mf_75",
-	fieldLabel: "_fieldLabel_rr9mf_79",
-	fieldValue: "_fieldValue_rr9mf_87",
-	clamp: "_clamp_rr9mf_94",
-	scoreField: "_scoreField_rr9mf_106",
-	scoreFieldValue: "_scoreFieldValue_rr9mf_110",
-	errorBlock: "_errorBlock_rr9mf_117",
-	collapsedMeta: "_collapsedMeta_rr9mf_127",
-	invalidationBanner: "_invalidationBanner_rr9mf_140",
-	invalidationIcon: "_invalidationIcon_rr9mf_150",
-	invalidationContent: "_invalidationContent_rr9mf_156",
-	invalidationTitle: "_invalidationTitle_rr9mf_163",
-	invalidationDetails: "_invalidationDetails_rr9mf_168",
-	invalidationReason: "_invalidationReason_rr9mf_176"
+	root: "_root_9lq06_1",
+	layout: "_layout_9lq06_12",
+	wideRight: "_wideRight_9lq06_17",
+	noRight: "_noRight_9lq06_21",
+	left: "_left_9lq06_25",
+	right: "_right_9lq06_34",
+	metaLine: "_metaLine_9lq06_42",
+	metaSep: "_metaSep_9lq06_52",
+	metaId: "_metaId_9lq06_56",
+	fields: "_fields_9lq06_65",
+	field: "_field_9lq06_65",
+	fieldTarget: "_fieldTarget_9lq06_75",
+	fieldLabel: "_fieldLabel_9lq06_79",
+	fieldValue: "_fieldValue_9lq06_87",
+	clamp: "_clamp_9lq06_94",
+	scoreField: "_scoreField_9lq06_106",
+	scoreFieldValue: "_scoreFieldValue_9lq06_110",
+	errorBlock: "_errorBlock_9lq06_117",
+	collapsedMeta: "_collapsedMeta_9lq06_127"
 };
 // src/app/samples/SampleSummaryView.tsx
 var kBodyTruncate = 360;
 var kTargetTruncate = 160;
-function isEvalSample(sample) {
-	return "store" in sample;
-}
-var resolveSample = (sample, sampleDescriptor) => {
-	const input = inputString(sample.input);
-	if (isEvalSample(sample) && sample.choices && sample.choices.length > 0) {
-		input.push("");
-		input.push(...sample.choices.map((choice, index) => {
-			return `${String.fromCharCode(65 + index)}) ${choice}`;
-		}));
-	}
-	const target = sample.target;
-	const answer = sampleDescriptor.selectedScorerDescriptor(sample)?.answer();
-	const limit = isEvalSample(sample) ? sample.limit?.type : sample.limit ?? void 0;
-	const limit_reason = isEvalSample(sample) ? sample.limit?.reason ?? void 0 : sample.limit_reason ?? void 0;
-	const working_time = isEvalSample(sample) ? sample.working_time : void 0;
-	const total_time = isEvalSample(sample) ? sample.total_time : void 0;
-	const cancelled = isCancelled(sample);
-	const error = isEvalSample(sample) ? sample.error?.message : void 0;
-	const retries = isEvalSample(sample) ? sample.error_retries?.length : sample.retries;
-	return {
-		id: sample.id,
-		epoch: sample.epoch,
-		input,
-		target,
-		answer,
-		limit,
-		limit_reason,
-		retries,
-		model_fallbacks: sample.model_fallbacks,
-		working_time,
-		total_time,
-		error,
-		cancelled
-	};
-};
+var resolveSample = (sample, sampleDescriptor) => ({
+	id: sample.id,
+	epoch: sample.epoch,
+	input: inputString(sample.input),
+	target: sample.target,
+	answer: sampleDescriptor.selectedScorerDescriptor(sample)?.answer(),
+	limit: sample.limit ?? void 0,
+	limit_reason: sample.limit_reason ?? void 0,
+	retries: sample.retries,
+	model_fallbacks: sample.model_fallbacks,
+	working_time: sample.working_time ?? void 0,
+	total_time: sample.total_time ?? void 0,
+	error: sample.error ?? void 0,
+	cancelled: isCancelled(sample)
+});
 var MetaLine = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(5);
 	const { items } = t0;
@@ -123687,7 +125316,7 @@ var MetaLine = (t0) => {
 	} else t1 = $[0];
 	let t2;
 	if ($[1] !== items) {
-		t2 = items.map(_temp$40);
+		t2 = items.map(_temp$38);
 		$[1] = items;
 		$[2] = t2;
 	} else t2 = $[2];
@@ -123731,7 +125360,7 @@ var FieldLabel = (t0) => {
 * pairs; the next stage of the V2 redesign replaces this with a
 * dedicated `ScorePanel` (chips / sortable grid + view toggle).
 */ var SampleSummaryView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(86);
+	const $ = (0, import_compiler_runtime.c)(79);
 	const { parent_id, sample, collapsed: t1 } = t0;
 	const collapsed = t1 === void 0 ? false : t1;
 	const sampleDescriptor = useSampleDescriptor();
@@ -123758,7 +125387,6 @@ var FieldLabel = (t0) => {
 	let t14;
 	let t15;
 	let t16;
-	let t17;
 	let t4;
 	let t5;
 	let t6;
@@ -123767,36 +125395,36 @@ var FieldLabel = (t0) => {
 	let t9;
 	let visibleScores;
 	if ($[2] !== collapsed || $[3] !== evalScoreView || $[4] !== modelText || $[5] !== parent_id || $[6] !== sample || $[7] !== sampleDescriptor || $[8] !== selectedScores || $[9] !== storedScoreView || $[10] !== taskName) {
-		t17 = Symbol.for("react.early_return_sentinel");
+		t16 = Symbol.for("react.early_return_sentinel");
 		bb0: {
 			fields = resolveSample(sample, sampleDescriptor);
-			let t18;
-			if ($[28] !== sample || $[29] !== sampleDescriptor) {
-				t18 = (scoreLabel) => {
+			let t17;
+			if ($[27] !== sample || $[28] !== sampleDescriptor) {
+				t17 = (scoreLabel) => {
 					const rendered = sampleDescriptor.evalDescriptor.score(sample, scoreLabel)?.render();
 					return rendered !== void 0 && rendered !== "";
 				};
-				$[28] = sample;
-				$[29] = sampleDescriptor;
-				$[30] = t18;
-			} else t18 = $[30];
-			visibleScores = selectedScores.filter(t18);
+				$[27] = sample;
+				$[28] = sampleDescriptor;
+				$[29] = t17;
+			} else t17 = $[29];
+			visibleScores = selectedScores.filter(t17);
 			const scoreCount = visibleScores.length;
 			const wideRight = scoreCount >= 3;
 			const compactScores = scoreCount > 0 && scoreCount <= 2;
-			const t19 = String(fields.id);
-			let t20;
-			if ($[31] !== t19) {
-				t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			const t18 = String(fields.id);
+			let t19;
+			if ($[30] !== t18) {
+				t19 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 					className: SampleSummaryView_module_default.metaId,
-					children: t19
+					children: t18
 				});
+				$[30] = t18;
 				$[31] = t19;
-				$[32] = t20;
-			} else t20 = $[32];
+			} else t19 = $[31];
 			const metaItems = [{
 				key: "id",
-				content: t20
+				content: t19
 			}, {
 				key: "epoch",
 				content: `Epoch ${fields.epoch}`
@@ -123805,26 +125433,26 @@ var FieldLabel = (t0) => {
 				key: "task",
 				content: taskName
 			});
-			const fallbackModels = [...new Set((fields.model_fallbacks ?? []).map(_temp2$31))];
+			const fallbackModels = [...new Set((fields.model_fallbacks ?? []).map(_temp2$27))];
 			if (modelText || fallbackModels.length > 0) {
-				const t21 = fallbackModels.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("em", { children: ` (fallback → ${fallbackModels.join(", ")})` });
-				let t22;
-				if ($[33] !== modelText || $[34] !== t21) {
-					t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [modelText, t21] });
-					$[33] = modelText;
+				const t20 = fallbackModels.length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("em", { children: ` (fallback → ${fallbackModels.join(", ")})` });
+				let t21;
+				if ($[32] !== modelText || $[33] !== t20) {
+					t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [modelText, t20] });
+					$[32] = modelText;
+					$[33] = t20;
 					$[34] = t21;
-					$[35] = t22;
-				} else t22 = $[35];
+				} else t21 = $[34];
 				metaItems.push({
 					key: "model",
-					content: t22,
+					content: t21,
 					title: fallbackModels.length > 0 ? "Requests refused by the requested model were served by a fallback model" : void 0
 				});
 			}
-			if (fields.total_time) metaItems.push({
+			if (fields.total_time !== void 0) metaItems.push({
 				key: "time",
 				content: formatTime(fields.total_time),
-				title: fields.working_time !== void 0 && fields.working_time !== null ? `Working time: ${formatTime(fields.working_time)}` : void 0
+				title: fields.working_time !== void 0 ? `Working time: ${formatTime(fields.working_time)}` : void 0
 			});
 			if (fields.limit) metaItems.push({
 				key: "limit",
@@ -123839,32 +125467,24 @@ var FieldLabel = (t0) => {
 				key: "cancelled",
 				content: "Cancelled"
 			});
-			const invalidation = isEvalSample(sample) ? sample.invalidation : void 0;
 			if (collapsed) {
-				const t21 = `sample-heading-${parent_id}`;
-				let t22;
-				if ($[36] !== invalidation) {
-					t22 = invalidation && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InvalidationBanner, { invalidation });
-					$[36] = invalidation;
-					$[37] = t22;
-				} else t22 = $[37];
-				const t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				const t20 = `sample-heading-${parent_id}`;
+				const t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 					className: SampleSummaryView_module_default.collapsedMeta,
 					children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaLine, { items: metaItems })
 				});
-				let t24;
-				if ($[38] !== t21 || $[39] !== t22 || $[40] !== t23) {
-					t24 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-						id: t21,
+				let t22;
+				if ($[35] !== t20 || $[36] !== t21) {
+					t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+						id: t20,
 						className: SampleSummaryView_module_default.root,
-						children: [t22, t23]
+						children: t21
 					});
-					$[38] = t21;
-					$[39] = t22;
-					$[40] = t23;
-					$[41] = t24;
-				} else t24 = $[41];
-				t17 = t24;
+					$[35] = t20;
+					$[36] = t21;
+					$[37] = t22;
+				} else t22 = $[37];
+				t16 = t22;
 				break bb0;
 			}
 			const fieldTracks = ["minmax(0, 1fr)"];
@@ -123882,58 +125502,53 @@ var FieldLabel = (t0) => {
 			})() : null;
 			t14 = `sample-heading-${parent_id}`;
 			t15 = SampleSummaryView_module_default.root;
-			if ($[42] !== invalidation) {
-				t16 = invalidation && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InvalidationBanner, { invalidation });
-				$[42] = invalidation;
-				$[43] = t16;
-			} else t16 = $[43];
-			const t21 = wideRight && SampleSummaryView_module_default.wideRight;
-			const t22 = !showRight && SampleSummaryView_module_default.noRight;
-			if ($[44] !== t21 || $[45] !== t22) {
-				t12 = clsx(SampleSummaryView_module_default.layout, t21, t22);
-				$[44] = t21;
-				$[45] = t22;
-				$[46] = t12;
-			} else t12 = $[46];
-			if ($[47] !== dynamicRightMax) {
+			const t20 = wideRight && SampleSummaryView_module_default.wideRight;
+			const t21 = !showRight && SampleSummaryView_module_default.noRight;
+			if ($[38] !== t20 || $[39] !== t21) {
+				t12 = clsx(SampleSummaryView_module_default.layout, t20, t21);
+				$[38] = t20;
+				$[39] = t21;
+				$[40] = t12;
+			} else t12 = $[40];
+			if ($[41] !== dynamicRightMax) {
 				t13 = dynamicRightMax !== null ? { gridTemplateColumns: `minmax(0, 1fr) min(${dynamicRightMax}px, 40%)` } : void 0;
-				$[47] = dynamicRightMax;
-				$[48] = t13;
-			} else t13 = $[48];
+				$[41] = dynamicRightMax;
+				$[42] = t13;
+			} else t13 = $[42];
 			t10 = SampleSummaryView_module_default.left;
 			t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaLine, { items: metaItems });
 			t4 = SampleSummaryView_module_default.fields;
-			if ($[49] !== gridTemplateColumns) {
+			if ($[43] !== gridTemplateColumns) {
 				t5 = { gridTemplateColumns };
-				$[49] = gridTemplateColumns;
-				$[50] = t5;
-			} else t5 = $[50];
+				$[43] = gridTemplateColumns;
+				$[44] = t5;
+			} else t5 = $[44];
+			let t22;
 			let t23;
-			let t24;
-			if ($[51] === Symbol.for("react.memo_cache_sentinel")) {
-				t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Input" });
-				t24 = clsx(SampleSummaryView_module_default.fieldValue, SampleSummaryView_module_default.clamp);
-				$[51] = t23;
-				$[52] = t24;
+			if ($[45] === Symbol.for("react.memo_cache_sentinel")) {
+				t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Input" });
+				t23 = clsx(SampleSummaryView_module_default.fieldValue, SampleSummaryView_module_default.clamp);
+				$[45] = t22;
+				$[46] = t23;
 			} else {
-				t23 = $[51];
-				t24 = $[52];
+				t22 = $[45];
+				t23 = $[46];
 			}
-			const t25 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-				className: t24,
+			const t24 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: t23,
 				children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedText, {
 					markdown: fields.input.join(" "),
 					truncateAt: kBodyTruncate
 				})
 			});
-			if ($[53] !== t25) {
+			if ($[47] !== t24) {
 				t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 					className: SampleSummaryView_module_default.field,
-					children: [t23, t25]
+					children: [t22, t24]
 				});
-				$[53] = t25;
-				$[54] = t6;
-			} else t6 = $[54];
+				$[47] = t24;
+				$[48] = t6;
+			} else t6 = $[48];
 			t7 = fields.target ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: clsx(SampleSummaryView_module_default.field, SampleSummaryView_module_default.fieldTarget),
 				children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Target" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
@@ -123945,7 +125560,7 @@ var FieldLabel = (t0) => {
 					})
 				})]
 			}) : null;
-			if ($[55] !== fields.answer) {
+			if ($[49] !== fields.answer) {
 				t8 = fields.answer ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 					className: SampleSummaryView_module_default.field,
 					children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(FieldLabel, { children: "Answer" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
@@ -123957,9 +125572,9 @@ var FieldLabel = (t0) => {
 						})
 					})]
 				}) : null;
-				$[55] = fields.answer;
-				$[56] = t8;
-			} else t8 = $[56];
+				$[49] = fields.answer;
+				$[50] = t8;
+			} else t8 = $[50];
 			t9 = compactScores ? visibleScores.map((scoreLabel_0) => {
 				const selected = sampleDescriptor.evalDescriptor.score(sample, scoreLabel_0);
 				const desc = sampleDescriptor.evalDescriptor.scoreDescriptor(scoreLabel_0);
@@ -123996,14 +125611,13 @@ var FieldLabel = (t0) => {
 		$[17] = t14;
 		$[18] = t15;
 		$[19] = t16;
-		$[20] = t17;
-		$[21] = t4;
-		$[22] = t5;
-		$[23] = t6;
-		$[24] = t7;
-		$[25] = t8;
-		$[26] = t9;
-		$[27] = visibleScores;
+		$[20] = t4;
+		$[21] = t5;
+		$[22] = t6;
+		$[23] = t7;
+		$[24] = t8;
+		$[25] = t9;
+		$[26] = visibleScores;
 	} else {
 		fields = $[11];
 		showRight = $[12];
@@ -124014,19 +125628,18 @@ var FieldLabel = (t0) => {
 		t14 = $[17];
 		t15 = $[18];
 		t16 = $[19];
-		t17 = $[20];
-		t4 = $[21];
-		t5 = $[22];
-		t6 = $[23];
-		t7 = $[24];
-		t8 = $[25];
-		t9 = $[26];
-		visibleScores = $[27];
+		t4 = $[20];
+		t5 = $[21];
+		t6 = $[22];
+		t7 = $[23];
+		t8 = $[24];
+		t9 = $[25];
+		visibleScores = $[26];
 	}
-	if (t17 !== Symbol.for("react.early_return_sentinel")) return t17;
-	let t18;
-	if ($[57] !== t4 || $[58] !== t5 || $[59] !== t6 || $[60] !== t7 || $[61] !== t8 || $[62] !== t9) {
-		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	if (t16 !== Symbol.for("react.early_return_sentinel")) return t16;
+	let t17;
+	if ($[51] !== t4 || $[52] !== t5 || $[53] !== t6 || $[54] !== t7 || $[55] !== t8 || $[56] !== t9) {
+		t17 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t4,
 			style: t5,
 			children: [
@@ -124036,28 +125649,28 @@ var FieldLabel = (t0) => {
 				t9
 			]
 		});
-		$[57] = t4;
-		$[58] = t5;
-		$[59] = t6;
-		$[60] = t7;
-		$[61] = t8;
-		$[62] = t9;
-		$[63] = t18;
-	} else t18 = $[63];
-	let t19;
-	if ($[64] !== t10 || $[65] !== t11 || $[66] !== t18) {
-		t19 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[51] = t4;
+		$[52] = t5;
+		$[53] = t6;
+		$[54] = t7;
+		$[55] = t8;
+		$[56] = t9;
+		$[57] = t17;
+	} else t17 = $[57];
+	let t18;
+	if ($[58] !== t10 || $[59] !== t11 || $[60] !== t17) {
+		t18 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t10,
-			children: [t11, t18]
+			children: [t11, t17]
 		});
-		$[64] = t10;
-		$[65] = t11;
-		$[66] = t18;
-		$[67] = t19;
-	} else t19 = $[67];
-	let t20;
-	if ($[68] !== sample || $[69] !== sampleDescriptor || $[70] !== showRight || $[71] !== visibleScores) {
-		t20 = showRight ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[58] = t10;
+		$[59] = t11;
+		$[60] = t17;
+		$[61] = t18;
+	} else t18 = $[61];
+	let t19;
+	if ($[62] !== sample || $[63] !== sampleDescriptor || $[64] !== showRight || $[65] !== visibleScores) {
+		t19 = showRight ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SampleSummaryView_module_default.right,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScorePanel, {
 				scores: visibleScores,
@@ -124065,121 +125678,50 @@ var FieldLabel = (t0) => {
 				evalDescriptor: sampleDescriptor.evalDescriptor
 			})
 		}) : null;
-		$[68] = sample;
-		$[69] = sampleDescriptor;
-		$[70] = showRight;
-		$[71] = visibleScores;
-		$[72] = t20;
-	} else t20 = $[72];
-	let t21;
-	if ($[73] !== t12 || $[74] !== t13 || $[75] !== t19 || $[76] !== t20) {
-		t21 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[62] = sample;
+		$[63] = sampleDescriptor;
+		$[64] = showRight;
+		$[65] = visibleScores;
+		$[66] = t19;
+	} else t19 = $[66];
+	let t20;
+	if ($[67] !== t12 || $[68] !== t13 || $[69] !== t18 || $[70] !== t19) {
+		t20 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: t12,
 			style: t13,
-			children: [t19, t20]
+			children: [t18, t19]
 		});
-		$[73] = t12;
-		$[74] = t13;
-		$[75] = t19;
-		$[76] = t20;
-		$[77] = t21;
-	} else t21 = $[77];
-	let t22;
-	if ($[78] !== fields.error) {
-		t22 = fields.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[67] = t12;
+		$[68] = t13;
+		$[69] = t18;
+		$[70] = t19;
+		$[71] = t20;
+	} else t20 = $[71];
+	let t21;
+	if ($[72] !== fields.error) {
+		t21 = fields.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SampleSummaryView_module_default.errorBlock,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleErrorView, { message: fields.error })
 		}) : null;
-		$[78] = fields.error;
-		$[79] = t22;
-	} else t22 = $[79];
-	let t23;
-	if ($[80] !== t14 || $[81] !== t15 || $[82] !== t16 || $[83] !== t21 || $[84] !== t22) {
-		t23 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[72] = fields.error;
+		$[73] = t21;
+	} else t21 = $[73];
+	let t22;
+	if ($[74] !== t14 || $[75] !== t15 || $[76] !== t20 || $[77] !== t21) {
+		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			id: t14,
 			className: t15,
-			children: [
-				t16,
-				t21,
-				t22
-			]
+			children: [t20, t21]
 		});
-		$[80] = t14;
-		$[81] = t15;
-		$[82] = t16;
-		$[83] = t21;
-		$[84] = t22;
-		$[85] = t23;
-	} else t23 = $[85];
-	return t23;
+		$[74] = t14;
+		$[75] = t15;
+		$[76] = t20;
+		$[77] = t21;
+		$[78] = t22;
+	} else t22 = $[78];
+	return t22;
 };
-/**
-* Banner component to display when a sample has been invalidated.
-*/ var InvalidationBanner = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(12);
-	const { invalidation } = t0;
-	const formatTimestamp = _temp4$19;
-	let t1;
-	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: SampleSummaryView_module_default.invalidationIcon,
-			children: "⚠"
-		});
-		$[0] = t1;
-	} else t1 = $[0];
-	let t2;
-	if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
-			className: SampleSummaryView_module_default.invalidationTitle,
-			children: "Sample Invalidated"
-		});
-		$[1] = t2;
-	} else t2 = $[1];
-	let t3;
-	if ($[2] !== invalidation.author) {
-		t3 = invalidation.author && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: ["By: ", invalidation.author] });
-		$[2] = invalidation.author;
-		$[3] = t3;
-	} else t3 = $[3];
-	let t4;
-	if ($[4] !== invalidation.timestamp) {
-		t4 = invalidation.timestamp && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: ["On: ", formatTimestamp(invalidation.timestamp)] });
-		$[4] = invalidation.timestamp;
-		$[5] = t4;
-	} else t4 = $[5];
-	let t5;
-	if ($[6] !== invalidation.reason) {
-		t5 = invalidation.reason && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
-			className: SampleSummaryView_module_default.invalidationReason,
-			children: ["Reason: ", invalidation.reason]
-		});
-		$[6] = invalidation.reason;
-		$[7] = t5;
-	} else t5 = $[7];
-	let t6;
-	if ($[8] !== t3 || $[9] !== t4 || $[10] !== t5) {
-		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: SampleSummaryView_module_default.invalidationBanner,
-			children: [t1, /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-				className: SampleSummaryView_module_default.invalidationContent,
-				children: [t2, /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-					className: SampleSummaryView_module_default.invalidationDetails,
-					children: [
-						t3,
-						t4,
-						t5
-					]
-				})]
-			})]
-		});
-		$[8] = t3;
-		$[9] = t4;
-		$[10] = t5;
-		$[11] = t6;
-	} else t6 = $[11];
-	return t6;
-};
-function _temp$40(item, idx) {
+function _temp$38(item, idx) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [idx > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: SampleSummaryView_module_default.metaSep,
 		children: "·"
@@ -124188,18 +125730,11 @@ function _temp$40(item, idx) {
 		children: item.content
 	})] }, item.key);
 }
-function _temp2$31(f) {
+function _temp2$27(f) {
 	return f.fallback_model;
 }
 function _temp3$21(acc, s) {
 	return acc + s.name.length;
-}
-function _temp4$19(timestamp) {
-	try {
-		return formatDateTime(new Date(timestamp));
-	} catch {
-		return timestamp;
-	}
 }
 // ../../packages/scout-components/src/scanner-result-detail/Explanation.tsx
 var Explanation = (t0) => {
@@ -124356,7 +125891,7 @@ var ScannerGlobBudget = class {
 function tokenize$1(pattern, budget) {
 	const tokens = [];
 	for (let i = 0; i < pattern.length; i++) {
-		const ch = pattern[i];
+		const ch = pattern.charAt(i);
 		if (ch === "*") {
 			const start = i;
 			while (pattern[i + 1] === "*") i++;
@@ -124365,7 +125900,7 @@ function tokenize$1(pattern, budget) {
 		} else if (ch === "?") tokens.push({ kind: "any" });
 		else if (ch === "\\" && i + 1 < pattern.length) tokens.push({
 			kind: "literal",
-			value: pattern[++i]
+			value: pattern.charAt(++i)
 		});
 		else if (ch === "[") {
 			let end = i + 1;
@@ -124390,7 +125925,7 @@ function tokenize$1(pattern, budget) {
 			}
 			const ranges = [];
 			for (let j = 0; j < chars.length; j++) {
-				const start = chars[j].code;
+				const start = expectDefined(chars[j], "a class character").code;
 				const dash = chars[j + 1];
 				const last = chars[j + 2];
 				if (dash?.code === 45 && !dash.escaped && last) {
@@ -124438,7 +125973,7 @@ function matchesSegment(tokens, value, budget) {
 		if (token?.kind === "star") {
 			starIndex = tokenIndex++;
 			starEnd = valueIndex;
-		} else if (token && matchesCharacter(token, value[valueIndex], budget)) {
+		} else if (token && matchesCharacter(token, value.charAt(valueIndex), budget)) {
 			tokenIndex++;
 			valueIndex++;
 		} else if (starIndex >= 0) {
@@ -124451,8 +125986,7 @@ function matchesSegment(tokens, value, budget) {
 }
 function matchesSegments(segments, values, budget) {
 	let reachable = /* @__PURE__ */ new Set([0]);
-	for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
-		const segment = segments[segmentIndex];
+	for (const [segmentIndex, segment] of segments.entries()) {
 		const next = /* @__PURE__ */ new Set();
 		if (segment.length === 1 && segment[0]?.kind === "globstar") {
 			const requiresSlash = segmentIndex === segments.length - 1 && segments[segmentIndex - 1]?.at(-1)?.kind === "star";
@@ -124480,9 +126014,12 @@ function scannerGlobMatches(pattern, value, budget) {
 	if (pattern === value) return true;
 	if (pattern.startsWith("./")) pattern = pattern.slice(2);
 	const tokens = tokenize$1(pattern, budget);
-	const segments = [[]];
-	for (const token of tokens) if (token.kind === "literal" && token.value === "/") segments.push([]);
-	else segments[segments.length - 1].push(token);
+	let segment = [];
+	const segments = [segment];
+	for (const token of tokens) if (token.kind === "literal" && token.value === "/") {
+		segment = [];
+		segments.push(segment);
+	} else segment.push(token);
 	const values = value.split("/");
 	if (matchesSegments(segments, values, budget)) return true;
 	const last = tokens.at(-1);
@@ -124554,11 +126091,12 @@ function scannerResultViewEntries(viewer) {
 	}];
 	const entries = [];
 	for (const pattern in raw) {
-		if (!Object.hasOwn(raw, pattern)) continue;
+		const view = raw[pattern];
+		if (!Object.hasOwn(raw, pattern) || view === void 0) continue;
 		if (entries.length === 1024) throw new Error("Scanner result view must contain at most 1024 glob patterns.");
 		entries.push({
 			pattern,
-			view: raw[pattern]
+			view
 		});
 	}
 	return entries;
@@ -125333,7 +126871,7 @@ var SampleScannerPicker = (t0) => {
 	const handleChange = t1;
 	let t2;
 	if ($[2] !== scanners) {
-		t2 = scanners.map(_temp$39);
+		t2 = scanners.map(_temp$37);
 		$[2] = scanners;
 		$[3] = t2;
 	} else t2 = $[3];
@@ -125357,7 +126895,7 @@ var SampleScannerPicker = (t0) => {
 	} else t3 = $[7];
 	return t3;
 };
-function _temp$39(scanner) {
+function _temp$37(scanner) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(VscodeOption, {
 		value: scanner,
 		children: scanner
@@ -125371,24 +126909,23 @@ var SampleScansSidebar_module_default = {
 var EMPTY_COLLAPSE = {};
 var noopCollapse = () => {};
 var TranscriptPreview = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(4);
+	const $ = (0, import_compiler_runtime.c)(3);
 	const { id, events } = t0;
-	const { eventNodes, defaultCollapsedIds } = useEventNodes(events, false);
+	const { eventNodes } = useEventNodes(events, false);
 	let t1;
-	if ($[0] !== defaultCollapsedIds || $[1] !== eventNodes || $[2] !== id) {
+	if ($[0] !== eventNodes || $[1] !== id) {
 		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptViewNodes, {
 			id,
 			eventNodes,
-			defaultCollapsedIds,
+			defaultCollapsedIds: EMPTY_COLLAPSE,
 			collapsedTranscript: EMPTY_COLLAPSE,
 			onCollapseTranscript: noopCollapse,
 			keyboardNavDisabled: true
 		});
-		$[0] = defaultCollapsedIds;
-		$[1] = eventNodes;
-		$[2] = id;
-		$[3] = t1;
-	} else t1 = $[3];
+		$[0] = eventNodes;
+		$[1] = id;
+		$[2] = t1;
+	} else t1 = $[2];
 	return t1;
 };
 /**
@@ -125934,7 +127471,7 @@ var SampleScoresView = (t0) => {
 		const scoreInput = inputString(sample.input);
 		if (sample.choices && sample.choices.length > 0) {
 			scoreInput.push("");
-			scoreInput.push(...sample.choices.map(_temp$38));
+			scoreInput.push(...sample.choices.map(_temp$36));
 		}
 		if ($[17] !== className) {
 			t7 = clsx("container-fluid", className, "font-size-base");
@@ -126071,7 +127608,7 @@ var SampleScoresView = (t0) => {
 	} else t15 = $[46];
 	return t15;
 };
-function _temp$38(choice, index) {
+function _temp$36(choice, index) {
 	return `${String.fromCharCode(65 + index)}) ${choice}`;
 }
 var Terminals_module_default = {
@@ -127696,7 +129233,7 @@ var kRulerMinGap = .05;
 	} else t5 = $[16];
 	let t6;
 	if ($[17] !== sample) {
-		t6 = rulerMarks(sample).map(_temp$37);
+		t6 = rulerMarks(sample).map(_temp$35);
 		$[17] = sample;
 		$[18] = t6;
 	} else t6 = $[18];
@@ -128156,7 +129693,7 @@ var useScrub = (playbackDuration, onScrub, onScrubStart) => {
 	} else t5 = $[12];
 	return t5;
 };
-function _temp$37(t0) {
+function _temp$35(t0) {
 	const { time: time_0, at, end } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 		className: clsx(Terminals_module_default.rulerLabel, end && Terminals_module_default.rulerLabelEnd),
@@ -128204,7 +129741,7 @@ var SharedTerminals = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(92);
 	const { id, sample, agent, scrollRef, fill, onFullscreen, resume, onSuspend } = t0;
 	const rootRef = (0, import_react.useRef)(null);
-	const setTerminalsViewOpen = useStore(_temp$36);
+	const setTerminalsViewOpen = useStore(_temp$34);
 	let t1;
 	if ($[0] !== setTerminalsViewOpen) {
 		t1 = () => {
@@ -128469,7 +130006,7 @@ var SharedTerminals = (t0) => {
 		focusSession ? `${focusSession.name} focused` : void 0,
 		focusCommand ? `$ ${commandLabel(focusCommand.command)}` : void 0,
 		`${agent.sessions.filter((session_7) => sessionPhase(session_7, real) === "open").length} open`
-	].filter(_temp2$30).join(" · ") : void 0;
+	].filter(_temp2$26).join(" · ") : void 0;
 	let t14;
 	if ($[30] !== allocation || $[31] !== states) {
 		t14 = () => {
@@ -128676,10 +130213,10 @@ var SharedTerminals = (t0) => {
 	return t32;
 };
 var isEditable = (target) => target instanceof HTMLElement && (target.isContentEditable || target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement);
-function _temp$36(state) {
+function _temp$34(state) {
 	return state.sampleActions.setTerminalsViewOpen;
 }
-function _temp2$30(part) {
+function _temp2$26(part) {
 	return part !== void 0;
 }
 // src/app/samples/transcript/chunked/ChunkedRowView.tsx
@@ -128700,8 +130237,8 @@ var summarizeChildren = (span) => {
 * may be unfetched — collapsing a span covering a million events costs
 * nothing); runs render as one merged row.
 */ var ChunkedRowView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(25);
-	const { row, eventCallbacks } = t0;
+	const $ = (0, import_compiler_runtime.c)(29);
+	const { row, eventCallbacks, collapsedOverrides } = t0;
 	let t1;
 	if ($[0] !== row) {
 		t1 = row.kind === "event" ? eventNode(row.ev, rowNodeId(row), row.depth) : void 0;
@@ -128778,17 +130315,30 @@ var summarizeChildren = (span) => {
 		} else t4 = $[21];
 		return t4;
 	}
+	if (!node) return null;
 	let t2;
-	if ($[22] !== eventCallbacks || $[23] !== node) {
-		t2 = node ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedEventNode, {
+	if ($[22] !== collapsedOverrides || $[23] !== eventCallbacks || $[24] !== node) {
+		t2 = eventCallbacks && isDiffOnlyStateChange(node.event) ? {
+			...eventCallbacks,
+			getCollapsed: (id) => id === node.id ? collapsedOverrides?.[id] ?? true : eventCallbacks.getCollapsed?.(id) ?? false
+		} : eventCallbacks;
+		$[22] = collapsedOverrides;
+		$[23] = eventCallbacks;
+		$[24] = node;
+		$[25] = t2;
+	} else t2 = $[25];
+	const callbacks = t2;
+	let t3;
+	if ($[26] !== callbacks || $[27] !== node) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RenderedEventNode, {
 			node,
-			eventCallbacks
-		}) : null;
-		$[22] = eventCallbacks;
-		$[23] = node;
-		$[24] = t2;
-	} else t2 = $[24];
-	return t2;
+			eventCallbacks: callbacks
+		});
+		$[26] = callbacks;
+		$[27] = node;
+		$[28] = t3;
+	} else t3 = $[28];
+	return t3;
 };
 var ChunkedTranscriptPanel_module_default = {
 	layout: "_layout_6xi98_1",
@@ -128993,6 +130543,7 @@ var ChunkedTranscriptPanel_module_default = {
 * the body renders the raw event tree (main-view body is a flagged spec
 * follow-up).
 */ var ChunkedTranscriptPanel = ({ id, scrollRef, offsetTop, chunked }) => {
+	"use no memo";
 	const hiddenTypesStored = useStore((state) => state.sample.eventFilter.filteredTypes);
 	const hiddenTypes = (0, import_react.useMemo)(() => hiddenTypesStored ?? [...kDefaultExcludeEvents], [hiddenTypesStored]);
 	const collapsedOverrides = useStore((state) => state.sample.collapsedEvents?.[kTranscriptCollapseScope]);
@@ -129157,7 +130708,8 @@ var ChunkedTranscriptPanel_module_default = {
 							style: { paddingLeft: `${slot.row.depth <= 1 ? slot.row.depth * .7 : (.7 + slot.row.depth - 1) * 1}em` },
 							children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChunkedRowView, {
 								row: slot.row,
-								eventCallbacks
+								eventCallbacks,
+								collapsedOverrides
 							})
 						}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { className: ChunkedTranscriptPanel_module_default.placeholder })
 					}, item.key);
@@ -129197,7 +130749,7 @@ var eventTypes = {
 var useTranscriptFilter = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(26);
 	const defaultExcludeEvents = t0 === void 0 ? kDefaultExcludeEvents : t0;
-	const stored = useStore(_temp$35);
+	const stored = useStore(_temp$33);
 	let t1;
 	if ($[0] !== defaultExcludeEvents || $[1] !== stored) {
 		t1 = stored ?? [...defaultExcludeEvents];
@@ -129206,7 +130758,7 @@ var useTranscriptFilter = (t0) => {
 		$[2] = t1;
 	} else t1 = $[2];
 	const filtered = t1;
-	const setFilteredEventTypes = useStore(_temp2$29);
+	const setFilteredEventTypes = useStore(_temp2$25);
 	let t2;
 	if ($[3] !== filtered || $[4] !== setFilteredEventTypes) {
 		t2 = (type, isFiltered) => {
@@ -129315,10 +130867,10 @@ var useTranscriptFilter = (t0) => {
 	} else t8 = $[25];
 	return t8;
 };
-function _temp$35(state) {
+function _temp$33(state) {
 	return state.sample.eventFilter.filteredTypes;
 }
-function _temp2$29(state_0) {
+function _temp2$25(state_0) {
 	return state_0.sampleActions.setFilteredEventTypes;
 }
 function _temp3$20(col_0) {
@@ -129482,7 +131034,7 @@ var useInspectSearchPanelState = (t0) => {
 		$[5] = t2;
 	} else t2 = $[5];
 	const stored = useStore(t2);
-	const setSearchPanelState = useStore(_temp$34);
+	const setSearchPanelState = useStore(_temp$32);
 	let t3;
 	if ($[6] !== stored) {
 		t3 = normalizeSearchPanelState(stored);
@@ -129512,7 +131064,7 @@ var useInspectSearchPanelState = (t0) => {
 };
 var useInspectSearchModelHistory = () => {
 	const $ = (0, import_compiler_runtime.c)(3);
-	const history = useUserSettings(_temp2$28);
+	const history = useUserSettings(_temp2$24);
 	const record = useUserSettings(_temp3$19);
 	let t0;
 	if ($[0] !== history || $[1] !== record) {
@@ -129545,10 +131097,10 @@ var useInspectSearchNavigation = (t0) => {
 	} else t1 = $[4];
 	return t1;
 };
-function _temp$34(s_0) {
+function _temp$32(s_0) {
 	return s_0.searchActions.setSearchPanelState;
 }
-function _temp2$28(s) {
+function _temp2$24(s) {
 	return s.searchModelHistory;
 }
 function _temp3$19(s_0) {
@@ -129937,9 +131489,9 @@ var TranscriptFilterPopover = (t0) => {
 * Renders the Transcript Virtual List, with optional timeline swimlanes
 * when the sample provides timeline data.
 */ var TranscriptPanel = /*#__PURE__*/ (0, import_react.memo)((props) => {
-	const $ = (0, import_compiler_runtime.c)(113);
+	const $ = (0, import_compiler_runtime.c)(109);
 	const { id, scrollRef, onHeaderResetAnchor, onHeaderSetHidden, chromeNavOwnsRef, events, running, backfilling, scrollToTopOnFinish, initialEventId, initialMessageId, followRequested, offsetTop, timelines: serverTimelines, eventNodeContext, rightRail, defaultExcludeEvents: defaultExcludeEventsProp, selection } = props;
-	const storedEventTypes = useStore(_temp$33);
+	const storedEventTypes = useStore(_temp$31);
 	let t0;
 	if ($[0] !== defaultExcludeEventsProp || $[1] !== events) {
 		t0 = defaultExcludeEventsProp ?? dynamicDefaultExcludeEvents(events);
@@ -129950,10 +131502,10 @@ var TranscriptFilterPopover = (t0) => {
 	const defaultExcludeEvents = t0;
 	const filteredEventTypes = storedEventTypes ?? defaultExcludeEvents;
 	const { isDefaultFilter } = useTranscriptFilter(defaultExcludeEvents);
-	const timelineSelected = useStore(_temp2$27);
+	const timelineSelected = useStore(_temp2$23);
 	const setTimelineSelectedStore = useStore(_temp3$18);
-	const activeTimelineIndex = useStore(_temp4$18);
-	const setActiveTimelineIndex = useStore(_temp5$11);
+	const activeTimelineIndex = useStore(_temp4$16);
+	const setActiveTimelineIndex = useStore(_temp5$9);
 	const [, setSearchParams] = useSearchParams();
 	let t1;
 	if ($[3] !== scrollRef || $[4] !== setSearchParams || $[5] !== setTimelineSelectedStore) {
@@ -130137,157 +131689,142 @@ var TranscriptFilterPopover = (t0) => {
 	const outlineCollapsed = outlineCollapsedRaw ?? false;
 	const selectedOutlineId = useStore(_temp13$3);
 	const setSelectedOutlineId = useStore(_temp14$3);
-	let t19;
-	let t20;
-	if ($[48] !== initialEventId || $[49] !== setSelectedOutlineId) {
-		t19 = () => {
-			if (initialEventId) setSelectedOutlineId(initialEventId);
-		};
-		t20 = [initialEventId, setSelectedOutlineId];
-		$[48] = initialEventId;
-		$[49] = setSelectedOutlineId;
-		$[50] = t19;
-		$[51] = t20;
-	} else {
-		t19 = $[50];
-		t20 = $[51];
-	}
-	(0, import_react.useEffect)(t19, t20);
+	useMirrorToStore(initialEventId || void 0, setSelectedOutlineId);
 	const builder = useSampleUrlBuilder();
 	const { logPath: urlLogPath, id: urlSampleId, epoch: urlEpoch } = useLogOrSampleRouteParams();
 	const logFile = useCurrentLogFile();
 	const logDir = useLogDir();
-	let t21;
-	if ($[52] !== builder || $[53] !== logDir || $[54] !== logFile || $[55] !== urlEpoch || $[56] !== urlLogPath || $[57] !== urlSampleId) {
-		t21 = (eventId) => {
+	let t19;
+	if ($[48] !== builder || $[49] !== logDir || $[50] !== logFile || $[51] !== urlEpoch || $[52] !== urlLogPath || $[53] !== urlSampleId) {
+		t19 = (eventId) => {
 			let targetLogPath = urlLogPath;
 			if (!targetLogPath && logFile) targetLogPath = makeLogsPath(logFile, logDir);
 			if (!targetLogPath) return;
 			return sampleEventUrl(builder, eventId, targetLogPath, urlSampleId, urlEpoch);
 		};
-		$[52] = builder;
-		$[53] = logDir;
-		$[54] = logFile;
-		$[55] = urlEpoch;
-		$[56] = urlLogPath;
-		$[57] = urlSampleId;
-		$[58] = t21;
-	} else t21 = $[58];
-	const getEventUrl = t21;
-	let t22;
-	if ($[59] !== getEventUrl) {
-		t22 = (eventId_0) => toFullUrlMaybe(getEventUrl(eventId_0));
-		$[59] = getEventUrl;
-		$[60] = t22;
-	} else t22 = $[60];
-	const getFullEventUrl = t22;
+		$[48] = builder;
+		$[49] = logDir;
+		$[50] = logFile;
+		$[51] = urlEpoch;
+		$[52] = urlLogPath;
+		$[53] = urlSampleId;
+		$[54] = t19;
+	} else t19 = $[54];
+	const getEventUrl = t19;
+	let t20;
+	if ($[55] !== getEventUrl) {
+		t20 = (eventId_0) => toFullUrlMaybe(getEventUrl(eventId_0));
+		$[55] = getEventUrl;
+		$[56] = t20;
+	} else t20 = $[56];
+	const getFullEventUrl = t20;
 	const getEventFocusUrl = useSampleEventFocusUrlBuilder();
 	const onNavigatedToEvent = useReflectEventNavigationInUrl(setSearchParams);
-	const renderLink = _temp15$3;
+	const renderLink = _temp15$2;
 	const navigate = useNavigate();
 	const onOpenEventFocus = useOpenEventFocus();
-	let t23;
-	if ($[61] !== getEventUrl || $[62] !== navigate || $[63] !== setTimelineSelected) {
-		t23 = (eventId_1, selectedKey) => {
+	let t21;
+	if ($[57] !== getEventUrl || $[58] !== navigate || $[59] !== setTimelineSelected) {
+		t21 = (eventId_1, selectedKey) => {
 			const url_0 = getEventUrl(eventId_1);
 			if (!url_0) return;
 			if (selectedKey) setTimelineSelected(selectedKey);
 			navigate(url_0, { replace: true });
 		};
-		$[61] = getEventUrl;
-		$[62] = navigate;
-		$[63] = setTimelineSelected;
-		$[64] = t23;
-	} else t23 = $[64];
-	const onMarkerNavigate = t23;
+		$[57] = getEventUrl;
+		$[58] = navigate;
+		$[59] = setTimelineSelected;
+		$[60] = t21;
+	} else t21 = $[60];
+	const onMarkerNavigate = t21;
 	const eventsListRef = (0, import_react.useRef)(null);
-	let t24;
-	if ($[65] === Symbol.for("react.memo_cache_sentinel")) {
-		t24 = (eventId_2) => {
+	let t22;
+	if ($[61] === Symbol.for("react.memo_cache_sentinel")) {
+		t22 = (eventId_2) => {
 			eventsListRef.current?.scrollToEvent(eventId_2);
 		};
-		$[65] = t24;
-	} else t24 = $[65];
-	const onOutlineNavigate = t24;
-	let t25;
-	if ($[66] !== activeTimeline || $[67] !== onMarkerNavigate || $[68] !== serverTimelines || $[69] !== timelineSelection) {
-		t25 = {
+		$[61] = t22;
+	} else t22 = $[61];
+	const onOutlineNavigate = t22;
+	let t23;
+	if ($[62] !== activeTimeline || $[63] !== onMarkerNavigate || $[64] !== serverTimelines || $[65] !== timelineSelection) {
+		t23 = {
 			selection: timelineSelection,
 			active: activeTimeline,
 			serverTimelines,
 			showSwimlanes: "auto",
 			onMarkerNavigate
 		};
-		$[66] = activeTimeline;
-		$[67] = onMarkerNavigate;
-		$[68] = serverTimelines;
-		$[69] = timelineSelection;
-		$[70] = t25;
-	} else t25 = $[70];
-	let t26;
-	if ($[71] !== headroomHidden || $[72] !== onHeadroomResetAnchor || $[73] !== onHeadroomSetHidden) {
-		t26 = {
+		$[62] = activeTimeline;
+		$[63] = onMarkerNavigate;
+		$[64] = serverTimelines;
+		$[65] = timelineSelection;
+		$[66] = t23;
+	} else t23 = $[66];
+	let t24;
+	if ($[67] !== headroomHidden || $[68] !== onHeadroomResetAnchor || $[69] !== onHeadroomSetHidden) {
+		t24 = {
 			hidden: headroomHidden,
 			onSetHidden: onHeadroomSetHidden,
 			onResetAnchor: onHeadroomResetAnchor
 		};
-		$[71] = headroomHidden;
-		$[72] = onHeadroomResetAnchor;
-		$[73] = onHeadroomSetHidden;
-		$[74] = t26;
-	} else t26 = $[74];
-	let t27;
-	if ($[75] !== followRequested || $[76] !== initialEventId || $[77] !== initialMessageId) {
-		t27 = {
+		$[67] = headroomHidden;
+		$[68] = onHeadroomResetAnchor;
+		$[69] = onHeadroomSetHidden;
+		$[70] = t24;
+	} else t24 = $[70];
+	let t25;
+	if ($[71] !== followRequested || $[72] !== initialEventId || $[73] !== initialMessageId) {
+		t25 = {
 			eventId: initialEventId,
 			messageId: initialMessageId,
 			follow: followRequested
 		};
-		$[75] = followRequested;
-		$[76] = initialEventId;
-		$[77] = initialMessageId;
-		$[78] = t27;
-	} else t27 = $[78];
+		$[71] = followRequested;
+		$[72] = initialEventId;
+		$[73] = initialMessageId;
+		$[74] = t25;
+	} else t25 = $[74];
+	let t26;
+	if ($[75] === Symbol.for("react.memo_cache_sentinel")) {
+		t26 = isHostedEnvironment();
+		$[75] = t26;
+	} else t26 = $[75];
+	const t27 = outlineCollapsed ? "Show transcript outline" : "Hide transcript outline";
 	let t28;
-	if ($[79] === Symbol.for("react.memo_cache_sentinel")) {
-		t28 = isHostedEnvironment();
-		$[79] = t28;
-	} else t28 = $[79];
-	const t29 = outlineCollapsed ? "Show transcript outline" : "Hide transcript outline";
-	let t30;
-	if ($[80] !== outlineCollapsed || $[81] !== selectedOutlineId || $[82] !== setOutlineCollapsed || $[83] !== setSelectedOutlineId || $[84] !== t29) {
-		t30 = {
+	if ($[76] !== outlineCollapsed || $[77] !== selectedOutlineId || $[78] !== setOutlineCollapsed || $[79] !== setSelectedOutlineId || $[80] !== t27) {
+		t28 = {
 			collapsed: outlineCollapsed,
 			onCollapsedChange: setOutlineCollapsed,
-			toggleTitle: t29,
+			toggleTitle: t27,
 			renderLink,
 			onNavigateToEvent: onOutlineNavigate,
 			selectedId: selectedOutlineId,
 			setSelectedId: setSelectedOutlineId,
 			scrollRef: outlineScrollRef
 		};
-		$[80] = outlineCollapsed;
-		$[81] = selectedOutlineId;
-		$[82] = setOutlineCollapsed;
-		$[83] = setSelectedOutlineId;
-		$[84] = t29;
-		$[85] = t30;
-	} else t30 = $[85];
-	const t31 = backfilling && isDefaultFilter ? "Loading events" : running && isDefaultFilter ? "Sample is starting" : filteredEventTypes.length > 0 ? "The currently applied filter hides all events." : void 0;
-	const t32 = (running || backfilling) && isDefaultFilter;
-	let t33;
-	if ($[86] !== t31 || $[87] !== t32) {
-		t33 = {
-			text: t31,
-			busy: t32
+		$[76] = outlineCollapsed;
+		$[77] = selectedOutlineId;
+		$[78] = setOutlineCollapsed;
+		$[79] = setSelectedOutlineId;
+		$[80] = t27;
+		$[81] = t28;
+	} else t28 = $[81];
+	const t29 = backfilling && isDefaultFilter ? "Loading events" : running && isDefaultFilter ? "Sample is starting" : filteredEventTypes.length > 0 ? "The currently applied filter hides all events." : void 0;
+	const t30 = (running || backfilling) && isDefaultFilter;
+	let t31;
+	if ($[82] !== t29 || $[83] !== t30) {
+		t31 = {
+			text: t29,
+			busy: t30
 		};
-		$[86] = t31;
-		$[87] = t32;
-		$[88] = t33;
-	} else t33 = $[88];
-	let t34;
-	if ($[89] !== backfilling || $[90] !== bulkCollapse || $[91] !== collapseState || $[92] !== eventNodeContext || $[93] !== events || $[94] !== filteredEventTypes || $[95] !== getEventFocusUrl || $[96] !== getFullEventUrl || $[97] !== id || $[98] !== offsetTop || $[99] !== onNavigatedToEvent || $[100] !== onOpenEventFocus || $[101] !== rightRail || $[102] !== running || $[103] !== scrollRef || $[104] !== scrollToTopOnFinish || $[105] !== selection || $[106] !== showFind || $[107] !== t25 || $[108] !== t26 || $[109] !== t27 || $[110] !== t30 || $[111] !== t33) {
-		t34 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
+		$[82] = t29;
+		$[83] = t30;
+		$[84] = t31;
+	} else t31 = $[84];
+	let t32;
+	if ($[85] !== backfilling || $[86] !== bulkCollapse || $[87] !== collapseState || $[88] !== eventNodeContext || $[89] !== events || $[90] !== filteredEventTypes || $[91] !== getEventFocusUrl || $[92] !== getFullEventUrl || $[93] !== id || $[94] !== offsetTop || $[95] !== onNavigatedToEvent || $[96] !== onOpenEventFocus || $[97] !== rightRail || $[98] !== running || $[99] !== scrollRef || $[100] !== scrollToTopOnFinish || $[101] !== selection || $[102] !== showFind || $[103] !== t23 || $[104] !== t24 || $[105] !== t25 || $[106] !== t28 || $[107] !== t31) {
+		t32 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptLayout, {
 			events,
 			hiddenEventTypes: filteredEventTypes,
 			running,
@@ -130295,66 +131832,66 @@ var TranscriptFilterPopover = (t0) => {
 			scrollToTopOnFinish,
 			scrollRef,
 			offsetTop,
-			timeline: t25,
-			headroom: t26,
+			timeline: t23,
+			headroom: t24,
 			eventNodeContext,
 			listId: id,
-			deepLink: t27,
+			deepLink: t25,
 			getEventUrl: getFullEventUrl,
 			getEventFocusUrl,
 			onOpenEventFocus,
 			onNavigatedToEvent,
 			keyboardNavDisabled: showFind,
 			selection,
-			linkingEnabled: t28,
+			linkingEnabled: t26,
 			bulkCollapse,
 			collapseState,
 			eventsListRef,
 			rightRail,
-			outline: t30,
-			empty: t33
+			outline: t28,
+			empty: t31
 		});
-		$[89] = backfilling;
-		$[90] = bulkCollapse;
-		$[91] = collapseState;
-		$[92] = eventNodeContext;
-		$[93] = events;
-		$[94] = filteredEventTypes;
-		$[95] = getEventFocusUrl;
-		$[96] = getFullEventUrl;
-		$[97] = id;
-		$[98] = offsetTop;
-		$[99] = onNavigatedToEvent;
-		$[100] = onOpenEventFocus;
-		$[101] = rightRail;
-		$[102] = running;
-		$[103] = scrollRef;
-		$[104] = scrollToTopOnFinish;
-		$[105] = selection;
-		$[106] = showFind;
-		$[107] = t25;
-		$[108] = t26;
-		$[109] = t27;
-		$[110] = t30;
-		$[111] = t33;
-		$[112] = t34;
-	} else t34 = $[112];
-	return t34;
+		$[85] = backfilling;
+		$[86] = bulkCollapse;
+		$[87] = collapseState;
+		$[88] = eventNodeContext;
+		$[89] = events;
+		$[90] = filteredEventTypes;
+		$[91] = getEventFocusUrl;
+		$[92] = getFullEventUrl;
+		$[93] = id;
+		$[94] = offsetTop;
+		$[95] = onNavigatedToEvent;
+		$[96] = onOpenEventFocus;
+		$[97] = rightRail;
+		$[98] = running;
+		$[99] = scrollRef;
+		$[100] = scrollToTopOnFinish;
+		$[101] = selection;
+		$[102] = showFind;
+		$[103] = t23;
+		$[104] = t24;
+		$[105] = t25;
+		$[106] = t28;
+		$[107] = t31;
+		$[108] = t32;
+	} else t32 = $[108];
+	return t32;
 });
 TranscriptPanel.displayName = "TranscriptPanel";
-function _temp$33(state) {
+function _temp$31(state) {
 	return state.sample.eventFilter.filteredTypes;
 }
-function _temp2$27(state_0) {
+function _temp2$23(state_0) {
 	return state_0.sample.timelineSelected;
 }
 function _temp3$18(state_1) {
 	return state_1.sampleActions.setTimelineSelected;
 }
-function _temp4$18(state_2) {
+function _temp4$16(state_2) {
 	return state_2.sample.activeTimelineIndex;
 }
-function _temp5$11(state_3) {
+function _temp5$9(state_3) {
 	return state_3.sampleActions.setActiveTimelineIndex;
 }
 function _temp6$6(prev) {
@@ -130384,7 +131921,7 @@ function _temp13$3(state_11) {
 function _temp14$3(state_12) {
 	return state_12.sampleActions.setSelectedOutlineId;
 }
-function _temp15$3(url, children) {
+function _temp15$2(url, children) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Link, {
 		to: routeFromFullUrl(url),
 		replace: true,
@@ -130410,11 +131947,11 @@ function _temp15$3(url, children) {
 		$[2] = t2;
 	} else t2 = $[2];
 	const key = useVisitId(t2);
-	const stored = useStore(_temp$32);
-	const setActive = useStore(_temp2$26);
+	const stored = useStore(_temp$30);
+	const setActive = useStore(_temp2$22);
 	const setSelection = useStore(_temp3$17);
-	const clear = useStore(_temp4$17);
-	const reset = useStore(_temp5$10);
+	const clear = useStore(_temp4$15);
+	const reset = useStore(_temp5$8);
 	const current = item !== void 0 && stored.key === key ? stored : void 0;
 	const active = current?.active ?? false;
 	let t3;
@@ -130513,28 +132050,67 @@ function _temp15$3(url, children) {
 	} else t6 = $[26];
 	return t6;
 };
-function _temp$32(state) {
+function _temp$30(state) {
 	return state.sample.evidenceSelection;
 }
-function _temp2$26(state_0) {
+function _temp2$22(state_0) {
 	return state_0.sampleActions.setEvidenceSelectionActive;
 }
 function _temp3$17(state_1) {
 	return state_1.sampleActions.setEvidenceSelection;
 }
-function _temp4$17(state_2) {
+function _temp4$15(state_2) {
 	return state_2.sampleActions.clearEvidenceSelection;
 }
-function _temp5$10(state_3) {
+function _temp5$8(state_3) {
 	return state_3.sampleActions.resetEvidenceSelection;
 }
+// src/app/samples/useSampleTabs.ts
+var useSampleTabs = (sampleData) => {
+	const $ = (0, import_compiler_runtime.c)(7);
+	const { sampleTabId } = useLogOrSampleRouteParams();
+	const { sample } = sampleData;
+	const events = sample?.events || sampleData.running;
+	const hasNoTranscript = sample !== void 0 && sample.events.length < 1 && sampleData.chunked === void 0;
+	let t0;
+	if ($[0] !== events || $[1] !== hasNoTranscript || $[2] !== sample || $[3] !== sampleTabId) {
+		const hasCommunicationTab = hasCommunicationEvents(events);
+		let t1;
+		if ($[5] !== sample) {
+			t1 = !!sample?.sentinel_stats && Object.keys(sample.sentinel_stats).length > 0;
+			$[5] = sample;
+			$[6] = t1;
+		} else t1 = $[6];
+		const tabs = {
+			hasCommunicationTab,
+			hasSentinelsTab: t1,
+			hasActivityTab: hasEventTimestamps(events)
+		};
+		t0 = {
+			selectedTab: selectSampleTab(sampleTabId, hasNoTranscript, tabs),
+			...tabs
+		};
+		$[0] = events;
+		$[1] = hasNoTranscript;
+		$[2] = sample;
+		$[3] = sampleTabId;
+		$[4] = t0;
+	} else t0 = $[4];
+	return t0;
+};
+var selectSampleTab = (urlTab, hasNoTranscript, tabs) => {
+	const tab = sampleTabAlias(urlTab || (hasNoTranscript ? "messages" : "transcript"));
+	if (tab === "communication" && !tabs.hasCommunicationTab || tab === "activity" && !tabs.hasActivityTab) return kSampleTranscriptTabId;
+	if (tab === "sentinels" && !tabs.hasSentinelsTab) return kSampleInfoTabId;
+	return tab;
+};
 // src/app/samples/SampleDisplay.tsx
 var kNoMessageRows = [];
 /**
 * Component to display a sample with relevant context and visibility control.
 */ var SampleDisplay = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(438);
-	const { id, scrollRef, showActivity, focusOnLoad } = t0;
+	const $ = (0, import_compiler_runtime.c)(431);
+	const { id, scrollRef, showActivity } = t0;
 	const prefix = useRoutePrefix();
 	const sampleData = useSelectedEvalSampleData();
 	const sample = sampleData.sample;
@@ -130554,23 +132130,30 @@ var kNoMessageRows = [];
 		$[2] = t1;
 	} else t1 = $[2];
 	useDocumentTitleText(t1);
-	const selectedTab = useStore(_temp$31);
-	const setSelectedTab = useStore(_temp2$25);
+	const { selectedTab: effectiveSelectedTab, hasCommunicationTab, hasSentinelsTab, hasActivityTab } = useSampleTabs(sampleData);
 	const isChunked = sampleData.chunked !== void 0;
+	const visitHandle = useCurrentSampleHandle();
+	const visitId = useVisitId(`${visitHandle?.logFile}-${visitHandle?.id}-${visitHandle?.epoch}`);
+	const transcriptListId = `sample-display-transcript-display-${id}-${visitId}`;
+	const chatListId = `sample-display-chat-${id}-${visitId}`;
+	const removeBagsByPrefix = useStore(_temp$29);
 	let t2;
 	let t3;
-	if ($[3] !== isChunked || $[4] !== sample || $[5] !== setSelectedTab) {
+	if ($[3] !== chatListId || $[4] !== removeBagsByPrefix || $[5] !== transcriptListId) {
 		t2 = () => {
-			if (sample !== void 0 && sample.events.length < 1 && !isChunked) setSelectedTab(kSampleMessagesTabId);
+			const snapshotBagPrefixes = [`chat-${chatListId}`, transcriptListId];
+			return () => {
+				for (const prefix_0 of snapshotBagPrefixes) removeBagsByPrefix(prefix_0);
+			};
 		};
 		t3 = [
-			sample,
-			isChunked,
-			setSelectedTab
+			chatListId,
+			transcriptListId,
+			removeBagsByPrefix
 		];
-		$[3] = isChunked;
-		$[4] = sample;
-		$[5] = setSelectedTab;
+		$[3] = chatListId;
+		$[4] = removeBagsByPrefix;
+		$[5] = transcriptListId;
 		$[6] = t2;
 		$[7] = t3;
 	} else {
@@ -130578,357 +132161,264 @@ var kNoMessageRows = [];
 		t3 = $[7];
 	}
 	(0, import_react.useEffect)(t2, t3);
-	const visitHandle = useCurrentSampleHandle();
-	const visitId = useVisitId(`${visitHandle?.logFile}-${visitHandle?.id}-${visitHandle?.epoch}`);
-	const transcriptListId = `sample-display-transcript-display-${id}-${visitId}`;
-	const chatListId = `sample-display-chat-${id}-${visitId}`;
-	const removeBagsByPrefix = useStore(_temp3$16);
-	let t4;
-	let t5;
-	if ($[8] !== chatListId || $[9] !== removeBagsByPrefix || $[10] !== transcriptListId) {
-		t4 = () => {
-			const snapshotBagPrefixes = [`chat-${chatListId}`, transcriptListId];
-			return () => {
-				for (const prefix_0 of snapshotBagPrefixes) removeBagsByPrefix(prefix_0);
-			};
-		};
-		t5 = [
-			chatListId,
-			transcriptListId,
-			removeBagsByPrefix
-		];
-		$[8] = chatListId;
-		$[9] = removeBagsByPrefix;
-		$[10] = transcriptListId;
-		$[11] = t4;
-		$[12] = t5;
-	} else {
-		t4 = $[11];
-		t5 = $[12];
-	}
-	(0, import_react.useEffect)(t4, t5);
 	const navigate = useNavigate();
 	const tabsRef = (0, import_react.useRef)(null);
 	const tabsHeight = useElementHeight(tabsRef);
 	const selectedSampleSummary = useSelectedSampleSummary();
 	const sampleEvents = sample?.events || runningSampleData;
-	let t6;
-	if ($[13] !== runningSampleData || $[14] !== sampleData.status || $[15] !== selectedSampleSummary) {
-		t6 = isRunning(selectedSampleSummary, runningSampleData, sampleData.status);
-		$[13] = runningSampleData;
-		$[14] = sampleData.status;
-		$[15] = selectedSampleSummary;
-		$[16] = t6;
-	} else t6 = $[16];
-	const running = t6;
+	let t4;
+	if ($[8] !== runningSampleData || $[9] !== sampleData.status || $[10] !== selectedSampleSummary) {
+		t4 = isRunning(selectedSampleSummary, runningSampleData, sampleData.status);
+		$[8] = runningSampleData;
+		$[9] = sampleData.status;
+		$[10] = selectedSampleSummary;
+		$[11] = t4;
+	} else t4 = $[11];
+	const running = t4;
 	const { logPath: urlLogPath, id: urlSampleId, epoch: urlEpoch, sampleTabId } = useLogOrSampleRouteParams();
-	const clearSampleTab = useStore(_temp4$16);
-	const hideFind = useStore(_temp5$9);
-	let t7;
-	if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
-		t7 = { defaultValue: false };
-		$[17] = t7;
-	} else t7 = $[17];
-	const [communicationMultiline, setCommunicationMultiline] = useProperty("sample-communication", "multiline", t7);
-	let t8;
-	if ($[18] !== clearSampleTab) {
-		t8 = () => {
-			clearSampleTab();
-		};
-		$[18] = clearSampleTab;
-		$[19] = t8;
-	} else t8 = $[19];
-	useUnmount(t8);
-	const routedTab = sampleTabId || selectedTab;
-	let t9;
-	if ($[20] !== sampleEvents) {
-		t9 = hasCommunicationEvents(sampleEvents);
-		$[20] = sampleEvents;
-		$[21] = t9;
-	} else t9 = $[21];
-	const hasCommunicationTab = t9;
-	let t10;
-	if ($[22] !== routedTab) {
-		t10 = routedTab ? sampleTabAlias(routedTab) : routedTab;
-		$[22] = routedTab;
-		$[23] = t10;
-	} else t10 = $[23];
-	const aliasedTab = t10;
-	const effectiveSelectedTab = aliasedTab === "communication" && !hasCommunicationTab ? kSampleTranscriptTabId : aliasedTab;
+	const hideFind = useStore(_temp2$21);
+	let t5;
+	if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
+		t5 = { defaultValue: false };
+		$[12] = t5;
+	} else t5 = $[12];
+	const [communicationMultiline, setCommunicationMultiline] = useProperty("sample-communication", "multiline", t5);
 	const sampleHandle = useCurrentSampleHandle();
-	let t11;
-	if ($[24] !== sampleEvents) {
-		t11 = dynamicDefaultExcludeEvents(sampleEvents);
-		$[24] = sampleEvents;
-		$[25] = t11;
-	} else t11 = $[25];
-	const defaultExcludeEvents = t11;
+	let t6;
+	if ($[13] !== sampleEvents) {
+		t6 = dynamicDefaultExcludeEvents(sampleEvents);
+		$[13] = sampleEvents;
+		$[14] = t6;
+	} else t6 = $[14];
+	const defaultExcludeEvents = t6;
 	const messagesTabOpen = effectiveSelectedTab === kSampleMessagesTabId;
 	const sampleDetailNavigation = useSampleDetailNavigation();
 	const sampleMessages = useSampleMessages(sampleHandle, sampleData, messagesTabOpen, running, messagesTabOpen ? sampleDetailNavigation.message : null);
 	const exportMessages = useMessagesExport(sampleData);
-	let t12;
-	let t13;
-	if ($[26] !== focusOnLoad || $[27] !== scrollRef) {
-		t12 = () => {
-			if (!focusOnLoad) return;
-			const id_0 = setTimeout(() => scrollRef.current?.focus(), 10);
-			return () => clearTimeout(id_0);
-		};
-		t13 = [focusOnLoad, scrollRef];
-		$[26] = focusOnLoad;
-		$[27] = scrollRef;
-		$[28] = t12;
-		$[29] = t13;
-	} else {
-		t12 = $[28];
-		t13 = $[29];
-	}
-	(0, import_react.useEffect)(t12, t13);
 	const sampleUrlBuilder = useSampleUrlBuilder();
-	let t14;
-	if ($[30] !== sampleUrlBuilder || $[31] !== urlEpoch || $[32] !== urlLogPath || $[33] !== urlSampleId) {
-		t14 = (tabId) => urlLogPath ? toFullUrl(sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, tabId)) : void 0;
-		$[30] = sampleUrlBuilder;
-		$[31] = urlEpoch;
-		$[32] = urlLogPath;
-		$[33] = urlSampleId;
-		$[34] = t14;
-	} else t14 = $[34];
-	const sampleTabHref = t14;
-	let t15;
-	if ($[35] !== navigate || $[36] !== sampleTabId || $[37] !== sampleUrlBuilder || $[38] !== setSelectedTab || $[39] !== urlEpoch || $[40] !== urlLogPath || $[41] !== urlSampleId) {
-		t15 = (e) => {
-			const id_1 = e.currentTarget.id;
-			setSelectedTab(id_1);
-			if (id_1 !== sampleTabId && urlLogPath) {
-				const url = sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, id_1);
+	let t7;
+	if ($[15] !== sampleUrlBuilder || $[16] !== urlEpoch || $[17] !== urlLogPath || $[18] !== urlSampleId) {
+		t7 = (tabId) => urlLogPath ? toFullUrl(sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, tabId)) : void 0;
+		$[15] = sampleUrlBuilder;
+		$[16] = urlEpoch;
+		$[17] = urlLogPath;
+		$[18] = urlSampleId;
+		$[19] = t7;
+	} else t7 = $[19];
+	const sampleTabHref = t7;
+	let t8;
+	if ($[20] !== navigate || $[21] !== sampleTabId || $[22] !== sampleUrlBuilder || $[23] !== urlEpoch || $[24] !== urlLogPath || $[25] !== urlSampleId) {
+		t8 = (e) => {
+			const id_0 = e.currentTarget.id;
+			if (id_0 !== sampleTabId && urlLogPath) {
+				const url = sampleUrlBuilder(urlLogPath, urlSampleId, urlEpoch, id_0);
 				navigate(url);
 			}
 		};
-		$[35] = navigate;
-		$[36] = sampleTabId;
-		$[37] = sampleUrlBuilder;
-		$[38] = setSelectedTab;
-		$[39] = urlEpoch;
-		$[40] = urlLogPath;
-		$[41] = urlSampleId;
-		$[42] = t15;
-	} else t15 = $[42];
-	const onSelectedTab = t15;
-	const setNativeFind = useStore(_temp6$5);
+		$[20] = navigate;
+		$[21] = sampleTabId;
+		$[22] = sampleUrlBuilder;
+		$[23] = urlEpoch;
+		$[24] = urlLogPath;
+		$[25] = urlSampleId;
+		$[26] = t8;
+	} else t8 = $[26];
+	const onSelectedTab = t8;
 	const getMessageUrl = useFullSampleMessageUrlBuilder();
-	let t16;
-	if ($[43] === Symbol.for("react.memo_cache_sentinel")) {
-		t16 = {
+	let t9;
+	if ($[27] === Symbol.for("react.memo_cache_sentinel")) {
+		t9 = {
 			indented: true,
 			formatDateTime
 		};
-		$[43] = t16;
-	} else t16 = $[43];
-	const chatDisplay = t16;
-	let t17;
-	if ($[44] === Symbol.for("react.memo_cache_sentinel")) {
-		t17 = isHostedEnvironment();
-		$[44] = t17;
-	} else t17 = $[44];
-	let t18;
-	if ($[45] !== getMessageUrl) {
-		t18 = {
-			enabled: t17,
+		$[27] = t9;
+	} else t9 = $[27];
+	const chatDisplay = t9;
+	let t10;
+	if ($[28] === Symbol.for("react.memo_cache_sentinel")) {
+		t10 = isHostedEnvironment();
+		$[28] = t10;
+	} else t10 = $[28];
+	let t11;
+	if ($[29] !== getMessageUrl) {
+		t11 = {
+			enabled: t10,
 			getMessageUrl
 		};
-		$[45] = getMessageUrl;
-		$[46] = t18;
-	} else t18 = $[46];
-	const chatLinking = t18;
-	let t19;
-	if ($[47] === Symbol.for("react.memo_cache_sentinel")) {
-		t19 = { callStyle: kDefaultMessageRowOptions.toolCallStyle };
-		$[47] = t19;
-	} else t19 = $[47];
-	const chatTools = t19;
+		$[29] = getMessageUrl;
+		$[30] = t11;
+	} else t11 = $[30];
+	const chatLinking = t11;
+	let t12;
+	if ($[31] === Symbol.for("react.memo_cache_sentinel")) {
+		t12 = { callStyle: kDefaultMessageRowOptions.toolCallStyle };
+		$[31] = t12;
+	} else t12 = $[31];
+	const chatTools = t12;
 	const sampleStore = sample?.store;
-	let t20;
-	if ($[48] !== sampleStore) {
+	let t13;
+	if ($[32] !== sampleStore) {
 		const casts = sampleStore ? storeCasts(sampleStore) : [];
-		t20 = casts.length > 0 ? parseTerminalCasts(casts) : void 0;
-		$[48] = sampleStore;
-		$[49] = t20;
-	} else t20 = $[49];
-	const terminalCasts = t20;
-	let t21;
-	if ($[50] !== sampleEvents || $[51] !== terminalCasts) {
-		t21 = terminalCasts ? buildTerminalSample(terminalCasts, sampleEvents) : void 0;
-		$[50] = sampleEvents;
-		$[51] = terminalCasts;
-		$[52] = t21;
-	} else t21 = $[52];
-	const terminalSample = t21;
+		t13 = casts.length > 0 ? parseTerminalCasts(casts) : void 0;
+		$[32] = sampleStore;
+		$[33] = t13;
+	} else t13 = $[33];
+	const terminalCasts = t13;
+	let t14;
+	if ($[34] !== sampleEvents || $[35] !== terminalCasts) {
+		t14 = terminalCasts ? buildTerminalSample(terminalCasts, sampleEvents) : void 0;
+		$[34] = sampleEvents;
+		$[35] = terminalCasts;
+		$[36] = t14;
+	} else t14 = $[36];
+	const terminalSample = t14;
 	const [pickedTerminalAgent, setPickedTerminalAgent] = (0, import_react.useState)();
 	const [terminalsFill, setTerminalsFill] = (0, import_react.useState)(false);
 	const terminalsKey = sample ? sample.uuid || `${sample.id}:${sample.epoch}` : void 0;
 	const [terminalsResume, setTerminalsResume] = (0, import_react.useState)();
-	let t22;
-	if ($[53] !== pickedTerminalAgent || $[54] !== terminalSample) {
-		t22 = terminalSample ? terminalSample.agents.find((agent) => agent.id === pickedTerminalAgent) ?? terminalSample.agents[0] : void 0;
-		$[53] = pickedTerminalAgent;
-		$[54] = terminalSample;
-		$[55] = t22;
-	} else t22 = $[55];
-	const terminalAgent = t22;
-	const t23 = `sample-display-${id}`;
-	let t24;
-	if ($[56] !== evalSpec || $[57] !== sample || $[58] !== t23) {
-		t24 = usageViewsForSample(t23, sample, evalSpec);
-		$[56] = evalSpec;
-		$[57] = sample;
-		$[58] = t23;
-		$[59] = t24;
-	} else t24 = $[59];
-	const sampleUsages = t24;
+	let t15;
+	if ($[37] !== pickedTerminalAgent || $[38] !== terminalSample) {
+		t15 = terminalSample ? terminalSample.agents.find((agent) => agent.id === pickedTerminalAgent) ?? terminalSample.agents[0] : void 0;
+		$[37] = pickedTerminalAgent;
+		$[38] = terminalSample;
+		$[39] = t15;
+	} else t15 = $[39];
+	const terminalAgent = t15;
 	const sampleMetadatas = metadataRecordsForSample(sample);
 	const tabsetId = `task-sample-details-tab-${id}`;
-	const isShowing = useStore(_temp7$5);
-	const setShowing = useStore(_temp8$4);
-	const displayMode = useStore(_temp9$3);
-	const setDisplayMode = useStore(_temp10$2);
+	const isShowing = useStore(_temp3$16);
+	const setShowing = useStore(_temp4$14);
+	const displayMode = useStore(_temp5$7);
+	const setDisplayMode = useStore(_temp6$5);
 	const [filterButtonEl, setFilterButtonEl] = (0, import_react.useState)(null);
 	const optionsRef = (0, import_react.useRef)(null);
 	const printLogPath = urlLogPath;
-	let t25;
-	if ($[60] !== sampleHandle?.id || $[61] !== urlSampleId) {
-		t25 = urlSampleId ?? sampleHandle?.id.toString();
-		$[60] = sampleHandle?.id;
-		$[61] = urlSampleId;
-		$[62] = t25;
-	} else t25 = $[62];
-	const printSampleId = t25;
-	let t26;
-	if ($[63] !== sampleHandle?.epoch || $[64] !== urlEpoch) {
-		t26 = urlEpoch ?? sampleHandle?.epoch.toString();
-		$[63] = sampleHandle?.epoch;
-		$[64] = urlEpoch;
-		$[65] = t26;
-	} else t26 = $[65];
-	const printEpoch = t26;
-	const t27 = !isChunked && (effectiveSelectedTab === "transcript" ? sampleEvents.length > 0 : (sampleMessages.rows.data?.length ?? 0) > 0);
-	let t28;
-	if ($[66] !== runningSampleData || $[67] !== sample?.messages) {
-		t28 = () => sample?.messages ?? messagesFromEvents(runningSampleData);
-		$[66] = runningSampleData;
-		$[67] = sample?.messages;
-		$[68] = t28;
-	} else t28 = $[68];
-	let t29;
-	if ($[69] !== effectiveSelectedTab || $[70] !== running || $[71] !== sampleEvents || $[72] !== t27 || $[73] !== t28 || $[74] !== visitHandle) {
-		t29 = {
+	let t16;
+	if ($[40] !== sampleHandle?.id || $[41] !== urlSampleId) {
+		t16 = urlSampleId ?? sampleHandle?.id.toString();
+		$[40] = sampleHandle?.id;
+		$[41] = urlSampleId;
+		$[42] = t16;
+	} else t16 = $[42];
+	const printSampleId = t16;
+	let t17;
+	if ($[43] !== sampleHandle?.epoch || $[44] !== urlEpoch) {
+		t17 = urlEpoch ?? sampleHandle?.epoch.toString();
+		$[43] = sampleHandle?.epoch;
+		$[44] = urlEpoch;
+		$[45] = t17;
+	} else t17 = $[45];
+	const printEpoch = t17;
+	const t18 = !isChunked && (effectiveSelectedTab === "transcript" ? sampleEvents.length > 0 : (sampleMessages.rows.data?.length ?? 0) > 0);
+	let t19;
+	if ($[46] !== runningSampleData || $[47] !== sample?.messages) {
+		t19 = () => sample?.messages ?? messagesFromEvents(runningSampleData);
+		$[46] = runningSampleData;
+		$[47] = sample?.messages;
+		$[48] = t19;
+	} else t19 = $[48];
+	let t20;
+	if ($[49] !== effectiveSelectedTab || $[50] !== running || $[51] !== sampleEvents || $[52] !== t18 || $[53] !== t19 || $[54] !== visitHandle) {
+		t20 = {
 			handle: visitHandle,
 			tab: effectiveSelectedTab,
-			selectable: t27,
+			selectable: t18,
 			events: sampleEvents,
 			running,
-			messages: t28
+			messages: t19
 		};
-		$[69] = effectiveSelectedTab;
-		$[70] = running;
-		$[71] = sampleEvents;
-		$[72] = t27;
-		$[73] = t28;
-		$[74] = visitHandle;
-		$[75] = t29;
-	} else t29 = $[75];
-	const evidence = useEvidenceSelection(t29);
+		$[49] = effectiveSelectedTab;
+		$[50] = running;
+		$[51] = sampleEvents;
+		$[52] = t18;
+		$[53] = t19;
+		$[54] = visitHandle;
+		$[55] = t20;
+	} else t20 = $[55];
+	const evidence = useEvidenceSelection(t20);
 	const selected = evidence.selected;
-	let t30;
-	if ($[76] !== effectiveSelectedTab || $[77] !== prefix || $[78] !== printEpoch || $[79] !== printLogPath || $[80] !== printSampleId || $[81] !== selected) {
-		t30 = () => {
+	let t21;
+	if ($[56] !== effectiveSelectedTab || $[57] !== prefix || $[58] !== printEpoch || $[59] !== printLogPath || $[60] !== printSampleId || $[61] !== selected) {
+		t21 = () => {
 			if (printLogPath && printSampleId && printEpoch) openRouteInNewTab(printSampleUrl(printLogPath, printSampleId, printEpoch, effectiveSelectedTab, prefix, selected ? {
 				item: selected.item,
 				ids: selected.printIds()
 			} : void 0));
 		};
-		$[76] = effectiveSelectedTab;
-		$[77] = prefix;
-		$[78] = printEpoch;
-		$[79] = printLogPath;
-		$[80] = printSampleId;
-		$[81] = selected;
-		$[82] = t30;
-	} else t30 = $[82];
-	const handlePrintClick = t30;
-	let t31;
-	if ($[83] !== effectiveSelectedTab || $[84] !== printEpoch || $[85] !== printLogPath || $[86] !== printSampleId) {
-		t31 = !isVscode() && effectiveSelectedTab !== "communication" && !!printLogPath && !!printSampleId && !!printEpoch;
-		$[83] = effectiveSelectedTab;
-		$[84] = printEpoch;
-		$[85] = printLogPath;
-		$[86] = printSampleId;
-		$[87] = t31;
-	} else t31 = $[87];
-	const printable = t31;
-	let t32;
-	if ($[88] !== handlePrintClick) {
-		t32 = (e_0) => {
+		$[56] = effectiveSelectedTab;
+		$[57] = prefix;
+		$[58] = printEpoch;
+		$[59] = printLogPath;
+		$[60] = printSampleId;
+		$[61] = selected;
+		$[62] = t21;
+	} else t21 = $[62];
+	const handlePrintClick = t21;
+	let t22;
+	if ($[63] !== effectiveSelectedTab || $[64] !== printEpoch || $[65] !== printLogPath || $[66] !== printSampleId) {
+		t22 = !isVscode() && effectiveSelectedTab !== "communication" && !!printLogPath && !!printSampleId && !!printEpoch;
+		$[63] = effectiveSelectedTab;
+		$[64] = printEpoch;
+		$[65] = printLogPath;
+		$[66] = printSampleId;
+		$[67] = t22;
+	} else t22 = $[67];
+	const printable = t22;
+	let t23;
+	if ($[68] !== handlePrintClick) {
+		t23 = (e_0) => {
 			if ((e_0.metaKey || e_0.ctrlKey) && e_0.key === "p") {
 				e_0.preventDefault();
 				e_0.stopPropagation();
 				handlePrintClick();
 			}
 		};
-		$[88] = handlePrintClick;
-		$[89] = t32;
-	} else t32 = $[89];
-	let t33;
-	if ($[90] === Symbol.for("react.memo_cache_sentinel")) {
-		t33 = { capture: true };
-		$[90] = t33;
-	} else t33 = $[90];
-	useEventListener(printable ? document : null, "keydown", t32, t33);
-	let t34;
-	if ($[91] !== isShowing || $[92] !== setShowing) {
-		t34 = () => {
+		$[68] = handlePrintClick;
+		$[69] = t23;
+	} else t23 = $[69];
+	let t24;
+	if ($[70] === Symbol.for("react.memo_cache_sentinel")) {
+		t24 = { capture: true };
+		$[70] = t24;
+	} else t24 = $[70];
+	useEventListener(printable ? document : null, "keydown", t23, t24);
+	let t25;
+	if ($[71] !== isShowing || $[72] !== setShowing) {
+		t25 = () => {
 			setShowing(!isShowing);
 		};
-		$[91] = isShowing;
-		$[92] = setShowing;
-		$[93] = t34;
-	} else t34 = $[93];
-	const toggleFilter = t34;
-	let t35;
-	if ($[94] !== displayMode || $[95] !== setDisplayMode) {
-		t35 = () => {
+		$[71] = isShowing;
+		$[72] = setShowing;
+		$[73] = t25;
+	} else t25 = $[73];
+	const toggleFilter = t25;
+	let t26;
+	if ($[74] !== displayMode || $[75] !== setDisplayMode) {
+		t26 = () => {
 			setDisplayMode(displayMode === "rendered" ? "raw" : "rendered");
 		};
-		$[94] = displayMode;
-		$[95] = setDisplayMode;
-		$[96] = t35;
-	} else t35 = $[96];
-	const toggleDisplayMode = t35;
-	const collapsedMode = useStore(_temp11$2);
-	const setCollapsedMode = useStore(_temp12$2);
-	let t36;
-	if ($[97] !== collapsedMode || $[98] !== setCollapsedMode) {
-		t36 = () => {
+		$[74] = displayMode;
+		$[75] = setDisplayMode;
+		$[76] = t26;
+	} else t26 = $[76];
+	const toggleDisplayMode = t26;
+	const collapsedMode = useStore(_temp7$5);
+	const setCollapsedMode = useStore(_temp8$4);
+	let t27;
+	if ($[77] !== collapsedMode || $[78] !== setCollapsedMode) {
+		t27 = () => {
 			setCollapsedMode(isCollapsed(collapsedMode) ? "expanded" : "collapsed");
 		};
-		$[97] = collapsedMode;
-		$[98] = setCollapsedMode;
-		$[99] = t36;
-	} else t36 = $[99];
-	const toggleCollapsedMode = t36;
+		$[77] = collapsedMode;
+		$[78] = setCollapsedMode;
+		$[79] = t27;
+	} else t27 = $[79];
+	const toggleCollapsedMode = t27;
 	const { isDebugFilter, isDefaultFilter, isNoneFilter } = useTranscriptFilter(defaultExcludeEvents);
-	let t37;
-	if ($[100] !== sampleEvents) {
-		t37 = hasEventTimestamps(sampleEvents);
-		$[100] = sampleEvents;
-		$[101] = t37;
-	} else t37 = $[101];
-	const hasActivityTab = t37;
 	const activityPersistScope = `${sampleHandle?.logFile ?? ""}:${String(sampleHandle?.id ?? id)}:${sampleHandle?.epoch ?? 1}`;
-	let t38;
-	if ($[102] !== navigate || $[103] !== sampleHandle?.epoch || $[104] !== sampleHandle?.id || $[105] !== sampleUrlBuilder || $[106] !== setSelectedTab || $[107] !== urlEpoch || $[108] !== urlLogPath || $[109] !== urlSampleId) {
-		t38 = (uuid, event) => {
+	let t28;
+	if ($[80] !== navigate || $[81] !== sampleHandle?.epoch || $[82] !== sampleHandle?.id || $[83] !== sampleUrlBuilder || $[84] !== urlEpoch || $[85] !== urlLogPath || $[86] !== urlSampleId) {
+		t28 = (uuid, event) => {
 			const sampleId = urlSampleId ?? sampleHandle?.id;
 			const sampleEpoch = urlEpoch ?? sampleHandle?.epoch;
 			if (!urlLogPath || sampleId === void 0 || sampleEpoch === void 0) return;
@@ -130937,180 +132427,206 @@ var kNoMessageRows = [];
 				openRouteInNewTab(url_0);
 				return;
 			}
-			setSelectedTab(kSampleTranscriptTabId);
 			navigate(url_0);
 		};
-		$[102] = navigate;
-		$[103] = sampleHandle?.epoch;
-		$[104] = sampleHandle?.id;
-		$[105] = sampleUrlBuilder;
-		$[106] = setSelectedTab;
-		$[107] = urlEpoch;
-		$[108] = urlLogPath;
-		$[109] = urlSampleId;
-		$[110] = t38;
-	} else t38 = $[110];
-	const openEventInTranscript = t38;
-	let t39;
-	if ($[111] === Symbol.for("react.memo_cache_sentinel")) {
-		t39 = getApi();
-		$[111] = t39;
-	} else t39 = $[111];
-	const api = t39;
-	const downloadFiles = useStore(_temp13$2);
+		$[80] = navigate;
+		$[81] = sampleHandle?.epoch;
+		$[82] = sampleHandle?.id;
+		$[83] = sampleUrlBuilder;
+		$[84] = urlEpoch;
+		$[85] = urlLogPath;
+		$[86] = urlSampleId;
+		$[87] = t28;
+	} else t28 = $[87];
+	const openEventInTranscript = t28;
+	const getEventFocusUrl = useSampleEventFocusUrlBuilder();
+	const openEventFocus = useOpenEventFocus();
+	let t29;
+	if ($[88] !== getEventFocusUrl || $[89] !== openEventFocus) {
+		t29 = (uuid_0, event_0) => {
+			const href = getEventFocusUrl(uuid_0);
+			if (!href) return;
+			if (event_0.metaKey || event_0.ctrlKey || event_0.shiftKey) {
+				openRouteInNewTab(href.slice(1));
+				return;
+			}
+			openEventFocus(href);
+		};
+		$[88] = getEventFocusUrl;
+		$[89] = openEventFocus;
+		$[90] = t29;
+	} else t29 = $[90];
+	const openStepInFocus = t29;
+	const t30 = `sample-display-${id}`;
+	let t31;
+	if ($[91] !== evalSpec || $[92] !== sample || $[93] !== t30) {
+		t31 = usageViewsForSample(t30, sample, evalSpec);
+		$[91] = evalSpec;
+		$[92] = sample;
+		$[93] = t30;
+		$[94] = t31;
+	} else t31 = $[94];
+	const sampleUsages = t31;
+	let t32;
+	if ($[95] === Symbol.for("react.memo_cache_sentinel")) {
+		t32 = getApi();
+		$[95] = t32;
+	} else t32 = $[95];
+	const api = t32;
+	const downloadFiles = useStore(_temp9$3);
 	const { copied, copy: copyText } = useCopyToClipboard();
 	const icon = copied ? "confirm" : "copy";
-	let t40;
-	if ($[112] === Symbol.for("react.memo_cache_sentinel")) {
-		t40 = (name, content) => {
-			api.download_file(name, content).catch(_temp14$2);
+	let t33;
+	if ($[96] === Symbol.for("react.memo_cache_sentinel")) {
+		t33 = (name, content) => {
+			api.download_file(name, content).catch(_temp10$2);
 		};
-		$[112] = t40;
-	} else t40 = $[112];
-	const downloadFile = t40;
-	let t41;
-	if ($[113] !== copyText || $[114] !== selected) {
-		t41 = (format) => {
+		$[96] = t33;
+	} else t33 = $[96];
+	const downloadFile = t33;
+	let t34;
+	if ($[97] !== copyText || $[98] !== selected) {
+		t34 = (format) => {
 			const content_0 = selected?.render(format);
 			if (content_0 !== void 0) copyText(content_0);
 		};
-		$[113] = copyText;
-		$[114] = selected;
-		$[115] = t41;
-	} else t41 = $[115];
-	const copySelected = t41;
-	let t42;
-	if ($[116] !== selected) {
-		t42 = (format_0, sampleId_0) => {
+		$[97] = copyText;
+		$[98] = selected;
+		$[99] = t34;
+	} else t34 = $[99];
+	const copySelected = t34;
+	let t35;
+	if ($[100] !== selected) {
+		t35 = (format_0, sampleId_0) => {
 			const content_1 = selected?.render(format_0);
 			if (selected && content_1 !== void 0) {
 				const ext = format_0 === "markdown" ? "md" : format_0 === "text" ? "txt" : "json";
 				downloadFile(`${sampleId_0}-${selected.item}s.${ext}`, content_1);
 			}
 		};
-		$[116] = selected;
-		$[117] = t42;
-	} else t42 = $[117];
-	const downloadSelected = t42;
-	const setPropertyValue = useStore(_temp15$2);
+		$[100] = selected;
+		$[101] = t35;
+	} else t35 = $[101];
+	const downloadSelected = t35;
+	const setPropertyValue = useStore(_temp11$2);
 	const dockKey = urlLogPath || "na";
-	let t43;
-	if ($[118] !== dockKey) {
-		t43 = (state_13) => {
-			const value = state_13.app.propertyBags["rail-dock"]?.[dockKey];
+	let t36;
+	if ($[102] !== dockKey) {
+		t36 = (state_9) => {
+			const value = state_9.app.propertyBags["rail-dock"]?.[dockKey];
 			return value === "none" || value === "search" || value === "scans" ? value : void 0;
 		};
-		$[118] = dockKey;
-		$[119] = t43;
-	} else t43 = $[119];
-	const storedDock = useStore(t43);
-	const t44 = sample?.scores ?? null;
-	const t45 = sample?.id ?? void 0;
-	const t46 = sample?.epoch ?? void 0;
-	const t47 = storedDock === void 0 || storedDock === "scans";
-	let t48;
-	if ($[120] !== t44 || $[121] !== t45 || $[122] !== t46 || $[123] !== t47) {
-		t48 = {
-			allScores: t44,
-			sampleId: t45,
-			sampleEpoch: t46,
-			open: t47
+		$[102] = dockKey;
+		$[103] = t36;
+	} else t36 = $[103];
+	const storedDock = useStore(t36);
+	const t37 = sample?.scores ?? null;
+	const t38 = sample?.id ?? void 0;
+	const t39 = sample?.epoch ?? void 0;
+	const t40 = storedDock === void 0 || storedDock === "scans";
+	let t41;
+	if ($[104] !== t37 || $[105] !== t38 || $[106] !== t39 || $[107] !== t40) {
+		t41 = {
+			allScores: t37,
+			sampleId: t38,
+			sampleEpoch: t39,
+			open: t40
 		};
-		$[120] = t44;
-		$[121] = t45;
-		$[122] = t46;
-		$[123] = t47;
-		$[124] = t48;
-	} else t48 = $[124];
-	const scans = useSampleScans(t48);
+		$[104] = t37;
+		$[105] = t38;
+		$[106] = t39;
+		$[107] = t40;
+		$[108] = t41;
+	} else t41 = $[108];
+	const scans = useSampleScans(t41);
 	const rightDock = storedDock ?? (scans.hasResults ? "scans" : "none");
-	let t49;
-	if ($[125] !== dockKey || $[126] !== setPropertyValue) {
-		t49 = (value_0) => setPropertyValue("rail-dock", dockKey, value_0);
-		$[125] = dockKey;
-		$[126] = setPropertyValue;
-		$[127] = t49;
-	} else t49 = $[127];
-	const setRightDock = t49;
+	let t42;
+	if ($[109] !== dockKey || $[110] !== setPropertyValue) {
+		t42 = (value_0) => setPropertyValue("rail-dock", dockKey, value_0);
+		$[109] = dockKey;
+		$[110] = setPropertyValue;
+		$[111] = t42;
+	} else t42 = $[111];
+	const setRightDock = t42;
 	const searchScope = effectiveSelectedTab === "transcript" ? "events" : effectiveSelectedTab === "messages" ? "messages" : void 0;
 	const searchContext = useInspectSearchContext(sample);
 	const canSearch = searchContext !== null && searchScope !== void 0;
-	let t50;
-	if ($[128] !== setRightDock) {
-		t50 = () => setRightDock("none");
-		$[128] = setRightDock;
-		$[129] = t50;
-	} else t50 = $[129];
-	const closeDock = t50;
-	let t51;
-	if ($[130] !== rightDock || $[131] !== setRightDock) {
-		t51 = (id_2) => setRightDock(rightDock === id_2 ? "none" : id_2);
-		$[130] = rightDock;
-		$[131] = setRightDock;
-		$[132] = t51;
-	} else t51 = $[132];
-	const onRailSelect = t51;
-	const railPanelWidth = useStore(_temp16$2);
-	let t52;
-	if ($[133] !== setPropertyValue) {
-		t52 = (value_2) => setPropertyValue("sidebar-widths", "rail-panel", value_2);
-		$[133] = setPropertyValue;
-		$[134] = t52;
-	} else t52 = $[134];
-	const setRailPanelWidth = t52;
-	const t53 = searchScope ?? "events";
-	let t54;
-	if ($[135] !== searchContext || $[136] !== t53) {
-		t54 = {
-			scope: t53,
+	let t43;
+	if ($[112] !== setRightDock) {
+		t43 = () => setRightDock("none");
+		$[112] = setRightDock;
+		$[113] = t43;
+	} else t43 = $[113];
+	const closeDock = t43;
+	let t44;
+	if ($[114] !== rightDock || $[115] !== setRightDock) {
+		t44 = (id_1) => setRightDock(rightDock === id_1 ? "none" : id_1);
+		$[114] = rightDock;
+		$[115] = setRightDock;
+		$[116] = t44;
+	} else t44 = $[116];
+	const onRailSelect = t44;
+	const railPanelWidth = useStore(_temp12$2);
+	let t45;
+	if ($[117] !== setPropertyValue) {
+		t45 = (value_2) => setPropertyValue("sidebar-widths", "rail-panel", value_2);
+		$[117] = setPropertyValue;
+		$[118] = t45;
+	} else t45 = $[118];
+	const setRailPanelWidth = t45;
+	const t46 = searchScope ?? "events";
+	let t47;
+	if ($[119] !== searchContext || $[120] !== t46) {
+		t47 = {
+			scope: t46,
 			context: searchContext
 		};
-		$[135] = searchContext;
-		$[136] = t53;
-		$[137] = t54;
-	} else t54 = $[137];
-	const searchReferenceLabels = useInspectSearchReferenceLabels(t54);
+		$[119] = searchContext;
+		$[120] = t46;
+		$[121] = t47;
+	} else t47 = $[121];
+	const searchReferenceLabels = useInspectSearchReferenceLabels(t47);
 	const transcriptSearchLabels = searchScope === "events" ? searchReferenceLabels : void 0;
 	const messagesSearchLabels = searchScope === "messages" ? searchReferenceLabels : void 0;
-	let t55;
-	if ($[138] !== scans.eventNodeContext || $[139] !== transcriptSearchLabels) {
-		t55 = mergeTranscriptLabelContext(scans.eventNodeContext, transcriptSearchLabels);
-		$[138] = scans.eventNodeContext;
-		$[139] = transcriptSearchLabels;
-		$[140] = t55;
-	} else t55 = $[140];
-	let t56;
-	if ($[141] !== scans.makeCiteUrl || $[142] !== t55) {
-		t56 = {
-			...t55,
+	let t48;
+	if ($[122] !== scans.eventNodeContext || $[123] !== transcriptSearchLabels) {
+		t48 = mergeTranscriptLabelContext(scans.eventNodeContext, transcriptSearchLabels);
+		$[122] = scans.eventNodeContext;
+		$[123] = transcriptSearchLabels;
+		$[124] = t48;
+	} else t48 = $[124];
+	let t49;
+	if ($[125] !== scans.makeCiteUrl || $[126] !== t48) {
+		t49 = {
+			...t48,
 			makeCiteUrl: scans.makeCiteUrl
 		};
-		$[141] = scans.makeCiteUrl;
-		$[142] = t55;
-		$[143] = t56;
-	} else t56 = $[143];
-	const transcriptEventNodeContext = t56;
+		$[125] = scans.makeCiteUrl;
+		$[126] = t48;
+		$[127] = t49;
+	} else t49 = $[127];
+	const transcriptEventNodeContext = t49;
 	let terminalAgentPicker;
 	let tools;
-	if ($[144] !== collapsedMode || $[145] !== communicationMultiline || $[146] !== copySelected || $[147] !== copyText || $[148] !== displayMode || $[149] !== downloadFiles || $[150] !== downloadSelected || $[151] !== effectiveSelectedTab || $[152] !== evidence.tool || $[153] !== exportMessages || $[154] !== handlePrintClick || $[155] !== icon || $[156] !== isDebugFilter || $[157] !== isDefaultFilter || $[158] !== isNoneFilter || $[159] !== printable || $[160] !== sample || $[161] !== sampleEvents || $[162] !== selected || $[163] !== setCommunicationMultiline || $[164] !== terminalAgent || $[165] !== terminalSample || $[166] !== toggleCollapsedMode || $[167] !== toggleDisplayMode || $[168] !== toggleFilter) {
+	if ($[128] !== collapsedMode || $[129] !== communicationMultiline || $[130] !== copySelected || $[131] !== copyText || $[132] !== displayMode || $[133] !== downloadFiles || $[134] !== downloadSelected || $[135] !== effectiveSelectedTab || $[136] !== evidence.tool || $[137] !== exportMessages || $[138] !== handlePrintClick || $[139] !== icon || $[140] !== isDebugFilter || $[141] !== isDefaultFilter || $[142] !== isNoneFilter || $[143] !== printable || $[144] !== sample || $[145] !== sampleEvents || $[146] !== selected || $[147] !== setCommunicationMultiline || $[148] !== terminalAgent || $[149] !== terminalSample || $[150] !== toggleCollapsedMode || $[151] !== toggleDisplayMode || $[152] !== toggleFilter) {
 		tools = [];
-		let t57;
-		if ($[171] !== terminalAgent || $[172] !== terminalSample) {
-			t57 = terminalSample && terminalAgent && terminalSample.agents.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AgentPicker, {
+		let t50;
+		if ($[155] !== terminalAgent || $[156] !== terminalSample) {
+			t50 = terminalSample && terminalAgent && terminalSample.agents.length > 1 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(AgentPicker, {
 				agents: terminalSample.agents,
 				selected: terminalAgent,
 				onSelect: setPickedTerminalAgent
 			}, "sample-terminals-agent") : null;
-			$[171] = terminalAgent;
-			$[172] = terminalSample;
-			$[173] = t57;
-		} else t57 = $[173];
-		terminalAgentPicker = t57;
+			$[155] = terminalAgent;
+			$[156] = terminalSample;
+			$[157] = t50;
+		} else t50 = $[157];
+		terminalAgentPicker = t50;
 		if (effectiveSelectedTab === "terminals" && terminalSample) {
 			if (terminalAgentPicker) tools.push(terminalAgentPicker);
-			let t58;
-			if ($[174] === Symbol.for("react.memo_cache_sentinel")) {
-				t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+			let t51;
+			if ($[158] === Symbol.for("react.memo_cache_sentinel")) {
+				t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 					className: SampleDisplay_module_default.fullscreenTool,
 					label: "Fullscreen",
 					icon: "fullscreen",
@@ -131118,99 +132634,99 @@ var kNoMessageRows = [];
 					subtle: true,
 					collapseLabel: true
 				}, "sample-terminals-fill");
-				$[174] = t58;
-			} else t58 = $[174];
-			tools.push(t58);
+				$[158] = t51;
+			} else t51 = $[158];
+			tools.push(t51);
 		}
 		if (effectiveSelectedTab === "communication") {
-			let t58;
-			if ($[175] !== communicationMultiline || $[176] !== setCommunicationMultiline) {
-				t58 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationViewOptions, {
+			let t51;
+			if ($[159] !== communicationMultiline || $[160] !== setCommunicationMultiline) {
+				t51 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationViewOptions, {
 					multiline: communicationMultiline,
 					setMultiline: setCommunicationMultiline
 				}, "sample-communication-view");
-				$[175] = communicationMultiline;
-				$[176] = setCommunicationMultiline;
-				$[177] = t58;
-			} else t58 = $[177];
-			tools.push(t58);
+				$[159] = communicationMultiline;
+				$[160] = setCommunicationMultiline;
+				$[161] = t51;
+			} else t51 = $[161];
+			tools.push(t51);
 		}
 		if (effectiveSelectedTab === "transcript") {
-			const t58 = `Events: ${isNoneFilter ? "None" : isDebugFilter ? "Debug" : isDefaultFilter ? "Default" : "Custom"}`;
-			let t59;
-			if ($[178] !== t58 || $[179] !== toggleFilter) {
-				t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
-					label: t58,
+			const t51 = `Events: ${isNoneFilter ? "None" : isDebugFilter ? "Debug" : isDefaultFilter ? "Default" : "Custom"}`;
+			let t52;
+			if ($[162] !== t51 || $[163] !== toggleFilter) {
+				t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+					label: t51,
 					icon: "filter",
 					onClick: toggleFilter,
 					ref: setFilterButtonEl,
 					subtle: true
 				}, "sample-filter-transcript");
-				$[178] = t58;
-				$[179] = toggleFilter;
-				$[180] = t59;
-			} else t59 = $[180];
-			const t60 = isCollapsed(collapsedMode) ? "Expand" : "Collapse";
-			const t61 = isCollapsed(collapsedMode) ? "expandAll" : "collapseAll";
-			let t62;
-			if ($[181] !== t60 || $[182] !== t61 || $[183] !== toggleCollapsedMode) {
-				t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
-					label: t60,
-					icon: t61,
+				$[162] = t51;
+				$[163] = toggleFilter;
+				$[164] = t52;
+			} else t52 = $[164];
+			const t53 = isCollapsed(collapsedMode) ? "Expand" : "Collapse";
+			const t54 = isCollapsed(collapsedMode) ? "expandAll" : "collapseAll";
+			let t55;
+			if ($[165] !== t53 || $[166] !== t54 || $[167] !== toggleCollapsedMode) {
+				t55 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+					label: t53,
+					icon: t54,
 					onClick: toggleCollapsedMode,
 					subtle: true,
 					collapseLabel: true
 				}, "sample-collapse-transcript");
-				$[181] = t60;
-				$[182] = t61;
-				$[183] = toggleCollapsedMode;
-				$[184] = t62;
-			} else t62 = $[184];
-			tools.push(t59, t62);
+				$[165] = t53;
+				$[166] = t54;
+				$[167] = toggleCollapsedMode;
+				$[168] = t55;
+			} else t55 = $[168];
+			tools.push(t52, t55);
 		}
-		const t58 = displayMode === "raw";
-		let t59;
-		if ($[185] !== t58 || $[186] !== toggleDisplayMode) {
-			t59 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+		const t51 = displayMode === "raw";
+		let t52;
+		if ($[169] !== t51 || $[170] !== toggleDisplayMode) {
+			t52 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
 				label: "Raw",
 				icon: "display",
 				onClick: toggleDisplayMode,
 				ref: optionsRef,
-				latched: t58,
+				latched: t51,
 				subtle: true,
 				collapseLabel: true
 			}, "options-button");
-			$[185] = t58;
-			$[186] = toggleDisplayMode;
-			$[187] = t59;
-		} else t59 = $[187];
-		tools.push(t59);
-		let t60;
-		if ($[188] === Symbol.for("react.memo_cache_sentinel")) {
-			t60 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+			$[169] = t51;
+			$[170] = toggleDisplayMode;
+			$[171] = t52;
+		} else t52 = $[171];
+		tools.push(t52);
+		let t53;
+		if ($[172] === Symbol.for("react.memo_cache_sentinel")) {
+			t53 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 				className: SampleDisplay_module_default.toolSeparator,
 				"aria-hidden": "true"
 			}, "actions-separator");
-			$[188] = t60;
-		} else t60 = $[188];
-		tools.push(t60);
+			$[172] = t53;
+		} else t53 = $[172];
+		tools.push(t53);
 		if (evidence.tool) {
-			let t61;
-			if ($[189] !== evidence.tool) {
-				t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SelectTool, {
+			let t54;
+			if ($[173] !== evidence.tool) {
+				t54 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SelectTool, {
 					...evidence.tool,
 					collapseLabel: true
 				}, "sample-select");
-				$[189] = evidence.tool;
-				$[190] = t61;
-			} else t61 = $[190];
-			tools.push(t61);
+				$[173] = evidence.tool;
+				$[174] = t54;
+			} else t54 = $[174];
+			tools.push(t54);
 		}
-		const t61 = selected?.menu.heading;
-		const t62 = selected?.menu.footer;
-		let t63;
-		if ($[191] !== copySelected || $[192] !== copyText || $[193] !== exportMessages || $[194] !== sample || $[195] !== sampleEvents || $[196] !== selected) {
-			t63 = selected ? {
+		const t54 = selected?.menu.heading;
+		const t55 = selected?.menu.footer;
+		let t56;
+		if ($[175] !== copySelected || $[176] !== copyText || $[177] !== exportMessages || $[178] !== sample || $[179] !== sampleEvents || $[180] !== selected) {
+			t56 = selected ? {
 				Markdown: () => copySelected("markdown"),
 				Text: () => copySelected("text")
 			} : {
@@ -131218,46 +132734,46 @@ var kNoMessageRows = [];
 					if (sample?.uuid) copyText(sample.uuid);
 				},
 				...exportMessages ? { Messages: () => {
-					exportMessages().then((parts) => copyText(parts.join(""))).catch(_temp17$2);
+					exportMessages().then((parts) => copyText(parts.join(""))).catch(_temp13$2);
 				} } : {},
 				Transcript: () => {
 					if (sampleEvents.length > 0) copyText(eventsToStr(sampleEvents));
 				}
 			};
-			$[191] = copySelected;
-			$[192] = copyText;
-			$[193] = exportMessages;
-			$[194] = sample;
-			$[195] = sampleEvents;
-			$[196] = selected;
-			$[197] = t63;
-		} else t63 = $[197];
-		let t64;
-		if ($[198] !== icon || $[199] !== t61 || $[200] !== t62 || $[201] !== t63) {
-			t64 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
+			$[175] = copySelected;
+			$[176] = copyText;
+			$[177] = exportMessages;
+			$[178] = sample;
+			$[179] = sampleEvents;
+			$[180] = selected;
+			$[181] = t56;
+		} else t56 = $[181];
+		let t57;
+		if ($[182] !== icon || $[183] !== t54 || $[184] !== t55 || $[185] !== t56) {
+			t57 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
 				label: "Copy",
 				icon,
 				subtle: true,
 				collapseLabel: true,
 				dropdownClassName: "text-size-smallest",
-				heading: t61,
-				footer: t62,
-				items: t63
+				heading: t54,
+				footer: t55,
+				items: t56
 			}, "sample-copy");
-			$[198] = icon;
-			$[199] = t61;
-			$[200] = t62;
-			$[201] = t63;
-			$[202] = t64;
-		} else t64 = $[202];
-		tools.push(t64);
+			$[182] = icon;
+			$[183] = t54;
+			$[184] = t55;
+			$[185] = t56;
+			$[186] = t57;
+		} else t57 = $[186];
+		tools.push(t57);
 		if (downloadFiles && sample) {
 			const sampleId_1 = sample.id;
-			const t65 = selected?.menu.heading;
-			const t66 = selected?.menu.footer;
-			let t67;
-			if ($[203] !== downloadSelected || $[204] !== exportMessages || $[205] !== sample || $[206] !== sampleEvents || $[207] !== sampleId_1 || $[208] !== selected) {
-				t67 = selected ? {
+			const t58 = selected?.menu.heading;
+			const t59 = selected?.menu.footer;
+			let t60;
+			if ($[187] !== downloadSelected || $[188] !== exportMessages || $[189] !== sample || $[190] !== sampleEvents || $[191] !== sampleId_1 || $[192] !== selected) {
+				t60 = selected ? {
 					Markdown: () => downloadSelected("markdown", sampleId_1),
 					Text: () => downloadSelected("text", sampleId_1),
 					JSON: () => downloadSelected("json", sampleId_1)
@@ -131266,191 +132782,191 @@ var kNoMessageRows = [];
 						downloadFile(`${sampleId_1}.json`, JSON.stringify(sample, null, 2));
 					},
 					...exportMessages ? { Messages: () => {
-						exportMessages().then((parts_0) => downloadFile(`${sampleId_1}-messages.txt`, new Blob(parts_0, { type: "text/plain" }))).catch(_temp18$2);
+						exportMessages().then((parts_0) => downloadFile(`${sampleId_1}-messages.txt`, new Blob(parts_0, { type: "text/plain" }))).catch(_temp14$2);
 					} } : {},
 					Transcript: () => {
 						if (sampleEvents.length > 0) downloadFile(`${sampleId_1}-transcript.txt`, eventsToStr(sampleEvents));
 					}
 				};
-				$[203] = downloadSelected;
-				$[204] = exportMessages;
-				$[205] = sample;
-				$[206] = sampleEvents;
-				$[207] = sampleId_1;
-				$[208] = selected;
-				$[209] = t67;
-			} else t67 = $[209];
-			let t68;
-			if ($[210] !== t65 || $[211] !== t66 || $[212] !== t67) {
-				t68 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
+				$[187] = downloadSelected;
+				$[188] = exportMessages;
+				$[189] = sample;
+				$[190] = sampleEvents;
+				$[191] = sampleId_1;
+				$[192] = selected;
+				$[193] = t60;
+			} else t60 = $[193];
+			let t61;
+			if ($[194] !== t58 || $[195] !== t59 || $[196] !== t60) {
+				t61 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolDropdownButton, {
 					label: "Download",
 					icon: "download",
 					subtle: true,
 					collapseLabel: true,
 					dropdownClassName: "text-size-smallest",
-					heading: t65,
-					footer: t66,
-					items: t67
+					heading: t58,
+					footer: t59,
+					items: t60
 				}, "sample-download");
-				$[210] = t65;
-				$[211] = t66;
-				$[212] = t67;
-				$[213] = t68;
-			} else t68 = $[213];
-			tools.push(t68);
+				$[194] = t58;
+				$[195] = t59;
+				$[196] = t60;
+				$[197] = t61;
+			} else t61 = $[197];
+			tools.push(t61);
 		}
 		if (printable) {
-			const t65 = selected ? `Print · ${selected.count}` : "Print";
-			const t66 = selected ? `Print ${selected.count} selected ${selected.item}${selected.count === 1 ? "" : "s"}` : void 0;
-			let t67;
-			if ($[214] !== handlePrintClick || $[215] !== t65 || $[216] !== t66) {
-				t67 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
-					label: t65,
-					title: t66,
+			const t58 = selected ? `Print · ${selected.count}` : "Print";
+			const t59 = selected ? `Print ${selected.count} selected ${selected.item}${selected.count === 1 ? "" : "s"}` : void 0;
+			let t60;
+			if ($[198] !== handlePrintClick || $[199] !== t58 || $[200] !== t59) {
+				t60 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+					label: t58,
+					title: t59,
 					icon: "print",
 					onClick: handlePrintClick,
 					subtle: true,
 					collapseLabel: true
 				}, "sample-print-tool");
-				$[214] = handlePrintClick;
-				$[215] = t65;
-				$[216] = t66;
-				$[217] = t67;
-			} else t67 = $[217];
-			tools.push(t67);
+				$[198] = handlePrintClick;
+				$[199] = t58;
+				$[200] = t59;
+				$[201] = t60;
+			} else t60 = $[201];
+			tools.push(t60);
 		}
-		$[144] = collapsedMode;
-		$[145] = communicationMultiline;
-		$[146] = copySelected;
-		$[147] = copyText;
-		$[148] = displayMode;
-		$[149] = downloadFiles;
-		$[150] = downloadSelected;
-		$[151] = effectiveSelectedTab;
-		$[152] = evidence.tool;
-		$[153] = exportMessages;
-		$[154] = handlePrintClick;
-		$[155] = icon;
-		$[156] = isDebugFilter;
-		$[157] = isDefaultFilter;
-		$[158] = isNoneFilter;
-		$[159] = printable;
-		$[160] = sample;
-		$[161] = sampleEvents;
-		$[162] = selected;
-		$[163] = setCommunicationMultiline;
-		$[164] = terminalAgent;
-		$[165] = terminalSample;
-		$[166] = toggleCollapsedMode;
-		$[167] = toggleDisplayMode;
-		$[168] = toggleFilter;
-		$[169] = terminalAgentPicker;
-		$[170] = tools;
+		$[128] = collapsedMode;
+		$[129] = communicationMultiline;
+		$[130] = copySelected;
+		$[131] = copyText;
+		$[132] = displayMode;
+		$[133] = downloadFiles;
+		$[134] = downloadSelected;
+		$[135] = effectiveSelectedTab;
+		$[136] = evidence.tool;
+		$[137] = exportMessages;
+		$[138] = handlePrintClick;
+		$[139] = icon;
+		$[140] = isDebugFilter;
+		$[141] = isDefaultFilter;
+		$[142] = isNoneFilter;
+		$[143] = printable;
+		$[144] = sample;
+		$[145] = sampleEvents;
+		$[146] = selected;
+		$[147] = setCommunicationMultiline;
+		$[148] = terminalAgent;
+		$[149] = terminalSample;
+		$[150] = toggleCollapsedMode;
+		$[151] = toggleDisplayMode;
+		$[152] = toggleFilter;
+		$[153] = terminalAgentPicker;
+		$[154] = tools;
 	} else {
-		terminalAgentPicker = $[169];
-		tools = $[170];
+		terminalAgentPicker = $[153];
+		tools = $[154];
 	}
 	const scrollToTopOnFinish = !sample?.error && !selectedSampleSummary?.error && logDetails?.status !== "error" && logDetails?.status !== "cancelled";
-	const t57 = displayMode ?? "rendered";
-	let t58;
-	if ($[218] !== t57) {
-		t58 = { displayMode: t57 };
-		$[218] = t57;
-		$[219] = t58;
-	} else t58 = $[219];
-	const displayModeContext = t58;
+	const t50 = displayMode ?? "rendered";
+	let t51;
+	if ($[202] !== t50) {
+		t51 = { displayMode: t50 };
+		$[202] = t50;
+		$[203] = t51;
+	} else t51 = $[203];
+	const displayModeContext = t51;
 	const mountsAtDeepLink = !!(sampleDetailNavigation.event || sampleDetailNavigation.message);
 	const onTerminalsTab = effectiveSelectedTab === "terminals" && !!terminalSample;
-	let t59;
-	if ($[220] !== mountsAtDeepLink) {
-		t59 = () => mountsAtDeepLink;
-		$[220] = mountsAtDeepLink;
-		$[221] = t59;
-	} else t59 = $[221];
-	let t60;
-	if ($[222] === Symbol.for("react.memo_cache_sentinel")) {
-		t60 = {
+	let t52;
+	if ($[204] !== mountsAtDeepLink) {
+		t52 = () => mountsAtDeepLink;
+		$[204] = mountsAtDeepLink;
+		$[205] = t52;
+	} else t52 = $[205];
+	let t53;
+	if ($[206] === Symbol.for("react.memo_cache_sentinel")) {
+		t53 = {
 			threshold: 80,
 			stayHiddenOnUpScroll: true
 		};
-		$[222] = t60;
-	} else t60 = $[222];
-	let t61;
-	if ($[223] !== t59 || $[224] !== visitId) {
-		t61 = {
-			ownedForKey: t59,
+		$[206] = t53;
+	} else t53 = $[206];
+	let t54;
+	if ($[207] !== t52 || $[208] !== visitId) {
+		t54 = {
+			ownedForKey: t52,
 			resetKey: visitId,
-			scrollDirection: t60
+			scrollDirection: t53
 		};
-		$[223] = t59;
-		$[224] = visitId;
-		$[225] = t61;
-	} else t61 = $[225];
-	const { hidden: headerCollapsed, resetAnchor: headerResetAnchor, setHidden: headerSetHidden, navOwnsRef: chromeNavOwnsRef } = useChromeNavOwnership(scrollRef, t61);
+		$[207] = t52;
+		$[208] = visitId;
+		$[209] = t54;
+	} else t54 = $[209];
+	const { hidden: headerCollapsed, resetAnchor: headerResetAnchor, setHidden: headerSetHidden, navOwnsRef: chromeNavOwnsRef } = useChromeNavOwnership(scrollRef, t54);
 	const sampleHeaderCollapsed = headerCollapsed || onTerminalsTab;
 	if (!onTerminalsTab && terminalsFill) setTerminalsFill(false);
 	const headerWrapperRef = (0, import_react.useRef)(null);
 	const headerHeight = useElementHeight(headerWrapperRef, !!selectedSampleSummary);
 	const effectiveHeaderHeight = selectedSampleSummary ? headerHeight : 0;
 	const stickyOffsetTop = tabsHeight + effectiveHeaderHeight;
-	const t62 = `${effectiveHeaderHeight}px`;
-	let t63;
-	if ($[226] !== t62) {
-		t63 = cssVars({ "--inspect-sample-header-height": t62 });
-		$[226] = t62;
-		$[227] = t63;
-	} else t63 = $[227];
-	const tabsContainerStyle = t63;
+	const t55 = `${effectiveHeaderHeight}px`;
+	let t56;
+	if ($[210] !== t55) {
+		t56 = cssVars({ "--inspect-sample-header-height": t55 });
+		$[210] = t55;
+		$[211] = t56;
+	} else t56 = $[211];
+	const tabsContainerStyle = t56;
 	const activeRailId = rightDock === "scans" && scans.hasScans ? "scans" : rightDock === "search" && searchContext ? "search" : null;
 	let items;
-	if ($[228] !== canSearch || $[229] !== scans.hasScans) {
+	if ($[212] !== canSearch || $[213] !== scans.hasScans) {
 		items = [];
 		if (canSearch) {
-			let t64;
-			if ($[231] === Symbol.for("react.memo_cache_sentinel")) {
-				t64 = {
+			let t57;
+			if ($[215] === Symbol.for("react.memo_cache_sentinel")) {
+				t57 = {
 					id: "search",
 					label: "Search",
 					icon: "search"
 				};
-				$[231] = t64;
-			} else t64 = $[231];
-			items.push(t64);
+				$[215] = t57;
+			} else t57 = $[215];
+			items.push(t57);
 		}
 		if (scans.hasScans) {
-			let t64;
-			if ($[232] === Symbol.for("react.memo_cache_sentinel")) {
-				t64 = {
+			let t57;
+			if ($[216] === Symbol.for("react.memo_cache_sentinel")) {
+				t57 = {
 					id: "scans",
 					label: "Scans",
 					icon: "scanner"
 				};
-				$[232] = t64;
-			} else t64 = $[232];
-			items.push(t64);
+				$[216] = t57;
+			} else t57 = $[216];
+			items.push(t57);
 		}
-		$[228] = canSearch;
-		$[229] = scans.hasScans;
-		$[230] = items;
-	} else items = $[230];
+		$[212] = canSearch;
+		$[213] = scans.hasScans;
+		$[214] = items;
+	} else items = $[214];
 	const railItems = items;
 	const hasRail = railItems.length > 0;
-	let t64;
-	if ($[233] !== activeRailId || $[234] !== onRailSelect || $[235] !== railItems) {
-		t64 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ActivityRail, {
+	let t57;
+	if ($[217] !== activeRailId || $[218] !== onRailSelect || $[219] !== railItems) {
+		t57 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ActivityRail, {
 			items: railItems,
 			active: activeRailId,
 			onSelect: onRailSelect
 		});
-		$[233] = activeRailId;
-		$[234] = onRailSelect;
-		$[235] = railItems;
-		$[236] = t64;
-	} else t64 = $[236];
-	const railNode = t64;
-	let t65;
-	if ($[237] !== activeRailId || $[238] !== closeDock || $[239] !== sampleEvents || $[240] !== scans.makeCiteUrl || $[241] !== scans.scores || $[242] !== scans.selected || $[243] !== scans.setSelected || $[244] !== searchContext || $[245] !== searchScope) {
-		t65 = activeRailId === "scans" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScansSidebarPanel, {
+		$[217] = activeRailId;
+		$[218] = onRailSelect;
+		$[219] = railItems;
+		$[220] = t57;
+	} else t57 = $[220];
+	const railNode = t57;
+	let t58;
+	if ($[221] !== activeRailId || $[222] !== closeDock || $[223] !== sampleEvents || $[224] !== scans.makeCiteUrl || $[225] !== scans.scores || $[226] !== scans.selected || $[227] !== scans.setSelected || $[228] !== searchContext || $[229] !== searchScope) {
+		t58 = activeRailId === "scans" ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScansSidebarPanel, {
 			scores: scans.scores,
 			events: sampleEvents,
 			makeCiteUrl: scans.makeCiteUrl,
@@ -131462,41 +132978,41 @@ var kNoMessageRows = [];
 			context: searchContext,
 			onClose: closeDock
 		}) : null;
-		$[237] = activeRailId;
-		$[238] = closeDock;
-		$[239] = sampleEvents;
-		$[240] = scans.makeCiteUrl;
-		$[241] = scans.scores;
-		$[242] = scans.selected;
-		$[243] = scans.setSelected;
-		$[244] = searchContext;
-		$[245] = searchScope;
-		$[246] = t65;
-	} else t65 = $[246];
-	const railPanel = t65;
+		$[221] = activeRailId;
+		$[222] = closeDock;
+		$[223] = sampleEvents;
+		$[224] = scans.makeCiteUrl;
+		$[225] = scans.scores;
+		$[226] = scans.selected;
+		$[227] = scans.setSelected;
+		$[228] = searchContext;
+		$[229] = searchScope;
+		$[230] = t58;
+	} else t58 = $[230];
+	const railPanel = t58;
 	const railLabel = activeRailId === "scans" ? "Scans" : "Search";
-	let t66;
-	if ($[247] !== railLabel || $[248] !== railNode || $[249] !== railPanel || $[250] !== railPanelWidth || $[251] !== setRailPanelWidth) {
-		t66 = {
+	let t59;
+	if ($[231] !== railLabel || $[232] !== railNode || $[233] !== railPanel || $[234] !== railPanelWidth || $[235] !== setRailPanelWidth) {
+		t59 = {
 			rail: railNode,
 			panel: railPanel,
 			label: railLabel,
 			panelWidth: railPanelWidth,
 			onPanelWidthChange: setRailPanelWidth
 		};
-		$[247] = railLabel;
-		$[248] = railNode;
-		$[249] = railPanel;
-		$[250] = railPanelWidth;
-		$[251] = setRailPanelWidth;
-		$[252] = t66;
-	} else t66 = $[252];
-	const transcriptRail = t66;
-	const t67 = DisplayModeContext;
+		$[231] = railLabel;
+		$[232] = railNode;
+		$[233] = railPanel;
+		$[234] = railPanelWidth;
+		$[235] = setRailPanelWidth;
+		$[236] = t59;
+	} else t59 = $[236];
+	const transcriptRail = t59;
+	const t60 = DisplayModeContext;
 	const T0 = import_react.Fragment;
-	let t68;
-	if ($[253] !== id || $[254] !== sampleHeaderCollapsed || $[255] !== scrollRef || $[256] !== selectedSampleSummary) {
-		t68 = selectedSampleSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
+	let t61;
+	if ($[237] !== id || $[238] !== sampleHeaderCollapsed || $[239] !== scrollRef || $[240] !== selectedSampleSummary) {
+		t61 = selectedSampleSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StickyScroll, {
 			scrollRef,
 			offsetTop: 0,
 			zIndex: 1002,
@@ -131509,60 +133025,60 @@ var kNoMessageRows = [];
 				})
 			})
 		}) : void 0;
-		$[253] = id;
-		$[254] = sampleHeaderCollapsed;
-		$[255] = scrollRef;
-		$[256] = selectedSampleSummary;
-		$[257] = t68;
-	} else t68 = $[257];
-	let t69;
-	if ($[258] !== showActivity) {
-		t69 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: showActivity });
-		$[258] = showActivity;
-		$[259] = t69;
-	} else t69 = $[259];
+		$[237] = id;
+		$[238] = sampleHeaderCollapsed;
+		$[239] = scrollRef;
+		$[240] = selectedSampleSummary;
+		$[241] = t61;
+	} else t61 = $[241];
+	let t62;
+	if ($[242] !== showActivity) {
+		t62 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: showActivity });
+		$[242] = showActivity;
+		$[243] = t62;
+	} else t62 = $[243];
 	const T1 = TabSet;
-	let t70;
-	let t71;
-	if ($[260] === Symbol.for("react.memo_cache_sentinel")) {
-		t70 = clsx(SampleDisplay_module_default.tabControls);
-		t71 = clsx("text-size-base");
-		$[260] = t70;
-		$[261] = t71;
+	let t63;
+	let t64;
+	if ($[244] === Symbol.for("react.memo_cache_sentinel")) {
+		t63 = clsx(SampleDisplay_module_default.tabControls);
+		t64 = clsx("text-size-base");
+		$[244] = t63;
+		$[245] = t64;
 	} else {
-		t70 = $[260];
-		t71 = $[261];
+		t63 = $[244];
+		t64 = $[245];
 	}
-	const t72 = "pills-small";
-	let t73;
-	if ($[262] === Symbol.for("react.memo_cache_sentinel")) {
-		t73 = clsx("sample-tab", SampleDisplay_module_default.overflowVisible);
-		$[262] = t73;
-	} else t73 = $[262];
-	let t74;
-	if ($[263] !== sampleTabHref) {
-		t74 = sampleTabHref(kSampleTranscriptTabId);
-		$[263] = sampleTabHref;
-		$[264] = t74;
-	} else t74 = $[264];
-	const t75 = effectiveSelectedTab === "transcript" || effectiveSelectedTab === "activity" && !hasActivityTab;
-	let t76;
-	if ($[265] !== defaultExcludeEvents || $[266] !== filterButtonEl || $[267] !== isShowing || $[268] !== setShowing) {
-		t76 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptFilterPopover, {
+	const t65 = "pills-small";
+	let t66;
+	if ($[246] === Symbol.for("react.memo_cache_sentinel")) {
+		t66 = clsx("sample-tab", SampleDisplay_module_default.overflowVisible);
+		$[246] = t66;
+	} else t66 = $[246];
+	let t67;
+	if ($[247] !== sampleTabHref) {
+		t67 = sampleTabHref(kSampleTranscriptTabId);
+		$[247] = sampleTabHref;
+		$[248] = t67;
+	} else t67 = $[248];
+	const t68 = effectiveSelectedTab === kSampleTranscriptTabId;
+	let t69;
+	if ($[249] !== defaultExcludeEvents || $[250] !== filterButtonEl || $[251] !== isShowing || $[252] !== setShowing) {
+		t69 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TranscriptFilterPopover, {
 			showing: isShowing,
 			setShowing,
 			positionEl: filterButtonEl,
 			defaultExcludeEvents
 		});
-		$[265] = defaultExcludeEvents;
-		$[266] = filterButtonEl;
-		$[267] = isShowing;
-		$[268] = setShowing;
-		$[269] = t76;
-	} else t76 = $[269];
-	let t77;
-	if ($[270] !== backfilling || $[271] !== chromeNavOwnsRef || $[272] !== defaultExcludeEvents || $[273] !== eventsCleared || $[274] !== evidence.listSelection || $[275] !== hasRail || $[276] !== headerResetAnchor || $[277] !== headerSetHidden || $[278] !== id || $[279] !== running || $[280] !== sample?.timelines || $[281] !== sampleData.chunked || $[282] !== sampleData.status || $[283] !== sampleDetailNavigation.event || $[284] !== sampleDetailNavigation.follow || $[285] !== sampleDetailNavigation.message || $[286] !== sampleEvents || $[287] !== scrollRef || $[288] !== scrollToTopOnFinish || $[289] !== stickyOffsetTop || $[290] !== transcriptEventNodeContext || $[291] !== transcriptListId || $[292] !== transcriptRail) {
-		t77 = sampleData.chunked ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[249] = defaultExcludeEvents;
+		$[250] = filterButtonEl;
+		$[251] = isShowing;
+		$[252] = setShowing;
+		$[253] = t69;
+	} else t69 = $[253];
+	let t70;
+	if ($[254] !== backfilling || $[255] !== chromeNavOwnsRef || $[256] !== defaultExcludeEvents || $[257] !== eventsCleared || $[258] !== evidence.listSelection || $[259] !== hasRail || $[260] !== headerResetAnchor || $[261] !== headerSetHidden || $[262] !== id || $[263] !== running || $[264] !== sample?.timelines || $[265] !== sampleData.chunked || $[266] !== sampleData.status || $[267] !== sampleDetailNavigation.event || $[268] !== sampleDetailNavigation.follow || $[269] !== sampleDetailNavigation.message || $[270] !== sampleEvents || $[271] !== scrollRef || $[272] !== scrollToTopOnFinish || $[273] !== stickyOffsetTop || $[274] !== transcriptEventNodeContext || $[275] !== transcriptListId || $[276] !== transcriptRail) {
+		t70 = sampleData.chunked ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: SampleDisplay_module_default.tabContent,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChunkedTranscriptPanel, {
 				id: `sample-display-transcript-display-${id}`,
@@ -131593,67 +133109,67 @@ var kNoMessageRows = [];
 				selection: evidence.listSelection
 			}, transcriptListId)
 		});
-		$[270] = backfilling;
-		$[271] = chromeNavOwnsRef;
-		$[272] = defaultExcludeEvents;
-		$[273] = eventsCleared;
-		$[274] = evidence.listSelection;
-		$[275] = hasRail;
-		$[276] = headerResetAnchor;
-		$[277] = headerSetHidden;
-		$[278] = id;
-		$[279] = running;
-		$[280] = sample?.timelines;
-		$[281] = sampleData.chunked;
-		$[282] = sampleData.status;
-		$[283] = sampleDetailNavigation.event;
-		$[284] = sampleDetailNavigation.follow;
-		$[285] = sampleDetailNavigation.message;
-		$[286] = sampleEvents;
-		$[287] = scrollRef;
-		$[288] = scrollToTopOnFinish;
-		$[289] = stickyOffsetTop;
-		$[290] = transcriptEventNodeContext;
-		$[291] = transcriptListId;
-		$[292] = transcriptRail;
-		$[293] = t77;
-	} else t77 = $[293];
-	let t78;
-	if ($[294] !== onSelectedTab || $[295] !== t74 || $[296] !== t75 || $[297] !== t76 || $[298] !== t77) {
-		t78 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(TabPanel, {
+		$[254] = backfilling;
+		$[255] = chromeNavOwnsRef;
+		$[256] = defaultExcludeEvents;
+		$[257] = eventsCleared;
+		$[258] = evidence.listSelection;
+		$[259] = hasRail;
+		$[260] = headerResetAnchor;
+		$[261] = headerSetHidden;
+		$[262] = id;
+		$[263] = running;
+		$[264] = sample?.timelines;
+		$[265] = sampleData.chunked;
+		$[266] = sampleData.status;
+		$[267] = sampleDetailNavigation.event;
+		$[268] = sampleDetailNavigation.follow;
+		$[269] = sampleDetailNavigation.message;
+		$[270] = sampleEvents;
+		$[271] = scrollRef;
+		$[272] = scrollToTopOnFinish;
+		$[273] = stickyOffsetTop;
+		$[274] = transcriptEventNodeContext;
+		$[275] = transcriptListId;
+		$[276] = transcriptRail;
+		$[277] = t70;
+	} else t70 = $[277];
+	let t71;
+	if ($[278] !== onSelectedTab || $[279] !== t67 || $[280] !== t68 || $[281] !== t69 || $[282] !== t70) {
+		t71 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(TabPanel, {
 			id: kSampleTranscriptTabId,
-			className: t73,
+			className: t66,
 			title: "Transcript",
 			onSelected: onSelectedTab,
-			href: t74,
-			selected: t75,
+			href: t67,
+			selected: t68,
 			scrollable: false,
-			children: [t76, t77]
+			children: [t69, t70]
 		}, kSampleTranscriptTabId);
-		$[294] = onSelectedTab;
-		$[295] = t74;
-		$[296] = t75;
-		$[297] = t76;
-		$[298] = t77;
-		$[299] = t78;
-	} else t78 = $[299];
-	let t79;
-	if ($[300] === Symbol.for("react.memo_cache_sentinel")) {
-		t79 = clsx("sample-tab", SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.overflowVisible);
-		$[300] = t79;
-	} else t79 = $[300];
-	let t80;
-	if ($[301] !== sampleTabHref) {
-		t80 = sampleTabHref(kSampleMessagesTabId);
-		$[301] = sampleTabHref;
-		$[302] = t80;
-	} else t80 = $[302];
-	const t81 = effectiveSelectedTab === kSampleMessagesTabId;
-	const t82 = hasRail ? railNode : void 0;
-	const t83 = hasRail ? railPanel : void 0;
-	let t84;
-	if ($[303] !== backfilling || $[304] !== chatLinking || $[305] !== chatListId || $[306] !== evidence.listSelection || $[307] !== messagesSearchLabels || $[308] !== running || $[309] !== sampleDetailNavigation.follow || $[310] !== sampleDetailNavigation.message || $[311] !== sampleMessages.hasMore || $[312] !== sampleMessages.loadMore || $[313] !== sampleMessages.rows.data || $[314] !== sampleMessages.rows.error || $[315] !== sampleMessages.rows.loading || $[316] !== scrollRef || $[317] !== scrollToTopOnFinish || $[318] !== setNativeFind) {
-		t84 = sampleMessages.rows.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
+		$[278] = onSelectedTab;
+		$[279] = t67;
+		$[280] = t68;
+		$[281] = t69;
+		$[282] = t70;
+		$[283] = t71;
+	} else t71 = $[283];
+	let t72;
+	if ($[284] === Symbol.for("react.memo_cache_sentinel")) {
+		t72 = clsx("sample-tab", SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.overflowVisible);
+		$[284] = t72;
+	} else t72 = $[284];
+	let t73;
+	if ($[285] !== sampleTabHref) {
+		t73 = sampleTabHref(kSampleMessagesTabId);
+		$[285] = sampleTabHref;
+		$[286] = t73;
+	} else t73 = $[286];
+	const t74 = effectiveSelectedTab === kSampleMessagesTabId;
+	const t75 = hasRail ? railNode : void 0;
+	const t76 = hasRail ? railPanel : void 0;
+	let t77;
+	if ($[287] !== backfilling || $[288] !== chatLinking || $[289] !== chatListId || $[290] !== evidence.listSelection || $[291] !== messagesSearchLabels || $[292] !== running || $[293] !== sampleDetailNavigation.follow || $[294] !== sampleDetailNavigation.message || $[295] !== sampleMessages.hasMore || $[296] !== sampleMessages.loadMore || $[297] !== sampleMessages.rows.data || $[298] !== sampleMessages.rows.error || $[299] !== sampleMessages.rows.loading || $[300] !== scrollRef || $[301] !== scrollToTopOnFinish) {
+		t77 = sampleMessages.rows.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "An error occurred while loading messages.",
 			error: sampleMessages.rows.error
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatViewRowsVirtualList, {
@@ -131666,7 +133182,6 @@ var kNoMessageRows = [];
 			display: chatDisplay,
 			labels: messagesSearchLabels,
 			linking: chatLinking,
-			onNativeFindChanged: setNativeFind,
 			scrollRef,
 			tools: chatTools,
 			running,
@@ -131675,68 +133190,67 @@ var kNoMessageRows = [];
 			className: SampleDisplay_module_default.fullWidth,
 			selection: evidence.listSelection
 		}, chatListId);
-		$[303] = backfilling;
-		$[304] = chatLinking;
-		$[305] = chatListId;
-		$[306] = evidence.listSelection;
-		$[307] = messagesSearchLabels;
-		$[308] = running;
-		$[309] = sampleDetailNavigation.follow;
-		$[310] = sampleDetailNavigation.message;
-		$[311] = sampleMessages.hasMore;
-		$[312] = sampleMessages.loadMore;
-		$[313] = sampleMessages.rows.data;
-		$[314] = sampleMessages.rows.error;
-		$[315] = sampleMessages.rows.loading;
-		$[316] = scrollRef;
-		$[317] = scrollToTopOnFinish;
-		$[318] = setNativeFind;
-		$[319] = t84;
-	} else t84 = $[319];
-	let t85;
-	if ($[320] !== railLabel || $[321] !== railPanelWidth || $[322] !== scrollRef || $[323] !== setRailPanelWidth || $[324] !== stickyOffsetTop || $[325] !== t82 || $[326] !== t83 || $[327] !== t84) {
-		t85 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailSidebarHost, {
+		$[287] = backfilling;
+		$[288] = chatLinking;
+		$[289] = chatListId;
+		$[290] = evidence.listSelection;
+		$[291] = messagesSearchLabels;
+		$[292] = running;
+		$[293] = sampleDetailNavigation.follow;
+		$[294] = sampleDetailNavigation.message;
+		$[295] = sampleMessages.hasMore;
+		$[296] = sampleMessages.loadMore;
+		$[297] = sampleMessages.rows.data;
+		$[298] = sampleMessages.rows.error;
+		$[299] = sampleMessages.rows.loading;
+		$[300] = scrollRef;
+		$[301] = scrollToTopOnFinish;
+		$[302] = t77;
+	} else t77 = $[302];
+	let t78;
+	if ($[303] !== railLabel || $[304] !== railPanelWidth || $[305] !== scrollRef || $[306] !== setRailPanelWidth || $[307] !== stickyOffsetTop || $[308] !== t75 || $[309] !== t76 || $[310] !== t77) {
+		t78 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RailSidebarHost, {
 			contentClassName: SampleDisplay_module_default.chat,
 			scrollRef,
 			panelTop: stickyOffsetTop,
 			panelWidth: railPanelWidth,
 			onPanelWidthChange: setRailPanelWidth,
-			rail: t82,
-			panel: t83,
+			rail: t75,
+			panel: t76,
 			label: railLabel,
-			children: t84
+			children: t77
 		});
-		$[320] = railLabel;
-		$[321] = railPanelWidth;
-		$[322] = scrollRef;
-		$[323] = setRailPanelWidth;
-		$[324] = stickyOffsetTop;
-		$[325] = t82;
-		$[326] = t83;
-		$[327] = t84;
-		$[328] = t85;
-	} else t85 = $[328];
-	let t86;
-	if ($[329] !== onSelectedTab || $[330] !== t80 || $[331] !== t81 || $[332] !== t85) {
-		t86 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[303] = railLabel;
+		$[304] = railPanelWidth;
+		$[305] = scrollRef;
+		$[306] = setRailPanelWidth;
+		$[307] = stickyOffsetTop;
+		$[308] = t75;
+		$[309] = t76;
+		$[310] = t77;
+		$[311] = t78;
+	} else t78 = $[311];
+	let t79;
+	if ($[312] !== onSelectedTab || $[313] !== t73 || $[314] !== t74 || $[315] !== t78) {
+		t79 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleMessagesTabId,
-			className: t79,
+			className: t72,
 			title: "Messages",
 			onSelected: onSelectedTab,
-			href: t80,
-			selected: t81,
+			href: t73,
+			selected: t74,
 			scrollable: false,
-			children: t85
+			children: t78
 		}, kSampleMessagesTabId);
-		$[329] = onSelectedTab;
-		$[330] = t80;
-		$[331] = t81;
-		$[332] = t85;
-		$[333] = t86;
-	} else t86 = $[333];
-	let t87;
-	if ($[334] !== communicationMultiline || $[335] !== effectiveSelectedTab || $[336] !== hasCommunicationTab || $[337] !== hideFind || $[338] !== onSelectedTab || $[339] !== sampleEvents || $[340] !== sampleTabHref || $[341] !== visitId) {
-		t87 = hasCommunicationTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[312] = onSelectedTab;
+		$[313] = t73;
+		$[314] = t74;
+		$[315] = t78;
+		$[316] = t79;
+	} else t79 = $[316];
+	let t80;
+	if ($[317] !== communicationMultiline || $[318] !== effectiveSelectedTab || $[319] !== hasCommunicationTab || $[320] !== hideFind || $[321] !== onSelectedTab || $[322] !== sampleEvents || $[323] !== sampleTabHref || $[324] !== visitId) {
+		t80 = hasCommunicationTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleCommunicationTabId,
 			className: "sample-tab",
 			title: "Communication",
@@ -131749,19 +133263,19 @@ var kNoMessageRows = [];
 				onShown: hideFind
 			}, visitId)
 		}, kSampleCommunicationTabId) : null;
-		$[334] = communicationMultiline;
-		$[335] = effectiveSelectedTab;
-		$[336] = hasCommunicationTab;
-		$[337] = hideFind;
-		$[338] = onSelectedTab;
-		$[339] = sampleEvents;
-		$[340] = sampleTabHref;
-		$[341] = visitId;
-		$[342] = t87;
-	} else t87 = $[342];
-	let t88;
-	if ($[343] !== effectiveSelectedTab || $[344] !== id || $[345] !== onSelectedTab || $[346] !== sampleTabHref || $[347] !== scrollRef || $[348] !== terminalAgent?.id || $[349] !== terminalAgentPicker || $[350] !== terminalSample || $[351] !== terminalsFill || $[352] !== terminalsKey || $[353] !== terminalsResume?.key || $[354] !== terminalsResume?.resume) {
-		t88 = terminalSample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[317] = communicationMultiline;
+		$[318] = effectiveSelectedTab;
+		$[319] = hasCommunicationTab;
+		$[320] = hideFind;
+		$[321] = onSelectedTab;
+		$[322] = sampleEvents;
+		$[323] = sampleTabHref;
+		$[324] = visitId;
+		$[325] = t80;
+	} else t80 = $[325];
+	let t81;
+	if ($[326] !== effectiveSelectedTab || $[327] !== id || $[328] !== onSelectedTab || $[329] !== sampleTabHref || $[330] !== scrollRef || $[331] !== terminalAgent?.id || $[332] !== terminalAgentPicker || $[333] !== terminalSample || $[334] !== terminalsFill || $[335] !== terminalsKey || $[336] !== terminalsResume?.key || $[337] !== terminalsResume?.resume) {
+		t81 = terminalSample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleTerminalsTabId,
 			className: "sample-tab",
 			title: "Terminals",
@@ -131785,58 +133299,58 @@ var kNoMessageRows = [];
 				})
 			}, terminalsKey)
 		}, kSampleTerminalsTabId) : null;
-		$[343] = effectiveSelectedTab;
-		$[344] = id;
-		$[345] = onSelectedTab;
-		$[346] = sampleTabHref;
-		$[347] = scrollRef;
-		$[348] = terminalAgent?.id;
-		$[349] = terminalAgentPicker;
-		$[350] = terminalSample;
-		$[351] = terminalsFill;
-		$[352] = terminalsKey;
-		$[353] = terminalsResume?.key;
-		$[354] = terminalsResume?.resume;
-		$[355] = t88;
-	} else t88 = $[355];
-	let t89;
-	if ($[356] !== sampleTabHref) {
-		t89 = sampleTabHref(kSampleScoringTabId);
-		$[356] = sampleTabHref;
-		$[357] = t89;
-	} else t89 = $[357];
-	const t90 = effectiveSelectedTab === kSampleScoringTabId;
-	let t91;
-	if ($[358] !== sample || $[359] !== scrollRef) {
-		t91 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleScoresView, {
+		$[326] = effectiveSelectedTab;
+		$[327] = id;
+		$[328] = onSelectedTab;
+		$[329] = sampleTabHref;
+		$[330] = scrollRef;
+		$[331] = terminalAgent?.id;
+		$[332] = terminalAgentPicker;
+		$[333] = terminalSample;
+		$[334] = terminalsFill;
+		$[335] = terminalsKey;
+		$[336] = terminalsResume?.key;
+		$[337] = terminalsResume?.resume;
+		$[338] = t81;
+	} else t81 = $[338];
+	let t82;
+	if ($[339] !== sampleTabHref) {
+		t82 = sampleTabHref(kSampleScoringTabId);
+		$[339] = sampleTabHref;
+		$[340] = t82;
+	} else t82 = $[340];
+	const t83 = effectiveSelectedTab === kSampleScoringTabId;
+	let t84;
+	if ($[341] !== sample || $[342] !== scrollRef) {
+		t84 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleScoresView, {
 			sample,
 			className: SampleDisplay_module_default.padded,
 			scrollRef
 		});
-		$[358] = sample;
-		$[359] = scrollRef;
-		$[360] = t91;
-	} else t91 = $[360];
-	let t92;
-	if ($[361] !== onSelectedTab || $[362] !== t89 || $[363] !== t90 || $[364] !== t91) {
-		t92 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[341] = sample;
+		$[342] = scrollRef;
+		$[343] = t84;
+	} else t84 = $[343];
+	let t85;
+	if ($[344] !== onSelectedTab || $[345] !== t82 || $[346] !== t83 || $[347] !== t84) {
+		t85 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleScoringTabId,
 			className: "sample-tab",
 			title: "Scoring",
 			onSelected: onSelectedTab,
-			href: t89,
-			selected: t90,
-			children: t91
+			href: t82,
+			selected: t83,
+			children: t84
 		}, kSampleScoringTabId);
-		$[361] = onSelectedTab;
-		$[362] = t89;
-		$[363] = t90;
-		$[364] = t91;
-		$[365] = t92;
-	} else t92 = $[365];
-	let t93;
-	if ($[366] !== activityPersistScope || $[367] !== effectiveSelectedTab || $[368] !== hasActivityTab || $[369] !== onSelectedTab || $[370] !== openEventInTranscript || $[371] !== running || $[372] !== sample?.completed_at || $[373] !== sample?.started_at || $[374] !== sample?.total_time || $[375] !== sample?.working_time || $[376] !== sampleEvents || $[377] !== scrollRef) {
-		t93 = hasActivityTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[344] = onSelectedTab;
+		$[345] = t82;
+		$[346] = t83;
+		$[347] = t84;
+		$[348] = t85;
+	} else t85 = $[348];
+	let t86;
+	if ($[349] !== activityPersistScope || $[350] !== effectiveSelectedTab || $[351] !== hasActivityTab || $[352] !== onSelectedTab || $[353] !== openEventInTranscript || $[354] !== running || $[355] !== sample?.completed_at || $[356] !== sample?.started_at || $[357] !== sample?.total_time || $[358] !== sample?.working_time || $[359] !== sampleEvents || $[360] !== scrollRef) {
+		t86 = hasActivityTab ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleActivityTabId,
 			className: clsx("sample-tab", SampleDisplay_module_default.fullWidth),
 			title: "Activity",
@@ -131858,39 +133372,69 @@ var kNoMessageRows = [];
 				})
 			})
 		}, kSampleActivityTabId) : null;
-		$[366] = activityPersistScope;
-		$[367] = effectiveSelectedTab;
-		$[368] = hasActivityTab;
-		$[369] = onSelectedTab;
-		$[370] = openEventInTranscript;
-		$[371] = running;
-		$[372] = sample?.completed_at;
-		$[373] = sample?.started_at;
-		$[374] = sample?.total_time;
-		$[375] = sample?.working_time;
-		$[376] = sampleEvents;
-		$[377] = scrollRef;
-		$[378] = t93;
-	} else t93 = $[378];
+		$[349] = activityPersistScope;
+		$[350] = effectiveSelectedTab;
+		$[351] = hasActivityTab;
+		$[352] = onSelectedTab;
+		$[353] = openEventInTranscript;
+		$[354] = running;
+		$[355] = sample?.completed_at;
+		$[356] = sample?.started_at;
+		$[357] = sample?.total_time;
+		$[358] = sample?.working_time;
+		$[359] = sampleEvents;
+		$[360] = scrollRef;
+		$[361] = t86;
+	} else t86 = $[361];
+	let t87;
+	if ($[362] !== effectiveSelectedTab || $[363] !== evalSpec?.config || $[364] !== hasSentinelsTab || $[365] !== onSelectedTab || $[366] !== openStepInFocus || $[367] !== sample || $[368] !== sampleEvents || $[369] !== sampleTabHref) {
+		t87 = hasSentinelsTab && sample?.sentinel_stats ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+			id: kSampleSentinelsTabId,
+			className: clsx("sample-tab"),
+			title: "Sentinels",
+			onSelected: onSelectedTab,
+			href: sampleTabHref(kSampleSentinelsTabId),
+			selected: effectiveSelectedTab === kSampleSentinelsTabId,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+				className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth),
+				children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStatsPanel, {
+					kind: "sample",
+					stats: sample.sentinel_stats,
+					config: evalSpec?.config.sentinel,
+					steps: notableSteps(sampleEvents),
+					onOpenEvent: openStepInFocus
+				})
+			})
+		}, kSampleSentinelsTabId) : null;
+		$[362] = effectiveSelectedTab;
+		$[363] = evalSpec?.config;
+		$[364] = hasSentinelsTab;
+		$[365] = onSelectedTab;
+		$[366] = openStepInFocus;
+		$[367] = sample;
+		$[368] = sampleEvents;
+		$[369] = sampleTabHref;
+		$[370] = t87;
+	} else t87 = $[370];
 	const T2 = TabPanel;
-	const t94 = kSampleInfoTabId;
-	let t95;
-	if ($[379] === Symbol.for("react.memo_cache_sentinel")) {
-		t95 = clsx("sample-tab");
-		$[379] = t95;
-	} else t95 = $[379];
-	const t96 = "Info";
-	let t97;
-	if ($[380] !== sampleTabHref) {
-		t97 = sampleTabHref(kSampleInfoTabId);
-		$[380] = sampleTabHref;
-		$[381] = t97;
-	} else t97 = $[381];
-	const t98 = effectiveSelectedTab === kSampleInfoTabId;
-	const t99 = sampleUsages.length > 0 || sampleMetadatas.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	const t88 = kSampleInfoTabId;
+	let t89;
+	if ($[371] === Symbol.for("react.memo_cache_sentinel")) {
+		t89 = clsx("sample-tab");
+		$[371] = t89;
+	} else t89 = $[371];
+	const t90 = "Info";
+	let t91;
+	if ($[372] !== sampleTabHref) {
+		t91 = sampleTabHref(kSampleInfoTabId);
+		$[372] = sampleTabHref;
+		$[373] = t91;
+	} else t91 = $[373];
+	const t92 = effectiveSelectedTab === kSampleInfoTabId;
+	const t93 = sampleUsages.length > 0 || sampleMetadatas.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 		className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth, SampleDisplay_module_default.metadataPanel),
-		children: [sampleUsages, sampleMetadatas.map((t100) => {
-			const { key, label: label_0, record, processStore } = t100;
+		children: [sampleUsages, sampleMetadatas.map((t94) => {
+			const { key, label: label_0, record, processStore } = t94;
 			return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(Card$1, { children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardHeader, { label: label_0 }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CardBody, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RecordTree, {
 				id: `task-sample-${key}-sample-display-${id}`,
 				record,
@@ -131901,29 +133445,29 @@ var kNoMessageRows = [];
 			}) })] }, `sample-${key}-sample-display-${id}`);
 		})]
 	}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "No sample usage or metadata available" });
-	let t101;
-	if ($[382] !== T2 || $[383] !== onSelectedTab || $[384] !== t94 || $[385] !== t95 || $[386] !== t97 || $[387] !== t98 || $[388] !== t99) {
-		t101 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T2, {
-			id: t94,
-			className: t95,
-			title: t96,
+	let t95;
+	if ($[374] !== T2 || $[375] !== onSelectedTab || $[376] !== t88 || $[377] !== t89 || $[378] !== t91 || $[379] !== t92 || $[380] !== t93) {
+		t95 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T2, {
+			id: t88,
+			className: t89,
+			title: t90,
 			onSelected: onSelectedTab,
-			href: t97,
-			selected: t98,
-			children: t99
+			href: t91,
+			selected: t92,
+			children: t93
 		});
-		$[382] = T2;
-		$[383] = onSelectedTab;
-		$[384] = t94;
-		$[385] = t95;
-		$[386] = t97;
-		$[387] = t98;
-		$[388] = t99;
-		$[389] = t101;
-	} else t101 = $[389];
-	let t102;
-	if ($[390] !== effectiveSelectedTab || $[391] !== onSelectedTab || $[392] !== sample || $[393] !== sampleTabHref) {
-		t102 = sample?.error && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[374] = T2;
+		$[375] = onSelectedTab;
+		$[376] = t88;
+		$[377] = t89;
+		$[378] = t91;
+		$[379] = t92;
+		$[380] = t93;
+		$[381] = t95;
+	} else t95 = $[381];
+	let t96;
+	if ($[382] !== effectiveSelectedTab || $[383] !== onSelectedTab || $[384] !== sample || $[385] !== sampleTabHref) {
+		t96 = sample?.error && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: "error",
 			className: "sample-tab",
 			title: "Error",
@@ -131942,15 +133486,15 @@ var kNoMessageRows = [];
 				}) })] }, "sample-error}")
 			})
 		});
-		$[390] = effectiveSelectedTab;
-		$[391] = onSelectedTab;
-		$[392] = sample;
-		$[393] = sampleTabHref;
-		$[394] = t102;
-	} else t102 = $[394];
-	let t103;
-	if ($[395] !== effectiveSelectedTab || $[396] !== onSelectedTab || $[397] !== sample || $[398] !== sampleTabHref || $[399] !== scrollRef) {
-		t103 = sample?.error_retries && sample.error_retries.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[382] = effectiveSelectedTab;
+		$[383] = onSelectedTab;
+		$[384] = sample;
+		$[385] = sampleTabHref;
+		$[386] = t96;
+	} else t96 = $[386];
+	let t97;
+	if ($[387] !== effectiveSelectedTab || $[388] !== onSelectedTab || $[389] !== sample || $[390] !== sampleTabHref || $[391] !== scrollRef) {
+		t97 = sample?.error_retries && sample.error_retries.length > 0 ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleRetriesTabId,
 			className: "sample-tab",
 			title: "Retries",
@@ -131968,123 +133512,125 @@ var kNoMessageRows = [];
 				}, sample.uuid || String(sample.id))
 			})
 		}) : null;
-		$[395] = effectiveSelectedTab;
-		$[396] = onSelectedTab;
-		$[397] = sample;
-		$[398] = sampleTabHref;
-		$[399] = scrollRef;
-		$[400] = t103;
-	} else t103 = $[400];
-	let t104;
-	if ($[401] !== sampleTabHref) {
-		t104 = sampleTabHref(kSampleJsonTabId);
-		$[401] = sampleTabHref;
-		$[402] = t104;
-	} else t104 = $[402];
-	const t105 = effectiveSelectedTab === kSampleJsonTabId;
-	let t106;
-	if ($[403] !== sample) {
-		t106 = !sample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "JSON not available" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[387] = effectiveSelectedTab;
+		$[388] = onSelectedTab;
+		$[389] = sample;
+		$[390] = sampleTabHref;
+		$[391] = scrollRef;
+		$[392] = t97;
+	} else t97 = $[392];
+	let t98;
+	if ($[393] !== sampleTabHref) {
+		t98 = sampleTabHref(kSampleJsonTabId);
+		$[393] = sampleTabHref;
+		$[394] = t98;
+	} else t98 = $[394];
+	const t99 = effectiveSelectedTab === kSampleJsonTabId;
+	let t100;
+	if ($[395] !== sample) {
+		t100 = !sample ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(NoContentsPanel, { text: "JSON not available" }) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx(SampleDisplay_module_default.padded, SampleDisplay_module_default.fullWidth),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleJSONView, {
 				sample,
 				className: clsx("text-size-small")
 			})
 		});
-		$[403] = sample;
-		$[404] = t106;
-	} else t106 = $[404];
-	let t107;
-	if ($[405] !== onSelectedTab || $[406] !== t104 || $[407] !== t105 || $[408] !== t106) {
-		t107 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
+		$[395] = sample;
+		$[396] = t100;
+	} else t100 = $[396];
+	let t101;
+	if ($[397] !== onSelectedTab || $[398] !== t100 || $[399] !== t98 || $[400] !== t99) {
+		t101 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
 			id: kSampleJsonTabId,
 			className: "sample-tab",
 			title: "JSON",
 			onSelected: onSelectedTab,
-			href: t104,
-			selected: t105,
-			children: t106
+			href: t98,
+			selected: t99,
+			children: t100
 		});
-		$[405] = onSelectedTab;
-		$[406] = t104;
-		$[407] = t105;
-		$[408] = t106;
-		$[409] = t107;
-	} else t107 = $[409];
-	let t108;
-	if ($[410] !== T1 || $[411] !== t101 || $[412] !== t102 || $[413] !== t103 || $[414] !== t107 || $[415] !== t70 || $[416] !== t71 || $[417] !== t78 || $[418] !== t86 || $[419] !== t87 || $[420] !== t88 || $[421] !== t92 || $[422] !== t93 || $[423] !== tabsetId || $[424] !== tools) {
-		t108 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T1, {
+		$[397] = onSelectedTab;
+		$[398] = t100;
+		$[399] = t98;
+		$[400] = t99;
+		$[401] = t101;
+	} else t101 = $[401];
+	let t102;
+	if ($[402] !== T1 || $[403] !== t101 || $[404] !== t63 || $[405] !== t64 || $[406] !== t71 || $[407] !== t79 || $[408] !== t80 || $[409] !== t81 || $[410] !== t85 || $[411] !== t86 || $[412] !== t87 || $[413] !== t95 || $[414] !== t96 || $[415] !== t97 || $[416] !== tabsetId || $[417] !== tools) {
+		t102 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T1, {
 			id: tabsetId,
 			tabsRef,
-			className: t70,
-			tabControlsClassName: t71,
+			className: t63,
+			tabControlsClassName: t64,
 			tools,
-			type: t72,
+			type: t65,
 			children: [
-				t78,
+				t71,
+				t79,
+				t80,
+				t81,
+				t85,
 				t86,
 				t87,
-				t88,
-				t92,
-				t93,
-				t101,
-				t102,
-				t103,
-				t107
+				t95,
+				t96,
+				t97,
+				t101
 			]
 		});
-		$[410] = T1;
-		$[411] = t101;
-		$[412] = t102;
-		$[413] = t103;
-		$[414] = t107;
-		$[415] = t70;
-		$[416] = t71;
-		$[417] = t78;
-		$[418] = t86;
-		$[419] = t87;
-		$[420] = t88;
-		$[421] = t92;
-		$[422] = t93;
-		$[423] = tabsetId;
-		$[424] = tools;
-		$[425] = t108;
-	} else t108 = $[425];
-	let t109;
-	if ($[426] !== t108 || $[427] !== tabsContainerStyle) {
-		t109 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[402] = T1;
+		$[403] = t101;
+		$[404] = t63;
+		$[405] = t64;
+		$[406] = t71;
+		$[407] = t79;
+		$[408] = t80;
+		$[409] = t81;
+		$[410] = t85;
+		$[411] = t86;
+		$[412] = t87;
+		$[413] = t95;
+		$[414] = t96;
+		$[415] = t97;
+		$[416] = tabsetId;
+		$[417] = tools;
+		$[418] = t102;
+	} else t102 = $[418];
+	let t103;
+	if ($[419] !== t102 || $[420] !== tabsContainerStyle) {
+		t103 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			style: tabsContainerStyle,
-			children: t108
+			children: t102
 		});
-		$[426] = t108;
-		$[427] = tabsContainerStyle;
-		$[428] = t109;
-	} else t109 = $[428];
-	let t110;
-	if ($[429] !== T0 || $[430] !== t109 || $[431] !== t68 || $[432] !== t69) {
-		t110 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, { children: [
-			t68,
-			t69,
-			t109
+		$[419] = t102;
+		$[420] = tabsContainerStyle;
+		$[421] = t103;
+	} else t103 = $[421];
+	let t104;
+	if ($[422] !== T0 || $[423] !== t103 || $[424] !== t61 || $[425] !== t62) {
+		t104 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(T0, { children: [
+			t61,
+			t62,
+			t103
 		] });
-		$[429] = T0;
-		$[430] = t109;
-		$[431] = t68;
-		$[432] = t69;
-		$[433] = t110;
-	} else t110 = $[433];
-	let t111;
-	if ($[434] !== displayModeContext || $[435] !== t110 || $[436] !== t67.Provider) {
-		t111 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(t67.Provider, {
+		$[422] = T0;
+		$[423] = t103;
+		$[424] = t61;
+		$[425] = t62;
+		$[426] = t104;
+	} else t104 = $[426];
+	let t105;
+	if ($[427] !== displayModeContext || $[428] !== t104 || $[429] !== t60.Provider) {
+		t105 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(t60.Provider, {
 			value: displayModeContext,
-			children: t110
+			children: t104
 		});
-		$[434] = displayModeContext;
-		$[435] = t110;
-		$[436] = t67.Provider;
-		$[437] = t111;
-	} else t111 = $[437];
-	return t111;
+		$[427] = displayModeContext;
+		$[428] = t104;
+		$[429] = t60.Provider;
+		$[430] = t105;
+	} else t105 = $[430];
+	return t105;
 };
 /**
 * Flex host for tabs without a swimlane timeline (Messages): main content,
@@ -132344,59 +133890,47 @@ var isRunning = (sampleSummary, runningSampleData, status) => {
 	if (runningSampleData && runningSampleData.length > 0) return true;
 	return false;
 };
-function _temp$31(state) {
-	return state.app.tabs.sample;
+function _temp$29(state) {
+	return state.appActions.removeBagsByPrefix;
 }
-function _temp2$25(state_0) {
-	return state_0.appActions.setSampleTab;
+function _temp2$21(state_0) {
+	return state_0.appActions.hideFind;
 }
 function _temp3$16(state_1) {
-	return state_1.appActions.removeBagsByPrefix;
+	return state_1.app.dialogs.transcriptFilter;
 }
-function _temp4$16(state_2) {
-	return state_2.appActions.clearSampleTab;
+function _temp4$14(state_2) {
+	return state_2.appActions.setShowingTranscriptFilterDialog;
 }
-function _temp5$9(state_3) {
-	return state_3.appActions.hideFind;
+function _temp5$7(state_3) {
+	return state_3.app.displayMode;
 }
 function _temp6$5(state_4) {
-	return state_4.appActions.setNativeFind;
+	return state_4.appActions.setDisplayMode;
 }
 function _temp7$5(state_5) {
-	return state_5.app.dialogs.transcriptFilter;
+	return state_5.sample.collapsedMode;
 }
 function _temp8$4(state_6) {
-	return state_6.appActions.setShowingTranscriptFilterDialog;
+	return state_6.sampleActions.setCollapsedMode;
 }
 function _temp9$3(state_7) {
-	return state_7.app.displayMode;
+	return state_7.capabilities.downloadFiles;
 }
-function _temp10$2(state_8) {
-	return state_8.appActions.setDisplayMode;
-}
-function _temp11$2(state_9) {
-	return state_9.sample.collapsedMode;
-}
-function _temp12$2(state_10) {
-	return state_10.sampleActions.setCollapsedMode;
-}
-function _temp13$2(state_11) {
-	return state_11.capabilities.downloadFiles;
-}
-function _temp14$2(error) {
+function _temp10$2(error) {
 	console.error("Failed to download:", error);
 }
-function _temp15$2(state_12) {
-	return state_12.appActions.setPropertyValue;
+function _temp11$2(state_8) {
+	return state_8.appActions.setPropertyValue;
 }
-function _temp16$2(state_14) {
-	const value_1 = state_14.app.propertyBags["sidebar-widths"]?.["rail-panel"];
+function _temp12$2(state_10) {
+	const value_1 = state_10.app.propertyBags["sidebar-widths"]?.["rail-panel"];
 	return typeof value_1 === "number" ? value_1 : void 0;
 }
-function _temp17$2(error_0) {
+function _temp13$2(error_0) {
 	console.error("Failed to copy messages:", error_0);
 }
-function _temp18$2(error_1) {
+function _temp14$2(error_1) {
 	console.error("Failed to download messages:", error_1);
 }
 // src/app/samples/InlineSampleDisplay.tsx
@@ -132409,13 +133943,12 @@ function _temp18$2(error_1) {
 	const showActivity = sampleData.status === "loading" || sampleData.status === "streaming";
 	const localScrollRef = (0, import_react.useRef)(null);
 	const scrollRef = externalScrollRef ?? localScrollRef;
-	const sampleTab = useStore(_temp$30);
+	const sampleTab = useSampleTabs(sampleData).selectedTab;
 	const sampleDetailNavigation = useSampleDetailNavigation();
 	const isVirtualizedTab = sampleTab === "transcript" || sampleTab === "messages";
 	const logFile = useCurrentLogFile();
 	const sampleHandle = useCurrentSampleHandle();
 	const visitId = useVisitId(`${logFile}-${sampleHandle?.id}-${sampleHandle?.epoch}`);
-	useStatefulScrollPosition(scrollRef, `inline-sample-scroller-${visitId}-${sampleTab}`, 1e3, !isVirtualizedTab);
 	const mountsAtDeepLink = !!(sampleDetailNavigation.event || sampleDetailNavigation.message);
 	const deepLinkRef = useLatestRef(mountsAtDeepLink);
 	let t1;
@@ -132443,6 +133976,7 @@ function _temp18$2(error_1) {
 		$[8] = t2;
 	} else t2 = $[8];
 	(0, import_react.useEffect)(t1, t2);
+	useStatefulScrollPosition(scrollRef, `inline-sample-scroller-${visitId}-${sampleTab}`, 1e3, !isVirtualizedTab);
 	let t3;
 	if ($[9] !== className) {
 		t3 = clsx(className, InlineSampleDisplay_module_default.container);
@@ -132492,9 +134026,6 @@ function _temp18$2(error_1) {
 	} else t7 = $[21];
 	return t7;
 };
-function _temp$30(state) {
-	return state.app.tabs.sample;
-}
 var SampleDetailComponent_module_default = {
 	detail: "_detail_s5t7t_1",
 	panel: "_panel_s5t7t_7"
@@ -132587,7 +134118,6 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 * - Keyboard shortcuts (Ctrl+F for find; arrow-key sample nav lives in
 *   SampleNavbar)
 * - Find band integration
-* - Sample tab synchronization (URL → state)
 * - Navigation controls UI (prev/next buttons + sample info)
 * - Sample content rendering via InlineSampleDisplay
 *
@@ -132596,8 +134126,8 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 * - Navigation callbacks
 * - Cleanup on unmount
 */ var SampleDetailComponent = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(22);
-	const { sampleId, epoch, tabId, navigation, navbarConfig } = t0;
+	const $ = (0, import_compiler_runtime.c)(21);
+	const { sampleId, epoch, navigation, navbarConfig } = t0;
 	const sample = useSelectedEvalSampleData().sample;
 	let t1;
 	bb0: {
@@ -132612,12 +134142,9 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 		t1 = String(sample.id) === sampleId && sample.epoch === parseInt(epoch, 10);
 	}
 	const sampleMatchesRequest = t1;
-	const showFind = useStore(_temp$29);
-	const setShowFind = useStore(_temp2$24);
+	const showFind = useStore(_temp$28);
+	const setShowFind = useStore(_temp2$20);
 	const hideFind = useStore(_temp3$15);
-	const nativeFind = useStore(_temp4$15);
-	const setSampleTab = useStore(_temp5$8);
-	useMirrorToStore(tabId || void 0, setSampleTab);
 	let t2;
 	if ($[0] !== setShowFind) {
 		t2 = () => setShowFind(true);
@@ -132625,84 +134152,75 @@ var SampleNavbar_module_default = { sampleInfo: "_sampleInfo_a1yqs_1" };
 		$[1] = t2;
 	} else t2 = $[1];
 	const openFind = t2;
-	const t3 = !nativeFind;
-	let t4;
-	if ($[2] !== hideFind || $[3] !== showFind || $[4] !== t3) {
-		t4 = {
+	let t3;
+	if ($[2] !== hideFind || $[3] !== showFind) {
+		t3 = {
 			onClose: hideFind,
-			isOpen: showFind,
-			enabled: t3
+			isOpen: showFind
 		};
 		$[2] = hideFind;
 		$[3] = showFind;
 		$[4] = t3;
-		$[5] = t4;
-	} else t4 = $[5];
-	useFindBandShortcut(openFind, t4);
+	} else t3 = $[4];
+	useFindBandShortcut(openFind, t3);
+	let t4;
+	if ($[5] !== hideFind || $[6] !== showFind) {
+		t4 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
+		$[5] = hideFind;
+		$[6] = showFind;
+		$[7] = t4;
+	} else t4 = $[7];
 	let t5;
-	if ($[6] !== hideFind || $[7] !== showFind) {
-		t5 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
-		$[6] = hideFind;
-		$[7] = showFind;
-		$[8] = t5;
-	} else t5 = $[8];
-	let t6;
-	if ($[9] !== epoch || $[10] !== navbarConfig || $[11] !== navigation || $[12] !== sampleId) {
-		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleNavbar, {
+	if ($[8] !== epoch || $[9] !== navbarConfig || $[10] !== navigation || $[11] !== sampleId) {
+		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleNavbar, {
 			sampleId,
 			epoch,
 			navigation,
 			navbarConfig
 		});
-		$[9] = epoch;
-		$[10] = navbarConfig;
-		$[11] = navigation;
-		$[12] = sampleId;
-		$[13] = t6;
-	} else t6 = $[13];
+		$[8] = epoch;
+		$[9] = navbarConfig;
+		$[10] = navigation;
+		$[11] = sampleId;
+		$[12] = t5;
+	} else t5 = $[12];
+	let t6;
+	if ($[13] !== sampleMatchesRequest) {
+		t6 = sampleMatchesRequest && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InlineSampleDisplay, { className: SampleDetailComponent_module_default.panel });
+		$[13] = sampleMatchesRequest;
+		$[14] = t6;
+	} else t6 = $[14];
 	let t7;
-	if ($[14] !== sampleMatchesRequest) {
-		t7 = sampleMatchesRequest && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InlineSampleDisplay, { className: SampleDetailComponent_module_default.panel });
-		$[14] = sampleMatchesRequest;
-		$[15] = t7;
-	} else t7 = $[15];
-	let t8;
-	if ($[16] !== t6 || $[17] !== t7) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+	if ($[15] !== t5 || $[16] !== t6) {
+		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: SampleDetailComponent_module_default.detail,
-			children: [t6, t7]
+			children: [t5, t6]
 		});
+		$[15] = t5;
 		$[16] = t6;
 		$[17] = t7;
-		$[18] = t8;
-	} else t8 = $[18];
-	let t9;
-	if ($[19] !== t5 || $[20] !== t8) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(FindTargetProvider, { children: [t5, t8] }) });
-		$[19] = t5;
+	} else t7 = $[17];
+	let t8;
+	if ($[18] !== t4 || $[19] !== t7) {
+		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(FindTargetProvider, { children: [t4, t7] }) });
+		$[18] = t4;
+		$[19] = t7;
 		$[20] = t8;
-		$[21] = t9;
-	} else t9 = $[21];
-	return t9;
+	} else t8 = $[20];
+	return t8;
 };
-function _temp$29(state) {
+function _temp$28(state) {
 	return state.app.showFind;
 }
-function _temp2$24(state_0) {
+function _temp2$20(state_0) {
 	return state_0.appActions.setShowFind;
 }
 function _temp3$15(state_1) {
 	return state_1.appActions.hideFind;
 }
-function _temp4$15(state_2) {
-	return state_2.app.nativeFind;
-}
-function _temp5$8(state_3) {
-	return state_3.appActions.setSampleTab;
-}
 // src/app/log-view/LogSampleDetailView.tsx
 /** Log-relative sample navigation, preserving the current log's filters. */ var LogSampleDetailView = () => {
-	const $ = (0, import_compiler_runtime.c)(20);
+	const $ = (0, import_compiler_runtime.c)(19);
 	const { logPath: routeLogPath, sampleId: routeSampleId, epoch: routeEpoch, sampleTabId, sampleUuid } = useLogRouteParams();
 	const { singleFileMode } = useAppConfig();
 	const prefix = useRoutePrefix();
@@ -132766,21 +134284,19 @@ function _temp5$8(state_3) {
 		$[13] = t4;
 	} else t4 = $[13];
 	let t5;
-	if ($[14] !== epoch || $[15] !== navigation || $[16] !== sampleId || $[17] !== sampleTabId || $[18] !== t4) {
+	if ($[14] !== epoch || $[15] !== navigation || $[16] !== sampleId || $[17] !== t4) {
 		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SampleDetailComponent, {
 			sampleId,
 			epoch,
-			tabId: sampleTabId,
 			navigation,
 			navbarConfig: t4
 		});
 		$[14] = epoch;
 		$[15] = navigation;
 		$[16] = sampleId;
-		$[17] = sampleTabId;
-		$[18] = t4;
-		$[19] = t5;
-	} else t5 = $[19];
+		$[17] = t4;
+		$[18] = t5;
+	} else t5 = $[18];
 	return t5;
 };
 // src/app/routing/logNavigation.ts
@@ -132822,11 +134338,11 @@ var useLogNavigationAction = () => {
 	return t2;
 };
 var LogView_module_default = {
-	workspace: "_workspace_rc1vz_1",
-	tabContainer: "_tabContainer_rc1vz_6",
-	tabSet: "_tabSet_rc1vz_14",
-	tabs: "_tabs_rc1vz_21",
-	tabPanels: "_tabPanels_rc1vz_29"
+	workspace: "_workspace_1g19q_1",
+	tabContainer: "_tabContainer_1g19q_6",
+	tabSet: "_tabSet_1g19q_14",
+	tabs: "_tabs_1g19q_21",
+	tabPanels: "_tabPanels_1g19q_30"
 };
 var TaskErrorPanel_module_default = {
 	"task-error-display": "_task-error-display_1gb2h_1",
@@ -132962,80 +134478,80 @@ var typeStyles = {
 };
 var MessageBand = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(20);
-	const { id, message, type, scope: t1 } = t0;
-	const [visible, setVisible] = useMessageVisibility(id, t1 === void 0 ? "eval" : t1);
-	let t2;
+	const { id, message, type } = t0;
+	const [visible, setVisible] = useMessageVisibility(id);
+	let t1;
 	if ($[0] !== setVisible) {
-		t2 = () => {
+		t1 = () => {
 			setVisible(false);
 		};
 		$[0] = setVisible;
-		$[1] = t2;
-	} else t2 = $[1];
-	const handleClick = t2;
-	const t3 = typeStyles[type];
-	const t4 = !visible && MessageBand_module_default.hidden;
+		$[1] = t1;
+	} else t1 = $[1];
+	const handleClick = t1;
+	const t2 = typeStyles[type];
+	const t3 = !visible && MessageBand_module_default.hidden;
+	let t4;
+	if ($[2] !== t2 || $[3] !== t3) {
+		t4 = clsx(MessageBand_module_default.messageBand, t2, t3);
+		$[2] = t2;
+		$[3] = t3;
+		$[4] = t4;
+	} else t4 = $[4];
 	let t5;
-	if ($[2] !== t3 || $[3] !== t4) {
-		t5 = clsx(MessageBand_module_default.messageBand, t3, t4);
-		$[2] = t3;
-		$[3] = t4;
-		$[4] = t5;
-	} else t5 = $[4];
-	let t6;
 	if ($[5] !== type) {
-		t6 = logLevelIcon(type) ?? "info";
+		t5 = logLevelIcon(type) ?? "info";
 		$[5] = type;
-		$[6] = t6;
-	} else t6 = $[6];
-	let t7;
-	if ($[7] !== t6) {
-		t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: t6 });
-		$[7] = t6;
-		$[8] = t7;
-	} else t7 = $[8];
-	const t8 = typeStyles[type];
+		$[6] = t5;
+	} else t5 = $[6];
+	let t6;
+	if ($[7] !== t5) {
+		t6 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: t5 });
+		$[7] = t5;
+		$[8] = t6;
+	} else t6 = $[8];
+	const t7 = typeStyles[type];
+	let t8;
+	if ($[9] !== t7) {
+		t8 = clsx("btn", MessageBand_module_default.messageBandBtn, t7);
+		$[9] = t7;
+		$[10] = t8;
+	} else t8 = $[10];
 	let t9;
-	if ($[9] !== t8) {
-		t9 = clsx("btn", MessageBand_module_default.messageBandBtn, t8);
-		$[9] = t8;
-		$[10] = t9;
-	} else t9 = $[10];
-	let t10;
 	if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "close" });
-		$[11] = t10;
-	} else t10 = $[11];
-	let t11;
-	if ($[12] !== handleClick || $[13] !== t9) {
-		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "close" });
+		$[11] = t9;
+	} else t9 = $[11];
+	let t10;
+	if ($[12] !== handleClick || $[13] !== t8) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
 			type: "button",
-			className: t9,
+			className: t8,
 			title: "Close",
 			onClick: handleClick,
-			children: t10
+			children: t9
 		});
 		$[12] = handleClick;
-		$[13] = t9;
-		$[14] = t11;
-	} else t11 = $[14];
-	let t12;
-	if ($[15] !== message || $[16] !== t11 || $[17] !== t5 || $[18] !== t7) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t5,
+		$[13] = t8;
+		$[14] = t10;
+	} else t10 = $[14];
+	let t11;
+	if ($[15] !== message || $[16] !== t10 || $[17] !== t4 || $[18] !== t6) {
+		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			className: t4,
 			children: [
-				t7,
+				t6,
 				message,
-				t11
+				t10
 			]
 		});
 		$[15] = message;
-		$[16] = t11;
-		$[17] = t5;
-		$[18] = t7;
-		$[19] = t12;
-	} else t12 = $[19];
-	return t12;
+		$[16] = t10;
+		$[17] = t4;
+		$[18] = t6;
+		$[19] = t11;
+	} else t11 = $[19];
+	return t11;
 };
 var EditButton_module_default = {
 	button: "_button_u0dz8_2",
@@ -133697,11 +135213,11 @@ var seedFor = (type) => {
 	}
 };
 var EditMetadataDialog = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(45);
+	const $ = (0, import_compiler_runtime.c)(42);
 	const { showing, setShowing, currentMetadata, logFile, onSaved } = t0;
 	let t1;
 	if ($[0] !== currentMetadata) {
-		t1 = Object.entries(currentMetadata).map(_temp$28);
+		t1 = Object.entries(currentMetadata).map(_temp$27);
 		$[0] = currentMetadata;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -133715,7 +135231,6 @@ var EditMetadataDialog = (t0) => {
 	const [removed, setRemoved] = (0, import_react.useState)(t2);
 	const [newKey, setNewKey] = (0, import_react.useState)("");
 	const [newType, setNewType] = (0, import_react.useState)("string");
-	const pendingFocusKeyRef = (0, import_react.useRef)(null);
 	let t3;
 	if ($[3] !== initialEntries || $[4] !== showing) {
 		t3 = {
@@ -133741,21 +135256,21 @@ var EditMetadataDialog = (t0) => {
 	}
 	let t4;
 	if ($[6] !== entries) {
-		t4 = new Set(entries.map(_temp2$23));
+		t4 = new Set(entries.map(_temp2$19));
 		$[6] = entries;
 		$[7] = t4;
 	} else t4 = $[7];
 	const existingKeys = t4;
 	let t5;
 	if ($[8] !== entries) {
-		t5 = entries.filter(_temp3$14).map(_temp4$14);
+		t5 = entries.filter(_temp3$14).map(_temp4$13);
 		$[8] = entries;
 		$[9] = t5;
 	} else t5 = $[9];
 	const adding = t5;
 	let t6;
 	if ($[10] !== entries) {
-		t6 = entries.filter(_temp5$7).map(_temp6$4);
+		t6 = entries.filter(_temp5$6).map(_temp6$4);
 		$[10] = entries;
 		$[11] = t6;
 	} else t6 = $[11];
@@ -133794,32 +135309,20 @@ var EditMetadataDialog = (t0) => {
 				setNewKey("");
 				return;
 			}
-			if (removed.includes(k)) setRemoved((r_0) => r_0.filter((x) => x !== k));
-			setEntries((prev_1) => [...prev_1, {
-				key: k,
-				text: toEditableString(seedFor(newType)),
-				isString: newType === "string",
-				isNew: true,
-				dirty: true
-			}]);
-			setNewKey("");
-			setNewType("string");
-			pendingFocusKeyRef.current = k;
-		};
-		$[14] = existingKeys;
-		$[15] = newKey;
-		$[16] = newType;
-		$[17] = removed;
-		$[18] = t9;
-	} else t9 = $[18];
-	const addKey = t9;
-	let t10;
-	if ($[19] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = () => {
-			const pendingFocusKey = pendingFocusKeyRef.current;
-			if (pendingFocusKey == null) return;
-			pendingFocusKeyRef.current = null;
-			const selector = `[data-meta-key="${CSS.escape(pendingFocusKey)}"]`;
+			const wasPreviouslyRemoved = removed.includes(k);
+			(0, import_react_dom.flushSync)(() => {
+				if (wasPreviouslyRemoved) setRemoved((r_0) => r_0.filter((x) => x !== k));
+				setEntries((prev_1) => [...prev_1, {
+					key: k,
+					text: toEditableString(seedFor(newType)),
+					isString: newType === "string",
+					isNew: true,
+					dirty: true
+				}]);
+				setNewKey("");
+				setNewType("string");
+			});
+			const selector = `[data-meta-key="${CSS.escape(k)}"]`;
 			const textarea = document.querySelector(selector)?.querySelector("textarea");
 			if (textarea) {
 				textarea.scrollIntoView({
@@ -133829,53 +135332,51 @@ var EditMetadataDialog = (t0) => {
 				textarea.focus();
 			}
 		};
-		$[19] = t10;
-	} else t10 = $[19];
-	let t11;
-	if ($[20] !== entries) {
-		t11 = [entries];
-		$[20] = entries;
-		$[21] = t11;
-	} else t11 = $[21];
-	(0, import_react.useEffect)(t10, t11);
-	let t12;
-	if ($[22] !== addKey) {
-		t12 = (e_7) => {
+		$[14] = existingKeys;
+		$[15] = newKey;
+		$[16] = newType;
+		$[17] = removed;
+		$[18] = t9;
+	} else t9 = $[18];
+	const addKey = t9;
+	let t10;
+	if ($[19] !== addKey) {
+		t10 = (e_7) => {
 			if (e_7.key === "Enter") {
 				e_7.preventDefault();
 				addKey();
 			}
 		};
-		$[22] = addKey;
-		$[23] = t12;
-	} else t12 = $[23];
-	const handleNewKeyDown = t12;
-	let t13;
-	if ($[24] !== adding || $[25] !== editing || $[26] !== removed) {
-		t13 = {
+		$[19] = addKey;
+		$[20] = t10;
+	} else t10 = $[20];
+	const handleNewKeyDown = t10;
+	let t11;
+	if ($[21] !== adding || $[22] !== editing || $[23] !== removed) {
+		t11 = {
 			adding,
 			editing,
 			removing: removed
 		};
-		$[24] = adding;
-		$[25] = editing;
-		$[26] = removed;
-		$[27] = t13;
-	} else t13 = $[27];
-	let t14;
-	if ($[28] !== entries || $[29] !== removed) {
-		t14 = () => ({
+		$[21] = adding;
+		$[22] = editing;
+		$[23] = removed;
+		$[24] = t11;
+	} else t11 = $[24];
+	let t12;
+	if ($[25] !== entries || $[26] !== removed) {
+		t12 = () => ({
 			type: "metadata",
 			metadata_set: buildMetadataSet(entries.filter(_temp7$4)),
 			metadata_remove: removed
 		});
-		$[28] = entries;
-		$[29] = removed;
-		$[30] = t14;
-	} else t14 = $[30];
-	let t15;
-	if ($[31] !== addKey || $[32] !== entries || $[33] !== handleNewKeyDown || $[34] !== newKey || $[35] !== newType) {
-		t15 = (submitting) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[25] = entries;
+		$[26] = removed;
+		$[27] = t12;
+	} else t12 = $[27];
+	let t13;
+	if ($[28] !== addKey || $[29] !== entries || $[30] !== handleNewKeyDown || $[31] !== newKey || $[32] !== newType) {
+		t13 = (submitting) => /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: EditAnnotationsDialog_module_default.section,
 			children: [
 				/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
@@ -133963,16 +135464,16 @@ var EditMetadataDialog = (t0) => {
 				})
 			]
 		});
-		$[31] = addKey;
-		$[32] = entries;
-		$[33] = handleNewKeyDown;
-		$[34] = newKey;
-		$[35] = newType;
-		$[36] = t15;
-	} else t15 = $[36];
-	let t16;
-	if ($[37] !== logFile || $[38] !== onSaved || $[39] !== setShowing || $[40] !== showing || $[41] !== t13 || $[42] !== t14 || $[43] !== t15) {
-		t16 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EditAnnotationsDialog, {
+		$[28] = addKey;
+		$[29] = entries;
+		$[30] = handleNewKeyDown;
+		$[31] = newKey;
+		$[32] = newType;
+		$[33] = t13;
+	} else t13 = $[33];
+	let t14;
+	if ($[34] !== logFile || $[35] !== onSaved || $[36] !== setShowing || $[37] !== showing || $[38] !== t11 || $[39] !== t12 || $[40] !== t13) {
+		t14 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EditAnnotationsDialog, {
 			id: "edit-metadata-dialog",
 			title: "Edit metadata",
 			width: "820px",
@@ -133980,20 +135481,20 @@ var EditMetadataDialog = (t0) => {
 			setShowing,
 			logFile,
 			onSaved,
-			changes: t13,
-			buildEdit: t14,
-			children: t15
+			changes: t11,
+			buildEdit: t12,
+			children: t13
 		});
-		$[37] = logFile;
-		$[38] = onSaved;
-		$[39] = setShowing;
-		$[40] = showing;
-		$[41] = t13;
-		$[42] = t14;
-		$[43] = t15;
-		$[44] = t16;
-	} else t16 = $[44];
-	return t16;
+		$[34] = logFile;
+		$[35] = onSaved;
+		$[36] = setShowing;
+		$[37] = showing;
+		$[38] = t11;
+		$[39] = t12;
+		$[40] = t13;
+		$[41] = t14;
+	} else t14 = $[41];
+	return t14;
 };
 var MetaRow = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(25);
@@ -134094,7 +135595,7 @@ var MetaRow = (t0) => {
 	} else t14 = $[24];
 	return t14;
 };
-function _temp$28(t0) {
+function _temp$27(t0) {
 	const [key, value] = t0;
 	return {
 		key,
@@ -134102,16 +135603,16 @@ function _temp$28(t0) {
 		isString: typeof value === "string"
 	};
 }
-function _temp2$23(e) {
+function _temp2$19(e) {
 	return e.key;
 }
 function _temp3$14(e_0) {
 	return e_0.isNew;
 }
-function _temp4$14(e_1) {
+function _temp4$13(e_1) {
 	return e_1.key;
 }
-function _temp5$7(e_2) {
+function _temp5$6(e_2) {
 	return e_2.dirty && !e_2.isNew;
 }
 function _temp6$4(e_3) {
@@ -134131,7 +135632,7 @@ var DatasetDetailView = (t0) => {
 	const { dataset, style } = t0;
 	let t1;
 	if ($[0] !== dataset) {
-		t1 = Object.fromEntries(Object.entries(dataset).filter(_temp$27));
+		t1 = Object.fromEntries(Object.entries(dataset).filter(_temp$26));
 		$[0] = dataset;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -134178,7 +135679,7 @@ var DatasetDetailView = (t0) => {
 	} else t4 = $[9];
 	return t4;
 };
-function _temp$27(t0) {
+function _temp$26(t0) {
 	const [key] = t0;
 	return key !== "sample_ids";
 }
@@ -134381,7 +135882,7 @@ var PlanDetailView = (t0) => {
 				const label = scorers.size === 1 ? "Scorer" : "Scorers";
 				let t2;
 				if ($[10] !== scorers) {
-					t2 = [...scorers].map(_temp$26);
+					t2 = [...scorers].map(_temp$25);
 					$[10] = scorers;
 					$[11] = t2;
 				} else t2 = $[11];
@@ -134414,7 +135915,7 @@ var PlanDetailView = (t0) => {
 	} else t2 = $[16];
 	let t3;
 	if ($[17] !== taskColumns) {
-		t3 = taskColumns.map(_temp2$22);
+		t3 = taskColumns.map(_temp2$18);
 		$[17] = taskColumns;
 		$[18] = t3;
 	} else t3 = $[18];
@@ -134470,7 +135971,7 @@ var PlanColumn = (t0) => {
 	} else t4 = $[8];
 	return t4;
 };
-function _temp$26(t0) {
+function _temp$25(t0) {
 	const [key, scorer] = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScorerDetailView, {
 		name: key,
@@ -134478,7 +135979,7 @@ function _temp$26(t0) {
 		params: scorer.params
 	}, key);
 }
-function _temp2$22(col) {
+function _temp2$18(col) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(PlanColumn, {
 		title: col.title,
 		className: col.className,
@@ -134697,7 +136198,7 @@ var DownloadButton = (t0) => {
 	let t3;
 	if ($[2] !== fileContents || $[3] !== fileName) {
 		t3 = () => {
-			api.download_file(fileName, fileContents).catch(_temp$25);
+			api.download_file(fileName, fileContents).catch(_temp$24);
 		};
 		$[2] = fileContents;
 		$[3] = fileName;
@@ -134717,7 +136218,7 @@ var DownloadButton = (t0) => {
 	} else t4 = $[7];
 	return t4;
 };
-function _temp$25(error) {
+function _temp$24(error) {
 	console.error("Failed to download:", error);
 }
 var DownloadPanel_module_default = {
@@ -134765,9 +136266,8 @@ var JsonTab_module_default = { jsonTab: "_jsonTab_6pq03_1" };
 // src/app/log-view/tabs/JsonTab.tsx
 var kJsonMaxSize = 1e7;
 var useJsonTabConfig = (logDetails) => {
-	const $ = (0, import_compiler_runtime.c)(13);
+	const $ = (0, import_compiler_runtime.c)(12);
 	const selectedLogFile = useCurrentLogFile();
-	const selectedTab = useStore(_temp$24);
 	let t0;
 	if ($[0] !== logDetails) {
 		t0 = logDetails ?? {};
@@ -134782,39 +136282,36 @@ var useJsonTabConfig = (logDetails) => {
 		$[3] = t1;
 	} else t1 = $[3];
 	const json = t1;
-	const t2 = selectedTab === kLogViewJsonTabId;
-	let t3;
-	if ($[4] !== json || $[5] !== selectedLogFile || $[6] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(JsonTab, {
+	let t2;
+	if ($[4] !== json || $[5] !== selectedLogFile) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(JsonTab, {
 			logFile: selectedLogFile,
-			json,
-			selected: t2
+			json
 		});
 		$[4] = json;
 		$[5] = selectedLogFile;
 		$[6] = t2;
-		$[7] = t3;
-	} else t3 = $[7];
+	} else t2 = $[6];
+	let t3;
+	if ($[7] !== json) {
+		t3 = () => [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyJsonButton, { json }, "copy-json")];
+		$[7] = json;
+		$[8] = t3;
+	} else t3 = $[8];
 	let t4;
-	if ($[8] !== json) {
-		t4 = () => [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(CopyJsonButton, { json }, "copy-json")];
-		$[8] = json;
-		$[9] = t4;
-	} else t4 = $[9];
-	let t5;
-	if ($[10] !== t3 || $[11] !== t4) {
-		t5 = {
+	if ($[9] !== t2 || $[10] !== t3) {
+		t4 = {
 			id: kLogViewJsonTabId,
 			label: "JSON",
 			scrollable: true,
-			content: t3,
-			tools: t4
+			content: t2,
+			tools: t3
 		};
+		$[9] = t2;
 		$[10] = t3;
 		$[11] = t4;
-		$[12] = t5;
-	} else t5 = $[12];
-	return t5;
+	} else t4 = $[11];
+	return t4;
 };
 /**
 * Copies the tab's JSON from props. The copy is bound to this element by
@@ -134855,7 +136352,7 @@ var useJsonTabConfig = (logDetails) => {
 */ var JsonTab = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(7);
 	const { logFile, json } = t0;
-	const downloadFiles = useStore(_temp2$21);
+	const downloadFiles = useStore(_temp$23);
 	if (logFile && json.length > kJsonMaxSize && downloadFiles) {
 		let t1;
 		if ($[0] !== logFile) {
@@ -134897,10 +136394,7 @@ var useJsonTabConfig = (logDetails) => {
 		return t1;
 	}
 };
-function _temp$24(state) {
-	return state.app.tabs.workspace;
-}
-function _temp2$21(state) {
+function _temp$23(state) {
 	return state.capabilities.downloadFiles;
 }
 // src/app/log-view/useTimelineNavigation.ts
@@ -134918,36 +136412,31 @@ var timelineBandId = (band, model) => model ? `${band}:${model}` : band;
 * (config chips, connection lanes, popovers): its URL for the link, and the
 * in-app navigation for plain clicks.
 */ var useTimelineNavigation = () => {
-	const $ = (0, import_compiler_runtime.c)(8);
-	const setWorkspaceTab = useStore(_temp$23);
+	const $ = (0, import_compiler_runtime.c)(7);
 	const navigation = useLogNavigationAction();
 	let t0;
-	if ($[0] !== navigation || $[1] !== setWorkspaceTab) {
-		t0 = () => {
-			setWorkspaceTab(kLogViewTimelineTabId);
-			navigation.selectTab(kLogViewTimelineTabId);
-		};
+	if ($[0] !== navigation) {
+		t0 = () => navigation.selectTab(kLogViewTimelineTabId);
 		$[0] = navigation;
-		$[1] = setWorkspaceTab;
-		$[2] = t0;
-	} else t0 = $[2];
+		$[1] = t0;
+	} else t0 = $[1];
 	const show = t0;
 	let t1;
-	if ($[3] !== navigation) {
+	if ($[2] !== navigation) {
 		t1 = toFullUrlMaybe(navigation.getTabUrl(kLogViewTimelineTabId));
-		$[3] = navigation;
-		$[4] = t1;
-	} else t1 = $[4];
+		$[2] = navigation;
+		$[3] = t1;
+	} else t1 = $[3];
 	let t2;
-	if ($[5] !== show || $[6] !== t1) {
+	if ($[4] !== show || $[5] !== t1) {
 		t2 = {
 			href: t1,
 			show
 		};
-		$[5] = show;
-		$[6] = t1;
-		$[7] = t2;
-	} else t2 = $[7];
+		$[4] = show;
+		$[5] = t1;
+		$[6] = t2;
+	} else t2 = $[6];
 	return t2;
 };
 /**
@@ -134958,7 +136447,7 @@ var timelineBandId = (band, model) => model ? `${band}:${model}` : band;
 	const $ = (0, import_compiler_runtime.c)(10);
 	const { href, show: showTimeline } = useTimelineNavigation();
 	const bandsKey = useTimelineBandsKey();
-	const setPropertyValue = useStore(_temp2$20);
+	const setPropertyValue = useStore(_temp$22);
 	let t0;
 	if ($[0] !== bandsKey) {
 		t0 = (state_0) => {
@@ -134998,10 +136487,7 @@ var timelineBandId = (band, model) => model ? `${band}:${model}` : band;
 	} else t2 = $[9];
 	return t2;
 };
-function _temp$23(state) {
-	return state.appActions.setWorkspaceTab;
-}
-function _temp2$20(state) {
+function _temp$22(state) {
 	return state.appActions.setPropertyValue;
 }
 // src/app/log-view/tabs/ModelsTab.tsx
@@ -135244,7 +136730,7 @@ var SampleList = /*#__PURE__*/ (0, import_react.memo)((props) => {
 	const { items, columns, columnVisibility, sorting, onSortingChange, columnSizing, onColumnSizingChange, earlyStopping, totalItemCount, running, multiline, scrollRef, columnFilters, onColumnFilterChange, hideColumnFilters } = props;
 	const sampleNavigation = useSampleNavigationActions();
 	const { sampleId: routeSampleId, epoch: routeEpoch } = useLogRouteParams();
-	const highlightedSample = useStore(_temp$22);
+	const highlightedSample = useStore(_temp$21);
 	const evalSpec = useSelectedLogDetails()?.eval;
 	let t0;
 	if ($[0] !== evalSpec) {
@@ -135275,7 +136761,7 @@ var SampleList = /*#__PURE__*/ (0, import_react.memo)((props) => {
 		$[7] = t2;
 	} else t2 = $[7];
 	const getRowHref = t2;
-	const getRowId = _temp2$19;
+	const getRowId = _temp2$17;
 	const handleRowSelect = _temp3$13;
 	const logFile = useCurrentLogFile();
 	let t3;
@@ -135372,7 +136858,7 @@ var SampleList = /*#__PURE__*/ (0, import_react.memo)((props) => {
 	const warnings = result;
 	let t4;
 	if ($[33] !== warnings) {
-		t4 = warnings.map(_temp4$13);
+		t4 = warnings.map(_temp4$12);
 		$[33] = warnings;
 		$[34] = t4;
 	} else t4 = $[34];
@@ -135444,16 +136930,16 @@ var SampleList = /*#__PURE__*/ (0, import_react.memo)((props) => {
 	return t7;
 });
 SampleList.displayName = "SampleList";
-function _temp$22(state) {
+function _temp$21(state) {
 	return state.log.highlightedSample;
 }
-function _temp2$19(row_1) {
+function _temp2$17(row_1) {
 	return makeSampleRowId(row_1.sampleId, row_1.epoch);
 }
 function _temp3$13(row_2) {
 	return highlightSample(row_2.sampleId, row_2.epoch, row_2.logFile);
 }
-function _temp4$13(warning) {
+function _temp4$12(warning) {
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageBand, {
 		id: `sample-warning-message-${warning.type}-${warning.msg}`,
 		message: warning.msg,
@@ -152427,6 +153913,10 @@ var Parser = class {
 	eat() {
 		return this.tokens[this.pos++];
 	}
+	accept(type, text) {
+		if (!this.match(type, text)) return void 0;
+		return this.eat();
+	}
 	match(type, text) {
 		const t = this.peek();
 		if (!t || t.type !== type) return false;
@@ -152436,14 +153926,16 @@ var Parser = class {
 	consume(type, text) {
 		const t = this.peek();
 		if (!t || t.type !== type || text !== void 0 && t.text !== text) throw this.error(`Expected ${text ?? type}${t ? `, got "${t.text}"` : ""}`);
-		return this.eat();
+		this.pos++;
+		return t;
 	}
 	error(message) {
 		return new ParseFailure(message, this.peek()?.from ?? this.tokens.at(-1)?.to ?? 0);
 	}
 	parse() {
 		const expr = this.parseOr();
-		if (this.pos < this.tokens.length) throw this.error(`Unexpected "${this.peek().text}"`);
+		const extra = this.peek();
+		if (extra) throw this.error(`Unexpected "${extra.text}"`);
 		return expr;
 	}
 	parseOr() {
@@ -152487,9 +153979,9 @@ var Parser = class {
 	}
 	parseInOrRelation() {
 		const left = this.parseRelation();
-		if (this.match("keyword", "in") || this.match("keyword", "not in")) {
-			const negated = this.peek().text === "not in";
-			this.eat();
+		const inToken = this.accept("keyword", "in") ?? this.accept("keyword", "not in");
+		if (inToken) {
+			const negated = inToken.text === "not in";
 			this.consume("miscOperator", "(");
 			const values = [];
 			if (!this.match("miscOperator", ")")) {
@@ -152526,8 +154018,10 @@ var Parser = class {
 	}
 	parseAdd() {
 		let left = this.parseMul();
-		while (this.match("miscOperator", "+") || this.match("miscOperator", "-")) {
-			const op = asBinaryOp(this.eat().text);
+		for (;;) {
+			const opToken = this.accept("miscOperator", "+") ?? this.accept("miscOperator", "-");
+			if (!opToken) break;
+			const op = asBinaryOp(opToken.text);
 			const right = this.parseMul();
 			left = {
 				kind: "binary",
@@ -152540,8 +154034,10 @@ var Parser = class {
 	}
 	parseMul() {
 		let left = this.parsePow();
-		while (this.match("miscOperator", "*") || this.match("miscOperator", "/") || this.match("keyword", "mod")) {
-			const op = asBinaryOp(this.eat().text);
+		for (;;) {
+			const opToken = this.accept("miscOperator", "*") ?? this.accept("miscOperator", "/") ?? this.accept("keyword", "mod");
+			if (!opToken) break;
+			const op = asBinaryOp(opToken.text);
 			const right = this.parsePow();
 			left = {
 				kind: "binary",
@@ -152633,9 +154129,11 @@ var Parser = class {
 	}
 	/** Consume `.ident` repeats and return the joined identifier. */ parseDottedTail(head) {
 		let name = head;
-		while (this.match("miscOperator", ".") && this.peek(1)?.type === "variable") {
-			this.eat();
-			name += "." + this.eat().text;
+		for (;;) {
+			const segment = this.peek(1);
+			if (!this.match("miscOperator", ".") || segment?.type !== "variable") break;
+			this.pos += 2;
+			name += "." + segment.text;
 		}
 		return name;
 	}
@@ -157144,16 +158642,16 @@ var SampleFilter = () => {
 		$[4] = t3;
 	} else t3 = $[4];
 	const filterItems = t3;
-	const filter = useStore(_temp$21);
-	const filterError = useStore(_temp2$18);
+	const filter = useStore(_temp$20);
+	const filterError = useStore(_temp2$16);
 	const samples = useSelectedSampleSummaries().data ?? kNoSamples;
 	const setFilter = useStore(_temp3$12);
-	const handleFocus = _temp4$12;
+	const handleFocus = _temp4$11;
 	let t4;
 	if ($[5] !== filterItems || $[6] !== samples) {
 		t4 = () => autocompletion({
 			override: [(context) => getCompletions(context, filterItems, samples)],
-			activateOnCompletion: _temp5$6
+			activateOnCompletion: _temp5$5
 		});
 		$[5] = filterItems;
 		$[6] = samples;
@@ -157344,19 +158842,19 @@ var SampleFilter = () => {
 	} else t22 = $[46];
 	return t22;
 };
-function _temp$21(state) {
+function _temp$20(state) {
 	return state.log.filter;
 }
-function _temp2$18(state_0) {
+function _temp2$16(state_0) {
 	return state_0.log.filterError;
 }
 function _temp3$12(state_1) {
 	return state_1.logActions.setFilter;
 }
-function _temp4$12(event, view) {
+function _temp4$11(event, view) {
 	if (event.isTrusted && view.state.doc.toString() === "") setTimeout(() => startCompletion(view), 0);
 }
-function _temp5$6(c) {
+function _temp5$5(c) {
 	return c.label.endsWith(" ");
 }
 var SelectScorer_module_default = {
@@ -157375,7 +158873,7 @@ var SelectScorer = (t0) => {
 	const [buttonEl, setButtonEl] = (0, import_react.useState)(null);
 	let t1;
 	if ($[0] !== selectedScores) {
-		t1 = new Set(selectedScores?.map(_temp$20));
+		t1 = new Set(selectedScores?.map(_temp$19));
 		$[0] = selectedScores;
 		$[1] = t1;
 	} else t1 = $[1];
@@ -157638,7 +159136,7 @@ var ScoreCheckboxes = (t0) => {
 	} else t4 = $[13];
 	return t4;
 };
-function _temp$20(s) {
+function _temp$19(s) {
 	return `${s.scorer}.${s.name}`;
 }
 // src/app/samples/SamplesTools.tsx
@@ -157661,7 +159159,7 @@ var SampleTools = () => {
 			subtle: true,
 			onClick: (e) => {
 				e.stopPropagation();
-				setShowViewOptions(_temp$19);
+				setShowViewOptions(_temp$18);
 			}
 		});
 		$[1] = t1;
@@ -157687,7 +159185,7 @@ var ScoreFilterTools = () => {
 	const $ = (0, import_compiler_runtime.c)(4);
 	const scores = useScores();
 	const selectedScores = useSelectedScores();
-	const setSelectedScores = useStore(_temp2$17);
+	const setSelectedScores = useStore(_temp2$15);
 	if (scores.length <= 1) return;
 	let t0;
 	if ($[0] !== scores || $[1] !== selectedScores || $[2] !== setSelectedScores) {
@@ -157703,10 +159201,10 @@ var ScoreFilterTools = () => {
 	} else t0 = $[3];
 	return t0;
 };
-function _temp$19(prev) {
+function _temp$18(prev) {
 	return !prev;
 }
-function _temp2$17(state) {
+function _temp2$15(state) {
 	return state.logActions.setSelectedScores;
 }
 var RunningNoSamples_module_default = {
@@ -157764,14 +159262,14 @@ var useSamplesTabConfig = (evalStatus, refreshLog) => {
 	const $ = (0, import_compiler_runtime.c)(16);
 	const totalSampleCount = useTotalSampleCount();
 	const samplesDescriptor = useSampleDescriptor();
-	const streamSamples = useStore(_temp$18);
+	const streamSamples = useStore(_temp$17);
 	const scrollRef = (0, import_react.useRef)(null);
 	const [showColumnSelector, setShowColumnSelector] = (0, import_react.useState)(false);
 	const [columnButtonEl, setColumnButtonEl] = (0, import_react.useState)(null);
 	let t0;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t0 = () => {
-			setShowColumnSelector(_temp2$16);
+			setShowColumnSelector(_temp2$14);
 		};
 		$[0] = t0;
 	} else t0 = $[0];
@@ -157861,8 +159359,8 @@ var SamplesTab = (t0) => {
 	const scoreLabels = useSamplesViewScoreLabels();
 	const wireScoreColorScales = useSamplesViewScoreColorScales();
 	const scoreColorScales = useSamplesViewColorScalesEnabled() ? wireScoreColorScales : kNoScoreColorScales;
-	const filter = useStore(_temp4$11);
-	const setFilter = useStore(_temp5$5);
+	const filter = useStore(_temp4$10);
+	const setFilter = useStore(_temp5$4);
 	let t1;
 	if ($[0] !== samplesDescriptor?.evalDescriptor) {
 		t1 = () => buildSampleFilterSpecRegistry(samplesDescriptor?.evalDescriptor);
@@ -158222,19 +159720,19 @@ var SamplesTab = (t0) => {
 	} else t21 = $[97];
 	return t21;
 };
-function _temp$18(state) {
+function _temp$17(state) {
 	return state.capabilities.streamSamples;
 }
-function _temp2$16(p) {
+function _temp2$14(p) {
 	return !p;
 }
 function _temp3$11(state) {
 	return state.logActions.setSelectedScores;
 }
-function _temp4$11(state_0) {
+function _temp4$10(state_0) {
 	return state_0.log.filter;
 }
-function _temp5$5(state_1) {
+function _temp5$4(state_1) {
 	return state_1.logActions.setFilter;
 }
 function _temp6$3(c, i) {
@@ -158249,6 +159747,169 @@ function _temp7$3(col_1, i_1) {
 function _temp8$3(x) {
 	return x.col;
 }
+var SentinelsTab_module_default = {
+	container: "_container_p9sjj_1",
+	openSample: "_openSample_p9sjj_6"
+};
+// src/app/log-view/tabs/timeline/OpenSampleLink.tsx
+/**
+* A link to a sample: plain clicks open it in place, cmd/ctrl/middle-click
+* open it in a new tab. A button inside the VS Code webview.
+*/ var OpenSampleLink = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(14);
+	const { opener, sample, className, stopPropagation, children } = t0;
+	let t1;
+	if ($[0] !== opener || $[1] !== sample.epoch || $[2] !== sample.id) {
+		t1 = opener.href(sample.id, sample.epoch);
+		$[0] = opener;
+		$[1] = sample.epoch;
+		$[2] = sample.id;
+		$[3] = t1;
+	} else t1 = $[3];
+	let t2;
+	if ($[4] !== opener || $[5] !== sample.epoch || $[6] !== sample.id) {
+		t2 = () => opener.open(sample.id, sample.epoch);
+		$[4] = opener;
+		$[5] = sample.epoch;
+		$[6] = sample.id;
+		$[7] = t2;
+	} else t2 = $[7];
+	let t3;
+	if ($[8] !== children || $[9] !== className || $[10] !== stopPropagation || $[11] !== t1 || $[12] !== t2) {
+		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InAppLink, {
+			href: t1,
+			onNavigate: t2,
+			className,
+			stopPropagation,
+			children
+		});
+		$[8] = children;
+		$[9] = className;
+		$[10] = stopPropagation;
+		$[11] = t1;
+		$[12] = t2;
+		$[13] = t3;
+	} else t3 = $[13];
+	return t3;
+};
+// src/app/log-view/tabs/SentinelsTab.tsx
+/** The eval's Sentinels tab, only for an eval whose sentinels recorded stats. */ var useSentinelsTab = (evalSpec, evalStats) => {
+	const $ = (0, import_compiler_runtime.c)(3);
+	const stats = evalStats?.sentinel_stats;
+	if (!stats || Object.keys(stats).length === 0) return;
+	let t0;
+	if ($[0] !== evalSpec || $[1] !== stats) {
+		t0 = {
+			id: kLogViewSentinelsTabId,
+			label: "Sentinels",
+			scrollable: true,
+			content: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelsTab, {
+				evalSpec,
+				stats
+			})
+		};
+		$[0] = evalSpec;
+		$[1] = stats;
+		$[2] = t0;
+	} else t0 = $[2];
+	return t0;
+};
+var SentinelsTab = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(23);
+	const { evalSpec, stats } = t0;
+	const samples = useSelectedSampleSummaries().data;
+	const logFile = useCurrentLogFile();
+	const { showSample, getSampleUrl } = useSampleNavigationActions();
+	let t1;
+	if ($[0] !== getSampleUrl) {
+		t1 = (id, epoch) => {
+			const url = getSampleUrl(id, epoch, kSampleSentinelsTabId);
+			return url ? toFullUrl(routeFromFullUrl(url)) : void 0;
+		};
+		$[0] = getSampleUrl;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== showSample) {
+		t2 = (id_0, epoch_0) => showSample(id_0, epoch_0, kSampleSentinelsTabId);
+		$[2] = showSample;
+		$[3] = t2;
+	} else t2 = $[3];
+	let t3;
+	if ($[4] !== t1 || $[5] !== t2) {
+		t3 = {
+			href: t1,
+			open: t2
+		};
+		$[4] = t1;
+		$[5] = t2;
+		$[6] = t3;
+	} else t3 = $[6];
+	const opener = t3;
+	const proxy = evalSpec?.config.sentinel_proxy;
+	let t4;
+	if ($[7] !== samples) {
+		t4 = samples ? [{
+			label: "Samples",
+			value: String(samples.length)
+		}] : [];
+		$[7] = samples;
+		$[8] = t4;
+	} else t4 = $[8];
+	let t5;
+	if ($[9] !== proxy) {
+		t5 = proxy ? [{
+			label: "Sentinel proxy",
+			value: proxy
+		}] : [];
+		$[9] = proxy;
+		$[10] = t5;
+	} else t5 = $[10];
+	let t6;
+	if ($[11] !== t4 || $[12] !== t5) {
+		t6 = [...t4, ...t5];
+		$[11] = t4;
+		$[12] = t5;
+		$[13] = t6;
+	} else t6 = $[13];
+	const meta = t6;
+	const t7 = evalSpec?.config.sentinel;
+	const t8 = logFile ?? void 0;
+	let t9;
+	if ($[14] !== opener) {
+		t9 = (sample) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OpenSampleLink, {
+			opener,
+			sample,
+			className: SentinelsTab_module_default.openSample,
+			children: "open →"
+		});
+		$[14] = opener;
+		$[15] = t9;
+	} else t9 = $[15];
+	let t10;
+	if ($[16] !== meta || $[17] !== samples || $[18] !== stats || $[19] !== t7 || $[20] !== t8 || $[21] !== t9) {
+		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			className: SentinelsTab_module_default.container,
+			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStatsPanel, {
+				kind: "eval",
+				stats,
+				config: t7,
+				meta,
+				samples,
+				stateKey: t8,
+				renderOpenSample: t9
+			})
+		});
+		$[16] = meta;
+		$[17] = samples;
+		$[18] = stats;
+		$[19] = t7;
+		$[20] = t8;
+		$[21] = t9;
+		$[22] = t10;
+	} else t10 = $[22];
+	return t10;
+};
 var EditTagsDialog_module_default = {
 	chipBox: "_chipBox_yxwie_1",
 	empty: "_empty_yxwie_12",
@@ -158601,9 +160262,9 @@ var MAX_ROWS = 2;
 		t2 = () => {
 			if (!enableCollapse || !rowRef.current) return;
 			const el = rowRef.current;
-			const kids = Array.from(el.children).filter(_temp$17);
+			const kids = Array.from(el.children).filter(_temp$16);
 			if (kids.length < 2) return;
-			const next = nextVisibleCount(kids.map(_temp2$15), Math.min(visibleCount, tags.length), MAX_ROWS);
+			const next = nextVisibleCount(kids.map(_temp2$13), Math.min(visibleCount, tags.length), MAX_ROWS);
 			if (next !== null) setVisibleCount(next);
 		};
 		$[0] = enableCollapse;
@@ -158767,10 +160428,10 @@ var MAX_ROWS = 2;
 	} else t3 = $[5];
 	return t3;
 };
-function _temp$17(kid) {
+function _temp$16(kid) {
 	return kid instanceof HTMLElement;
 }
-function _temp2$15(k) {
+function _temp2$13(k) {
 	return k.offsetTop;
 }
 // src/app/log-view/title-view/TagsField.tsx
@@ -159286,47 +160947,6 @@ var HistoryList_module_default = {
 	ordinalBox: "_ordinalBox_cycy9_310",
 	openSample: "_openSample_cycy9_327"
 };
-// src/app/log-view/tabs/timeline/OpenSampleLink.tsx
-/**
-* A link to a sample: plain clicks open it in place, cmd/ctrl/middle-click
-* open it in a new tab. A button inside the VS Code webview.
-*/ var OpenSampleLink = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(14);
-	const { opener, sample, className, stopPropagation, children } = t0;
-	let t1;
-	if ($[0] !== opener || $[1] !== sample.epoch || $[2] !== sample.id) {
-		t1 = opener.href(sample.id, sample.epoch);
-		$[0] = opener;
-		$[1] = sample.epoch;
-		$[2] = sample.id;
-		$[3] = t1;
-	} else t1 = $[3];
-	let t2;
-	if ($[4] !== opener || $[5] !== sample.epoch || $[6] !== sample.id) {
-		t2 = () => opener.open(sample.id, sample.epoch);
-		$[4] = opener;
-		$[5] = sample.epoch;
-		$[6] = sample.id;
-		$[7] = t2;
-	} else t2 = $[7];
-	let t3;
-	if ($[8] !== children || $[9] !== className || $[10] !== stopPropagation || $[11] !== t1 || $[12] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InAppLink, {
-			href: t1,
-			onNavigate: t2,
-			className,
-			stopPropagation,
-			children
-		});
-		$[8] = children;
-		$[9] = className;
-		$[10] = stopPropagation;
-		$[11] = t1;
-		$[12] = t2;
-		$[13] = t3;
-	} else t3 = $[13];
-	return t3;
-};
 // src/app/log-view/tabs/timeline/timelineData.ts
 /** One palette for dots, collapsed bands, and legend swatches. */ var kStatusColor = {
 	completed: "#2f7d4f",
@@ -159651,7 +161271,7 @@ var rowCategory = (row) => {
 			flush();
 			run = [event];
 			flush();
-		} else if (run.length > 0 && run[run.length - 1].reason === event.reason) run.push(event);
+		} else if (run.at(-1)?.reason === event.reason) run.push(event);
 		else {
 			flush();
 			run = [event];
@@ -159759,6 +161379,7 @@ var byInfo = (row) => {
 	}
 };
 var HistoryList = ({ rows, ordinals, scrollRef, selectedCategories, onToggleCategory, search, onSearchChange, timeDescending, onToggleTimeSort, selectedEventKey, onSelectEvent, washKeys, onHoverRow, sampleOpener }) => {
+	"use no memo";
 	const counts = (0, import_react.useMemo)(() => {
 		const map = /* @__PURE__ */ new Map();
 		for (const row of rows) {
@@ -159767,14 +161388,16 @@ var HistoryList = ({ rows, ordinals, scrollRef, selectedCategories, onToggleCate
 		}
 		return map;
 	}, [rows]);
-	const haystacks = (0, import_react.useMemo)(() => rows.map((row) => rowHaystack(row).toLowerCase()), [rows]);
+	const searchable = (0, import_react.useMemo)(() => rows.map((row) => ({
+		row,
+		haystack: rowHaystack(row).toLowerCase()
+	})), [rows]);
 	const query = (0, import_react.useDeferredValue)(search).trim().toLowerCase();
 	const ordered = (0, import_react.useMemo)(() => {
-		const visible = rows.filter((row, index) => (selectedCategories.size === 0 || selectedCategories.has(rowCategory(row))) && (query === "" || haystacks[index].includes(query)));
+		const visible = searchable.filter(({ row, haystack }) => (selectedCategories.size === 0 || selectedCategories.has(rowCategory(row))) && (query === "" || haystack.includes(query))).map(({ row }) => row);
 		return timeDescending ? visible.reverse() : visible;
 	}, [
-		rows,
-		haystacks,
+		searchable,
 		selectedCategories,
 		query,
 		timeDescending
@@ -160127,6 +161750,7 @@ var HistoryList = ({ rows, ordinals, scrollRef, selectedCategories, onToggleCate
 				},
 				children: virtualizer.getVirtualItems().map((item) => {
 					const row = ordered[item.index];
+					if (row === void 0) return null;
 					const key = rowKey(row);
 					const category = rowCategory(row);
 					const selected = key !== void 0 && selectedEventKey === key;
@@ -160425,7 +162049,7 @@ var TimelineChartBody = (t0) => {
 	useUnmount(t5);
 	let t6;
 	if ($[4] !== markers) {
-		t6 = markers.filter(_temp$16);
+		t6 = markers.filter(_temp$15);
 		$[4] = markers;
 		$[5] = t6;
 	} else t6 = $[5];
@@ -160456,7 +162080,7 @@ var TimelineChartBody = (t0) => {
 	}
 	let maxBinCount = 1;
 	for (const items of termBins.values()) maxBinCount = Math.max(maxBinCount, items.length);
-	const termBottomFor = _temp2$14;
+	const termBottomFor = _temp2$12;
 	const binKey = `${timeWindow.start}:${width}`;
 	if (binHighWater.key !== binKey) setBinHighWater({
 		key: binKey,
@@ -160493,13 +162117,17 @@ var TimelineChartBody = (t0) => {
 		});
 		cursor = cursor + (termPlotBottom + 12);
 	}
-	for (const model of connectionModels) if (lanes[model]) {
-		bands.push({
-			kind: "connections",
-			model,
-			top: cursor
-		});
-		cursor = cursor + kBandHeight;
+	for (const model of connectionModels) {
+		const lane = lanes[model];
+		if (lane) {
+			bands.push({
+				kind: "connections",
+				model,
+				lane,
+				top: cursor
+			});
+			cursor = cursor + kBandHeight;
+		}
 	}
 	const axisY = (bands.length === 0 ? 46 : cursor) + 6;
 	const height = axisY + kAxisHeight;
@@ -160544,9 +162172,9 @@ var TimelineChartBody = (t0) => {
 		onMouseMove: onMove,
 		onMouseLeave: () => setLineHover(null)
 	});
-	const yTicks = _temp4$10;
+	const yTicks = _temp4$9;
 	const renderActive = (band_2) => {
-		const guideMax = samplesGuide.reduce(_temp5$4, 0);
+		const guideMax = samplesGuide.reduce(_temp5$3, 0);
 		const dataMax = activeSeries.reduce(_temp6$2, Math.max(guideMax, 1));
 		const yMax = dataMax * 1.1;
 		const y = (v) => band_2.top + kPlotBottom - v / yMax * 50;
@@ -160601,14 +162229,14 @@ var TimelineChartBody = (t0) => {
 		] }, "band-active");
 	};
 	const renderConnections = (band_3) => {
-		const lane = lanes[band_3.model];
+		const { lane: lane_0 } = band_3;
 		const laneRetunes = retunes[band_3.model] ?? [];
-		const capValues = laneCapValues(lane, laneRetunes, timeWindow.end);
-		const dataMax_0 = Math.max(lane.configuredMax ?? 0, lane.peak, ...capValues, 1);
+		const capValues = laneCapValues(lane_0, laneRetunes, timeWindow.end);
+		const dataMax_0 = Math.max(lane_0.configuredMax ?? 0, lane_0.peak, ...capValues, 1);
 		const yMax_0 = dataMax_0 * 1.1;
 		const y_0 = (v_0) => band_3.top + kPlotBottom - v_0 / yMax_0 * 50;
-		const path_0 = buildStepPath(lane, timeWindow.start, x, y_0, plotRight);
-		const capSegments = capGuideSegments(lane, laneRetunes, timeWindow.end, x, kYAxisWidth, plotRight);
+		const path_0 = buildStepPath(lane_0, timeWindow.start, x, y_0, plotRight);
+		const capSegments = capGuideSegments(lane_0, laneRetunes, timeWindow.end, x, kYAxisWidth, plotRight);
 		return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("g", { children: [
 			/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("text", {
 				className: TimelineChart_module_default.bandLabel,
@@ -160624,7 +162252,7 @@ var TimelineChartBody = (t0) => {
 					})
 				]
 			}),
-			lane.events.filter(_temp7$2).map((e_0, i_0) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("line", {
+			lane_0.events.filter(_temp7$2).map((e_0, i_0) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("line", {
 				className: TimelineChart_module_default.rateLimitLine,
 				x1: x(e_0.timestamp),
 				x2: x(e_0.timestamp),
@@ -160653,8 +162281,8 @@ var TimelineChartBody = (t0) => {
 			lineHover?.bandId === `conn:${band_3.model}` && crosshair(band_3, lineHover, TimelineChart_module_default.hoverDotConnections),
 			lineHitRect(band_3, (event_1) => {
 				const { px: px_2, t: t_3 } = cursorTime(event_1);
-				const value_1 = laneValueAt(lane, t_3);
-				const rateLimit = lane.events.find((e_1) => e_1.reason === "rate_limit" && Math.abs(x(e_1.timestamp) - px_2) <= 3);
+				const value_1 = laneValueAt(lane_0, t_3);
+				const rateLimit = lane_0.events.find((e_1) => e_1.reason === "rate_limit" && Math.abs(x(e_1.timestamp) - px_2) <= 3);
 				setLineHover({
 					bandId: `conn:${band_3.model}`,
 					x: px_2,
@@ -160706,6 +162334,7 @@ var TimelineChartBody = (t0) => {
 						const raw = Math.round(dy / dotPitch);
 						const row_1 = Math.min(sorted.length - 1, Math.max(0, raw));
 						const t_6 = sorted[row_1];
+						if (t_6 === void 0) return;
 						if (popoverCloseTimer.current === null && popover !== null && sameSample(popover.sample, t_6.sample) && popover.status === t_6.status) return;
 						openPopover({
 							sample: t_6.sample,
@@ -161508,10 +163137,10 @@ var SamplePopover = (t0) => {
 	} else t23 = $[103];
 	return t23;
 };
-function _temp$16(m) {
+function _temp$15(m) {
 	return m.postRun;
 }
-function _temp2$14(bins) {
+function _temp2$12(bins) {
 	return Math.max(kPlotBottom, 38 + bins * dotLadderStep(bins).pitch);
 }
 function _temp3$10(band_0, hover, dotClass) {
@@ -161528,7 +163157,7 @@ function _temp3$10(band_0, hover, dotClass) {
 		r: 3
 	})] });
 }
-function _temp4$10(yOf, max) {
+function _temp4$9(yOf, max) {
 	const values = [
 		0,
 		...max >= 4 ? [Math.round(max / 2)] : [],
@@ -161548,7 +163177,7 @@ function _temp4$10(yOf, max) {
 		children: value
 	})] }, `ytick-${value}`));
 }
-function _temp5$4(m_0, s) {
+function _temp5$3(m_0, s) {
 	return Math.max(m_0, s.value);
 }
 function _temp6$2(m_1, p) {
@@ -161767,7 +163396,7 @@ var TimelineTabBody = (t0) => {
 	const runEnd = t5;
 	let t6;
 	if ($[6] !== configUpdates || $[7] !== logUpdates || $[8] !== runEnd) {
-		t6 = withConfigOrdinals([...configMarkers(configUpdates, runEnd), ...logMarkers(logUpdates, runEnd)].sort(_temp$15));
+		t6 = withConfigOrdinals([...configMarkers(configUpdates, runEnd), ...logMarkers(logUpdates, runEnd)].sort(_temp$14));
 		$[6] = configUpdates;
 		$[7] = logUpdates;
 		$[8] = runEnd;
@@ -162158,7 +163787,7 @@ var TimelineTabBody = (t0) => {
 			/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 				className: TimelineTab_module_default.legend,
 				children: [showTerminations && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-					dots.some(_temp2$13) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+					dots.some(_temp2$11) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 						className: TimelineTab_module_default.legendItem,
 						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 							className: TimelineTab_module_default.legendDot,
@@ -162172,7 +163801,7 @@ var TimelineTabBody = (t0) => {
 							style: { background: kStatusColor.cancelled }
 						}), "cancelled"]
 					}),
-					dots.some(_temp4$9) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+					dots.some(_temp4$8) && /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 						className: TimelineTab_module_default.legendItem,
 						children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
 							className: TimelineTab_module_default.legendDot,
@@ -162361,16 +163990,16 @@ var BandChip = (t0) => {
 	} else t5 = $[12];
 	return t5;
 };
-function _temp$15(a, b) {
+function _temp$14(a, b) {
 	return a.time - b.time;
 }
-function _temp2$13(dot_0) {
+function _temp2$11(dot_0) {
 	return dot_0.status === "completed";
 }
 function _temp3$9(dot_1) {
 	return dot_1.status === "cancelled";
 }
-function _temp4$9(dot_2) {
+function _temp4$8(dot_2) {
 	return dot_2.status === "started";
 }
 var LinkButton_module_default = {
@@ -162509,8 +164138,12 @@ var expandGroupedMetrics = (scorers) => {
 				nonGroupedMetrics.push(metric);
 				continue;
 			}
-			if (!metricsByBase.has(baseMetricName)) metricsByBase.set(baseMetricName, []);
-			metricsByBase.get(baseMetricName).push({
+			let group = metricsByBase.get(baseMetricName);
+			if (!group) {
+				group = [];
+				metricsByBase.set(baseMetricName, group);
+			}
+			group.push({
 				...metric,
 				name: normalizeMetricName(metric.name)
 			});
@@ -162745,7 +164378,7 @@ var ScoreGroupTable = (t0) => {
 				scorer: score.scorer + (showReducer && score.reducer ? ` (${score.reducer})` : ""),
 				scoredSamples: score.scoredSamples,
 				unscoredSamples: score.unscoredSamples,
-				metrics: score.metrics.map(_temp$14)
+				metrics: score.metrics.map(_temp$13)
 			});
 			$[6] = showReducer;
 			$[7] = t4;
@@ -162763,7 +164396,7 @@ var ScoreGroupTable = (t0) => {
 			header: name,
 			accessorFn: (row) => row.metrics[i],
 			enableSorting: sortable,
-			cell: _temp2$12
+			cell: _temp2$10
 		});
 		$[8] = sortable;
 		$[9] = t4;
@@ -162802,7 +164435,7 @@ var ScoreGroupTable = (t0) => {
 			header: "Scorer",
 			accessorFn: _temp3$8,
 			enableSorting: sortable,
-			cell: _temp4$8
+			cell: _temp4$7
 		};
 		$[14] = sortable;
 		$[15] = t5;
@@ -163088,10 +164721,10 @@ var LeafHeader = (t0) => {
 	} else t7 = $[27];
 	return t7;
 };
-function _temp$14(m) {
+function _temp$13(m) {
 	return m.value;
 }
-function _temp2$12(t0) {
+function _temp2$10(t0) {
 	const { getValue } = t0;
 	const value = getValue();
 	return value == null ? "" : formatPrettyDecimal(value);
@@ -163099,7 +164732,7 @@ function _temp2$12(t0) {
 function _temp3$8(row_0) {
 	return row_0.scorer;
 }
-function _temp4$8(t0) {
+function _temp4$7(t0) {
 	const { row: row_1 } = t0;
 	return /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", { children: [
 		row_1.original.scorer,
@@ -163163,7 +164796,7 @@ var ResultsPanel = (t0) => {
 			const onlyScorer = expandedScorers.length === 1 ? expandedScorers[0] : void 0;
 			if (onlyScorer) {
 				const showReducer = !!onlyScorer.reducer;
-				const metrics = leadWith(onlyScorer.metrics, onlyScorer.metrics.findIndex(_temp$13));
+				const metrics = leadWith(onlyScorer.metrics, onlyScorer.metrics.findIndex(_temp$12));
 				const primaryMetrics = metrics.slice(0, kMaxPrimaryMetricColumns);
 				const showMore = primaryMetrics.length < metrics.length;
 				const unscoredSamples = onlyScorer.unscoredSamples || 0;
@@ -163190,13 +164823,13 @@ var ResultsPanel = (t0) => {
 				}) : metricsRow;
 				break bb0;
 			} else {
-				const showReducer_0 = expandedScorers.findIndex(_temp2$11) !== -1;
+				const showReducer_0 = expandedScorers.findIndex(_temp2$9) !== -1;
 				const grouped = groupScorers(expandedScorers);
 				if (grouped.length < 1) {
 					t2 = void 0;
 					break bb0;
 				}
-				const holdsHeadline = _temp5$3;
+				const holdsHeadline = _temp5$2;
 				let t3;
 				if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
 					t3 = (group_0) => holdsHeadline(group_0) !== -1;
@@ -163435,20 +165068,20 @@ var ScoringDetail = (t0) => {
 	} else t11 = $[23];
 	return t11;
 };
-function _temp$13(metric) {
+function _temp$12(metric) {
 	return metric.headline;
 }
-function _temp2$11(score) {
+function _temp2$9(score) {
 	return !!score.reducer;
 }
 function _temp3$7(m) {
 	return m.headline;
 }
-function _temp4$7(score_0) {
+function _temp4$6(score_0) {
 	return score_0.metrics.some(_temp3$7);
 }
-function _temp5$3(group) {
-	return group.findIndex(_temp4$7);
+function _temp5$2(group) {
+	return group.findIndex(_temp4$6);
 }
 function _temp6$1(g) {
 	return g.length <= kMaxPrimaryScoreRows;
@@ -163473,7 +165106,7 @@ var CollapsedTitleBar = (t0) => {
 	let t1;
 	if ($[0] !== evalResults || $[1] !== evalSpec?.headline_metric || $[2] !== runningMetrics) {
 		expandedScorers = expandGroupedMetrics(runningMetrics ? displayScorersFromRunningMetrics(runningMetrics) : toDisplayScorers(evalResults?.scores, resolveHeadlineMetric(evalResults, evalSpec?.headline_metric)));
-		t1 = expandedScorers.reduce(_temp$12, 0);
+		t1 = expandedScorers.reduce(_temp$11, 0);
 		$[0] = evalResults;
 		$[1] = evalSpec?.headline_metric;
 		$[2] = runningMetrics;
@@ -163592,7 +165225,7 @@ var InlineMetrics = (t0) => {
 				});
 			});
 		});
-		const ordered = leadWith(items, items.findIndex(_temp2$10));
+		const ordered = leadWith(items, items.findIndex(_temp2$8));
 		t1 = CollapsedTitleBar_module_default.inlineMetrics;
 		t2 = ordered.map(_temp3$6);
 		$[0] = scorers;
@@ -163705,7 +165338,7 @@ var MetricsLink = (t0) => {
 	const grouped = t1;
 	let t2;
 	if ($[2] !== scorers) {
-		t2 = scorers.findIndex(_temp4$6);
+		t2 = scorers.findIndex(_temp4$5);
 		$[2] = scorers;
 		$[3] = t2;
 	} else t2 = $[3];
@@ -163764,10 +165397,10 @@ var MetricsLink = (t0) => {
 	} else t7 = $[12];
 	return t7;
 };
-function _temp$12(n, s) {
+function _temp$11(n, s) {
 	return n + s.metrics.length;
 }
-function _temp2$10(item) {
+function _temp2$8(item) {
 	return item.headline;
 }
 function _temp3$6(item_0) {
@@ -163782,7 +165415,7 @@ function _temp3$6(item_0) {
 		})]
 	}, item_0.key);
 }
-function _temp4$6(s) {
+function _temp4$5(s) {
 	return !!s.reducer;
 }
 var DownloadLogButton_module_default = { downloadLogButton: "_downloadLogButton_fi3zx_1" };
@@ -164079,9 +165712,9 @@ var StatusPanel = (t0) => {
 var PrimaryBar = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(78);
 	const { status, evalResults, runningMetrics, evalSpec, sampleCount, tags } = t0;
-	const streamSamples = useStore(_temp$11);
+	const streamSamples = useStore(_temp$10);
 	const effectiveConfig = useEffectiveEvalConfig();
-	const downloadLogs = useStore(_temp2$9);
+	const downloadLogs = useStore(_temp2$7);
 	const absLogDir = useAbsLogDir();
 	const selectedLogFile = useCurrentLogFile();
 	const logDir = useLogDir();
@@ -164367,10 +166000,10 @@ var PrimaryBar = (t0) => {
 	} else t32 = $[77];
 	return t32;
 };
-function _temp$11(state) {
+function _temp$10(state) {
 	return state.capabilities.streamSamples;
 }
-function _temp2$9(state_0) {
+function _temp2$7(state_0) {
 	return state_0.capabilities.downloadLogs;
 }
 var SecondaryBar_module_default = {
@@ -164605,7 +166238,7 @@ var SecondaryBar_module_default = {
 	} else t7 = $[60];
 	let t8;
 	if ($[61] !== values) {
-		t8 = values.map(_temp$10);
+		t8 = values.map(_temp$9);
 		$[61] = values;
 		$[62] = t8;
 	} else t8 = $[62];
@@ -164618,7 +166251,7 @@ var SecondaryBar_module_default = {
 	} else t10 = $[64];
 	let t11;
 	if ($[65] !== values) {
-		t11 = values.map(_temp2$8);
+		t11 = values.map(_temp2$6);
 		$[65] = values;
 		$[66] = t11;
 	} else t11 = $[66];
@@ -164737,7 +166370,7 @@ var SecondaryBar_module_default = {
 */ var InvalidationStatus = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(9);
 	const { invalidation } = t0;
-	const formatTimestamp = _temp4$5;
+	const formatTimestamp = _temp4$4;
 	const t1 = invalidation.author && `By: ${invalidation.author}`;
 	let t2;
 	if ($[0] !== invalidation.timestamp) {
@@ -164780,10 +166413,10 @@ var SecondaryBar_module_default = {
 	} else t6 = $[8];
 	return t6;
 };
-function _temp$10(val) {
+function _temp$9(val) {
 	return val.size;
 }
-function _temp2$8(val_0) {
+function _temp2$6(val_0) {
 	return val_0.value;
 }
 function _temp3$5(item, index, array) {
@@ -164792,7 +166425,7 @@ function _temp3$5(item, index, array) {
 		children: item.canonicalName
 	}), index < array.length - 1 ? ", " : ""] }, index);
 }
-function _temp4$5(timestamp) {
+function _temp4$4(timestamp) {
 	try {
 		return formatDateTime(new Date(timestamp));
 	} catch {
@@ -164918,6 +166551,29 @@ var TitleView_module_default = {
 	} else t10 = $[34];
 	return t10;
 };
+// src/app/log-view/useWorkspaceTab.ts
+/**
+* The log view's selected tab: the URL's when the log renders it (Error only
+* exists for errored logs), else a default for the log.
+*/ var workspaceTab = (urlTab, renderedTabs, details) => {
+	if (urlTab && renderedTabs.includes(urlTab)) return urlTab;
+	return details !== void 0 && details.status !== "started" && details.sampleCount === 0 ? kLogViewInfoTabId : kLogViewSamplesTabId;
+};
+var useWorkspaceTab = (renderedTabs) => {
+	const $ = (0, import_compiler_runtime.c)(4);
+	const t0 = useLogRouteParams();
+	const t1 = t0.tabId;
+	const t2 = useSelectedLogDetails();
+	let t3;
+	if ($[0] !== renderedTabs || $[1] !== t0.tabId || $[2] !== t2) {
+		t3 = workspaceTab(t1, renderedTabs, t2);
+		$[0] = renderedTabs;
+		$[1] = t0.tabId;
+		$[2] = t2;
+		$[3] = t3;
+	} else t3 = $[3];
+	return t3;
+};
 // src/app/log-view/LogView.tsx
 var LogView = () => {
 	const $ = (0, import_compiler_runtime.c)(21);
@@ -164939,33 +166595,31 @@ var LogView = () => {
 	const errorTabConfig = useErrorTabConfig(selectedLogDetails?.error);
 	const taskTabConfig = useTaskTabConfig(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.results?.early_stopping, selectedLogDetails?.tags, selectedLogDetails?.config_updates);
 	const modelsTabConfig = useModelsTab(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.status, selectedLogDetails?.config_updates);
+	const sentinelsTabConfig = useSentinelsTab(evalSpec, selectedLogDetails?.stats);
 	const timelineTabConfig = useTimelineTab(evalSpec, selectedLogDetails?.stats, selectedLogDetails?.status, selectedLogDetails?.config_updates, selectedLogDetails?.log_updates, selectedLogDetails?.results?.early_stopping);
 	const jsonTabConfig = useJsonTabConfig(selectedLogDetails);
 	const tabs = {
 		samples: samplesTabConfig,
 		task: taskTabConfig,
 		model: modelsTabConfig,
+		...sentinelsTabConfig ? { sentinels: sentinelsTabConfig } : {},
 		timeline: timelineTabConfig,
 		config: intoTabConfig,
 		...selectedLogDetails?.error ? { error: errorTabConfig } : {},
 		json: jsonTabConfig
 	};
-	const scrollRefs = Object.values(tabs).flatMap(_temp$9);
+	const scrollRefs = Object.values(tabs).flatMap(_temp$8);
 	let t1;
 	if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
 		t1 = { stayHiddenOnUpScroll: true };
 		$[2] = t1;
 	} else t1 = $[2];
 	const { hidden: titleCollapsed } = useScrollDirection(scrollRefs, t1);
-	const selectedTab = useStore(_temp2$7);
+	const selectedTab = useWorkspaceTab(Object.values(tabs).map(_temp2$5));
 	const onSampleTerminals = useStore(_temp3$4);
-	const setSelectedTab = useStore(_temp4$4);
 	const onSelected = (e) => {
 		const id = e.currentTarget.id;
-		if (id) {
-			setSelectedTab(id);
-			navigation.selectTab(id);
-		}
+		if (id) navigation.selectTab(id);
 	};
 	if (evalSpec === void 0) {
 		let t2;
@@ -164985,7 +166639,7 @@ var LogView = () => {
 		} else t3 = $[6];
 		return t3;
 	} else {
-		const tabTools = Object.values(tabs).filter((tab_0) => tab_0.id === selectedTab).map(_temp5$2);
+		const tabTools = Object.values(tabs).filter((tab_1) => tab_1.id === selectedTab).map(_temp4$3);
 		const t2 = selectedLogDetails?.plan;
 		const t3 = selectedLogDetails?.results;
 		const t4 = selectedLogDetails?.stats;
@@ -165053,52 +166707,48 @@ var LogView = () => {
 					tabControlsClassName: t12,
 					tabPanelsClassName: t13,
 					children: Object.keys(tabs).map((key) => {
-						const tab_2 = tabs[key];
-						if (tab_2 === void 0) return null;
+						const tab_3 = tabs[key];
+						if (tab_3 === void 0) return null;
 						return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(TabPanel, {
-							id: tab_2.id,
-							title: tab_2.label,
+							id: tab_3.id,
+							title: tab_3.label,
 							onSelected,
-							href: toFullUrlMaybe(navigation.getTabUrl(tab_2.id)),
-							selected: selectedTab === tab_2.id,
-							scrollable: !!tab_2.scrollable,
-							scrollRef: tab_2.scrollable ? tab_2.scrollRef : void 0,
-							className: clsx(tab_2.className),
-							style: { height: tab_2.scrollable ? "100%" : void 0 },
-							children: tab_2.content
-						}, tab_2.id);
+							href: toFullUrlMaybe(navigation.getTabUrl(tab_3.id)),
+							selected: selectedTab === tab_3.id,
+							scrollable: !!tab_3.scrollable,
+							scrollRef: tab_3.scrollable ? tab_3.scrollRef : void 0,
+							className: clsx(tab_3.className),
+							style: { height: tab_3.scrollable ? "100%" : void 0 },
+							children: tab_3.content
+						}, tab_3.id);
 					})
 				})
 			})
 		})] });
 	}
 };
-function _temp$9(tab) {
+function _temp$8(tab) {
 	return tab.scrollRef ? [tab.scrollRef] : [];
 }
-function _temp2$7(state) {
-	return state.app.tabs.workspace;
+function _temp2$5(tab_0) {
+	return tab_0.id;
 }
-function _temp3$4(state_0) {
-	return state_0.sample.terminalsViewOpen;
+function _temp3$4(state) {
+	return state.sample.terminalsViewOpen;
 }
-function _temp4$4(state_1) {
-	return state_1.appActions.setWorkspaceTab;
-}
-function _temp5$2(tab_1) {
-	if (tab_1.tools) return tab_1.tools();
+function _temp4$3(tab_2) {
+	if (tab_2.tools) return tab_2.tools();
 	else return null;
 }
 // src/app/log-view/LogViewLayout.tsx
 /**
 * AppContent component with the main UI layout
 */ var LogViewLayout = () => {
-	const $ = (0, import_compiler_runtime.c)(25);
+	const $ = (0, import_compiler_runtime.c)(24);
 	const { loading: logLoading, error: logError } = useSelectedLogDetail();
-	const showFind = useStore(_temp$8);
-	const setShowFind = useStore(_temp2$6);
-	const nativeFind = useStore(_temp3$3);
-	const hideFind = useStore(_temp4$3);
+	const showFind = useStore(_temp$7);
+	const setShowFind = useStore(_temp2$4);
+	const hideFind = useStore(_temp3$3);
 	const { singleFileMode } = useAppConfig();
 	const { logPath } = useLogRouteParams();
 	const prefix = useRoutePrefix();
@@ -165117,95 +166767,88 @@ function _temp5$2(tab_1) {
 		$[3] = t1;
 	} else t1 = $[3];
 	const openFind = t1;
-	const t2 = !nativeFind;
-	let t3;
-	if ($[4] !== hideFind || $[5] !== showFind || $[6] !== t2) {
-		t3 = {
+	let t2;
+	if ($[4] !== hideFind || $[5] !== showFind) {
+		t2 = {
 			onClose: hideFind,
-			isOpen: showFind,
-			enabled: t2
+			isOpen: showFind
 		};
 		$[4] = hideFind;
 		$[5] = showFind;
 		$[6] = t2;
+	} else t2 = $[6];
+	useFindBandShortcut(openFind, t2);
+	const t3 = singleFileMode ? "single-file-mode" : void 0;
+	let t4;
+	if ($[7] !== t3) {
+		t4 = clsx("app-main-grid", t3, "log-view");
 		$[7] = t3;
-	} else t3 = $[7];
-	useFindBandShortcut(openFind, t3);
-	const t4 = singleFileMode ? "single-file-mode" : void 0;
-	let t5;
-	if ($[8] !== t4) {
-		t5 = clsx("app-main-grid", t4, "log-view");
 		$[8] = t4;
-		$[9] = t5;
-	} else t5 = $[9];
+	} else t4 = $[8];
+	let t5;
+	if ($[9] !== hideFind || $[10] !== showFind) {
+		t5 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
+		$[9] = hideFind;
+		$[10] = showFind;
+		$[11] = t5;
+	} else t5 = $[11];
 	let t6;
-	if ($[10] !== hideFind || $[11] !== showFind) {
-		t6 = showFind ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindBand, { onClose: hideFind }) : "";
-		$[10] = hideFind;
-		$[11] = showFind;
-		$[12] = t6;
-	} else t6 = $[12];
-	let t7;
-	if ($[13] !== logLoading || $[14] !== logPath || $[15] !== navigationUrl || $[16] !== singleFileMode) {
-		t7 = !singleFileMode ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApplicationNavbar, {
+	if ($[12] !== logLoading || $[13] !== logPath || $[14] !== navigationUrl || $[15] !== singleFileMode) {
+		t6 = !singleFileMode ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApplicationNavbar, {
 			fnNavigationUrl: navigationUrl,
 			currentPath: logPath
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LoadingBar, { loading: logLoading });
-		$[13] = logLoading;
-		$[14] = logPath;
-		$[15] = navigationUrl;
-		$[16] = singleFileMode;
-		$[17] = t7;
-	} else t7 = $[17];
-	let t8;
-	if ($[18] !== logError) {
-		t8 = logError ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
+		$[12] = logLoading;
+		$[13] = logPath;
+		$[14] = navigationUrl;
+		$[15] = singleFileMode;
+		$[16] = t6;
+	} else t6 = $[16];
+	let t7;
+	if ($[17] !== logError) {
+		t7 = logError ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "An error occurred while loading this task.",
 			error: logError
 		}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogView, {});
-		$[18] = logError;
-		$[19] = t8;
-	} else t8 = $[19];
-	let t9;
-	if ($[20] !== t5 || $[21] !== t6 || $[22] !== t7 || $[23] !== t8) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindTargetProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[17] = logError;
+		$[18] = t7;
+	} else t7 = $[18];
+	let t8;
+	if ($[19] !== t4 || $[20] !== t5 || $[21] !== t6 || $[22] !== t7) {
+		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ExtendedFindProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(FindTargetProvider, { children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			ref: mainAppRef,
-			className: t5,
+			className: t4,
 			tabIndex: 0,
 			children: [
+				t5,
 				t6,
-				t7,
-				t8
+				t7
 			]
 		}) }) });
+		$[19] = t4;
 		$[20] = t5;
 		$[21] = t6;
 		$[22] = t7;
 		$[23] = t8;
-		$[24] = t9;
-	} else t9 = $[24];
-	return t9;
+	} else t8 = $[23];
+	return t8;
 };
-function _temp$8(state) {
+function _temp$7(state) {
 	return state.app.showFind;
 }
-function _temp2$6(state_0) {
+function _temp2$4(state_0) {
 	return state_0.appActions.setShowFind;
 }
 function _temp3$3(state_1) {
-	return state_1.app.nativeFind;
-}
-function _temp4$3(state_2) {
-	return state_2.appActions.hideFind;
+	return state_1.appActions.hideFind;
 }
 // src/app/log-view/LogViewContainer.tsx
 /**
 * LogContainer component that handles routing to specific logs and tabs.
 * Sample detail URLs are now handled by LogSampleDetailView.
 */ var LogViewContainer = () => {
-	const $ = (0, import_compiler_runtime.c)(15);
-	const { logPath, tabId, sampleUuid, sampleTabId } = useLogRouteParams();
-	const setWorkspaceTab = useStore(_temp$7);
+	const $ = (0, import_compiler_runtime.c)(10);
+	const { logPath, sampleUuid, sampleTabId } = useLogRouteParams();
 	const prefix = useLocation().pathname.startsWith("/tasks/") ? "/tasks" : "/logs";
 	const [searchParams] = useSearchParams();
 	let t0;
@@ -165223,58 +166866,33 @@ function _temp4$3(state_2) {
 		$[4] = t0;
 	} else t0 = $[4];
 	const sampleUuidRedirectUrl = useSampleUuidRedirectUrl(t0);
-	let t1;
-	let t2;
-	if ($[5] !== logPath || $[6] !== setWorkspaceTab || $[7] !== tabId) {
-		t1 = () => {
-			if (!logPath) return;
-			setWorkspaceTab(tabId ?? "samples");
-		};
-		t2 = [
-			logPath,
-			tabId,
-			setWorkspaceTab
-		];
-		$[5] = logPath;
-		$[6] = setWorkspaceTab;
-		$[7] = tabId;
-		$[8] = t1;
-		$[9] = t2;
-	} else {
-		t1 = $[8];
-		t2 = $[9];
-	}
-	(0, import_react.useEffect)(t1, t2);
 	if (sampleUuidRedirectUrl) {
+		let t1;
+		if ($[5] !== searchParams) {
+			t1 = searchParams.toString();
+			$[5] = searchParams;
+			$[6] = t1;
+		} else t1 = $[6];
+		const search = t1;
+		const t2 = search ? `${sampleUuidRedirectUrl}?${search}` : sampleUuidRedirectUrl;
 		let t3;
-		if ($[10] !== searchParams) {
-			t3 = searchParams.toString();
-			$[10] = searchParams;
-			$[11] = t3;
-		} else t3 = $[11];
-		const search = t3;
-		const t4 = search ? `${sampleUuidRedirectUrl}?${search}` : sampleUuidRedirectUrl;
-		let t5;
-		if ($[12] !== t4) {
-			t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Navigate, {
-				to: t4,
+		if ($[7] !== t2) {
+			t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Navigate, {
+				to: t2,
 				replace: true
 			});
-			$[12] = t4;
-			$[13] = t5;
-		} else t5 = $[13];
-		return t5;
+			$[7] = t2;
+			$[8] = t3;
+		} else t3 = $[8];
+		return t3;
 	}
-	let t3;
-	if ($[14] === Symbol.for("react.memo_cache_sentinel")) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogViewLayout, {});
-		$[14] = t3;
-	} else t3 = $[14];
-	return t3;
+	let t1;
+	if ($[9] === Symbol.for("react.memo_cache_sentinel")) {
+		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogViewLayout, {});
+		$[9] = t1;
+	} else t1 = $[9];
+	return t1;
 };
-function _temp$7(state) {
-	return state.appActions.setWorkspaceTab;
-}
 var SampleEventView_module_default = {
 	root: "_root_1hhbn_1",
 	loading: "_loading_1hhbn_7",
@@ -165614,11 +167232,9 @@ function hostDestinationRoute(message) {
 // src/app/routing/loaders/LogLoadController.tsx
 /**
 * Reacts to the selected log's settled details — only the side effects that
-* can't be derived: resetting per-log
-* selection state, and defaulting the workspace tab for empty logs. All
-* fetching lives in the hook/engine. Rendered below the loader gate (by both
-* loader hosts) so the log dir the hook is keyed on is resolved before it
-* runs.
+* can't be derived: resetting per-log selection state. All fetching lives in
+* the hook/engine. Rendered below the loader gate (by both loader hosts) so
+* the log dir the hook is keyed on is resolved before it runs.
 *
 * The effect keys off `details_settled_seq`, not `detail.data` identity: the
 * details cache entry also receives poll-tick merges (running logs), which
@@ -165627,7 +167243,7 @@ function hostDestinationRoute(message) {
 * consumers of this same log — sample-adjacent hooks mounting elsewhere in
 * the tree — must not be able to refire this controller just by mounting).
 */ var LogLoadController = () => {
-	const $ = (0, import_compiler_runtime.c)(11);
+	const $ = (0, import_compiler_runtime.c)(10);
 	const logDir = useLogDir();
 	const selectedLogFile = useCurrentLogFile();
 	let t0;
@@ -165645,43 +167261,36 @@ function hostDestinationRoute(message) {
 	} else t1 = $[3];
 	const settledSeq = useLogFetchState(logDir, t1).data?.details_settled_seq;
 	const clearSelectedScores = useStore(_temp$6);
-	const setWorkspaceTab = useStore(_temp2$5);
 	const detailDataRef = useLatestRef(detail.data);
 	let t2;
 	let t3;
-	if ($[4] !== clearSelectedScores || $[5] !== detailDataRef || $[6] !== selectedLogFile || $[7] !== setWorkspaceTab || $[8] !== settledSeq) {
+	if ($[4] !== clearSelectedScores || $[5] !== detailDataRef || $[6] !== selectedLogFile || $[7] !== settledSeq) {
 		t2 = () => {
 			const details = detailDataRef.current;
 			if (!selectedLogFile || details === void 0 || settledSeq === void 0) return;
 			clearSelectedScores();
-			if (details.status !== "started" && details.sampleCount === 0) setWorkspaceTab(kLogViewInfoTabId);
 		};
 		t3 = [
 			settledSeq,
 			selectedLogFile,
 			clearSelectedScores,
-			setWorkspaceTab,
 			detailDataRef
 		];
 		$[4] = clearSelectedScores;
 		$[5] = detailDataRef;
 		$[6] = selectedLogFile;
-		$[7] = setWorkspaceTab;
-		$[8] = settledSeq;
-		$[9] = t2;
-		$[10] = t3;
+		$[7] = settledSeq;
+		$[8] = t2;
+		$[9] = t3;
 	} else {
-		t2 = $[9];
-		t3 = $[10];
+		t2 = $[8];
+		t3 = $[9];
 	}
 	(0, import_react.useEffect)(t2, t3);
 	return null;
 };
 function _temp$6(state) {
 	return state.logActions.clearSelectedScores;
-}
-function _temp2$5(state_0) {
-	return state_0.appActions.setWorkspaceTab;
 }
 // src/app/routing/loaders/SampleLoadController.tsx
 var kSampleBagKeys = [
@@ -165700,7 +167309,7 @@ var kSampleBagKeys = [
 	const handle = useCurrentSampleHandle();
 	const identity = handle ? `${handle.logFile}:${handle.id}:${handle.epoch}` : void 0;
 	const removeBagsByPrefix = useStore(_temp$5);
-	const clearCollapsedEvents = useStore(_temp2$4);
+	const clearCollapsedEvents = useStore(_temp2$3);
 	const resetEvidenceSelection = useStore(_temp3$2);
 	const setTimelineSelected = useStore(_temp4$2);
 	const setActiveTimelineIndex = useStore(_temp5$1);
@@ -165741,7 +167350,7 @@ var kSampleBagKeys = [
 function _temp$5(state) {
 	return state.appActions.removeBagsByPrefix;
 }
-function _temp2$4(state_0) {
+function _temp2$3(state_0) {
 	return state_0.sampleActions.clearCollapsedEvents;
 }
 function _temp3$2(state_1) {
@@ -166452,14 +168061,13 @@ function _temp$4(timestamp) {
 *
 * Rendering is delegated to SampleDetailComponent.
 */ var SampleDetailView = () => {
-	const $ = (0, import_compiler_runtime.c)(32);
+	const $ = (0, import_compiler_runtime.c)(46);
 	const { singleFileMode } = useAppConfig();
 	const { samplesPath: routeLogPath, sampleId, epoch, tabId } = useSamplesRouteParams();
 	const navigate = useNavigate();
 	const selectedLogFile = useCurrentLogFile();
 	const logDir = useLogDir();
 	const displayedSamples = useStore(_temp$3);
-	const clearSampleTab = useStore(_temp2$3);
 	let t0;
 	bb0: {
 		if (!displayedSamples || !selectedLogFile || !sampleId || !epoch) {
@@ -166506,75 +168114,109 @@ function _temp$4(timestamp) {
 		$[14] = t1;
 	} else t1 = $[14];
 	const siblingRoute = t1;
-	const previousRoute = siblingRoute(-1);
-	const nextRoute = siblingRoute(1);
-	const handlePrevious = () => {
-		if (previousRoute) navigate(previousRoute);
-	};
-	const handleNext = () => {
-		if (nextRoute) navigate(nextRoute);
-	};
-	useUnmount(clearSampleTab);
-	const T0 = SampleDetailComponent;
-	const t2 = !!hasPrevious;
-	const t3 = !!hasNext;
-	const t4 = toFullUrlMaybe(previousRoute);
-	const t5 = toFullUrlMaybe(nextRoute);
+	let T0;
+	let t2;
+	let t3;
+	let t4;
+	let t5;
 	let t6;
-	if ($[15] !== handleNext || $[16] !== handlePrevious || $[17] !== t2 || $[18] !== t3 || $[19] !== t4 || $[20] !== t5) {
-		t6 = {
-			onPrevious: handlePrevious,
-			onNext: handleNext,
-			hasPrevious: t2,
-			hasNext: t3,
-			previousHref: t4,
-			nextHref: t5
-		};
-		$[15] = handleNext;
-		$[16] = handlePrevious;
-		$[17] = t2;
-		$[18] = t3;
-		$[19] = t4;
-		$[20] = t5;
-		$[21] = t6;
-	} else t6 = $[21];
-	const t7 = !singleFileMode;
+	let t7;
 	let t8;
-	if ($[22] !== routeLogPath || $[23] !== t7) {
-		t8 = {
+	let t9;
+	if ($[15] !== epoch || $[16] !== hasNext || $[17] !== hasPrevious || $[18] !== navigate || $[19] !== sampleId || $[20] !== siblingRoute) {
+		const previousRoute = siblingRoute(-1);
+		const nextRoute = siblingRoute(1);
+		const handlePrevious = () => {
+			if (previousRoute) navigate(previousRoute);
+		};
+		const handleNext = () => {
+			if (nextRoute) navigate(nextRoute);
+		};
+		T0 = SampleDetailComponent;
+		t8 = sampleId;
+		t9 = epoch;
+		t2 = handlePrevious;
+		t3 = handleNext;
+		t4 = !!hasPrevious;
+		t5 = !!hasNext;
+		t6 = toFullUrlMaybe(previousRoute);
+		t7 = toFullUrlMaybe(nextRoute);
+		$[15] = epoch;
+		$[16] = hasNext;
+		$[17] = hasPrevious;
+		$[18] = navigate;
+		$[19] = sampleId;
+		$[20] = siblingRoute;
+		$[21] = T0;
+		$[22] = t2;
+		$[23] = t3;
+		$[24] = t4;
+		$[25] = t5;
+		$[26] = t6;
+		$[27] = t7;
+		$[28] = t8;
+		$[29] = t9;
+	} else {
+		T0 = $[21];
+		t2 = $[22];
+		t3 = $[23];
+		t4 = $[24];
+		t5 = $[25];
+		t6 = $[26];
+		t7 = $[27];
+		t8 = $[28];
+		t9 = $[29];
+	}
+	let t10;
+	if ($[30] !== t2 || $[31] !== t3 || $[32] !== t4 || $[33] !== t5 || $[34] !== t6 || $[35] !== t7) {
+		t10 = {
+			onPrevious: t2,
+			onNext: t3,
+			hasPrevious: t4,
+			hasNext: t5,
+			previousHref: t6,
+			nextHref: t7
+		};
+		$[30] = t2;
+		$[31] = t3;
+		$[32] = t4;
+		$[33] = t5;
+		$[34] = t6;
+		$[35] = t7;
+		$[36] = t10;
+	} else t10 = $[36];
+	const t11 = !singleFileMode;
+	let t12;
+	if ($[37] !== routeLogPath || $[38] !== t11) {
+		t12 = {
 			currentPath: routeLogPath,
 			fnNavigationUrl: samplesUrl,
 			bordered: true,
-			breadcrumbsEnabled: t7
+			breadcrumbsEnabled: t11
 		};
-		$[22] = routeLogPath;
-		$[23] = t7;
-		$[24] = t8;
-	} else t8 = $[24];
-	let t9;
-	if ($[25] !== T0 || $[26] !== epoch || $[27] !== sampleId || $[28] !== t6 || $[29] !== t8 || $[30] !== tabId) {
-		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T0, {
-			sampleId,
-			epoch,
-			tabId,
-			navigation: t6,
-			navbarConfig: t8
+		$[37] = routeLogPath;
+		$[38] = t11;
+		$[39] = t12;
+	} else t12 = $[39];
+	let t13;
+	if ($[40] !== T0 || $[41] !== t10 || $[42] !== t12 || $[43] !== t8 || $[44] !== t9) {
+		t13 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(T0, {
+			sampleId: t8,
+			epoch: t9,
+			navigation: t10,
+			navbarConfig: t12
 		});
-		$[25] = T0;
-		$[26] = epoch;
-		$[27] = sampleId;
-		$[28] = t6;
-		$[29] = t8;
-		$[30] = tabId;
-		$[31] = t9;
-	} else t9 = $[31];
-	return t9;
+		$[40] = T0;
+		$[41] = t10;
+		$[42] = t12;
+		$[43] = t8;
+		$[44] = t9;
+		$[45] = t13;
+	} else t13 = $[45];
+	return t13;
 };
 function _temp$3(state) {
 	return state.logs.samplesListState.displayedSamples;
-}
-function _temp2$3(state_0) {
-	return state_0.appActions.clearSampleTab;
 }
 // src/app/shared/samples-grid/useSampleGridState.ts
 /**

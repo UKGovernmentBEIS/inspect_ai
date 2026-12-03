@@ -132,7 +132,9 @@ def score(
            specified scorer and log).
        epochs_reducer (ScoreReducers | None):
            Reducer function(s) for aggregating scores in each sample.
-           Defaults to previously used reducer(s).
+           Defaults to previously used reducer(s). When appending to existing
+           scores, reducer names, parameters, and order must match those
+           reconstructed from the log (mean by default), or `ValueError` is raised.
        model: Optional. Model used for re-scoring (replaces the primary
            model reconstructed from the log header).
        model_roles: Optional. Named model roles used for re-scoring
@@ -274,7 +276,9 @@ async def score_async(
          specified scorer and log).
        epochs_reducer (ScoreReducers  | None):
          Reducer function(s) for aggregating scores in each sample.
-         Defaults to previously used reducer(s).
+         Defaults to previously used reducer(s). When appending to existing
+         scores, reducer names, parameters, and order must match those
+         reconstructed from the log (mean by default), or `ValueError` is raised.
        model: Optional. Model used for re-scoring (replaces the primary
          model reconstructed from the log header).
        model_roles: Optional. Named model roles used for re-scoring
@@ -315,6 +319,41 @@ async def score_async(
             if records_names
             else None
         )
+
+    action = action or "append"
+    reducers = create_reducers(epochs_reducer)
+    if (
+        action == "append"
+        and reducers is not None
+        and log.results is not None
+        and (log.results.scores or log.reductions)
+    ):
+        recorded = log.eval.config.epochs_reducer
+        names = ["mean"] if recorded is None else recorded
+        requested_names = reducer_log_names(reducers)
+        remedy = (
+            "Omit epochs_reducer to keep the existing reduction, or use "
+            "action='overwrite' with all scorers to change it."
+        )
+        if requested_names != names:
+            reason = (
+                f"the log uses {names!r}"
+                if names
+                else "epoch reduction is disabled in the log"
+            )
+            raise ValueError(
+                f"Cannot append scores with epochs_reducer names {requested_names!r}: "
+                f"{reason}. {remedy}"
+            )
+        if [registry_params(r) for r in reducers] != [
+            registry_params(r) for r in create_reducers(names)
+        ]:
+            raise ValueError(
+                f"Cannot append scores: epochs_reducer parameters for {names!r} "
+                f"differ from those reconstructed from the log. {remedy}"
+            )
+        # Preserve the header, including the unnamed result view for implicit mean.
+        reducers = None
 
     # resolve the active model and model_roles for the scoring task context.
     # caller-supplied overrides win; otherwise reconstruct from the log header
@@ -357,9 +396,6 @@ async def score_async(
 
     if not display_type_initialized():
         init_display_type(display or "plain")
-
-    # prime the scoring tasks
-    action = action or "append"
 
     # collect metrics from EvalLog (they may overlap w/ the scorer metrics,
     # that will be taken care of in eval_results). For append, the new scorer
@@ -428,18 +464,17 @@ async def score_async(
         # resolve the scorer metrics onto the scorers
         resolved_scorers = resolve_scorer_metrics(resolved_scorers, log_metrics) or []
 
-        # override epochs_reducer if specified
-        epochs_reducer = create_reducers(epochs_reducer)
-        if epochs_reducer is not None:
-            log.eval.config.epochs_reducer = reducer_log_names(epochs_reducer)
+        # Only first scoring and overwrite can record a new reduction.
+        if reducers is None:
+            reducers = reducers_from_log_header(log)
         else:
-            epochs_reducer = reducers_from_log_header(log)
+            log.eval.config.epochs_reducer = reducer_log_names(reducers)
 
         # compute metrics
         results, reductions = eval_results(
             total_samples,
             list(filter(None, scores)),
-            epochs_reducer,
+            reducers,
             resolved_scorers,
             log_metrics,
             scorer_names if scorer_names is not None else score_names,

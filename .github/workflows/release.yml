@@ -5,7 +5,7 @@ name: Release
 # since the last release, and writes their titles into CHANGELOG.md and the
 # release notes. Merging that PR tags the release and creates the GitHub
 # Release; this workflow then publishes to PyPI and npm, each behind its
-# environment's approval. Once PyPI has the release, it announces it in Slack
+# environment's approval, requested in Slack. Once PyPI has the release, it announces it in Slack
 # and deploys the docs site.
 #
 # Everything runs with GITHUB_TOKEN. Releases, tags and pushes made with it
@@ -213,6 +213,24 @@ jobs:
         if: steps.dist.outputs.count != '0'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
+  # Posts the "awaiting approval" ping once the build passes, so it is sent
+  # only when publish-pypi and publish-npm will wait on their environments,
+  # and deep-links to this run. Un-gated, as in the meridianlabs-ai repos. The
+  # shared action does nothing while SLACK_APPROVALS_WEBHOOK_URL is unset.
+  notify-approval:
+    name: Request approval in Slack
+    needs: [release-please, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: meridianlabs-ai/actions/slack-approval-ping@40b7c888e3a8c34a083e8354099b18d1d7e936a0 # main, 2026-11-02
+        with:
+          webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
+          approvers: "jjallaire dragonstyle epatey"
+          message: ":rocket: *${{ github.repository }}* ${{ needs.release-please.outputs.tag }} — PyPI and npm publish *awaiting approval*."
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   # Waits for the build so npm never gets a version that failed the PyPI gates.
   publish-npm:
     name: Publish to npm
@@ -255,7 +273,7 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: meridianlabs-ai/actions/slack-release-announce@65f1b6bdb9b1af7eb0bc89942c624dd4efef1316 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-release-announce@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-ai ${{ needs.release-please.outputs.tag }} released"
@@ -299,7 +317,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@b63bc2bb3cc6a615e83e27d5465cb87dd27379b9 # main, 2026-11-18
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-18
     with:
       tag: ${{ needs.release-please.outputs.tag }}
       python-version: "3.11"
