@@ -281,10 +281,15 @@ retries left as in production and a single error, where recovery inside
 the SDK must report the same kind. Both runs always run; where
 an SDK does not retry a case itself, they give the same result. The
 adapter decides how an error gets past its SDK, through settings the
-provider already accepts (a model argument turning the SDK's retries
-off, such as `max_retries` for the OpenAI and Anthropic providers, the
-AWS retry settings for Bedrock or `disable_retry` for Grok) or by
-serving the error as many times as the SDK's retry budget. Neither run
+provider already reads (a model argument turning the SDK's retries off,
+such as `max_retries` for the OpenAI and Anthropic providers or
+`disable_retry` for Grok; for Bedrock, botocore's `AWS_MAX_ATTEMPTS`
+environment setting set to 1, which applies because the provider's
+client config sets the adaptive retry mode but no attempt count) or by
+serving the error as many times as the SDK's retry budget. Bedrock takes
+no model argument for this: its client config is fixed in
+`BedrockAPI.generate`, and a `config` model argument collides with it.
+Neither run
 uses a hand-built exception or a production change. The two runs are
 delivery variants within one cell (see the matrix below). Row 4's
 SDK-retry run closes the connection before any response headers, the
@@ -736,8 +741,10 @@ None. The change adds tests, fixtures, capture scripts and a paragraph in
 `AGENTS.md`; no public API, CLI, stored format, log schema or viewer type
 changes. Every first-wave provider is pointed at the player through model
 arguments it already accepts (`base_url`, `use_insecure_channel`,
-`responses_api`, and `streaming` or `stream` as its adapter names), so no
-provider needs a test seam.
+`responses_api`, and `streaming` or `stream` as its adapter names), and
+has its SDK retries turned off through a model argument or, for Bedrock,
+botocore's `AWS_MAX_ATTEMPTS` environment setting, so no provider needs a
+test seam.
 
 The fixture format is a stored format inside the test tree only. It is
 versioned by the schema in the suite; a format change rewrites the
