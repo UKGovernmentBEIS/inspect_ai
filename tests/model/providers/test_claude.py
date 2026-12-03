@@ -268,3 +268,22 @@ def test_bedrock_thinking_differs_from_native(
     caps = bedrock_api.claude_capabilities()
     assert caps is not None
     assert bedrock_api.claude_thinking(caps, config) == bedrock
+
+
+@pytest.mark.parametrize("effort", ["hgh", ""])
+def test_unvalidated_effort_is_sent_unchanged(effort: str) -> None:
+    """An `effort` that bypassed validation reaches the API, which rejects it.
+
+    Only `xhigh` and `max` are lowered to `high`.
+    """
+    config = Config(max_tokens=1, reasoning_tokens=4096).model_copy(
+        update={"effort": effort}
+    )
+
+    api = AnthropicAPI(model_name="claude-opus-4-6", api_key="test-key")
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["output_config"] == {"effort": effort}
+
+    # on a model that rejects the budget, Bedrock thinks adaptively at the effort
+    fields = _bedrock("anthropic.claude-opus-4-8").reasoning_config(config)
+    assert fields["output_config"] == {"effort": effort}

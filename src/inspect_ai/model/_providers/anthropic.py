@@ -1570,7 +1570,7 @@ class AnthropicAPI(ModelAPI):
             betas.append("output-128k-2025-02-19")
 
         if effort is not None:
-            params["output_config"] = OutputConfigParam(effort=effort)  # type: ignore[typeddict-item]  # (no support for 'xhigh' in sdk yet)
+            params["output_config"] = OutputConfigParam(effort=effort)
 
         # config that applies to all models
         if config.stop_seqs is not None:

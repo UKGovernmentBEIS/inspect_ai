@@ -643,7 +643,8 @@ class BedrockAPI(ModelAPI):
                 return Unset()
             case Budget() if isinstance(caps.thinking, DefaultThinking):
                 # the model rejects a budget (the native provider raises)
-                return Adaptive(accepted_effort(caps, config.effort) or "high")
+                effort = accepted_effort(caps, config.effort)
+                return Adaptive("high" if effort is None else effort)
             case Off():
                 # `reasoning_effort="none"` does not turn thinking off here
                 return Unset()

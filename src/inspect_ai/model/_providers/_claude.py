@@ -178,8 +178,9 @@ NEWEST_CLAUDE = _OPUS_4_7
 def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
     """What a release supports, or None if this table doesn't place it.
 
-    The first matching case wins. A minor version newer than those listed
-    keeps the capabilities of the last one listed for its line.
+    The first matching case wins. A 4.x minor that isn't listed is treated as
+    the newest 4.x, and a later point release of a Claude 5 line keeps the
+    capabilities of the last one listed for it.
     """
     match model:
         case ClaudeModel(line=None, major=3, minor=0 | 5):
@@ -258,8 +259,10 @@ def thinks_adaptively(support: ThinkingSupport) -> bool:
 
 
 def accepted_effort(caps: ClaudeCapabilities, effort: Effort | None) -> Effort | None:
-    """`effort`, lowered to `high` if the model doesn't accept it."""
-    return effort if effort is None or effort in caps.efforts else "high"
+    """`effort`, with `xhigh` or `max` lowered to `high` if the model doesn't accept it."""
+    if effort in ("xhigh", "max") and effort not in caps.efforts:
+        return "high"
+    return effort
 
 
 def adaptive_effort(
@@ -272,12 +275,14 @@ def adaptive_effort(
     if not thinks_adaptively(caps.thinking):
         return None
     match reasoning_effort:
-        case None | "none":
-            return None
-        case "minimal":
+        case "minimal" | "low":
             return "low"
-        case _:
+        case "medium" | "high":
+            return reasoning_effort
+        case "xhigh" | "max":
             return accepted_effort(caps, reasoning_effort)
+        case _:
+            return None
 
 
 def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | None:
