@@ -312,8 +312,10 @@ async def test_parked_generate_releases_connection_slot(
     # onto a semaphore an earlier test created with a different limit
     init_concurrency()
     monkeypatch.setattr("inspect_ai._control.pause._HELD_CREDIT_INTERVAL", 0.02)
-    register_eval("e1", 1, task_id="t1")
-    active = _active_sample("s1")
+    # Eval hooks see this id on model calls, so it points back to this test
+    eval_id = "unit-test.tests._control.test_score.test_parked_generate_releases_connection_slot"
+    register_eval(eval_id, 1, task_id="t1")
+    active = _active_sample("s1", eval_id=eval_id)
     model = get_model(
         "mockllm/model", memoize=False, config=GenerateConfig(max_connections=1)
     )
