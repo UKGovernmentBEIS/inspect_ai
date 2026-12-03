@@ -276,7 +276,14 @@ class TestWebSearchFilteringGate:
             "web_search_20250305",
         ]
 
-    @pytest.mark.parametrize("model_name", ["claude-sonnet-4-6", "claude-opus-4-8"])
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "claude-sonnet-4-6",
+            "us.anthropic.claude-opus-4-8",
+            "anthropic.claude-opus-4-6-v1",
+        ],
+    )
     def test_bedrock_uses_external_provider(
         self, model_name: str, monkeypatch: pytest.MonkeyPatch
     ):
@@ -297,9 +304,12 @@ class TestWebSearchFilteringGate:
         assert api.web_search_tool_params(tool) is None
         assert any("web search" in w and "Bedrock" in w for w in warnings)
 
-    def test_bedrock_without_external_provider_raises(self):
+    @pytest.mark.parametrize(
+        "model_name", ["claude-opus-4-8", "global.anthropic.claude-opus-4-8"]
+    )
+    def test_bedrock_without_external_provider_raises(self, model_name: str):
         """With no external provider, web_search has nothing to run on Bedrock."""
-        api = self._api("claude-opus-4-8", "bedrock")
+        api = self._api(model_name, "bedrock")
         with pytest.raises(PrerequisiteError, match="external provider"):
             api.web_search_tool_params(self.WEB_SEARCH_TOOL)
 
