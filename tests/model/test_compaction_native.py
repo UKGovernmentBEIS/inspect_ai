@@ -22,6 +22,7 @@ from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
     Model,
+    ModelOutput,
     ModelUsage,
 )
 from inspect_ai.model._compaction._compaction import compaction
@@ -528,6 +529,70 @@ async def test_failed_compaction_logs_a_compaction_event(
     # the handler's input is unchanged: the next call passes it through
     compacted, _ = await handler.compact_input(messages)
     assert [m.id for m in compacted] == [m.id for m in messages]
+
+
+async def test_failure_after_the_strategy_leaves_the_handler_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure counting the compacted input logs a failed compaction and changes nothing.
+
+    The native call succeeded, but the handler's input, processed messages and
+    token baseline stay as they were, so the next call behaves as before.
+    """
+    _patch_compact(
+        monkeypatch, [ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)]
+    )
+    init_transcript(Transcript())
+    model = get_model("mockllm/model", memoize=False)
+    counted: list[list[str | None]] = []
+
+    async def count_tokens(
+        input: str | list[ChatMessage], config: GenerateConfig | None = None
+    ) -> int:
+        ids = [m.id for m in input] if isinstance(input, list) else [None]
+        counted.append(ids)
+        compacted = isinstance(input, list) and any(
+            isinstance(m.content, list) and isinstance(m.content[0], ContentData)
+            for m in input
+        )
+        # the strategy's own count of its output succeeds; the handler's
+        # count of its final input fails
+        if compacted and sum(ids == c for c in counted) == 2:
+            raise RuntimeError("token-count backend unavailable")
+        return 10
+
+    monkeypatch.setattr(model, "count_tokens", count_tokens)
+    handler = compaction(CompactionNative(threshold=1000), prefix=[], model=model)
+
+    # establish the handler's input and a token baseline
+    messages = _sample_messages()
+    first, _ = await handler.compact_input(messages)
+    await handler.record_output(
+        first,
+        ModelOutput(
+            model="mockllm/model",
+            usage=ModelUsage(input_tokens=50, output_tokens=1, total_tokens=51),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="token-count backend unavailable"):
+        await handler.compact_input(messages, force=True)
+
+    events = transcript().events
+    (failed,) = _compaction_events(events)
+    assert failed.metadata is not None
+    assert "token-count backend unavailable" in failed.metadata["error"]
+    assert failed.tokens_after is None
+    (native,) = _by_id(events, failed.metadata["model_events"])
+    assert native.error is None and native.output.usage is not None
+
+    # the next call sees the handler as it was: its input plus the new
+    # message, with only the new message counted against the baseline
+    added = ChatMessageUser(content="And then?")
+    counted.clear()
+    after, _ = await handler.compact_input([*messages, added])
+    assert [m.id for m in after] == [m.id for m in [*first, added]]
+    assert counted == [[added.id]]
 
 
 @pytest.mark.parametrize("fails", [False, True], ids=["compacted", "not-applied"])
