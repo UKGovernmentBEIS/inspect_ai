@@ -903,32 +903,82 @@ async def model_proxy_server(
             )
         return result
 
+    def _token_bytes(raw_logprobs: list[Any]) -> list[bytes] | None:
+        token_bytes: list[bytes] = []
+        for entry in raw_logprobs:
+            if not isinstance(entry, dict):
+                return None
+            raw = entry.get("bytes")
+            if not isinstance(raw, list):
+                return None
+            if any(
+                not isinstance(b, int) or isinstance(b, bool) or not 0 <= b <= 255
+                for b in raw
+            ):
+                return None
+            token_bytes.append(bytes(raw))
+        return token_bytes
+
     def _iter_text_chunks_with_logprobs(
         text: str, raw_logprobs: Any, max_len: int = 48
     ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[dict[str, Any]]]:
         event_lps = _event_logprobs(raw_logprobs)
-        joined = "".join(lp["token"] for lp in event_lps)
-        if not event_lps or not text.startswith(joined):
+        if not event_lps:
             return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
 
+        joined = "".join(lp["token"] for lp in event_lps)
+        units: list[tuple[str, list[dict[str, Any]]]] = []
+        matched_len = 0
+
+        if text.startswith(joined):
+            units = [(lp["token"], [lp]) for lp in event_lps]
+            matched_len = len(joined)
+        else:
+            tok_bytes = _token_bytes(raw_logprobs)
+            if tok_bytes is None:
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+            try:
+                decoded = b"".join(tok_bytes).decode("utf-8")
+            except UnicodeDecodeError:
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+            if not text.startswith(decoded):
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+
+            # Group consecutive tokens into minimal valid UTF-8 sequences so a
+            # multi-byte character split across BPE tokens is never torn across deltas.
+            pending_bytes = bytearray()
+            pending_lps: list[dict[str, Any]] = []
+            for tb, lp in zip(tok_bytes, event_lps, strict=True):
+                pending_bytes.extend(tb)
+                pending_lps.append(lp)
+                try:
+                    unit_text = pending_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                units.append((unit_text, pending_lps))
+                pending_bytes = bytearray()
+                pending_lps = []
+            if pending_lps:
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+            matched_len = len(decoded)
+
         chunks: list[tuple[str, list[dict[str, Any]]]] = []
-        cur_tokens: list[str] = []
+        cur_texts: list[str] = []
         cur_lps: list[dict[str, Any]] = []
         cur_len = 0
-        for lp in event_lps:
-            tok = lp["token"]
-            if cur_lps and cur_len + len(tok) > max_len:
-                chunks.append(("".join(cur_tokens), cur_lps))
-                cur_tokens = []
+        for unit_text, unit_lps in units:
+            if cur_lps and cur_len + len(unit_text) > max_len:
+                chunks.append(("".join(cur_texts), cur_lps))
+                cur_texts = []
                 cur_lps = []
                 cur_len = 0
-            cur_tokens.append(tok)
-            cur_lps.append(lp)
-            cur_len += len(tok)
+            cur_texts.append(unit_text)
+            cur_lps.extend(unit_lps)
+            cur_len += len(unit_text)
         if cur_lps:
-            chunks.append(("".join(cur_tokens), cur_lps))
+            chunks.append(("".join(cur_texts), cur_lps))
 
-        remainder = text[len(joined) :]
+        remainder = text[matched_len:]
         if remainder:
             for chunk in _iter_chunks(remainder, max_len):
                 chunks.append((chunk, []))

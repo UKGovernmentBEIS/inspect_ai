@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
+import json
 from typing import Any
 
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice, ChoiceLogprobs
 from openai.types.chat.chat_completion_token_logprob import (
@@ -611,3 +615,171 @@ async def test_responses_bridge_returns_host_enabled_logprobs_without_client_inc
     assert isinstance(part, ResponseOutputText)
     assert part.logprobs is not None
     assert [lp.token for lp in part.logprobs] == ["Hello", " 世界", "!"]
+
+
+async def test_responses_bridge_to_sdk_streaming_split_utf8_logprobs() -> None:
+    """Split UTF-8 BPE tokens survive bridge -> proxy -> OpenAI SDK stream and get_final_response()."""
+    try:
+        proxy_mod = importlib.import_module("inspect_sandbox_tools._agent_bridge.proxy")
+    except Exception:
+        pytest.skip("inspect_sandbox_tools not installed in this environment")
+    model_proxy_server = proxy_mod.model_proxy_server
+
+    # Place multi-byte UTF-8 characters split across 2, 3, and 4 BPE tokens
+    # right across the proxy's 48-char streaming chunk boundary.
+    prefix = "Streaming split UTF-8 characters across chunk: "  # 47 chars
+    e_acute = "é".encode("utf-8")  # 2 bytes: [0xC3, 0xA9]
+    euro = "€".encode("utf-8")  # 3 bytes: [0xE2, 0x82, 0xAC]
+    rocket = "🚀".encode("utf-8")  # 4 bytes: [0xF0, 0x9F, 0x9A, 0x80]
+    suffix = " done!"
+    full_text = f"{prefix}é€🚀{suffix}"
+    assert len(prefix) == 47
+
+    split_tokens = [
+        Logprob(
+            token=prefix,
+            bytes=list(prefix.encode("utf-8")),
+            logprob=-0.1,
+            top_logprobs=[
+                TopLogprob(
+                    token=prefix,
+                    bytes=list(prefix.encode("utf-8")),
+                    logprob=-0.1,
+                )
+            ],
+        ),
+        Logprob(token="\ufffd", bytes=[e_acute[0]], logprob=-0.2),
+        Logprob(token="\ufffd", bytes=[e_acute[1]], logprob=-0.25),
+        Logprob(token="\ufffd", bytes=[euro[0]], logprob=-0.3),
+        Logprob(token="\ufffd", bytes=[euro[1]], logprob=-0.35),
+        Logprob(token="\ufffd", bytes=[euro[2]], logprob=-0.4),
+        Logprob(token="\ufffd", bytes=[rocket[0]], logprob=-0.5),
+        Logprob(token="\ufffd", bytes=[rocket[1]], logprob=-0.55),
+        Logprob(token="\ufffd", bytes=[rocket[2]], logprob=-0.6),
+        Logprob(token="\ufffd", bytes=[rocket[3]], logprob=-0.65),
+        Logprob(
+            token=suffix,
+            bytes=list(suffix.encode("utf-8")),
+            logprob=-0.7,
+            top_logprobs=[
+                TopLogprob(
+                    token=suffix,
+                    bytes=list(suffix.encode("utf-8")),
+                    logprob=-0.7,
+                ),
+                TopLogprob(
+                    token=" ok!",
+                    bytes=list(b" ok!"),
+                    logprob=-1.9,
+                ),
+            ],
+        ),
+    ]
+
+    usage = ModelUsage(input_tokens=5, output_tokens=len(split_tokens), total_tokens=16)
+    model = get_model(
+        "mockllm/model",
+        memoize=False,
+        custom_outputs=[
+            ModelOutput(
+                model="mockllm/model",
+                choices=[
+                    ChatCompletionChoice(
+                        message=ChatMessageAssistant(content=full_text),
+                        stop_reason="stop",
+                        logprobs=Logprobs(content=split_tokens),
+                    )
+                ],
+                usage=usage,
+            )
+        ],
+    )
+    bridge = AgentBridge(
+        AgentState(messages=[ChatMessageUser(content="Stream UTF-8")]),
+        model_aliases={"scaffold": model},
+        forward_generation_config=True,
+    )
+
+    async def bridge_service(method: str, **params: Any) -> dict[str, Any]:
+        assert method == "generate_responses"
+        resp = await inspect_responses_api_request(
+            params["json_data"],
+            params.get("headers"),
+            internal_web_search_providers(),
+            default_code_execution_providers(),
+            bridge,
+        )
+        return resp.model_dump(mode="json")
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=bridge_service
+    )
+    handler = server.routes["POST"]["/v1/responses"]
+
+    class InProcessProxyTransport(httpx2.AsyncBaseTransport):
+        async def handle_async_request(
+            self, request: httpx2.Request
+        ) -> httpx2.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            res = await handler({"json": body, "headers": dict(request.headers)})
+            stream_gen = res["body_iter"]
+            chunks = [chunk async for chunk in stream_gen]
+            return httpx2.Response(
+                status_code=res["status"],
+                headers=res.get("headers", {}),
+                content=b"".join(chunks),
+            )
+
+    client = AsyncOpenAI(
+        base_url="http://in-process-proxy/v1",
+        api_key="test",
+        http_client=httpx2.AsyncClient(transport=InProcessProxyTransport()),
+    )
+
+    delta_events: list[Any] = []
+    done_events: list[Any] = []
+    async with client.responses.stream(
+        model="scaffold",
+        input="Stream UTF-8",
+        include=["message.output_text.logprobs"],
+        top_logprobs=2,
+    ) as stream:
+        async for event in stream:
+            if event.type == "response.output_text.delta":
+                delta_events.append(event)
+            elif event.type == "response.output_text.done":
+                done_events.append(event)
+        final_response = await stream.get_final_response()
+
+    # Must span multiple chunks without splitting any multi-byte character
+    assert len(delta_events) >= 2
+    assert "".join(e.delta for e in delta_events) == full_text
+    for event in delta_events:
+        assert "\ufffd" not in event.delta
+        assert len(event.logprobs) > 0
+
+    expected_event_pairs = [(lp.token, lp.logprob) for lp in split_tokens]
+    delta_pairs = [
+        (lp.token, lp.logprob) for event in delta_events for lp in event.logprobs
+    ]
+    assert delta_pairs == expected_event_pairs
+
+    assert len(done_events) == 1
+    assert done_events[0].text == full_text
+    assert [(lp.token, lp.logprob) for lp in done_events[0].logprobs] == (
+        expected_event_pairs
+    )
+
+    assert len(final_response.output) == 1
+    final_msg = final_response.output[0]
+    assert final_msg.type == "message"
+    final_part = final_msg.content[0]
+    assert isinstance(final_part, ResponseOutputText)
+    assert final_part.text == full_text
+    assert final_part.logprobs is not None
+    assert len(final_part.logprobs) == len(split_tokens)
+    assert [lp.bytes for lp in final_part.logprobs] == [lp.bytes for lp in split_tokens]
+    assert [(t.token, t.logprob) for t in final_part.logprobs[-1].top_logprobs] == [
+        (suffix, -0.7),
+        (" ok!", -1.9),
+    ]
