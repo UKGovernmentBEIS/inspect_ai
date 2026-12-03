@@ -27,6 +27,7 @@ from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
     Model,
+    ModelUsage,
     get_model,
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
@@ -401,6 +402,95 @@ async def test_openai_failed_compaction_links_the_error_response() -> None:
     (event,) = [e for e in events if isinstance(e, ModelEvent) and e.uuid == event_id]
     assert event.call is not None and event.call.error
     assert "HTTP 404" in json.dumps(event.call.response)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        [],
+        [
+            {
+                "id": "kept_user",
+                "type": "message",
+                "role": "user",
+                "status": "completed",
+                "content": [{"type": "input_text", "text": "hello"}],
+            }
+        ],
+    ],
+    ids=["no-output", "no-compaction-item"],
+)
+async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
+    monkeypatch: pytest.MonkeyPatch, output: list[dict[str, Any]]
+) -> None:
+    """A billed compact response with no compaction item fails, counting its usage once.
+
+    The usage reaches the failed event, the token limit, the sample's model
+    usage and the usage hook.
+    """
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+    from inspect_ai.model._model import init_sample_model_usage, sample_model_usage
+    from inspect_ai.util import token_limit
+
+    compact_requests = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal compact_requests
+        if request.url.path.endswith("/input_tokens"):
+            body = {"object": "response.input_tokens", "input_tokens": 100}
+            return httpx2.Response(200, json=body, request=request)
+        assert request.url.path == "/v1/responses/compact"
+        compact_requests += 1
+        body = {
+            "id": "resp_compact",
+            "object": "response.compaction",
+            "created_at": 0,
+            "output": output,
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    hooked: list[ModelUsage] = []
+
+    async def emit_model_usage(
+        model_name: str, usage: ModelUsage, call_duration: float
+    ) -> None:
+        hooked.append(usage)
+
+    monkeypatch.setattr("inspect_ai.hooks._hooks.emit_model_usage", emit_model_usage)
+    init_transcript(Transcript())
+    init_sample_model_usage()
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        handler = compaction(CompactionNative(threshold=1000), [], model=model)
+        with token_limit(10_000) as limit:
+            with pytest.raises(NotImplementedError, match="has no compaction item"):
+                await handler.compact_input(
+                    [ChatMessageUser(content="hello")], force=True
+                )
+
+    assert compact_requests == 1
+    events = transcript().events
+    (event,) = [e for e in events if isinstance(e, ModelEvent)]
+    assert event.error is not None and "has no compaction item" in event.error
+    assert event.output.empty
+    assert event.output.usage is not None
+    assert event.output.usage.total_tokens == 110
+    assert limit.usage == 110
+    assert sample_model_usage()["openai/test"].total_tokens == 110
+    assert [u.total_tokens for u in hooked] == [110]
+    (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert failed.metadata is not None
+    assert failed.metadata["model_events"] == [event.uuid]
 
 
 @pytest.mark.anyio

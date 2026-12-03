@@ -13,6 +13,7 @@ from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util.content import ContentData, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.event import CompactionEvent, Event, ModelEvent
+from inspect_ai.log._recover._reconstruct import MessageAccumulator
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -27,7 +28,7 @@ from inspect_ai.model._compaction._compaction import compaction
 from inspect_ai.model._compaction.auto import CompactionAuto
 from inspect_ai.model._compaction.edit import CompactionEdit
 from inspect_ai.model._compaction.native import CompactionNative
-from inspect_ai.model._model import get_model
+from inspect_ai.model._model import CompactionNotApplied, get_model
 from inspect_ai.model._providers.anthropic import (
     CONTEXT_MANAGEMENT,
     EDITS,
@@ -529,24 +530,45 @@ async def test_failed_compaction_logs_a_compaction_event(
     assert [m.id for m in compacted] == [m.id for m in messages]
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["compacted", "not-applied"])
 async def test_compaction_in_a_final_scope_keeps_the_scope_origin(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fails: bool
 ) -> None:
-    """Inside a scorer's final scope the event's origin stays "scorer"; the link finds it."""
+    """Inside a scorer's final scope the event's origin stays "scorer".
+
+    The link finds it, and log recovery still takes the generation before it
+    as the conversation and the output.
+    """
+    usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
     _patch_compact(
-        monkeypatch, [ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)]
+        monkeypatch,
+        [usage],
+        fail=[CompactionNotApplied("nothing compacted", usage)] if fails else None,
     )
     init_transcript(Transcript())
     model = get_model("mockllm/model")
+    generated = await model.generate(_sample_messages())
     handler = compaction(CompactionNative(threshold=1_000_000), prefix=[], model=model)
     with sentinel_scope("scorer", final=True):
-        await handler.compact_input(_sample_messages(), force=True)
+        if fails:
+            with pytest.raises(NotImplementedError, match="nothing compacted"):
+                await handler.compact_input(_sample_messages(), force=True)
+        else:
+            await handler.compact_input(_sample_messages(), force=True)
 
     events = transcript().events
     (event,) = _compaction_events(events)
     assert event.metadata is not None
+    assert ("error" in event.metadata) is fails
     (linked,) = _by_id(events, event.metadata["model_events"])
     assert linked.origin == "scorer"
+    assert linked.output.empty and linked.output.usage == usage
+
+    accumulator = MessageAccumulator()
+    accumulator.process_events(list(events))
+    messages, output = accumulator.result()
+    assert output.completion == generated.completion
+    assert messages[-1].text == generated.completion
 
 
 async def test_compaction_without_model_calls_links_none() -> None:

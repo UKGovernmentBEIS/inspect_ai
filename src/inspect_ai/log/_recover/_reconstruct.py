@@ -10,6 +10,7 @@ from typing import Any, Literal, cast, get_args
 from pydantic import JsonValue, TypeAdapter
 from shortuuid import uuid as _shortuuid
 
+from inspect_ai._sentinel._scope import is_agent_turn
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
 from inspect_ai.dataset._dataset import Sample
@@ -488,9 +489,10 @@ class MessageAccumulator:
     from an older log without the field falls back to the most recent
     ModelEvent's role.
 
-    A native compaction request's ModelEvent (`origin="compaction"`, no
-    output message) is not a turn, so the last turn before it stays the
-    conversation and the output; a failed compaction is no boundary.
+    A call that is not an agent turn and returned no message, such as a
+    native compaction request, is not part of the conversation, so the last
+    turn before it stays the conversation and the output (see
+    `_adds_no_turn`); a failed compaction is no boundary.
     """
 
     def __init__(self) -> None:
@@ -506,7 +508,7 @@ class MessageAccumulator:
         """Feed a batch of deserialized events (typically one segment)."""
         for event in events:
             if isinstance(event, ModelEvent):
-                if event.origin == "compaction" and event.output.empty:
+                if _adds_no_turn(event):
                     continue
                 if not self._primary_role_set:
                     self._primary_role = event.role
@@ -554,6 +556,21 @@ class MessageAccumulator:
         if self._last_model_event is not None:
             merged.extend(_segment_messages(self._last_model_event))
         return merged, self._output
+
+
+def _adds_no_turn(event: ModelEvent) -> bool:
+    """Whether a model call returned no message outside the agent's turns.
+
+    Native compaction's events have no message and a non-agent origin, which
+    is `"compaction"` or, inside a final scope such as a scorer's, that
+    scope's origin. An agent turn with no message (e.g. a sentinel's refusal)
+    and logs that predate `origin` are kept.
+    """
+    return (
+        event.output.empty
+        and event.origin is not None
+        and not is_agent_turn(event.origin)
+    )
 
 
 def _extract_messages_from_events(
