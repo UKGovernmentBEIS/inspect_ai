@@ -29,6 +29,7 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import Self, override
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.working import SampleTiming, sample_timing, sample_wait
 
@@ -907,6 +908,32 @@ def suspend_cost_limit() -> AbstractContextManager[None]:
             await generate()
     """
     return cost_limit_tree.suspended()
+
+
+class UnmeteredCallError(PrerequisiteError):
+    """A model call under a cost limit that the limit cannot meter.
+
+    Raised before dispatch for a call to a model with no cost data of its
+    own, so nothing is spent. It is not a `LimitExceededError`: no limit
+    owner catches it, nothing is marked, and it is never retried as a model
+    attempt. When it reaches the sample runner the sample fails with it.
+    """
+
+
+def under_cost_limit() -> bool:
+    """Whether a model call made here is under a cost limit.
+
+    True when cost is not suspended (see `suspend_cost_limit()`) and an
+    active cost limit has a budget (a limit that is not `None`).
+    """
+    if cost_limit_tree.is_suspended():
+        return False
+    node = cost_limit_tree.get()
+    while node is not None:
+        if node.limit is not None:
+            return True
+        node = node.parent
+    return False
 
 
 def message_limit(limit: int | None) -> _MessageLimit:
