@@ -1,4 +1,5 @@
 import pytest
+from test_helpers.live_models import OPENAI_MODEL
 from test_helpers.utils import (
     skip_if_no_google,
     skip_if_no_openai,
@@ -81,7 +82,7 @@ async def test_different_provider_params_different_cache():
 @skip_if_no_openai
 async def test_context_manager():
     """Test the async context manager functionality."""
-    async with get_model("openai/gpt-4o-mini") as model:
+    async with get_model(OPENAI_MODEL) as model:
         await model.generate("Say hello")
 
     # Verify the model was closed
@@ -92,7 +93,7 @@ async def test_context_manager():
 @skip_if_no_openai
 async def test_context_manager_async_required():
     with pytest.raises(RuntimeError, match="require an async close"):
-        with get_model("openai/gpt-4o-mini") as model:
+        with get_model(OPENAI_MODEL) as model:
             await model.generate("Say hello")
 
 

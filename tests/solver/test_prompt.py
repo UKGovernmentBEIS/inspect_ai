@@ -1,3 +1,4 @@
+from test_helpers.live_models import OPENAI_MODEL
 from test_helpers.utils import skip_if_no_openai
 
 from inspect_ai import Task, eval
@@ -90,7 +91,7 @@ def test_user_and_assistant_message():
             user_message("I meant 'hello'"),
         ],
     )
-    log = eval(task, model="openai/gpt-4o-mini")[0]
+    log = eval(task, model=OPENAI_MODEL)[0]
     assert log.status == "success"
     assert log.samples
     assert log.samples[0].messages[1].text == ASSISTANT_MESSAGE

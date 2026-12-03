@@ -8,6 +8,7 @@ from typing import Any, Generator
 import anyio
 import pytest
 from test_helpers.limits import check_limit_event, find_limit_event
+from test_helpers.live_models import ANTHROPIC_MODEL, OPENAI_MODEL
 from test_helpers.tools import addition
 from test_helpers.utils import (
     flaky_retry,
@@ -1742,12 +1743,12 @@ def _check_live_working_time(model: str) -> None:
 
 @skip_if_no_openai
 def test_live_openai_working_time() -> None:
-    _check_live_working_time("openai/gpt-4o-mini")
+    _check_live_working_time(OPENAI_MODEL)
 
 
 @skip_if_no_anthropic
 def test_live_anthropic_working_time() -> None:
-    _check_live_working_time("anthropic/claude-haiku-4-5")
+    _check_live_working_time(ANTHROPIC_MODEL)
 
 
 @skip_if_no_google

@@ -4,6 +4,7 @@ from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
+from test_helpers.live_models import ANTHROPIC_MODEL
 from test_helpers.output_cache import check_output_cache_round_trip
 from test_helpers.utils import (
     setenv_if_unset,
@@ -39,7 +40,7 @@ from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
 @skip_if_no_anthropic
 async def test_anthropic_api() -> None:
     model = get_model(
-        "anthropic/claude-sonnet-4-6",
+        ANTHROPIC_MODEL,
         config=GenerateConfig(
             frequency_penalty=0.0,
             stop_seqs=None,
@@ -59,9 +60,7 @@ async def test_anthropic_api() -> None:
 async def test_anthropic_output_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    await check_output_cache_round_trip(
-        "anthropic/claude-haiku-4-5", monkeypatch, tmp_path
-    )
+    await check_output_cache_round_trip(ANTHROPIC_MODEL, monkeypatch, tmp_path)
 
 
 @skip_if_no_anthropic
@@ -562,7 +561,7 @@ def test_anthropic_should_retry() -> None:
     from anthropic import APIStatusError
 
     # scaffold for should_retry
-    model = get_model("anthropic/claude-sonnet-4-6")
+    model = get_model(ANTHROPIC_MODEL)
     response = httpx2.Response(
         status_code=405, request=httpx2.Request("GET", "https://example.com")
     )
@@ -733,7 +732,7 @@ async def test_anthropic_generate_handles_midstream_content_filter(
 @skip_if_no_anthropic
 async def test_anthropic_count_tokens_single_tool_call() -> None:
     """Test counting tokens for a single assistant message with one tool call."""
-    model = get_model("anthropic/claude-sonnet-4-6")
+    model = get_model(ANTHROPIC_MODEL)
 
     # Create an assistant message with a single tool call (no tool result)
     assistant_msg = ChatMessageAssistant(
@@ -755,7 +754,7 @@ async def test_anthropic_count_tokens_single_tool_call() -> None:
 @skip_if_no_anthropic
 async def test_anthropic_count_tokens_multiple_tool_calls() -> None:
     """Test counting tokens for a single assistant message with multiple tool calls."""
-    model = get_model("anthropic/claude-sonnet-4-6")
+    model = get_model(ANTHROPIC_MODEL)
 
     # Create an assistant message with multiple tool calls (no tool results)
     assistant_msg = ChatMessageAssistant(
@@ -787,7 +786,7 @@ async def test_anthropic_count_tokens_multiple_tool_calls() -> None:
 @skip_if_no_anthropic
 async def test_anthropic_count_tokens_single_tool_result() -> None:
     """Test counting tokens for a single tool result message (no preceding tool use)."""
-    model = get_model("anthropic/claude-sonnet-4-6")
+    model = get_model(ANTHROPIC_MODEL)
 
     # Create a tool result message without a preceding assistant message
     tool_msg = ChatMessageTool(

@@ -49,6 +49,13 @@ an opt-in switch: `ENABLE_BEDROCK_TESTS`, `ENABLE_VERTEX_TESTS`. Azure-hosted
 OpenAI and Mistral skip on their `AZUREAI_*` variables without the `api`
 marker. When unsure, read the decorator on the test.
 
+Live tests that work with any model from a provider take it from
+`tests/test_helpers/live_models.py`. To run them against another model, set
+`INSPECT_TEST_OPENAI_MODEL` or `INSPECT_TEST_ANTHROPIC_MODEL` to a full model
+name such as `openai/gpt-5.6-luna`. When a provider retires a default, change
+it there. A test that depends on one model, API or feature keeps its own
+model name.
+
 A provider file's tests often gate on several keys. With only
 `OPENAI_API_KEY` set, `test_openai*.py` still reports skips for Together,
 Bedrock, vLLM, and reasoning-summary access. Those are expected. A skip

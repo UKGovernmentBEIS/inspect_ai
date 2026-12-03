@@ -14,6 +14,7 @@ import anyio
 import pytest
 import tenacity
 from tenacity.wait import WaitBaseT
+from test_helpers.live_models import ANTHROPIC_MODEL
 from test_helpers.utils import (
     skip_if_no_anthropic,
     skip_if_no_google,
@@ -890,7 +891,7 @@ async def test_generate_loop_forwards_on_stream() -> None:
 @skip_if_no_anthropic
 async def test_anthropic_on_stream_live() -> None:
     collector = Collector()
-    model = get_model("anthropic/claude-haiku-4-5")
+    model = get_model(ANTHROPIC_MODEL)
     # max_tokens below the auto-streaming threshold (8192) and no thinking:
     # only the on_stream callback can be what turns streaming on
     output = await model.generate(
