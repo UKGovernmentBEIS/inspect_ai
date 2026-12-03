@@ -34,13 +34,21 @@ from inspect_ai._util import asyncfiles
 from inspect_ai._util.file import file, filesystem
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
-from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
+from inspect_ai.event import (
+    Event,
+    InfoEvent,
+    ModelEvent,
+    SpanBeginEvent,
+    SpanEndEvent,
+    ToolEvent,
+)
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import (
     EvalLog,
     EvalSample,
     ProvenanceData,
     invalidate_samples,
+    resolve_sample_attachments,
 )
 from inspect_ai.model import (
     ChatMessage,
@@ -500,6 +508,52 @@ def test_sample_retry_of_a_sourced_sample(
     assert sample.error_retries is not None and len(sample.error_retries) == 1
     assert _first_call_assistant_turns(sample) == turns
     assert _first_tool_result(sample) == f"resume origin: {origin}"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "checkpoint_id,fail_at,origin",
+    [(2, None, "source"), (3, 2, "retry"), (None, 2, "retry")],
+    ids=["sourced", "retry-of-a-sourced-sample", "ordinary-retry"],
+)
+def test_resume_event_says_where_the_state_came_from(
+    first_log: EvalLog,
+    tmp_path: Path,
+    checkpoint_id: int | None,
+    fail_at: int | None,
+    origin: str,
+) -> None:
+    """The retries fail after one checkpoint of their own and resume from it."""
+    assert first_log.location is not None
+    log = eval(
+        counting(fail_at=fail_at),
+        retry_on_error=1,
+        log_dir=str(tmp_path),
+        checkpoint=None
+        if checkpoint_id is None
+        else _source(first_log.location, sample_id=1, checkpoint_id=checkpoint_id),
+    )[0]
+
+    assert log.status == "success", log.error
+    [data] = [
+        e.data
+        # the log stores the long source path as an attachment
+        for e in _after_restore(resolve_sample_attachments(_only_sample(log)))
+        if isinstance(e, InfoEvent)
+        and e.source == "checkpoint"
+        and isinstance(e.data, dict)
+        and e.data.get("event") == "resume"
+    ]
+    source = CheckpointSourceRecord(
+        log=first_log.location, sample_id=1, epoch=1, checkpoint_id=2
+    )
+    assert data == {
+        "event": "resume",
+        "attempt": "resume",
+        "report": None,
+        "origin": origin,
+        "source": source.model_dump(mode="json") if origin == "source" else None,
+    }
 
 
 @pytest.mark.slow

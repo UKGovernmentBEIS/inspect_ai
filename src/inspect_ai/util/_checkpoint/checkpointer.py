@@ -23,9 +23,12 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypeVar
 
 from inspect_ai.util._checkpoint.report import ResumeReport
+
+if TYPE_CHECKING:
+    from inspect_ai.util._checkpoint._layout.schemas import CheckpointSourceRecord
 
 T = TypeVar("T")
 
@@ -45,9 +48,14 @@ class ResumeCheckpoint:
     origin: Literal["retry", "source"] = "retry"
     """``"source"`` when the resume starts from a checkpoint copied from
     another eval's sample and nothing has been committed since."""
-    sourced: bool = False
-    """The sample's checkpoints dir holds a source record (it was seeded
-    from a checkpoint source), whatever was committed since."""
+    source: CheckpointSourceRecord | None = None
+    """The sample's source record, when its checkpoints dir holds one (it
+    was seeded from a checkpoint source), whatever was committed since."""
+
+    @property
+    def sourced(self) -> bool:
+        """The sample's checkpoints dir was seeded from a checkpoint source."""
+        return self.source is not None
 
 
 class Checkpointer(Protocol):
