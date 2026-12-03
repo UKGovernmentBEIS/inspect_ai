@@ -38,13 +38,15 @@ checkpoint in this attempt or it runs fresh.
 The second entry point, ``copy_source_payload``, seeds one sample's dirs
 from a checkpoint of a sample in another eval (a ``CheckpointSource``)
 when an eval starts, not when it is retried. It copies the source sample
-dir once per epoch, cut at the chosen checkpoint, and adds a source
-record (``source.json``) to each copy. It runs before ``log_start`` for
-the same reason as the retry copy, and only reads the source.
+dir, cut at the chosen checkpoint, into the first epoch's dir and from
+there into every other epoch's, and adds a source record
+(``source.json``) to each copy. It runs before ``log_start`` for the
+same reason as the retry copy, and only reads the source.
 """
 
 from __future__ import annotations
 
+import shutil
 from functools import partial
 from logging import getLogger
 from typing import Callable, Iterable, Sequence
@@ -152,15 +154,18 @@ async def copy_source_payload(
 ) -> int:
     """Seed this eval's dirs for one sample from a checkpoint in another eval.
 
-    Copies the source sample's checkpoints dir into this eval's dir for
-    the same sample id, once per epoch, cut at the chosen checkpoint:
-    the checkpoint files above it are left out, so it is the latest
-    committed checkpoint in each copy (the first restore from a copy
-    discards the later snapshots the repos still hold, and their data:
-    see ``SnapshotContext.from_source``). The
-    source's own source record is left out too, and each copy gets a
-    record of this source, written last so that a dir holding a record
-    holds the whole payload. The source is only read.
+    Copies the source sample's checkpoints dir, cut at the chosen
+    checkpoint, into this eval's dir for the same sample id and each of
+    ``epochs``. The source is read once, into the first epoch's dir; the
+    other epochs' dirs are copied from that one within the destination.
+    The checkpoint files above the chosen one are left out, so it is the
+    latest committed checkpoint in each copy (the first restore from a
+    copy discards the later snapshots the repos still hold, and their
+    data: see ``SnapshotContext.from_source``). The source's own source
+    record is left out too, and each copy gets a record of this source,
+    written last so that a dir holding a record holds the whole payload.
+    The source is only read. If the copy fails, the destination dirs are
+    removed (best effort) before the error propagates.
 
     Runs before the destination log's first write, for the reason given
     on ``copy_resume_payloads``; the checkpoint is resolved before
@@ -194,14 +199,15 @@ async def copy_source_payload(
         epoch=source.epoch,
         checkpoint_id=checkpoint_id,
     )
+    destination_dirs = [
+        sample_checkpoints_dir(destination_eval_dir, source.sample_id, epoch)
+        for epoch in epochs
+    ]
     limiter = anyio.CapacityLimiter(_STARTUP_COPY_CONCURRENCY)
 
-    async def copy_epoch(epoch: int) -> None:
-        destination_dir = sample_checkpoints_dir(
-            destination_eval_dir, source.sample_id, epoch
-        )
+    async def copy_epoch(from_dir: str, destination_dir: str) -> None:
         async with limiter:
-            await _copy_payload_data(source_dir, destination_dir, rels)
+            await _copy_payload_data(from_dir, destination_dir, rels)
             await write_source_record(destination_dir, record)
 
     with trace_action(
@@ -209,8 +215,32 @@ async def copy_source_payload(
         "Checkpoint Source Copy",
         f"{source_dir} at checkpoint {checkpoint_id} -> {destination_eval_dir}",
     ):
-        await tg_collect([partial(copy_epoch, epoch) for epoch in epochs])
+        try:
+            # the source is read once; the other epochs copy the first
+            # epoch's dir within the destination (server-side on S3)
+            first, *others = destination_dirs
+            await copy_epoch(source_dir, first)
+            await tg_collect([partial(copy_epoch, first, d) for d in others])
+        except Exception:
+            await _remove_dirs(destination_dirs)
+            raise
     return checkpoint_id
+
+
+async def _remove_dirs(dirs: Iterable[str]) -> None:
+    """Best-effort removal of each of ``dirs`` and everything under it."""
+    async_fs = get_async_filesystem()
+    for d in dirs:
+        try:
+            if not is_s3_filename(d) and filesystem(d).is_local():
+                await anyio.to_thread.run_sync(
+                    partial(shutil.rmtree, d, ignore_errors=True)
+                )
+            else:
+                for uri in [u async for u in async_fs.iter_files(d, recursive=True)]:
+                    await async_fs.delete_file(uri)
+        except Exception as ex:
+            logger.warning(f"checkpoint source copy: could not remove {d}: {ex}")
 
 
 async def _dir_names(base: str) -> list[str]:

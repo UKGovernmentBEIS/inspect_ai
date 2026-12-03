@@ -779,6 +779,8 @@ def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -
             # index 0 is the source's first turn, restored from checkpoint 1
             _sandboxed(["echo fresh-start", probe]),
             log_dir=str(tmp_path / "branch"),
+            # the second epoch's copy is made from the first's
+            epochs=2,
             checkpoint=CheckpointConfig(
                 source=CheckpointSource(
                     log=source.location, sample_id=1, checkpoint_id=1
@@ -787,10 +789,12 @@ def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -
         )[0]
 
     assert branch.status == "success", branch.error
-    result = _first_tool_result(_only_sample(branch))
-    assert isinstance(result, str) and "one" in result and "probed" in result
-    assert LATER not in result
-    # what a retry or resume of the branch would copy
-    sample_dir = Path(_sample_dir(branch))
-    for repo in ("restic/host", "restic/sandboxes/default"):
-        _assert_whole_and_pruned(sample_dir / repo, password, tmp_path)
+    assert branch.samples is not None and len(branch.samples) == 2
+    for sample in branch.samples:
+        result = _first_tool_result(sample)
+        assert isinstance(result, str) and "one" in result and "probed" in result
+        assert LATER not in result
+        # what a retry or resume of the branch would copy
+        sample_dir = Path(_sample_dir(branch, sample.epoch))
+        for repo in ("restic/host", "restic/sandboxes/default"):
+            _assert_whole_and_pruned(sample_dir / repo, password, tmp_path)
