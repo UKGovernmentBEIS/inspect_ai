@@ -13,6 +13,7 @@ from test_helpers.utils import skip_if_no_openrouter
 from inspect_ai._util.citation import UrlCitation
 from inspect_ai._util.content import ContentReasoning, ContentText, ContentToolUse
 from inspect_ai.model import (
+    ChatMessage,
     ChatMessageAssistant,
     ChatMessageUser,
     GenerateConfig,
@@ -346,6 +347,35 @@ async def test_request_sends_session_header(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.anyio
+async def test_responses_api_without_web_search_sends_openrouter_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the same request fields as with Chat Completions, now also with responses_api
+    monkeypatch.setattr(
+        openrouter_module, "sample_cache_affinity_key", lambda: "sample-uuid-1"
+    )
+    _, request = await _generate(
+        monkeypatch,
+        _api(
+            "anthropic/claude-sonnet-4.5",
+            responses_api=True,
+            provider={"only": ["anthropic"]},
+            reasoning_enabled=True,
+        ),
+        [_function_info("add")],
+        _response([_answer("ok")]),
+        config=GenerateConfig(reasoning_tokens=4000, extra_body={"user": "eval"}),
+    )
+    assert request["extra_body"] == {
+        "user": "eval",
+        "provider": {"only": ["anthropic"]},
+    }
+    assert request["extra_headers"]["x-session-id"] == "sample-uuid-1"
+    assert request["reasoning"]["max_tokens"] == 4000
+    assert request["reasoning"]["enabled"] is True
+
+
+@pytest.mark.anyio
 async def test_chat_completions_reasoning_not_replayed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -646,21 +676,31 @@ async def test_chat_completions_without_web_search(
     ["openrouter/openai/gpt-5-mini", "openrouter/anthropic/claude-sonnet-4.5"],
 )
 async def test_openrouter_web_search_live(model: str) -> None:
-    output = await get_model(model).generate(
-        input=[
-            ChatMessageUser(
-                content="Search the web for the latest stable release of Python "
-                "and tell me its version number."
-            )
-        ],
-        tools=[web_search("openrouter")],
-    )
+    openrouter_model = get_model(model)
+    tools = [web_search("openrouter")]
+    input: list[ChatMessage] = [
+        ChatMessageUser(
+            content="Search the web for the latest stable release of Python "
+            "and tell me its version number."
+        )
+    ]
+    output = await openrouter_model.generate(input=input, tools=tools)
     assert isinstance(output.message, ChatMessageAssistant)
     content = output.message.content
     assert isinstance(content, list)
     assert any(
         isinstance(c, ContentToolUse) and c.tool_type == "web_search" for c in content
     )
+    assert output.message.text
+
+    # a second turn replays the search (and OpenRouter's server tool state)
+    input.extend(
+        [
+            output.message,
+            ChatMessageUser(content="Which release came just before that one?"),
+        ]
+    )
+    output = await openrouter_model.generate(input=input, tools=tools)
     assert output.message.text
 
 

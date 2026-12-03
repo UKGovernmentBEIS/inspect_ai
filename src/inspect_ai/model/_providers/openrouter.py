@@ -237,15 +237,18 @@ class OpenRouterAPI(OpenAICompatibleAPI):
 
     @override
     def responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:
-        # routing args, as sent with Chat Completions (see completion_params)
-        extra_body = dict(config.extra_body or {})
+        return {**(config.extra_body or {}), **self._routing()} or None
+
+    def _routing(self) -> dict[str, Any]:
+        # pass args if specifed
+        routing: dict[str, Any] = {}
         if self.models:
-            extra_body["models"] = self.models
+            routing["models"] = self.models
         if self.provider:
-            extra_body["provider"] = self.provider
+            routing["provider"] = self.provider
         if self.transforms:
-            extra_body["transforms"] = self.transforms
-        return extra_body or None
+            routing["transforms"] = self.transforms
+        return routing
 
     @override
     def responses_process_response(self, response: Response) -> Response:
@@ -489,16 +492,10 @@ class OpenRouterAPI(OpenAICompatibleAPI):
 
         reasoning = self._reasoning(config, effort=True)
 
-        # pass args if specifed
         EXTRA_BODY = "extra_body"
-        if self.models or self.provider or self.transforms or reasoning:
-            params[EXTRA_BODY] = params.get(EXTRA_BODY, {})
-            if self.models:
-                params[EXTRA_BODY]["models"] = self.models
-            if self.provider:
-                params[EXTRA_BODY]["provider"] = self.provider
-            if self.transforms:
-                params[EXTRA_BODY]["transforms"] = self.transforms
+        routing = self._routing()
+        if routing or reasoning:
+            params[EXTRA_BODY] = params.get(EXTRA_BODY, {}) | routing
             if reasoning:
                 params[EXTRA_BODY]["reasoning"] = reasoning
 
@@ -567,7 +564,10 @@ def _web_search_call(item: ResponseOutputItem) -> ResponseOutputItem:
     item_type: str = item.type
     if item_type != OPENROUTER_WEB_SEARCH:
         if item_type.startswith("openrouter:"):
-            raise ValueError(f"Unsupported OpenRouter output item: {item_type}")
+            raise ValueError(
+                f"Unsupported OpenRouter output item: {item_type} (of OpenRouter's "
+                f"server tools, Inspect supports only {OPENROUTER_WEB_SEARCH})"
+            )
         return item
     status: str | None = getattr(item, "status", None)
     if status not in _WEB_SEARCH_STATUSES:
@@ -621,8 +621,9 @@ def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
         return
     output.metadata = output.metadata or {}
     output.metadata["server_tool_use_details"] = details
-    if isinstance(usage.get("cost"), int | float):
-        output.metadata["openrouter_cost"] = usage["cost"]
+    cost = usage.get("cost")
+    if isinstance(cost, int | float) and not isinstance(cost, bool):
+        output.metadata["openrouter_cost"] = cost
 
 
 def _requires_reasoning_content(model_name: str) -> bool:
