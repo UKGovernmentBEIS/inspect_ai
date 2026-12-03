@@ -72,11 +72,13 @@ from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageTool,
     ModelOutput,
+    ModelUsage,
     messages_from_google,
 )
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import BatchConfig, GenerateConfig
 from inspect_ai.model._model import ModelAPI, RetryDecision
+from inspect_ai.model._model_output import usage_input_tokens
 from inspect_ai.model._openai import messages_from_openai, openai_chat_choices
 from inspect_ai.model._providers import google as google_provider
 from inspect_ai.model._providers._google_citations import (
@@ -2848,19 +2850,80 @@ def _failing_leg(chunks: list[GenerateContentResponse]) -> Any:
     return stream()
 
 
+def _usage(prompt: int, candidates: int, thoughts: int, cached: int = 1) -> ModelUsage:
+    """The ModelUsage of a Google usage report (see `_with_usage`)."""
+    return ModelUsage(
+        input_tokens=prompt - cached,
+        output_tokens=candidates + thoughts,
+        total_tokens=prompt + candidates + thoughts,
+        input_tokens_cache_read=cached or None,
+        reasoning_tokens=thoughts,
+    )
+
+
+class _FailedRequest(NamedTuple):
+    chunks: list[GenerateContentResponse] | None
+    """Chunks streamed before the error; None when the request itself fails."""
+
+    rejection: bool
+    usage: ModelUsage | None
+    streamed: bool = True
+    num_choices: int | None = None
+
+
+_FAILED_REQUESTS: dict[str, _FailedRequest] = {
+    "status": _FailedRequest(None, True, None, streamed=False),
+    "stream-status": _FailedRequest(None, True, None),
+    "first-event": _FailedRequest([], True, None),
+    # zero counts are not reported usage
+    "zero-usage": _FailedRequest(
+        [
+            GenerateContentResponse(
+                usage_metadata=GenerateContentResponseUsageMetadata(
+                    prompt_token_count=0, total_token_count=0
+                )
+            )
+        ],
+        True,
+        ModelUsage(reasoning_tokens=0),
+    ),
+    "after-part": _FailedRequest([_chunk([Part(text="partial")])], False, None),
+    # a candidate is output even with no parts yet
+    "after-empty-candidate": _FailedRequest([_chunk([])], False, None),
+    # output stays delivered across a later empty chunk
+    "after-part-then-empty-chunk": _FailedRequest(
+        [_chunk([Part(text="partial")]), GenerateContentResponse()], False, None
+    ),
+    "after-usage": _FailedRequest(
+        [_with_usage(GenerateContentResponse(), 10, 0, 0)], False, _usage(10, 0, 0)
+    ),
+    # a later chunk without usage keeps the usage reported before it
+    "after-part-and-usage": _FailedRequest(
+        [_chunk([Part(text="partial")], usage=(10, 2, 3)), _chunk([Part(text=" b")])],
+        False,
+        _usage(10, 2, 3),
+    ),
+    # usage reports are cumulative: the last one is the request's
+    "after-two-usage-reports": _FailedRequest(
+        [
+            _chunk([Part(text="partial")], usage=(10, 2, 0)),
+            _chunk([Part(text=" more")], usage=(10, 6, 3)),
+        ],
+        False,
+        _usage(10, 6, 3),
+    ),
+    # a request for several candidates is never resumed
+    "several-candidates": _FailedRequest(
+        [_chunk([Part(text="partial")], usage=(10, 2, 3))],
+        False,
+        _usage(10, 2, 3),
+        num_choices=2,
+    ),
+}
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "case",
-    [
-        "status",
-        "stream-status",
-        "first-event",
-        "after-part",
-        "after-usage",
-        "after-part-and-usage",
-        "several-candidates",
-    ],
-)
+@pytest.mark.parametrize("case", list(_FAILED_REQUESTS))
 async def test_converted_error_is_a_rejection_only_before_output_or_usage(
     case: str,
 ) -> None:
@@ -2869,48 +2932,60 @@ async def test_converted_error_is_a_rejection_only_before_output_or_usage(
     Once it delivered output or usage, it is not, and it carries the last
     usage the stream reported.
     """
-    usage_only = _with_usage(GenerateContentResponse(), 10, 0, 0)
-    chunks: dict[str, list[GenerateContentResponse]] = {
-        "first-event": [],
-        "after-part": [_chunk([Part(text="partial")])],
-        "after-usage": [usage_only],
-        # a later chunk without usage keeps the usage reported before it
-        "after-part-and-usage": [
-            _chunk([Part(text="partial")], usage=(10, 2, 3)),
-            _chunk([Part(text=" more")]),
-        ],
-        "several-candidates": [_chunk([Part(text="partial")], usage=(10, 2, 3))],
-    }
+    failed = _FAILED_REQUESTS[case]
     mock_client = _create_mock_google_client(AsyncMock(side_effect=_too_long_error()))
-    if case != "status":
-        mock_client.aio.models.generate_content_stream = AsyncMock(
-            side_effect=_too_long_error()
-            if case == "stream-status"
-            else [_failing_leg(chunks[case])]
-        )
+    mock_client.aio.models.generate_content_stream = AsyncMock(
+        side_effect=_too_long_error()
+        if failed.chunks is None
+        else [_failing_leg(failed.chunks)]
+    )
 
     output, model_call = await _generate_with_client(
         mock_client,
-        model_args=dict(streaming=case != "status"),
-        config=GenerateConfig(num_choices=2 if case == "several-candidates" else None),
+        model_args=dict(streaming=failed.streamed),
+        config=GenerateConfig(num_choices=failed.num_choices),
     )
 
     assert output.stop_reason == "model_length"
     assert model_call.error is True
-    rejection = case in ("status", "stream-status", "first-event")
-    assert output._rejection is rejection
-    if case in ("after-part-and-usage", "several-candidates"):
-        assert output.usage is not None
-        assert output.usage.input_tokens == 9
-        assert output.usage.output_tokens == 5
-        assert output.input_context_tokens == 10
-    elif case == "after-usage":
-        assert output.usage is not None
-        assert output.usage.input_tokens == 9
-        assert output.input_context_tokens == 10
-    else:
-        assert output.usage is None
-        assert output.input_context_tokens is None
+    assert output._rejection is failed.rejection
+    assert output.usage == failed.usage
+    assert output.input_context_tokens == usage_input_tokens(failed.usage)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_converted_error_after_unmetered_output_is_not_a_rejection(
+    streaming: bool,
+) -> None:
+    """An earlier request's output without usage makes the call no rejection."""
+    malformed = GenerateContentResponse(
+        candidates=[
+            Candidate(
+                content=Content(role="model", parts=[]),
+                finish_reason=FinishReason.MALFORMED_FUNCTION_CALL,
+                index=0,
+            )
+        ]
+    )
+    mock = AsyncMock(
+        side_effect=[
+            _leg_chunks([malformed]) if streaming else malformed,
+            _too_long_error(),
+        ]
+    )
+    mock_client = _create_mock_google_client(mock)
+    if streaming:
+        mock_client.aio.models.generate_content_stream = mock
+
+    output, _ = await _generate_with_client(
+        mock_client, tools=[_create_test_tool()], model_args=dict(streaming=streaming)
+    )
+
+    assert mock.call_count == 2
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is None
 
 
 @pytest.mark.anyio
