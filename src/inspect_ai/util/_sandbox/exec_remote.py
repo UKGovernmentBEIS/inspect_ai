@@ -152,8 +152,7 @@ class ExecRemoteCommonOptions:
     then ends with the kill's output once the kill request finishes. A poll in
     flight at the kill can still report that the command exited, and iteration
     then yields its ExecCompleted. If the kill request failed (for example, it
-    also timed out), the error of a poll in flight at the kill is raised; with
-    no poll in flight, iteration ends without raising.
+    also timed out), iteration still ends without raising.
     A caller's `timeout` (awaitable mode) or cancellation still ends the wait at
     once. Raises `ValueError` with `poll_timeout_retry=False`, which asks for
     timed-out requests not to be retried.
@@ -551,10 +550,8 @@ class ExecRemoteProcess:
                     if self._stop is None:
                         raise
                     # kill() was called while this poll was in flight: the job
-                    # may be gone, so end through the kill if it succeeded.
+                    # may be gone, so end through the kill.
                     await self._stop.wait()
-                    if not self._killed:
-                        raise
                     continue
 
                 self._merge_output(result.chunks)
@@ -758,10 +755,9 @@ class ExecRemoteProcess:
         request runs to completion even if the calling task is cancelled (the
         first caller's cancellation is raised once it finishes), bounded by
         `KILL_TIMEOUT`, and outside sandbox concurrency limits. A failed or
-        timed-out request is logged, not raised. After a failed request,
-        iteration raises the error of a poll that was in flight when kill()
-        was called; with no poll in flight, it ends without raising. A no-op
-        once a poll has reported that the process completed.
+        timed-out request is logged as a warning, not raised, and iteration
+        still ends without raising. A no-op once a poll has reported that the
+        process completed.
         """
         if self._pid is None:
             return
@@ -792,11 +788,11 @@ class ExecRemoteProcess:
                     return
                 except Exception as ex:
                     error = ex
-            logger.debug(
-                "exec_remote kill RPC failed for pid %s (%s)",
+            logger.warning(
+                "exec_remote could not kill pid %s (%s); "
+                "the command may still be running in the sandbox",
                 self._pid,
                 error or f"timed out after {KILL_TIMEOUT}s",
-                exc_info=error,
             )
         finally:
             self._stop.set()

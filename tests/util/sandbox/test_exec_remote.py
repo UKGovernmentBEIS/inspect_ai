@@ -448,46 +448,16 @@ class TestPollTimeoutRecovery:
             with pytest.raises(RuntimeError, match=r"^No job found with pid 42$"):
                 await proc._poll()
 
-    @pytest.mark.parametrize(
-        ("kill_during", "kill_reaches_sandbox", "raised", "match"),
-        [
-            # a timed-out poll ends through a kill that reached the sandbox...
-            ("pause", True, None, ""),
-            # ...and is raised when the kill request failed too
-            ("pause", False, SandboxTimeoutError, "not answering"),
-            # the server's own error after the kill ends iteration
-            ("repoll", True, None, ""),
-            ("repoll", False, SandboxTimeoutError, "not answering"),
-            # a RuntimeError after the kill is not retried; it ends iteration
-            # through a kill that reached the sandbox, and is raised otherwise
-            ("backoff", True, None, ""),
-            ("backoff", False, RuntimeError, "exit code 137"),
-        ],
-        ids=[
-            "pause-kill_answered",
-            "pause-kill_timed_out",
-            "repoll-kill_answered",
-            "repoll-kill_timed_out",
-            "backoff-kill_answered",
-            "backoff-kill_timed_out",
-        ],
-    )
+    @pytest.mark.parametrize("kill_during", ["pause", "repoll", "backoff"])
     async def test_no_poll_is_issued_after_kill(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        kill_during: str,
-        kill_reaches_sandbox: bool,
-        raised: type[Exception] | None,
-        match: str,
+        self, monkeypatch: pytest.MonkeyPatch, kill_during: str
     ) -> None:
-        """kill() during recovery stops it, even when the kill request itself timed out.
+        """kill() during recovery stops it.
 
         The kill comes during the pause before a re-poll, while a re-poll is in
         flight, or during the backoff after a re-poll failed with a `RuntimeError`.
-        An in-flight re-poll then gets the server's `No job found` (the kill reached
-        the sandbox) or times out (it did not), and is not retried. Iteration ends
-        through the kill, except that the poll's error is raised when the kill
-        request failed.
+        An in-flight re-poll then gets the server's `No job found` and is not
+        retried. Iteration ends through the kill.
         """
         monkeypatch.setattr(
             exec_remote_module, "POLL_TIMEOUT_RECOVERY_WAIT_SECONDS", 0.2
@@ -511,8 +481,6 @@ class TestPollTimeoutRecovery:
                 return answer(_start_response(42))
             if method == "exec_remote_kill":
                 kill_requested.set()
-                if not kill_reaches_sandbox:
-                    raise SandboxTimeoutError("the pod is not answering.")
                 return answer(_kill_response())
             polls += 1
             if polls == 1:
@@ -524,7 +492,7 @@ class TestPollTimeoutRecovery:
             if polls == 2 and kill_during == "backoff":
                 repoll_failed.set()
                 raise RuntimeError("command terminated with exit code 137")
-            if kill_requested.is_set() and kill_reaches_sandbox:
+            if kill_requested.is_set():
                 return answer(_rpc_error("No job found with pid 42"))
             raise SandboxTimeoutError("the pod is not answering.")
 
@@ -562,12 +530,7 @@ class TestPollTimeoutRecovery:
             with anyio.fail_after(10):
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(kill_at_the_chosen_moment)
-                    with (
-                        pytest.raises(raised, match=match)
-                        if raised is not None
-                        else contextlib.nullcontext()
-                    ):
-                        _ = [event async for event in proc]
+                    _ = [event async for event in proc]
 
         assert requests[-1] == "exec_remote_kill"
 
@@ -705,10 +668,14 @@ class TestKill:
         ],
         ids=["timeout", "runtime_error"],
     )
-    async def test_poll_error_after_kill_is_raised_when_the_kill_fails(
-        self, poll_error: Exception
+    async def test_failed_kill_with_a_failing_poll_in_flight_ends_iteration(
+        self, poll_error: Exception, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A poll that fails after kill() ends iteration only if the kill succeeded."""
+        """A failed kill and a failing in-flight poll end iteration without raising.
+
+        The failed kill is logged as a warning.
+        """
+        caplog.set_level(logging.WARNING, logger=exec_remote_module.__name__)
         poll_started = anyio.Event()
         kill_requested = anyio.Event()
 
@@ -731,15 +698,18 @@ class TestKill:
         with anyio.fail_after(5):
             async with anyio.create_task_group() as tg:
                 tg.start_soon(kill_during_poll)
-                with pytest.raises(type(poll_error), match=str(poll_error)):
-                    _ = [event async for event in proc]
+                events = [event async for event in proc]
 
-        assert not proc._killed
+        assert events == []
         assert guest.methods == [
             "exec_remote_start",
             "exec_remote_poll",
             "exec_remote_kill",
         ]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "could not kill pid 42" in warnings[0].getMessage()
+        assert "sandbox connection lost" in warnings[0].getMessage()
 
     async def test_failed_kill_with_no_poll_in_flight_ends_iteration_quietly(
         self,
