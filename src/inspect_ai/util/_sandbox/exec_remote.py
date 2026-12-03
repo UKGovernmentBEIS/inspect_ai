@@ -148,10 +148,11 @@ class ExecRemoteCommonOptions:
     poll, including that poll's retries. While the command is running, a
     re-issued poll replays any output the lost response carried; if the command
     ended during the stall, its exit status is lost and `RuntimeError` is raised.
-    Only polls are re-issued. After `kill()`, no new poll and no re-issued poll
-    is sent. At most one retry of a failed poll is sent, if it was already
-    scheduled. Iteration then ends with the kill's output once the kill request
-    finishes. A poll in
+    Only polls are re-issued. exec_remote sends no new or re-issued poll after
+    `kill()`. A retry of a failed poll that was already scheduled is still sent,
+    and a sandbox transport's own timeout retry of a poll already in flight can
+    still run (Docker re-runs a timed-out exec up to twice). Iteration then ends
+    with the kill's output once the kill request finishes. A poll in
     flight at the kill can still report that the command exited, and iteration
     then yields its ExecCompleted. If the kill request failed (for example, it
     also timed out), iteration still ends without raising.
@@ -537,13 +538,10 @@ class ExecRemoteProcess:
 
                 # After kill(), never poll again: end once the kill request
                 # has finished and its output has been yielded.
-                if self._stop is not None:
-                    if self._stop.is_set():
-                        raise StopAsyncIteration
+                if self._stop is not None and not self._stop.is_set():
                     await self._stop.wait()
                     continue
-
-                if self._completed or self._killed:
+                if self._terminated:
                     raise StopAsyncIteration
 
                 try:
@@ -553,7 +551,6 @@ class ExecRemoteProcess:
                         raise
                     # kill() was called while this poll was in flight: the job
                     # may be gone, so end through the kill.
-                    await self._stop.wait()
                     continue
 
                 self._merge_output(result.chunks)
@@ -640,7 +637,6 @@ class ExecRemoteProcess:
             except RuntimeError as ex:
                 if (
                     recovery_deadline is not None
-                    and self._stop is None
                     and f"No job found with pid {self._pid}" in str(ex)
                 ):
                     raise RuntimeError(
@@ -749,14 +745,14 @@ class ExecRemoteProcess:
         `KILL_TIMEOUT`, and outside sandbox concurrency limits. A failed or
         timed-out request is logged as a warning, not raised, and iteration
         still ends without raising. A no-op once a poll has reported that the
-        process completed.
+        process completed or was killed.
         """
         if self._pid is None:
             return
         if self._stop is not None:
             await self._stop.wait()
             return
-        if self._completed:
+        if self._completed or self._killed:
             return
         self._stop = anyio.Event()
         await _complete_before_cancelling(self._send_kill)

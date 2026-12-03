@@ -7,16 +7,18 @@ guest `Controller`, `Job` and `AckedChunkBuffer`
 
 ## Guarantee
 
-Once the host calls `kill()`, it sends no new poll and no re-issued poll. At
-most one poll retry is sent, if it was already scheduled. The iterator ends only
-after the one shared kill request has finished and its output has been yielded.
-After `kill()`, a poll error ends iteration and is not raised, also when the
-kill request failed. The host logs a failed kill as a warning. A poll in flight
-at the kill can still report that the command exited, and iteration then yields
-its `ExecCompleted`. No caller's cancellation abandons the kill request. The
-guest reports a terminal poll, or retires a job, only after termination has
-finished. Readers are never cancelled while the leader runs. The host takes
-each output chunk once, in emission order, and never drops queued output.
+exec_remote sends no new or re-issued poll after `kill()`. A retry of a failed
+poll that was already scheduled is still sent, and a sandbox transport's own
+timeout retry of a poll already in flight can still run (Docker re-runs a
+timed-out exec up to twice). The iterator ends only after the one shared kill
+request has finished and its output has been yielded. After `kill()`, a poll
+error ends iteration and is not raised, also when the kill request failed. The
+host logs a failed kill as a warning. A poll in flight at the kill can still
+report that the command exited, and iteration then yields its `ExecCompleted`.
+No caller's cancellation abandons the kill request. The guest reports a
+terminal poll, or retires a job, only after termination has finished. Readers
+are never cancelled while the leader runs. The host takes each output chunk
+once, in order within each stream, and never drops queued output.
 
 After the leader exits, each job buffer gets 4 MiB more room and the readers
 get up to 1 s to reach EOF. A reader still blocked after that, for example on

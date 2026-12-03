@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, patch
 import anyio
 import anyio.lowlevel
 import pytest
+import tenacity
 from tenacity.wait import wait_none
 from test_helpers.utils import skip_if_no_docker, skip_if_trio
 
@@ -447,22 +448,26 @@ class TestPollTimeoutRecovery:
             with pytest.raises(RuntimeError, match=r"^No job found with pid 42$"):
                 await proc._poll()
 
-    @pytest.mark.parametrize("kill_during", ["pause", "repoll"])
+    @pytest.mark.parametrize("kill_during", ["pause", "repoll", "backoff"])
     async def test_no_poll_is_issued_after_kill(
         self, monkeypatch: pytest.MonkeyPatch, kill_during: str
     ) -> None:
         """kill() during recovery stops it.
 
-        The kill comes during the pause before a re-poll, or while a re-poll is
-        in flight. An in-flight re-poll then gets the server's `No job found` and is not
-        retried. Iteration ends through the kill.
+        The kill comes during the pause before a re-poll, while a re-poll is in
+        flight, or during the backoff after the first poll got an RPC error. A
+        poll after the kill (an in-flight re-poll, or the retry the backoff had
+        already scheduled) gets the server's `No job found` and is not retried.
+        Iteration yields the kill's output and ends.
         """
         monkeypatch.setattr(
             exec_remote_module, "POLL_TIMEOUT_RECOVERY_WAIT_SECONDS", 0.2
         )
-        first_poll_timed_out = anyio.Event()
+        first_poll_failed = anyio.Event()
         repoll_started = anyio.Event()
+        backing_off = anyio.Event()
         kill_requested = anyio.Event()
+        kill_returned = anyio.Event()
         polls = 0
         requests: list[str] = []
 
@@ -477,10 +482,12 @@ class TestPollTimeoutRecovery:
                 return answer(_start_response(42))
             if method == "exec_remote_kill":
                 kill_requested.set()
-                return answer(_kill_response())
+                return answer(_kill_response(stdout="bye"))
             polls += 1
             if polls == 1:
-                first_poll_timed_out.set()
+                first_poll_failed.set()
+                if kill_during == "backoff":
+                    return answer(_rpc_error("server busy"))
                 raise SandboxTimeoutError("the pod is not answering.")
             if polls == 2 and kill_during == "repoll":
                 repoll_started.set()
@@ -498,20 +505,43 @@ class TestPollTimeoutRecovery:
         )
 
         kill_after = {
-            "pause": first_poll_timed_out,
+            "pause": first_poll_failed,
             "repoll": repoll_started,
+            "backoff": backing_off,
         }[kill_during]
 
         async def kill_at_the_chosen_moment() -> None:
             await kill_after.wait()
             await proc.kill()
+            kill_returned.set()
 
-        with anyio.fail_after(10):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(kill_at_the_chosen_moment)
-                _ = [event async for event in proc]
+        async def backoff_until_killed(seconds: float) -> None:
+            backing_off.set()
+            await kill_returned.wait()
 
-        assert requests[-1] == "exec_remote_kill"
+        def retry_backing_off_until_killed(**kwargs: Any) -> Any:
+            return tenacity.retry(sleep=backoff_until_killed, **kwargs)
+
+        with patch(
+            "inspect_ai.util._sandbox.exec_remote.retry",
+            new=retry_backing_off_until_killed,
+        ):
+            with anyio.fail_after(10):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(kill_at_the_chosen_moment)
+                    events = [event async for event in proc]
+
+        assert events == [ExecStdout(data="bye")]
+        if kill_during == "backoff":
+            # the retry was scheduled before the kill, so it is still sent
+            assert requests == [
+                "exec_remote_start",
+                "exec_remote_poll",
+                "exec_remote_kill",
+                "exec_remote_poll",
+            ]
+        else:
+            assert requests[-1] == "exec_remote_kill"
 
 
 class TestKill:
@@ -549,6 +579,23 @@ class TestKill:
 
         await proc.kill()
         assert sandbox.exec.call_count == call_count_before
+
+    async def test_kill_after_a_poll_reported_killed_is_noop(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A poll reports the job killed with no local kill(): kill() sends nothing."""
+        caplog.set_level(logging.WARNING, logger=exec_remote_module.__name__)
+        sandbox = _make_sandbox_mock(
+            [_start_response(), _poll_response(state="killed", exit_code=None)]
+        )
+
+        proc = await exec_remote_streaming(sandbox, ["cmd"], 5)
+        _ = [event async for event in proc]
+        call_count_before = sandbox.exec.call_count
+
+        await proc.kill()
+        assert sandbox.exec.call_count == call_count_before
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     async def test_kill_enqueues_remaining_output(self) -> None:
         sandbox = _make_sandbox_mock(
