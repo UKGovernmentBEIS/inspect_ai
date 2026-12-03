@@ -575,9 +575,12 @@ async def _tool_round_trip(
 @pytest.mark.anyio
 @skip_if_no_bedrock
 async def test_bedrock_budget_thinking_tool_round_trip():
-    """Claude 4.5: enabled+budget_tokens thinking across a tool call."""
+    """Claude 4.6: enabled+budget_tokens thinking across a tool call.
+
+    Sonnet 4.6 is the newest Claude that still accepts budget_tokens.
+    """
     completion = await _tool_round_trip(
-        "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "bedrock/us.anthropic.claude-sonnet-4-6",
         GenerateConfig(reasoning_tokens=1024, max_tokens=4096),
     )
     assert completion
