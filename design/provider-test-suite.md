@@ -742,9 +742,10 @@ None. The change adds tests, fixtures, capture scripts and a paragraph in
 changes. Every first-wave provider is pointed at the player through model
 arguments it already accepts (`base_url`, `use_insecure_channel`,
 `responses_api`, and `streaming` or `stream` as its adapter names), and
-has its SDK retries turned off through a model argument or, for Bedrock,
-botocore's `AWS_MAX_ATTEMPTS` environment setting, so no provider needs a
-test seam.
+gets an error past its SDK's own retries by one of the routes in "Which
+layer retries" (a model argument, Bedrock's `AWS_MAX_ATTEMPTS`
+environment setting, or serving the error as many times as the SDK's
+retry budget), so no provider needs a test seam.
 
 The fixture format is a stored format inside the test tree only. It is
 versioned by the schema in the suite; a format change rewrites the
