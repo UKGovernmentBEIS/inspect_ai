@@ -424,12 +424,18 @@ test.
   a convention the suite's README states (case, then a free label, then
   the mode, as in `content_filter.biorisk.non_streamed.json`), not
   something the schema checks. Collection refuses a second `ok` fixture
-  eligible for the same wire and mode. Every wire needs a
-  `mid_stream_error` fixture for row 3. If an adapter later needs a
-  second normal-response shape (Perplexity's citations, say), the README
-  says how to add it: an extra `ok` fixture, marked as extra so it is not
-  a second main `ok`, that runs only in rows 4, 5 and 10, while the
-  error rows keep using the wire's main `ok`.
+  eligible for the same wire and mode; supporting a second normal
+  response per wire and mode is future work (see "Not this design").
+  Every wire needs a `mid_stream_error` fixture for row 3.
+- Collection also refuses a fixture that no scenario runs: one whose mode
+  covers none of the streaming modes of the rows that name its case. A
+  streamed `model_length` (row 8 is non-streamed only) or a streamed
+  `bad_request` (row 6) fails collection rather than looking like
+  coverage, and a non-streamed `mid_stream_error` is already refused as
+  a stream payload in the wrong mode. This is a property of the fixture
+  alone, separate from a test that waits on a missing `ok`: a streamed
+  `rate_limit` on a wire with no streamed `ok` is accepted, and row 1's
+  streamed cell stays missing until the `ok` lands.
 - `source.kind` is `recorded` (captured from the live API, with the date,
   model and SDK version that captured it), `incident` (reconstructed from a
   real failure, with its evidence: request id, log, date) or `documented`
@@ -781,8 +787,9 @@ per test, and fixtures small enough to load at collection.
    documentation. Current failures become gap entries with filed bugs.
    Files: `tests/model/provider_suite/` (fixtures, player, adapters,
    scenarios, capture scripts, README with the capture, incident and
-   refresh procedures and the pointer to
-   `test_refresh_preserves_concurrent_requests`).
+   refresh procedures, the pointer to
+   `test_refresh_preserves_concurrent_requests` and the note on a second
+   `ok`).
 2. **OpenAI Responses, Google and Bedrock.** Their adapters, capture
    scripts and fixtures; the AWS event-stream codec (exception frames
    included).
@@ -812,6 +819,11 @@ None.
   and `test_bedrock_stream_exception_frame_retries` in
   `tests/model/providers/test_bedrock_streaming.py` already classifies
   it from real wire bytes.
+- A second normal (`ok`) response per wire and mode, for an adapter
+  whose normal response has a shape the main `ok` lacks (Perplexity's
+  citations, say). The suite's README carries the likely route as a
+  note: a labelled extra `ok` fixture that runs only in rows 4, 5 and 10,
+  while the error rows keep the wire's main `ok`.
 - The issue's credential-refresh row (a refresh while another request is
   in flight). Among the first wave only the OpenAI, OpenAI-compatible and
   Anthropic providers share a client and can fail it, and
