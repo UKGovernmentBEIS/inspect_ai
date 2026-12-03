@@ -1103,12 +1103,15 @@ def test_grok_usage_counts_reasoning_in_output_tokens(
         assert model_usage.input_tokens + cached + model_usage.output_tokens == total
 
 
-def _grok_chunk(content: str = "", completion_tokens: int = 0) -> Any:
-    """A streamed assistant chunk with optional text and usage (zero means none)."""
+def _grok_chunk(
+    content: str = "", completion_tokens: int = 0, citations: list[str] | None = None
+) -> Any:
+    """A streamed assistant chunk with optional text, usage (zero means none) and citations."""
     from xai_sdk.chat import chat_pb2
 
     chunk = chat_pb2.GetChatCompletionChunk(
         id="grok-response",
+        citations=citations or [],
         outputs=[
             chat_pb2.CompletionOutputChunk(
                 index=0,
@@ -1192,6 +1195,8 @@ async def test_grok_stream_keeps_last_reported_usage(
         ([_grok_chunk()], True, None),
         # output without usage came first
         ([_grok_chunk("partial")], False, None),
+        # citations on the chunk are output
+        ([_grok_chunk(citations=["https://example.com"])], False, None),
         # output and usage came first: the usage is carried
         ([_grok_chunk("partial", completion_tokens=7)], False, 7),
     ],

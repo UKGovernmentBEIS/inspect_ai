@@ -647,7 +647,9 @@ async def groq_completion_from_stream(
             )
         chunk_usage = chunk.usage or (chunk.x_groq.usage if chunk.x_groq else None)
         if chunk_usage is not None:
-            progress.usage = chunk_usage
+            # a later update without usage does not erase reported usage
+            if progress.usage is None or usage_reported(_groq_model_usage(chunk_usage)):
+                progress.usage = chunk_usage
             report_model_stream_progress(chunk_usage.completion_tokens)
 
         # report deltas from the first choice only, and only when an
@@ -665,6 +667,7 @@ async def groq_completion_from_stream(
             if (
                 delta.content
                 or delta.reasoning
+                or delta.annotations
                 or delta.tool_calls
                 or delta.executed_tools
                 or delta.function_call

@@ -538,6 +538,9 @@ _METADATA = _event_frame(
         "metrics": {"latencyMs": 1},
     },
 )
+_ZERO_METADATA = _event_frame(
+    "metadata", {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}}
+)
 _TOO_LONG = _exception_frame("validationException", "Input is too long")
 
 
@@ -599,6 +602,8 @@ async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutpu
         ([_MESSAGE_START, _TEXT_DELTA, _TOO_LONG], False, None),
         # output and usage came first: the usage is carried
         ([_MESSAGE_START, _TEXT_DELTA, _METADATA, _TOO_LONG], False, 13),
+        # a later all-zero usage update does not erase reported usage
+        ([_MESSAGE_START, _METADATA, _ZERO_METADATA, _TOO_LONG], False, 13),
     ],
 )
 async def test_bedrock_stream_converted_error_settles_output(
@@ -614,6 +619,29 @@ async def test_bedrock_stream_converted_error_settles_output(
     else:
         assert output.usage is not None
         assert output.usage.total_tokens == total_tokens
+
+
+@skip_if_trio
+async def test_bedrock_stream_converted_error_keeps_router_model() -> None:
+    """Usage carried to a converted error is attributed to the model a router invoked."""
+    invoked = "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+    router_metadata = _event_frame(
+        "metadata",
+        {
+            "usage": {"inputTokens": 10, "outputTokens": 3, "totalTokens": 13},
+            "trace": {"promptRouter": {"invokedModelId": invoked}},
+        },
+    )
+    frames = [_MESSAGE_START, _TEXT_DELTA, router_metadata, _TOO_LONG]
+    output = await _generate_with(_ConverseClient(stream_frames=frames), True)
+
+    assert output.stop_reason == "model_length"
+    assert output.model == invoked
+    assert output.message.model == invoked
+    served = _make_api().served_model_usage(output)
+    assert served is not None
+    assert served[0].model == "anthropic/claude-haiku-4-5-20251001"
+    assert served[0].usage.total_tokens == 13
 
 
 @skip_if_trio

@@ -1112,24 +1112,30 @@ class BedrockAPI(ModelAPI):
 class _StreamProgress:
     """What a stream delivered before it ended or failed.
 
-    `converse_response_from_stream` records whether any output arrived and
-    the usage reported, so that `generate()` can settle an error it converts
-    from a failed stream.
+    `converse_response_from_stream` records whether any output arrived, the
+    last usage reported and the model a prompt router invoked, so that
+    `generate()` can settle an error it converts from a failed stream.
     """
 
     def __init__(self) -> None:
         self.output = False
         self.usage: ConverseUsage | None = None
+        self.model: str | None = None
 
     def settle(self, converted: ModelOutput) -> ModelOutput:
         """Give an output converted from an error the stream's usage and label.
 
-        The output carries the usage the stream reported before the error. It
+        The output carries the usage the stream reported before the error,
+        attributed to the model a prompt router invoked when it named one. It
         is a rejection when nothing (no output, no reported usage) came first.
         """
         usage = _converse_model_usage(self.usage) if self.usage is not None else None
         converted.usage = usage
         converted._rejection = not self.output and not usage_reported(usage)
+        if self.model is not None:
+            converted.model = self.model
+            for choice in converted.choices:
+                choice.message.model = self.model
         return converted
 
 
@@ -1241,7 +1247,7 @@ async def converse_response_from_stream(
             if event_usage is not None:
                 input_tokens = event_usage.get("inputTokens", 0)
                 output_tokens = event_usage.get("outputTokens", 0)
-                progress.usage = ConverseUsage(
+                reported = ConverseUsage(
                     inputTokens=input_tokens,
                     outputTokens=output_tokens,
                     totalTokens=event_usage.get(
@@ -1250,11 +1256,17 @@ async def converse_response_from_stream(
                     cacheReadInputTokens=event_usage.get("cacheReadInputTokens"),
                     cacheWriteInputTokens=event_usage.get("cacheWriteInputTokens"),
                 )
+                # a later update without usage does not erase reported usage
+                if progress.usage is None or usage_reported(
+                    _converse_model_usage(reported)
+                ):
+                    progress.usage = reported
             metrics = metadata.get("metrics")
             if metrics is not None:
                 latency_ms = metrics.get("latencyMs")
             if metadata.get("trace") is not None:
                 trace = metadata["trace"]
+                progress.model = _prompt_router_model(trace)
             report_model_stream_progress(
                 progress.usage.outputTokens if progress.usage is not None else None
             )
@@ -1472,10 +1484,7 @@ def model_output_from_response(
         else:
             raise ValueError("Unexpected message response in Bedrock provider")
 
-    # a prompt router reports the model it invoked (an ARN)
-    prompt_router = (response.trace or {}).get("promptRouter")
-    if isinstance(prompt_router, dict) and prompt_router.get("invokedModelId"):
-        model = prompt_router["invokedModelId"]
+    model = _prompt_router_model(response.trace) or model
 
     # resolve choice
     choice = ChatCompletionChoice(
@@ -1492,6 +1501,14 @@ def model_output_from_response(
     return ModelOutput(
         model=model, choices=[choice], usage=_converse_model_usage(response.usage)
     )
+
+
+def _prompt_router_model(trace: dict[str, Any] | None) -> str | None:
+    """The model a prompt router reports it invoked (an ARN), if any."""
+    prompt_router = (trace or {}).get("promptRouter")
+    if isinstance(prompt_router, dict) and prompt_router.get("invokedModelId"):
+        return str(prompt_router["invokedModelId"])
+    return None
 
 
 def _converse_model_usage(usage: ConverseUsage) -> ModelUsage:

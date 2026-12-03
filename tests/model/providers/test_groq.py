@@ -535,6 +535,34 @@ _USAGE_CHUNK = _groq_chunk(
     )
 )
 
+_ZERO_USAGE_CHUNK = _groq_chunk(
+    dict(
+        choices=[],
+        usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+    )
+)
+
+_ANNOTATION_CHUNK = _groq_chunk(
+    dict(
+        choices=[
+            dict(
+                index=0,
+                delta=dict(
+                    annotations=[
+                        dict(
+                            type="document_citation",
+                            document_citation=dict(
+                                document_id="doc-1", start_index=0, end_index=3
+                            ),
+                        )
+                    ]
+                ),
+                finish_reason=None,
+            )
+        ]
+    )
+)
+
 _ROLE_CHUNK = _groq_chunk(
     dict(choices=[dict(index=0, delta=dict(role="assistant"), finish_reason=None)])
 )
@@ -549,8 +577,12 @@ _ROLE_CHUNK = _groq_chunk(
         ([_ROLE_CHUNK], True, None),
         # output without usage came first
         ([_PARTIAL_CHUNK], False, None),
+        # a citation annotation is output
+        ([_ANNOTATION_CHUNK], False, None),
         # usage came first: it is carried, and the output is metered by it
         ([_USAGE_CHUNK], False, 13),
+        # a later all-zero usage update does not erase reported usage
+        ([_USAGE_CHUNK, _ZERO_USAGE_CHUNK], False, 13),
         # output, then usage, then a chunk without usage: the usage is kept
         ([_PARTIAL_CHUNK, _USAGE_CHUNK, _ROLE_CHUNK], False, 13),
     ],

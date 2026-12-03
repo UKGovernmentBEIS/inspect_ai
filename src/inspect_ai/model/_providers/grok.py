@@ -869,10 +869,11 @@ async def _report_grok_stream_chunk(chunk: Chunk) -> None:
 def _grok_chunk_has_output(chunk: Chunk) -> bool:
     """Whether a streamed chunk delivered any output, in any of its outputs.
 
-    Text, reasoning (plain or encrypted), tool calls and citations count; a
-    chunk that only carries the role, a finish reason or usage does not.
+    Text, reasoning (plain or encrypted), tool calls and citations (inline or
+    on the chunk) count; a chunk that only carries the role, a finish reason
+    or usage does not.
     """
-    return any(
+    return bool(chunk.proto.citations) or any(
         output.delta.content
         or output.delta.reasoning_content
         or output.delta.encrypted_content
