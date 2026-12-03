@@ -481,7 +481,7 @@ def test_check_usage_reported() -> None:
     with cost_limit(1.0), suspend_cost_limit():
         check_usage_reported(model, None)
 
-    with cost_limit(1.0):
+    with cost_limit(1.0) as limit:
         check_usage_reported(model, ModelUsage(input_tokens=1))
         # a rejection is exempt
         check_usage_reported(model, None, rejection=True)
@@ -489,7 +489,11 @@ def test_check_usage_reported() -> None:
             with pytest.raises(UnmeteredCallError) as exc_info:
                 check_usage_reported(model, usage)
             assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
-        # nothing is marked: a reported call afterwards passes
+            # nothing is charged or marked
+            assert limit.usage == 0
+            assert limit.limit == 1.0
+            check_cost_limit()
+        # a reported call afterwards passes
         check_usage_reported(model, ModelUsage(output_tokens=1))
 
 

@@ -739,6 +739,8 @@ def test_cache_stores_rejection_without_its_label(cache_root: Path) -> None:
     output._rejection = True
 
     assert cache_store(entry=entry, output=output) is True
+    # the label is cleared on the comparison copy only
+    assert output._rejection is True
     fetched = cache_fetch(entry)
     assert fetched is not None
     assert fetched._rejection is False

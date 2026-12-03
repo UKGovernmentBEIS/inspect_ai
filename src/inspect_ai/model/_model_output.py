@@ -348,6 +348,12 @@ class ModelOutput(BaseModel):
         # pickles from before the rejection label existed have no private state
         if self.__pydantic_private__ is None:
             self.__pydantic_private__ = {"_rejection": False}
+        elif "_rejection" not in self.__pydantic_private__:
+            # a subclass with private state of its own, pickled before the label
+            raise ValueError(
+                f"Cannot unpickle {type(self).__name__}: it was pickled by a "
+                "version of Inspect whose ModelOutput had no rejection label."
+            )
 
     @staticmethod
     def from_message(
