@@ -59,6 +59,9 @@ def _events(lines: list[str]) -> list[dict[str, Any]]:
                 value: Any = json.loads(text)
             except ValueError:
                 value = text
+            if isinstance(value, str) and value != text:
+                # stored as a string, it would be served without its quotes
+                raise ValueError(f"an event whose data is a JSON string: {text}")
             event: dict[str, Any] = {"data": value}
             if name is not None:
                 event = {"event": name, **event}
@@ -156,6 +159,26 @@ def capture_anthropic_messages(
     return response, f"anthropic {anthropic.__version__}"
 
 
+def _openai_context_length(response: dict[str, Any]) -> bool:
+    error = response.get("body", {}).get("error")
+    return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
+
+
+def _anthropic_context_length(response: dict[str, Any]) -> bool:
+    error = response.get("body", {}).get("error")
+    return (
+        isinstance(error, dict)
+        and error.get("type") == "invalid_request_error"
+        and str(error.get("message", "")).startswith("prompt is too long")
+    )
+
+
+CONTEXT_LENGTH_ERRORS = {
+    "openai-chat": _openai_context_length,
+    "anthropic-messages": _anthropic_context_length,
+}
+"""Whether a response is the wire's rejection of a prompt that is too long."""
+
 CAPTURES = {
     "openai-chat": capture_openai_chat,
     "anthropic-messages": capture_anthropic_messages,
@@ -182,8 +205,13 @@ def capture(
         raise ValueError(f"case {case!r} is not captured on request")
     model = model or DEFAULT_MODELS[wire]
     response, sdk_version = CAPTURES[wire](case, mode, model, base_url, context_tokens)
-    expected_ok = case != "model_length"
-    if (response["status"] == 200) != expected_ok:
+    if case == "model_length":
+        if not CONTEXT_LENGTH_ERRORS[wire](response):
+            raise RuntimeError(
+                f"a model_length capture got HTTP {response['status']}, not a "
+                f"rejection of a prompt that is too long; nothing was written"
+            )
+    elif response["status"] != 200:
         raise RuntimeError(
             f"a {case} capture got HTTP {response['status']}; nothing was written"
         )

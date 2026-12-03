@@ -5,6 +5,8 @@ See README.md in this directory, and design/provider-test-suite.md.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from test_helpers.utils import skip_if_trio
 
@@ -40,12 +42,7 @@ def _params() -> list[object]:
             continue
         for test in cell.tests:
             gap = gaps.get((*key, test.fixture.name, test.variant))
-            marks = (
-                [pytest.mark.xfail(strict=True, reason=f"gap: {gap.bug}")]
-                if gap
-                else []
-            )
-            params.append(pytest.param(test, id=test.id, marks=marks))
+            params.append(pytest.param(replace(test, gap=gap), id=test.id))
     return params
 
 

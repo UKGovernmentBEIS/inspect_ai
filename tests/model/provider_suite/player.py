@@ -9,11 +9,29 @@ even when the provider swallows the error response it gets.
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal
 
+import pytest
+
 from .fixtures import Fixture, Wire
+
+LOOPBACK_HOSTS = "127.0.0.1,localhost"
+
+
+def bypass_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Add the player's host to `NO_PROXY`, so no configured proxy sees its requests.
+
+    Clients keep their production construction: they read the proxy
+    variables from the environment as they would in an eval.
+    """
+    for name in ("NO_PROXY", "no_proxy"):
+        current = os.environ.get(name)
+        value = f"{current},{LOOPBACK_HOSTS}" if current else LOOPBACK_HOSTS
+        monkeypatch.setenv(name, value)
+
 
 HOLD_TIMEOUT = 10.0
 """Seconds a held response waits for the other requests to arrive."""

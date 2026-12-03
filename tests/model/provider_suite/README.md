@@ -3,7 +3,8 @@
 Each scenario serves a provider's real wire response from a loopback server
 (the player) through the provider's real SDK and Inspect's own client setup,
 then checks what `Model.generate` returns, raises or retries. It runs in
-plain `pytest` with no keys and no network beyond `127.0.0.1`. The design is
+plain `pytest` with no keys and no network beyond `127.0.0.1`; requests to
+the player bypass any proxy the environment sets. The design is
 `design/provider-test-suite.md`.
 
 | File | What it holds |
@@ -26,15 +27,17 @@ pytest tests/model/provider_suite
 ## The matrix
 
 A cell is an (adapter, scenario, streaming mode). Every cell has a passing
-test, a gap entry (a strict expected failure linking the bug), a missing
+test, a gap entry (an expected failure linking the bug), a missing
 entry (no fixture yet, linking the tracking issue) or a "does not apply"
 entry with a reason. `test_matrix_is_complete` fails otherwise. Adding a
 scenario row turns every adapter's cell red until each has a fixture or an
 entry; adding an adapter shows its whole row.
 
-A gap names one test by its fixture and variant. When a fix makes that test
-pass, the strict expected failure fails the suite until the gap entry is
-removed.
+A gap names one test by its fixture and variant, and the exception the
+provider raises in the call under test, with the package it comes from. Only
+that exception makes the test an expected failure: any other failure, such
+as a baseline that fails or a player error, fails the test. When a fix makes
+the test pass, it fails until the gap entry is removed.
 
 ## Fixtures
 
@@ -66,19 +69,24 @@ the wire's main `ok`.
 
 Normal responses and the errors a live API produces on request (`ok`,
 `max_tokens`, `model_length`) are captured by `capture.py` with a provider
-key, never in CI. From the `tests` directory:
+key, never in CI. With the key in the environment (`OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`), from the `tests` directory:
 
 ```bash
-OPENAI_API_KEY=... uv run python -m model.provider_suite.capture openai-chat ok streamed
-ANTHROPIC_API_KEY=... uv run python -m model.provider_suite.capture anthropic-messages max_tokens non_streamed
+uv run python -m model.provider_suite.capture openai-chat ok streamed
+uv run python -m model.provider_suite.capture anthropic-messages max_tokens non_streamed
 ```
 
 The script sends one of the suite's fixed prompts through the provider's SDK
 with its retries off, keeps only allowlisted response headers, stores the
 payload as it arrived once the content encoding is removed, and records the
 date, model and SDK version. `model_length` sends a prompt of
-`--context-tokens` words; set it above the model's context window. A wire
-has one `ok` per mode, so delete the `ok` fixture a capture replaces.
+`--context-tokens` words; set it above the model's context window (the
+current fixtures used 1,100,000 for `gpt-4.1` and 1,500,000 for
+`claude-sonnet-4-6`). The script writes nothing when the response is not
+what the case asks for: a 200 for `ok` and `max_tokens`, the wire's
+prompt-too-long rejection for `model_length`. A wire has one `ok` per mode,
+so delete the `ok` fixture a capture replaces.
 
 ### Incident fixtures
 

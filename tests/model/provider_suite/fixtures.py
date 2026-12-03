@@ -79,7 +79,12 @@ def _openai_chat_usage(response: Response) -> Usage | None:
                 usage = event.data["usage"]
     if not isinstance(usage, dict):
         return None
-    return Usage(usage["prompt_tokens"], usage["completion_tokens"])
+    # Inspect's input tokens exclude cache reads and writes
+    details = usage.get("prompt_tokens_details") or {}
+    cached = (details.get("cached_tokens") or 0) + (
+        details.get("cache_write_tokens") or 0
+    )
+    return Usage(usage["prompt_tokens"] - cached, usage["completion_tokens"])
 
 
 def _anthropic_messages_usage(response: Response) -> Usage | None:

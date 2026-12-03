@@ -54,7 +54,12 @@ SCENARIOS: dict[str, Scenario] = {
 
 @dataclass(frozen=True)
 class Gap:
-    """A test the provider fails today: a strict expected failure."""
+    """A test the provider fails today, and the exception it fails with.
+
+    Only that exception, raised in `origin` during the call under test, is
+    an expected failure. Any other failure fails the test, and so does the
+    test passing.
+    """
 
     adapter: str
     scenario: str
@@ -65,6 +70,10 @@ class Gap:
     variant: Variant | None
     bug: str
     """Link to the bug filed for it."""
+
+    raises: type[BaseException]
+    origin: str
+    """The package or module whose code raises it, such as `anthropic`."""
 
 
 @dataclass(frozen=True)
@@ -98,6 +107,8 @@ class SuiteTest:
 
     ok: Fixture | None
     variant: Variant | None
+    gap: Gap | None = None
+    """The gap entry for this test, set when the matrix has one."""
 
     @property
     def id(self) -> str:

@@ -26,31 +26,23 @@ GAPS: list[Gap] = [
         "anthropic",
         "empty_stream",
         "streamed",
-        "ok.documented.streamed",
+        "ok.recorded.streamed",
         "inspect",
         TRACKING,
+        raises=AssertionError,
+        origin="anthropic",
     ),
 ]
 
-# Recorded fixtures (`ok` included) are captured with a provider key by the
-# capture scripts; the cells below wait on a capture or on an incident.
+# These cells wait on an incident or a documented error shape.
 MISSING: list[Missing] = [
-    # openai-chat: no max_tokens capture, no documented or incident shape yet
-    # for a mid-stream error, a safety block or a prompt that is too long
+    # openai-chat: a mid-stream error and a safety block
     *_missing("openai", "mid_stream_error", "streamed"),
     *_missing("openai", "content_filter", "streamed", "non_streamed"),
-    *_missing("openai", "model_length", "non_streamed"),
-    *_missing("openai", "max_tokens", "streamed", "non_streamed"),
-    *_missing("openai", "concurrent", "streamed", "non_streamed"),
     *_missing("openai-api", "mid_stream_error", "streamed"),
     *_missing("openai-api", "content_filter", "streamed", "non_streamed"),
-    *_missing("openai-api", "model_length", "non_streamed"),
-    *_missing("openai-api", "max_tokens", "streamed", "non_streamed"),
-    *_missing("openai-api", "concurrent", "streamed", "non_streamed"),
-    # anthropic-messages: no max_tokens capture, no streamed refusal
+    # anthropic-messages: a streamed refusal
     *_missing("anthropic", "content_filter", "streamed"),
-    *_missing("anthropic", "max_tokens", "streamed", "non_streamed"),
-    *_missing("anthropic", "concurrent", "streamed", "non_streamed"),
 ]
 
 DOES_NOT_APPLY: list[DoesNotApply] = []

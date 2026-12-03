@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -14,13 +15,23 @@ from test_helpers.utils import skip_if_trio
 
 from . import player as player_module
 from .adapters import ADAPTERS
-from .capture import capture
-from .fixtures import WIRES, FixtureError, Mode, load_fixture, load_fixtures
-from .player import Delivery, Player, PlayerError
-from .scenarios import Gap, Missing, check_matrix, plan
+from .capture import _events, capture
+from .fixtures import (
+    WIRES,
+    Fixture,
+    FixtureError,
+    Mode,
+    Usage,
+    load_fixture,
+    load_fixtures,
+)
+from .matrix import GAPS
+from .player import Delivery, Player, PlayerError, bypass_proxies
+from .runner import run
+from .scenarios import Gap, Missing, SuiteTest, check_matrix, plan
 
 OPENAI_OK = load_fixture(
-    Path(__file__).parent / "fixtures/openai-chat/ok.documented.non_streamed.json"
+    Path(__file__).parent / "fixtures/openai-chat/ok.recorded.non_streamed.json"
 )
 
 
@@ -100,7 +111,7 @@ def test_schema_refuses_fixture_in_another_wires_directory(tmp_path: Path) -> No
 def test_loader_refuses_second_ok(tmp_path: Path) -> None:
     ok = json.loads(
         (
-            Path(__file__).parent / "fixtures/openai-chat/ok.documented.streamed.json"
+            Path(__file__).parent / "fixtures/openai-chat/ok.recorded.streamed.json"
         ).read_text()
     )
     _write(tmp_path, "ok.a.streamed", ok)
@@ -168,8 +179,19 @@ def test_matrix_check_reports_each_problem() -> None:
                 test.fixture.name,
                 "inspect",
                 "bug",
+                raises=AssertionError,
+                origin="anthropic",
             ),
-            Gap("openai", "rate_limit", "streamed", "no.such.fixture", None, "bug"),
+            Gap(
+                "openai",
+                "rate_limit",
+                "streamed",
+                "no.such.fixture",
+                None,
+                "bug",
+                raises=AssertionError,
+                origin="anthropic",
+            ),
         ],
         missing=[
             Missing(runnable.adapter.name, runnable.scenario.name, runnable.mode, "x"),
@@ -203,7 +225,7 @@ async def test_capture_stores_what_the_server_sent(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     served = load_fixture(
-        Path(__file__).parent / f"fixtures/{wire}/ok.documented.{mode}.json"
+        Path(__file__).parent / f"fixtures/{wire}/ok.recorded.{mode}.json"
     )
     async with Player(WIRES[wire], [Delivery(served)]) as player:
         base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
@@ -224,3 +246,130 @@ async def test_capture_stores_what_the_server_sent(
     # framing headers the player adds (content-length, transfer-encoding,
     # connection) are not kept
     assert captured.response == served.response
+
+
+def _suite_test(test_id: str) -> SuiteTest:
+    tests = [t for cell in plan(load_fixtures()) for t in cell.tests]
+    return next(t for t in tests if t.id == test_id)
+
+
+EMPTY_STREAM_GAP = next(g for g in GAPS if g.scenario == "empty_stream")
+ANTHROPIC_EMPTY_STREAM = _suite_test(
+    "anthropic-empty_stream-streamed-ok.recorded.streamed-inspect"
+)
+
+
+@skip_if_trio
+async def test_gap_expects_only_its_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    test = replace(ANTHROPIC_EMPTY_STREAM, gap=EMPTY_STREAM_GAP)
+    with pytest.raises(pytest.xfail.Exception):
+        await run(test, monkeypatch)
+
+
+@skip_if_trio
+async def test_gap_fails_on_a_failure_from_another_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test = replace(
+        ANTHROPIC_EMPTY_STREAM, gap=replace(EMPTY_STREAM_GAP, origin="openai")
+    )
+    with pytest.raises(AssertionError):
+        await run(test, monkeypatch)
+
+
+@skip_if_trio
+async def test_gap_fails_on_a_failure_before_the_call_under_test(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a baseline that fails (here, served a 400) is not the gap's failure
+    bad_request = next(
+        f
+        for f in load_fixtures()
+        if f.wire == "anthropic-messages" and f.case == "bad_request"
+    )
+    test = replace(ANTHROPIC_EMPTY_STREAM, ok=bad_request, gap=EMPTY_STREAM_GAP)
+    with pytest.raises(BaseException) as info:
+        await run(test, monkeypatch)
+    assert not isinstance(info.value, pytest.xfail.Exception)
+
+
+@skip_if_trio
+async def test_gap_on_a_passing_test_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    test = _suite_test("openai-empty_stream-streamed-ok.recorded.streamed-inspect")
+    gap = replace(EMPTY_STREAM_GAP, adapter="openai", origin="openai")
+    with pytest.raises(pytest.fail.Exception, match="remove its gap entry"):
+        await run(replace(test, gap=gap), monkeypatch)
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "test_id",
+    [
+        "openai-rate_limit-streamed-rate_limit.slow_down.both-inspect",
+        "openai-api-rate_limit-streamed-rate_limit.slow_down.both-inspect",
+        "anthropic-rate_limit-streamed-rate_limit.documented.both-inspect",
+    ],
+)
+async def test_player_requests_bypass_configured_proxies(
+    test_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+        monkeypatch.setenv(name.lower(), "http://127.0.0.1:9")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    bypass_proxies(monkeypatch)
+    await run(_suite_test(test_id), monkeypatch)
+
+
+@skip_if_trio
+async def test_model_length_capture_refuses_another_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    rate_limit = load_fixture(
+        Path(__file__).parent / "fixtures/openai-chat/rate_limit.slow_down.both.json"
+    )
+    existing = tmp_path / "openai-chat/model_length.recorded.non_streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+    async with Player(WIRES["openai-chat"], [Delivery(rate_limit)]) as player:
+        with pytest.raises(RuntimeError, match="not a rejection"):
+            await anyio.to_thread.run_sync(
+                lambda: capture(
+                    "openai-chat",
+                    "model_length",
+                    "non_streamed",
+                    base_url=player.base_url + "/v1",
+                    directory=tmp_path,
+                )
+            )
+    player.check()
+    assert existing.read_text() == "previous capture"
+
+
+def test_capture_refuses_json_string_event() -> None:
+    with pytest.raises(ValueError, match="JSON string"):
+        _events(['data: "a string"'])
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_openai_usage_excludes_cached_tokens(streamed: bool) -> None:
+    usage = {
+        "prompt_tokens": 2048,
+        "completion_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 1024},
+    }
+    payload: dict[str, Any] = (
+        {"events": [{"data": {"choices": [], "usage": usage}}, {"data": "[DONE]"}]}
+        if streamed
+        else {"body": {"choices": [], "usage": usage}}
+    )
+    fixture = Fixture.model_validate(
+        _fixture(
+            case="ok",
+            mode="streamed" if streamed else "non_streamed",
+            response={"status": 200, "headers": {}, **payload},
+        )
+    )
+    assert WIRES["openai-chat"].usage(fixture) == Usage(1024, 10)

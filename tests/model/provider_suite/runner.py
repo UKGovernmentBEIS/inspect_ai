@@ -21,8 +21,8 @@ from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
 
 from .adapters import Adapter
 from .fixtures import WIRES, Fixture, Mode
-from .player import Delivery, Player
-from .scenarios import SuiteTest, Variant
+from .player import Delivery, Player, PlayerError
+from .scenarios import Gap, SuiteTest, Variant
 
 PROMPT = "Reply with a short greeting."
 
@@ -83,14 +83,31 @@ def model_for(
     )
 
 
+def is_gap_failure(gap: Gap, ex: BaseException) -> bool:
+    """Whether `ex` is the failure `gap` records: its type, raised in its origin."""
+    if not isinstance(ex, gap.raises) or isinstance(ex, PlayerError):
+        return False
+    tb = ex.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    module = str(tb.tb_frame.f_globals.get("__name__", ""))
+    return module == gap.origin or module.startswith(gap.origin + ".")
+
+
 async def generate(
     adapter: Adapter,
     mode: Mode,
     deliveries: list[Delivery],
     variant: Variant | None = None,
     calls: int = 1,
+    gap: Gap | None = None,
 ) -> tuple[list[ModelOutput], Player]:
-    """Serve `deliveries` and make `calls` concurrent generate calls."""
+    """Serve `deliveries` and make `calls` concurrent generate calls.
+
+    With `gap`, the failure it records ends the test as an expected failure.
+    """
     async with Player(WIRES[adapter.wire], deliveries) as player:
         model = model_for(adapter, player, mode, variant)
         async with model:
@@ -98,9 +115,11 @@ async def generate(
                 outputs = await tg_collect(
                     [lambda: model.generate(PROMPT) for _ in range(calls)]
                 )
-            except Exception:
+            except Exception as ex:
                 # a problem the player saw explains the failure better
                 player.check()
+                if gap is not None and is_gap_failure(gap, ex):
+                    pytest.xfail(f"gap: {gap.bug}")
                 raise
         player.check()
         return outputs, player
@@ -124,6 +143,8 @@ async def run(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     prepare(test.adapter, monkeypatch)
     runner = _RUNNERS[test.scenario.name]
     await runner(test, monkeypatch)
+    if test.gap is not None:
+        pytest.fail(f"{test.id} passes: remove its gap entry ({test.gap.bug})")
 
 
 async def _recover(
@@ -137,7 +158,11 @@ async def _recover(
     expected = await baseline(test.adapter, test.mode, test.ok)
     with recorded_retries(monkeypatch) as retries:
         outputs, _ = await generate(
-            test.adapter, test.mode, [first, Delivery(test.ok)], test.variant
+            test.adapter,
+            test.mode,
+            [first, Delivery(test.ok)],
+            test.variant,
+            gap=test.gap,
         )
     assert outcome(outputs[0]) == expected
     assert len(retries) == 1, f"expected one retry, got {retries}"
@@ -177,7 +202,7 @@ async def _no_retry(
     """Rows 7 and 8: an output with `stop_reason`, no exception, no retry."""
     with recorded_retries(monkeypatch) as retries:
         outputs, player = await generate(
-            test.adapter, test.mode, [Delivery(test.fixture)]
+            test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
         )
     assert outputs[0].stop_reason == stop_reason
     assert retries == []
@@ -206,7 +231,9 @@ async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     with recorded_retries(monkeypatch) as retries:
-        outputs, _ = await generate(test.adapter, test.mode, [Delivery(test.fixture)])
+        outputs, _ = await generate(
+            test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
+        )
     output = outputs[0]
     assert output.stop_reason == "max_tokens"
     assert output.completion, "expected the partial text"
@@ -227,6 +254,7 @@ async def _concurrent(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
         test.mode,
         [Delivery(test.ok, hold=2), Delivery(test.fixture, hold=2)],
         calls=2,
+        gap=test.gap,
     )
     assert sorted((outcome(o) for o in outputs), key=repr) == sorted(
         [expected_ok, expected_max], key=repr
