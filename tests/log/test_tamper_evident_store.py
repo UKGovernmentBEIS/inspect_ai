@@ -3425,11 +3425,11 @@ def test_malformed_record(
             body = clean_run.forged_record(seq)
         case "too_deep":
             key = clean_run.sample_key(seq)
-            deep = "[" * 100_000 + "]" * 100_000
+            deep = "[" * 1_000_000 + "]" * 1_000_000
             body = clean_run.forged_record(seq)[:-1] + f',"x":{deep}}}'
         case "too_deep_event":
             key = clean_run.sample_key(seq)
-            deep = "[" * 100_000 + "]" * 100_000
+            deep = "[" * 1_000_000 + "]" * 1_000_000
             body = json.dumps(
                 {
                     **json.loads(clean_run.forged_record(seq)),
