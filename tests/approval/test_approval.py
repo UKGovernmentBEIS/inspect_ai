@@ -2069,6 +2069,49 @@ def test_human_approver_rejects_empty_or_duplicate_choices(
         human_approver(choices)
 
 
+@pytest.mark.usefixtures("fresh_display")
+@pytest.mark.parametrize(
+    "choices, selected",
+    [
+        (["reject", "terminate"], "reject"),
+        (["approve", "reject"], "reject"),
+        (["approve"], "approve"),
+        (["terminate"], "terminate"),
+        (["escalate"], "escalate"),
+    ],
+)
+async def test_console_waits_for_an_explicit_offered_choice(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    choices: list[ApprovalDecision],
+    selected: ApprovalDecision,
+) -> None:
+    from inspect_ai._display.core.active import clear_task_screen, init_task_screen
+    from inspect_ai._display.core.display import TaskScreen
+    from inspect_ai.approval._human.console import console_approval
+
+    answers = iter(["", selected[0]])
+    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    init_task_screen(TaskScreen())
+    try:
+        approval = console_approval(
+            "Continue?",
+            ToolCallView(),
+            choices,
+            ToolCall(id="t1", function="example", arguments={}),
+        )
+    finally:
+        clear_task_screen()
+
+    assert approval.decision == selected
+    assert next(answers, None) is None
+    shown = capsys.readouterr().out
+    assert f"Decision: {selected.capitalize()}" in shown
+    if len(choices) == 1:
+        assert f"{selected.capitalize()} ({selected[0]})" in shown
+        assert ", or " not in shown
+
+
 async def test_panel_approval_answered_after_cancel_stays_cancelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

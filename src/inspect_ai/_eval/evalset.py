@@ -87,6 +87,7 @@ from inspect_ai._util.file import (
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.log_layout import _SHARDS_SUFFIX
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
+from inspect_ai._util.registry import redact_model_dicts
 from inspect_ai.agent._agent import Agent, is_agent
 from inspect_ai.agent._as_solver import as_solver
 from inspect_ai.approval._policy import ApprovalPolicy, ApprovalPolicyConfig
@@ -108,7 +109,7 @@ from inspect_ai.model import (
     Model,
     ModelRoles,
 )
-from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._generate_config import GenerateConfig, generate_config_for_log
 from inspect_ai.model._model import ModelName
 from inspect_ai.model._model_config import (
     model_args_for_log,
@@ -123,9 +124,8 @@ from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import DisplayType, SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._display import (
-    display_type_initialized,
     display_type_plain,
-    init_display_type,
+    init_call_display_type,
 )
 from inspect_ai.util._limit import (
     TokenLimit,
@@ -162,7 +162,7 @@ from .eval_set_selection import (
     eval_set_selection_requested,
     read_eval_set_selection,
 )
-from .loader import resolve_task_args, solver_from_spec
+from .loader import resolve_task_args, shuffle_requested, solver_from_spec
 from .task import Epochs
 from .task.resolved import ResolvedTask, resolved_task_names
 from .task.sample_source import HANDLE_DATASET_NAME
@@ -878,9 +878,11 @@ def eval_set(
                 },
             )
 
-    # initialise display (otherwise eval_init will set it to full)
-    if not display_type_initialized():
-        display = init_display_type(display)
+    # initialise display: the given one, else the configured default (not the
+    # display an earlier call chose). An explicit conversation display is
+    # refused before it is applied.
+    if display != "conversation":
+        display = init_call_display_type(display)
     if display == "conversation":
         raise RuntimeError("eval_set cannot be used with conversation display.")
 
@@ -1299,6 +1301,9 @@ def eval_set(
             _register_reused_logs(success_logs)
 
             if not tasks_to_run:
+                # no eval() builds the display, so build it here to apply its
+                # console settings (e.g. quiet for "none") to the summary
+                display_manager()
                 return [log.header for log in success_logs]
 
         # run the tasks
@@ -2146,6 +2151,9 @@ def shuffle_changed(
     # shuffle only matters when there's a limit constraining which samples run
     if limit is None:
         return False
+    # compare by meaning, since 0 is a seed but 0 == False
+    if shuffle_requested(sample_shuffle) != shuffle_requested(config.sample_shuffle):
+        return True
     return sample_shuffle != config.sample_shuffle
 
 
@@ -2420,7 +2428,7 @@ def resolve_solver(
 # set) does not warrant a bump — prove it by exercising the new field in
 # tests/test_task_identifier_version.py against the current version's pinned
 # hash.
-TASK_IDENTIFIER_VERSION = 3
+TASK_IDENTIFIER_VERSION = 4
 
 
 def task_identifier(
@@ -2543,7 +2551,7 @@ def task_identifier(
         model_roles = task.eval.model_roles or {}
         eval_plan = task.plan
         additional_hash_fields = AdditionalHashFields(
-            model_args=task.eval.model_args,
+            model_args=model_args_for_log(task.eval.model_args),
             version=task.eval.task_version,
             message_limit=task.eval.config.message_limit,
             token_limit=token_limit_hash_value(
@@ -2558,12 +2566,20 @@ def task_identifier(
     # strip args from eval_plan as we've changed the way this is serialized
     # and we want to be compatible with older logs. this effectively uses
     # 'params_passed' as the basis of comparison as opposed to 'params' which
-    # in newer logs includes the fully resolve params
+    # in newer logs includes the fully resolve params. a model passed as a
+    # solver argument is hashed as logs record it now, so a log written before
+    # credentials were redacted still matches its task
     eval_plan = eval_plan.model_copy(
         update={
             "finish": None,
             "steps": [
-                step.model_copy(update={"params": None}) for step in eval_plan.steps
+                step.model_copy(
+                    update={
+                        "params": None,
+                        "params_passed": redact_model_dicts(step.params_passed),
+                    }
+                )
+                for step in eval_plan.steps
             ],
         }
     )
@@ -2579,7 +2595,7 @@ def task_identifier(
 
     # hash for model generate config
     additional_hash_input += to_json_safe(
-        model_generate_config,
+        generate_config_for_log(model_generate_config),
         exclude=GENERATE_CONFIG_FIELDS_TO_EXCLUDE,
     )
 
@@ -2684,7 +2700,7 @@ def to_eval_set_task(
 ) -> EvalSetTask:
     # resolve core model info
     model_name = str(ModelName(task.model))
-    model_args = task.model.model_args
+    model_args = model_args_for_log(task.model.model_args)
 
     # resolve model roles to names; a list-valued role is comma-joined (the
     # same syntax --model-role accepts, so the value round-trips through a flag)

@@ -54,7 +54,7 @@ from inspect_ai.agent._bridge.types import (
     BridgedToolId,
     target_execution_id,
 )
-from inspect_ai.agent._bridge.util import bridge_generate
+from inspect_ai.agent._bridge.util import bridge_generate, granted_tool_search_tools
 from inspect_ai.approval import (
     Approval,
     ApprovalPolicy,
@@ -3380,12 +3380,16 @@ PATH_SCHEMA: dict[str, Any] = {
 
 
 async def dialect_round_trip(
-    dialect: str, bridge: AgentBridge, results: Sequence[Any] = ("x",)
+    dialect: str,
+    bridge: AgentBridge,
+    results: Sequence[Any] = ("x",),
+    names: Sequence[str] | None = None,
 ) -> None:
     """A scaffold sending one request, then its response and the call's result.
 
     With several `results`, a request is sent with each in turn, as a
-    scaffold reporting the call's result again, changed.
+    scaffold reporting the call's result again, changed. For Google, `names`
+    gives the function each result is reported under (`read_file` by default).
     """
     if dialect == "completions":
         from inspect_ai.agent._bridge.completions import (
@@ -3499,7 +3503,7 @@ async def dialect_round_trip(
         parts = first["candidates"][0]["content"]["parts"]
         [function_call] = [p["functionCall"] for p in parts if "functionCall" in p]
         contents.append({"role": "model", "parts": parts})
-        for text in results:
+        for index, text in enumerate(results):
             contents[2:] = [
                 {
                     "role": "user",
@@ -3507,7 +3511,7 @@ async def dialect_round_trip(
                         {
                             "functionResponse": {
                                 "id": function_call.get("id"),
-                                "name": "read_file",
+                                "name": names[index] if names else "read_file",
                                 "response": {"output": text},
                             }
                         }
@@ -13018,14 +13022,16 @@ async def test_a_cached_gemini_regeneration_from_before_functions_were_recorded_
         wire=wire,
     )
     regenerate: list[ChatMessage] = [ChatMessageUser(content="Regenerate.")]
-    await model.model.generate(regenerate, ANTHROPIC_TOOLS)
+    bridge = in_process_bridge([])
+    # under the bridge's grant, which keys the bridge's cached generations
+    with granted_tool_search_tools(bridge.allow_remote_mcp):
+        await model.model.generate(regenerate, ANTHROPIC_TOOLS)
 
     async def response_filter(
         model: Model, output: ModelOutput, input: GenerateInput
     ) -> ModelOutput:
         return await model.generate(regenerate, input[1], input[2], input[3])
 
-    bridge = in_process_bridge([])
     bridge.response_filter = response_filter
     input: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with active([bridge_recording([])]) if checked else nullcontext():

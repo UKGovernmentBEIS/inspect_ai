@@ -113,6 +113,8 @@ $ inspect cache prune
 $ inspect cache prune --model openai/gpt-5.5-2026-04-23
 ```
 
+On case-insensitive filesystems, `inspect cache clear --model` also removes entries for other spellings of the model name that share the same directory.
+
 See `inspect cache --help` for further details on management commands.
 
 ### Cache Directory

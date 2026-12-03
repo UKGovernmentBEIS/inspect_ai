@@ -1,3 +1,5 @@
+from typing import Any
+
 from inspect_ai import Task, task
 from inspect_ai._eval.evalset import (
     TASK_IDENTIFIER_VERSION,
@@ -23,10 +25,13 @@ _EXPECTED_TASK_IDENTIFIERS: dict[int, str] = {
     # a version bump: excluding a field no prior config could set changes no
     # existing hash (the fixture sets it to prove the exclusion holds).
     3: "tests/test_task_identifier_version.py@version_test_task#44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a/mockllm/model/7d262bcd59b6c9bd5c8acdf7c3f1342cede8c626a416c5b4b4a77a2e7ade7e99",
+    # 4 hashes credentials in model args and extra_headers in their redacted
+    # form (the fixture sets both, so its hash is not comparable with 3's).
+    4: "tests/test_task_identifier_version.py@version_test_task#44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a/mockllm/model/d483f9479695fa68ca7dec4fd29dcdb4488a8e503cf371baf26899a7c8128c34",
 }
 
 
-def _create_resolved_task_with_all_fields():
+def _create_resolved_task_with_all_fields(credentials: bool = True):
     """Create a ResolvedTask that exercises all fields contributing to task_identifier.
 
     Every field that feeds into the task_identifier hash is set to a non-default
@@ -57,11 +62,20 @@ def _create_resolved_task_with_all_fields():
     # also sets base_url, which is excluded for the same reason. The excluded
     # values must be present so that future changes to what task_identifier
     # excludes are detectable here.
+    # The model also sets credentials (a header and a model arg), which are
+    # hashed in the redacted form that logs record.
+    model_args: dict[str, Any] = {"auth_token": "credential"} if credentials else {}
     model = get_model(
         "mockllm/model",
         config=GenerateConfig(
-            temperature=0.5, max_connections=10, stream_idle_timeout=30
+            temperature=0.5,
+            max_connections=10,
+            stream_idle_timeout=30,
+            extra_headers={"Authorization": "Bearer credential"}
+            if credentials
+            else None,
         ),
+        **model_args,
     )
     scorer_model = get_model(
         "mockllm/scorer",
@@ -103,21 +117,29 @@ def test_task_identifier_version_stability():
         f"Run this test to get the computed value and add it to _EXPECTED_TASK_IDENTIFIERS."
     )
 
-    resolved_task = _create_resolved_task_with_all_fields()
-    eval_set_args = EvalSetArgsInTaskIdentifier(
-        config=GenerateConfig(temperature=0.7, max_retries=3),
-        message_limit=100,
-        token_limit=5000,
-        turn_limit=75,
-        time_limit=300,
-        working_limit=200,
-        cost_limit=1.5,
-    )
-
-    identifier = task_identifier(resolved_task, eval_set_args)
+    identifier = _task_identifier(credentials=True)
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[TASK_IDENTIFIER_VERSION], (
         f"Task identifier for version {TASK_IDENTIFIER_VERSION} has changed! "
         f"Expected: {_EXPECTED_TASK_IDENTIFIERS[TASK_IDENTIFIER_VERSION]}\n"
         f"Got:      {identifier}\n"
         f"If this is intentional, bump TASK_IDENTIFIER_VERSION and add a new entry."
+    )
+
+
+def test_task_identifier_without_credentials_is_unchanged_by_version_4():
+    assert _task_identifier(credentials=False) == _EXPECTED_TASK_IDENTIFIERS[3]
+
+
+def _task_identifier(credentials: bool) -> str:
+    return task_identifier(
+        _create_resolved_task_with_all_fields(credentials),
+        EvalSetArgsInTaskIdentifier(
+            config=GenerateConfig(temperature=0.7, max_retries=3),
+            message_limit=100,
+            token_limit=5000,
+            turn_limit=75,
+            time_limit=300,
+            working_limit=200,
+            cost_limit=1.5,
+        ),
     )

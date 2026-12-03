@@ -55,9 +55,11 @@ from inspect_ai.model._providers.anthropic import (
     _WEB_SEARCH_TOOL_TYPES,
     AnthropicAPI,
     ToolParamDef,
+    advisor_tool_info,
     anthropic_extra_body_fields,
     assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
+    is_advisor_tool,
     is_bash_tool,
     is_code_execution_tool,
     is_computer_tool,
@@ -141,6 +143,12 @@ async def inspect_anthropic_api_request_impl(
         raise RuntimeError(
             f"computer use with the Anthropic agent bridge requires an "
             f"Anthropic model, got '{ModelName(model)}'"
+        )
+    if any(is_advisor_tool(tool) for tool in anthropic_tools or []):
+        # it runs a model the client names on the host's credentials
+        raise BridgePolicyError(
+            "Anthropic's advisor tool (advisor_20260301) is not supported by "
+            "the agent bridge. Remove it from the request's tools."
         )
 
     tools = tools_from_anthropic_tools(
@@ -395,6 +403,9 @@ def tools_from_anthropic_tools(
     choice to the provider. Other differing options are ignored, with a warning
     once per `bridge`. Without a bridge (a caller that only observes the
     declarations) the same options are used and nothing is logged.
+
+    An advisor tool declaration is read into a `ToolInfo` that carries it; the
+    bridge refuses it before this point (see `inspect_anthropic_api_request_impl`).
     """
     tools: list[ToolInfo | Tool] = []
 
@@ -458,6 +469,8 @@ def tools_from_anthropic_tools(
                 tools.append(code_execution(providers=code_execution_providers))
         elif is_bash_tool(anthropic_tool):
             tools.append(bash())
+        elif is_advisor_tool(anthropic_tool):
+            tools.append(advisor_tool_info(anthropic_tool))
         else:
             raise RuntimeError(
                 f"ToolParam of type {anthropic_tool['type']} not supported by agent bridge."

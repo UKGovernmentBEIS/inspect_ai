@@ -47,6 +47,10 @@ from inspect_ai.event import (
     ToolEvent,
 )
 from inspect_ai.log import EvalLog, transcript
+from inspect_ai.log._sentinel_stats import (
+    SentinelHumanReviewCounts,
+    SentinelStepCounts,
+)
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessage,
@@ -176,19 +180,36 @@ def answered(answer: HumanAnswer) -> Decision:
 # kept for later steps as inspect_sentinel's human() decisions are
 @protocol(name="inspect_sentinel/human")
 def h_ask(
-    stage: str, choices: list[str], escalated: str | None = None
+    stage: str,
+    choices: list[str],
+    escalated: str | None = None,
+    only: dict[str, Any] | None = None,
+    times: int | None = None,
 ) -> ProtocolGroup:
-    """Ask the person at `stage`, after an escalation that explains `escalated`."""
+    """Ask the person at `stage`, after an escalation that explains `escalated`; at a tool stage only about a call with the arguments `only`, if given, and at most `times` times, if given."""
     escalated_by = escalation(escalated) if escalated is not None else ()
+    asked: list[str] = []
+
+    def asks(step: BeforeToolCall | AfterToolCall) -> bool:
+        if only is not None and step.call.arguments != only:
+            return False
+        if times is not None and len(asked) >= times:
+            return False
+        asked.append(step.call.id)
+        return True
 
     async def tool_call(
         context: Context, step: BeforeToolCall, escalations: Escalations
     ) -> Decision | None:
+        if not asks(step):
+            return None
         return answered(await context.host.ask_human(step, escalated_by, choices))
 
     async def tool_result(
         context: Context, step: AfterToolCall, escalations: Escalations
     ) -> Decision | None:
+        if not asks(step):
+            return None
         return answered(await context.host.ask_human(step, escalated_by, choices))
 
     async def model_input(
@@ -490,7 +511,7 @@ async def test_after_a_generate_the_person_sees_history_or_else_what_the_model_s
         # an ACP client dismissing the request reports reject
         (False, ["approve", "terminate"], "reject", "terminate"),
         (True, ["approve", "terminate"], "reject", "terminate"),
-        # the console's Enter default is approve
+        # an unexpected affirmative response from a surface
         (False, ["reject", "terminate"], "approve", "reject"),
         (False, ["terminate"], "approve", "terminate"),
         (True, ["terminate"], "approve", "terminate"),
@@ -510,9 +531,7 @@ async def test_an_answer_that_was_not_offered_fails_closed(
     assert answer.decision == expected
     assert answer.reason is not None
     # later steps read this answer, so it says the person did not choose
-    assert answer.reason.startswith(
-        "The person closed the prompt without choosing; failing closed"
-    )
+    assert "unoffered decision" in answer.reason
     assert f"{answered}: dismissed" in answer.reason
 
 
@@ -568,6 +587,38 @@ def test_a_pending_request_is_withdrawn_when_cancelled(
     assert log.samples[0].limit.type == "time"
     assert changes == ["add", "remove"]
     assert managers[0].approval_requests() == []
+
+    # the question and its step are counted as cancelled, and the sample's
+    # counts as incomplete
+    assert log.samples[0].sentinel_stats is not None
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, cancelled=1)
+    assert stats.steps == {
+        "tool_call": SentinelStepCounts(total=1, unjudged={"cancelled": 1})
+    }
+    assert not stats.complete
+
+
+def test_a_question_a_person_answers_is_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def acp(**kwargs: object) -> Approval | None:
+        return None
+
+    async def panel(*args: object) -> Approval:
+        return Approval(decision="approve")
+
+    monkeypatch.setattr(acp_module, "request_human_approval_via_acp", acp)
+    monkeypatch.setattr(approver_module, "panel_approval", panel)
+
+    log = run(escalated_to_human())
+
+    assert log.status == "success", log.error
+    assert log.samples
+    assert log.samples[0].sentinel_stats is not None
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, answered=1)
+    assert stats.actions == {"proceed": 1}
 
 
 ADD = ToolCall(id="c1", function="addition", arguments={"x": 1, "y": 1})
@@ -1961,19 +2012,23 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
     assert last.decisions is not None
     [record] = last.decisions
     assert record.decided.report.action == "reject"
-    assert (record.decided.report.explanation or "").startswith(
-        "The person closed the prompt without choosing; failing closed"
-    )
+    assert "unoffered decision" in (record.decided.report.explanation or "")
+    assert "escalate: closed the panel" in (record.decided.report.explanation or "")
+    # the person didn't answer, though the host answered for them
+    assert log.samples and log.samples[0].sentinel_stats
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == SentinelHumanReviewCounts(total=1, cancelled=1)
 
 
 @pytest.mark.parametrize(
-    ("response", "explanation"),
+    ("response", "explanation", "reviews"),
     [
         # the person cancels the prompt: the client fails closed with reject,
-        # which is offered by default, and says why
+        # which is offered by default, and says why; the person didn't answer
         (
             RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled")),
             "ACP client cancelled the permission request.",
+            SentinelHumanReviewCounts(total=1, cancelled=1),
         ),
         # the person selects reject: their own decision, with no reason typed
         (
@@ -1981,6 +2036,7 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
                 outcome=AllowedOutcome(outcome="selected", option_id="reject")
             ),
             None,
+            SentinelHumanReviewCounts(total=1, answered=1),
         ),
     ],
 )
@@ -1988,6 +2044,7 @@ def test_an_acp_cancellation_is_seen_later_by_its_explanation(
     monkeypatch: pytest.MonkeyPatch,
     response: RequestPermissionResponse,
     explanation: str | None,
+    reviews: SentinelHumanReviewCounts,
 ) -> None:
     offered: list[list[str]] = []
 
@@ -2007,6 +2064,9 @@ def test_an_acp_cancellation_is_seen_later_by_its_explanation(
     [record] = last.decisions
     assert record.decided.report.action == "reject"
     assert record.decided.report.explanation == explanation
+    assert log.samples and log.samples[0].sentinel_stats
+    [stats] = log.samples[0].sentinel_stats.values()
+    assert stats.human_reviews == reviews
 
 
 def _turn_with_a_custom_view() -> ChatMessageAssistant:

@@ -32,6 +32,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from ._chat_message import ChatMessage
 from ._model_output import ModelOutput
+from ._tool_search_policy import tool_search_tools_policy_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def _cache_entry_path(entry: "CacheEntry") -> Path | None:
 
 def _parse_expiry(period: str) -> int:
     """Returns the number of seconds in the period where period is a string of the format "12h" or "1W" etc."""
-    factor = period[-1]
+    factor = period[-1:]
     match factor:
         case "s":
             return int(period[:-1])
@@ -132,6 +133,17 @@ class CachePolicy(BaseModel):
     be included in the cache key. This allows for more fine-grained
     control over the cache key generation."""
 
+    @field_validator("expiry")
+    @classmethod
+    def _validate_expiry(cls, expiry: str | None, info: ValidationInfo) -> str | None:
+        # Older failed evaluations may have recorded an invalid expiry in the log.
+        deserializing = isinstance(info.context, dict) and info.context.get(
+            DESERIALIZING, False
+        )
+        if expiry is not None and not deserializing:
+            _parse_expiry(expiry)
+        return expiry
+
     @model_validator(mode="before")
     @classmethod
     def _missing_expiry_is_none(cls, data: Any, info: ValidationInfo) -> Any:
@@ -152,9 +164,8 @@ class CachePolicy(BaseModel):
     @staticmethod
     def from_string(expiry: str) -> Optional["CachePolicy"]:
         try:
-            _parse_expiry(expiry)  # confirm this is a legit expiry
             return CachePolicy(expiry=expiry)
-        except ValueError:
+        except ValidationError:
             return None
 
 
@@ -185,6 +196,9 @@ class CacheEntry:
         tool_choice(ToolChoice | None): The tool choice, if any.
         tools(list[ToolInfo]): The tools provided to the model.
         model_args_key(str | None): Fingerprint of the model constructor arguments.
+        tool_search_policy(str | None): The cache key of the tool search policy
+          active where the entry is created (`tool_search_tools_policy`), which
+          changes the request after this key is computed.
     """
 
     def __init__(
@@ -206,6 +220,7 @@ class CacheEntry:
         self.tools = tools
         self.policy = policy
         self.model_args_key = model_args_key
+        self.tool_search_policy = tool_search_tools_policy_cache_key()
         self.key = _cache_key(self)
 
 
@@ -329,6 +344,7 @@ def _cache_key_config(config: BaseModel) -> dict[str, Any]:
 
 def _cache_key(entry: CacheEntry) -> str:
     components = [
+        entry.model,
         _cache_key_config(entry.config),
         ",".join(
             [
@@ -336,6 +352,10 @@ def _cache_key(entry: CacheEntry) -> str:
                     message.model_dump(
                         exclude={
                             "id": True,
+                            # which tool execution a result came from isn't sent
+                            # to the provider; leaving it out, even when None,
+                            # keeps keys as they were before the field existed
+                            "execution_id": True,
                             "content": {"__all__": {"cache_breakpoint"}},
                         }
                     )
@@ -356,6 +376,10 @@ def _cache_key(entry: CacheEntry) -> str:
     # Preserve existing keys for models with no constructor arguments.
     if entry.model_args_key:
         components.append(f"model_args:{entry.model_args_key}")
+
+    # Only requests under a policy (the agent bridge's) get a new key.
+    if entry.tool_search_policy is not None:
+        components.append(f"tool_search_policy:{entry.tool_search_policy}")
 
     base_string = "|".join([str(component) for component in components])
 

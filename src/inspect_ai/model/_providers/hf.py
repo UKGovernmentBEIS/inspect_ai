@@ -299,6 +299,10 @@ class HuggingFaceAPI(ModelAPI):
 
         # prepare generator
         kwargs: dict[str, Any] = dict(do_sample=self.do_sample)
+        # Keep the padding of finished sequences in sync with tokenization.
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is not None:
+            kwargs["pad_token_id"] = pad_token_id
         if config.max_tokens is not None:
             kwargs["max_new_tokens"] = config.max_tokens
         if config.temperature is not None:

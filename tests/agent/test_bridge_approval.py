@@ -61,6 +61,7 @@ import inspect_ai.agent._bridge.types as bridge_types
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._config import resolve_sentinel_root, resolve_sentinel_spec
 from inspect_ai._sentinel._context import init_sentinel
+from inspect_ai._sentinel._provenance import host_ran
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.content import (
@@ -4277,6 +4278,51 @@ async def test_native_discovery_the_encoder_rejects_declares_nothing(
     tool.assert_not_awaited()
 
 
+async def test_discovered_provider_tool_declares_nothing() -> None:
+    """A provider-run entry in a tool search result declares no host tool.
+
+    The `tool_search` entry carries `host/read_file`'s served description and
+    schema, but the encoder withholds it from the model, so a call under its
+    name is denied. The client function beside it still declares that tool.
+    """
+    schema = params("path").model_dump(exclude_none=True)
+    discovered = [
+        {
+            "type": "tool_search",
+            "execution": "client",
+            "description": READ_FILE,
+            "parameters": schema,
+        },
+        {
+            "type": "function",
+            "name": "read_file",
+            "description": READ_FILE,
+            "parameters": schema,
+            "strict": False,
+        },
+    ]
+    tool = AsyncMock(return_value="contents")
+    withheld = ToolCall(
+        id="c1", function=TOOL_SEARCH_NAME, arguments={"path": "secret.txt"}
+    )
+    declared = ToolCall(id="c2", function="read_file", arguments={"path": "notes.txt"})
+    bridge = sandbox_responses_bridge(tool, [tool_calls_output(withheld, declared)])
+
+    await inspect_responses_api_request(
+        responses_request_with_tool_search(discovered),
+        None,
+        internal_web_search_providers(),
+        default_code_execution_providers(),
+        bridge,
+    )
+
+    execute = call_host_tool(bridge)
+    with pytest.raises(PermissionError, match="was not proposed by the model"):
+        await execute("host", "read_file", {"path": "secret.txt"})
+    assert await execute("host", "read_file", {"path": "notes.txt"}) == "contents"
+    tool.assert_awaited_once_with(path="notes.txt")
+
+
 async def test_undiscovered_and_undeclared_call_is_still_denied() -> None:
     """Without the `tool_search_output` declaration the call denotes nothing."""
     tool = AsyncMock(return_value="contents")
@@ -6234,6 +6280,10 @@ async def test_every_ending_records_one_event_matching_the_reply(
     [event] = recorded.tool_events
     assert recorded.completions(event) == 1
     assert event.pending is None
+    if not tool.await_count:
+        # a sentinel's record of a call whose tool was never entered doesn't
+        # claim the host ran it (`observed`)
+        assert not host_ran(event)
     assert len(returned) == (rpc == "result")
     assert len(raised) == (rpc == "error")
     assert (event.error.type if event.error else None) == error_type

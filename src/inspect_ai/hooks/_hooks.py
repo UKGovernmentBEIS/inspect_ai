@@ -504,8 +504,11 @@ class Hooks:
     async def on_sample_start(self, data: SampleStart) -> None:
         """On sample start.
 
-        Called when a sample is about to be start. If the sample errors and retries,
-        this will not be called again.
+        Called when a sample is about to start, after its sandbox environments
+        are created. Called once, by the first attempt that starts: an attempt
+        that fails before it starts (for example, in sandbox setup) does not call
+        it, and a retry after an attempt that started does not call it again. A
+        sample whose every attempt fails before it starts never calls it.
 
         If a sample is run for multiple epochs, this will be called once per epoch.
 
@@ -570,8 +573,10 @@ class Hooks:
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
         """On sample attempt start.
 
-        Fired at the beginning of every attempt (including the first).
+        Fired at the beginning of every attempt that starts (including the first).
         Unlike on_sample_start which fires once per sample, this fires on retries too.
+        Not fired for an attempt that fails before it starts (for example, in
+        sandbox setup).
 
         Args:
            data: Sample attempt start data.
@@ -581,7 +586,7 @@ class Hooks:
     async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
         """On sample attempt end.
 
-        Fired at the end of every attempt (including the last).
+        Fired at the end of every attempt that started (including the last).
         Unlike on_sample_end which fires once per sample, this fires on retries too.
 
         Args:
