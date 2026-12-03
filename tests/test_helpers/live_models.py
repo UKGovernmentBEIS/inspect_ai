@@ -5,7 +5,7 @@ itself. A test that only needs some model from a provider uses the default
 here, so a provider retiring a model is a one-line change.
 
 Set `INSPECT_TEST_<PROVIDER>_MODEL` to a full model name (for example
-`INSPECT_TEST_OPENAI_MODEL=openai/gpt-6-luna`) to run those tests against
+`INSPECT_TEST_OPENAI_MODEL=openai/gpt-5.6-luna`) to run those tests against
 another model.
 """
 

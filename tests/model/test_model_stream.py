@@ -892,8 +892,8 @@ async def test_generate_loop_forwards_on_stream() -> None:
 async def test_anthropic_on_stream_live() -> None:
     collector = Collector()
     model = get_model(ANTHROPIC_MODEL)
-    # max_tokens below the auto-streaming threshold (8192) and no thinking:
-    # only the on_stream callback can be what turns streaming on
+    # max_tokens below the auto-streaming threshold (8192) and no reasoning
+    # config: only the on_stream callback can be what turns streaming on
     output = await model.generate(
         "Reply with one short sentence about the sea.",
         config=GenerateConfig(max_tokens=1024),

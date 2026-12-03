@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
-from test_helpers.live_models import OPENAI_MODEL
 from test_helpers.utils import skip_if_no_openai
 
 from inspect_ai import Task, eval
@@ -33,7 +32,7 @@ from inspect_ai.tool._tool_info import ToolInfo
 
 def get_responses_model(config: GenerateConfig = GenerateConfig()):
     return get_model(
-        OPENAI_MODEL,
+        "openai/gpt-4o-mini",
         config=config,
         responses_api=True,
     )
@@ -2492,7 +2491,7 @@ def test_update_plan_live_round_trip():
                 generate(tool_calls="none"),
             ],
         ),
-        model=get_model("openai/gpt-4o-mini", responses_api=True),
+        model=get_responses_model(),
     )[0]
     assert log.status == "success"
     assert log.samples

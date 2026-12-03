@@ -97,7 +97,7 @@ async def test_count_tool_tokens_enum_default():
 @skip_if_no_openai
 async def test_openai_count_tokens():
     """Test OpenAI token counting using tiktoken."""
-    model = get_model(OPENAI_MODEL)
+    model = get_model(OPENAI_MODEL, responses_api=False)
 
     token_count = await model.count_tokens(TEST_MESSAGE)
 

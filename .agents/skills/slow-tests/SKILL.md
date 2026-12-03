@@ -52,7 +52,8 @@ marker. When unsure, read the decorator on the test.
 Live tests that work with any model from a provider take it from
 `tests/test_helpers/live_models.py`. To run them against another model, set
 `INSPECT_TEST_OPENAI_MODEL` or `INSPECT_TEST_ANTHROPIC_MODEL` to a full model
-name such as `openai/gpt-5.6-luna`. When a provider retires a default, change
+name such as `openai/gpt-5.6-luna`. An OpenAI override has to support both
+Chat Completions and Responses. When a provider retires a default, change
 it there. A test that depends on one model, API or feature keeps its own
 model name.
 
