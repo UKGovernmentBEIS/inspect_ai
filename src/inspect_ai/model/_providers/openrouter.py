@@ -190,8 +190,8 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         ):
             raise ValueError(
                 "OpenRouter's web search server tool cannot be forced with "
-                f"tool_choice=ToolFunction('{tool_choice.name}'): OpenRouter runs it "
-                "when the model decides to search."
+                f"tool_choice=ToolFunction('{tool_choice.name}'). Use "
+                "tool_choice='any' to make the model search."
             )
         tools, tool_choice, config = super().resolve_tools(tools, tool_choice, config)
         if self.uses_responses_api(tools, config):
