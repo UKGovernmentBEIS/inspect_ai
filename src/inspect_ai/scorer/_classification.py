@@ -145,6 +145,9 @@ def _remove_punc(text: str) -> str:
     if is_finite_number(stripped):
         # a minus directly before the number is its sign, not punctuation
         leading = text[: text.index(stripped)]
+        # a point directly before the digits is a decimal point: "“.5”" is 0.5, not 5
+        if leading.endswith(".") and is_finite_number("." + stripped):
+            stripped, leading = "." + stripped, leading[:-1]
         return f"-{stripped}" if leading.endswith("-") else stripped
     return "".join(ch for ch in text if not _is_punctuation(ch))
 
@@ -206,10 +209,10 @@ def _is_minus_sign(text: str, index: int) -> bool:
     if not re.match(r"-\.?\d", text[index:]):
         return False
     before = index
-    # opening brackets and quotes may sit before the sign: "(-5)", "“-5”"
+    # opening brackets and quotes may sit before the sign: "(-5)", "“-5”", "»-5«"
     while before > 0 and (
         text[before - 1] in "([{\"'"
-        or unicodedata.category(text[before - 1]) in ("Ps", "Pi")
+        or unicodedata.category(text[before - 1]) in ("Ps", "Pi", "Pf")
     ):
         before -= 1
     return before == 0 or text[before - 1].isspace()

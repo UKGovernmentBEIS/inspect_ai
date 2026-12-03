@@ -338,14 +338,19 @@ def test_unicode_quotes_around_a_number_keep_its_value(quoted: str) -> None:
         assert score("314", [quoted]) == 0.0
 
 
-@pytest.mark.parametrize("quoted", ['"-3.14"', "'-3.14'", "“-3.14”", "«-3.14»"])
+@pytest.mark.parametrize(
+    "quoted",
+    ['"-3.14"', "'-3.14'", "“-3.14”", "„-3.14“", "«-3.14»", "»-3.14«", "”-3.14”"],
+)
 def test_quotes_around_a_negative_number_keep_its_sign(quoted: str) -> None:
     for score in (max_exact_score, max_f1_score):
         assert score(quoted, ["-3.14"]) == 1.0
         assert score(quoted, ["3.14"]) == 0.0
 
 
-@pytest.mark.parametrize("minus", ["\u2010", "\u2013", "\u2212", "\uff0d"])
+@pytest.mark.parametrize(
+    "minus", ["\u2010", "\u2011", "\u2012", "\u2013", "\u2212", "\ufe63", "\uff0d"]
+)
 def test_a_dash_written_as_a_minus_keeps_the_sign(minus: str) -> None:
     for score in (max_exact_score, max_f1_score):
         assert score(f"{minus}5", ["-5"]) == 1.0
@@ -357,3 +362,11 @@ def test_a_dash_written_as_a_minus_keeps_the_sign(minus: str) -> None:
 def test_any_dash_between_numbers_separates_them(dash: str) -> None:
     assert max_exact_score(f"10{dash}20", ["10 20"]) == 1.0
     assert max_exact_score(f"10{dash}20", ["1020"]) == 0.0
+
+
+@pytest.mark.parametrize("quoted", ["“.5”", "(.5)", "“-.5”"])
+def test_a_leading_decimal_point_inside_quotes_is_kept(quoted: str) -> None:
+    value = "-0.5" if "-" in quoted else "0.5"
+    for score in (max_exact_score, max_f1_score):
+        assert score(quoted, [value]) == 1.0
+        assert score(quoted, ["5"]) == 0.0
