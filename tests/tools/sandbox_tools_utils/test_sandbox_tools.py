@@ -407,7 +407,7 @@ def test_live_model_uses_bash_session_and_text_editor() -> None:
         sandbox="docker",
         message_limit=20,
     )
-    log = eval(task, model="openai/gpt-5.2-codex", sandbox=live_sandbox())[0]
+    log = eval(task, model="openai/gpt-4o", sandbox=live_sandbox())[0]
 
     assert log.status == "success", log.error
     assert log.samples
