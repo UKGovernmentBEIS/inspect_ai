@@ -983,6 +983,9 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                                 },
                             }
                         )
+                        # the discarded attempts produced output, so the call
+                        # is not a rejection whatever its last attempt was
+                        output._rejection = False
                         result = (output, call) if call is not None else output
                 if self._vendor == "meta" and isinstance(output, ModelOutput):
                     _flag_refusal_stop(output)

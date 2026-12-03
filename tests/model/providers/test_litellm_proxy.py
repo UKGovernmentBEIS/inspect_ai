@@ -62,6 +62,7 @@ from inspect_ai.model import (
     ModelCost,
     ModelInfo,
     ModelOutput,
+    ModelUsage,
     get_model,
     set_model_info,
 )
@@ -3390,6 +3391,39 @@ async def test_reasoning_tokens_warns(monkeypatch: pytest.MonkeyPatch) -> None:
         )
     assert len(warnings) == 1
     assert "so it is ignored" in warnings[0]
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("after_malformed", [False, True])
+async def test_gemini_rejection_label_only_without_earlier_attempts(
+    monkeypatch: pytest.MonkeyPatch, after_malformed: bool
+) -> None:
+    """A final rejection keeps its label only when no malformed-function-call attempt came before it."""
+    rejection = ModelOutput.from_content(
+        "gemini", "blocked", stop_reason="content_filter"
+    )
+    rejection._rejection = True
+    malformed = ModelOutput.from_content("gemini", "", stop_reason="stop")
+    malformed.usage = ModelUsage(input_tokens=100, output_tokens=7, total_tokens=107)
+    outputs = [malformed, rejection] if after_malformed else [rejection]
+
+    async def generate(self: Any, *args: Any) -> ModelOutput:
+        return outputs.pop(0)
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _alias_provider("gemini-3-pro-preview")
+    assert api._vendor == "google"
+    output = await api.generate(
+        [ChatMessageUser(content="Weather in Paris?")],
+        [ToolInfo(name="get_weather", description="Get the weather.")],
+        "auto",
+        GenerateConfig(),
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert outputs == []
+    assert output._rejection is not after_malformed
+    assert output.usage == (malformed.usage if after_malformed else None)
 
 
 @skip_if_no_openai_package

@@ -25,7 +25,9 @@ from openai.types.responses import (
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionToolCall,
     ResponseIncompleteEvent,
+    ResponseInProgressEvent,
     ResponseOutputItemAddedEvent,
+    ResponseQueuedEvent,
     ResponseReasoningSummaryTextDeltaEvent,
     ResponseReasoningTextDeltaEvent,
     ResponseTextDeltaEvent,
@@ -61,6 +63,7 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     resolve_explicit_prompt_cache,
+    settle_converted_error,
 )
 from .._openai_responses import (
     RESPONSES_VERBATIM,
@@ -294,12 +297,14 @@ async def generate_responses(
             # model_response is `Response | Any`. The lazy type inference engine
             # threw up its hands because of the `**request`.
             assert isinstance(model_response, Response)
+            stream_state.response = model_response
 
             # if this is a background request then poll for status until we get it
             if background:
                 model_response = await wait_for_background_response(
                     client, model_response
                 )
+                stream_state.response = model_response
 
             # check for error (recognized block codes, including invalid_prompt,
             # convert to model output in the handler below)
@@ -342,10 +347,13 @@ async def generate_responses(
             model_call.set_error(
                 as_error_response(e.body), http_hooks.end_request(request_id)
             )
-            if handle_bad_request:
-                return handle_bad_request(e), model_call
-            else:
-                return openai_handle_bad_request(model_name, e), model_call
+            handled = (
+                handle_bad_request(e)
+                if handle_bad_request
+                else openai_handle_bad_request(model_name, e)
+            )
+            stream_state.settle(handled)
+            return handled, model_call
         except (APIError, OpenAIResponseError) as e:
             # intentionally also catches the terminal `model_response.error` raise
             # above, so recognized block codes convert on every path (streaming,
@@ -371,6 +379,7 @@ async def generate_responses(
             model_call.set_error(
                 as_error_response(error_body), http_hooks.end_request(request_id)
             )
+            stream_state.settle(output)
             return output, model_call
 
 
@@ -378,6 +387,39 @@ async def generate_responses(
 class _StreamState:
     response_id: str | None = None
     """Id from `response.created`, for errors that end the stream early."""
+
+    output: bool = False
+    """Whether the stream delivered output: any event but those that only describe the response (see `_DESCRIBES_RESPONSE`)."""
+
+    response: Response | None = None
+    """The request's last `Response`: a terminal event's, or the one returned by create, background polling or a batch."""
+
+    def settle(self, output: ModelOutput | Exception) -> None:
+        """Settle an output converted from an error that ended the request.
+
+        The output carries the usage of the request's last response, and is
+        a rejection only when neither that response nor the stream carried
+        output or usage (see `settle_converted_error()`).
+        """
+        response = self.response
+        settle_converted_error(
+            output,
+            received_output=self.output
+            or (response is not None and len(response.output) > 0),
+            usage=model_usage_from_response(response) if response is not None else None,
+        )
+
+
+_DESCRIBES_RESPONSE = (
+    ResponseCreatedEvent,
+    ResponseQueuedEvent,
+    ResponseInProgressEvent,
+    ResponseCompletedEvent,
+    ResponseIncompleteEvent,
+    ResponseFailedEvent,
+    ResponseErrorEvent,
+)
+"""Stream events that carry no output of their own: they announce or end the response, whose own output and usage are judged from the response."""
 
 
 async def _generate_responses_stream(
@@ -409,6 +451,8 @@ async def _generate_responses_stream(
     # (error events raise below; cancellation can land mid-iteration)
     async with stream:
         async for event in stream:
+            if not isinstance(event, _DESCRIBES_RESPONSE):
+                state.output = True
             if isinstance(
                 event,
                 (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent),
@@ -417,6 +461,7 @@ async def _generate_responses_stream(
                 # handling as their non-streaming equivalents
                 # (model_response.error checks)
                 model_response = event.response
+                state.response = event.response
                 report_model_stream_progress(
                     event.response.usage.output_tokens
                     if event.response.usage is not None

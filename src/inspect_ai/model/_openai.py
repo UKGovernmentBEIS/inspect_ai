@@ -2,7 +2,9 @@ import functools
 import json
 import logging
 import re
-from collections.abc import AsyncIterable, Collection, Mapping
+from collections.abc import AsyncIterable, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, TypeAlias, cast
@@ -90,6 +92,7 @@ from inspect_ai.model._reasoning import (
 )
 from inspect_ai.tool import ToolCall, ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.util._json import json_schema_dump
+from inspect_ai.util._limit import usage_reported
 
 from ._chat_message import (
     ChatMessage,
@@ -1205,51 +1208,106 @@ def model_output_from_openai(
     completion: ChatCompletion,
     choices: list[ChatCompletionChoice],
 ) -> ModelOutput:
-    cached_tokens = (
-        completion.usage.prompt_tokens_details.cached_tokens
-        if completion.usage
-        and completion.usage.prompt_tokens_details is not None
-        and completion.usage.prompt_tokens_details.cached_tokens is not None
-        else 0
-    )
-    cache_write_tokens = (
-        completion.usage.prompt_tokens_details.cache_write_tokens
-        if completion.usage
-        and completion.usage.prompt_tokens_details is not None
-        and completion.usage.prompt_tokens_details.cache_write_tokens is not None
-        else 0
-    )
     return ModelOutput(
         model=completion.model,
         choices=choices,
-        usage=(
-            ModelUsage(
-                input_tokens=(
-                    completion.usage.prompt_tokens - cached_tokens - cache_write_tokens
-                ),
-                output_tokens=completion.usage.completion_tokens,
-                input_tokens_cache_read=(
-                    completion.usage.prompt_tokens_details.cached_tokens
-                    if completion.usage.prompt_tokens_details is not None
-                    else None
-                ),
-                input_tokens_cache_write=(
-                    completion.usage.prompt_tokens_details.cache_write_tokens
-                    if completion.usage.prompt_tokens_details is not None
-                    else None
-                ),
-                reasoning_tokens=(
-                    completion.usage.completion_tokens_details.reasoning_tokens
-                    if completion.usage.completion_tokens_details is not None
-                    else None
-                ),
-                total_tokens=completion.usage.total_tokens,
-            )
-            if completion.usage
-            else None
-        ),
+        usage=model_usage_from_openai(completion.usage),
         response_id=completion.id,
     )
+
+
+def model_usage_from_openai(usage: CompletionUsage | None) -> ModelUsage | None:
+    """Convert Chat Completions usage to `ModelUsage` (`None` when absent)."""
+    if usage is None:
+        return None
+    cached_tokens = (
+        usage.prompt_tokens_details.cached_tokens
+        if usage.prompt_tokens_details is not None
+        and usage.prompt_tokens_details.cached_tokens is not None
+        else 0
+    )
+    cache_write_tokens = (
+        usage.prompt_tokens_details.cache_write_tokens
+        if usage.prompt_tokens_details is not None
+        and usage.prompt_tokens_details.cache_write_tokens is not None
+        else 0
+    )
+    return ModelUsage(
+        input_tokens=(usage.prompt_tokens - cached_tokens - cache_write_tokens),
+        output_tokens=usage.completion_tokens,
+        input_tokens_cache_read=(
+            usage.prompt_tokens_details.cached_tokens
+            if usage.prompt_tokens_details is not None
+            else None
+        ),
+        input_tokens_cache_write=(
+            usage.prompt_tokens_details.cache_write_tokens
+            if usage.prompt_tokens_details is not None
+            else None
+        ),
+        reasoning_tokens=(
+            usage.completion_tokens_details.reasoning_tokens
+            if usage.completion_tokens_details is not None
+            else None
+        ),
+        total_tokens=usage.total_tokens,
+    )
+
+
+@dataclass
+class ChatCompletionStreamReceipt:
+    """What a Chat Completions stream delivered, for an error that ends it."""
+
+    output: bool = False
+    """Whether any chunk carried output (see `_chunk_has_output()`)."""
+
+    usage: CompletionUsage | None = None
+    """The last usage a chunk carried."""
+
+    def settle(self, output: ModelOutput | Exception) -> None:
+        """Settle an output converted from an error that ended this request (see `settle_converted_error()`)."""
+        settle_converted_error(output, self.output, model_usage_from_openai(self.usage))
+
+
+_chat_completion_stream_receipt: ContextVar[ChatCompletionStreamReceipt | None] = (
+    ContextVar("_chat_completion_stream_receipt", default=None)
+)
+
+
+@contextmanager
+def chat_completion_stream_receipt() -> Iterator[ChatCompletionStreamReceipt]:
+    """Record what `openai_chat_completion_stream_final()` receives in this context.
+
+    A provider's `generate()` holds the receipt around one request so that an
+    error it converts can be settled with `settle_converted_error()`. A
+    context variable carries it because subclasses consume the stream through
+    their own overrides (`stream_completion()`, `_generate_completion()`).
+    """
+    receipt = ChatCompletionStreamReceipt()
+    token = _chat_completion_stream_receipt.set(receipt)
+    try:
+        yield receipt
+    finally:
+        _chat_completion_stream_receipt.reset(token)
+
+
+def settle_converted_error(
+    output: ModelOutput | Exception,
+    received_output: bool,
+    usage: ModelUsage | None,
+) -> None:
+    """Settle an output a provider converted from an error, for a cost limit.
+
+    The output carries `usage` (what the request reported before the error)
+    unless it has usage of its own. It is labelled a rejection when the
+    request delivered no output (`received_output`) and no reported usage
+    before the error. An `Exception` (an error not converted) is left as is.
+    """
+    if not isinstance(output, ModelOutput):
+        return
+    if output.usage is None:
+        output.usage = usage
+    output._rejection = not received_output and not usage_reported(output.usage)
 
 
 async def openai_chat_completion_stream_final(
@@ -1276,12 +1334,17 @@ async def openai_chat_completion_stream_final(
     # are read from the raw completion), and parseable input would make the
     # accumulator raise mid-stream on length/content_filter finish reasons
     state: ChatCompletionStreamState[Any] = ChatCompletionStreamState()
+    receipt = _chat_completion_stream_receipt.get() or ChatCompletionStreamReceipt()
     report_model_stream_start()
     tool_calls: dict[int, _StreamToolCallInfo] = {}
     saw_chunk = False
     async for chunk in stream:
         saw_chunk = True
         state.handle_chunk(chunk)
+        if chunk.usage is not None:
+            receipt.usage = chunk.usage
+        if not receipt.output and _chunk_has_output(chunk):
+            receipt.output = True
         await _report_chat_completion_chunk(chunk, tool_calls)
     if not saw_chunk:
         # get_final_completion() would fail on a bare assert; raise a
@@ -1290,14 +1353,35 @@ async def openai_chat_completion_stream_final(
         raise NoStreamDataError(
             "Streaming response ended without delivering any chunks."
         )
+    completion: ChatCompletion
     try:
-        return state.get_final_completion()
+        completion = state.get_final_completion()
     except LengthFinishReasonError as ex:
-        return ex.completion
+        completion = ex.completion
     except ContentFilterFinishReasonError:
         # the SDK raises without a payload; the snapshot carries
         # finish_reason and any partial content
-        return state.current_completion_snapshot
+        completion = state.current_completion_snapshot
+    # the accumulator takes each chunk's usage, so a usage-less chunk after
+    # the usage chunk would drop it
+    if completion.usage is None:
+        completion.usage = receipt.usage
+    return completion
+
+
+def _chunk_has_output(chunk: ChatCompletionChunk) -> bool:
+    """Whether a chunk carries output: any delta field but the role, a finish reason or logprobs.
+
+    Empty values do not count, so a first chunk that carries only the
+    assistant role (often with empty content) is not output.
+    """
+    for choice in chunk.choices:
+        if choice.finish_reason is not None or choice.logprobs is not None:
+            return True
+        delta = choice.delta.model_dump(exclude={"role"}, exclude_none=True)
+        if any(value not in ("", [], {}) for value in delta.values()):
+            return True
+    return False
 
 
 class _StreamToolCallInfo(NamedTuple):

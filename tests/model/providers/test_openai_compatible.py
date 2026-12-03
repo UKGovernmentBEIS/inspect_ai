@@ -648,6 +648,95 @@ async def test_openai_compatible_streaming_raises_unrecognized_mid_stream_error(
         await api.aclose()
 
 
+_USAGE = dict(prompt_tokens=10, completion_tokens=3, total_tokens=13)
+_ROLE_ONLY = dict(
+    choices=[
+        dict(
+            index=0,
+            delta=dict(role="assistant", content="", refusal=None),
+            finish_reason=None,
+        )
+    ]
+)
+_CONTENT = dict(choices=[dict(index=0, delta=dict(content="par"), finish_reason=None)])
+_USAGE_ONLY = dict(choices=[], usage=_USAGE)
+_BLOCK = dict(
+    message="Your prompt was blocked by our content policy.",
+    type="invalid_request_error",
+    code="content_policy_violation",
+)
+
+
+def _status_error(status_code: int) -> APIStatusError:
+    response = httpx2.Response(
+        status_code=status_code,
+        request=httpx2.Request(method="POST", url="https://example.com"),
+    )
+    if status_code == 400:
+        return BadRequestError(message="blocked", response=response, body=_BLOCK)
+    return APIStatusError(message="blocked", response=response, body=_BLOCK)
+
+
+@pytest.mark.parametrize(
+    "chunks,status_code,rejection,output_tokens",
+    [
+        pytest.param(None, 400, True, None, id="status-400"),
+        pytest.param(None, 413, True, None, id="status-413"),
+        pytest.param([], None, True, None, id="stream-error-first"),
+        pytest.param([_ROLE_ONLY], None, True, None, id="after-role-only"),
+        pytest.param([_ROLE_ONLY, _CONTENT], None, False, None, id="after-output"),
+        pytest.param([_USAGE_ONLY], None, False, 3, id="after-usage"),
+        pytest.param(
+            [_CONTENT, _USAGE_ONLY, _ROLE_ONLY], None, False, 3, id="usage-kept"
+        ),
+    ],
+)
+async def test_openai_compatible_converted_error_rejection_and_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[dict[str, Any]] | None,
+    status_code: int | None,
+    rejection: bool,
+    output_tokens: int | None,
+) -> None:
+    """A converted error is a rejection only before any output or usage, and carries the stream's usage."""
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=chunks is not None,
+    )
+
+    async def fake_create(**kwargs: Any) -> _ErroringChunkStream:
+        if status_code is not None:
+            raise _status_error(status_code)
+        assert chunks is not None
+        return _ErroringChunkStream(
+            [_chunk(c) for c in chunks], _mid_stream_error(_BLOCK)
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    try:
+        result = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output._rejection is rejection
+        if output_tokens is None:
+            assert output.usage is None
+        else:
+            assert output.usage is not None
+            assert output.usage.output_tokens == output_tokens
+    finally:
+        await api.aclose()
+
+
 def test_openai_handle_stream_error_ignores_status_errors() -> None:
     """Status errors are never converted mid-stream; they keep retry semantics."""
     status_error = APIStatusError(
@@ -922,6 +1011,34 @@ async def test_chat_completion_stream_empty_raises() -> None:
     fake_stream: Any = _FakeChunkStream([])
     with pytest.raises(NoStreamDataError, match="without delivering any chunks"):
         await openai_chat_completion_stream_final(fake_stream)
+
+
+async def test_chat_completion_stream_keeps_usage_after_usage_less_chunk() -> None:
+    """A usage-less chunk after the usage chunk does not drop the stream's usage.
+
+    The SDK accumulator takes each chunk's usage, `None` included.
+    """
+    fake_stream: Any = _FakeChunkStream(
+        [
+            _chunk(
+                dict(
+                    choices=[
+                        dict(index=0, delta=dict(content="hi"), finish_reason="stop")
+                    ]
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+                )
+            ),
+            _chunk(dict(choices=[])),
+        ]
+    )
+    completion = await openai_chat_completion_stream_final(fake_stream)
+    assert completion.usage is not None
+    assert completion.usage.total_tokens == 7
 
 
 async def test_streaming_requests_usage(monkeypatch: pytest.MonkeyPatch) -> None:
