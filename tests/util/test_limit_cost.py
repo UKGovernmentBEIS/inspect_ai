@@ -264,12 +264,13 @@ async def test_cost_charged_when_child_token_limit_raises() -> None:
                 _, child_error = await run(one_call(), "hi", limits=[token_limit(1)])
                 assert child_error is not None and child_error.type == "token"
 
-    # the second call crossed the cost limit (its child token limit raised
-    # first), so the third is refused before dispatch
+    # the second call crossed the cost limit and its child token limit
+    # together: their combined error, cost first, is not run()'s to catch
     assert len(calls) == 2
     assert limit.usage == pytest.approx(20.0)
     assert exc_info.value.type == "cost"
     assert exc_info.value.source is limit
+    assert [error.type for error in exc_info.value.limits] == ["cost", "token"]
 
 
 @pytest.mark.usefixtures("ten_dollar_calls")

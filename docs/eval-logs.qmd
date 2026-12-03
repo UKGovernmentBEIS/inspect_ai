@@ -182,6 +182,25 @@ Provider request and response ids are logged regardless of these options, so you
 - `ModelEvent.request_ids`: the request id and HTTP status of each request sent to generate the response, including retries. Recorded for OpenAI and OpenAI-compatible providers, Anthropic, Groq, Mistral and Bedrock, except in batch mode.
 - `ModelOutput.response_id`: the provider's id for the response (e.g. `resp_...` or `msg_...`).
 
+## Credential Redaction {#sec-log-credentials}
+
+Logs are often shared, so Inspect takes steps to keep credentials out of them. The `api_key` and `aws_*` model arguments are left out. Other credentials are recorded with their name and the value `<redacted>`:
+
+-   Model arguments and request headers (`extra_headers`, or headers within a model argument such as `default_headers`) whose name ends in `key`, `token`, `secret`, `password`, `auth`, `authorization` or `cookie`, ignoring case and separators. Cache and idempotency keys, and tokenizer special tokens such as `pad_token`, are recorded as given.
+-   The `user:password@` part of a model base URL.
+
+Only the log is changed. The request goes to the model with the real value: a header shown as `Authorization: <redacted>` in a recorded model API call was sent as you gave it.
+
+Redaction is best effort. It goes by name alone, so a credential under another name, or in a URL query string, is recorded as given. So is the `extra_headers` argument of the `generate()` solver, which is recorded like any other solver argument. Logs written by earlier versions keep what they recorded.
+
+The surest way to keep a credential out of a log is to give it the way the model provider normally takes it, most often an environment variable such as `OPENAI_API_KEY` (see [Model Providers](providers.qmd)). A credential given that way is not among the arguments and configuration that a log records. Put a credential in a model argument, a header or a base URL only when the provider gives you no other way.
+
+Within an [eval set](eval-sets.qmd), two tasks that differ only in a redacted value are the same task: one call with both is refused as not distinct, and a later call reuses the earlier task's log.
+
+### Retrying and Scoring a Log
+
+`eval_retry()` and `score()` create their models from a log. (`score()` scores a log after the eval; the scoring that is part of an eval is not affected.) A model created from a log does not have the redacted values, and refuses to send requests rather than send `<redacted>`. Any model argument, header or base URL `user:password@` that is exactly `<redacted>` is refused, whatever its name; text that only contains it is not. When scoring, pass the model again with `model` or `model_roles` (`--model` or `--model-role`).
+
 ## Log File API {#sec-log-file-api}
 
 ### EvalLog

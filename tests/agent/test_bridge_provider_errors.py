@@ -2058,7 +2058,8 @@ def test_overlapping_bridged_generations_raise_the_enclosing_limit(
         for event in outcome.sample.events
         if isinstance(event, SampleLimitEvent)
     ]
-    assert reached == [inner_value, 10]
+    # the second generation's check raises both limits, each with its event
+    assert reached == [inner_value, 10, inner_value]
     if outer is None:
         _assert_sample_token_limit(outcome, limit=10)
     else:
@@ -2300,7 +2301,7 @@ def test_first_of_a_bridged_filter_group_of_limits_and_refusals_wins(
 def test_request_after_a_bridged_turn_limit_does_not_generate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A request after a turn limit was exceeded gets its error reply without a generation."""
+    """A request after a turn limit was reached gets its error reply without a generation."""
     limit = turn_limit(0)
 
     outcome = _run_bridged_agent(
@@ -2312,8 +2313,7 @@ def test_request_after_a_bridged_turn_limit_does_not_generate(
 
     _assert_agent_limit(outcome, limit)
     _assert_error_replies(outcome.replies, count=2)
-    # one generation of 7 tokens
-    assert outcome.sample.model_usage["mockllm/model"].total_tokens == 7
+    assert "mockllm/model" not in outcome.sample.model_usage
 
 
 async def _compact_natively(
@@ -2563,12 +2563,14 @@ def test_compactions_queued_behind_a_bridged_limit_make_no_model_calls(
 
 
 @pytest.mark.parametrize(
-    ("make_limit", "wait"),
+    ("make_limit", "wait", "errors"),
     [
-        # the first generation is the first turn
-        pytest.param(lambda: turn_limit(0), "connection", id="turn-connection"),
+        # the first generation is the one turn: the others are refused
+        pytest.param(lambda: turn_limit(1), "connection", 2, id="turn-connection"),
         # each request is compacted to one message: no room for the reply
-        pytest.param(lambda: message_limit(1), "compaction", id="message-compaction"),
+        pytest.param(
+            lambda: message_limit(1), "compaction", 3, id="message-compaction"
+        ),
     ],
 )
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
@@ -2578,14 +2580,16 @@ def test_requests_waiting_when_a_bridged_limit_is_recorded_make_no_model_calls(
     backend: str,
     make_limit: Callable[[], Limit],
     wait: str,
+    errors: int,
 ) -> None:
     """Requests waiting to call the model when a bridged limit is recorded make no model call.
 
     Three requests pass the bridge's checks before any model call ends, then
     wait: for the model's one connection, or for the compaction lock (the
     bridge compacts natively). The first request reaches a turn or message
-    limit, which the bridge records. The others are refused once their wait
-    ends, and every request gets the limit's error reply.
+    limit. The others are refused once their wait ends, and the bridge records
+    the limit. Every refused request gets the limit's error reply, and so does
+    the first when it exceeded the limit (the message limit).
     """
     monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
     requests = [_Request(content=f"Say hi {i}.") for i in range(3)]
@@ -2631,7 +2635,15 @@ def test_requests_waiting_when_a_bridged_limit_is_recorded_make_no_model_calls(
     )
 
     _assert_agent_limit(outcome, limit)
-    _assert_error_replies(outcome.replies, count=len(requests))
+    assert len(outcome.replies) == len(requests)
+    _assert_error_replies(
+        [
+            reply
+            for reply in outcome.replies
+            if isinstance(reply[0], dict) and PROVIDER_ERROR_KEY in reply[0]
+        ],
+        count=errors,
+    )
     assert (checked, calls) == (len(requests), 1)
 
 
