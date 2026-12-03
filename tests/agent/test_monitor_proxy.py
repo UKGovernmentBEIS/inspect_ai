@@ -1,6 +1,7 @@
 """Tests for the sandbox agent bridge's monitoring of its model proxy process."""
 
 import contextlib
+import itertools
 import json
 import traceback
 from collections.abc import Awaitable, Callable, Iterator
@@ -99,6 +100,14 @@ def _running_poll() -> str:
     return _rpc({"state": "running", "exit_code": None, "chunks": []})
 
 
+_chunk_seqs = itertools.count(1)
+
+
+def _chunk(stderr: str) -> dict[str, object]:
+    """An output chunk of `stderr`, with a seq above every earlier chunk's."""
+    return {"seq": next(_chunk_seqs), "stdout": "", "stderr": stderr}
+
+
 @contextlib.contextmanager
 def _no_events() -> Iterator[None]:
     yield
@@ -132,7 +141,7 @@ def _use_proxy_sandbox(
         elif method == "exec_remote_poll":
             stdout = answer_poll(kwargs["timeout"])
         elif method == "exec_remote_kill":
-            stdout = _rpc({"seq": 1, "stdout": "", "stderr": kill_stderr})
+            stdout = _rpc({"chunks": [_chunk(kill_stderr)]})
         else:
             stdout = _rpc({"chunks": []})
         return ExecResult(success=True, returncode=0, stdout=stdout, stderr="")
@@ -232,9 +241,7 @@ def _poll_with_stderr(pieces: list[str], sent: anyio.Event) -> Callable[[float],
             {
                 "state": "running",
                 "exit_code": None,
-                "seq": 0,
-                "stdout": "",
-                "stderr": remaining.pop(0),
+                "chunks": [_chunk(remaining.pop(0))],
             }
         )
 
@@ -328,7 +335,6 @@ async def test_proxy_stderr_returned_by_a_kill_during_a_poll_is_logged(
     caplog.set_level(DEFAULT_LOG_LEVEL.upper())
     polling, killing = anyio.Event(), anyio.Event()
     answer_poll, answer_kill = anyio.Event(), anyio.Event()
-    monitor_returned = anyio.Event()
 
     async def before_reply(method: str) -> None:
         if method == "exec_remote_poll":
@@ -338,13 +344,6 @@ async def test_proxy_stderr_returned_by_a_kill_during_a_poll_is_logged(
             killing.set()
             await answer_kill.wait()
 
-    monitor = bridge_module._monitor_proxy
-
-    async def monitor_then_report(*args: Any) -> None:
-        await monitor(*args)
-        monitor_returned.set()
-
-    monkeypatch.setattr(bridge_module, "_monitor_proxy", monitor_then_report)
     _use_proxy_sandbox(
         monkeypatch,
         lambda timeout: _running_poll(),
@@ -355,9 +354,9 @@ async def test_proxy_stderr_returned_by_a_kill_during_a_poll_is_logged(
     async def answer_in_order() -> None:
         await killing.wait()
         if poll_answers_first:
-            # the poll's empty answer ends the monitor, the kill being pending
+            # the monitor takes the poll's empty answer, then waits for the kill
             answer_poll.set()
-            await monitor_returned.wait()
+            await anyio.wait_all_tasks_blocked()
         answer_kill.set()
 
     with anyio.fail_after(20):
