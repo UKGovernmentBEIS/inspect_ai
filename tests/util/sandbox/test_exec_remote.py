@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, patch
 import anyio
 import anyio.lowlevel
 import pytest
-import tenacity
 from tenacity.wait import wait_none
 from test_helpers.utils import skip_if_no_docker, skip_if_trio
 
@@ -448,15 +447,14 @@ class TestPollTimeoutRecovery:
             with pytest.raises(RuntimeError, match=r"^No job found with pid 42$"):
                 await proc._poll()
 
-    @pytest.mark.parametrize("kill_during", ["pause", "repoll", "backoff"])
+    @pytest.mark.parametrize("kill_during", ["pause", "repoll"])
     async def test_no_poll_is_issued_after_kill(
         self, monkeypatch: pytest.MonkeyPatch, kill_during: str
     ) -> None:
         """kill() during recovery stops it.
 
-        The kill comes during the pause before a re-poll, while a re-poll is in
-        flight, or during the backoff after a re-poll failed with a `RuntimeError`.
-        An in-flight re-poll then gets the server's `No job found` and is not
+        The kill comes during the pause before a re-poll, or while a re-poll is
+        in flight. An in-flight re-poll then gets the server's `No job found` and is not
         retried. Iteration ends through the kill.
         """
         monkeypatch.setattr(
@@ -464,9 +462,7 @@ class TestPollTimeoutRecovery:
         )
         first_poll_timed_out = anyio.Event()
         repoll_started = anyio.Event()
-        repoll_failed = anyio.Event()
         kill_requested = anyio.Event()
-        kill_returned = anyio.Event()
         polls = 0
         requests: list[str] = []
 
@@ -489,9 +485,6 @@ class TestPollTimeoutRecovery:
             if polls == 2 and kill_during == "repoll":
                 repoll_started.set()
                 await kill_requested.wait()
-            if polls == 2 and kill_during == "backoff":
-                repoll_failed.set()
-                raise RuntimeError("command terminated with exit code 137")
             if kill_requested.is_set():
                 return answer(_rpc_error("No job found with pid 42"))
             raise SandboxTimeoutError("the pod is not answering.")
@@ -507,30 +500,16 @@ class TestPollTimeoutRecovery:
         kill_after = {
             "pause": first_poll_timed_out,
             "repoll": repoll_started,
-            "backoff": repoll_failed,
         }[kill_during]
 
         async def kill_at_the_chosen_moment() -> None:
             await kill_after.wait()
             await proc.kill()
-            kill_returned.set()
 
-        async def backoff_until_killed(seconds: float) -> None:
-            await kill_returned.wait()
-
-        def retry_backing_off_until_killed(**kwargs: Any) -> Any:
-            return tenacity.retry(sleep=backoff_until_killed, **kwargs)
-
-        # The backoff between RuntimeError retries of a poll lasts until kill() has
-        # returned, so a kill always lands inside it and no retry waits ~30s.
-        with patch(
-            "inspect_ai.util._sandbox.exec_remote.retry",
-            new=retry_backing_off_until_killed,
-        ):
-            with anyio.fail_after(10):
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(kill_at_the_chosen_moment)
-                    _ = [event async for event in proc]
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(kill_at_the_chosen_moment)
+                _ = [event async for event in proc]
 
         assert requests[-1] == "exec_remote_kill"
 
@@ -653,7 +632,6 @@ class TestKill:
             await proc.kill()
 
         assert proc._stop is not None and proc._stop.is_set()
-        assert not proc._killed
         kill_kwargs = guest.sandbox.exec.call_args_list[-1].kwargs
         assert kill_kwargs["timeout"] == 0.2
         assert kill_kwargs["timeout_retry"] is False
@@ -727,7 +705,6 @@ class TestKill:
             events = [event async for event in proc]
 
         assert events == []
-        assert not proc._killed
         assert guest.methods == ["exec_remote_start", "exec_remote_kill"]
 
 
@@ -870,48 +847,6 @@ class TestStopRaces:
                 events = [event async for event in proc]
 
         assert events == ([] if kill_fails else [ExecStdout(data="bye")])
-        assert guest.methods == [
-            "exec_remote_start",
-            "exec_remote_poll",
-            "exec_remote_kill",
-        ]
-
-    async def test_kill_during_retry_backoff_ends_without_a_retry(self) -> None:
-        """Race 1: a kill during the backoff after a failed poll sends no retry."""
-        kill_returned = anyio.Event()
-        backing_off = anyio.Event()
-        guest = _RaceGuest(
-            {"exec_remote_kill": _RaceGuest._answer(_chunks_response((1, "bye")))}
-        )
-
-        async def failing_poll(params: dict[str, Any]) -> str:
-            raise RuntimeError("command terminated with exit code 137")
-
-        guest.handlers["exec_remote_poll"] = failing_poll
-        proc = await exec_remote_streaming(guest.sandbox, ["cmd"], 5)
-
-        async def backoff_until_killed(seconds: float) -> None:
-            backing_off.set()
-            await kill_returned.wait()
-
-        def retry_backing_off_until_killed(**kwargs: Any) -> Any:
-            return tenacity.retry(sleep=backoff_until_killed, **kwargs)
-
-        async def kill_during_backoff() -> None:
-            await backing_off.wait()
-            await proc.kill()
-            kill_returned.set()
-
-        with patch(
-            "inspect_ai.util._sandbox.exec_remote.retry",
-            new=retry_backing_off_until_killed,
-        ):
-            with anyio.fail_after(5):
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(kill_during_backoff)
-                    events = [event async for event in proc]
-
-        assert events == [ExecStdout(data="bye")]
         assert guest.methods == [
             "exec_remote_start",
             "exec_remote_poll",
@@ -2271,13 +2206,15 @@ async def test_streaming_multiline(docker_sandbox) -> None:
 
 @skip_if_no_docker
 @pytest.mark.slow
-async def test_streaming_kill(docker_sandbox) -> None:
+async def test_streaming_kill(docker_sandbox, caplog: pytest.LogCaptureFixture) -> None:
     """Kill terminates a long-running process."""
+    caplog.set_level(logging.WARNING, logger=exec_remote_module.__name__)
     proc = await exec_remote_streaming(
         docker_sandbox, ["sleep", "300"], docker_sandbox.default_polling_interval()
     )
     await proc.kill()
-    assert proc._killed
+    assert proc._stop is not None and proc._stop.is_set()
+    assert "could not kill" not in caplog.text
 
 
 @skip_if_no_docker

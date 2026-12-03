@@ -148,8 +148,10 @@ class ExecRemoteCommonOptions:
     poll, including that poll's retries. While the command is running, a
     re-issued poll replays any output the lost response carried; if the command
     ended during the stall, its exit status is lost and `RuntimeError` is raised.
-    Only polls are re-issued, and none once `kill()` has been called: iteration
-    then ends with the kill's output once the kill request finishes. A poll in
+    Only polls are re-issued. After `kill()`, no new poll and no re-issued poll
+    is sent. At most one retry of a failed poll is sent, if it was already
+    scheduled. Iteration then ends with the kill's output once the kill request
+    finishes. A poll in
     flight at the kill can still report that the command exited, and iteration
     then yields its ExecCompleted. If the kill request failed (for example, it
     also timed out), iteration still ends without raising.
@@ -341,7 +343,7 @@ class ExecRemoteProcess:
         self._last_seq: int = 0
         # Created by the first kill(); set once its kill request has finished.
         self._stop: anyio.Event | None = None
-        # The sandbox reported the job killed (a poll, or the reply to our kill).
+        # A poll reported the job killed.
         self._killed = False
         self._completed = False
         self._iteration_started = False
@@ -584,15 +586,10 @@ class ExecRemoteProcess:
 
     async def _poll(self) -> _PollResult:
         recovery_deadline: float | None = None
-        retried_error: RuntimeError | None = None
 
         def retryable(ex: BaseException) -> bool:
-            nonlocal retried_error
-            # a poll is not retried once kill() has been called
-            if not isinstance(ex, RuntimeError) or self._stop is not None:
-                return False
-            retried_error = ex
-            return True
+            # no retry is scheduled once kill() has been called
+            return isinstance(ex, RuntimeError) and self._stop is None
 
         @retry(
             wait=wait_exponential_jitter(**backoff_multiplier(2)),
@@ -605,11 +602,6 @@ class ExecRemoteProcess:
         )
         async def poll() -> _PollResult:
             from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
-
-            # tenacity decides to retry before it backs off, so kill() can be
-            # called during the backoff: raise the error again instead of polling
-            if retried_error is not None and self._stop is not None:
-                raise retried_error
 
             params: dict[str, object] = {"pid": self._pid, "ack_seq": self._last_seq}
             if wait := self._server_wait():
@@ -783,7 +775,6 @@ class ExecRemoteProcess:
                         timeout_retry=False,
                         concurrency=False,
                     )
-                    self._killed = True
                     self._merge_output(result.chunks)
                     return
                 except Exception as ex:
