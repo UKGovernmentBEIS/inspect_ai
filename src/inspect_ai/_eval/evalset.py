@@ -162,7 +162,7 @@ from .eval_set_selection import (
     eval_set_selection_requested,
     read_eval_set_selection,
 )
-from .loader import resolve_task_args, solver_from_spec
+from .loader import resolve_task_args, shuffle_requested, solver_from_spec
 from .task import Epochs
 from .task.resolved import ResolvedTask, resolved_task_names
 from .task.sample_source import HANDLE_DATASET_NAME
@@ -2151,6 +2151,9 @@ def shuffle_changed(
     # shuffle only matters when there's a limit constraining which samples run
     if limit is None:
         return False
+    # compare by meaning, since 0 is a seed but 0 == False
+    if shuffle_requested(sample_shuffle) != shuffle_requested(config.sample_shuffle):
+        return True
     return sample_shuffle != config.sample_shuffle
 
 
