@@ -6,7 +6,13 @@ from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessageParam,
 )
-from pydantic import JsonValue
+from openai.types.responses import (
+    Response,
+    ResponseFunctionWebSearch,
+    ResponseOutputItem,
+)
+from openai.types.responses.response_function_web_search import Action
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict, override
 
 from inspect_ai._util.content import ContentReasoning
@@ -27,7 +33,8 @@ from inspect_ai.model._openai import (
     chat_choices_from_openai,
     openai_chat_message,
 )
-from inspect_ai.tool import ToolChoice
+from inspect_ai.model._openai_responses import RESPONSES_VERBATIM
+from inspect_ai.tool import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 
 from .._generate_config import GenerateConfig
@@ -42,6 +49,10 @@ OPENROUTER_API_KEY = "OPENROUTER_API_KEY"
 # first request rather than from the first observed cache hit.
 # https://openrouter.ai/docs/guides/best-practices/prompt-caching
 SESSION_ID_HEADER = "x-session-id"
+
+# server tool used for web_search() with "openrouter" options
+# https://openrouter.ai/docs/guides/features/server-tools/web-search
+OPENROUTER_WEB_SEARCH = "openrouter:web_search"
 
 logger = getLogger(__name__)
 
@@ -152,6 +163,47 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # messages so the canonical request has a single leading system
         # message regardless of which provider OpenRouter selects.
         return True
+
+    @override
+    def uses_responses_api(self, tools: list[ToolInfo], config: GenerateConfig) -> bool:
+        # web searches are only returned as Responses API output items, so (as
+        # with the OpenAI provider's native tools) they require the Responses API
+        return bool(self.responses_api) or any(
+            _is_openrouter_web_search(tool) for tool in tools
+        )
+
+    @override
+    def resolve_tools(
+        self, tools: list[ToolInfo], tool_choice: ToolChoice, config: GenerateConfig
+    ) -> tuple[list[ToolInfo], ToolChoice, GenerateConfig]:
+        tools = [_with_openrouter_web_search(tool, config) for tool in tools]
+        if isinstance(tool_choice, ToolFunction) and any(
+            tool.name == tool_choice.name and _is_openrouter_web_search(tool)
+            for tool in tools
+        ):
+            raise ValueError(
+                "OpenRouter's web search server tool cannot be forced with "
+                f"tool_choice=ToolFunction('{tool_choice.name}'): OpenRouter runs it "
+                "when the model decides to search."
+            )
+        return super().resolve_tools(tools, tool_choice, config)
+
+    @override
+    def responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:
+        # routing args, as sent with Chat Completions (see completion_params)
+        extra_body = dict(config.extra_body or {})
+        if self.models:
+            extra_body["models"] = self.models
+        if self.provider:
+            extra_body["provider"] = self.provider
+        if self.transforms:
+            extra_body["transforms"] = self.transforms
+        return extra_body or None
+
+    @override
+    def responses_process_response(self, response: Response) -> Response:
+        response.output = [_web_search_call(item) for item in response.output]
+        return response
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
@@ -419,6 +471,78 @@ class OpenRouterAPI(OpenAICompatibleAPI):
                 params[EXTRA_BODY]["reasoning"] = reasoning
 
         return params
+
+
+def _with_openrouter_web_search(tool: ToolInfo, config: GenerateConfig) -> ToolInfo:
+    if (
+        config.internal_tools is False
+        or tool.name != "web_search"
+        or not tool.options
+        or "openrouter" not in tool.options
+    ):
+        return tool
+    parameters = tool.options["openrouter"]
+    if parameters is None:
+        parameters = {}
+    elif not isinstance(parameters, dict):
+        raise TypeError(
+            f"Expected a dictionary for openrouter web_search options, got {type(parameters)}"
+        )
+    server_tool: dict[str, Any] = {"type": OPENROUTER_WEB_SEARCH}
+    if parameters:
+        server_tool["parameters"] = dict(parameters)
+    return tool.model_copy(
+        update={"options": {**tool.options, RESPONSES_VERBATIM: server_tool}}
+    )
+
+
+def _is_openrouter_web_search(tool: ToolInfo) -> bool:
+    verbatim = (tool.options or {}).get(RESPONSES_VERBATIM)
+    return isinstance(verbatim, dict) and verbatim.get("type") == OPENROUTER_WEB_SEARCH
+
+
+_web_search_action: TypeAdapter[Action] = TypeAdapter(Action)
+_WEB_SEARCH_STATUSES = ("in_progress", "searching", "completed", "failed")
+
+
+def _web_search_call(item: ResponseOutputItem) -> ResponseOutputItem:
+    """Convert an `openrouter:web_search` item to a `web_search_call`.
+
+    OpenRouter returns OpenAI's native searches as `web_search_call` items, but
+    may return other searches (e.g. Anthropic's, or Exa's) as its own item type.
+    """
+    # the SDK parses an item type it does not know as an output message
+    item_type: str = item.type
+    if item_type != OPENROUTER_WEB_SEARCH:
+        return item
+    extra = item.model_extra or {}
+    action = _web_search_item_action(extra)
+    status = extra.get("status", getattr(item, "status", None))
+    return ResponseFunctionWebSearch.model_construct(
+        type="web_search_call",
+        id=extra.get("id", getattr(item, "id", None)) or "",
+        status=status if status in _WEB_SEARCH_STATUSES else "completed",
+        action=action,
+    )
+
+
+def _web_search_item_action(extra: dict[str, Any]) -> Action | None:
+    # an OpenAI style action, or else a top-level query (and sources)
+    candidate: Any = extra.get("action")
+    if candidate is None and isinstance(extra.get("query"), str):
+        candidate = {"type": "search", "query": extra["query"]}
+        if isinstance(extra.get("sources"), list):
+            candidate["sources"] = extra["sources"]
+    if candidate is None:
+        return None
+    try:
+        return _web_search_action.validate_python(candidate)
+    except ValidationError:
+        warn_once(
+            logger,
+            f"Unrecognized OpenRouter web search action: {candidate}",
+        )
+        return None
 
 
 def _requires_reasoning_content(model_name: str) -> bool:
