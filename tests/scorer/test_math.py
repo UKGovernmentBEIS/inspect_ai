@@ -621,6 +621,43 @@ def test_non_ascii_percent_signs_are_percent(answer: str) -> None:
     assert _score_answer("12.5%", ("12.5",)).status != "correct"
 
 
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("\uff0e\uff15", "0.5"),  # full-width full stop
+        ("\u066b\u0665", "0.5"),  # Arabic decimal separator
+        ("\ufe52\uff15", "0.5"),  # small full stop
+        ("\uff0e5", "0.5"),  # ASCII digit
+        ("-\uff0e\uff15", "-0.5"),
+        ("\uff0d\u066b\u0665", "-0.5"),
+        ("ANSWER: \uff0e\uff15", "0.5"),
+        ("\\boxed{\u066b\u0665}", "0.5"),
+        ("The answer is \uff0e\uff12\uff15.", "0.25"),
+    ],
+)
+def test_leading_non_ascii_decimal_separator_is_kept(answer: str, target: str) -> None:
+    # Read like ASCII ".5": the fraction, never the bare digits after the separator.
+    assert _score_answer(answer, (target,)).status == "correct"
+    wrong = target.replace("0.", "")
+    assert _score_answer(answer, (wrong,)).status != "correct"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "\u066b\u0640\u0665",  # Arabic tatweel
+        "\u066b\u200f\u0665",  # right-to-left mark
+        "\uff0e\u0301\uff15",  # combining mark
+        "\uff0e\u200b\uff15",  # zero-width space
+        "\uff0e\u30fb\uff15",
+    ],
+)
+def test_leading_separator_then_unmapped_character_does_not_match_digit(
+    answer: str,
+) -> None:
+    assert _score_answer(answer, ("5",)).status != "correct"
+
+
 def test_ascii_digits_with_arabic_thousands_separator_do_not_match_fragment() -> None:
     assert _score_answer("1\u066c234", ("234",)).status != "correct"
 
@@ -631,6 +668,9 @@ async def test_math_scorer_rejects_non_ascii_separator_fragments() -> None:
         ("\uff11\uff12\uff0e\uff15", "5"),
         ("\u0661\u0662\u066b\u0665", "5"),
         ("\u0661\u066c\u0662\u0663\u0664", "234"),
+        ("\uff0e\uff15", "5"),
+        ("\u066b\u0665", "5"),
+        ("ANSWER: -\uff0e\uff15", "5"),
     ]:
         result = await scorer(simple_task_state(model_output=answer), Target([target]))
         assert result is not None

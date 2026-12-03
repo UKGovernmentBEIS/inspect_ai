@@ -243,7 +243,9 @@ _DIGIT_SEPARATORS = str.maketrans(
         "\u066c": ",",  # Arabic thousands separator
     }
 )
-_ASCII_NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*", re.ASCII)
+# A leading decimal separator is kept, as in ASCII ".5", so "．５" reads as 0.5.
+_LEADING_DECIMAL_SEPARATORS = "\uff0e\ufe52\u066b"
+_ASCII_NUMBER = re.compile(r"\.?[0-9]+(?:[.,][0-9]+)*", re.ASCII)
 _TATWEEL = "\u0640"
 
 
@@ -266,15 +268,16 @@ def _ascii_decimal_digits(text: str) -> str:
     or non-ASCII characters other than letters, math symbols and brackets
     (other punctuation, marks, tatweel). A run is mapped only if it reads as a
     single number, with known non-ASCII decimal and grouping separators mapped to
-    "." and ",". Otherwise it is left unchanged, so "１２．５" becomes "12.5" while
-    "١٢・٥" or "１\u3000２３４" cannot leave a trailing fragment like "5".
+    "." and ",". A run may start with a non-ASCII decimal separator, so "．５"
+    becomes ".5" like ASCII. Otherwise a run is left unchanged, so "１２．５" becomes
+    "12.5" while "١٢・٥" or "１\u3000２３４" cannot leave a trailing fragment like "5".
     """
     if text.isascii():
         return text
     out: list[str] = []
     i = 0
     while i < len(text):
-        if not text[i].isdecimal():
+        if not (text[i].isdecimal() or _starts_with_decimal_separator(text, i)):
             out.append(text[i])
             i += 1
             continue
@@ -287,6 +290,19 @@ def _ascii_decimal_digits(text: str) -> str:
         out.append(_ascii_number(text[i : last_digit + 1]))
         i = last_digit + 1
     return "".join(out)
+
+
+def _starts_with_decimal_separator(text: str, index: int) -> bool:
+    # True if a digit follows, directly or after joining characters other than
+    # whitespace (marks, tatweel, format characters), e.g. "٫ـ٥".
+    if text[index] not in _LEADING_DECIMAL_SEPARATORS:
+        return False
+    i = index + 1
+    while i < len(text) and not text[i].isspace() and _joins_digits(text, i):
+        if text[i].isdecimal():
+            return True
+        i += 1
+    return False
 
 
 def _joins_digits(text: str, index: int) -> bool:
