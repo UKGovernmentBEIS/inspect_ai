@@ -275,9 +275,12 @@ def apply_limits(
     """
     Apply a list of limits within a context manager.
 
-    Optionally catches any `LimitExceededError` raised by the applied limits, while
-    allowing other limit errors from any other scope (e.g. the Sample level) to
-    propagate.
+    Optionally catches a `LimitExceededError` raised by the applied limits or by
+    limits entered inside the scope, while allowing other limit errors (e.g. the
+    Sample's) to propagate.
+
+    When the block ends normally, the token, cost and turn limits in `limits`
+    are checked, and those that are exceeded raise as if raised in the block.
 
     Yields a `LimitScope` object which can be used once the context manager is closed
     to determine which, if any, limits were exceeded.
@@ -285,8 +288,9 @@ def apply_limits(
     Args:
       limits: List of limits to apply while the context manager is open. Should a
         limit be exceeded, a `LimitExceededError` is raised.
-      catch_errors: If True, catch any `LimitExceededError` raised by the applied
-        limits. Callers can determine whether any limits were exceeded by checking the
+      catch_errors: If True, catch a limit error (or an exception group of limit
+        errors) whose limits were all applied here or entered inside the scope.
+        Callers can determine whether any limits were exceeded by checking the
         limit_error property of the `LimitScope` object yielded by this function. If
         False, all `LimitExceededError` exceptions will be allowed to propagate.
     """
@@ -299,13 +303,46 @@ def apply_limits(
             for limit in limits:
                 stack.enter_context(limit)
             yield limit_scope
-    except LimitExceededError as e:
-        # If it was not one of the limits we applied.
-        if e.source is None or e.source not in limits:
+            check_limits_at_exit(limits)
+    except Exception as e:
+        error = _covered_limit_error(e, limits, limit_scope._marker)
+        if error is None:
             raise
-        limit_scope.limit_error = e
+        limit_scope.limit_error = error
         if not catch_errors:
             raise
+
+
+def _covered_limit_error(
+    error: BaseException, limits: Sequence[Limit], marker: object | None
+) -> LimitExceededError | None:
+    """The combined error of `error`'s limits when the scope covers all of them.
+
+    `error` is covered when every leaf of it is a `LimitExceededError` and
+    every limit in it is one of `limits` or was entered inside the scope with
+    `marker`. A limit with no source is never covered.
+    """
+    if not isinstance(error, (LimitExceededError, BaseExceptionGroup)):
+        return None
+    leaves = _limit_error_leaves(error)
+    if not leaves or len(leaves) != _leaf_count(error):
+        return None
+    for leaf in leaves:
+        for member in leaf.limits:
+            source = member.source
+            if source is None:
+                return None
+            if not any(source is limit for limit in limits) and (
+                marker is None or not entered_inside(source, marker)
+            ):
+                return None
+    return combined_limit_error(error)
+
+
+def _leaf_count(error: BaseException) -> int:
+    if isinstance(error, BaseExceptionGroup):
+        return sum(_leaf_count(e) for e in error.exceptions)
+    return 1
 
 
 class LimitScope:
@@ -1069,6 +1106,25 @@ def check_limits_at_exit(limits: Sequence[Limit]) -> None:
         and not _tree_of(limit).is_suspended()
     ]
     _raise_reached(nodes, raise_for_equal=False)
+
+
+def check_sample_limits_at_exit() -> None:
+    """Check the sample's token, cost and turn limits as its solvers end.
+
+    Reads each limit from the root of its tree, as `sample_limits()` does,
+    and raises those that are exceeded (see `check_limits_at_exit()`).
+    """
+    check_limits_at_exit(
+        [
+            root
+            for root in (
+                _tree_root(token_limit_tree),
+                _tree_root(cost_limit_tree),
+                _tree_root(turn_limit_tree),
+            )
+            if root is not None
+        ]
+    )
 
 
 def _root_to_leaf(node: TNode | None) -> list[TNode]:

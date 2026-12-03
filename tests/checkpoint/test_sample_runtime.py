@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import anyio
 import pytest
 from pydantic import JsonValue
 
+from inspect_ai import Task, eval_async
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.working import (
     init_sample_working_time,
@@ -20,6 +23,9 @@ from inspect_ai.model._model import (
     sample_role_usage,
 )
 from inspect_ai.model._model_output import ModelUsage
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.util import checkpointer
 from inspect_ai.util._checkpoint.sample_runtime import (
     dump_sample_runtime,
     restore_sample_runtime,
@@ -415,3 +421,62 @@ def test_role_usage_round_trips() -> None:
     assert sample_role_usage() == {}
     restore_sample_runtime(payload, check=False)
     assert sample_role_usage()["solver"].total_tokens == 7
+
+
+@pytest.mark.slow
+async def test_scoring_resume_over_a_spent_budget_is_not_limited(
+    tmp_path: Path,
+) -> None:
+    """A resume for scoring restores a spent budget without the sample's exit check.
+
+    The first attempt's agent spends past the token limit without a check
+    and completes; the sample's exit check records the limit, and the
+    scorer fails. The retry resumes for scoring with the spent usage
+    restored: it is scored and not recorded as limited.
+    """
+    attempts: list[str] = []
+    scoring_runs = 0
+
+    @solver
+    def spending_agent() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            async with checkpointer() as cp:
+                attempts.append(cp.attempt)
+                if cp.attempt != "resume_for_scoring":
+                    record_model_usage(ModelUsage(total_tokens=11))
+            return state
+
+        return solve
+
+    @scorer(metrics=[accuracy()])
+    def fails_once() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            nonlocal scoring_runs
+            scoring_runs += 1
+            if scoring_runs == 1:
+                raise RuntimeError("scoring failed")
+            return Score(value=1)
+
+        return score
+
+    log = (
+        await eval_async(
+            Task(
+                solver=spending_agent(),
+                scorer=fails_once(),
+                checkpoint=True,
+                token_limit=10,
+            ),
+            model="mockllm/model",
+            retry_on_error=1,
+            log_dir=str(tmp_path / "logs"),
+        )
+    )[0]
+
+    assert attempts == ["initial", "resume_for_scoring"]
+    assert log.samples is not None
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is None
+    assert sample.scores is not None
+    assert sample.scores["fails_once"].value == 1
