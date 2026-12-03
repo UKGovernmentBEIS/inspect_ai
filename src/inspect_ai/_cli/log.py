@@ -23,7 +23,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.log._convert import convert_eval_logs
 from inspect_ai.log._file import (
-    eval_log_json_str,
+    eval_log_json,
     read_eval_log,
     read_eval_log_headers,
 )
@@ -168,7 +168,7 @@ def dump_command(
     log = read_eval_log(
         path, header_only=header_only, resolve_attachments=resolve_attachments
     )
-    print(eval_log_json_str(log))
+    click.echo(eval_log_json(log))
 
 
 @log_command.command("convert")

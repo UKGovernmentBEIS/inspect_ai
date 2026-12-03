@@ -5147,12 +5147,14 @@ def test_the_time_the_sidecar_spent_judging_is_waiting(decided: dict[str, Any]) 
     assert sample_judged < sample_unjudged - 1.5
 
 
-@pytest.mark.parametrize("limit", ["token", "cost", "turn"])
+# A turn limit is not here: it refuses the generation past it before dispatch,
+# so no reply takes a sample past it.
+@pytest.mark.parametrize("limit", ["token", "cost"])
 @pytest.mark.parametrize("answered", [True, False], ids=["answered", "lookup failed"])
 def test_judging_time_past_a_limit_is_waiting_where_the_sidecar_answered(
     limit: str, answered: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The reply takes the sample past its token, cost or turn limit, which
+    # The reply takes the sample past its token or cost limit, which
     # Inspect checks once the reply is recorded, and the sidecar is
     # asked about it only to record what it decided. Where it answers, its
     # judging is waiting, and the call's event shows the model's own time, as
@@ -5192,7 +5194,6 @@ def test_judging_time_past_a_limit_is_waiting_where_the_sidecar_answered(
             # the reply's 5 input and 2 output tokens cost $0.000015 at the
             # rates set below, and the call is sent at $0
             cost_limit=0.00001 if limit == "cost" else None,
-            turn_limit=0 if limit == "turn" else None,
         )
         # a cost limit needs the agent's model priced
         if limit == "cost":

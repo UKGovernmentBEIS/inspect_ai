@@ -69,6 +69,10 @@ The code anchors:
   (no interrupt, limit or enclosing cancel issued it) takes the errored
   transition as a `RuntimeError` with the cancellation as its cause (see
   [`foreign-cancellation-sample-error.md`](foreign-cancellation-sample-error.md)).
+  An attempt that fails during setup (input media, the resume-checkpoint
+  probe, sandbox entry) raises outside the sandbox context's handlers;
+  which callbacks that attempt skips is the rule in
+  [Handling Errors](../docs/handling-errors.qmd#scoring-errored-samples).
 - **retrying.** An attempt that errored with retries remaining returns a
   `_SampleRetry` to `task_run_sample`'s loop (after releasing the
   semaphore), which advances the `SampleAttempt` — error appended, sample
@@ -195,8 +199,10 @@ now a loop:
 
 - `SampleAttempt` carries the run's invariant `retry_limit`
   (`retry_on_error`) plus the `errors` accrued, so `retries_remaining`,
-  `number`, and `is_first` (which gates the once-per-run `sample_init` /
-  `sample_start` hook emits) all derive from one list.
+  `number`, and `is_first` (which gates the once-per-run `sample_init`
+  hook emit) all derive from one list. Its `sample_started` flag gates the
+  once-per-run `sample_start` emit: the first attempt that starts emits it,
+  so an attempt that failed during initialization leaves it to the retry.
 - `_task_run_sample_attempt` returns `_SampleRetry` (the triggering error +
   the attempt's uuid) to request re-entry — *after* exiting the semaphore
   scope, so the retry re-acquires it and goes to the back of the queue.
