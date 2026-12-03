@@ -1,7 +1,10 @@
 import gc
+import io
+import json
 import tempfile
 import weakref
 from pathlib import Path
+from typing import Any, Callable
 
 import pandas as pd
 import pytest
@@ -10,6 +13,7 @@ from pydantic import JsonValue
 from inspect_ai import eval
 from inspect_ai._eval.task.task import Task
 from inspect_ai.analysis import (
+    EvalColumn,
     EvalInfo,
     EvalModel,
     EvalResults,
@@ -58,6 +62,15 @@ SECURITY_GUIDE_LOG = LOGS_DIR / "2025-05-12T20-28-26-04-00_security-guide.json"
 def test_evals_df():
     df = evals_df(LOGS_DIR)
     assert len(df) == 4
+
+
+def test_evals_df_total_samples_falls_back_to_header():
+    """total_samples survives a missing results block via the header count (#5814)."""
+    log = read_eval_log(str(SECURITY_GUIDE_LOG))
+    log.results = None
+    log.total_samples = 20
+    df = evals_df([log])
+    assert df.iloc[0]["total_samples"] == 20
 
 
 def test_evals_df_scores_with_reducers():
@@ -308,6 +321,27 @@ def test_evals_df_strict():
     assert len(errors) == 0
 
 
+@pytest.mark.parametrize(
+    "reader,columns",
+    [
+        (samples_df, SampleSummary),
+        (messages_df, MessageColumns),
+        (events_df, EventInfo),
+    ],
+)
+def test_sample_readers_strict_eval_column(reader, columns):
+    missing = EvalColumn("experiment", path="metadata.experiment", required=True)
+    columns = columns + [missing]
+
+    df, errors = reader(SECURITY_GUIDE_LOG, columns=columns, strict=False)
+    assert len(df) > 0
+    assert df["experiment"].isna().all()
+    assert [error.column for error in errors] == ["experiment"]
+
+    with pytest.raises(ValueError, match="experiment"):
+        reader(SECURITY_GUIDE_LOG, columns=columns, strict=True)
+
+
 def test_evals_df_filter():
     logs = list_eval_logs(
         LOGS_DIR.as_posix(), filter=lambda log: log.status == "success"
@@ -366,6 +400,17 @@ def test_evals_df_sentinel_column(tmp_path: Path) -> None:
     assert df["sentinel"].isna().all()
 
 
+def test_evals_df_model_args_column(tmp_path: Path) -> None:
+    model = get_model(
+        "mockllm/model", base_url="http://example.invalid/v1", custom_arg=123
+    )
+    eval(Task(), model=model, log_dir=str(tmp_path))
+
+    df = evals_df(tmp_path)
+    assert df["model_base_url"].to_list() == ["http://example.invalid/v1"]
+    assert df["model_args"].to_list() == ['{"custom_arg": 123}']
+
+
 def test_messages_df():
     df = messages_df(LOGS_DIR)
     assert len(df) == 34
@@ -383,6 +428,16 @@ def test_messages_df_columns():
 def test_messages_df_filter():
     df = messages_df(LOGS_DIR, filter=lambda m: m.role == "assistant")
     assert len(df) == 14
+
+
+@pytest.mark.parametrize("parallel", [False, 2])
+def test_messages_df_keeps_shared_input_messages(
+    tmp_path: Path, parallel: bool | int
+) -> None:
+    task = Task(dataset=[Sample(input=[ChatMessageUser(content="Say hi.")])], epochs=2)
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    df = messages_df(str(tmp_path), parallel=parallel)
+    assert df.groupby("sample_id").size().tolist() == [2, 2]
 
 
 def test_events_df():
@@ -560,6 +615,20 @@ def test_samples_df_eval_log():
     assert len(df) == 3
 
 
+@pytest.mark.parametrize("reader", [samples_df, messages_df, events_df])
+def test_sample_readers_do_not_reread_location_from_stream_content(
+    reader: Callable[..., Any],
+) -> None:
+    """A header read from a stream has no location for a reader to re-read."""
+    with open(SECURITY_GUIDE_LOG, "rb") as f:
+        content = {**json.load(f), "location": str(SECURITY_GUIDE_LOG)}
+    log = read_eval_log(io.BytesIO(json.dumps(content).encode()), header_only=True)
+
+    assert log.location == ""
+    with pytest.raises(ValueError, match="No recorder for location"):
+        reader(log)
+
+
 def test_samples_df_multiple_eval_logs():
     logs = list_eval_logs(str(LOGS_DIR))
     logs = [read_eval_log(log) for log in logs]
@@ -645,6 +714,20 @@ def test_score_details_includes_reason() -> None:
     assert details["match_answer"] == "foo"
     # None-safety: absent reason produces no column entry
     assert "other_reason" not in details
+
+
+def test_resolve_logs_directory_leaves_out_excluded_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    for subdir in ["", "artifacts/sample"]:
+        (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
+        (tmp_path / subdir / filename).touch()
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts")
+
+    listed = [log.name for log in list_eval_logs(str(tmp_path))]
+    assert len(listed) == 1
+    assert resolve_logs(str(tmp_path)) == listed
 
 
 def test_dataframe_functions_empty_list(

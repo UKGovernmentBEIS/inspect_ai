@@ -5,14 +5,16 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import traceback
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Callable, Iterator
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import httpx
 import pytest
 from tenacity import RetryError
 
+from inspect_ai._util.constants import HTTP
 from inspect_ai._util.download import download, gdrive_download
 from inspect_ai._util.error import PrerequisiteError
 
@@ -37,7 +39,9 @@ class _FakeStream:
         *,
         raise_during_iter: BaseException | None = None,
     ):
-        self._status_code = status_code
+        self._response = httpx.Response(
+            status_code, request=httpx.Request("GET", "http://test.example")
+        )
         self._content = content
         self._raise_during_iter = raise_during_iter
 
@@ -47,13 +51,9 @@ class _FakeStream:
     def __exit__(self, *_exc: object) -> None:
         return None
 
-    def raise_for_status(self) -> None:
-        if self._status_code >= 400:
-            request = httpx.Request("GET", "http://test.example")
-            response = httpx.Response(self._status_code, request=request)
-            raise httpx.HTTPStatusError(
-                f"HTTP {self._status_code}", request=request, response=response
-            )
+    def __getattr__(self, name: str) -> Any:
+        # status, URL and redirect history come from a real response
+        return getattr(self._response, name)
 
     def iter_bytes(self, chunk_size: int | None = None) -> Iterator[bytes]:
         if self._raise_during_iter is not None:
@@ -234,6 +234,21 @@ def test_429_retried(tmp_path: Path) -> None:
     assert len(stream_mock.calls) == 2
 
 
+def test_github_618_retried_then_succeeds(tmp_path: Path) -> None:
+    content = b"ok"
+    dest = tmp_path / "f.bin"
+
+    stream_mock = _stream_factory(
+        _FakeStream(618, b""),
+        _FakeStream(200, content),
+    )
+    with patch("inspect_ai._util.download.httpx.stream", stream_mock):
+        download("http://example.com/x", _sha256(content), dest)
+
+    assert dest.read_bytes() == content
+    assert [c["url"] for c in stream_mock.calls] == ["http://example.com/x"] * 2
+
+
 def test_custom_headers_forwarded(tmp_path: Path) -> None:
     content = b"data"
     dest = tmp_path / "f.bin"
@@ -404,3 +419,147 @@ def test_download_respects_umask(tmp_path: Path, umask: int, expected: int) -> N
         os.umask(previous)
 
     assert dest.stat().st_mode & 0o777 == expected
+
+
+_SECRETS = ("USERSECRET", "QUERYSECRET", "TARGETPATH", "TARGETSECRET")
+_SECRET_URL = "https://user:USERSECRET@files.example/data/f.bin?sig=QUERYSECRET"
+_SHOWN_URL = "https://<redacted>@files.example/data/f.bin?<redacted>"
+
+
+def _transport_stream(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> Callable[..., Any]:
+    """A stand-in for `httpx.stream` that answers real requests from `handler`."""
+    return httpx.Client(transport=httpx.MockTransport(handler)).stream
+
+
+def _assert_no_secrets(text: str) -> None:
+    assert not [secret for secret in _SECRETS if secret in text], text
+
+
+def _error_text(ex: BaseException) -> str:
+    return "".join([str(ex), repr(ex), *traceback.format_exception(ex)])
+
+
+def test_retry_log_omits_url_credentials(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    content = b"ok"
+    statuses = iter([503, 200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(statuses), content=content)
+
+    with (
+        patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)),
+        caplog.at_level(HTTP, logger="inspect_ai._util.httpx"),
+    ):
+        download(_SECRET_URL, _sha256(content), tmp_path / "f.bin")
+
+    retries = [r.getMessage() for r in caplog.records if "retry" in r.getMessage()]
+    assert len(retries) == 1
+    assert f"download {_SHOWN_URL} connection retry 1" in retries[0]
+    # httpx logs the request URL itself at INFO, so check only Inspect's records
+    _assert_no_secrets(
+        "\n".join(
+            r.getMessage() for r in caplog.records if r.name.startswith("inspect_ai")
+        )
+    )
+
+
+def test_checksum_mismatch_omits_url_credentials(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"actual bytes")
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(ValueError, match="Checksum mismatch") as excinfo:
+            download(_SECRET_URL, "0" * 64, tmp_path / "f.bin")
+
+    assert f"Checksum mismatch for {_SHOWN_URL}: expected" in str(excinfo.value)
+    _assert_no_secrets(_error_text(excinfo.value))
+
+
+def test_status_error_omits_url_credentials(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403)
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            download(_SECRET_URL, "0" * 64, tmp_path / "f.bin")
+
+    assert excinfo.value.response.status_code == 403
+    assert f"Client error '403 Forbidden' for url '{_SHOWN_URL}'" in str(excinfo.value)
+    _assert_no_secrets(_error_text(excinfo.value))
+
+
+def test_status_error_omits_server_reason_phrase(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        reason = b"No object at " + request.url.raw_path
+        return httpx.Response(404, extensions={"reason_phrase": reason})
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            download(_SECRET_URL, "0" * 64, tmp_path / "f.bin")
+
+    assert b"QUERYSECRET" in excinfo.value.response.extensions["reason_phrase"]
+    assert f"Client error '404 Not Found' for url '{_SHOWN_URL}'" in str(excinfo.value)
+    _assert_no_secrets(_error_text(excinfo.value))
+
+
+def test_status_error_after_exhausted_retries_omits_url_credentials(
+    tmp_path: Path,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(RetryError) as excinfo:
+            download(_SECRET_URL, "0" * 64, tmp_path / "f.bin")
+
+    # the status error is chained, so its message is in the traceback
+    text = _error_text(excinfo.value)
+    assert f"Server error '503 Service Unavailable' for url '{_SHOWN_URL}'" in text
+    _assert_no_secrets(text)
+
+
+@pytest.mark.parametrize(
+    "location,target",
+    [
+        (
+            "https://cdn.example:8443/TARGETPATH/f.bin?sig=TARGETSECRET",
+            "https://cdn.example:8443",
+        ),
+        ("/TARGETPATH/f.bin?sig=TARGETSECRET", "https://files.example"),
+    ],
+)
+def test_status_error_after_redirect_names_only_the_target_host(
+    tmp_path: Path, location: str, target: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/data/f.bin":
+            return httpx.Response(302, headers={"Location": location})
+        return httpx.Response(403)
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            download(_SECRET_URL, "0" * 64, tmp_path / "f.bin")
+
+    assert f"for url '{_SHOWN_URL}' (redirected to {target})\n" in str(excinfo.value)
+    _assert_no_secrets(_error_text(excinfo.value))
+
+
+def test_status_error_for_url_without_credentials_keeps_httpx_wording(
+    tmp_path: Path,
+) -> None:
+    url = "https://files.example/data/f.bin"
+    with pytest.raises(httpx.HTTPStatusError) as expected:
+        httpx.Response(404, request=httpx.Request("GET", url)).raise_for_status()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    with patch("inspect_ai._util.download.httpx.stream", _transport_stream(handler)):
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            download(url, "0" * 64, tmp_path / "f.bin")
+
+    assert str(excinfo.value) == str(expected.value)

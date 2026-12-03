@@ -44,7 +44,33 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
    notes are the version's changelog section. In the same `release.yml` run,
    `build` builds and gates the distributions, and `publish-pypi` (environment
    `pypi`) and `publish-npm` (environment `npm`, via `npm-publish.yml`) each
-   wait for an environment reviewer's approval.
+   wait for an environment reviewer's approval. Once `publish-pypi` succeeds,
+   `announce` posts the release to Slack (see [Slack
+   announcement](#slack-announcement)), and `docs` renders the docs site at
+   the tag and deploys it to GitHub Pages (`inspect.aisi.org.uk`), using
+   meridianlabs-ai/actions' `publish-docs.yml`. It deploys only when the tag
+   is the latest GitHub Release, so a recovery run for an older release never
+   rolls the site back.
+
+## Slack announcement
+
+The `announce` job in `release.yml` posts ":rocket: inspect-ai X.Y.Z
+released" with the GitHub Release notes and a link to the release, using the
+shared `meridianlabs-ai/actions/slack-release-announce` action. It runs only
+after `publish-pypi` succeeds, so a rejected or failed PyPI publish is never
+announced; it does not wait for npm. It reads the notes and URL with `gh
+release view` for the tag the run resolved, because Release Please reports
+the release only in the run that creates it, not in a re-run or recovery run.
+
+The webhook is the `SLACK_WEBHOOK_URL` repository secret, a Slack incoming
+webhook for the announcement channel; only `announce` reads it. While the
+secret is unset, the job succeeds without posting anything.
+
+Every run whose `publish-pypi` job succeeds announces, as in `inspect_flow`
+and `inspect_swarm`, even when PyPI already had every file. So re-running
+all jobs, or a recovery dispatch, after PyPI already has the release may post
+a duplicate announcement. If only the announcement failed, re-run the failed
+jobs: that re-runs only `announce`. The break-glass paths do not announce.
 
 ## Changelog
 
@@ -131,7 +157,110 @@ Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches
 the calling workflow, so `release.yml` and `npm-publish.yml` each need an npm
 publisher. The `pypi` and `npm` environments must allow deployments from
-`main` (release.yml) and from version tags (break-glass).
+`main` (release.yml) and from version tags (break-glass). The `github-pages`
+environment must allow `main`, and the Pages source must be "GitHub Actions".
+`publish-docs.yml` refuses any tag that is not a published release's.
+
+## Sandbox tools S3 publishing
+
+The `inspect-sandbox-tools` injectable binaries are published to S3 by
+`.github/workflows/sandbox-tools-publish.yml`, not by a maintainer's machine.
+That workflow is the only path that holds AWS credentials. It assumes an IAM
+role through GitHub's OIDC provider, in its last step, behind the
+`sandbox-tools-release` environment. The release flow is in
+`src/inspect_sandbox_tools/design/RELEASING.md`; the AWS and GitHub setup is
+recorded here, like the PyPI and npm trusted publishers above.
+
+An admin does this setup once. Replace `<ACCOUNT_ID>` in the trust policy with
+the id of the account that holds the bucket.
+
+Create the `sandbox-tools-release` environment, with its required reviewers and
+its `main`-only branch rule (admin bypass off), before you create the role, and
+set `SANDBOX_TOOLS_AWS_ROLE_ARN` after. GitHub creates a missing environment,
+unprotected, when a job names it, so while the role exists without the
+protected environment, anyone with write access could run a branch workflow
+that names it and assume the role with no approval.
+
+### OIDC provider
+
+Add the GitHub Actions OIDC provider to the account if it is not there:
+`token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
+
+### Role
+
+`inspect-ai-sandbox-tools-release`, max session duration 1 hour. Its trust
+policy allows `sts:AssumeRoleWithWebIdentity` only from this repo's
+`sandbox-tools-release` environment (`StringEquals` on `sub`, not
+`StringLike`, so no wildcard):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:UKGovernmentBEIS/inspect_ai:environment:sandbox-tools-release"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Permission policy
+
+The role may only put objects, and only when the put carries an
+`If-None-Match` header. The `Null` condition requires that header, so the role
+cannot overwrite an object. No Get, List, or Delete:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:PutObjectAcl"],
+      "Resource": "arn:aws:s3:::inspect-sandbox-tools/*",
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "false"
+        }
+      }
+    }
+  ]
+}
+```
+
+IAM accepts an unknown condition key when you save a policy. So each publish
+run proves the condition before it uploads: `upload_to_s3.py
+--check-no-overwrite` puts the private probe object
+`inspect-sandbox-tools-no-overwrite-probe` three times. The first put seeds it.
+A put without `If-None-Match` must get 403, and a put with it must get 412. Any
+other result fails the run before a release object is put.
+
+### GitHub environment
+
+`sandbox-tools-release`, with required reviewers jjallaire, dragonstyle,
+epatey and ransomr (any one approves alone), "Prevent self-review" off, "Allow
+administrators to bypass configured protection rules" off, and the deployment
+branch rule limited to `main`. Set the environment variable
+`SANDBOX_TOOLS_AWS_ROLE_ARN` to the role's ARN; the workflow reads it as
+`vars.SANDBOX_TOOLS_AWS_ROLE_ARN`. Only the workflow's `publish` job uses the
+environment. It waits for one of those reviewers to approve it, and it starts
+only after the `check` job, which has no environment and no AWS access, has
+verified the build. The person who starts a run may approve it. Before
+approving, the reviewer reads the `check` job's summary, which shows the built
+commit, the open PRs containing it with their heads, and the verified digests,
+and checks that the built commit is the approved release PR's head (the
+summary omits PRs from forks; compare with the head on the PR page). See
+`src/inspect_sandbox_tools/design/RELEASING.md`.
 
 ## Minor or major release
 
@@ -154,8 +283,8 @@ Re-running the Release workflow is safe at any point.
   job, or run the Release workflow on `main` with no `tag`. It dispatches each
   check workflow that has no run yet on the release PR's head commit. Closing
   and reopening the release PR also runs them, as the person who reopened it.
-- **Release created, then a later job failed or was cancelled** (build or
-  either publish). In order of preference:
+- **Release created, then a later job failed or was cancelled** (build,
+  either publish, or docs). In order of preference:
   1. *Re-run failed jobs.* This keeps the original run's tag, and when only a
      publish job failed, it re-publishes the build job's original artifact.
   2. *Re-run all jobs*, or re-run a run that failed inside Release Please
@@ -186,7 +315,10 @@ Re-running the Release workflow is safe at any point.
 - **A resumed release** rebuilds from the tag (except when only a publish job
   is re-run) and publishes behind the same environment approvals. Its GitHub
   Release notes are the ones Release Please wrote when it created the
-  release.
+  release. It is announced in Slack again once its PyPI job succeeds, even
+  if PyPI already had the release (see [Slack
+  announcement](#slack-announcement)); to retry only a failed announcement,
+  re-run the failed jobs.
 - **Files PyPI already has** are skipped when they match: the same SHA256, or,
   for a rebuild (archive metadata such as timestamps differs between builds),
   the same members with the same contents under the parity rules
@@ -212,6 +344,9 @@ Re-running the Release workflow is safe at any point.
   with dry-run unchecked.
 - **Local:** `python scripts/pypi-release.py release X.Y.Z` (PyPI only; its
   tag push no longer triggers npm, so dispatch `npm-publish.yml` on the tag).
+
+None of these deploy the docs; the next release's deploy includes their
+changes.
 
 After any release made outside the release PR, open a PR that sets
 `.release-please-manifest.json` and `fallback_version` in `pyproject.toml` to

@@ -68,6 +68,7 @@ from inspect_ai._util.json import (
     jsonable_dict,
     to_json_safe,
 )
+from inspect_ai._util.retry import backoff_multiplier
 from inspect_ai._util.trace import trace_action
 from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai._util.zipfile import (
@@ -78,7 +79,11 @@ from inspect_ai._util.zipfile import (
     zipfile_compress_kwargs,
 )
 
-from .._condense import ATTACHMENT_PROTOCOL, condense_sample
+from .._condense import (
+    ATTACHMENT_PROTOCOL,
+    condense_sample,
+    condensed_sample_summary,
+)
 from .._config_update import ConfigUpdate
 from .._edit import LogUpdate
 from .._log import (
@@ -316,6 +321,11 @@ class EvalRecorder(FileRecorder):
         await log.flush(fsync=False)
 
     @override
+    async def write_buffered_samples(self, eval: EvalSpec) -> None:
+        log = self.data[self._log_file_key(eval)]
+        await log.write_buffered_samples()
+
+    @override
     async def log_finish(
         self,
         eval: EvalSpec,
@@ -328,6 +338,7 @@ class EvalRecorder(FileRecorder):
         invalidated: bool = False,
         log_updates: list[LogUpdate] | None = None,
         config_updates: list[ConfigUpdate] | None = None,
+        total_samples: int | None = None,
     ) -> EvalLog:
         await self.close_seed_source(eval)
         # get the key and log
@@ -376,6 +387,7 @@ class EvalRecorder(FileRecorder):
             stats=log_results.stats,
             status=log_results.status,
             error=log_results.error,
+            total_samples=total_samples,
         )
         await log.write(HEADER_JSON, eval_header)
 
@@ -657,6 +669,7 @@ def _eval_log_header(log: EvalLog) -> EvalLog:
         stats=log.stats,
         status=log.status,
         error=log.error,
+        total_samples=log.total_samples,
     )
 
 
@@ -771,6 +784,7 @@ async def _write_eval_log_with_recorder(
         invalidated=log.invalidated,
         log_updates=log.log_updates,
         config_updates=log.config_updates,
+        total_samples=log.total_samples,
     )
     return result.etag
 
@@ -920,7 +934,8 @@ async def _copy_prior_log(prior_log: str, dest: BinaryIO) -> str | None:
     async for attempt in AsyncRetrying(
         retry=retry_if_exception(is_transient_failure),
         wait=wait_exponential_jitter(
-            initial=SEED_COPY_BACKOFF_SECONDS, jitter=SEED_COPY_BACKOFF_SECONDS
+            **backoff_multiplier(SEED_COPY_BACKOFF_SECONDS),
+            jitter=SEED_COPY_BACKOFF_SECONDS,
         ),
         stop=stop_after_attempt(SEED_COPY_ATTEMPTS),
         sleep=anyio.sleep,
@@ -1151,7 +1166,9 @@ class ZipLogFile:
             self._zip_writestr(_journal_path(START_JSON), start)
 
     async def buffer_sample(self, sample: EvalSample) -> None:
-        buffered = _BufferedSample(sample=sample, summary=sample.summary())
+        buffered = _BufferedSample(
+            sample=sample, summary=condensed_sample_summary(sample)
+        )
         async with self._lock:
             # supersede any not-yet-flushed prior record for the same
             # (id, epoch) — e.g. a requeued sample's re-run going terminal
@@ -1198,7 +1215,7 @@ class ZipLogFile:
         eval_retry / score --overwrite). Caller must hold ``self._lock``.
         """
         self._summary_counter += 1
-        summary = sample.summary()
+        summary = condensed_sample_summary(sample)
         summary_file = _journal_summary_file(self._summary_counter)
         summary_path = _journal_summary_path(summary_file)
         self._zip_writestr(summary_path, [summary])
@@ -1717,8 +1734,9 @@ class ZipLogFile:
                 if await anyio.to_thread.run_sync(
                     zip_needs_rewrite,
                     seeded,
-                    lambda name: not name.startswith(f"{SAMPLES_DIR}/")
-                    or name in kept_names,
+                    lambda name: (
+                        not name.startswith(f"{SAMPLES_DIR}/") or name in kept_names
+                    ),
                 ):
                     restricted = await anyio.to_thread.run_sync(
                         compact_zip, seeded, kept_names

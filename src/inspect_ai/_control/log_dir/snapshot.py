@@ -33,6 +33,7 @@ from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.file import local_path
+from inspect_ai._util.log_layout import merged_log_task_id
 from inspect_ai.log._file import _try_parse_filename
 from inspect_ai.log._log import EvalLog, EvalSampleSummary
 from inspect_ai.log._recorders.eval import (
@@ -164,7 +165,7 @@ class LogicalTask:
     """Every attempt of one task in the directory; the newest is current.
 
     An unsharded attempt is current over the task's shard set (an
-    ``eval_set()`` retry seeded from the merged log), whatever the mtimes.
+    ``eval_retry`` of the merged log, for example), whatever the mtimes.
     """
 
     key: str
@@ -179,8 +180,7 @@ class LogicalTask:
 
     stray: list[Unreadable] = field(default_factory=list)
     """Its other logs that are not read: the shard set's unreadable merged
-    log, older merged logs and stray logs, and any second shard set for its
-    task id."""
+    log and stray logs, and any second shard set for its task id."""
 
     newest_unreadable: Unreadable | None = None
     """The newest unreadable unsharded attempt when it would be current, so
@@ -353,15 +353,13 @@ async def _add_shard_sets(
     """Add each shard set to its task as the oldest attempt.
 
     A shard set's task id is its merged log's ``task_id``, so the merged
-    log, the newest by attempt order, of every shard set is read first;
-    without a readable one it is the id parsed from ``<name>``
-    (:func:`_set_key`). Older merged logs are not read and are listed in
-    the task's ``stray``. A task id has at most one shard
+    log of every shard set is read first; without a readable one it is the
+    id parsed from ``<name>`` (:func:`_set_key`). A task id has at most one shard
     set, the first by path; a second is listed in the task's ``stray``.
     A shard set's members are read only when it is current: an unsharded
     attempt with its task id is current over it whatever the order.
     """
-    merged_files = [s.merged[0] for s in shard_sets if s.merged]
+    merged_files = [s.merged for s in shard_sets if s.merged is not None]
     merged = dict(
         zip(
             (f.location for f in merged_files),
@@ -372,20 +370,47 @@ async def _add_shard_sets(
     )
 
     def run_of(shard_set: ShardSetFiles) -> LogPlan | Unreadable | None:
-        return merged[shard_set.merged[0].location] if shard_set.merged else None
+        return (
+            merged[shard_set.merged.location] if shard_set.merged is not None else None
+        )
 
-    def key_of(shard_set: ShardSetFiles) -> str:
+    def merged_task_id(shard_set: ShardSetFiles) -> str | None:
         run = run_of(shard_set)
         if isinstance(run, LogPlan) and run.header.eval.task_id:
             return run.header.eval.task_id
-        return _set_key(shard_set.location)
+        return None
+
+    # without a merged task id, the first shard's header gives the task and
+    # model that the merge's task id is derived with
+    first_members = [
+        s.members[0] for s in shard_sets if merged_task_id(s) is None and s.members
+    ]
+    results: dict[str, LogPlan | Unreadable] = dict(
+        zip(
+            (f.location for f in first_members),
+            await tg_collect(
+                [functools.partial(plan_or_failure, f) for f in first_members]
+            ),
+        )
+    )
+
+    def key_of(shard_set: ShardSetFiles) -> str:
+        task_id = merged_task_id(shard_set)
+        if task_id is not None:
+            return task_id
+        shard = (
+            results.get(shard_set.members[0].location) if shard_set.members else None
+        )
+        return _set_key(shard_set.location, shard)
 
     first: dict[str, ShardSetFiles] = {}
     for shard_set in shard_sets:
         first.setdefault(key_of(shard_set), shard_set)
     current = {key: s for key, s in first.items() if key not in tasks}
-    members = [f for s in current.values() for f in s.members]
-    results = dict(
+    members = [
+        f for s in current.values() for f in s.members if f.location not in results
+    ]
+    results.update(
         zip(
             (f.location for f in members),
             await tg_collect([functools.partial(plan_or_failure, f) for f in members]),
@@ -406,29 +431,19 @@ async def _add_shard_sets(
             task.stray.append(_stray(StrayFile(shard_set.location, reason)))
             continue
         task.stray.extend(_stray(s) for s in shard_set.stray)
-        task.stray.extend(_older_merged(shard_set))
         if key not in current:
             task.attempts.insert(0, Attempt([], shard_set.location, None, shard_set))
             continue
         task.attempts.append(
             Attempt(
                 members=[_member(f, results[f.location]) for f in shard_set.members],
-                location=shard_set.merged[0].location
-                if shard_set.merged
+                location=shard_set.merged.location
+                if shard_set.merged is not None
                 else shard_set.location,
                 run=run,
                 shard_set=shard_set,
             )
         )
-
-
-def _older_merged(shard_set: ShardSetFiles) -> list[Unreadable]:
-    """The shard set's merged logs other than the newest, which are not read."""
-    if not shard_set.merged:
-        return []
-    newest = local_path(shard_set.merged[0].location)
-    reason = f"an older merged log; the shard set's merged log is {newest}"
-    return [_stray(StrayFile(f.location, reason)) for f in shard_set.merged[1:]]
 
 
 def _log_attempt(plan: LogPlan) -> Attempt:
@@ -453,15 +468,20 @@ def _stray(stray: StrayFile) -> Unreadable:
     )
 
 
-def _set_key(companion: str) -> str:
+def _set_key(companion: str, shard: LogPlan | Unreadable | None) -> str:
     """The task id of a shard set with no readable merged log.
 
-    ``{id}`` parsed from ``<name>``, else ``<name>``: the merged log's
-    ``task_id`` under a file name pattern with ``{id}``. The shared
-    ``merged_log_task_id`` (sharding implementation PR 5) replaces this.
+    The task id the merge gives its merged log (:func:`merged_log_task_id`),
+    from the task and model in ``shard``, the set's first shard. Without a
+    readable shard, ``{id}`` parsed from ``<name>``, else ``<name>``.
     """
+    name = basename(companion).rsplit(".", 1)[0]
+    if isinstance(shard, LogPlan):
+        return merged_log_task_id(
+            name, task=shard.header.eval.task, model=shard.header.eval.model
+        )
     _, task_id = _file_identity(companion)
-    return task_id or basename(companion).rsplit(".", 1)[0]
+    return task_id or name
 
 
 def _created(task: LogicalTask) -> str:

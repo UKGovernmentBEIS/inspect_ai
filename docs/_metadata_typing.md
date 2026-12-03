@@ -28,6 +28,6 @@ To read metadata in a typesafe fashion, use the `metadata_as()` method on `Sampl
 metadata = state.metadata_as(PopularityMetadata)
 ```
 
-Note again that the intended semantics of `metadata` are read-only, so attempting to write into the returned metadata will raise a Pydantic `FrozenInstanceError`. 
+Note again that the intended semantics of `metadata` are read-only, so attempting to write into the returned metadata will raise a Pydantic `ValidationError`. 
 
 If you need per-sample mutable data, use the [sample store](agent-custom.qmd#agent-store), which also supports [typing](agent-custom.qmd#typed-store) using Pydantic models.
