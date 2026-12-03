@@ -7,6 +7,8 @@ import pytest
 from test_helpers.limits import generate_with_retry_boundary, priced_models
 
 from inspect_ai.agent import Agent, AgentState, agent, run
+from inspect_ai.event import ModelEvent, SampleLimitEvent
+from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
@@ -428,6 +430,11 @@ def test_under_cost_limit() -> None:
                 assert under_cost_limit()
             with suspend_cost_limit():
                 assert not under_cost_limit()
+    # any budget is a cost limit, zero included, also behind a meter
+    with cost_limit(0.0):
+        assert under_cost_limit()
+        with cost_limit(None):
+            assert under_cost_limit()
 
 
 _UNKNOWN_MODEL_MESSAGE = (
@@ -448,12 +455,18 @@ async def test_unpriced_model_refused_before_dispatch_under_cost_limit(
 ) -> None:
     calls: list[list[ChatMessage]] = []
     model = _counting_model(calls)
+    transcript = Transcript()
+    init_transcript(transcript)
     clear_model_info_cache()
     if known:
         # in the model database, without cost data
         set_model_info("model", ModelInfo())
     try:
-        with cost_limit(1.0):
+        with (
+            cost_limit(1.0) as cost,
+            token_limit(None) as tokens,
+            turn_limit(None) as turns,
+        ):
             with pytest.raises(UnmeteredCallError) as exc_info:
                 await model.generate("")
     finally:
@@ -463,6 +476,11 @@ async def test_unpriced_model_refused_before_dispatch_under_cost_limit(
     assert exc_info.value.message == (
         _KNOWN_MODEL_MESSAGE if known else _UNKNOWN_MODEL_MESSAGE
     )
+    # nothing is recorded or counted for the refused call
+    assert not any(
+        isinstance(e, ModelEvent | SampleLimitEvent) for e in transcript.events
+    )
+    assert (cost.usage, tokens.usage, turns.usage) == (0, 0, 0)
 
 
 async def test_unpriced_model_refused_with_token_limits_suspended() -> None:
@@ -494,6 +512,62 @@ async def test_unpriced_native_compaction_refused_under_cost_limit(
             await model.compact([ChatMessageUser(content="hi")], [])
 
     assert compactions == 0
+
+
+async def test_unpriced_retry_refused_when_a_budget_is_set_at_the_retry_boundary() -> (
+    None
+):
+    calls: list[list[ChatMessage]] = []
+    meter = cost_limit(None)
+
+    def set_budget() -> None:
+        meter.limit = 1.0
+
+    with meter:
+        with pytest.raises(UnmeteredCallError):
+            await generate_with_retry_boundary(calls, set_budget)
+
+    # only the failed first attempt, sent under the meter, reached the provider
+    assert len(calls) == 1
+
+
+async def test_unpriced_compaction_retry_refused_when_a_budget_is_set_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meter = cost_limit(None)
+    compactions = 0
+
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        nonlocal compactions
+        compactions += 1
+        # a budget is set while the first attempt runs, which then fails
+        meter.limit = 1.0
+        raise RuntimeError("retry me")
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model", config=GenerateConfig(max_retries=1))
+    monkeypatch.setattr(
+        model.api, "should_retry", lambda ex: isinstance(ex, RuntimeError)
+    )
+
+    with meter:
+        with pytest.raises(UnmeteredCallError):
+            await model.compact([ChatMessageUser(content="hi")], [])
+
+    assert compactions == 1
+
+
+async def test_zero_priced_model_dispatched_under_cost_limit() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _priced_model(calls)
+
+    # cost data of zero is cost data
+    with priced_models({"model": 0.0}), cost_limit(1.0) as limit:
+        output = await model.generate("")
+
+    assert len(calls) == 1
+    assert output.usage is not None and output.usage.total_cost == 0
+    assert limit.usage == 0
 
 
 async def test_unpriced_model_called_with_cost_suspended() -> None:

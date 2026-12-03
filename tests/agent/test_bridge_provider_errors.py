@@ -806,6 +806,33 @@ async def test_forward_provider_errors_signals_sample_failure_to_bridge(
     assert warnings == []
 
 
+@pytest.mark.parametrize("unmetered_first", [True, False], ids=["first", "second"])
+async def test_forward_provider_errors_fails_the_sample_on_an_unmetered_call_beside_a_limit(
+    unmetered_first: bool,
+) -> None:
+    """An unpriced model's refusal in a group with a limit fails the sample, in either order.
+
+    The limit beside it is not recorded.
+    """
+    unmetered = UnmeteredCallError("No cost data for 'mockllm/model'.")
+    limit = LimitExceededError("message", value=2, limit=1)
+    members: list[Exception] = (
+        [unmetered, limit] if unmetered_first else [limit, unmetered]
+    )
+
+    async def boom(
+        json_data: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        raise ExceptionGroup("generations", members)
+
+    bridge = _bridge()
+    result = await _forward_provider_errors(boom, bridge)({})
+    assert result == {PROVIDER_ERROR_KEY: {"status": None, "message": str(unmetered)}}
+    assert bridge._failure_requested.is_set()
+    assert bridge._failure is unmetered
+    assert bridge.generation_limit is None
+
+
 async def test_forward_provider_errors_records_a_limit_and_replies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

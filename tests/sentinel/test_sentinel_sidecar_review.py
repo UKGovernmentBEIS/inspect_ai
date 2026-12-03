@@ -77,11 +77,14 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
+from inspect_ai.model._model_data.model_data import ModelInfo
+from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, ToolCall, ToolCallContent, ToolCallView, tool
 from inspect_ai.tool._tool_call import substitute_tool_call_content
+from inspect_ai.util._limit import UnmeteredCallError, cost_limit
 
 _LOOKED_UP: list[str] = []
 
@@ -1828,6 +1831,54 @@ def test_a_call_paused_at_its_request_is_resent_for_the_provider(
     assert event.error is None
     assert event.output.message.text == "Sunny."
     assert sample.output.completion == "Sunny."
+
+
+def test_a_resend_refused_for_an_unpriced_model_under_a_cost_limit_isnt_looked_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meter = cost_limit(None)
+
+    async def budget_set() -> None:
+        # the meter the call started under gets a budget while the person decides
+        meter.limit = 1.0
+
+    Person("approve", meanwhile=budget_set).install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_result"], turns=[Turn(text="Sunny.")])
+
+    @solver
+    def generate_under_a_cost_meter() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with meter:
+                return await generate(state)
+
+        return solve
+
+    # in the model database, without cost data
+    set_model_info("anthropic/claude-haiku-4-5", ModelInfo())
+    try:
+        log = _run(stand_in, solver=generate_under_a_cost_meter())
+    finally:
+        clear_model_info_cache()
+
+    assert log.samples is not None
+    [sample] = log.samples
+    # the resend is refused before it is sent, and the refusal is the sample's
+    # error
+    assert sample.error is not None
+    assert "No cost data for 'anthropic/claude-haiku-4-5'" in sample.error.message
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    [_paused] = stand_in.model_calls
+    answered = next(
+        i for i, c in enumerate(stand_in.calls) if c["method"] == "answer_question"
+    )
+    # after the person's answer, one lookup said to resend; none followed the
+    # resend's refusal (the call's cleanup asks once more, without waiting)
+    waited = [
+        c
+        for c in stand_in.calls[answered + 1 :]
+        if c["method"] == "request_result" and c["params"]["wait"]
+    ]
+    assert len(waited) == 1
 
 
 def test_a_person_is_shown_a_request_and_an_approved_request_is_sent_on(
