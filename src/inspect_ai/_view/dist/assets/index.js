@@ -87556,7 +87556,7 @@ var makeTurns = (eventNodes) => {
 		makeTurn(true);
 		modelNode = node;
 	} else if (node.event.event === "tool") toolNodes.push(node);
-	else if (modelNode !== null && kTurnPassthroughEvents.has(node.event.event)) toolNodes.push(node);
+	else if (modelNode !== null && (kTurnPassthroughEvents.has(node.event.event) || node.event.event === "model")) toolNodes.push(node);
 	else {
 		makeTurn(true);
 		results.push(node);
