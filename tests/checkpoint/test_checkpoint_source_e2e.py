@@ -32,7 +32,7 @@ from checkpoint.transcript_store_cache import (
 from inspect_ai import Task, eval, eval_retry, task, task_with
 from inspect_ai._util import asyncfiles
 from inspect_ai._util.file import file, filesystem
-from inspect_ai.agent import react
+from inspect_ai.agent import as_solver, react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     Event,
@@ -64,6 +64,7 @@ from inspect_ai.scorer import (
     Target,
     accuracy,
     includes,
+    score,
     scorer,
 )
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
@@ -82,6 +83,7 @@ from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     sample_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._layout.schemas import (
+    Checkpoint,
     CheckpointSourceRecord,
     ResticConfig,
 )
@@ -225,8 +227,15 @@ def _password(sample_dir: str) -> str:
         return ResticConfig.model_validate_json(f.read()).restic_password
 
 
-def _assert_whole_and_pruned(repo: Path, password: str, tmp_path: Path) -> None:
-    """``repo`` passes ``restic check`` and ``restic recover`` finds nothing in it."""
+def _assert_whole_and_pruned(
+    sample_dir: Path, repo: str, password: str, tmp_path: Path
+) -> None:
+    """``sample_dir``'s ``repo`` holds only what its committed checkpoints need.
+
+    Every snapshot is one a committed checkpoint file in ``sample_dir``
+    records (a later snapshot of the source would keep its data referenced),
+    ``restic check`` passes, and ``restic recover`` finds nothing.
+    """
     restic = str(anyio.run(resolve_restic))
     env = {"RESTIC_PASSWORD": password, "PATH": os.environ.get("PATH", "")}
 
@@ -235,10 +244,25 @@ def _assert_whole_and_pruned(repo: Path, password: str, tmp_path: Path) -> None:
             [restic, "-r", str(copy), *args], env=env, capture_output=True, check=True
         ).stdout
 
+    checkpoints = [
+        Checkpoint.model_validate_json(p.read_bytes())
+        for p in sample_dir.glob("ckpt-*.json")
+    ]
+    recorded = [
+        c.host if repo == "restic/host" else c.sandboxes.get(repo.rsplit("/", 1)[1])
+        for c in checkpoints
+    ]
+    recorded_ids = [d.snapshot_id for d in recorded if d is not None]
     # on a copy: recover writes a snapshot of whatever it finds
     with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
         copy = Path(scratch) / "repo"
-        shutil.copytree(repo, copy)
+        shutil.copytree(sample_dir / repo, copy)
+        snapshots = json.loads(run(copy, "snapshots", "--json"))
+        assert not [
+            s["tags"]
+            for s in snapshots
+            if not any(s["id"].startswith(r) for r in recorded_ids)
+        ], f"{repo} keeps snapshots no committed checkpoint records"
         run(copy, "check")
         run(copy, "recover")
         snapshots = json.loads(run(copy, "snapshots", "--json"))
@@ -391,6 +415,33 @@ def test_refusal_does_not_reach_scoring(first_log: EvalLog, tmp_path: Path) -> N
     assert "its agent did not restore from it" in sample.error.message
     assert sample.scores is not None
     assert sample.scores["asks_the_model"].value == ANSWER
+
+
+@solver
+def scores_before_restoring() -> Solver:
+    """Call ``score()`` in the solve, before a checkpoint-aware agent restores."""
+    agent = as_solver(react(tools=[count()]))
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        await score(state)
+        return await agent(state, generate)
+
+    return solve
+
+
+@pytest.mark.slow
+def test_a_scorer_in_the_solve_may_call_a_model_before_the_restore(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    log = eval(
+        task_with(counting(), scorer=asks_the_model()),
+        solver=scores_before_restoring(),
+        log_dir=str(tmp_path),
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
+    )[0]
+
+    assert log.status == "success", log.error
+    assert _first_call_assistant_turns(_only_sample(log)) == 2
 
 
 @pytest.mark.slow
@@ -652,13 +703,13 @@ def test_restore_from_a_source_prunes_the_remote_copy(
     error = _only_sample(log).error
     assert error is not None and "count failed on call 1" in error.message
     record = _sample_dir(log)
-    host_repo = tmp_path / "host"
-    fs = filesystem(f"{record}/restic/host")
-    for uri in fs.fs.find(f"{record}/restic/host"):
-        rel = uri.split("/restic/host/", 1)[1]
-        (host_repo / rel).parent.mkdir(parents=True, exist_ok=True)
-        fs.fs.get_file(uri, str(host_repo / rel))
-    _assert_whole_and_pruned(host_repo, _password(record), tmp_path)
+    sample_dir = tmp_path / "sample"
+    fs = filesystem(record)
+    for uri in fs.fs.find(record):
+        rel = uri.split(f"{asyncfiles.s3_bucket_and_key(record)[1]}/", 1)[1]
+        (sample_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        fs.fs.get_file(uri, str(sample_dir / rel))
+    _assert_whole_and_pruned(sample_dir, "restic/host", _password(record), tmp_path)
 
 
 @pytest.mark.slow
@@ -797,4 +848,4 @@ def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -
         # what a retry or resume of the branch would copy
         sample_dir = Path(_sample_dir(branch, sample.epoch))
         for repo in ("restic/host", "restic/sandboxes/default"):
-            _assert_whole_and_pruned(sample_dir / repo, password, tmp_path)
+            _assert_whole_and_pruned(sample_dir, repo, password, tmp_path)

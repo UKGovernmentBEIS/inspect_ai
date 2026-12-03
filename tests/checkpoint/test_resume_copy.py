@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import importlib
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 import inspect_ai.util._checkpoint._resume_copy as resume_copy
+from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.util import CheckpointSource
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
@@ -431,14 +434,46 @@ async def test_failed_copy_leaves_no_destination_dir(tmp_path: Path) -> None:
     assert list(dest.iterdir()) == []
 
 
+async def test_failed_copy_to_s3_leaves_no_object(
+    tmp_path: Path, mock_s3: None
+) -> None:
+    """A later epoch's server-side copy failing removes every epoch's objects."""
+    _build_source(tmp_path)
+    dest = f"{S3_BUCKET}/{tmp_path.name}.checkpoints"
+
+    def fail_epoch_3(request: Any, **kwargs: Any) -> None:
+        if "/s1__3/" in request.url:
+            raise RuntimeError("injected: epoch 3 copy failed")
+
+    async with AsyncFilesystem() as fs:
+        client = (
+            await fs.s3_client_async()
+            if current_async_backend() == "asyncio"
+            else fs.s3_client()
+        )
+        client.meta.events.register("before-send.s3.CopyObject", fail_epoch_3)
+        with pytest.raises(RuntimeError, match="injected"):
+            await copy_source_payload(
+                source=_src(tmp_path, checkpoint_id=3),
+                destination_eval_dir=dest,
+                epochs=[1, 2, 3],
+            )
+
+        assert [uri async for uri in fs.iter_files(dest, recursive=True)] == []
+
+
 class _CountingMemoryFileSystem(_MemoryFileSystem):
-    """A remote stand-in (``countmem://``) that counts each file's opens for reading."""
+    """A remote stand-in (``countmem://``) that counts each file's opens for reading.
+
+    ``on_read``, when set, is called with the path of each read.
+    """
 
     protocol = ("countmem",)
     store: dict[str, Any] = {}
     pseudo_dirs = [""]
     cachable = False
     reads: Counter[str] = Counter()
+    on_read: Callable[[str], None] | None = None
 
     @classmethod
     def _strip_protocol(cls, path: Any) -> Any:
@@ -446,7 +481,11 @@ class _CountingMemoryFileSystem(_MemoryFileSystem):
 
     def _open(self, path: str, mode: str = "rb", *args: Any, **kwargs: Any) -> Any:
         if "r" in mode:
-            self.reads[self._strip_protocol(path)] += 1
+            stripped = self._strip_protocol(path)
+            self.reads[stripped] += 1
+            on_read = type(self).on_read
+            if on_read is not None:
+                on_read(stripped)
         return super()._open(path, mode, *args, **kwargs)
 
 
@@ -457,14 +496,14 @@ def counting_fs(monkeypatch: pytest.MonkeyPatch) -> type[_CountingMemoryFileSyst
     monkeypatch.setattr(_CountingMemoryFileSystem, "store", {})
     monkeypatch.setattr(_CountingMemoryFileSystem, "pseudo_dirs", [""])
     monkeypatch.setattr(_CountingMemoryFileSystem, "reads", Counter())
+    monkeypatch.setattr(_CountingMemoryFileSystem, "on_read", None)
     return _CountingMemoryFileSystem
 
 
-async def test_epochs_read_the_source_once(
-    tmp_path: Path,
-    mock_s3: None,
-    counting_fs: type[_CountingMemoryFileSystem],
-) -> None:
+def _remote_source(
+    tmp_path: Path, counting_fs: type[_CountingMemoryFileSystem]
+) -> tuple[CheckpointSource, dict[str, bytes]]:
+    """``_build_source``'s files on ``countmem://``, cut at checkpoint 3; and the files."""
     files = _files(_build_source(tmp_path))
     remote = counting_fs()
     for rel, content in files.items():
@@ -472,6 +511,43 @@ async def test_epochs_read_the_source_once(
     source = CheckpointSource(
         log="countmem://logs/src.eval", sample_id="s1", checkpoint_id=3
     )
+    return source, files
+
+
+async def test_a_copy_stopped_part_way_has_no_source_record(
+    tmp_path: Path, counting_fs: type[_CountingMemoryFileSystem]
+) -> None:
+    """The record is written after the payload, so a partial dir never holds one.
+
+    A cancelled copy is not cleaned up, so its partial dir stays.
+    """
+    source, _ = _remote_source(tmp_path, counting_fs)
+    dest = tmp_path / "new.checkpoints"
+
+    with anyio.CancelScope() as scope:
+
+        def cancel_on_the_first_payload_read(path: str) -> None:
+            # the chosen checkpoint is also read before the copy, to resolve it
+            if not path.endswith("/ckpt-00003.json"):
+                scope.cancel()
+
+        counting_fs.on_read = cancel_on_the_first_payload_read
+        await copy_source_payload(
+            source=source, destination_eval_dir=str(dest), epochs=[1, 2]
+        )
+
+    assert scope.cancelled_caught
+    d = Path(sample_checkpoints_dir(str(dest), "s1", 1))
+    assert d.is_dir()
+    assert not (d / "source.json").exists()
+
+
+async def test_epochs_read_the_source_once(
+    tmp_path: Path,
+    mock_s3: None,
+    counting_fs: type[_CountingMemoryFileSystem],
+) -> None:
+    source, files = _remote_source(tmp_path, counting_fs)
     dest = f"{S3_BUCKET}/{tmp_path.name}.checkpoints"
     expected = {
         rel: content
