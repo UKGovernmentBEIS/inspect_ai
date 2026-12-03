@@ -26,6 +26,7 @@ from inspect_ai.util._limit import (
     LimitExceededError,
     UnmeteredCallError,
     check_cost_limit,
+    check_usage_reported,
     cost_limit,
     record_model_cost,
     record_model_usage,
@@ -36,6 +37,7 @@ from inspect_ai.util._limit import (
     token_limit,
     turn_limit,
     under_cost_limit,
+    usage_reported,
 )
 
 
@@ -435,6 +437,60 @@ def test_under_cost_limit() -> None:
         assert under_cost_limit()
         with cost_limit(None):
             assert under_cost_limit()
+
+
+@pytest.mark.parametrize(
+    "usage,reported",
+    [
+        (None, False),
+        (ModelUsage(), False),
+        (ModelUsage(input_tokens_cache_read=0, input_tokens_cache_write=0), False),
+        # reasoning tokens are part of output and total_cost is computed by
+        # Inspect, so neither makes usage reported
+        (ModelUsage(reasoning_tokens=5, total_cost=1.0), False),
+        (ModelUsage(input_tokens=1), True),
+        (ModelUsage(output_tokens=1), True),
+        (ModelUsage(total_tokens=1), True),
+        (ModelUsage(input_tokens_cache_read=1), True),
+        (ModelUsage(input_tokens_cache_write=1), True),
+    ],
+)
+def test_usage_reported(usage: ModelUsage | None, reported: bool) -> None:
+    assert usage_reported(usage) is reported
+
+
+_UNREPORTED_USAGE_MESSAGE = (
+    "cost_limit requires usage for every model call made under it. The provider "
+    "returned a response from 'mockllm/model' without usage, so its cost is "
+    "unknown. If the model streams its responses, its provider may not report "
+    "usage for streams; turn streaming off with -M streaming=false (-M "
+    "stream=false for OpenAI-compatible providers and SageMaker) where the "
+    "provider accepts it, or see the cost limit documentation for providers that "
+    "do not."
+)
+
+
+def test_check_usage_reported() -> None:
+    model = get_model("mockllm/model")
+    unreported = ModelUsage()
+
+    # not under a cost limit: nothing is required
+    check_usage_reported(model, None)
+    with cost_limit(None):
+        check_usage_reported(model, unreported)
+    with cost_limit(1.0), suspend_cost_limit():
+        check_usage_reported(model, None)
+
+    with cost_limit(1.0):
+        check_usage_reported(model, ModelUsage(input_tokens=1))
+        # a rejection is exempt
+        check_usage_reported(model, None, rejection=True)
+        for usage in (None, unreported):
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                check_usage_reported(model, usage)
+            assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
+        # nothing is marked: a reported call afterwards passes
+        check_usage_reported(model, ModelUsage(output_tokens=1))
 
 
 _UNKNOWN_MODEL_MESSAGE = (

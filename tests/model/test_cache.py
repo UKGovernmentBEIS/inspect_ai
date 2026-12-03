@@ -730,6 +730,21 @@ def test_cache_entry_from_before_input_context_tokens(
     assert output_input_context_tokens(events[0].output) == 5
 
 
+def test_cache_stores_rejection_without_its_label(cache_root: Path) -> None:
+    """A labelled rejection is cached as an unlabelled output is; a hit has no label."""
+    entry = _entry("mockllm/model")
+    output = ModelOutput.from_content(
+        model="m", content="prompt is too long", stop_reason="model_length"
+    )
+    output._rejection = True
+
+    assert cache_store(entry=entry, output=output) is True
+    fetched = cache_fetch(entry)
+    assert fetched is not None
+    assert fetched._rejection is False
+    assert fetched.completion == "prompt is too long"
+
+
 def test_cache_trace_omits_key_components(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
