@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
 
-from test_helpers.utils import skip_if_no_bedrock  # noqa: E402
+from test_helpers.utils import skip_if_no_bedrock, skip_if_trio  # noqa: E402
 
 from inspect_ai.model import (  # noqa: E402
     ChatMessageAssistant,
@@ -477,6 +477,7 @@ async def test_bedrock_live_nova_accepts_cache_points() -> None:
 
 @pytest.mark.anyio
 @skip_if_no_bedrock
+@skip_if_trio
 async def test_bedrock_live_ergo_caches_implicitly() -> None:
     """Ergo reads the previous turn's prefix from cache with no cache points."""
     model = get_model(

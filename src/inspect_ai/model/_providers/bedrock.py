@@ -1053,11 +1053,14 @@ class BedrockAPI(ModelAPI):
         Ergo accepts Claude's `output_config.format` but ignores it and
         returns free text; it honours Converse's own `outputConfig.textFormat`,
         which carries the schema as a JSON string. Returns None for other
-        models and for a config carrying no schema.
+        models and for a config carrying no schema. Raises PrerequisiteError if
+        the installed botocore predates `outputConfig`.
         """
         response_schema = config.response_schema
         if response_schema is None or not self.is_ergo():
             return None
+        # older botocore rejects outputConfig as an unknown parameter
+        verify_required_version("Structured output for Ergo", "botocore", "1.42.42")
 
         json_schema: dict[str, Any] = {
             "name": response_schema.name,

@@ -137,6 +137,21 @@ def test_ergo_response_schema_not_sent_as_claude_output_config(
     assert warnings == []
 
 
+def test_ergo_response_schema_requires_botocore_with_output_config(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Older botocore rejects outputConfig, so say which version is needed."""
+    from inspect_ai._util.error import PrerequisiteError
+
+    monkeypatch.setattr(
+        "inspect_ai._util.version.has_required_version",
+        lambda package, version: package != "botocore",
+    )
+    api = _make_ergo_api()
+    with pytest.raises(PrerequisiteError, match="botocore"):
+        api._converse_output_config(GenerateConfig(response_schema=_person_schema()))
+
+
 def test_non_ergo_models_get_no_converse_output_config():
     config = GenerateConfig(response_schema=_person_schema())
     assert _make_claude_api()._converse_output_config(config) is None
