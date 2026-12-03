@@ -13,14 +13,22 @@ merge would change the build inputs away from HEAD, since the gate runs on the
 same merge and would reject a build that lacks those changes.
 """
 
+import hashlib
 import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+import yaml
 
 REPO = Path(__file__).parents[1]
 WIZARD = REPO / "scripts" / "release-sandbox-tools.sh"
+WORKFLOWS = REPO / ".github" / "workflows"
+PUBLISH_WORKFLOW = WORKFLOWS / "sandbox-tools-publish.yml"
 
 # A file inside the build inputs, and one outside them (the excluded tests dir).
 BUILD_INPUT = "src/inspect_ai/tool/_sandbox_tools_utils/sandbox.py"
@@ -190,3 +198,398 @@ def test_require_main_merged_fails_when_branch_conflicts_with_main(
     result = _run_require_main_merged(repo, main)
     assert result.returncode == 1
     assert "conflicts with main" in result.stderr
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# The sandbox-tools-publish.yml workflow: the only credentialed uploader.
+# ──────────────────────────────────────────────────────────────────────────
+
+CHECK_PERMISSIONS = {
+    "actions": "read",
+    "attestations": "read",
+    "contents": "read",
+    "pull-requests": "read",
+}
+PUBLISH_PERMISSIONS = {
+    "id-token": "write",
+    "actions": "read",
+    "contents": "read",
+}
+
+
+def _job_steps(config: dict[str, Any], job: str) -> list[dict[str, Any]]:
+    return config["jobs"][job].get("steps") or []
+
+
+def _uses_aws_credentials(step: dict[str, Any]) -> bool:
+    action = step.get("uses", "").split("@")[0]
+    inputs = step.get("with") or {}
+    return (
+        action == "aws-actions/configure-aws-credentials" or "role-to-assume" in inputs
+    )
+
+
+def test_only_publish_job_assumes_an_aws_role() -> None:
+    """configure-aws-credentials / role-to-assume appears in exactly one job."""
+    found: set[tuple[str, str]] = set()
+    for workflow in sorted(WORKFLOWS.glob("*.yml")):
+        config = yaml.safe_load(workflow.read_text())
+        for job in config.get("jobs", {}):
+            for step in _job_steps(config, job):
+                if _uses_aws_credentials(step):
+                    found.add((workflow.name, job))
+    assert found == {("sandbox-tools-publish.yml", "publish")}
+
+
+def test_publish_workflow_is_locked_down() -> None:
+    config = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
+    # Top-level permissions empty; each job grants only what it needs.
+    assert config["permissions"] == {}
+    check = config["jobs"]["check"]
+    assert check["permissions"] == CHECK_PERMISSIONS
+    # The checks finish before anyone is asked to approve.
+    assert "environment" not in check
+    publish = config["jobs"]["publish"]
+    assert publish["permissions"] == PUBLISH_PERMISSIONS
+    assert publish["environment"] == "sandbox-tools-release"
+    assert publish["needs"] == "check"
+    # Concurrency serializes publishes and never cancels one mid-upload.
+    assert config["concurrency"]["group"] == "sandbox-tools-publish"
+    assert config["concurrency"]["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("job", ["check", "publish"])
+def test_publish_jobs_install_nothing_and_restore_no_cache(job: str) -> None:
+    config = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
+    toolchain = {
+        "actions/setup-python",
+        "astral-sh/setup-uv",
+        "actions/setup-node",
+        "actions/cache",
+        "actions/cache/restore",
+    }
+    for step in _job_steps(config, job):
+        action = step.get("uses", "").split("@")[0]
+        assert action not in toolchain, f"{job} must not use {action}"
+        run = step.get("run", "")
+        assert "pip install" not in run
+        assert not re.search(r"\buv\b", run)
+        assert not re.search(r"\bnpm\b", run)
+
+
+def test_wizard_publish_title_matches_workflow_run_name() -> None:
+    run_name = yaml.safe_load(PUBLISH_WORKFLOW.read_text())["run-name"]
+    run_name = run_name.replace("${{ inputs.version }}", "9").replace(
+        "${{ inputs.run_id }}", "123"
+    )
+    match = re.search(
+        r'displayTitle == \\"(Publish sandbox tools[^\\"]*)\\"', WIZARD.read_text()
+    )
+    assert match, "publish run-name match not found in the wizard"
+    title = match.group(1).replace("$2", "9").replace("$1", "123")
+    assert title == run_name
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# upload_to_s3.py: skip matching objects, upload missing, abort on mismatch.
+# ──────────────────────────────────────────────────────────────────────────
+
+ARCH_VARIANTS = ["amd64", "amd64-musl", "arm64", "arm64-musl"]
+
+
+def _make_binaries(tmp_path: Path, version: int) -> tuple[Path, dict[str, str]]:
+    bindir = tmp_path / "binaries"
+    bindir.mkdir()
+    digests: dict[str, str] = {}
+    for variant in ARCH_VARIANTS:
+        name = f"inspect-sandbox-tools-{variant}-v{version}"
+        data = f"bytes-of-{name}".encode()
+        (bindir / name).write_bytes(data)
+        digests[name] = hashlib.sha256(data).hexdigest()
+    return bindir, digests
+
+
+class _FakeS3:
+    """A public-read bucket and `aws s3api put-object`, keyed by object name."""
+
+    def __init__(self, published: dict[str, str]) -> None:
+        self.published = dict(published)  # name -> digest; absent means not published
+        self.puts: list[list[str]] = []
+        self.sums_written: dict[str, str] | None = None
+
+    def hash_obj(self, name: str) -> str | None:
+        return self.published.get(name)
+
+    def record_sums(self, entries: dict[str, str], path: Path | None = None) -> None:
+        self.sums_written = dict(entries)
+
+    def run(self, cmd: list[str], check: bool = False) -> subprocess.CompletedProcess:
+        self.puts.append(cmd)
+        key = cmd[cmd.index("--key") + 1]
+        body = cmd[cmd.index("--body") + 1]
+        self.published[key] = hashlib.sha256(Path(body).read_bytes()).hexdigest()
+        return subprocess.CompletedProcess(cmd, 0)
+
+
+def _setup_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    version: int,
+    make_published: Callable[[dict[str, str]], dict[str, str]],
+) -> tuple[Any, _FakeS3, dict[str, str]]:
+    from inspect_ai.tool._sandbox_tools_utils import upload_to_s3
+
+    bindir, digests = _make_binaries(tmp_path, version)
+    version_file = tmp_path / "sandbox_tools_version.txt"
+    version_file.write_text(f"{version}\n")
+    fake = _FakeS3(make_published(digests))
+    monkeypatch.setattr(upload_to_s3, "BINARIES_DIR", bindir)
+    monkeypatch.setattr(upload_to_s3, "VERSION_FILE", version_file)
+    monkeypatch.setattr(upload_to_s3, "_sha256_of_s3_object", fake.hash_obj)
+    # upload_to_s3 calls subprocess.run via this same module object.
+    monkeypatch.setattr(subprocess, "run", fake.run)
+    monkeypatch.setattr(upload_to_s3, "write_sha256sums", fake.record_sums)
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", str(version)])
+    return upload_to_s3, fake, digests
+
+
+def test_upload_skips_matching_and_uploads_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    version = 36
+
+    def make_published(digests: dict[str, str]) -> dict[str, str]:
+        names = list(digests)
+        # Two already published with matching bytes; the other two missing.
+        return {names[0]: digests[names[0]], names[1]: digests[names[1]]}
+
+    mod, fake, digests = _setup_upload(monkeypatch, tmp_path, version, make_published)
+    mod.main()
+
+    names = list(digests)
+    uploaded = {cmd[cmd.index("--key") + 1] for cmd in fake.puts}
+    assert uploaded == {names[2], names[3]}
+    # The sums file gets all four local digests, including the skipped objects.
+    assert fake.sums_written == digests
+    for cmd in fake.puts:
+        assert cmd[:3] == ["aws", "s3api", "put-object"]
+        assert cmd[cmd.index("--bucket") + 1] == "inspect-sandbox-tools"
+        assert cmd[cmd.index("--if-none-match") + 1] == "*"
+        assert cmd[cmd.index("--acl") + 1] == "public-read"
+
+
+def test_upload_is_idempotent_when_all_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    version = 36
+    mod, fake, digests = _setup_upload(
+        monkeypatch, tmp_path, version, lambda d: dict(d)
+    )
+    mod.main()
+    assert fake.puts == []
+    # Even with nothing to upload, the sums file still gets all four local digests.
+    assert fake.sums_written == digests
+
+
+def test_upload_aborts_on_mismatch_without_uploading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    version = 36
+
+    def make_published(digests: dict[str, str]) -> dict[str, str]:
+        names = list(digests)
+        # Mismatch on the LAST filename, earlier ones missing (would be queued
+        # for upload): proves every check runs before any upload happens.
+        return {names[3]: "0" * 64}  # published with different bytes
+
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, version, make_published)
+    with pytest.raises(SystemExit):
+        mod.main()
+    assert fake.puts == []
+
+
+@pytest.mark.parametrize("all_published", [True, False])
+def test_wizard_already_published_grep_matches_dry_run_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    all_published: bool,
+) -> None:
+    match = re.search(
+        r'grep -q "(\^Dry run: [^"]*)" <<<"\$PRECHECK"', WIZARD.read_text()
+    )
+    assert match, "already-published grep not found in the wizard"
+    pattern = match.group(1)
+    run_unpatched = subprocess.run
+
+    mod, _, _ = _setup_upload(
+        monkeypatch,
+        tmp_path,
+        36,
+        (lambda d: dict(d)) if all_published else (lambda d: {}),
+    )
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--dry-run"])
+    mod.main()
+
+    grep = run_unpatched(
+        ["grep", "-q", pattern], input=capsys.readouterr().out, text=True
+    )
+    assert (grep.returncode == 0) == all_published
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# upload_to_s3.py --check-no-overwrite: the probe of the role's IAM condition.
+# ──────────────────────────────────────────────────────────────────────────
+
+_S3_ERROR = "\nAn error occurred ({}) when calling the PutObject operation: x\n"
+
+
+def _probe_results(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[str]
+) -> list[list[str]]:
+    """Answer each probe put with the next outcome ("ok" or an S3 error code)."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append(cmd)
+        outcome = outcomes[len(calls) - 1]
+        if outcome == "ok":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 254, "", _S3_ERROR.format(outcome))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+@pytest.mark.parametrize("seed", ["ok", "PreconditionFailed"])
+def test_no_overwrite_check_passes(monkeypatch: pytest.MonkeyPatch, seed: str) -> None:
+    from inspect_ai.tool._sandbox_tools_utils import upload_to_s3
+
+    calls = _probe_results(monkeypatch, [seed, "AccessDenied", "PreconditionFailed"])
+    upload_to_s3._check_no_overwrite()
+    assert [cmd[cmd.index("--key") + 1] for cmd in calls] == [
+        "inspect-sandbox-tools-no-overwrite-probe"
+    ] * 3
+    assert ["--if-none-match" in cmd for cmd in calls] == [True, False, True]
+    # The probe is private: no public-read ACL.
+    assert all("--acl" not in cmd for cmd in calls)
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        # The condition is missing: the put without If-None-Match overwrote.
+        ["PreconditionFailed", "ok"],
+        # S3 ignored If-None-Match on an existing key.
+        ["PreconditionFailed", "AccessDenied", "ok"],
+        # No permission at all, or another error.
+        ["AccessDenied"],
+        ["ok", "PreconditionFailed"],
+        ["PreconditionFailed", "AccessDenied", "AccessDenied"],
+        ["InternalError"],
+    ],
+)
+def test_no_overwrite_check_fails(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[str]
+) -> None:
+    from inspect_ai.tool._sandbox_tools_utils import upload_to_s3
+
+    calls = _probe_results(monkeypatch, outcomes)
+    with pytest.raises(SystemExit):
+        upload_to_s3._check_no_overwrite()
+    # It stops at the first unexpected result.
+    assert len(calls) == len(outcomes)
+
+
+def test_upload_runs_no_overwrite_check_before_any_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: {})
+    puts_at_check: list[int] = []
+    monkeypatch.setattr(
+        mod, "_check_no_overwrite", lambda: puts_at_check.append(len(fake.puts))
+    )
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--check-no-overwrite"])
+    mod.main()
+    assert puts_at_check == [0]
+    assert len(fake.puts) == 4
+
+
+def test_upload_runs_no_overwrite_check_when_nothing_to_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: dict(d))
+    checks: list[None] = []
+    monkeypatch.setattr(mod, "_check_no_overwrite", lambda: checks.append(None))
+    monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--check-no-overwrite"])
+    mod.main()
+    assert len(checks) == 1
+    assert fake.puts == []
+
+
+def test_upload_rejects_no_overwrite_check_with_dry_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: {})
+    monkeypatch.setattr(mod, "_check_no_overwrite", lambda: pytest.fail("probed"))
+    monkeypatch.setattr(
+        sys, "argv", ["upload_to_s3.py", "36", "--dry-run", "--check-no-overwrite"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        mod.main()
+    assert exc.value.code == 2
+    assert fake.sums_written is None
+
+
+def test_upload_without_flag_skips_no_overwrite_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mod, fake, _ = _setup_upload(monkeypatch, tmp_path, 36, lambda d: {})
+    monkeypatch.setattr(mod, "_check_no_overwrite", lambda: pytest.fail("probed"))
+    mod.main()
+    assert len(fake.puts) == 4
+
+
+def test_publish_workflow_checks_no_overwrite_with_the_environment_role() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    [aws] = [step for step in steps if _uses_aws_credentials(step)]
+    assert aws["with"]["role-to-assume"] == "${{ vars.SANDBOX_TOOLS_AWS_ROLE_ARN }}"
+    assert steps[-1]["run"].endswith('upload_to_s3.py "$VERSION" --check-no-overwrite')
+
+
+def test_publish_workflow_verifies_in_check_and_matches_digests_before_the_role() -> (
+    None
+):
+    config = yaml.safe_load(PUBLISH_WORKFLOW.read_text())
+    check_names = [step.get("name") for step in _job_steps(config, "check")]
+    assert "Verify attestations" in check_names
+    assert config["jobs"]["check"]["outputs"]["sha256sums"]
+    steps = _job_steps(config, "publish")
+    names = [step.get("name") for step in steps]
+    aws = next(i for i, step in enumerate(steps) if _uses_aws_credentials(step))
+    match = names.index("Match the digests check verified")
+    assert match < aws
+    assert "needs.check.outputs.sha256sums" in steps[match]["env"]["SHA256SUMS"]
+    assert "sha256sum --strict --check" in steps[match]["run"]
+
+
+def test_publish_checkout_is_the_default_ref_never_the_built_commit() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    [checkout] = [
+        step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert "ref" not in (checkout.get("with") or {})
+
+
+def test_publish_requires_exactly_four_digests_from_check() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "publish")
+    [match] = [
+        step for step in steps if step.get("name") == "Match the digests check verified"
+    ]
+    assert '[[ $(grep -c . <<<"$SHA256SUMS") == 4 ]]' in match["run"]
+
+
+def test_check_summary_survives_a_failed_pr_lookup() -> None:
+    steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "check")
+    [summary] = [step for step in steps if step.get("name") == "Write the job summary"]
+    assert '|| prs="(lookup failed)"' in summary["run"]

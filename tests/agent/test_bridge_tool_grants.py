@@ -773,6 +773,47 @@ async def test_in_process_client_gets_policy_error() -> None:
     assert captured == []
 
 
+ADVISOR_TOOL = {
+    "type": "advisor_20260301",
+    "name": "advisor",
+    "model": "claude-opus-5-5",
+}
+
+
+async def test_sandbox_bridge_refuses_advisor() -> None:
+    """The advisor runs a model the agent names, so the bridge refuses it."""
+    captured: list[GenerateConfig] = []
+    bridge = sandbox_bridge(filter=capture_config(captured))
+    generate = _forward_provider_errors(generate_anthropic(None, None, bridge), bridge)
+
+    result = await generate(anthropic_request(tools=[ADVISOR_TOOL]))
+
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == 400
+    assert "advisor_20260301" in error["message"]
+    assert "not supported by the agent bridge" in error["message"]
+    assert captured == []
+
+
+async def test_in_process_bridge_refuses_advisor() -> None:
+    """The patched SDK call raises the bridge's refusal to the agent."""
+    from anthropic import AsyncAnthropic
+
+    captured: list[GenerateConfig] = []
+    async with agent_bridge(AgentState(messages=[]), filter=capture_config(captured)):
+        client = AsyncAnthropic(api_key="test-key")
+        with pytest.raises(BridgePolicyError, match="advisor_20260301") as info:
+            await client.beta.messages.create(
+                model="inspect/mockllm/model",
+                max_tokens=16,
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[cast(Any, ADVISOR_TOOL)],
+                betas=["advisor-tool-2026-03-01"],
+            )
+    assert info.value.status_code == 400
+    assert captured == []
+
+
 # --- provider tool options -------------------------------------------------
 
 

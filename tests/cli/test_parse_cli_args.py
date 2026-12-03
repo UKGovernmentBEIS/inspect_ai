@@ -225,6 +225,36 @@ def test_process_common_options_env_quoted_commas(
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "0,1"
 
 
+def test_process_common_options_env_empty_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--env NAME= sets an empty value, not the string 'None'."""
+    # setenv (not delenv) so teardown removes the values process_common_options sets
+    monkeypatch.setenv("EMPTY_VALUE", "unchanged")
+    monkeypatch.setenv("LAST_WINS", "unchanged")
+    monkeypatch.setattr(dotenv_mod, "_cli_env", {})
+
+    options: CommonOptions = {
+        "log_level": "info",
+        "log_dir": "./logs",
+        "env": (
+            "EMPTY_VALUE=",
+            "LAST_WINS=",
+            "LAST_WINS=set",
+        ),
+        "display": "none",
+        "no_ansi": True,
+        "debug": False,
+        "debug_port": 5678,
+        "debug_errors": False,
+        "traceback_locals": False,
+    }
+    process_common_options(options)
+
+    assert os.environ["EMPTY_VALUE"] == ""
+    assert os.environ["LAST_WINS"] == "set"
+
+
 @pytest.mark.parametrize(
     "malformed_arg",
     [
