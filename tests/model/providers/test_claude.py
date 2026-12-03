@@ -9,9 +9,9 @@ from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
     Adaptive,
+    AdaptiveOnly,
     Budget,
     ClaudeModel,
-    DefaultThinking,
     NoThinking,
     Off,
     OptInThinking,
@@ -67,9 +67,9 @@ def test_parse_claude_model(name: str, expected: ClaudeModel | None) -> None:
     assert parse_claude_model(name) == expected
 
 
-_OFF = DefaultThinking(Off("disabled"))
-_OFF_TO_HIGH = DefaultThinking(Off("disabled", "high"))
-_ALWAYS = DefaultThinking(off=None)
+_OFF = AdaptiveOnly(Off("disabled"))
+_OFF_TO_HIGH = AdaptiveOnly(Off("disabled", "high"))
+_ALWAYS = AdaptiveOnly(off=None)
 
 
 @pytest.mark.parametrize(
@@ -93,7 +93,7 @@ _ALWAYS = DefaultThinking(off=None)
         ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
         (
             "claude-sonnet-5-5",
-            DefaultThinking(Off("between_tools", "high")),
+            AdaptiveOnly(Off("between_tools", "high")),
             "xhigh+max",
             128_000,
         ),
@@ -113,8 +113,14 @@ def test_claude_capabilities(
     caps = claude_capabilities(parse_claude_model(name))
     assert caps is not None
     assert caps.thinking == thinking
-    extra = {"high": set(), "max": {"max"}, "xhigh+max": {"xhigh", "max"}}[top_effort]
-    assert caps.efforts == {"low", "medium", "high"} | extra
+    assert (
+        caps.top_efforts
+        == {
+            "high": set(),
+            "max": {"max"},
+            "xhigh+max": {"xhigh", "max"},
+        }[top_effort]
+    )
     assert caps.max_output_tokens == max_output_tokens
 
 
@@ -153,7 +159,7 @@ def test_unplaced_names_have_no_capabilities(name: str) -> None:
             Adaptive("low"),
         ),
         ("claude-opus-4-6", Config(reasoning_effort="none"), Unset()),
-        # thinks by default: `none` turns it off where the model allows it
+        # adaptive only: `none` turns thinking off where the model allows it
         ("claude-opus-4-8", Config(), Unset()),
         ("claude-opus-4-8", Config(reasoning_effort="xhigh"), Adaptive("xhigh")),
         ("claude-opus-4-8", Config(reasoning_effort="none"), Off("disabled")),

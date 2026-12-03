@@ -104,14 +104,14 @@ class Off:
 
 
 @dataclass(frozen=True)
-class DefaultThinking:
-    """The model thinks adaptively unless told not to, and rejects a token budget."""
+class AdaptiveOnly:
+    """The model thinks adaptively and rejects a token budget."""
 
     off: Off | None
     """What `reasoning_effort="none"` sends. None when thinking can't be turned off."""
 
 
-ThinkingSupport: TypeAlias = NoThinking | OptInThinking | DefaultThinking
+ThinkingSupport: TypeAlias = NoThinking | OptInThinking | AdaptiveOnly
 
 
 @dataclass(frozen=True)
@@ -120,11 +120,14 @@ class ClaudeCapabilities:
 
     thinking: ThinkingSupport
 
-    efforts: frozenset[Effort]
-    """The `effort` levels the model accepts."""
-
     max_output_tokens: int
     """Ceiling for the default `max_tokens`."""
+
+    top_efforts: frozenset[Literal["xhigh", "max"]] = frozenset()
+    """Which of the `xhigh` and `max` efforts the model accepts.
+
+    The other is lowered to `high`. Lower levels are sent as given.
+    """
 
     max_tokens: int = ANTHROPIC_MAX_TOKENS
     """Default `max_tokens`, before room for thinking is added."""
@@ -133,42 +136,41 @@ class ClaudeCapabilities:
     """Whether a thinking request opts into the interleaved thinking beta."""
 
 
-_TO_HIGH: frozenset[Effort] = frozenset({"low", "medium", "high"})
-_TO_MAX: frozenset[Effort] = _TO_HIGH | {"xhigh", "max"}
-
 # the ceiling is above these models' real output limits (4k and 8k) and is
 # reached only through the 64k floor for `xhigh`/`max` effort
 _CLAUDE_3_0 = ClaudeCapabilities(
-    NoThinking(), _TO_HIGH, max_output_tokens=64_000, max_tokens=4096
+    NoThinking(), max_output_tokens=64_000, max_tokens=4096
 )
 # 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
 _CLAUDE_3_7 = ClaudeCapabilities(
-    OptInThinking(), _TO_HIGH, max_output_tokens=128_000, interleaved_thinking=False
+    OptInThinking(), max_output_tokens=128_000, interleaved_thinking=False
 )
-CLAUDE_4 = ClaudeCapabilities(OptInThinking(), _TO_HIGH, max_output_tokens=64_000)
+CLAUDE_4 = ClaudeCapabilities(OptInThinking(), max_output_tokens=64_000)
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
 # 4.6 added adaptive thinking and the `max` effort, and still accepts a budget
 _CLAUDE_4_6 = replace(
-    CLAUDE_4, thinking=OptInThinking(adaptive=True), efforts=_TO_HIGH | {"max"}
+    CLAUDE_4, thinking=OptInThinking(adaptive=True), top_efforts=frozenset({"max"})
 )
 _OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
-# 4.7 thinks by default, removed `budget_tokens` and added the `xhigh` effort
+# 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
-    CLAUDE_4, thinking=DefaultThinking(off=Off("disabled")), efforts=_TO_MAX
+    CLAUDE_4,
+    thinking=AdaptiveOnly(off=Off("disabled")),
+    top_efforts=frozenset({"xhigh", "max"}),
 )
 _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
-_CLAUDE_5 = replace(_OPUS_4_7, thinking=DefaultThinking(off=None))
-_SONNET_5 = replace(_CLAUDE_5, thinking=DefaultThinking(Off("disabled")))
+_CLAUDE_5 = replace(_OPUS_4_7, thinking=AdaptiveOnly(off=None))
+_SONNET_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled")))
 # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
 # effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
-_OPUS_5 = replace(_CLAUDE_5, thinking=DefaultThinking(Off("disabled", "high")))
+_OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
-_SONNET_5_5 = replace(_CLAUDE_5, thinking=DefaultThinking(Off("between_tools", "high")))
+_SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
 _HAIKU_5_5 = _OPUS_5
 
 NEWEST_CLAUDE = _OPUS_4_7
@@ -252,7 +254,7 @@ def thinks_adaptively(support: ThinkingSupport) -> bool:
             return False
         case OptInThinking(adaptive=adaptive):
             return adaptive
-        case DefaultThinking():
+        case AdaptiveOnly():
             return True
         case _:
             assert_never(support)
@@ -260,7 +262,7 @@ def thinks_adaptively(support: ThinkingSupport) -> bool:
 
 def accepted_effort(caps: ClaudeCapabilities, effort: Effort | None) -> Effort | None:
     """`effort`, with `xhigh` or `max` lowered to `high` if the model doesn't accept it."""
-    if effort in ("xhigh", "max") and effort not in caps.efforts:
+    if effort in ("xhigh", "max") and effort not in caps.top_efforts:
         return "high"
     return effort
 
@@ -301,7 +303,7 @@ def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | Non
 def resolve_thinking(caps: ClaudeCapabilities, config: GenerateConfig) -> Thinking:
     """What a config asks of the model's thinking. The first matching case wins.
 
-    `reasoning_tokens` on a model that rejects a budget (`DefaultThinking`)
+    `reasoning_tokens` on a model that rejects a budget (`AdaptiveOnly`)
     still resolves to `Budget`: each provider decides whether to refuse it or
     send something else.
     """
@@ -314,7 +316,7 @@ def resolve_thinking(caps: ClaudeCapabilities, config: GenerateConfig) -> Thinki
             return Adaptive(effort)
         case _ if tokens is not None:
             return Budget(tokens)
-        case DefaultThinking(off=Off() as off) if config.reasoning_effort == "none":
+        case AdaptiveOnly(off=Off() as off) if config.reasoning_effort == "none":
             return off
         case _:
             return Unset()

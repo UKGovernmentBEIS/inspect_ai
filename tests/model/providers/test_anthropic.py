@@ -31,7 +31,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._internal import content_internal_tag
-from inspect_ai.model._providers._claude import Adaptive, Budget, DefaultThinking
+from inspect_ai.model._providers._claude import Adaptive, AdaptiveOnly, Budget
 from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
 
@@ -2228,7 +2228,7 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     assert api.is_claude_5() is True
     assert api.is_claude_latest() is False
     assert api.is_claude_frontier() is True
-    assert isinstance(api.claude_capabilities().thinking, DefaultThinking)
+    assert isinstance(api.claude_capabilities().thinking, AdaptiveOnly)
     assert api.is_claude_4_8_or_later() is True
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)

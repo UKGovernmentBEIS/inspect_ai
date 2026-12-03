@@ -76,9 +76,9 @@ from .._stream import (
 from ._claude import (
     CLAUDE_4,
     Adaptive,
+    AdaptiveOnly,
     Budget,
     ClaudeCapabilities,
-    DefaultThinking,
     Off,
     Thinking,
     Unset,
@@ -641,7 +641,7 @@ class BedrockAPI(ModelAPI):
             case Budget() if config.reasoning_tokens is None:
                 # `reasoning_effort` is not sent as a budget here
                 return Unset()
-            case Budget() if isinstance(caps.thinking, DefaultThinking):
+            case Budget() if isinstance(caps.thinking, AdaptiveOnly):
                 # the model rejects a budget (the native provider raises)
                 effort = accepted_effort(caps, config.effort)
                 return Adaptive("high" if effort is None else effort)
@@ -737,7 +737,7 @@ class BedrockAPI(ModelAPI):
                 # sampling params while thinking is on. See issues #3765, #3766.
                 caps = self.claude_capabilities()
                 forbid_sampling_params = caps is not None and (
-                    isinstance(caps.thinking, DefaultThinking)
+                    isinstance(caps.thinking, AdaptiveOnly)
                     or is_thinking(self.claude_thinking(caps, config))
                 )
 

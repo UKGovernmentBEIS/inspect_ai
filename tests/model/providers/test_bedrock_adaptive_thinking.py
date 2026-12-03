@@ -18,7 +18,7 @@ from typing import Literal
 import pytest
 from test_helpers.utils import skip_if_trio
 
-from inspect_ai.model._providers._claude import DefaultThinking, thinks_adaptively
+from inspect_ai.model._providers._claude import AdaptiveOnly, thinks_adaptively
 
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
@@ -43,10 +43,10 @@ def _adaptive(api: BedrockAPI) -> bool:
     return caps is not None and thinks_adaptively(caps.thinking)
 
 
-def _thinks_by_default(api: BedrockAPI) -> bool:
-    """Whether the model is a Claude that thinks unless told not to (4.7 or later)."""
+def _adaptive_only(api: BedrockAPI) -> bool:
+    """Whether the model is a Claude that rejects a thinking budget (4.7 or later)."""
     caps = api.claude_capabilities()
-    return caps is not None and isinstance(caps.thinking, DefaultThinking)
+    return caps is not None and isinstance(caps.thinking, AdaptiveOnly)
 
 
 # Concrete Bedrock model ids.
@@ -315,8 +315,8 @@ def test_claude_40_dated_ids_not_classified_as_4_6_or_later():
 
 
 def test_claude_40_dated_ids_not_classified_as_4_7_or_later():
-    assert _thinks_by_default(_make_api(CLAUDE_40_OPUS)) is False
-    assert _thinks_by_default(_make_api(CLAUDE_40_SONNET)) is False
+    assert _adaptive_only(_make_api(CLAUDE_40_OPUS)) is False
+    assert _adaptive_only(_make_api(CLAUDE_40_SONNET)) is False
 
 
 def test_claude_40_reasoning_effort_does_not_emit_adaptive():
@@ -417,11 +417,11 @@ def test_opus_5_5_degrades_forced_tool_choice():
     api = _make_api("anthropic.claude-opus-5-5")
     assert api.is_claude_opus_5_5_or_later() is True
     # 4.7+ capability set: adaptive thinking only, sampling params stripped
-    assert _thinks_by_default(api) is True
+    assert _adaptive_only(api) is True
     # cross-region inference profile id form
     regional = _make_api("us.anthropic.claude-opus-5-5-20260922-v1:0")
     assert regional.is_claude_opus_5_5_or_later() is True
-    assert _thinks_by_default(regional) is True
+    assert _adaptive_only(regional) is True
     assert api.resolved_tool_choice("any") == "auto"
     assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
     assert api.resolved_tool_choice("auto") == "auto"
@@ -437,7 +437,7 @@ def test_sonnet_5_5_degrades_forced_tool_choice():
         "us.anthropic.claude-sonnet-5-5-20260928-v1:0",
     ):
         api = _make_api(model_name)
-        assert _thinks_by_default(api) is True
+        assert _adaptive_only(api) is True
         assert api.resolved_tool_choice("any") == "auto"
         assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
         assert api.resolved_tool_choice("auto") == "auto"

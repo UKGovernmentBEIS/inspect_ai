@@ -233,9 +233,9 @@ from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
     NEWEST_CLAUDE,
     Adaptive,
+    AdaptiveOnly,
     Budget,
     ClaudeCapabilities,
-    DefaultThinking,
     Effort,
     Off,
     Thinking,
@@ -1506,7 +1506,7 @@ class AnthropicAPI(ModelAPI):
         # a message about `budget_tokens` the caller never set.
         caps = self.claude_capabilities()
         if config.reasoning_tokens is not None and isinstance(
-            caps.thinking, DefaultThinking
+            caps.thinking, AdaptiveOnly
         ):
             raise PrerequisiteError(
                 _REASONING_TOKENS_UNSUPPORTED_ERROR.format(
