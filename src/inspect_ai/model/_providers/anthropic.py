@@ -185,6 +185,7 @@ from inspect_ai.tool._mcp._remote import (
     redact_anthropic_sdk_debug_log,
 )
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
+from inspect_ai.tool._tools._web_search._web_search import EXTERNAL_PROVIDERS
 from inspect_ai.util._json import (
     JSON_SCHEMA_EXTENDED_FIELDS,
     json_schema_dump,
@@ -2634,11 +2635,16 @@ class AnthropicAPI(ModelAPI):
         ):
             # Bedrock rejects the web search and web fetch tools with a 400
             if self.is_bedrock():
+                if not any(name in tool.options for name in EXTERNAL_PROVIDERS):
+                    raise PrerequisiteError(
+                        "Anthropic's native web search is not available on "
+                        "Bedrock. Give web_search() an external provider to "
+                        "use there, e.g. web_search(['anthropic', 'tavily'])."
+                    )
                 warn_once(
                     logger,
                     "Anthropic's native web search is not available on Bedrock. "
-                    "The web_search tool will use an external search provider "
-                    "if one is configured.",
+                    "The web_search tool will use its external search provider.",
                 )
                 return None
             # do we support dynamic filtering? (claude 4.6 and later; not

@@ -5,6 +5,7 @@ import pytest
 from test_helpers.utils import skip_if_no_anthropic
 
 from inspect_ai._util.content import ContentToolUse
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
@@ -276,21 +277,31 @@ class TestWebSearchFilteringGate:
         ]
 
     @pytest.mark.parametrize("model_name", ["claude-sonnet-4-6", "claude-opus-4-8"])
-    def test_no_native_web_search_on_bedrock(
+    def test_bedrock_uses_external_provider(
         self, model_name: str, monkeypatch: pytest.MonkeyPatch
     ):
         """Bedrock rejects the web search and web fetch tools, so neither is sent."""
-        from inspect_ai._util import logger as logger_mod
         from inspect_ai.model._providers import anthropic as anthropic_mod
 
         warnings: list[str] = []
-        logger_mod._warned.clear()
         monkeypatch.setattr(
-            anthropic_mod.logger, "warning", lambda msg: warnings.append(msg)
+            anthropic_mod, "warn_once", lambda _logger, msg: warnings.append(msg)
+        )
+        tool = ToolInfo(
+            name="web_search",
+            description="Search the web",
+            options={"anthropic": {}, "tavily": {}},
         )
 
-        assert self._tool_types(self._api(model_name, "bedrock")) is None
+        api = self._api(model_name, "bedrock")
+        assert api.web_search_tool_params(tool) is None
         assert any("web search" in w and "Bedrock" in w for w in warnings)
+
+    def test_bedrock_without_external_provider_raises(self):
+        """With no external provider, web_search has nothing to run on Bedrock."""
+        api = self._api("claude-opus-4-8", "bedrock")
+        with pytest.raises(PrerequisiteError, match="external provider"):
+            api.web_search_tool_params(self.WEB_SEARCH_TOOL)
 
     def test_no_params_without_anthropic_option(self):
         tool = ToolInfo(name="web_search", description="Search the web")
