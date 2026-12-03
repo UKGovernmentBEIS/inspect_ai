@@ -52,7 +52,7 @@ def acp_test_active_sample(transcript: Transcript) -> ActiveSample:
         sandboxes={},
         checkpointer=_NoopCheckpointer(),
         # Eval hooks see this id on model calls, so it points back to this fixture
-        eval_id="unit-test.tests.agent.test_acp._capture",
+        eval_id="inspect_ai.tests.agent.test_acp._capture",
         sample_uuid="sample-uuid-1",
     )
     # Wire a bare LiveAcpTransport onto the sample. We deliberately skip
