@@ -865,6 +865,76 @@ async def model_proxy_server(
         for i in range(0, len(text), max_len):
             yield text[i : i + max_len]
 
+    def _event_logprobs(raw_logprobs: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_logprobs, list) or not raw_logprobs:
+            return []
+        result: list[dict[str, Any]] = []
+        for entry in raw_logprobs:
+            if not isinstance(entry, dict):
+                return []
+            token = entry.get("token")
+            logprob = entry.get("logprob")
+            if (
+                not isinstance(token, str)
+                or not isinstance(logprob, (int, float))
+                or isinstance(logprob, bool)
+            ):
+                return []
+            top_entries = entry.get("top_logprobs")
+            top_logprobs: list[dict[str, Any]] = []
+            if isinstance(top_entries, list):
+                for top in top_entries:
+                    if not isinstance(top, dict):
+                        continue
+                    top_token = top.get("token")
+                    top_lp = top.get("logprob")
+                    if (
+                        isinstance(top_token, str)
+                        and isinstance(top_lp, (int, float))
+                        and not isinstance(top_lp, bool)
+                    ):
+                        top_logprobs.append({"token": top_token, "logprob": top_lp})
+            result.append(
+                {
+                    "token": token,
+                    "logprob": logprob,
+                    "top_logprobs": top_logprobs,
+                }
+            )
+        return result
+
+    def _iter_text_chunks_with_logprobs(
+        text: str, raw_logprobs: Any, max_len: int = 48
+    ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[dict[str, Any]]]:
+        event_lps = _event_logprobs(raw_logprobs)
+        joined = "".join(lp["token"] for lp in event_lps)
+        if not event_lps or not text.startswith(joined):
+            return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+
+        chunks: list[tuple[str, list[dict[str, Any]]]] = []
+        cur_tokens: list[str] = []
+        cur_lps: list[dict[str, Any]] = []
+        cur_len = 0
+        for lp in event_lps:
+            tok = lp["token"]
+            if cur_lps and cur_len + len(tok) > max_len:
+                chunks.append(("".join(cur_tokens), cur_lps))
+                cur_tokens = []
+                cur_lps = []
+                cur_len = 0
+            cur_tokens.append(tok)
+            cur_lps.append(lp)
+            cur_len += len(tok)
+        if cur_lps:
+            chunks.append(("".join(cur_tokens), cur_lps))
+
+        remainder = text[len(joined) :]
+        if remainder:
+            for chunk in _iter_chunks(remainder, max_len):
+                chunks.append((chunk, []))
+
+        return chunks, event_lps
+
     def _json_body(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("json")
         return body if isinstance(body, dict) else {}
@@ -1028,8 +1098,10 @@ async def model_proxy_server(
                                 seq_num += 1
                                 content_dict = dict(content)
                                 if content_type == "output_text":
-                                    # Clear text for streaming
+                                    # Clear text and logprobs for streaming
                                     content_dict["text"] = ""
+                                    if "logprobs" in content_dict:
+                                        content_dict["logprobs"] = []
                                 elif content_type == "refusal":
                                     content_dict["refusal"] = ""
 
@@ -1049,8 +1121,13 @@ async def model_proxy_server(
                                 # Stream content
                                 if content_type == "output_text":
                                     text = content.get("text", "")
-                                    # Stream text in chunks
-                                    for chunk in _iter_chunks(text):
+                                    text_chunks, done_logprobs = (
+                                        _iter_text_chunks_with_logprobs(
+                                            text, content.get("logprobs")
+                                        )
+                                    )
+                                    # Stream text in chunks aligned to token boundaries
+                                    for chunk, chunk_logprobs in text_chunks:
                                         seq_num += 1
                                         yield _sse_event(
                                             "response.output_text.delta",
@@ -1059,7 +1136,7 @@ async def model_proxy_server(
                                                 "output_index": output_index,
                                                 "content_index": content_index,
                                                 "delta": chunk,
-                                                "logprobs": [],  # Empty for simulated streaming
+                                                "logprobs": chunk_logprobs,
                                                 "sequence_number": seq_num,
                                                 "type": "response.output_text.delta",
                                             },
@@ -1075,7 +1152,7 @@ async def model_proxy_server(
                                             "output_index": output_index,
                                             "content_index": content_index,
                                             "text": text,
-                                            "logprobs": [],
+                                            "logprobs": done_logprobs,
                                             "sequence_number": seq_num,
                                             "type": "response.output_text.done",
                                         },

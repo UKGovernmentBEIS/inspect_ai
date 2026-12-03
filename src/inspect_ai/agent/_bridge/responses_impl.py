@@ -1567,21 +1567,52 @@ def _responses_logprobs(logprobs: Logprobs | None) -> list[ResponsesLogprob]:
     ]
 
 
+def _logprobs_candidate_texts(logprobs: Logprobs) -> set[str]:
+    candidates = {"".join(lp.token for lp in logprobs.content)}
+    if all(lp.bytes is not None for lp in logprobs.content):
+        raw = bytes(b for lp in logprobs.content for b in (lp.bytes or ()))
+        try:
+            candidates.add(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            pass
+    return candidates
+
+
+def _logprobs_target_index(
+    message_content: Sequence[Content],
+    logprobs: Logprobs | None,
+) -> int | None:
+    if logprobs is None or not logprobs.content:
+        return None
+    candidates = _logprobs_candidate_texts(logprobs)
+    matches = [
+        idx
+        for idx, content in enumerate(message_content)
+        if isinstance(content, ContentText)
+        and not content.refusal
+        and content.text in candidates
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def responses_output_items_from_assistant_message(
     message: ChatMessageAssistant,
     tool_namespaces: dict[str, str] | None = None,
     logprobs: Logprobs | None = None,
 ) -> list[ResponseOutputItem]:
     output: list[ResponseOutputItem] = []
-    remaining_logprobs = _responses_logprobs(logprobs)
     # normalize message content to list
     message_content = (
         [ContentText(text=message.content)]
         if isinstance(message.content, str)
         else message.content
     )
+    logprobs_target = _logprobs_target_index(message_content, logprobs)
+    serialized_logprobs = (
+        _responses_logprobs(logprobs) if logprobs_target is not None else []
+    )
     pending_text_message: ResponseOutputMessage | None = None
-    for content in message_content:
+    for idx, content in enumerate(message_content):
         if not isinstance(content, ContentText):
             pending_text_message = None
         if isinstance(content, ContentText):
@@ -1604,9 +1635,8 @@ def responses_output_items_from_assistant_message(
                     type="output_text",
                     text=content_text,
                     annotations=[],
-                    logprobs=remaining_logprobs,
+                    logprobs=serialized_logprobs if idx == logprobs_target else [],
                 )
-                remaining_logprobs = []
             if pending_text_message is None:
                 pending_text_message = ResponseOutputMessage(
                     type="message",
