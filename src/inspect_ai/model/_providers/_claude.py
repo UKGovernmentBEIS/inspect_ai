@@ -60,11 +60,19 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     4 minor is one digit matched as a prefix, so `4-10` reads as 4.1. A Claude
     4 version followed by anything but a dash or a date, such as the dotted
     `claude-sonnet-4.5`, is not placed.
+
+    Those predicates match substrings anywhere in a name. This reads one
+    token, the last, and takes the line from it. An alias with a tier word
+    elsewhere (`opus-pool/claude-sonnet-4`) or a Claude 3 token beside a later
+    one can therefore be read differently.
     """
     if match := _CLAUDE_3.search(name):
         return ClaudeModel(line=None, major=3, minor=int(match.group(1) or 0))
-    if not (match := _CLAUDE_LINE.search(name)):
+    # the last token: a hosting prefix can hold a Claude-like token of its own
+    matches = list(_CLAUDE_LINE.finditer(name))
+    if not matches:
         return None
+    match = matches[-1]
     line, major, rest = match.group(1), int(match.group(2)), name[match.end() :]
     if major == 4:
         if _CLAUDE_4_BASE.match(rest):

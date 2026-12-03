@@ -56,6 +56,8 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # read as the is_claude_* predicates read it: a 4.x minor is a
         # one-digit prefix, and a dotted 4.x version is not placed
         ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
+        # the last Claude token is the model
+        ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
         ("claude-sonnet-4.5", None),
         # not a release name
         ("claude-mythos-preview", None),
