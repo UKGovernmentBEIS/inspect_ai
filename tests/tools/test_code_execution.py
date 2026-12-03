@@ -1,10 +1,12 @@
 import pytest
 from test_helpers.utils import (
     flaky_retry,
+    live_sandbox,
     skip_if_no_anthropic,
     skip_if_no_docker,
     skip_if_no_google,
     skip_if_no_grok,
+    skip_if_no_live_sandbox,
     skip_if_no_mistral,
     skip_if_no_openai,
 )
@@ -59,7 +61,7 @@ def check_python_code_execution(provider: str, model: str) -> None:
     log = eval(
         code_execution_task(providers=CodeExecutionProviders({provider: False})),  # type: ignore[misc]
         model=f"{provider}/{model}",
-        sandbox="docker",
+        sandbox=live_sandbox() or "docker",
     )[0]
     assert log.status == "success"
     assert log.samples
@@ -102,7 +104,7 @@ def test_grok_code_execution() -> None:
 
 @pytest.mark.slow
 @skip_if_no_grok
-@skip_if_no_docker
+@skip_if_no_live_sandbox
 @flaky_retry(max_retries=3)
 def test_grok_code_execution_python() -> None:
     check_python_code_execution("grok", "grok-4-fast")
@@ -115,7 +117,7 @@ def test_mistral_code_execution() -> None:
 
 @pytest.mark.slow
 @skip_if_no_mistral
-@skip_if_no_docker
+@skip_if_no_live_sandbox
 def test_mistral_code_execution_python() -> None:
     check_python_code_execution("mistral", "mistral-large-latest")
 
@@ -128,7 +130,7 @@ def test_google_code_execution() -> None:
 
 @pytest.mark.slow
 @skip_if_no_google
-@skip_if_no_docker
+@skip_if_no_live_sandbox
 @flaky_retry(max_retries=3)
 def test_google_code_execution_python() -> None:
     check_python_code_execution("google", "gemini-3.5-flash-lite")
@@ -142,7 +144,7 @@ def test_openai_code_execution() -> None:
 
 @pytest.mark.slow
 @skip_if_no_openai
-@skip_if_no_docker
+@skip_if_no_live_sandbox
 @flaky_retry(max_retries=3)
 def test_openai_code_execution_python() -> None:
     check_python_code_execution("openai", "gpt-6-luna")
@@ -155,7 +157,7 @@ def test_anthropic_code_execution() -> None:
 
 @pytest.mark.slow
 @skip_if_no_anthropic
-@skip_if_no_docker
+@skip_if_no_live_sandbox
 def test_anthropic_code_execution_python() -> None:
     check_python_code_execution("anthropic", "claude-sonnet-5-5")
 

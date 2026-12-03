@@ -8,7 +8,13 @@ from pathlib import Path
 import anyio
 import pytest
 from test_helpers.sandbox import CannedSandbox
-from test_helpers.utils import flaky_retry, skip_if_no_docker, skip_if_no_openai
+from test_helpers.utils import (
+    flaky_retry,
+    live_sandbox,
+    skip_if_no_docker,
+    skip_if_no_live_sandbox,
+    skip_if_no_openai,
+)
 
 from inspect_ai import Task, eval
 from inspect_ai.agent import react
@@ -883,7 +889,7 @@ def test_skill_files_are_usable_from_the_sandbox() -> None:
 
 
 @skip_if_no_openai
-@skip_if_no_docker
+@skip_if_no_live_sandbox
 @pytest.mark.slow
 @flaky_retry(max_retries=3)
 def test_skill_end_to_end() -> None:
@@ -923,6 +929,7 @@ def test_skill_end_to_end() -> None:
     result = eval(
         task,
         model="openai/gpt-5.3-codex",
+        sandbox=live_sandbox(),
     )[0]
 
     assert result.status == "success", f"Eval failed with status: {result.status}"

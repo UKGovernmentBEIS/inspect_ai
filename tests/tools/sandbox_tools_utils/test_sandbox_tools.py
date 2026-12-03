@@ -11,7 +11,12 @@ from test_helpers.tool_call_utils import (
     get_tool_calls,
     get_tool_response,
 )
-from test_helpers.utils import flaky_retry, skip_if_no_openai
+from test_helpers.utils import (
+    flaky_retry,
+    live_sandbox,
+    skip_if_no_live_sandbox,
+    skip_if_no_openai,
+)
 
 from inspect_ai import Task, eval, eval_async
 from inspect_ai._util import logger as inspect_logger
@@ -388,6 +393,7 @@ def test_bash_session_root():
 
 @pytest.mark.slow
 @skip_if_no_openai
+@skip_if_no_live_sandbox
 def test_live_model_uses_bash_session_and_text_editor() -> None:
     task = Task(
         dataset=[
@@ -401,7 +407,7 @@ def test_live_model_uses_bash_session_and_text_editor() -> None:
         sandbox="docker",
         message_limit=20,
     )
-    log = eval(task, model="openai/gpt-4o")[0]
+    log = eval(task, model="openai/gpt-4o", sandbox=live_sandbox())[0]
 
     assert log.status == "success", log.error
     assert log.samples
