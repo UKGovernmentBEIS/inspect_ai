@@ -239,6 +239,170 @@ async def test_openai_compact_unavailable_endpoint_records_failed_call() -> None
     assert event.call is not None and event.call.error
 
 
+async def test_openai_native_compaction_is_not_a_conversation_turn() -> None:
+    """A compact response that keeps a user message adds no assistant turn.
+
+    Covers log recovery (stopping right after compaction and after the next
+    turn), the analysis messages and ACP replay.
+    """
+    from inspect_ai.agent._acp.event_mapping import replay_transcript
+    from inspect_ai.analysis._dataframe.samples.table import (
+        sample_messages_from_events,
+    )
+    from inspect_ai.log._recover._reconstruct import MessageAccumulator
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+
+    turns = 0
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal turns
+        body: dict[str, Any]
+        if request.url.path.endswith("/input_tokens"):
+            body = {"object": "response.input_tokens", "input_tokens": 100}
+        elif request.url.path.endswith("/compact"):
+            body = {
+                "id": "resp_compact",
+                "object": "response.compaction",
+                "created_at": 0,
+                "output": [
+                    {
+                        "id": "kept_user",
+                        "type": "message",
+                        "role": "user",
+                        "status": "completed",
+                        "content": [
+                            {"type": "input_text", "text": "Original question"}
+                        ],
+                    },
+                    {"id": "cmp_1", "type": "compaction", "encrypted_content": "enc"},
+                ],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "total_tokens": 110,
+                },
+            }
+        else:
+            turns += 1
+            body = {
+                "id": f"resp_{turns}",
+                "object": "response",
+                "created_at": 0,
+                "model": "test",
+                "status": "completed",
+                "output": [
+                    {
+                        "id": f"msg_{turns}",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": f"Real answer {turns}",
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            }
+        return httpx2.Response(200, json=body, request=request)
+
+    def assistant_texts(messages: list[ChatMessage]) -> list[str]:
+        return [m.text for m in messages if m.role == "assistant"]
+
+    init_transcript(Transcript())
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        messages: list[ChatMessage] = [ChatMessageUser(content="Original question")]
+        first = await model.generate(messages)
+        messages.append(first.message)
+        handler_ = compaction(CompactionNative(threshold=1000), [], model=model)
+        compacted, _ = await handler_.compact_input(messages, force=True)
+
+        events = list(transcript().events)
+        (native,) = [
+            e for e in events if isinstance(e, ModelEvent) and e.origin == "compaction"
+        ]
+        assert native.output.empty
+        assert native.output.usage is not None
+        assert native.output.usage.total_tokens == 110
+
+        # recovery stopped right after the compaction
+        acc = MessageAccumulator()
+        acc.process_events(events)
+        recovered, recovered_output = acc.result()
+        assert assistant_texts(recovered) == [first.completion]
+        assert recovered_output.completion == first.completion
+
+        # analysis messages
+        analysis = sample_messages_from_events(events, None)
+        assert assistant_texts(analysis) == [first.completion]
+
+        # ACP replay sends no text for the compaction
+        chunks = [
+            n.update.content.text
+            for n in replay_transcript(events, "session")
+            if n.update.session_update == "agent_message_chunk"
+            and n.update.content.text
+        ]
+        assert chunks == [first.completion]
+
+        # recovery after the next turn
+        second = await model.generate(compacted)
+        acc = MessageAccumulator()
+        acc.process_events(list(transcript().events))
+        recovered, recovered_output = acc.result()
+        assert "Original question" not in assistant_texts(recovered)
+        assert recovered_output.completion == second.completion
+
+
+async def test_openai_failed_compaction_links_the_error_response() -> None:
+    """The failed compaction's event links the ModelEvent holding the error body."""
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/input_tokens"):
+            body = {"object": "response.input_tokens", "input_tokens": 100}
+            return httpx2.Response(200, json=body, request=request)
+        assert request.url.path == "/v1/responses/compact"
+        return httpx2.Response(404, json={"detail": "HTTP 404"}, request=request)
+
+    init_transcript(Transcript())
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        handler = compaction(CompactionNative(threshold=1000), [], model=model)
+        with pytest.raises(NotImplementedError):
+            await handler.compact_input([ChatMessageUser(content="hello")], force=True)
+
+    events = transcript().events
+    (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert failed.metadata is not None
+    assert "endpoint not available" in failed.metadata["error"]
+    (event_id,) = failed.metadata["model_events"]
+    (event,) = [e for e in events if isinstance(e, ModelEvent) and e.uuid == event_id]
+    assert event.call is not None and event.call.error
+    assert "HTTP 404" in json.dumps(event.call.response)
+
+
 @pytest.mark.anyio
 @skip_if_no_openai
 async def test_openai_api() -> None:

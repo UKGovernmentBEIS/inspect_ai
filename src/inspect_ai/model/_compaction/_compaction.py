@@ -6,6 +6,7 @@ from typing import Any, NamedTuple, Sequence
 import anyio
 from pydantic import BaseModel, Field
 
+from inspect_ai._util.error import exception_message
 from inspect_ai.tool import Tool, ToolDef, ToolInfo, ToolSource
 from inspect_ai.util._checkpoint import Checkpointer
 from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
@@ -13,8 +14,10 @@ from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
 from .._call_tools import get_tools_info, resolve_tools
 from .._chat_message import ChatMessage, ChatMessageUser
 from .._model import (
+    CollectedGeneration,
     Model,
     collapse_consecutive_messages_for_api,
+    collect_model_events,
     get_model,
 )
 from .._model_info import get_model_input_tokens
@@ -217,16 +220,37 @@ def compaction(
                 total_tokens = tool_tokens + message_tokens
 
             if force or total_tokens > threshold:
+                metadata: dict[str, Any] = {
+                    "strategy": strategy.__class__.__name__,
+                    "messages_before": len(target_messages),
+                }
                 # perform compaction (with iteration if needed)
-                compaction_result = await _perform_compaction(
-                    strategy=strategy,
-                    messages=target_messages,
-                    tools=tools_info,
-                    model=target_model,
-                    threshold=threshold,
-                    tool_tokens=tool_tokens,
-                    prefix_tokens=prefix_tokens,
-                )
+                with collect_model_events() as model_calls:
+                    try:
+                        compaction_result = await _perform_compaction(
+                            strategy=strategy,
+                            messages=target_messages,
+                            tools=tools_info,
+                            model=target_model,
+                            threshold=threshold,
+                            tool_tokens=tool_tokens,
+                            prefix_tokens=prefix_tokens,
+                        )
+                    except Exception as ex:
+                        metadata["trigger"] = "forced" if force else "threshold"
+                        metadata["error"] = exception_message(ex)
+                        if model_calls:
+                            metadata["model_events"] = _event_ids(model_calls)
+                        transcript()._event(
+                            CompactionEvent(
+                                type=strategy.type,
+                                role=target_model.role,
+                                source="inspect",
+                                tokens_before=total_tokens,
+                                metadata=metadata,
+                            )
+                        )
+                        raise
                 c_input = compaction_result.outcome.input
                 c_message = compaction_result.outcome.message
 
@@ -290,12 +314,8 @@ def compaction(
                 compacted_tokens = await target_model.count_tokens(
                     state.compacted_input
                 )
-                metadata: dict[str, Any] = {
-                    "strategy": strategy.__class__.__name__,
-                    "messages_before": len(target_messages),
-                    "messages_after": len(state.compacted_input),
-                    "trigger": "forced" if force else "threshold",
-                }
+                metadata["messages_after"] = len(state.compacted_input)
+                metadata["trigger"] = "forced" if force else "threshold"
                 outcome = compaction_result.outcome
                 if outcome.applied != strategy.__class__.__name__:
                     metadata["strategy_applied"] = outcome.applied
@@ -306,6 +326,8 @@ def compaction(
                     metadata["fallback_reason"] = compaction_result.fallback_reason
                 if len(set(compaction_result.passes)) > 1:
                     metadata["passes"] = list(compaction_result.passes)
+                if model_calls:
+                    metadata["model_events"] = _event_ids(model_calls)
 
                 transcript()._event(
                     CompactionEvent(
@@ -384,6 +406,11 @@ def compaction(
 
 
 DEFAULT_CONTEXT_WINDOW = 128_000
+
+
+def _event_ids(calls: list[CollectedGeneration]) -> list[str]:
+    """The ids of a compaction's `ModelEvent`s, for `CompactionEvent.metadata`."""
+    return [call.event.uuid for call in calls if call.event.uuid is not None]
 
 
 async def _perform_compaction(

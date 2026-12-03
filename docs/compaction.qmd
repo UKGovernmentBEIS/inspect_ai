@@ -103,7 +103,7 @@ react(
 
 Note that `CompactionNative` will raise `NotImplementedError` if the model provider doesn't support native compaction. Use `CompactionAuto` for automatic fallback to summary-based compaction.
 
-Each native compaction request is logged as a `ModelEvent` with `origin="compaction"`, as the summary request of summary compaction is. The event records the request's token usage, so the sample's model events account for all of its model usage. Its output holds the compacted content the provider returned.
+Each native compaction request is logged as a `ModelEvent` with `origin="compaction"`, as the summary request of summary compaction is. The event records the request's token usage, so the sample's model events account for all of its model usage, and its `call` holds the raw request and the provider's response or error. The event's output has usage but no message, since what the provider returns is not an assistant turn. A response that compacted nothing, such as an Anthropic compaction that did not trigger, is logged as a failed attempt and its usage still counts. See [Compaction Events](#compaction-events) for finding a compaction's model events.
 
 Here are all options available for `CompactionNative`:
 
@@ -222,6 +222,23 @@ Here are all options available for `CompactionTrim`:
 
 : {tbl-colwidths=\[15,12,73\]}
 
+
+## Compaction Events
+
+Each compaction is logged as a `CompactionEvent` with the token counts before and after it. When the compaction made model calls, `metadata["model_events"]` lists the `uuid` of each call's `ModelEvent`: every native compaction attempt, including failed ones, and the summary generation (for example, both when `CompactionAuto` falls back to summary). Edit and trim compaction make no model calls, so their events have no `model_events`. This finds the request, response and usage of each call, for example to see why native compaction failed:
+
+``` python
+from inspect_ai.event import CompactionEvent, ModelEvent
+
+model_events = {e.uuid: e for e in sample.events if isinstance(e, ModelEvent)}
+for event in sample.events:
+    if isinstance(event, CompactionEvent) and event.metadata:
+        for uuid in event.metadata.get("model_events", []):
+            model_event = model_events[uuid]
+            print(model_event.error, model_event.call)
+```
+
+A compaction that fails, with no fallback that succeeds, is also logged as a `CompactionEvent`. Its `metadata["error"]` holds the error message and it has no `tokens_after`. The conversation is left as it was and the error propagates as before. Code that treats each `CompactionEvent` as a boundary in the conversation should skip events whose metadata has an `error`.
 
 ## Memory Tool {#memory-tool}
 

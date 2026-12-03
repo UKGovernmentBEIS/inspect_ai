@@ -13,7 +13,7 @@ from shortuuid import uuid as _shortuuid
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
 from inspect_ai.dataset._dataset import Sample
-from inspect_ai.event._compaction import CompactionEvent
+from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import (
@@ -487,6 +487,10 @@ class MessageAccumulator:
     CompactionEvent carries its own role since it was added; a compaction
     from an older log without the field falls back to the most recent
     ModelEvent's role.
+
+    A native compaction request's ModelEvent (`origin="compaction"`, no
+    output message) is not a turn, so the last turn before it stays the
+    conversation and the output; a failed compaction is no boundary.
     """
 
     def __init__(self) -> None:
@@ -502,6 +506,8 @@ class MessageAccumulator:
         """Feed a batch of deserialized events (typically one segment)."""
         for event in events:
             if isinstance(event, ModelEvent):
+                if event.origin == "compaction" and event.output.empty:
+                    continue
                 if not self._primary_role_set:
                     self._primary_role = event.role
                     self._primary_role_set = True
@@ -520,6 +526,8 @@ class MessageAccumulator:
                 self._output = event.output
 
             elif isinstance(event, CompactionEvent):
+                if compaction_failed(event):
+                    continue
                 # older logs predate CompactionEvent.role; fall back to the
                 # most recent ModelEvent's role for those.
                 event_role = (

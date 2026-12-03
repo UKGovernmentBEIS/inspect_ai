@@ -635,6 +635,48 @@ def test_message_accumulator_compaction_across_chunks() -> None:
     assert output.choices[0].message.content == "6"
 
 
+def test_message_accumulator_skips_native_compaction_request() -> None:
+    """A native compaction's ModelEvent (no output message) is not a turn."""
+    user1 = ChatMessageUser(content="Hello")
+    event1 = _make_model_event([user1], "Hi there!")
+    assistant1 = ChatMessageAssistant(content="Hi there!")
+    native = ModelEvent(
+        model="mockllm/model",
+        origin="compaction",
+        input=[user1, assistant1],
+        tools=[],
+        tool_choice="none",
+        config=GenerateConfig(),
+        output=ModelOutput(model="mockllm/model"),
+    )
+    compaction = CompactionEvent(type="summary")
+
+    acc = MessageAccumulator()
+    acc.process_events([event1, native, compaction])
+    messages, output = acc.result()
+
+    # recovery stopped right after the compaction keeps the last turn
+    assert [m.text for m in messages] == ["Hello", "Hi there!"]
+    assert output.completion == "Hi there!"
+
+
+def test_message_accumulator_ignores_failed_compaction() -> None:
+    """A failed compaction left the conversation as it was: no boundary."""
+    user1 = ChatMessageUser(content="Hello")
+    event1 = _make_model_event([user1], "Hi there!")
+    assistant1 = ChatMessageAssistant(content="Hi there!")
+    failed = CompactionEvent(type="summary", metadata={"error": "provider failed"})
+    user2 = ChatMessageUser(content="What is 2+2?")
+    event2 = _make_model_event([user1, assistant1, user2], "4")
+
+    acc = MessageAccumulator()
+    acc.process_events([event1, failed, event2])
+    messages, output = acc.result()
+
+    assert [m.text for m in messages] == ["Hello", "Hi there!", "What is 2+2?", "4"]
+    assert output.completion == "4"
+
+
 def test_message_accumulator_multi_role_chunked() -> None:
     """The primary role persists across chunked segment batches."""
     auditor_user = ChatMessageUser(content="Probe the target.")

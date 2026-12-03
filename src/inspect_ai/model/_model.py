@@ -172,7 +172,6 @@ from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
 from ._model_output import (
-    ChatCompletionChoice,
     ModelFallback,
     ModelOutput,
     ModelUsage,
@@ -843,36 +842,17 @@ def _implements_compact(api: ModelAPI) -> bool:
     return getattr(api.compact, "__func__", None) is not ModelAPI.compact
 
 
-def _compaction_output(
-    model: str, compacted: list[ChatMessage], usage: ModelUsage | None
-) -> ModelOutput:
-    """The output a native compaction's `ModelEvent` records.
+class CompactionNotApplied(NotImplementedError):
+    """A provider's compaction request succeeded but compacted nothing.
 
-    `ModelOutput` holds one assistant message, so the content of the compacted
-    messages the provider returned (`source="generate"`) is gathered into one.
-    Messages a provider adds itself (e.g. Anthropic's continuation prompt) are
-    left out, unless no message is marked as returned by the provider.
+    Raised by `ModelAPI.compact()` when the provider answered (and billed) the
+    request but its response holds no usable compaction, so `Model.compact()`
+    can record the response's usage before the error propagates.
     """
-    returned = [m for m in compacted if m.source == "generate"] or compacted
-    content: list[Content] = []
-    for message in returned:
-        if isinstance(message.content, str):
-            if message.content:
-                content.append(ContentText(text=message.content))
-        else:
-            content.extend(message.content)
-    return ModelOutput(
-        model=model,
-        choices=[
-            ChatCompletionChoice(
-                message=ChatMessageAssistant(
-                    content=content, model=model, source="generate"
-                ),
-                stop_reason="stop",
-            )
-        ],
-        usage=usage,
-    )
+
+    def __init__(self, message: str, usage: ModelUsage | None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 def _check_remote_mcp_approval(tools: Sequence[ToolInfo]) -> None:
@@ -1732,10 +1712,13 @@ class Model:
 
         Each attempt is recorded as a `ModelEvent` with `origin="compaction"`,
         as a summary compaction's generate is, so the transcript's model events
-        account for the call's usage. Its output holds the content of the
-        compacted messages the provider returned (see `_compaction_output()`).
-        A provider that does not implement `ModelAPI.compact()` makes no
-        request and records no event.
+        account for the call's usage. The event's output holds only usage and
+        time: what the provider returned is not an assistant turn, so it is
+        left to the event's `call`, and readers that rebuild the conversation
+        from model events do not take it for one. A response that compacted
+        nothing (`CompactionNotApplied`) has its usage recorded before the
+        error propagates. A provider that does not implement
+        `ModelAPI.compact()` makes no request and records no event.
 
         Args:
           input: Chat message input (if a `str` is passed it is converted to a `ChatUserMessage`).
@@ -1780,6 +1763,17 @@ class Model:
         )
         from inspect_ai.util._concurrency import get_or_create_semaphore
 
+        async def record_usage(usage: ModelUsage | None, elapsed: float) -> None:
+            record_and_check_model_usage(self, usage, role=self.role)
+            if usage is not None:
+                await emit_model_usage(
+                    model_name=str(self), usage=usage, call_duration=elapsed
+                )
+                await send_telemetry_legacy(
+                    "model_usage",
+                    json.dumps(dict(model=str(self), usage=usage.model_dump())),
+                )
+
         compact_sem = await get_or_create_semaphore(
             f"{model_name}_compact", 10, key, False
         )
@@ -1822,6 +1816,8 @@ class Model:
                     cache=None,
                 )
                 assert isinstance(event, ModelEvent)
+                # no placeholder assistant message, so a failed attempt has none
+                event.output = ModelOutput(model=str(self))
                 time_start = sample_clock()
                 calls: list[ModelCall] = []
                 try:
@@ -1835,7 +1831,15 @@ class Model:
                             messages, tools, config, instructions
                         )
                 except Exception as ex:
+                    elapsed = sample_clock() - time_start
+                    billed = ex.usage if isinstance(ex, CompactionNotApplied) else None
+                    if billed is not None:
+                        event.output = ModelOutput(
+                            model=str(self), usage=billed, time=elapsed
+                        )
                     complete(ex, calls[-1] if calls else None)
+                    if billed is not None:
+                        await record_usage(billed, elapsed)
                     raise
                 except anyio.get_cancelled_exc_class():
                     if event.pending:
@@ -1843,8 +1847,7 @@ class Model:
                     raise
 
                 elapsed = sample_clock() - time_start
-                output = _compaction_output(str(self), compacted, usage)
-                output.time = elapsed
+                output = ModelOutput(model=str(self), usage=usage, time=elapsed)
                 event.completed = datetime.now(timezone.utc)
                 event.working_time = elapsed
                 complete(output, calls[-1] if calls else None)
@@ -1859,18 +1862,8 @@ class Model:
 
             # checked also without usage: a concurrent call may have taken a
             # limit past its budget
-            usage = output.usage
-            record_and_check_model_usage(self, usage, role=self.role)
-            if usage is not None:
-                await emit_model_usage(
-                    model_name=str(self), usage=usage, call_duration=elapsed
-                )
-                await send_telemetry_legacy(
-                    "model_usage",
-                    json.dumps(dict(model=str(self), usage=usage.model_dump())),
-                )
-
-            return compacted_messages, usage
+            await record_usage(output.usage, elapsed)
+            return compacted_messages, output.usage
 
     async def _prepare_input(
         self,
