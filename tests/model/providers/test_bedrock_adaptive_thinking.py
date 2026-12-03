@@ -80,6 +80,16 @@ def test_claude_45_reasoning_tokens_emits_budget_tokens():
     }
 
 
+def test_claude_46_reasoning_tokens_emits_budget_tokens():
+    """Pins the request test_bedrock_budget_thinking_tool_round_trip makes live."""
+    api = _make_api(CLAUDE_46)
+    config = GenerateConfig(reasoning_tokens=1024)
+    fields = api.reasoning_config(config)
+    assert fields == {
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+    }
+
+
 def test_claude_37_reasoning_tokens_emits_budget_tokens():
     api = _make_api(CLAUDE_37)
     config = GenerateConfig(reasoning_tokens=2048)
