@@ -35,6 +35,7 @@ from inspect_ai.util._json import (
     JSONSchema,
     json_schema_dump,
 )
+from inspect_ai.util._limit import usage_reported
 
 from .._chat_message import (
     ChatMessage,
@@ -854,6 +855,7 @@ class BedrockAPI(ModelAPI):
                     ),
                 )
 
+                progress = _StreamProgress()
                 try:
                     # Process the response
                     response: dict[str, Any] | None = None
@@ -864,7 +866,7 @@ class BedrockAPI(ModelAPI):
                                 **request.model_dump(exclude_none=True)
                             )
                             converse_response = await converse_response_from_stream(
-                                stream_response["stream"]
+                                stream_response["stream"], progress
                             )
                             # exclude_none keeps the logged shape consistent
                             # with the raw boto response of a non-streamed call
@@ -927,10 +929,12 @@ class BedrockAPI(ModelAPI):
                             or "is too long" in error_message
                         ):
                             return (
-                                ModelOutput.from_content(
-                                    model=self.model_name,
-                                    content=error_message,
-                                    stop_reason="model_length",
+                                progress.settle(
+                                    ModelOutput.from_content(
+                                        model=self.model_name,
+                                        content=error_message,
+                                        stop_reason="model_length",
+                                    )
                                 ),
                                 model_call,
                             )
@@ -1105,6 +1109,30 @@ class BedrockAPI(ModelAPI):
         return fields
 
 
+class _StreamProgress:
+    """What a stream delivered before it ended or failed.
+
+    `converse_response_from_stream` records whether any output arrived and
+    the usage reported, so that `generate()` can settle an error it converts
+    from a failed stream.
+    """
+
+    def __init__(self) -> None:
+        self.output = False
+        self.usage: ConverseUsage | None = None
+
+    def settle(self, converted: ModelOutput) -> ModelOutput:
+        """Give an output converted from an error the stream's usage and label.
+
+        The output carries the usage the stream reported before the error. It
+        is a rejection when nothing (no output, no reported usage) came first.
+        """
+        usage = _converse_model_usage(self.usage) if self.usage is not None else None
+        converted.usage = usage
+        converted._rejection = not self.output and not usage_reported(usage)
+        return converted
+
+
 class _StreamContentBlock:
     """Accumulated state for one streamed content block."""
 
@@ -1119,6 +1147,7 @@ class _StreamContentBlock:
 
 async def converse_response_from_stream(
     stream: AsyncIterator[dict[str, Any]],
+    progress: _StreamProgress | None = None,
 ) -> ConverseResponse:
     """Consume a ConverseStream event stream into a Converse response.
 
@@ -1137,14 +1166,15 @@ async def converse_response_from_stream(
     `bedrock_error_code` for how retry classification reconciles that with
     the non-streaming codes. Content deltas are gated on
     `model_stream_requested()` (see `report_model_stream_delta`); the
-    usage/heartbeat progress channel runs regardless.
+    usage/heartbeat progress channel runs regardless. `progress`, when given,
+    records what arrived, for an error that ends the stream.
     """
     report_model_stream_start()
+    progress = progress if progress is not None else _StreamProgress()
     blocks: dict[int, _StreamContentBlock] = {}
     role: ConverseRole = "assistant"
     stop_reason: ConverseStopReason | None = None
     additional_fields: Any | None = None
-    usage: ConverseUsage | None = None
     latency_ms: int | None = None
     trace: dict[str, Any] | None = None
 
@@ -1153,6 +1183,7 @@ async def converse_response_from_stream(
             role = event["messageStart"].get("role", "assistant")
             report_model_stream_progress()
         elif "contentBlockStart" in event:
+            progress.output = True
             index = event["contentBlockStart"].get("contentBlockIndex", 0)
             block = blocks.setdefault(index, _StreamContentBlock())
             tool_use = (event["contentBlockStart"].get("start") or {}).get("toolUse")
@@ -1161,6 +1192,7 @@ async def converse_response_from_stream(
                 block.tool_name = tool_use.get("name")
             report_model_stream_progress()
         elif "contentBlockDelta" in event:
+            progress.output = True
             index = event["contentBlockDelta"].get("contentBlockIndex", 0)
             block = blocks.setdefault(index, _StreamContentBlock())
             delta = event["contentBlockDelta"].get("delta") or {}
@@ -1209,7 +1241,7 @@ async def converse_response_from_stream(
             if event_usage is not None:
                 input_tokens = event_usage.get("inputTokens", 0)
                 output_tokens = event_usage.get("outputTokens", 0)
-                usage = ConverseUsage(
+                progress.usage = ConverseUsage(
                     inputTokens=input_tokens,
                     outputTokens=output_tokens,
                     totalTokens=event_usage.get(
@@ -1224,11 +1256,12 @@ async def converse_response_from_stream(
             if metadata.get("trace") is not None:
                 trace = metadata["trace"]
             report_model_stream_progress(
-                usage.outputTokens if usage is not None else None
+                progress.usage.outputTokens if progress.usage is not None else None
             )
 
     if stop_reason is None:
         raise RuntimeError("Streaming response ended without delivering a stop reason.")
+    usage = progress.usage
     if usage is None:
         # the metadata event trails messageStop on every well-formed stream;
         # fabricating zero usage here would silently under-count tokens
@@ -1455,31 +1488,28 @@ def model_output_from_response(
         ),
     )
 
-    # Compute usage. Converse reports cache reads/writes separately from
-    # inputTokens, matching ModelUsage's convention that input_tokens excludes
-    # both and total_tokens sums all four.
-    input_tokens = response.usage.inputTokens
-    cache_read_tokens = response.usage.cacheReadInputTokens
-    cache_write_tokens = response.usage.cacheWriteInputTokens
-    output_tokens = response.usage.outputTokens
-    total_tokens = (
-        input_tokens
-        + (cache_read_tokens or 0)
-        + (cache_write_tokens or 0)
-        + output_tokens
-    )
-
     # return ModelOutput
     return ModelOutput(
-        model=model,
-        choices=[choice],
-        usage=ModelUsage(
-            input_tokens=input_tokens,
-            input_tokens_cache_read=cache_read_tokens,
-            input_tokens_cache_write=cache_write_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-        ),
+        model=model, choices=[choice], usage=_converse_model_usage(response.usage)
+    )
+
+
+def _converse_model_usage(usage: ConverseUsage) -> ModelUsage:
+    """Convert Converse usage to `ModelUsage`.
+
+    Converse reports cache reads/writes separately from inputTokens, matching
+    ModelUsage's convention that input_tokens excludes both and total_tokens
+    sums all four.
+    """
+    return ModelUsage(
+        input_tokens=usage.inputTokens,
+        input_tokens_cache_read=usage.cacheReadInputTokens,
+        input_tokens_cache_write=usage.cacheWriteInputTokens,
+        output_tokens=usage.outputTokens,
+        total_tokens=usage.inputTokens
+        + (usage.cacheReadInputTokens or 0)
+        + (usage.cacheWriteInputTokens or 0)
+        + usage.outputTokens,
     )
 
 

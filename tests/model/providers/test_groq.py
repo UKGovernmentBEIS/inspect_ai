@@ -522,6 +522,93 @@ async def test_groq_mid_stream_context_length_error_converts(
         await api.aclose()
 
 
+_CONTEXT_LENGTH_ERROR = dict(
+    message="Please reduce the length of the messages or completion.",
+    type="invalid_request_error",
+    code="context_length_exceeded",
+)
+
+_USAGE_CHUNK = _groq_chunk(
+    dict(
+        choices=[],
+        usage=dict(prompt_tokens=10, completion_tokens=3, total_tokens=13),
+    )
+)
+
+_ROLE_CHUNK = _groq_chunk(
+    dict(choices=[dict(index=0, delta=dict(role="assistant"), finish_reason=None)])
+)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "rejection", "total_tokens"),
+    [
+        # the error comes first: a rejection
+        ([], True, None),
+        # a chunk with only the role announces the message, which is not output
+        ([_ROLE_CHUNK], True, None),
+        # output without usage came first
+        ([_PARTIAL_CHUNK], False, None),
+        # usage came first: it is carried, and the output is metered by it
+        ([_USAGE_CHUNK], False, 13),
+        # output, then usage, then a chunk without usage: the usage is kept
+        ([_PARTIAL_CHUNK, _USAGE_CHUNK, _ROLE_CHUNK], False, 13),
+    ],
+)
+async def test_groq_mid_stream_converted_error_settles_output(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[ChatCompletionChunk],
+    rejection: bool,
+    total_tokens: int | None,
+) -> None:
+    """A converted stream error is a rejection only when nothing came before it."""
+    api = _groq_api(streaming=True)
+    error = _mid_stream_error(_CONTEXT_LENGTH_ERROR)
+    try:
+        output, _ = await _generate_streamed(
+            api, _ErroringChunkStream(chunks, error), monkeypatch
+        )
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "model_length"
+        assert output._rejection is rejection
+        if total_tokens is None:
+            assert output.usage is None
+        else:
+            assert output.usage is not None
+            assert output.usage.total_tokens == total_tokens
+    finally:
+        await api.aclose()
+
+
+async def test_groq_status_error_converted_is_a_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _groq_api(streaming=False)
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+
+    async def fake_create(**kwargs: Any) -> Any:
+        raise APIStatusError(
+            message="Error code: 400",
+            response=httpx.Response(status_code=400, request=request),
+            body=dict(error=_CONTEXT_LENGTH_ERROR),
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+    try:
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "model_length"
+        assert output._rejection is True
+        assert output.usage is None
+    finally:
+        await api.aclose()
+
+
 async def test_groq_mid_stream_unrecognized_error_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

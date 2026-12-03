@@ -1101,3 +1101,152 @@ def test_grok_usage_counts_reasoning_in_output_tokens(
     if total:
         # input_tokens excludes cached prompt tokens
         assert model_usage.input_tokens + cached + model_usage.output_tokens == total
+
+
+def _grok_chunk(content: str = "", completion_tokens: int = 0) -> Any:
+    """A streamed assistant chunk with optional text and usage (zero means none)."""
+    from xai_sdk.chat import chat_pb2
+
+    chunk = chat_pb2.GetChatCompletionChunk(
+        id="grok-response",
+        outputs=[
+            chat_pb2.CompletionOutputChunk(
+                index=0,
+                delta=chat_pb2.Delta(
+                    role=chat_pb2.MessageRole.ROLE_ASSISTANT, content=content
+                ),
+            )
+        ],
+    )
+    if completion_tokens:
+        chunk.usage.prompt_tokens = 100
+        chunk.usage.completion_tokens = completion_tokens
+        chunk.usage.total_tokens = 100 + completion_tokens
+    return chunk
+
+
+def _stub_grok_chat(monkeypatch: pytest.MonkeyPatch, chat: object) -> None:
+    """Stub the client so that chat.create() returns `chat`."""
+    import inspect_ai.model._providers.grok as grok_module
+
+    class _ChatClient(_StubAsyncClient):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.chat.create.return_value = chat
+
+    monkeypatch.setattr(grok_module, "AsyncClient", _ChatClient)
+
+
+def _stub_grok_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[Any],
+    error: Exception | None = None,
+) -> None:
+    """Stub the client so that chat.stream() yields `chunks`, then raises `error`."""
+    from xai_sdk.chat import Chunk, Response, chat_pb2
+
+    async def stream() -> AsyncIterator[tuple[Any, Any]]:
+        response = Response(
+            chat_pb2.GetChatCompletionResponse(outputs=[chat_pb2.CompletionOutput()]),
+            0,
+        )
+        for chunk in chunks:
+            # as xai_sdk does: the accumulator copies every chunk's usage
+            response.process_chunk(chunk)
+            yield response, Chunk(chunk, 0)
+        if error is not None:
+            raise error
+
+    _stub_grok_chat(monkeypatch, SimpleNamespace(stream=stream))
+
+
+@skip_if_trio
+async def test_grok_stream_keeps_last_reported_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A final chunk without usage does not erase the usage reported before it."""
+    from inspect_ai.model._providers.grok import GrokAPI
+
+    _stub_grok_stream(
+        monkeypatch,
+        [_grok_chunk("hel"), _grok_chunk("lo", completion_tokens=5), _grok_chunk()],
+    )
+    _stub_active_sample(monkeypatch, None)
+
+    api = GrokAPI(model_name="grok-4.6", api_key="test-key", streaming=True)
+    output, _ = await _generate_once(api)
+
+    assert output.completion == "hello"
+    assert output.usage is not None
+    assert output.usage.output_tokens == 5
+    assert output.usage.total_tokens == 105
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    ("chunks", "rejection", "output_tokens"),
+    [
+        # the error comes first: a rejection
+        ([], True, None),
+        # a chunk with only a role announces the message, which is not output
+        ([_grok_chunk()], True, None),
+        # output without usage came first
+        ([_grok_chunk("partial")], False, None),
+        # output and usage came first: the usage is carried
+        ([_grok_chunk("partial", completion_tokens=7)], False, 7),
+    ],
+)
+async def test_grok_stream_error_settles_converted_output(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[Any],
+    rejection: bool,
+    output_tokens: int | None,
+) -> None:
+    """A stream error converted to output is a rejection only when nothing came first."""
+    from inspect_ai.model._providers._grok_batch import _BatchRpcError
+    from inspect_ai.model._providers.grok import GrokAPI
+
+    _stub_grok_stream(
+        monkeypatch,
+        chunks,
+        _BatchRpcError(
+            status_code=grpc.StatusCode.PERMISSION_DENIED,
+            message="Request blocked by safety_check",
+        ),
+    )
+    _stub_active_sample(monkeypatch, None)
+
+    api = GrokAPI(model_name="grok-4.6", api_key="test-key", streaming=True)
+    output, _ = await _generate_once(api)
+
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is rejection
+    if output_tokens is None:
+        assert output.usage is None
+    else:
+        assert output.usage is not None
+        assert output.usage.output_tokens == output_tokens
+
+
+@skip_if_trio
+async def test_grok_unary_error_is_a_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers._grok_batch import _BatchRpcError
+    from inspect_ai.model._providers.grok import GrokAPI
+
+    async def sample() -> Any:
+        raise _BatchRpcError(
+            status_code=grpc.StatusCode.INVALID_ARGUMENT,
+            message="[input_too_large] Current message exceeds budget",
+        )
+
+    _stub_grok_chat(monkeypatch, SimpleNamespace(sample=sample))
+    _stub_active_sample(monkeypatch, None)
+
+    api = GrokAPI(model_name="grok-4.6", api_key="test-key", streaming=False)
+    output, _ = await _generate_once(api)
+
+    assert output.stop_reason == "model_length"
+    assert output._rejection is True
+    assert output.usage is None

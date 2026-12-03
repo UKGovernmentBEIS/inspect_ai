@@ -515,3 +515,117 @@ async def test_bedrock_stream_access_denied_fallback_restarts_request() -> None:
     assert isinstance(output, ModelOutput)
     assert output.completion == "hi"
     assert calls == [f"restart:{request_ids[0]}", "converse"]
+
+
+def _event_frame(event_type: str, payload: dict[str, Any]) -> bytes:
+    return _event_stream_frame(
+        {
+            ":message-type": "event",
+            ":event-type": event_type,
+            ":content-type": "application/json",
+        },
+        payload,
+    )
+
+
+_TEXT_DELTA = _event_frame(
+    "contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "par"}}
+)
+_METADATA = _event_frame(
+    "metadata",
+    {
+        "usage": {"inputTokens": 10, "outputTokens": 3, "totalTokens": 13},
+        "metrics": {"latencyMs": 1},
+    },
+)
+_TOO_LONG = _exception_frame("validationException", "Input is too long")
+
+
+class _ConverseClient:
+    """A bedrock-runtime client whose calls are given by the test."""
+
+    def __init__(
+        self, stream_frames: list[bytes] | None = None, error: Exception | None = None
+    ) -> None:
+        self._stream_frames = stream_frames
+        self._error = error
+
+    async def __aenter__(self) -> "_ConverseClient":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def converse_stream(self, **kwargs: Any) -> Any:
+        assert self._stream_frames is not None
+        return {"stream": _sdk_stream(self._stream_frames)}
+
+    async def converse(self, **kwargs: Any) -> Any:
+        assert self._error is not None
+        raise self._error
+
+
+async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutput:
+    from unittest.mock import patch
+
+    api = BedrockAPI(
+        model_name="anthropic.claude-sonnet-4-6-20260101-v1:0", base_url=None
+    )
+    with (
+        patch.object(api.session, "create_client", return_value=client),
+        patch.object(api, "resolve_streaming", return_value=streaming),
+    ):
+        result = await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+    assert isinstance(result, tuple)
+    output, _ = result
+    assert isinstance(output, ModelOutput)
+    return output
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    ("frames", "rejection", "total_tokens"),
+    [
+        # the error comes first: a rejection
+        ([_TOO_LONG], True, None),
+        # messageStart announces the message, which is not output
+        ([_MESSAGE_START, _TOO_LONG], True, None),
+        # output without usage came first
+        ([_MESSAGE_START, _TEXT_DELTA, _TOO_LONG], False, None),
+        # output and usage came first: the usage is carried
+        ([_MESSAGE_START, _TEXT_DELTA, _METADATA, _TOO_LONG], False, 13),
+    ],
+)
+async def test_bedrock_stream_converted_error_settles_output(
+    frames: list[bytes], rejection: bool, total_tokens: int | None
+) -> None:
+    """A converted stream error is a rejection only when nothing came before it."""
+    output = await _generate_with(_ConverseClient(stream_frames=frames), True)
+
+    assert output.stop_reason == "model_length"
+    assert output._rejection is rejection
+    if total_tokens is None:
+        assert output.usage is None
+    else:
+        assert output.usage is not None
+        assert output.usage.total_tokens == total_tokens
+
+
+@skip_if_trio
+async def test_bedrock_converted_status_error_is_a_rejection() -> None:
+    from botocore.exceptions import ClientError
+
+    error = ClientError(
+        {"Error": {"Code": "ValidationException", "Message": "Input is too long"}},
+        "Converse",
+    )
+    output = await _generate_with(_ConverseClient(error=error), False)
+
+    assert output.stop_reason == "model_length"
+    assert output._rejection is True
+    assert output.usage is None
