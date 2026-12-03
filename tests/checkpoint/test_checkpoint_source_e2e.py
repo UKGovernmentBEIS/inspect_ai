@@ -49,7 +49,15 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
-from inspect_ai.scorer import CORRECT, includes
+from inspect_ai.scorer import (
+    CORRECT,
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    includes,
+    scorer,
+)
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, bash, tool
 from inspect_ai.util import (
@@ -126,12 +134,14 @@ def counting(fail_at: int | None = None, model_name: str = MODEL) -> Task:
 
 
 @solver
-def generate_until_limit() -> Solver:
-    """Generate until a limit ends the sample, without entering ``checkpointer()``."""
+def without_a_model(ends_on_a_limit: bool) -> Solver:
+    """Return, or end on a limit, without a model call or entering ``checkpointer()``."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        while True:
-            state = await generate(state)
+        if ends_on_a_limit:
+            # below the message count, so the message limit is exceeded
+            state.message_limit = 0
+        return state
 
     return solve
 
@@ -333,21 +343,65 @@ def test_source_at_the_final_checkpoint_only_scores(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("ends_on_a_limit", [False, True])
-def test_agent_that_never_enters_checkpointer_is_an_error(
-    first_log: EvalLog, tmp_path: Path, ends_on_a_limit: bool
+def test_agent_that_never_enters_checkpointer_fails_at_its_first_model_call(
+    first_log: EvalLog, tmp_path: Path
 ) -> None:
     log = eval(
         counting(),
-        solver=generate_until_limit() if ends_on_a_limit else generate(),
-        message_limit=4 if ends_on_a_limit else None,
+        solver=generate(),
         log_dir=str(tmp_path),
         checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
     )[0]
 
     assert log.status == "error"
-    error = _only_sample(log).error
-    assert error is not None and "nothing was restored" in error.message
+    sample = _only_sample(log)
+    assert sample.error is not None
+    assert "its agent did not restore from it" in sample.error.message
+    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
+
+
+@scorer(metrics=[accuracy()])
+def asks_the_model() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=(await get_model().generate("Grade.")).completion)
+
+    return score
+
+
+@pytest.mark.slow
+def test_refusal_does_not_reach_scoring(first_log: EvalLog, tmp_path: Path) -> None:
+    log = eval(
+        task_with(counting(), scorer=asks_the_model()),
+        solver=generate(),
+        score_on_error=True,
+        log_dir=str(tmp_path),
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
+    )[0]
+
+    sample = _only_sample(log)
+    assert sample.error is not None
+    assert "its agent did not restore from it" in sample.error.message
+    assert sample.scores is not None
+    assert sample.scores["asks_the_model"].value == ANSWER
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("ends_on_a_limit", [False, True])
+def test_agent_that_never_enters_checkpointer_is_an_error(
+    first_log: EvalLog, tmp_path: Path, ends_on_a_limit: bool
+) -> None:
+    """An agent that calls no model fails when it ends, however it ends."""
+    log = eval(
+        counting(),
+        solver=without_a_model(ends_on_a_limit),
+        log_dir=str(tmp_path),
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
+    )[0]
+
+    assert log.status == "error"
+    sample = _only_sample(log)
+    assert sample.error is not None and "nothing was restored" in sample.error.message
+    assert (sample.limit is not None) == ends_on_a_limit
 
 
 @pytest.mark.slow
@@ -382,7 +436,7 @@ def test_retry_without_the_source_still_requires_entering_checkpointer(
 
     assert retried.status == "error"
     error = _only_sample(retried).error
-    assert error is not None and "nothing was restored" in error.message
+    assert error is not None and "its agent did not restore from it" in error.message
 
 
 @pytest.mark.slow

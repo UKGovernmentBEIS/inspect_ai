@@ -3226,6 +3226,7 @@ async def _task_run_sample_attempt(
                 transcript=sample_transcript,
                 checkpoint=resolved_checkpoint,
                 resume_checkpoint=resume_checkpoint,
+                checkpoint_sourced=checkpoint_sourced,
                 eval_set_id=eval_set_id,
                 run_id=run_id,
                 eval_id=task_id,
@@ -3705,7 +3706,8 @@ async def _task_run_sample_attempt(
                     # every solver exit that reaches scoring (a return, a
                     # limit, an operator score interrupt) passes here; the
                     # checkpointer is the attempt's own (a sample retry
-                    # replaces it above)
+                    # replaces it above). `Model.generate` refuses a model
+                    # call before this; it catches an agent that calls none
                     if (
                         failure is None
                         and checkpoint_sourced
