@@ -549,7 +549,9 @@ async def test_failure_after_the_strategy_leaves_the_handler_unchanged(
     async def count_tokens(
         input: str | list[ChatMessage], config: GenerateConfig | None = None
     ) -> int:
-        ids = [m.id for m in input] if isinstance(input, list) else [None]
+        ids: list[str | None] = (
+            [m.id for m in input] if isinstance(input, list) else [None]
+        )
         counted.append(ids)
         compacted = isinstance(input, list) and any(
             isinstance(m.content, list) and isinstance(m.content[0], ContentData)
