@@ -79,7 +79,6 @@ from ._claude import (
     Budget,
     ClaudeCapabilities,
     DefaultThinking,
-    NoThinking,
     Off,
     Thinking,
     Unset,
@@ -88,7 +87,6 @@ from ._claude import (
     is_thinking,
     parse_claude_model,
     resolve_thinking,
-    thinks_adaptively,
 )
 from .util import (
     forced_tool_choice_degraded_metadata,
@@ -652,17 +650,6 @@ class BedrockAPI(ModelAPI):
             case _:
                 return thinking
 
-    def is_claude_3_5(self) -> bool:
-        return self.is_claude() and "claude-3-5-" in self.model_family()
-
-    def is_claude_4_6_or_later(self) -> bool:
-        caps = self.claude_capabilities()
-        return caps is not None and thinks_adaptively(caps.thinking)
-
-    def is_claude_4_7_or_later(self) -> bool:
-        caps = self.claude_capabilities()
-        return caps is not None and isinstance(caps.thinking, DefaultThinking)
-
     def is_claude_fable_5_1_or_later(self) -> bool:
         return is_claude_fable_5_1_model(self.model_family())
 
@@ -682,14 +669,6 @@ class BedrockAPI(ModelAPI):
             )
             return "auto"
         return tool_choice
-
-    def is_thinking_model(self) -> bool:
-        caps = self.claude_capabilities()
-        return caps is not None and not isinstance(caps.thinking, NoThinking)
-
-    def is_using_thinking(self, config: GenerateConfig) -> bool:
-        caps = self.claude_capabilities()
-        return caps is not None and is_thinking(self.claude_thinking(caps, config))
 
     def resolve_streaming(self, config: GenerateConfig) -> bool:
         """Whether to use the ConverseStream API for this generate call.

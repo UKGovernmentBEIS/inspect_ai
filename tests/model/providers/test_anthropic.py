@@ -31,6 +31,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._internal import content_internal_tag
+from inspect_ai.model._providers._claude import Adaptive, Budget, DefaultThinking
 from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
 
@@ -1831,18 +1832,20 @@ def test_anthropic_effort_downgrade(
 def test_anthropic_reasoning_effort_downgrade(
     model_name: str, requested: str, expected: str
 ) -> None:
-    """`effort_from_reasoning_effort` mirrors the `effort` downgrade rules for xhigh."""
+    """Adaptive thinking follows the `effort` downgrade rules for xhigh."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(reasoning_effort=requested)  # type: ignore[arg-type]
-    assert api.effort_from_reasoning_effort(config) == expected
+    thinking = api.thinking(config)
+    assert isinstance(thinking, Adaptive)
+    assert thinking.effort == expected
 
 
 def test_anthropic_reasoning_effort_returns_none_for_old_models() -> None:
-    """Models older than 4.6 should not get any reasoning_effort mapping."""
+    """Models older than 4.6 think with a budget, not at an effort."""
     api = AnthropicAPI(model_name="claude-opus-4-5", api_key="test-key")
     for value in ["low", "medium", "high", "xhigh", "max"]:
         config = GenerateConfig(reasoning_effort=value)  # type: ignore[arg-type]
-        assert api.effort_from_reasoning_effort(config) is None
+        assert isinstance(api.thinking(config), Budget)
 
 
 # ---------------------------------------------------------------------------
@@ -2205,7 +2208,7 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     assert api.is_claude_5() is True
     assert api.is_claude_latest() is False
     assert api.is_claude_frontier() is True
-    assert api.is_claude_4_7_or_later() is True
+    assert isinstance(api.claude_capabilities().thinking, DefaultThinking)
     assert api.is_claude_4_8_or_later() is True
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)

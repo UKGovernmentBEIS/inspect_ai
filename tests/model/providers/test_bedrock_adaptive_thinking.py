@@ -22,6 +22,10 @@ pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
 
 from inspect_ai.model._generate_config import GenerateConfig  # noqa: E402
+from inspect_ai.model._providers._claude import (  # noqa: E402
+    DefaultThinking,
+    thinks_adaptively,
+)
 from inspect_ai.model._providers.bedrock import BedrockAPI  # noqa: E402
 
 
@@ -33,6 +37,18 @@ def _make_api(model_name: str) -> BedrockAPI:
     api = BedrockAPI.__new__(BedrockAPI)
     api.model_name = model_name
     return api
+
+
+def _adaptive(api: BedrockAPI) -> bool:
+    """Whether the model is a Claude that thinks adaptively (4.6 or later)."""
+    caps = api.claude_capabilities()
+    return caps is not None and thinks_adaptively(caps.thinking)
+
+
+def _thinks_by_default(api: BedrockAPI) -> bool:
+    """Whether the model is a Claude that thinks unless told not to (4.7 or later)."""
+    caps = api.claude_capabilities()
+    return caps is not None and isinstance(caps.thinking, DefaultThinking)
 
 
 # Concrete Bedrock model ids.
@@ -208,27 +224,29 @@ def test_claude_46_reasoning_effort_wins_over_reasoning_tokens():
 # --- helper methods ------------------------------------------------------
 
 
-def test_is_using_thinking_false_on_claude_3():
+def test_no_thinking_on_claude_3():
     api = _make_api(CLAUDE_3_SONNET)
     assert (
-        api.is_using_thinking(
+        api.reasoning_config(
             GenerateConfig(reasoning_effort="high", reasoning_tokens=4096)
         )
-        is False
+        == {}
     )
 
 
-def test_is_using_thinking_true_on_4_5_with_reasoning_tokens():
+def test_thinking_on_4_5_with_reasoning_tokens():
     api = _make_api(CLAUDE_45)
-    assert api.is_using_thinking(GenerateConfig(reasoning_tokens=4096)) is True
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
 
 
-def test_is_claude_4_6_or_later():
-    assert _make_api(CLAUDE_47).is_claude_4_6_or_later() is True
-    assert _make_api(CLAUDE_46).is_claude_4_6_or_later() is True
-    assert _make_api(CLAUDE_45).is_claude_4_6_or_later() is False
-    assert _make_api(CLAUDE_3_SONNET).is_claude_4_6_or_later() is False
-    assert _make_api(NOVA_2_LITE).is_claude_4_6_or_later() is False
+def test_adaptive_thinking_from_4_6():
+    assert _adaptive(_make_api(CLAUDE_47)) is True
+    assert _adaptive(_make_api(CLAUDE_46)) is True
+    assert _adaptive(_make_api(CLAUDE_45)) is False
+    assert _adaptive(_make_api(CLAUDE_3_SONNET)) is False
+    assert _adaptive(_make_api(NOVA_2_LITE)) is False
 
 
 # --- review-finding regressions (both fixed) -------------------------------
@@ -241,7 +259,7 @@ def test_is_claude_4_6_or_later():
 #
 # Bug 2: Claude 4.0 Bedrock ids have no minor version (e.g.
 # `anthropic.claude-opus-4-20250514-v1:0`), so the "unrecognised future minor"
-# fallback in `is_claude_4_6_or_later` / `is_claude_4_7_or_later` misclassified
+# fallback in the 4.6-or-later and 4.7-or-later checks misclassified
 # them as 4.6+/4.7+, emitting adaptive thinking on models that are
 # budget_tokens-only per the AWS extended-thinking docs (a 400 from Bedrock).
 # Fixed by including the `is_claude_4_0` date form in the recognised-minor
@@ -295,13 +313,13 @@ def test_response_schema_preserved_with_effort():
 
 
 def test_claude_40_dated_ids_not_classified_as_4_6_or_later():
-    assert _make_api(CLAUDE_40_OPUS).is_claude_4_6_or_later() is False
-    assert _make_api(CLAUDE_40_SONNET).is_claude_4_6_or_later() is False
+    assert _adaptive(_make_api(CLAUDE_40_OPUS)) is False
+    assert _adaptive(_make_api(CLAUDE_40_SONNET)) is False
 
 
 def test_claude_40_dated_ids_not_classified_as_4_7_or_later():
-    assert _make_api(CLAUDE_40_OPUS).is_claude_4_7_or_later() is False
-    assert _make_api(CLAUDE_40_SONNET).is_claude_4_7_or_later() is False
+    assert _thinks_by_default(_make_api(CLAUDE_40_OPUS)) is False
+    assert _thinks_by_default(_make_api(CLAUDE_40_SONNET)) is False
 
 
 def test_claude_40_reasoning_effort_does_not_emit_adaptive():
@@ -333,8 +351,8 @@ CLAUDE_5_IDS = [
 
 
 @pytest.mark.parametrize("model", CLAUDE_5_IDS)
-def test_claude_5_is_claude_4_6_or_later(model: str):
-    assert _make_api(model).is_claude_4_6_or_later() is True
+def test_claude_5_thinks_adaptively(model: str):
+    assert _adaptive(_make_api(model)) is True
 
 
 @pytest.mark.parametrize("model", CLAUDE_5_IDS)
@@ -363,7 +381,7 @@ def test_claude_5_effort_max_preserved(model: str):
 
 def test_claude_haiku_4_5_not_classified_as_4_6_or_later():
     api = _make_api("anthropic.claude-haiku-4-5-20251001-v1:0")
-    assert api.is_claude_4_6_or_later() is False
+    assert _adaptive(api) is False
     assert api.reasoning_config(GenerateConfig(effort="max")) == {
         "output_config": {"effort": "high"}
     }
@@ -402,11 +420,11 @@ def test_opus_5_5_degrades_forced_tool_choice():
     api = _make_api("anthropic.claude-opus-5-5")
     assert api.is_claude_opus_5_5_or_later() is True
     # 4.7+ capability set: adaptive thinking only, sampling params stripped
-    assert api.is_claude_4_7_or_later() is True
+    assert _thinks_by_default(api) is True
     # cross-region inference profile id form
     regional = _make_api("us.anthropic.claude-opus-5-5-20260922-v1:0")
     assert regional.is_claude_opus_5_5_or_later() is True
-    assert regional.is_claude_4_7_or_later() is True
+    assert _thinks_by_default(regional) is True
     assert api.resolved_tool_choice("any") == "auto"
     assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
     assert api.resolved_tool_choice("auto") == "auto"
@@ -422,7 +440,7 @@ def test_sonnet_5_5_degrades_forced_tool_choice():
         "us.anthropic.claude-sonnet-5-5-20260928-v1:0",
     ):
         api = _make_api(model_name)
-        assert api.is_claude_4_7_or_later() is True
+        assert _thinks_by_default(api) is True
         assert api.resolved_tool_choice("any") == "auto"
         assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
         assert api.resolved_tool_choice("auto") == "auto"

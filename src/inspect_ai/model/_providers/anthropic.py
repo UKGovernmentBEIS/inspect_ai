@@ -241,8 +241,6 @@ from ._claude import (
     Thinking,
     Unset,
     accepted_effort,
-    adaptive_effort,
-    budget_tokens,
     claude_capabilities,
     default_max_tokens,
     is_thinking,
@@ -1650,6 +1648,7 @@ class AnthropicAPI(ModelAPI):
         )
 
     def thinking(self, config: GenerateConfig) -> Thinking:
+        """What `config` asks of the configured model's thinking."""
         return resolve_thinking(self.claude_capabilities(), config)
 
     @override
@@ -1661,9 +1660,6 @@ class AnthropicAPI(ModelAPI):
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
         return default_max_tokens(self.claude_capabilities(), config)
-
-    def is_using_thinking(self, config: GenerateConfig) -> bool:
-        return is_thinking(self.thinking(config))
 
     def apply_thinking_block_binding(
         self, request: dict[str, Any], betas: list[str]
@@ -1739,18 +1735,12 @@ class AnthropicAPI(ModelAPI):
             return "auto"
         return tool_choice
 
-    def bridged_reasoning_tokens(self, config: GenerateConfig) -> int | None:
-        return budget_tokens(self.claude_capabilities(), config)
-
     # see https://github.com/anthropics/anthropic-sdk-python?tab=readme-ov-file#long-requests
     def auto_streaming(self, config: GenerateConfig) -> bool:
         return is_thinking(self.thinking(config)) or (
             config.max_tokens is not None
             and config.max_tokens >= AUTO_STREAMING_MAX_TOKENS
         )
-
-    def is_thinking_model(self) -> bool:
-        return not self.is_claude_3() and not self.is_claude_3_5()
 
     def is_claude_3(self) -> bool:
         return re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
@@ -1912,15 +1902,6 @@ class AnthropicAPI(ModelAPI):
         return (
             self.is_claude_4_6()
             or self.is_claude_4_7()
-            or self.is_claude_4_8()
-            or self.is_claude_5()
-            or self.is_claude_latest()
-        )
-
-    # some features (e.g. xhigh effort) require 4.7 or any future minor version
-    def is_claude_4_7_or_later(self) -> bool:
-        return (
-            self.is_claude_4_7()
             or self.is_claude_4_8()
             or self.is_claude_5()
             or self.is_claude_latest()
@@ -2700,9 +2681,6 @@ class AnthropicAPI(ModelAPI):
                 return None
         else:
             return None
-
-    def effort_from_reasoning_effort(self, config: GenerateConfig) -> Effort | None:
-        return adaptive_effort(self.claude_capabilities(), config.reasoning_effort)
 
 
 def _messages_contain_thinking(messages: list[MessageParam]) -> bool:

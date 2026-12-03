@@ -126,27 +126,37 @@ class ClaudeCapabilities:
 _TO_HIGH: frozenset[Effort] = frozenset({"low", "medium", "high"})
 _TO_MAX: frozenset[Effort] = _TO_HIGH | {"xhigh", "max"}
 
+# Claude 3 and 3.5 top out at 4k and 8k output tokens
 _CLAUDE_3_0 = ClaudeCapabilities(
     NoThinking(), _TO_HIGH, max_output_tokens=64_000, max_tokens=4096
 )
+# 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
 _CLAUDE_3_7 = ClaudeCapabilities(
     OptInThinking(), _TO_HIGH, max_output_tokens=128_000, interleaved_thinking=False
 )
 CLAUDE_4 = ClaudeCapabilities(OptInThinking(), _TO_HIGH, max_output_tokens=64_000)
+"""Claude 4.0 to 4.5: thinking on request, with a token budget."""
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
+# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget
 _CLAUDE_4_6 = replace(
     CLAUDE_4, thinking=OptInThinking(adaptive=True), efforts=_TO_HIGH | {"max"}
 )
 _OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
+# 4.7 thinks by default, removed `budget_tokens` and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
     CLAUDE_4, thinking=DefaultThinking(off=Off("disabled")), efforts=_TO_MAX
 )
 _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
 
-# Claude 5: thinking can't be turned off unless a line says how
+# Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
+# a 400. A Claude 5 name with no row of its own is assumed to do the same.
 _CLAUDE_5 = replace(_OPUS_4_7, thinking=DefaultThinking(off=None))
 _SONNET_5 = replace(_CLAUDE_5, thinking=DefaultThinking(Off("disabled")))
+# Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
+# effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
 _OPUS_5 = replace(_CLAUDE_5, thinking=DefaultThinking(Off("disabled", "high")))
+# Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
+# thinking) as its lowest setting
 _SONNET_5_5 = replace(_CLAUDE_5, thinking=DefaultThinking(Off("between_tools", "high")))
 _HAIKU_5_5 = _OPUS_5
 
