@@ -46850,6 +46850,16 @@ function isModelEvent(event) {
 /**
 * One "requested → served (×N)" line per fallback rollup entry.
 */ var modelFallbackLines = (fallbacks) => (fallbacks ?? []).map((f) => `${f.model} → ${f.fallback_model}${f.count > 1 ? ` (×${f.count})` : ""}`);
+// ../../packages/inspect-common/src/utils/modelTurn.ts
+/**
+* Whether a model call returned no message outside the agent's turns.
+*
+* Native compaction logs its provider requests as model events with no
+* message and a non-agent origin: "compaction", or an enclosing scope's
+* origin such as "scorer". They are not turns of the conversation. An agent
+* turn with no message (e.g. a sentinel's refusal) and logs that predate
+* `origin` still count as turns. Mirrors inspect_ai's log recovery.
+*/ var modelCallAddsNoTurn = (event) => event.output.choices.length === 0 && event.origin != null && event.origin !== "agent";
 // ../../packages/inspect-common/src/utils/modelRoles.ts
 var kModelNameSeparator = ", ";
 /**
@@ -87542,7 +87552,7 @@ var makeTurns = (eventNodes) => {
 		"communication",
 		"swarm"
 	]);
-	for (const node of eventNodes) if (node.event.event === "model") {
+	for (const node of eventNodes) if (node.event.event === "model" && !modelCallAddsNoTurn(node.event)) {
 		makeTurn(true);
 		modelNode = node;
 	} else if (node.event.event === "tool") toolNodes.push(node);
@@ -87719,10 +87729,13 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 	if (event.event === "span_begin" && event.type === "agent") return event.name || "agent";
 	if (event.event === "subtask") return event.name || "subtask";
 }
+/** Whether the node is a model call that opens a turn. A call that adds no
+*  turn (a native compaction request) stays in the turn before it. */ var opensTurn = (node) => node.event.event === "model" && !modelCallAddsNoTurn(node.event);
 /**
-* Resolve an event to the nearest preceding model IN THE SAME AGENT LANE —
-* a plain document-order back-scan would land a main-lane tool that follows
-* a subagent span on the subagent's last turn instead of its own.
+* Resolve an event to the nearest preceding turn's model IN THE SAME AGENT
+* LANE — a plain document-order back-scan would land a main-lane tool that
+* follows a subagent span on the subagent's last turn instead of its own. A
+* model call that adds no turn (a native compaction request) is no anchor.
 */ function resolveEventTurnAnchor(flattenedNodes, eventId) {
 	const stack = [];
 	const lastAnchorByLane = /* @__PURE__ */ new Map();
@@ -87735,7 +87748,7 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 		}
 		if (sentinelDepth !== void 0 && node.depth <= sentinelDepth) sentinelDepth = void 0;
 		const laneId = top ? top.laneId : null;
-		if (node.event.event === "model" && sentinelDepth === void 0) lastAnchorByLane.set(laneId, node.id);
+		if (sentinelDepth === void 0 && opensTurn(node)) lastAnchorByLane.set(laneId, node.id);
 		if (node.id === eventId) return lastAnchorByLane.get(laneId);
 		if (agentBoundaryName(node) !== void 0) stack.push({
 			depth: node.depth,
@@ -87762,12 +87775,13 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 	const last = slice.at(-1);
 	if (!target || !last) return [];
 	const end = flat.indexOf(last) + 1;
-	const trailing = target.event.event === "model" && !flat.slice(end).some((n) => n.event.event === "model") ? flat.slice(end).filter((n) => kSampleTerminalEvents.has(n.event.event)) : [];
+	const trailing = target.event.event === "model" && !flat.slice(end).some(opensTurn) ? flat.slice(end).filter((n) => kSampleTerminalEvents.has(n.event.event)) : [];
 	return [...slice, ...trailing].filter((n) => !kFocusExcludedEvents.has(n.event.event) || !!keep?.(n));
 }
 /**
 * Flat-list slice for a focused event: a model's whole turn (up to the next
-* model at same-or-shallower depth), otherwise the event and its descendants.
+* turn's model at same-or-shallower depth), otherwise the event and its
+* descendants.
 */ function turnSlice(flat, eventId) {
 	const start = flat.findIndex((n) => n.id === eventId);
 	const target = start === -1 ? void 0 : flat[start];
@@ -87780,7 +87794,7 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 		if (!node) break;
 		if (node.depth < depth) break;
 		if (isModel) {
-			if (node.depth === depth && node.event.event === "model") break;
+			if (node.depth === depth && opensTurn(node)) break;
 		} else if (node.depth <= depth) break;
 		end++;
 	}
@@ -115769,10 +115783,12 @@ var inertData = (inputs) => ({
 					toolCalls
 				};
 				row.spans.push(span);
-				const turn = newTurn(row.id, t, end);
-				turnOfModel.set(event, turn);
-				turn.model = span;
-				turn.modelWork = span.working;
+				const turn = modelCallAddsNoTurn(event) ? void 0 : newTurn(row.id, t, end);
+				if (turn) {
+					turnOfModel.set(event, turn);
+					turn.model = span;
+					turn.modelWork = span.working;
+				}
 				if ((event.retries ?? 0) > 0) retryWindows.push({
 					start: t,
 					end,
@@ -115788,10 +115804,10 @@ var inertData = (inputs) => ({
 						uuid
 					};
 					tokenPoints.push(point);
-					turnOfPoint.set(point, turn);
+					if (turn) turnOfPoint.set(point, turn);
 				}
-				const context = inputSideTokens(event);
-				if (context !== void 0 && context > 0) {
+				const context = turn ? inputSideTokens(event) : void 0;
+				if (turn && context !== void 0 && context > 0) {
 					const point = {
 						time: t,
 						end,
