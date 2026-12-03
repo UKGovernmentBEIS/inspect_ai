@@ -742,8 +742,8 @@ class TestCancellation:
 
 
 # ============================================================================
-# Concurrent kill, poll and stdin (the TLA+ model in
-# src/inspect_sandbox_tools/design/exec_remote/ names each race)
+# Concurrent kill, poll and stdin (the races are numbered in
+# src/inspect_sandbox_tools/design/exec_remote/README.md)
 # ============================================================================
 
 
