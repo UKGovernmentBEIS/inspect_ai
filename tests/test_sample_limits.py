@@ -1,13 +1,14 @@
 import functools
 import json
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from random import randint
 from typing import Any, Generator
 
 import anyio
 import pytest
-from test_helpers.limits import check_limit_event, find_limit_event
+from test_helpers.limits import check_limit_event, find_limit_event, priced_models
 from test_helpers.tools import addition
 from test_helpers.utils import (
     flaky_retry,
@@ -37,7 +38,7 @@ from inspect_ai.approval import (
     auto_approver,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import ModelEvent, SubtaskEvent, ToolEvent
+from inspect_ai.event import ModelEvent, SampleLimitEvent, SubtaskEvent, ToolEvent
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.log._samples import awaiting_human, sample_active
 from inspect_ai.model import (
@@ -82,6 +83,9 @@ from inspect_ai.util._limit import (
     TokenLimit,
     UnmeteredCallError,
     cost_limit,
+    record_model_cost,
+    record_model_usage,
+    record_turn,
     sample_limits,
     suspend_limits,
     suspend_working_limit,
@@ -1028,6 +1032,81 @@ def test_sample_exit_check_records_a_swallowed_limit(
     sample = log.samples[0]
     assert sample.error is None
     assert (sample.limit.type if sample.limit else None) == limited
+
+
+@pytest.mark.parametrize(
+    "spent,primary,events",
+    [
+        ("cost", "cost", ["cost"]),
+        ("turn", "turn", ["turn"]),
+        ("all", "token", ["cost", "token", "turn"]),
+    ],
+)
+def test_sample_exit_check_records_every_exceeded_budget(
+    spent: str, primary: str, events: list[str]
+) -> None:
+    @solver
+    def spends_without_a_check() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if spent in ("token", "all"):
+                record_model_usage(ModelUsage(total_tokens=11))
+            if spent in ("cost", "all"):
+                record_model_cost(2.0)
+            if spent in ("turn", "all"):
+                record_turn()
+                record_turn()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=spends_without_a_check(),
+        token_limit=10,
+        cost_limit=1.0,
+        turn_limit=1,
+    )
+
+    with priced_models({"model": 1.0}):
+        log = eval(task, model="mockllm/model")[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == primary
+    limit_events = [e.type for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert sorted(limit_events) == events
+
+
+def test_sample_exit_check_reads_the_live_limits_not_a_returned_copy() -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+
+    @solver
+    def returns_a_copy() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            copied = deepcopy(state)
+            try:
+                await get_model().generate("hi")
+            except LimitExceededError:
+                pass
+            return copied
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=returns_a_copy(),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == "token"
 
 
 def test_sample_exit_check_does_not_hide_a_solver_error() -> None:

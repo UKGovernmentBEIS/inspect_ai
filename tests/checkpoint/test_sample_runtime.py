@@ -7,6 +7,7 @@ from pathlib import Path
 import anyio
 import pytest
 from pydantic import JsonValue
+from test_helpers.limits import priced_models
 
 from inspect_ai import Task, eval_async
 from inspect_ai._util._async import tg_collect
@@ -16,6 +17,15 @@ from inspect_ai._util.working import (
     sample_waiting_time,
     sample_working_time,
 )
+from inspect_ai.agent import as_solver, react
+from inspect_ai.event import SampleLimitEvent
+from inspect_ai.log._transcript import Transcript, init_transcript
+from inspect_ai.model import (
+    ChatMessage,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._model import (
     init_sample_model_data,
     sample_model_fallbacks_context_var,
@@ -24,14 +34,15 @@ from inspect_ai.model._model import (
 )
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
-from inspect_ai.solver import Generate, Solver, TaskState, solver
-from inspect_ai.util import checkpointer
+from inspect_ai.solver import TaskState
+from inspect_ai.tool import Tool, ToolCall, ToolChoice, ToolInfo, tool
 from inspect_ai.util._checkpoint.sample_runtime import (
     dump_sample_runtime,
     restore_sample_runtime,
 )
 from inspect_ai.util._limit import (
     LimitExceededError,
+    check_limits,
     cost_limit,
     record_model_cost,
     record_model_usage,
@@ -423,30 +434,103 @@ def test_role_usage_round_trips() -> None:
     assert sample_role_usage()["solver"].total_tokens == 7
 
 
+def test_restored_token_root_at_its_budget_refuses_the_next_call() -> None:
+    """A token root restored at exactly its budget refuses a call before dispatch."""
+    with token_limit(10):
+        record_model_usage(ModelUsage(total_tokens=10))
+        with pytest.raises(LimitExceededError):
+            check_limits(raise_for_equal=True)
+        payload = dump_sample_runtime()
+
+    calls: list[int] = []
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append(1)
+        return ModelOutput.from_content("mockllm/model", "hello")
+
+    model = get_model("mockllm/model", custom_outputs=outputs)
+
+    async def generate_after_restore() -> None:
+        with token_limit(10) as limit:
+            restore_sample_runtime(payload, check=True)
+            with pytest.raises(LimitExceededError) as exc_info:
+                await model.generate("hi")
+            assert exc_info.value.source is limit
+
+    anyio.run(generate_after_restore)
+    assert calls == []
+
+
+def test_restore_over_every_budget_raises_the_token_limit_alone() -> None:
+    """A normal restore checks token, cost and turn in turn; the token limit raises first."""
+    with token_limit(100), cost_limit(10.0), turn_limit(10):
+        record_model_usage(ModelUsage(total_tokens=11))
+        record_model_cost(2.0)
+        record_turn()
+        record_turn()
+        payload = dump_sample_runtime()
+
+    transcript = Transcript()
+    init_transcript(transcript)
+    with token_limit(10) as token, cost_limit(1.0), turn_limit(1):
+        with pytest.raises(LimitExceededError) as exc_info:
+            restore_sample_runtime(payload, check=True)
+
+    assert exc_info.value.source is token
+    assert exc_info.value.limits == [exc_info.value]
+    events = [e.type for e in transcript.events if isinstance(e, SampleLimitEvent)]
+    assert events == ["token"]
+
+
+@tool
+def _spend_past_every_budget() -> Tool:
+    async def execute() -> str:
+        """Spend past the token, cost and turn budgets without a check."""
+        record_model_usage(ModelUsage(total_tokens=100))
+        record_model_cost(100.0)
+        record_turn()
+        record_turn()
+        return "spent"
+
+    return execute
+
+
 @pytest.mark.slow
-async def test_scoring_resume_over_a_spent_budget_is_not_limited(
+async def test_scoring_resume_over_spent_budgets_is_not_limited(
     tmp_path: Path,
 ) -> None:
-    """A resume for scoring restores a spent budget without the sample's exit check.
+    """A resume for scoring restores spent budgets without the sample's exit check.
 
-    The first attempt's agent spends past the token limit without a check
-    and completes; the sample's exit check records the limit, and the
-    scorer fails. The retry resumes for scoring with the spent usage
-    restored: it is scored and not recorded as limited.
+    The first attempt's react agent spends past its token, cost and turn
+    budgets in a tool called beside `submit`, so it completes; the sample's
+    exit check records the limit and the scorer fails. The retry resumes
+    for scoring with the spent usage restored: react makes no model call,
+    and the sample is scored and not recorded as limited.
     """
-    attempts: list[str] = []
+    calls: list[int] = []
     scoring_runs = 0
 
-    @solver
-    def spending_agent() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            async with checkpointer() as cp:
-                attempts.append(cp.attempt)
-                if cp.attempt != "resume_for_scoring":
-                    record_model_usage(ModelUsage(total_tokens=11))
-            return state
-
-        return solve
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append(1)
+        output = ModelOutput.for_tool_call(
+            "mockllm/model", tool_name="_spend_past_every_budget", tool_arguments={}
+        )
+        output.message.tool_calls = [
+            *(output.message.tool_calls or []),
+            ToolCall(id="submit", function="submit", arguments={"answer": "done"}),
+        ]
+        output.usage = ModelUsage(total_tokens=1)
+        return output
 
     @scorer(metrics=[accuracy()])
     def fails_once() -> Scorer:
@@ -459,23 +543,28 @@ async def test_scoring_resume_over_a_spent_budget_is_not_limited(
 
         return score
 
-    log = (
-        await eval_async(
-            Task(
-                solver=spending_agent(),
-                scorer=fails_once(),
-                checkpoint=True,
-                token_limit=10,
-            ),
-            model="mockllm/model",
-            retry_on_error=1,
-            log_dir=str(tmp_path / "logs"),
-        )
-    )[0]
+    with priced_models({"model": 1.0}):
+        log = (
+            await eval_async(
+                Task(
+                    solver=as_solver(react(tools=[_spend_past_every_budget()])),
+                    scorer=fails_once(),
+                    checkpoint=True,
+                    token_limit=10,
+                    cost_limit=1.0,
+                    turn_limit=1,
+                ),
+                model=get_model("mockllm/model", custom_outputs=outputs),
+                retry_on_error=1,
+                log_dir=str(tmp_path / "logs"),
+            )
+        )[0]
 
-    assert attempts == ["initial", "resume_for_scoring"]
+    # the first attempt made the only model call and was recorded as limited
+    assert calls == [1]
     assert log.samples is not None
     sample = log.samples[0]
+    assert sample.error_retries is not None and len(sample.error_retries) == 1
     assert sample.error is None
     assert sample.limit is None
     assert sample.scores is not None

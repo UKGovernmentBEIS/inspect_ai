@@ -873,3 +873,73 @@ def test_apply_limits_exit_check_raises_unless_catching() -> None:
 
     assert exc_info.value.source is own
     assert scope.limit_error is exc_info.value
+
+
+async def test_run_passes_a_group_of_its_limit_and_an_unexpected_error() -> None:
+    own = token_limit(10)
+    group = ExceptionGroup(
+        "g", [ExceptionGroup("nested", [_error(own), ValueError("boom")])]
+    )
+
+    async def body(state: AgentState) -> None:
+        raise group
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await run(_agent_running(body), "hi", limits=[own])
+
+    assert exc_info.value is group
+
+
+@pytest.mark.parametrize("other", ["enclosing_cost", "sourceless"])
+async def test_run_passes_a_combined_error_with_a_limit_it_does_not_cover(
+    other: str,
+) -> None:
+    own = token_limit(10)
+    with cost_limit(1.0) as outer_cost:
+        pass
+    other_error = (
+        _error(outer_cost, "cost")
+        if other == "enclosing_cost"
+        else LimitExceededError("custom", value=1, limit=1)
+    )
+
+    combined = _combine_limit_errors([_error(own), other_error])
+    assert combined is not None and len(combined.limits) == 2
+    raised: LimitExceededError = combined
+
+    async def body(state: AgentState) -> None:
+        raise raised
+
+    with pytest.raises(LimitExceededError) as exc_info:
+        await run(_agent_running(body), "hi", limits=[own])
+
+    assert exc_info.value is combined
+
+
+async def test_run_returns_its_cost_limit_swallowed_in_the_agent() -> None:
+    own = cost_limit(1.0)
+
+    async def body(state: AgentState) -> None:
+        record_model_cost(2.0)
+        try:
+            check_limits()
+        except LimitExceededError:
+            pass
+
+    _, error = await run(_agent_running(body), "hi", limits=[own])
+
+    assert error is not None and error.source is own
+
+
+def test_apply_limits_exit_check_raises_a_swallowed_cost_limit() -> None:
+    own = cost_limit(1.0)
+    with pytest.raises(LimitExceededError) as exc_info:
+        with apply_limits([own]) as scope:
+            record_model_cost(2.0)
+            try:
+                check_limits()
+            except LimitExceededError:
+                pass
+
+    assert exc_info.value.source is own
+    assert scope.limit_error is exc_info.value
