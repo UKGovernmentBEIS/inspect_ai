@@ -339,13 +339,13 @@ async def test_nova_generate_request(
 @pytest.mark.parametrize(
     "model_name,model_args,max_tokens,expected_max_tokens,expected_read_timeout",
     [
-        ("global.amazon.ergo-1.0", {}, None, 32_000, 300),
-        ("us.amazon.ergo-1.0", {}, None, 32_000, 300),
+        ("global.amazon.ergo-1.0", {}, None, None, 900),
+        ("us.amazon.ergo-1.0", {}, None, None, 900),
         ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
         ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
         # opaque profile ids identified as Ergo after the model is created
-        ("custom-ergo-profile", {}, None, 32_000, 300),
-        ("custom-ergo-canonical", {}, None, 32_000, 300),
+        ("custom-ergo-profile", {}, None, None, 900),
+        ("custom-ergo-canonical", {}, None, None, 900),
     ],
 )
 @skip_if_trio
@@ -355,10 +355,10 @@ async def test_ergo_default_max_tokens_and_read_timeout(
     model_name: str,
     model_args: dict[str, Any],
     max_tokens: int | None,
-    expected_max_tokens: int,
+    expected_max_tokens: int | None,
     expected_read_timeout: int,
 ) -> None:
-    """Ergo gets defaults large enough for its reasoning to finish.
+    """Ergo sends no output limit, so Bedrock applies the model's maximum.
 
     Explicit max_tokens and read_timeout override them; other models keep
     the provider-wide defaults.
@@ -405,7 +405,7 @@ async def test_ergo_default_max_tokens_and_read_timeout(
         "What is 2 + 2?", config=GenerateConfig(max_tokens=max_tokens, cache=False)
     )
     assert output.completion == "4"
-    assert captured["inferenceConfig"]["maxTokens"] == expected_max_tokens
+    assert captured["inferenceConfig"].get("maxTokens") == expected_max_tokens
     assert client_kwargs["config"].read_timeout == expected_read_timeout
 
 

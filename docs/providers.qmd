@@ -678,14 +678,14 @@ inspect eval arc.py --model bedrock/global.amazon.ergo-1.0
 
 Ergo always reasons. Over the Converse API, Bedrock returns its reasoning encrypted, so the log shows it as redacted; Inspect still sends it back on later turns.
 
-The `bedrock` provider defaults Ergo to 32,000 output tokens and a 300-second read timeout. Without streaming, Converse returns nothing until the response is complete, so if you raise `--max-tokens`, raise `-M read_timeout=<seconds>` with it (at about 400 output tokens per second, the 131,072-token maximum takes over five minutes).
+The `bedrock` provider sends no output limit for Ergo, so Bedrock applies the model's 131,072-token maximum; set `--max-tokens` to cap output and cost. Without streaming, Converse returns nothing until the response is complete, and a full 131,072-token response takes about five minutes, so the read timeout for Ergo defaults to 900 seconds (`-M read_timeout=<seconds>` to change it).
 
 Converse has no reasoning effort setting for Ergo, so the `bedrock` provider ignores `reasoning_effort` and logs a warning. If you need to pass `reasoning_effort`, use Bedrock's OpenAI-compatible Chat Completions endpoint through the [`openai-api`](#openai-api) provider with a [Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html). It accepts `low`, `medium`, `high`, `xhigh` and `max`, and rejects `none`. This endpoint returns no reasoning text, only reasoning token counts.
 
 ``` bash
 export ERGO_API_KEY=your-bedrock-api-key
 export ERGO_BASE_URL=https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1
-inspect eval arc.py --model openai-api/ergo/global.amazon.ergo-1.0 --reasoning-effort high --max-tokens 32000
+inspect eval arc.py --model openai-api/ergo/global.amazon.ergo-1.0 --reasoning-effort high
 ```
 
 ### Streaming {#streaming-bedrock}

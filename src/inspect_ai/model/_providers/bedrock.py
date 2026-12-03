@@ -468,22 +468,24 @@ class BedrockAPI(ModelAPI):
     def resolved_read_timeout(self) -> int:
         """Read timeout for the Bedrock client.
 
-        Ergo's 32,000-token default (see `max_tokens`) can take longer than
-        botocore's 60s default to generate, and Converse sends nothing until
-        generation finishes. Resolved per request, like `max_tokens`, so a
-        family registered after construction gets both defaults.
+        Converse sends nothing until generation finishes, and a full
+        131,072-token Ergo response (see `max_tokens`) took about 300s in
+        testing, well past botocore's 60s default. Resolved per request, like
+        `max_tokens`, so a family registered after construction gets both
+        defaults.
         """
         if self.read_timeout is not None:
             return self.read_timeout
-        return 300 if self.is_ergo() else 60
+        return 900 if self.is_ergo() else 60
 
     @override
     def max_tokens(self) -> int | None:
         family = self.model_family().lower()
         # Ergo always reasons, so the 2048 default stops it before it answers.
-        # 32,000 matches the anthropic provider's default for Claude 4+.
+        # Send no limit, as for OpenAI and Google models; Bedrock then applies
+        # the model's 131,072-token maximum.
         if self.is_ergo():
-            return 32_000
+            return None
 
         if any(
             name in family
