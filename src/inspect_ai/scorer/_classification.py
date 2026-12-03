@@ -4,7 +4,7 @@ import unicodedata
 from collections import Counter
 from typing import Callable, List
 
-from inspect_ai._util.text import is_finite_number, strip_punctuation
+from inspect_ai._util.text import is_finite_number
 from inspect_ai.solver._task_state import TaskState
 
 from ._common import no_response
@@ -139,14 +139,23 @@ def _remove_articles(text: str) -> str:
 def _remove_punc(text: str) -> str:
     if is_finite_number(text):
         return text
-    # boundary punctuation around a number (e.g. "(3.14)" or "3.14.") hides it
-    # from the finite-number check above — strip the boundary and re-check
-    stripped = strip_punctuation(text)
+    # boundary punctuation around a number (e.g. "(3.14)", "3.14." or "“3.14”") hides
+    # it from the finite-number check above — strip the boundary and re-check
+    stripped = _strip_boundary(text)
     if is_finite_number(stripped):
         # a minus directly before the number is its sign, not punctuation
         leading = text[: text.index(stripped)]
         return f"-{stripped}" if leading.endswith("-") else stripped
     return "".join(ch for ch in text if not _is_punctuation(ch))
+
+
+def _strip_boundary(text: str) -> str:
+    start, end = 0, len(text)
+    while start < end and (text[start].isspace() or _is_punctuation(text[start])):
+        start += 1
+    while end > start and (text[end - 1].isspace() or _is_punctuation(text[end - 1])):
+        end -= 1
+    return text[start:end]
 
 
 def _is_punctuation(ch: str) -> bool:
@@ -189,7 +198,11 @@ def _is_minus_sign(text: str, index: int) -> bool:
     if not re.match(r"-\.?\d", text[index:]):
         return False
     before = index
-    while before > 0 and text[before - 1] in "([{":
+    # opening brackets and quotes may sit before the sign: "(-5)", "“-5”"
+    while before > 0 and (
+        text[before - 1] in "([{\"'"
+        or unicodedata.category(text[before - 1]) in ("Ps", "Pi")
+    ):
         before -= 1
     return before == 0 or text[before - 1].isspace()
 

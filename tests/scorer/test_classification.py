@@ -327,3 +327,19 @@ def test_cjk_punctuation_is_removed_like_ascii() -> None:
     assert max_exact_score("北京,上海", ["北京上海"]) == 1.0
     # a modifier letter apostrophe is a letter (category Lm), so it is kept
     assert max_exact_score("Oʼneill", ["O'Neill"]) == 0.0
+
+
+@pytest.mark.parametrize("quoted", ["“3.14”", "«3.14»", "‘3.14’"])
+def test_unicode_quotes_around_a_number_keep_its_value(quoted: str) -> None:
+    for score in (max_exact_score, max_f1_score):
+        assert score(quoted, ["3.14"]) == 1.0
+        assert score("3.14", [quoted]) == 1.0
+        assert score(quoted, ["314"]) == 0.0
+        assert score("314", [quoted]) == 0.0
+
+
+@pytest.mark.parametrize("quoted", ['"-3.14"', "“-3.14”", "«-3.14»"])
+def test_quotes_around_a_negative_number_keep_its_sign(quoted: str) -> None:
+    for score in (max_exact_score, max_f1_score):
+        assert score(quoted, ["-3.14"]) == 1.0
+        assert score(quoted, ["3.14"]) == 0.0
