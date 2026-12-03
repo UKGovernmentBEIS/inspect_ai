@@ -10,6 +10,8 @@ from openai.types.responses import (
     Response,
     ResponseFunctionWebSearch,
     ResponseOutputItem,
+    ResponseOutputMessage,
+    ResponseOutputText,
 )
 from openai.types.responses.response_function_web_search import Action
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -202,7 +204,10 @@ class OpenRouterAPI(OpenAICompatibleAPI):
 
     @override
     def responses_process_response(self, response: Response) -> Response:
-        response.output = [_web_search_call(item) for item in response.output]
+        response.output = [
+            _without_uncited_annotations(_web_search_call(item))
+            for item in response.output
+        ]
         return response
 
     @override
@@ -365,6 +370,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             output, call = result
             if isinstance(output, ModelOutput):
                 _apply_cache_creation_usage(output, call)
+                _add_server_tool_usage(output, call)
         return result
 
     @override
@@ -526,6 +532,20 @@ def _web_search_call(item: ResponseOutputItem) -> ResponseOutputItem:
     )
 
 
+def _without_uncited_annotations(item: ResponseOutputItem) -> ResponseOutputItem:
+    # OpenRouter also returns the pages a search found but the text does not
+    # cite as `uncited` annotations (they are the search's sources)
+    if isinstance(item, ResponseOutputMessage):
+        for content in item.content:
+            if isinstance(content, ResponseOutputText):
+                content.annotations = [
+                    annotation
+                    for annotation in content.annotations
+                    if not (annotation.model_extra or {}).get("uncited")
+                ]
+    return item
+
+
 def _web_search_item_action(extra: dict[str, Any]) -> Action | None:
     # an OpenAI style action, or else a top-level query (and sources)
     candidate: Any = extra.get("action")
@@ -543,6 +563,25 @@ def _web_search_item_action(extra: dict[str, Any]) -> Action | None:
             f"Unrecognized OpenRouter web search action: {candidate}",
         )
         return None
+
+
+def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
+    """Record OpenRouter's server tool usage and reported cost in the output metadata.
+
+    The reported cost includes per-search fees, which Inspect's cost (priced
+    from token rates) does not.
+    """
+    raw = call.response if call is not None else None
+    usage = raw.get("usage") if isinstance(raw, dict) else None
+    if not isinstance(usage, dict):
+        return
+    details = usage.get("server_tool_use_details")
+    if not isinstance(details, dict):
+        return
+    output.metadata = output.metadata or {}
+    output.metadata["server_tool_use_details"] = details
+    if isinstance(usage.get("cost"), int | float):
+        output.metadata["openrouter_cost"] = usage["cost"]
 
 
 def _requires_reasoning_content(model_name: str) -> bool:

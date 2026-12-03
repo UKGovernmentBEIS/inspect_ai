@@ -1,5 +1,7 @@
 """Tests for `web_search()` through OpenRouter's web search server tool."""
 
+import base64
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -9,7 +11,7 @@ from openai.types.responses import Response
 from test_helpers.utils import skip_if_no_openrouter
 
 from inspect_ai._util.citation import UrlCitation
-from inspect_ai._util.content import ContentText, ContentToolUse
+from inspect_ai._util.content import ContentReasoning, ContentText, ContentToolUse
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageUser,
@@ -34,7 +36,9 @@ def _function_info(name: str = "add") -> ToolInfo:
     return ToolInfo(name=name, description="A function.", parameters=ToolParams())
 
 
-def _response(output: list[dict[str, Any]]) -> Response:
+def _response(
+    output: list[dict[str, Any]], usage: dict[str, Any] | None = None
+) -> Response:
     """A Responses API response, parsed by the SDK as it parses OpenRouter's."""
     response = construct_type(
         type_=Response,
@@ -55,6 +59,7 @@ def _response(output: list[dict[str, Any]]) -> Response:
                 "output_tokens": 20,
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "total_tokens": 120,
+                **(usage or {}),
             },
         },
     )
@@ -62,8 +67,10 @@ def _response(output: list[dict[str, Any]]) -> Response:
     return response
 
 
-def _answer(text: str, url: str | None = None) -> dict[str, Any]:
-    annotations = (
+def _answer(
+    text: str, url: str | None = None, uncited: list[str] | None = None
+) -> dict[str, Any]:
+    annotations: list[dict[str, Any]] = (
         [
             {
                 "type": "url_citation",
@@ -76,6 +83,19 @@ def _answer(text: str, url: str | None = None) -> dict[str, Any]:
         if url
         else []
     )
+    # as OpenRouter returns the pages a search found that the text does not cite
+    annotations.extend(
+        {
+            "type": "url_citation",
+            "url": uncited_url,
+            "title": "Found",
+            "start_index": 0,
+            "end_index": 0,
+            "content": "Page text.",
+            "uncited": True,
+        }
+        for uncited_url in uncited or []
+    )
     return {
         "id": "msg-1",
         "type": "message",
@@ -83,6 +103,56 @@ def _answer(text: str, url: str | None = None) -> dict[str, Any]:
         "status": "completed",
         "content": [{"type": "output_text", "text": text, "annotations": annotations}],
     }
+
+
+def _openrouter_search(item_id: str, query: str, urls: list[str]) -> dict[str, Any]:
+    """A search as OpenRouter returns one it does not pass through from OpenAI."""
+    return {
+        "id": item_id,
+        "content": None,
+        "role": None,
+        "status": "completed",
+        "type": "openrouter:web_search",
+        "phase": None,
+        "action": {
+            "type": "search",
+            "query": query,
+            "sources": [{"type": "url", "url": url} for url in urls],
+        },
+    }
+
+
+def _server_tool_reasoning(item_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    """The reasoning item in which OpenRouter returns a server tool's state."""
+    encoded = base64.urlsafe_b64encode(json.dumps(state).encode()).decode()
+    return {
+        "id": item_id,
+        "summary": [],
+        "type": "reasoning",
+        "content": None,
+        "encrypted_content": f"openrouter-server-tool.{encoded.rstrip('=')}",
+        "status": "completed",
+    }
+
+
+def _exa_search_output() -> list[dict[str, Any]]:
+    """Output of a search OpenRouter ran with Exa (as seen for Claude Sonnet 4.5)."""
+    return [
+        _openrouter_search("st_tmp_1", "inspect ai release", ["https://example.com/a"]),
+        _server_tool_reasoning(
+            "rs_server_tool_1",
+            {"server_tool_call": {"v": 1, "item_id": "st_tmp_1", "result": "{}"}},
+        ),
+        _server_tool_reasoning(
+            "rs_server_tool_round_1",
+            {"server_tool_round": {"v": 1, "members": [{"item_id": "st_tmp_1"}]}},
+        ),
+        _answer(
+            "It was released.",
+            url="https://example.com/a",
+            uncited=["https://example.com/b"],
+        ),
+    ]
 
 
 async def _generate(
@@ -255,21 +325,7 @@ async def test_openrouter_search_item_recorded_as_web_search(
         monkeypatch,
         _api("anthropic/claude-sonnet-4.5"),
         [_web_search_info({"openrouter": {}})],
-        _response(
-            [
-                {
-                    "id": "ws-1",
-                    "type": "openrouter:web_search",
-                    "status": "completed",
-                    "action": {
-                        "type": "search",
-                        "query": "inspect ai release",
-                        "sources": [{"type": "url", "url": "https://example.com/a"}],
-                    },
-                },
-                _answer("It was released.", url="https://example.com/a"),
-            ]
-        ),
+        _response(_exa_search_output()),
     )
 
     content = output.message.content
@@ -277,17 +333,105 @@ async def test_openrouter_search_item_recorded_as_web_search(
     searches = [c for c in content if isinstance(c, ContentToolUse)]
     assert len(searches) == 1
     assert searches[0].tool_type == "web_search"
-    assert searches[0].id == "ws-1"
+    assert searches[0].id == "st_tmp_1"
     assert searches[0].name == "search"
-    assert "inspect ai release" in searches[0].arguments
+    arguments = json.loads(searches[0].arguments)
+    assert arguments["query"] == "inspect ai release"
+    assert arguments["sources"] == [{"type": "url", "url": "https://example.com/a"}]
     assert searches[0].error is None
 
     texts = [c for c in content if isinstance(c, ContentText)]
     assert [t.text for t in texts] == ["It was released."]
-    citations = texts[0].citations or []
-    assert [c.url for c in citations if isinstance(c, UrlCitation)] == [
+
+
+@pytest.mark.anyio
+async def test_uncited_annotations_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pages a search found but the text does not cite are not citations."""
+    output, _ = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response(_exa_search_output()),
+    )
+    content = output.message.content
+    assert isinstance(content, list)
+    text = next(c for c in content if isinstance(c, ContentText))
+    assert [c.url for c in text.citations or [] if isinstance(c, UrlCitation)] == [
         "https://example.com/a"
     ]
+
+
+@pytest.mark.anyio
+async def test_server_tool_state_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenRouter's server tool state items are kept and sent back as given."""
+    api = _api("anthropic/claude-sonnet-4.5")
+    tools = [_web_search_info({"openrouter": {}})]
+    first, _ = await _generate(monkeypatch, api, tools, _response(_exa_search_output()))
+    content = first.message.content
+    assert isinstance(content, list)
+    assert [c.signature for c in content if isinstance(c, ContentReasoning)] == [
+        "rs_server_tool_1",
+        "rs_server_tool_round_1",
+    ]
+
+    _, request = await _generate(
+        monkeypatch,
+        api,
+        tools,
+        _response([_answer("Second answer.")]),
+        input=[
+            ChatMessageUser(content="What happened today?"),
+            first.message,
+            ChatMessageUser(content="And yesterday?"),
+        ],
+    )
+    sent = {
+        i["id"]: i.get("encrypted_content")
+        for i in request["input"]
+        if i.get("type") == "reasoning"
+    }
+    expected = {
+        i["id"]: i["encrypted_content"]
+        for i in _exa_search_output()
+        if i["type"] == "reasoning"
+    }
+    assert sent == expected
+
+
+@pytest.mark.anyio
+async def test_server_tool_usage_in_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    details = {
+        "web_search_requests": 5,
+        "tool_calls_requested": 5,
+        "tool_calls_executed": 5,
+    }
+    output, _ = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response(
+            _exa_search_output(),
+            usage={"cost": 0.104846, "server_tool_use_details": details},
+        ),
+    )
+    assert output.metadata is not None
+    assert output.metadata["server_tool_use_details"] == details
+    assert output.metadata["openrouter_cost"] == 0.104846
+
+
+@pytest.mark.anyio
+async def test_no_server_tool_usage_without_searches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output, _ = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response([_answer("No search needed.")], usage={"cost": 0.001}),
+    )
+    assert "openrouter_cost" not in (output.metadata or {})
 
 
 @pytest.mark.anyio
@@ -378,12 +522,7 @@ async def test_recorded_search_replayed_as_web_search_call(
         tools,
         _response(
             [
-                {
-                    "id": "ws-1",
-                    "type": "openrouter:web_search",
-                    "status": "completed",
-                    "action": {"type": "search", "query": "first query"},
-                },
+                _openrouter_search("ws-1", "first query", []),
                 _answer("First answer."),
             ]
         ),
