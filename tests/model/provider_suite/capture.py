@@ -18,7 +18,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .fixtures import FIXTURES_DIR, WIRES, Fixture, Mode
+from .fixtures import CASE_MODES, FIXTURES_DIR, WIRES, Fixture, Mode, Response
 from .runner import PROMPT
 
 MAX_TOKENS_PROMPT = "Count from 1 to 50, separated by spaces."
@@ -159,13 +159,13 @@ def capture_anthropic_messages(
     return response, f"anthropic {anthropic.__version__}"
 
 
-def _openai_context_length(response: dict[str, Any]) -> bool:
-    error = response.get("body", {}).get("error")
+def _openai_context_length(response: Response) -> bool:
+    error = (response.body or {}).get("error")
     return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
 
 
-def _anthropic_context_length(response: dict[str, Any]) -> bool:
-    error = response.get("body", {}).get("error")
+def _anthropic_context_length(response: Response) -> bool:
+    error = (response.body or {}).get("error")
     return (
         isinstance(error, dict)
         and error.get("type") == "invalid_request_error"
@@ -179,6 +179,14 @@ CONTEXT_LENGTH_ERRORS = {
 }
 """Whether a response is the wire's rejection of a prompt that is too long."""
 
+STOP_REASONS = {
+    ("openai-chat", "ok"): "stop",
+    ("openai-chat", "max_tokens"): "length",
+    ("anthropic-messages", "ok"): "end_turn",
+    ("anthropic-messages", "max_tokens"): "max_tokens",
+}
+"""The wire stop reason an `ok` or `max_tokens` capture must end with."""
+
 CAPTURES = {
     "openai-chat": capture_openai_chat,
     "anthropic-messages": capture_anthropic_messages,
@@ -188,6 +196,28 @@ DEFAULT_MODELS = {
     "openai-chat": "gpt-4.1",
     "anthropic-messages": "claude-sonnet-4-6",
 }
+
+
+def _check_case(wire: str, case: str, fixture: Fixture) -> None:
+    """Refuse a response that is not the case the capture asked for."""
+    status = fixture.response.status
+    if case == "model_length":
+        if not CONTEXT_LENGTH_ERRORS[wire](fixture.response):
+            raise RuntimeError(
+                f"a model_length capture got HTTP {status}, not a rejection of "
+                "a prompt that is too long; nothing was written"
+            )
+        return
+    if status != 200:
+        raise RuntimeError(f"a {case} capture got HTTP {status}; nothing was written")
+    stop_reason = WIRES[wire].stop_reason(fixture)
+    if stop_reason != STOP_REASONS[(wire, case)]:
+        raise RuntimeError(
+            f"a {case} capture ended with {stop_reason!r}, not "
+            f"{STOP_REASONS[(wire, case)]!r}; nothing was written"
+        )
+    if not WIRES[wire].text(fixture):
+        raise RuntimeError(f"a {case} capture has no text; nothing was written")
 
 
 def capture(
@@ -203,18 +233,10 @@ def capture(
     """Capture one fixture and write it to `directory/<wire>/`."""
     if case not in CAPTURABLE:
         raise ValueError(f"case {case!r} is not captured on request")
+    if mode not in CASE_MODES[case]:
+        raise ValueError(f"no scenario runs a {case} fixture in mode {mode!r}")
     model = model or DEFAULT_MODELS[wire]
     response, sdk_version = CAPTURES[wire](case, mode, model, base_url, context_tokens)
-    if case == "model_length":
-        if not CONTEXT_LENGTH_ERRORS[wire](response):
-            raise RuntimeError(
-                f"a model_length capture got HTTP {response['status']}, not a "
-                f"rejection of a prompt that is too long; nothing was written"
-            )
-    elif response["status"] != 200:
-        raise RuntimeError(
-            f"a {case} capture got HTTP {response['status']}; nothing was written"
-        )
     fixture = {
         "wire": wire,
         "case": case,
@@ -228,7 +250,7 @@ def capture(
         "response": response,
     }
     # refuse what the suite would refuse, before anything is written
-    Fixture.model_validate(fixture)
+    _check_case(wire, case, Fixture.model_validate(fixture))
     path = directory / wire / f"{case}.recorded.{mode}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(fixture, indent=2, ensure_ascii=False) + "\n")

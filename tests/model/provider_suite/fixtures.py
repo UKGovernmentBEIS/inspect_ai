@@ -48,11 +48,13 @@ CASE_MODES: dict[str, tuple[Mode, ...]] = {
 class Usage(NamedTuple):
     input_tokens: int
     output_tokens: int
+    total_tokens: int | None = None
+    """Set when the wire reports a total."""
 
 
 @dataclass(frozen=True)
 class Wire:
-    """A wire format: its generate endpoints, header allowlist and usage reader."""
+    """A wire format: its generate endpoints, header allowlist and payload readers."""
 
     name: str
     endpoints: frozenset[str]
@@ -67,6 +69,64 @@ class Wire:
     def usage(self, fixture: Fixture) -> Usage | None:
         """Token usage a fixture reports, or None when it reports none."""
         return _USAGE_READERS[self.name](fixture.response)
+
+    def text(self, fixture: Fixture) -> str:
+        """The text of the response's first choice or message."""
+        return _TEXT_READERS[self.name](fixture.response)
+
+    def stop_reason(self, fixture: Fixture) -> str | None:
+        """The wire's own stop reason (`finish_reason`, `stop_reason`)."""
+        return _STOP_READERS[self.name](fixture.response)
+
+
+def _dicts(response: Response) -> list[dict[str, Any]]:
+    return [e.data for e in response.events or [] if isinstance(e.data, dict)]
+
+
+def _openai_chat_text(response: Response) -> str:
+    if response.body is not None:
+        return response.body["choices"][0]["message"].get("content") or ""
+    return "".join(
+        choice["delta"].get("content") or ""
+        for data in _dicts(response)
+        for choice in data.get("choices", [])
+        if choice.get("index", 0) == 0
+    )
+
+
+def _openai_chat_stop_reason(response: Response) -> str | None:
+    if response.body is not None:
+        return response.body["choices"][0].get("finish_reason")
+    reasons = [
+        choice["finish_reason"]
+        for data in _dicts(response)
+        for choice in data.get("choices", [])
+        if choice.get("finish_reason")
+    ]
+    return reasons[-1] if reasons else None
+
+
+def _anthropic_messages_text(response: Response) -> str:
+    if response.body is not None:
+        blocks = response.body.get("content", [])
+        return "".join(b["text"] for b in blocks if b.get("type") == "text")
+    return "".join(
+        data["delta"]["text"]
+        for data in _dicts(response)
+        if data.get("type") == "content_block_delta"
+        and data["delta"].get("type") == "text_delta"
+    )
+
+
+def _anthropic_messages_stop_reason(response: Response) -> str | None:
+    if response.body is not None:
+        return response.body.get("stop_reason")
+    reasons = [
+        data["delta"]["stop_reason"]
+        for data in _dicts(response)
+        if data.get("type") == "message_delta" and data["delta"].get("stop_reason")
+    ]
+    return reasons[-1] if reasons else None
 
 
 def _openai_chat_usage(response: Response) -> Usage | None:
@@ -84,7 +144,11 @@ def _openai_chat_usage(response: Response) -> Usage | None:
     cached = (details.get("cached_tokens") or 0) + (
         details.get("cache_write_tokens") or 0
     )
-    return Usage(usage["prompt_tokens"] - cached, usage["completion_tokens"])
+    return Usage(
+        usage["prompt_tokens"] - cached,
+        usage["completion_tokens"],
+        usage.get("total_tokens"),
+    )
 
 
 def _anthropic_messages_usage(response: Response) -> Usage | None:
@@ -112,6 +176,16 @@ def _anthropic_messages_usage(response: Response) -> Usage | None:
 _USAGE_READERS = {
     "openai-chat": _openai_chat_usage,
     "anthropic-messages": _anthropic_messages_usage,
+}
+
+_TEXT_READERS = {
+    "openai-chat": _openai_chat_text,
+    "anthropic-messages": _anthropic_messages_text,
+}
+
+_STOP_READERS = {
+    "openai-chat": _openai_chat_stop_reason,
+    "anthropic-messages": _anthropic_messages_stop_reason,
 }
 
 _RETRY_HEADERS = frozenset({"retry-after", "retry-after-ms", "x-should-retry"})
@@ -241,7 +315,9 @@ class Fixture(_Strict):
         wire = WIRES.get(self.wire)
         if wire is None:
             raise ValueError(f"unknown wire {self.wire!r}")
-        for header in self.response.headers:
+        for header, value in self.response.headers.items():
+            if not value.isascii():
+                raise ValueError(f"header {header!r} has a non-ASCII value")
             if header != header.lower():
                 raise ValueError(f"header {header!r} must be lowercase")
             if header not in wire.allowed_headers:

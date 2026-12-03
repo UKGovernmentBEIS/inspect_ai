@@ -28,7 +28,7 @@ GAPS: list[Gap] = [
         "streamed",
         "ok.recorded.streamed",
         "inspect",
-        TRACKING,
+        "https://github.com/UKGovernmentBEIS/inspect_ai/pull/6953",
         raises=AssertionError,
         origin="anthropic",
     ),

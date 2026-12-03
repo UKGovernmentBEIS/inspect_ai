@@ -22,7 +22,7 @@ from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
 from .adapters import Adapter
 from .fixtures import WIRES, Fixture, Mode
 from .player import Delivery, Player, PlayerError
-from .scenarios import Gap, SuiteTest, Variant
+from .scenarios import Gap, GapCheck, SuiteTest, Variant
 
 PROMPT = "Reply with a short greeting."
 
@@ -85,6 +85,8 @@ def model_for(
 
 def is_gap_failure(gap: Gap, ex: BaseException) -> bool:
     """Whether `ex` is the failure `gap` records: its type, raised in its origin."""
+    if gap.raises is None or gap.origin is None:
+        return False
     if not isinstance(ex, gap.raises) or isinstance(ex, PlayerError):
         return False
     tb = ex.__traceback__
@@ -94,6 +96,19 @@ def is_gap_failure(gap: Gap, ex: BaseException) -> bool:
         tb = tb.tb_next
     module = str(tb.tb_frame.f_globals.get("__name__", ""))
     return module == gap.origin or module.startswith(gap.origin + ".")
+
+
+def named_check(test: SuiteTest, check: GapCheck, passed: bool, message: str) -> None:
+    """Assert a result check a gap can name.
+
+    When the test's gap names it, its failure ends the test as an expected
+    failure, so callers run it after every hard check.
+    """
+    if passed:
+        return
+    if test.gap is not None and test.gap.check == check:
+        pytest.xfail(f"gap: {test.gap.bug}: {message}")
+    raise AssertionError(message)
 
 
 async def generate(
@@ -165,9 +180,14 @@ async def _recover(
             gap=test.gap,
         )
     assert outcome(outputs[0]) == expected
-    assert len(retries) == 1, f"expected one retry, got {retries}"
-    if kind is not None:
-        assert retries == [kind]
+    reported = len(retries) == 1 and (kind is None or retries == [kind])
+    expected_kind = kind or "any kind"
+    named_check(
+        test,
+        "retry_reported",
+        reported,
+        f"expected one retry of {expected_kind} reported, got {retries}",
+    )
 
 
 async def _rate_limit(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,12 +255,15 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
             test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
         )
     output = outputs[0]
+    wire = WIRES[test.adapter.wire]
     assert output.stop_reason == "max_tokens"
-    assert output.completion, "expected the partial text"
-    usage = WIRES[test.adapter.wire].usage(test.fixture)
+    assert output.completion == wire.text(test.fixture)
+    usage = wire.usage(test.fixture)
     assert usage is not None, f"{test.fixture.name} reports no usage"
     assert output.usage is not None
-    assert (output.usage.input_tokens, output.usage.output_tokens) == usage
+    assert (output.usage.input_tokens, output.usage.output_tokens) == usage[:2]
+    if usage.total_tokens is not None:
+        assert output.usage.total_tokens == usage.total_tokens
     assert retries == []
 
 

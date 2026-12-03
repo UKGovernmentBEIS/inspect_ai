@@ -33,11 +33,13 @@ entry with a reason. `test_matrix_is_complete` fails otherwise. Adding a
 scenario row turns every adapter's cell red until each has a fixture or an
 entry; adding an adapter shows its whole row.
 
-A gap names one test by its fixture and variant, and the exception the
-provider raises in the call under test, with the package it comes from. Only
-that exception makes the test an expected failure: any other failure, such
-as a baseline that fails or a player error, fails the test. When a fix makes
-the test pass, it fails until the gap entry is removed.
+A gap names one test by its fixture and variant, and how it fails: either
+the exception the provider raises in the call under test, with the package
+it comes from, or a named result check (`retry_reported`, for a retry that
+works but is not reported). Only that failure makes the test an expected
+failure: any other failure, such as a baseline that fails, a wrong output
+or a player error, fails the test. When a fix makes the test pass, it fails
+until the gap entry is removed.
 
 ## Fixtures
 
@@ -84,7 +86,8 @@ date, model and SDK version. `model_length` sends a prompt of
 `--context-tokens` words; set it above the model's context window (the
 current fixtures used 1,100,000 for `gpt-4.1` and 1,500,000 for
 `claude-sonnet-4-6`). The script writes nothing when the response is not
-what the case asks for: a 200 for `ok` and `max_tokens`, the wire's
+what the case asks for: a 200 with text that ends normally for `ok`, a 200
+with text cut at the token limit for `max_tokens`, the wire's
 prompt-too-long rejection for `model_length`. A wire has one `ok` per mode,
 so delete the `ok` fixture a capture replaces.
 

@@ -52,13 +52,19 @@ SCENARIOS: dict[str, Scenario] = {
 }
 
 
+GapCheck = Literal["retry_reported"]
+"""Result checks a gap can name. `retry_reported`: rows 1 to 5 report exactly
+one retry, of the row's kind."""
+
+
 @dataclass(frozen=True)
 class Gap:
-    """A test the provider fails today, and the exception it fails with.
+    """A test the provider fails today, and how it fails.
 
-    Only that exception, raised in `origin` during the call under test, is
-    an expected failure. Any other failure fails the test, and so does the
-    test passing.
+    A gap names either an exception (`raises`, raised in `origin` during the
+    call under test) or a result check (`check`). Only that failure is
+    expected: every other check stays hard (a named result check runs after
+    the scenario's other checks), and the test passing fails it.
     """
 
     adapter: str
@@ -69,11 +75,21 @@ class Gap:
 
     variant: Variant | None
     bug: str
-    """Link to the bug filed for it."""
+    """Link to the bug filed for it, or the PR fixing it."""
 
-    raises: type[BaseException]
-    origin: str
+    raises: type[BaseException] | None = None
+    origin: str | None = None
     """The package or module whose code raises it, such as `anthropic`."""
+
+    check: GapCheck | None = None
+
+    def __post_init__(self) -> None:
+        exception = self.raises is not None and self.origin is not None
+        partial = (self.raises is None) != (self.origin is None)
+        if partial or exception == (self.check is not None):
+            raise ValueError(
+                "a gap names either an exception (raises and origin) or a check"
+            )
 
 
 @dataclass(frozen=True)

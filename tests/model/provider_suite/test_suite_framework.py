@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -13,7 +15,9 @@ import httpx
 import pytest
 from test_helpers.utils import skip_if_trio
 
+from . import capture as capture_module
 from . import player as player_module
+from . import runner as runner_module
 from .adapters import ADAPTERS
 from .capture import _events, capture
 from .fixtures import (
@@ -27,7 +31,7 @@ from .fixtures import (
 )
 from .matrix import GAPS
 from .player import Delivery, Player, PlayerError, bypass_proxies
-from .runner import run
+from .runner import Outcome, run
 from .scenarios import Gap, Missing, SuiteTest, check_matrix, plan
 
 OPENAI_OK = load_fixture(
@@ -80,6 +84,10 @@ def _write(directory: Path, name: str, fixture: dict[str, Any]) -> Path:
         (
             {"mode": "both", "response": {"status": 200, "events": [{"data": {}}]}},
             "stream payload",
+        ),
+        (
+            {"response": {"status": 503, "headers": {"x-request-id": "Ā"}, "body": {}}},
+            "non-ASCII",
         ),
         ({"case": "model_length", "mode": "streamed"}, "no scenario runs"),
         ({"case": "bad_request", "mode": "streamed"}, "no scenario runs"),
@@ -373,3 +381,191 @@ def test_openai_usage_excludes_cached_tokens(streamed: bool) -> None:
         )
     )
     assert WIRES["openai-chat"].usage(fixture) == Usage(1024, 10)
+
+
+RATE_LIMIT = "openai-rate_limit-streamed-rate_limit.slow_down.both-inspect"
+RETRY_GAP = Gap(
+    "openai",
+    "rate_limit",
+    "streamed",
+    "rate_limit.slow_down.both",
+    "inspect",
+    "bug",
+    check="retry_reported",
+)
+
+
+@contextmanager
+def _no_retry_reports(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    yield []
+
+
+def test_gap_names_an_exception_or_a_check() -> None:
+    cases: list[dict[str, Any]] = [
+        {},
+        {"raises": AssertionError},
+        {"raises": AssertionError, "origin": "x", "check": "retry_reported"},
+    ]
+    for fields in cases:
+        with pytest.raises(ValueError, match="either an exception"):
+            Gap("openai", "rate_limit", "streamed", "f", None, "bug", **fields)
+
+
+@skip_if_trio
+async def test_check_gap_expects_a_missing_retry_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner_module, "recorded_retries", _no_retry_reports)
+    test = replace(_suite_test(RATE_LIMIT), gap=RETRY_GAP)
+    with pytest.raises(pytest.xfail.Exception, match="expected one retry"):
+        await run(test, monkeypatch)
+
+
+@skip_if_trio
+async def test_missing_retry_report_fails_without_a_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner_module, "recorded_retries", _no_retry_reports)
+    with pytest.raises(AssertionError, match="expected one retry"):
+        await run(_suite_test(RATE_LIMIT), monkeypatch)
+
+
+@skip_if_trio
+async def test_check_gap_keeps_the_output_check_hard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def other_baseline(*args: Any) -> Outcome:
+        return Outcome("something else", "stop", 1, 1)
+
+    monkeypatch.setattr(runner_module, "recorded_retries", _no_retry_reports)
+    monkeypatch.setattr(runner_module, "baseline", other_baseline)
+    test = replace(_suite_test(RATE_LIMIT), gap=RETRY_GAP)
+    with pytest.raises(AssertionError) as info:
+        await run(test, monkeypatch)
+    assert "expected one retry" not in str(info.value)
+
+
+@skip_if_trio
+async def test_check_gap_fails_on_an_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad_request = next(
+        f
+        for f in load_fixtures()
+        if f.wire == "openai-chat" and f.case == "bad_request"
+    )
+    test = replace(_suite_test(RATE_LIMIT), ok=bad_request, gap=RETRY_GAP)
+    with pytest.raises(BaseException) as info:
+        await run(test, monkeypatch)
+    assert not isinstance(info.value, pytest.xfail.Exception)
+
+
+@skip_if_trio
+async def test_check_gap_on_a_passing_test_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test = replace(_suite_test(RATE_LIMIT), gap=RETRY_GAP)
+    with pytest.raises(pytest.fail.Exception, match="remove its gap entry"):
+        await run(test, monkeypatch)
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "field,change",
+    [
+        ("completion", "1 2 3 4 6 "),
+        ("input_tokens", 1),
+        ("output_tokens", 1),
+        ("total_tokens", 1),
+    ],
+)
+async def test_max_tokens_checks_text_and_usage_against_the_fixture(
+    field: str, change: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generate = runner_module.generate
+
+    async def altered(*args: Any, **kwargs: Any) -> Any:
+        outputs, player = await generate(*args, **kwargs)
+        output = outputs[0]
+        if field == "completion":
+            output.completion = change
+        else:
+            assert output.usage is not None
+            setattr(output.usage, field, getattr(output.usage, field) + change)
+        return outputs, player
+
+    monkeypatch.setattr(runner_module, "generate", altered)
+    test = _suite_test(
+        "openai-max_tokens-non_streamed-max_tokens.recorded.non_streamed"
+    )
+    with pytest.raises(AssertionError):
+        await run(test, monkeypatch)
+
+
+@skip_if_trio
+async def test_player_records_its_own_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken(*args: Any) -> None:
+        raise RuntimeError("cannot encode")
+
+    monkeypatch.setattr(player_module, "_write_delivery", broken)
+    async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(httpx.RemoteProtocolError):
+                await client.post(player.base_url + "/v1/chat/completions", json={})
+    with pytest.raises(PlayerError, match="the player failed: RuntimeError"):
+        player.check()
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "wire,case,served,message",
+    [
+        (
+            "openai-chat",
+            "max_tokens",
+            "openai-chat/ok.recorded.non_streamed.json",
+            "ended with 'stop'",
+        ),
+        (
+            "anthropic-messages",
+            "ok",
+            "anthropic-messages/content_filter.refusal.non_streamed.json",
+            "ended with 'refusal'",
+        ),
+    ],
+)
+async def test_capture_refuses_another_stop_reason(
+    wire: str,
+    case: str,
+    served: str,
+    message: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    fixture = load_fixture(Path(__file__).parent / "fixtures" / served)
+    existing = tmp_path / wire / f"{case}.recorded.non_streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+    async with Player(WIRES[wire], [Delivery(fixture)]) as player:
+        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        with pytest.raises(RuntimeError, match=message):
+            await anyio.to_thread.run_sync(
+                lambda: capture(
+                    wire, case, "non_streamed", base_url=base_url, directory=tmp_path
+                )
+            )
+    player.check()
+    assert existing.read_text() == "previous capture"
+
+
+def test_capture_refuses_a_mode_no_scenario_runs_before_any_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_request(*args: Any) -> Any:
+        raise AssertionError("a request was sent")
+
+    monkeypatch.setitem(capture_module.CAPTURES, "openai-chat", no_request)
+    with pytest.raises(ValueError, match="no scenario runs"):
+        capture("openai-chat", "model_length", "streamed", directory=tmp_path)
+    assert not any(tmp_path.iterdir())

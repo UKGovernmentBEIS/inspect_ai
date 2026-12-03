@@ -125,6 +125,8 @@ class Player:
         except (ConnectionError, asyncio.IncompleteReadError):
             # the client went away (for example, it gave up on a held request)
             pass
+        except Exception as ex:
+            self.errors.append(f"the player failed: {ex!r}")
         finally:
             self._handlers.discard(task)
             writer.close()
