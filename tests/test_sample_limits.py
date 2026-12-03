@@ -26,6 +26,7 @@ from inspect_ai._util.working import (
     add_sample_wait,
     report_sample_waiting_time,
     sample_clock,
+    sample_waiting_time,
 )
 from inspect_ai.agent import sandbox_agent_bridge
 from inspect_ai.approval import (
@@ -392,18 +393,18 @@ def test_turn_limit():
     )
 
     log = eval(task, model=model)[0]
-    # turn_limit(2) allows 2 generations; the 3rd records the turn and exceeds.
+    # turn_limit(2) allows 2 generations; the 3rd is refused before dispatch.
     total_generations = sum(
         usage.total_tokens for usage in log.stats.model_usage.values()
     )
-    assert total_generations == 3
+    assert total_generations == 2
     check_limit_event(log, "turn")
     # The limit which halted the sample is recorded on the sample.
     assert log.samples
     assert log.samples[0].limit is not None
     assert log.samples[0].limit.type == "turn"
     assert log.samples[0].limit.limit == turn_limit
-    assert log.samples[0].limit.reason == "Turn limit exceeded. value: 3; limit: 2"
+    assert log.samples[0].limit.reason == "Turn limit reached. value: 2; limit: 2"
 
 
 def test_turn_limit_does_not_apply_to_scorer():
@@ -947,6 +948,12 @@ class _FlakyAPI(ModelAPI):
         self.return_call = return_call
         self.usage = usage
         self.attempts: dict[str, int] = {}
+        # when set, each attempt sets `started` and lasts until `until` is set
+        # (instead of `attempt_seconds`)
+        self.started: anyio.Event | None = None
+        self.until: anyio.Event | None = None
+        # start and end of each attempt, on the sample clock
+        self.attempt_times: list[tuple[float, float]] = []
 
     async def generate(
         self,
@@ -983,7 +990,14 @@ class _FlakyAPI(ModelAPI):
 
     async def _attempt(self, key: str) -> None:
         self.attempts[key] = self.attempts.get(key, 0) + 1
-        await anyio.sleep(self.attempt_seconds)
+        start = sample_clock()
+        if self.started is not None:
+            self.started.set()
+        if self.until is not None:
+            await self.until.wait()
+        else:
+            await anyio.sleep(self.attempt_seconds)
+        self.attempt_times.append((start, sample_clock()))
         if self.attempts[key] <= self.fail_times:
             raise _FlakyError(f"attempt {self.attempts[key]} failed")
 
@@ -1456,10 +1470,11 @@ def test_human_input_is_waiting() -> None:
 
 
 @tool
-def _second_tool() -> Tool:
+def _second_tool(started: anyio.Event, until: anyio.Event) -> Tool:
     async def execute() -> str:
-        """Tool that runs for one second."""
-        await anyio.sleep(1.0)
+        """Tool that runs until `until` is set."""
+        started.set()
+        await until.wait()
         return "done"
 
     return execute
@@ -1475,11 +1490,19 @@ def test_sibling_work_during_backoff_is_working(
     def backoff_beside_work() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             flaky = get_model("flakytiming/m", fail_times=1, memoize=False)
-            slow = get_model("flakytiming/m", attempt_seconds=1.0, memoize=False)
+            slow = get_model("flakytiming/m", memoize=False)
+            assert isinstance(slow.api, _FlakyAPI)
+            # the sibling's work is in flight from before the retried call
+            # starts until after it returns, so it covers the failed attempt
+            # and the backoff whatever the scheduling
+            started, until = anyio.Event(), anyio.Event()
+            slow.api.started, slow.api.until = started, until
 
             async def work() -> None:
                 if sibling == "tool":
-                    await execute_tools(_tool_calls("_second_tool"), [_second_tool()])
+                    await execute_tools(
+                        _tool_calls("_second_tool"), [_second_tool(started, until)]
+                    )
                 elif sibling == "count_tokens":
                     await slow.count_tokens("slow")
                 elif sibling == "compact":
@@ -1488,11 +1511,13 @@ def test_sibling_work_during_backoff_is_working(
                     await slow.generate("slow")
 
             async def retried() -> None:
+                await started.wait()
                 await flaky.generate("flaky")
+                until.set()
 
-            # the retried attempt and its backoff (0.1 s + 0.3 s) end
-            # well inside the sibling's one second of work
-            await tg_collect([work, retried])
+            # fail rather than hang if the two calls cannot run side by side
+            with anyio.fail_after(30):
+                await tg_collect([work, retried])
             return state
 
         return solve
@@ -1538,30 +1563,42 @@ def test_late_wait_after_generate_in_tool_is_waiting(
 
 def test_semaphore_wait_beside_generate_is_working(flaky_model: None) -> None:
     """A task queued on a semaphore while its holder generates is charged."""
+    times: dict[str, float] = {}
 
     @solver
     def queued_beside_generate() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             model = get_model("flakytiming/m", attempt_seconds=0.5, memoize=False)
-            held = anyio.Event()
+            assert isinstance(model.api, _FlakyAPI)
+            held, queued = anyio.Event(), anyio.Event()
 
             async def holder() -> None:
                 async with concurrency("working-time-generate", 1):
                     held.set()
+                    # the waiter's wait is open before the attempt starts
+                    await queued.wait()
                     await model.generate("held")
 
             async def waiter() -> None:
                 await held.wait()
+                times["queued"] = sample_clock()
+                queued.set()
                 async with concurrency("working-time-generate", 1):
-                    pass
+                    times["acquired"] = sample_clock()
 
             await tg_collect([holder, waiter])
+            ((times["start"], times["end"]),) = model.api.attempt_times
+            times["waiting"] = sample_waiting_time(times["start"], times["end"])
             return state
 
         return solve
 
-    sample = _run_timing_solver(queued_beside_generate())
-    assert _waiting(sample) < 0.1
+    _run_timing_solver(queued_beside_generate())
+    # the second task was queued for the whole attempt
+    assert times["queued"] < times["start"] and times["end"] < times["acquired"]
+    # The attempt is working. The time around it (the model call's plumbing
+    # and the semaphore handoffs) is waiting, and grows under CPU load.
+    assert times["waiting"] < 0.001
 
 
 def test_model_approver_generate_is_waiting(flaky_model: None) -> None:
@@ -1732,4 +1769,4 @@ def test_live_anthropic_working_time() -> None:
 
 @skip_if_no_google
 def test_live_google_working_time() -> None:
-    _check_live_working_time("google/gemini-2.5-flash")
+    _check_live_working_time("google/gemini-3.5-flash-lite")

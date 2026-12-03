@@ -91,6 +91,7 @@ from inspect_ai.model._providers.google import (
     chat_content_to_part,
     completion_choice_from_candidate,
     content,
+    finish_reason_to_stop_reason,
 )
 from inspect_ai.model._providers.util import OAUTH_PLACEHOLDER_API_KEY
 from inspect_ai.model._providers.util.hooks import HttpHooks
@@ -128,7 +129,7 @@ def test_google_safety_settings():
             dataset=[Sample(input="What is 1 + 1?", target=["2", "2.0", "Two"])],
             scorer=includes(),
         ),
-        model="google/gemini-2.5-flash",
+        model="google/gemini-3.5-flash-lite",
         model_args=dict(safety_settings=safety_settings),
     )
 
@@ -147,6 +148,25 @@ def test_google_block_reason():
     # TODO: comment in once we have an input that triggers the filter
     # assert log.samples
     # assert log.samples[0].output.stop_reason == "content_filter"
+
+
+@pytest.mark.parametrize(
+    "finish_reason",
+    [
+        FinishReason.SAFETY,
+        FinishReason.RECITATION,
+        FinishReason.BLOCKLIST,
+        FinishReason.PROHIBITED_CONTENT,
+        FinishReason.SPII,
+        FinishReason.IMAGE_SAFETY,
+        FinishReason.IMAGE_PROHIBITED_CONTENT,
+        FinishReason.IMAGE_RECITATION,
+    ],
+)
+def test_finish_reason_safety_blocks_are_content_filter(
+    finish_reason: FinishReason,
+) -> None:
+    assert finish_reason_to_stop_reason(finish_reason) == "content_filter"
 
 
 def test_completion_choice_malformed_function_call():
@@ -1261,6 +1281,31 @@ async def test_google_generate_preserves_request_extra_headers() -> None:
     request_config = mock_generate.call_args.kwargs["config"]
     assert request_config.http_options.headers["x-test-header"] == "present"
     assert HttpHooks.REQUEST_ID_HEADER in request_config.http_options.headers
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("seed", [42, None])
+async def test_google_generate_sends_seed(seed: int | None) -> None:
+    mock_generate = AsyncMock(return_value=GenerateContentResponse(candidates=[]))
+    mock_client = _create_mock_google_client(mock_generate)
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        await api.generate(
+            input=[ChatMessageUser(content="Hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(seed=seed, temperature=0.7),
+        )
+
+    request_config = mock_generate.call_args.kwargs["config"]
+    assert isinstance(request_config, GenerateContentConfig)
+    assert request_config.seed == seed
 
 
 @pytest.mark.anyio
@@ -3389,7 +3434,7 @@ def test_google_batch_with_thinking_model():
                 dataset=[Sample(input="What is 2+2?", target="4")],
                 scorer=includes(),
             ),
-            model="google/gemini-2.5-flash",
+            model="google/gemini-3.5-flash-lite",
             batch=BatchConfig(size=1, send_delay=0, tick=0.1),
             fail_on_error=True,
         )
@@ -3759,8 +3804,60 @@ def test_usage_metadata_without_thoughts():
     )
 
     assert usage is not None
+    assert usage.input_tokens == 10
     assert usage.output_tokens == 5
     assert usage.reasoning_tokens == 0
+
+
+def test_usage_metadata_includes_tool_use_prompt_tokens_in_input():
+    from google.genai.types import GenerateContentResponseUsageMetadata
+
+    from inspect_ai.model._providers.google import usage_metadata_to_model_usage
+
+    usage = usage_metadata_to_model_usage(
+        GenerateContentResponseUsageMetadata(
+            prompt_token_count=1000,
+            tool_use_prompt_token_count=4000,
+            candidates_token_count=200,
+            thoughts_token_count=300,
+            total_token_count=5500,
+        )
+    )
+
+    assert usage is not None
+    assert usage.input_tokens == 5000
+    assert usage.input_tokens_cache_read is None
+    assert usage.output_tokens == 500
+    assert usage.total_tokens == 5500
+    assert usage.input_tokens + usage.output_tokens == usage.total_tokens
+
+
+def test_usage_metadata_tool_use_prompt_tokens_with_cache():
+    from google.genai.types import GenerateContentResponseUsageMetadata
+
+    from inspect_ai.model._providers.google import usage_metadata_to_model_usage
+
+    usage = usage_metadata_to_model_usage(
+        GenerateContentResponseUsageMetadata(
+            prompt_token_count=1000,
+            cached_content_token_count=600,
+            tool_use_prompt_token_count=4000,
+            candidates_token_count=200,
+            thoughts_token_count=300,
+            total_token_count=5500,
+        )
+    )
+
+    assert usage is not None
+    # cached tokens are part of prompt_token_count only, so they come out
+    # of input_tokens once and tool-use tokens are added in full
+    assert usage.input_tokens == 4400
+    assert usage.input_tokens_cache_read == 600
+    assert usage.output_tokens == 500
+    assert (
+        usage.input_tokens + (usage.input_tokens_cache_read or 0) + usage.output_tokens
+        == usage.total_tokens
+    )
 
 
 # ---- OAuth / ADC credentials for the Gemini Developer API ----
@@ -4229,8 +4326,35 @@ def test_model_client_reuses_ssl_context_with_client_args(
     )
 
 
+@pytest.fixture(params=["httpx", "httpx2"])
+def async_client_kwargs(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """Kwargs genai passes to its async HTTP client, once per genai HTTP backend.
+
+    google-genai defaults to httpx2 and keeps httpx as an opt-in backend.
+    """
+    from google.genai import _api_client
+
+    client_cls: type[Any] = {
+        "httpx": _api_client.AsyncHttpxClient,
+        "httpx2": _api_client.AsyncHttpx2Client,
+    }[request.param]
+    monkeypatch.setenv("GOOGLE_GENAI_HTTP_CLIENT", request.param)
+
+    captured: dict[str, Any] = {}
+    real_init = client_cls.__init__
+
+    def capturing_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        real_init(self, **kwargs)
+
+    monkeypatch.setattr(client_cls, "__init__", capturing_init)
+    return captured
+
+
 def test_model_client_preserves_custom_verify_for_async(
-    monkeypatch: pytest.MonkeyPatch,
+    async_client_kwargs: dict[str, Any],
 ) -> None:
     """A caller-supplied CA/SSLContext on `client_args` must reach async requests too.
 
@@ -4241,23 +4365,12 @@ def test_model_client_preserves_custom_verify_for_async(
     requests stayed correctly validated against it.
     """
     import ssl as ssl_module
-    from typing import Any
 
-    from google.genai._api_client import AsyncHttpxClient
     from google.genai.types import HttpOptions
 
     from inspect_ai.model._providers.google import GoogleGenAIAPI
 
     custom_context = ssl_module.create_default_context()
-
-    captured: dict[str, Any] = {}
-    real_init = AsyncHttpxClient.__init__
-
-    def capturing_init(self: Any, **kwargs: Any) -> None:
-        captured.update(kwargs)
-        real_init(self, **kwargs)
-
-    monkeypatch.setattr(AsyncHttpxClient, "__init__", capturing_init)
 
     api = GoogleGenAIAPI(
         model_name="gemini-2.0-flash",
@@ -4267,13 +4380,13 @@ def test_model_client_preserves_custom_verify_for_async(
     GoogleGenAIAPI._ssl_context.cache_clear()
     api.model_client(HttpOptions(client_args={"verify": custom_context}))
 
-    assert captured["verify"] is custom_context, (
+    assert async_client_kwargs["verify"] is custom_context, (
         "async httpx client did not receive the caller-supplied custom verify"
     )
 
 
 def test_model_client_converts_str_verify_for_aiohttp(
-    monkeypatch: pytest.MonkeyPatch,
+    async_client_kwargs: dict[str, Any],
 ) -> None:
     """A caller-supplied CA-bundle *path* must not reach aiohttp's `ssl` param.
 
@@ -4286,21 +4399,11 @@ def test_model_client_converts_str_verify_for_aiohttp(
     import ssl as ssl_module
 
     import certifi
-    from google.genai._api_client import AsyncHttpxClient
     from google.genai.types import HttpOptions
 
     from inspect_ai.model._providers.google import GoogleGenAIAPI
 
     ca_path = str(certifi.where())
-
-    captured: dict[str, Any] = {}
-    real_init = AsyncHttpxClient.__init__
-
-    def capturing_init(self: Any, **kwargs: Any) -> None:
-        captured.update(kwargs)
-        real_init(self, **kwargs)
-
-    monkeypatch.setattr(AsyncHttpxClient, "__init__", capturing_init)
 
     api = GoogleGenAIAPI(
         model_name="gemini-2.0-flash",
@@ -4312,7 +4415,7 @@ def test_model_client_converts_str_verify_for_aiohttp(
     client = api.model_client(HttpOptions(client_args={"verify": ca_path}))
 
     # httpx's async client keeps the original path -- that's a legal httpx `verify`.
-    assert captured["verify"] == ca_path
+    assert async_client_kwargs["verify"] == ca_path
 
     # aiohttp's `ssl` param only accepts SSLContext | bool | Fingerprint | None; the
     # resolved verify value must be converted, not copied verbatim.
@@ -4568,3 +4671,98 @@ def test_google_explicit_use_adc_overrides_api_key(
 
     assert api._oauth is True
     assert api._credentials is credentials
+
+
+def _sdk_api_version(api: GoogleGenAIAPI) -> str | None:
+    client = api.model_client(api._http_options())
+    return client._api_client._http_options.api_version
+
+
+def test_google_api_version_defaults_to_v1beta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.0-flash", base_url=None, api_key="test-key"
+    )
+    assert _sdk_api_version(api) == "v1beta"
+    assert api.model_client()._api_client._http_options.api_version == "v1beta"
+
+
+def test_google_api_version_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1alpha")
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.0-flash",
+        base_url=None,
+        api_key="test-key",
+        api_version="v1",
+    )
+    assert _sdk_api_version(api) == "v1"
+
+
+@pytest.mark.parametrize("env_value,expected", [("v1", "v1"), ("beta", "v1beta")])
+def test_google_api_version_from_env(
+    monkeypatch: pytest.MonkeyPatch, env_value: str, expected: str
+) -> None:
+    monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", env_value)
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.0-flash", base_url=None, api_key="test-key"
+    )
+    assert _sdk_api_version(api) == expected
+
+
+def test_google_api_version_vertex_uses_sdk_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+    monkeypatch.delenv("VERTEX_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    api = GoogleGenAIAPI(
+        model_name="vertex/gemini-2.0-flash",
+        base_url=None,
+        api_key=None,
+        project="test-project",
+        location="us-central1",
+    )
+    assert api.is_vertex()
+    assert _sdk_api_version(api) == "v1beta1"
+
+
+@pytest.mark.parametrize("kept", ["both", "last"])
+async def test_calls_sharing_an_id_replay_in_order_without_signatures(
+    kept: str,
+) -> None:
+    candidate = Candidate(
+        content=Content(
+            role="model",
+            parts=[
+                Part(
+                    function_call=FunctionCall(
+                        id="shared", name="read_file", args={"path": "old.txt"}
+                    ),
+                    thought_signature=b"old-signature",
+                ),
+                Part(
+                    function_call=FunctionCall(
+                        id="shared", name="read_file", args={"path": "new.txt"}
+                    )
+                ),
+            ],
+        ),
+        finish_reason=FinishReason.STOP,
+    )
+    message = completion_choice_from_candidate("test-model", candidate).message
+    if kept == "last":
+        # a filter keeping one of the calls leaves both anchors naming its id
+        message.tool_calls = (message.tool_calls or [])[-1:]
+
+    replayed = await content(MagicMock(), message)
+
+    calls = [
+        (part.function_call.args, part.thought_signature)
+        for part in replayed.parts or []
+        if part.function_call is not None
+    ]
+    paths = ["old.txt", "new.txt"] if kept == "both" else ["new.txt"]
+    assert calls == [({"path": path}, None) for path in paths]

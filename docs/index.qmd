@@ -56,7 +56,7 @@ inspect eval simpleqa.py --model openai/gpt-6-luna
 ``` bash
 pip install anthropic
 export ANTHROPIC_API_KEY=your-anthropic-api-key
-inspect eval simpleqa.py --model anthropic/claude-sonnet-4-6
+inspect eval simpleqa.py --model anthropic/claude-sonnet-5-5
 ```
 
 #### Google
@@ -161,8 +161,8 @@ def ctf():
         dataset=json_dataset("challenges.json"),
         solver=react(                                   # <1>
             prompt=(
-                "You are a Capture the Flag player.
-                Explore the system and find the flag."
+                "You are a Capture the Flag player. "
+                "Explore the system and find the flag."
             ),
             tools=[bash(), todo_write()],
             attempts=3,

@@ -2,7 +2,7 @@ import importlib
 import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING, Annotated, Any, TypeAlias, Union, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, Union, cast
 
 import yaml
 from pydantic import (
@@ -41,6 +41,13 @@ class SentinelGroup(typing.Protocol):
 Sentinel: TypeAlias = SentinelFunction | SentinelGroup
 
 Sentinels: TypeAlias = Sentinel | Mapping[str, Sentinel] | Sequence[Sentinel]
+
+
+SentinelProxy: TypeAlias = Literal["auto", "required", "off"]
+"""Whether Inspect looks for a sentinel sidecar behind a model's proxy, and whether it must find one. Inspect never looks unless it is set.
+
+Experimental: not yet a stable API; may change without notice.
+"""
 
 
 class SentinelEntry(BaseModel):
@@ -167,7 +174,7 @@ def sentinel_with_args(
     return SentinelConfig.model_validate({"name": sentinel, "params": params})
 
 
-SENTINEL_MIN_VERSION = "0.3.0"
+SENTINEL_MIN_VERSION = "0.3.2"
 """The oldest inspect_sentinel that this inspect_ai works with."""
 
 
@@ -236,10 +243,28 @@ def resolve_sentinel_root(sentinels: Sentinels) -> SentinelRoot:
     return resolve_sentinel(cast("inspect_sentinel._integration.Sentinels", sentinels))
 
 
-def sentinel_config(sentinels: Sentinels) -> SentinelConfig:
-    _require_sentinel()
-    from inspect_sentinel._integration import config_from_sentinel
+def sentinel_config(
+    sentinels: Sentinels, relative_to: str | None = None
+) -> SentinelConfig:
+    """The configuration the eval log records for constructed sentinels.
 
-    return config_from_sentinel(
-        cast("inspect_sentinel._integration.Sentinels", sentinels)
-    )
+    A sentinel's relative file reference (e.g. `human(channel=)`'s
+    `"review.py:ask"`) is relative to the directory it was constructed in,
+    which is the task file's directory for a task file the loader creates,
+    and the caller's for an imported task factory or a sentinel attached to a
+    task. The log records paths relative to the launch directory, where
+    `eval_retry()` rebuilds the logged sentinel. inspect_sentinel keeps the
+    file each reference resolved to at construction and records it relative
+    to `relative_to`; with an inspect_sentinel without
+    `config_relative_to()`, references are recorded as constructed.
+
+    Args:
+        sentinels: The constructed sentinels.
+        relative_to: The directory to record file references relative to.
+    """
+    _require_sentinel()
+    integration = importlib.import_module("inspect_sentinel._integration")
+    config_relative_to = getattr(integration, "config_relative_to", None)
+    if relative_to is not None and config_relative_to is not None:
+        return cast(SentinelConfig, config_relative_to(sentinels, relative_to))
+    return cast(SentinelConfig, integration.config_from_sentinel(sentinels))

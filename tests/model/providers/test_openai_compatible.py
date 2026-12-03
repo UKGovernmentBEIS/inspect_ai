@@ -5,6 +5,7 @@ import pytest
 from openai import (
     APIError,
     APIStatusError,
+    BadRequestError,
     ContentFilterFinishReasonError,
     LengthFinishReasonError,
 )
@@ -12,7 +13,6 @@ from openai.types.chat import ChatCompletionChunk
 from test_helpers.utils import (
     skip_if_no_openai,
     skip_if_no_together,
-    skip_if_no_together_base_url,
 )
 
 from inspect_ai._util.environ import environ_var
@@ -39,10 +39,10 @@ from inspect_ai.tool import ToolInfo
 
 
 @skip_if_no_together
-@skip_if_no_together_base_url
-async def test_openai_compatible() -> None:
+async def test_openai_compatible_together() -> None:
     model = get_model(
-        "openai-api/together/MiniMaxAI/MiniMax-M2.7",
+        "openai-api/together/Qwen/Qwen3.5-9B",
+        base_url="https://api.together.xyz/v1",
         config=GenerateConfig(
             frequency_penalty=0.0,
             stop_seqs=None,
@@ -52,6 +52,8 @@ async def test_openai_compatible() -> None:
             seed=None,
             temperature=0.0,
             top_p=1.0,
+            # reasoning would otherwise consume the small max_tokens budget
+            extra_body={"reasoning": {"enabled": False}},
         ),
     )
 
@@ -121,7 +123,7 @@ async def test_responses_phase_model_arg(monkeypatch: pytest.MonkeyPatch) -> Non
 @skip_if_no_openai
 async def test_openai_responses_compatible() -> None:
     with environ_var("OPENAI_BASE_URL", "https://api.openai.com/v1"):
-        model = get_model("openai-api/openai/gpt-5", responses_api=True)
+        model = get_model("openai-api/openai/gpt-6-luna", responses_api=True)
         message = ChatMessageUser(content="This is a test string. What are you?")
         response = await model.generate(input=[message])
         assert len(response.completion) >= 1
@@ -251,6 +253,52 @@ def test_handle_bad_request_content_filter(
         assert isinstance(response, APIStatusError)
 
 
+def test_handle_bad_request_moonshot_content_filter_type() -> None:
+    """Moonshot's content-filter 400 uses type=content_filter and a numeric code.
+
+    The body in https://github.com/UKGovernmentBEIS/inspect_ai/issues/6801 is:
+
+        {'error': {'code': 400, 'message': 'The request was rejected because it
+        was considered high risk', 'param': 'prompt', 'type': 'content_filter'}}
+
+    The OpenAI SDK unwraps the nested `error` object before constructing
+    BadRequestError, so `.type` is `content_filter` and `.code` is `"400"`.
+    That shape missed both the `code == "content_filter"` branch and the
+    `invalid_request_error` + "blocked" heuristic, and was re-raised.
+    """
+    message = "The request was rejected because it was considered high risk"
+    raw_body: dict[str, dict[str, object]] = {
+        "error": {
+            "code": 400,
+            "message": message,
+            "param": "prompt",
+            "type": "content_filter",
+        }
+    }
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/kimi-k2.6",
+        api_key="test",
+        base_url="https://api.moonshot.ai/v1",
+    )
+    request = httpx2.Request(
+        method="POST", url="https://api.moonshot.ai/v1/chat/completions"
+    )
+    response = httpx2.Response(status_code=400, json=raw_body, request=request)
+    inner = raw_body["error"]
+    error = BadRequestError(
+        f"Error code: 400 - {message}",
+        response=response,
+        body=inner,
+    )
+    assert error.code == "400"
+    assert error.type == "content_filter"
+
+    mapped = api.handle_bad_request(error)
+    assert isinstance(mapped, ModelOutput)
+    assert mapped.stop_reason == "content_filter"
+    assert message in mapped.completion
+
+
 async def test_initialize_recreates_closed_http_client() -> None:
     api = OpenAICompatibleAPI(
         model_name="openai-api/openai/gpt-5",
@@ -355,7 +403,7 @@ def test_stream_model_arg_normalized() -> None:
 
 @skip_if_no_together
 async def test_together_stream_end_to_end() -> None:
-    # Use a generous max_tokens: reasoning models (e.g. gpt-oss) spend their
+    # Use a generous max_tokens: reasoning models (e.g. Qwen3.5) spend their
     # budget on the reasoning channel and emit no answer content if it is too
     # low, producing an empty completion (regardless of streaming).
     events: list[Any] = []
@@ -364,7 +412,7 @@ async def test_together_stream_end_to_end() -> None:
         events.append(event)
 
     model = get_model(
-        "together/openai/gpt-oss-20b",
+        "together/Qwen/Qwen3.5-9B",
         stream=True,
         config=GenerateConfig(max_tokens=1024, temperature=0.0),
     )

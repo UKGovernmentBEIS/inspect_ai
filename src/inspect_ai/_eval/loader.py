@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Tuple, cast
 
 from shortuuid import uuid
+from typing_extensions import TypeGuard
 
 from inspect_ai._eval.task.images import InputMediaPolicy
 from inspect_ai._eval.task.resolved import ResolvedTask
@@ -48,11 +49,12 @@ from inspect_ai.util._sandbox.compose import (
 from inspect_ai.util._sandbox.environment import (
     resolve_sandbox_environment,
 )
+from inspect_ai.util._sandbox.paths import resolve_config_paths
 from inspect_ai.util._sandbox.registry import registry_find_sandboxenv
 from inspect_ai.viewer import ViewerConfig
 
 from .list import task_files
-from .registry import task_create, task_source_create
+from .registry import task_create, task_factory_name, task_source_create
 from .task import PreviousTask, Task, TaskInfo
 from .task.constants import TASK_FILE_ATTR, TASK_RUN_DIR_ATTR
 from .task.hf import task_create_from_hf
@@ -72,6 +74,23 @@ def _merge_model_roles(
         if d:
             merged.update(d)
     return merged or None
+
+
+def shuffle_requested(sample_shuffle: bool | int | None) -> TypeGuard[int]:
+    """Whether a `sample_shuffle` value asks for the dataset to be shuffled.
+
+    `None` and `False` mean no shuffle. `True` means shuffle with a random
+    seed. Any other int, including `0`, is a seed. `0` and `False` compare
+    equal in Python, so both call sites must test identity rather than
+    truthiness or `is not None`, otherwise `eval()` and `eval_retry()` resolve
+    the same value differently and retry a different set of samples.
+    """
+    return sample_shuffle is not None and sample_shuffle is not False
+
+
+def shuffle_seed(sample_shuffle: int) -> int | None:
+    """The seed to shuffle with, or `None` to shuffle with a random seed."""
+    return None if sample_shuffle is True else sample_shuffle
 
 
 def resolve_tasks(
@@ -103,12 +122,10 @@ def resolve_tasks(
 
     def as_resolved_tasks(tasks: list[Task]) -> list[ResolvedTask]:
         # shuffle data in tasks if requested
-        if sample_shuffle:
+        if shuffle_requested(sample_shuffle):
             for task in tasks:
                 if not task.dataset.shuffled:
-                    task.dataset.shuffle(
-                        None if sample_shuffle is True else sample_shuffle
-                    )
+                    task.dataset.shuffle(shuffle_seed(sample_shuffle))
 
         return [
             ResolvedTask(
@@ -172,11 +189,34 @@ def resolve_tasks(
             f"{task.file}@{task.name}" for task in tasks if isinstance(task, TaskInfo)
         ]
 
-    # handle functions that return tasks (we get their registry name)
+    # handle functions that return tasks (we get their registry name; Task
+    # instances after them in the list are used as is)
     if isinstance(tasks, list) and callable(tasks[0]):
-        tasks = [registry_info(task).name for task in tasks]
+        specs = [
+            task if isinstance(task, Task) else task_factory_name(task)
+            for task in tasks
+        ]
+        if any(isinstance(spec, Task) for spec in specs):
+            if warn_unconsumed_task_args and task_args:
+                logger.warning(
+                    f"task_args {sorted(task_args.keys())} will not be applied "
+                    "to the Task instances in the list: they apply only to the "
+                    "@task functions."
+                )
+            return as_resolved_tasks(
+                [
+                    task
+                    for spec in specs
+                    for task in (
+                        [spec]
+                        if isinstance(spec, Task)
+                        else load_task_spec(spec, task_args)
+                    )
+                ]
+            )
+        tasks = specs
     elif callable(tasks):
-        tasks = [registry_info(tasks).name]
+        tasks = [task_factory_name(tasks)]
 
     # str to list[str]
     if isinstance(tasks, str):
@@ -307,11 +347,9 @@ def resolve_previous_tasks(
             else:
                 loaded_task_args = previous_task.task_args
                 loaded_task = load_tasks([previous_task.task], loaded_task_args)[0]
-            if sample_shuffle is not None:
+            if shuffle_requested(sample_shuffle):
                 if not loaded_task.dataset.shuffled:
-                    loaded_task.dataset.shuffle(
-                        None if sample_shuffle is True else sample_shuffle
-                    )
+                    loaded_task.dataset.shuffle(shuffle_seed(sample_shuffle))
             result.append(
                 resolve_previous_task(
                     loaded_task,
@@ -497,14 +535,10 @@ def resolve_task_sandbox(
                             "eval does not support, so it will not be used.",
                         )
 
-        # resolve relative paths
-        if isinstance(resolved_sandbox.config, str):
-            file_path = Path(resolved_sandbox.config)
-            if not file_path.is_absolute():
-                file_path = Path(task_run_dir(task)) / file_path
-                resolved_sandbox = SandboxEnvironmentSpec(
-                    resolved_sandbox.type, file_path.as_posix()
-                )
+        resolved_sandbox = SandboxEnvironmentSpec(
+            resolved_sandbox.type,
+            resolve_config_paths(resolved_sandbox.config, task_run_dir(task)),
+        )
 
     # return resolved sandbox
     return resolved_sandbox
@@ -519,14 +553,11 @@ def resolve_task_file_sandbox(
     if task_file is None:
         return sandbox
 
-    file_path = Path(sandbox.config)
-    if file_path.is_absolute():
-        return sandbox
-
     # resolve relative sandbox config paths from logged task file location
-    src_dir = Path(task_file).parent
-    file_path = (src_dir / file_path).resolve()
-    return SandboxEnvironmentSpec(sandbox.type, file_path.as_posix())
+    return SandboxEnvironmentSpec(
+        sandbox.type,
+        resolve_config_paths(sandbox.config, Path(task_file).parent.as_posix()),
+    )
 
 
 def load_tasks(
@@ -870,9 +901,7 @@ def scorer_from_log_name(name: str, task_path: Path | None, /, **kwargs: Any) ->
         # We have the path to a file, so load that and try again
         try:
             load_module(task_path)
-            scorer_fn = scorer_from_registry(name, **kwargs)
-            _validate_scorer(scorer_fn, name, task_pretty_path)
-            return scorer_fn
+            return scorer_from_registry(name, **kwargs)
         except ValueError:
             # we still couldn't load this, request the user provide a path
             raise PrerequisiteError(
@@ -903,17 +932,6 @@ def print_record(record: str) -> None:
         display().print(record)
 
 
-# See if the scorer doesn't have type annotations. Currently the registry will not load
-# the function without type annotations.
-# TODO: We could consider calling this ourselves if we're certain it is what we're looking for
-def _validate_scorer(scorer_fn: Scorer, scorer_name: str, scorer_path: str) -> None:
-    signature = inspect.signature(scorer_fn)
-    if signature.return_annotation is inspect.Signature.empty:
-        raise PrerequisiteError(
-            f"The function '{scorer_name}' in the file '{scorer_path}' requires a return type annotation. Please add a return type annotation to use this function with scoring."
-        )
-
-
 def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) -> Scorer:
     """
     Load a scorer
@@ -927,7 +945,7 @@ def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) ->
         Scorer: the loaded scorer
 
     Raises:
-        PrerequisiteError: If the scorer cannot be found, loaded, or lacks required type annotations
+        PrerequisiteError: If the scorer cannot be found or loaded
     """
     # resolve @ reference
     scorer_file, scorer_name = parse_spec_str(spec.scorer)
@@ -978,9 +996,7 @@ def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) ->
                 solver[0] == scorer_name
                 for solver in (scorer_decorators + scanner_decorators)
             ):
-                scorer_fn = scorer_from_registry(scorer_name, **kwargs)
-                _validate_scorer(scorer_fn, scorer_name, pretty_scorer_file or "")
-                return scorer_fn
+                return scorer_from_registry(scorer_name, **kwargs)
             else:
                 raise PrerequisiteError(
                     f"The function {scorer_name} was not found in file {pretty_scorer_file}."

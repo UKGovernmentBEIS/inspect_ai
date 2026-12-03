@@ -22,6 +22,7 @@ from inspect_ai.model._model_role import ModelRole, as_model_role
 from inspect_ai.solver._task_state import TaskState
 from inspect_ai.util import resource
 
+from ._common import no_response
 from ._metric import Score
 from ._metrics import accuracy, stderr
 from ._multi import multi_scorer
@@ -269,8 +270,9 @@ def _model_graded_qa_single(
     default_grade_pattern = grade_pattern is None
     # We only know which grades the grader was actually offered when *we* wrote
     # the instructions; custom `instructions` carry their own prompt and an
-    # explicit `grade_pattern` is authoritative, so both are exempt and keep
-    # every grade their pattern matches.
+    # explicit `grade_pattern` is authoritative, so both skip the offered-grade
+    # check. Custom instructions still get grade-word validation below; an
+    # explicit pattern keeps whatever it captures.
     validate_offered_grades = default_grade_pattern and using_default_instructions
     offered_grades = ("C", "P", "I") if partial_credit else ("C", "I")
     # Validating after the match -- rather than narrowing the pattern's
@@ -279,13 +281,19 @@ def _model_graded_qa_single(
     # completion; a narrower class would make an off-menu verdict backtrack onto
     # an earlier mention in the chain of thought and score that instead, which
     # is exactly the injection vector the last-match binding exists to close.
+    # Without an explicit grade_pattern, read the whole verdict word on both the
+    # default and custom-instructions paths, so a word that is not a grade
+    # ("GRADE: Cannot determine") is rejected rather than scored by its first
+    # letter.
     resolved_grade_pattern = (
         _PERMISSIVE_GRADE_PATTERN
-        if validate_offered_grades
+        if default_grade_pattern
         else (grade_pattern or DEFAULT_GRADE_PATTERN)
     )
 
     async def score(state: TaskState, target: Target) -> Score:
+        empty = no_response(state.output.completion or "")
+
         # resolve model
         grader = model if isinstance(model, Model) else get_model(model)
 
@@ -333,7 +341,7 @@ def _model_graded_qa_single(
             normalized = stripped.lower()
             if normalized in _GRADE_WORD_VALUES:
                 value = _GRADE_WORD_VALUES[normalized]
-            elif len(stripped) == 1:
+            elif len(stripped) == 1 and using_default_instructions:
                 value = stripped.upper()
             else:
                 value = None
@@ -359,6 +367,7 @@ def _model_graded_qa_single(
                 value=value,
                 answer=state.output.completion,
                 explanation=result.completion,
+                reason="no_response" if empty else None,
                 metadata=dict(
                     grading=[
                         scoring_prompt,
@@ -534,17 +543,17 @@ the separator, and a ``## GRADE`` heading with the verdict alone on the next
 line are accepted, so such a final verdict is read rather than skipped in favor
 of an earlier plain ``GRADE: X``.
 
-Used when a custom ``instructions`` prompt is in play, where the grades on
-offer are unknown; with the default instructions the scorer uses a permissive
-capture and validates the verdict against the grades those instructions
-actually offered (see ``model_graded_qa``).
+Kept for direct callers and as the fallback for an empty ``grade_pattern``. It
+captures only the first letter of the verdict. Without a ``grade_pattern`` the
+scorer instead uses a permissive whole-word capture and validates the verdict
+(see ``model_graded_qa``).
 """
 
 # Same as DEFAULT_GRADE_PATTERN but capturing whatever word follows the
-# separator instead of only ``[CPI]``. Used with the default instructions,
-# where the offered grades are known and the verdict can be validated after the
-# match. A ``*`` quantifier (not ``+``) so the capture can never fail and force
-# the leading greedy ``.*`` to backtrack onto an earlier ``GRADE: X``: the final
+# separator instead of only ``[CPI]``. Used whenever no ``grade_pattern`` is
+# given, so the verdict can be validated as a whole word after the match. A
+# ``*`` quantifier (not ``+``) so the capture can never fail and force the
+# leading greedy ``.*`` to backtrack onto an earlier ``GRADE: X``: the final
 # verdict decides the score, and an unusable one is a parse failure rather than
 # a licence to score some mention from the chain of thought.
 _PERMISSIVE_GRADE_PATTERN = (

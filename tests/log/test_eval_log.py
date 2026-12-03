@@ -467,6 +467,55 @@ def check_log_raises(log_file):
         read_log(log_file, header_only=True)
 
 
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_lone_surrogate_in_model_input_is_logged(
+    tmp_path: Path, log_format: Literal["eval", "json"]
+) -> None:
+    task = Task(
+        dataset=[
+            Sample(
+                input="hi " + chr(0xD800) + " there",
+                target="x",
+            )
+        ],
+        solver=generate(),
+    )
+
+    [log] = eval(
+        task,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format=log_format,
+        display="none",
+    )
+
+    assert log.status == "success"
+    assert log.error is None
+    assert log.samples is not None
+    assert len(log.samples) == 1
+    assert log.samples[0].input in (
+        "hi \ud800 there",
+        "hi \\ud800 there",
+    )
+
+    read_back = read_eval_log(log.location)
+    assert read_back.status == "success"
+    assert read_back.error is None
+    assert read_back.samples is not None
+    assert len(read_back.samples) == 1
+    assert read_back.samples[0].input in (
+        "hi \ud800 there",
+        "hi \\ud800 there",
+    )
+
+    expected_inputs = ("hi \ud800 there", "hi \\ud800 there")
+    for sample in (log.samples[0], read_back.samples[0]):
+        [model_event] = [
+            event for event in sample.events if isinstance(event, ModelEvent)
+        ]
+        assert any(message.text in expected_inputs for message in model_event.input)
+
+
 def test_unicode_surrogates_are_escaped():
     task = Task(
         dataset=[Sample(input="Say hello.", target="Hello")],
@@ -534,6 +583,45 @@ def test_read_bytes_format(format):
     assert not log2.location
     assert log.eval.task == log2.eval.task
     assert log2.samples
+
+
+def _log_bytes_with_location(format: Literal["json", "eval"], location: str) -> bytes:
+    """Fixture log bytes with a `location` key added to the serialized EvalLog."""
+    file_path = os.path.join("tests", "log", "test_eval_log", f"log_formats.{format}")
+    if format == "json":
+        with open(file_path, "rb") as f:
+            return json.dumps({**json.load(f), "location": location}).encode()
+    buf = io.BytesIO()
+    with ZipFile(file_path) as src, ZipFile(buf, "w") as dst:
+        for name in src.namelist():
+            content = src.read(name)
+            if name == "header.json":
+                header = {**json.loads(content), "location": location}
+                content = json.dumps(header).encode()
+            dst.writestr(name, content)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("format", ["json", "eval"])
+@pytest.mark.parametrize("header_only", [False, True])
+@pytest.mark.parametrize("auto", [False, True])
+def test_read_bytes_ignores_location_in_content(
+    format: Literal["json", "eval"], header_only: bool, auto: bool, tmp_path: Path
+) -> None:
+    """A stream read returns an empty location whatever the bytes contain."""
+    embedded = tmp_path / f"embedded.{format}"
+    log_bytes = _log_bytes_with_location(format, str(embedded))
+
+    log = read_eval_log(
+        io.BytesIO(log_bytes),
+        header_only=header_only,
+        format="auto" if auto else format,
+    )
+
+    assert log.location == ""
+    with pytest.raises(ValueError, match="does not have a location"):
+        write_eval_log(log)
+    assert not embedded.exists()
 
 
 def test_rewrite_eval_zip_dedupes_duplicate_members():
@@ -643,8 +731,6 @@ def _eval_shards(selection: Literal["ids", "count", "none"]) -> EvalShards:
                 eval_set_id="set-1",
                 status="success",
                 samples=4,
-                selected=2,
-                selection_digest=hashlib.sha256(b'["2","a"]').hexdigest(),
                 started_at="2026-09-24T11:00:00+00:00",
                 completed_at="2026-09-24T11:30:00+00:00",
                 model_usage={
@@ -669,8 +755,6 @@ def _eval_shards(selection: Literal["ids", "count", "none"]) -> EvalShards:
                     message="boom", traceback="Traceback", traceback_ansi="Traceback"
                 ),
                 samples=1,
-                selected=1,
-                selection_digest=hashlib.sha256(b'["b"]').hexdigest(),
                 started_at="2026-09-24T11:05:00+00:00",
                 size=99,
             ),
@@ -706,8 +790,6 @@ def test_eval_log_header_round_trips_shards(
         "eval_set_id",
         "status",
         "samples",
-        "selected",
-        "selection_digest",
         "started_at",
         "completed_at",
         "model_usage",
@@ -717,8 +799,6 @@ def test_eval_log_header_round_trips_shards(
         "mtime",
     }
     assert stored["ledger"][0]["samples"] == 4
-    assert stored["ledger"][0]["selected"] == 2
-    assert len(stored["ledger"][0]["selection_digest"]) == 64
     assert stored["ledger"][0]["etag"] == '"0123abcd"'
     assert "error" not in stored["ledger"][0]
     assert stored["ledger"][1]["error"]["message"] == "boom"
