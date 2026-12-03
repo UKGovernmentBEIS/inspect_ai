@@ -10,6 +10,7 @@ import contextlib
 import itertools
 import json
 import logging
+import time
 import warnings
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Literal
@@ -1296,6 +1297,49 @@ class TestTimeout:
             )
 
         assert "exec_remote_kill" in methods_called
+
+    async def test_timeout_between_iterations_kills_in_the_iterator(self) -> None:
+        """A deadline that passes while an event is handled is raised by the iterator.
+
+        The first poll blocks past the deadline without a checkpoint and returns
+        output, so the deadline passes while exec_remote_awaitable handles that
+        output. The timeout arrives at the next checkpoint, inside `__anext__`,
+        whose cancellation handler sends the only kill.
+        """
+        sandbox = _mock_sandbox()
+        sandbox.default_polling_interval.return_value = 5
+        sandbox.no_events = _no_events_context
+        methods: list[str] = []
+
+        async def fake_exec(*args: Any, **kwargs: Any) -> ExecResult[str]:
+            method = json.loads(kwargs["input"])["method"]
+            methods.append(method)
+            if method == "exec_remote_start":
+                stdout = _start_response()
+            elif method == "exec_remote_kill":
+                stdout = _kill_response()
+            elif methods.count("exec_remote_poll") == 1:
+                time.sleep(0.3)
+                stdout = _poll_response(state="running", exit_code=None, stdout="A")
+            else:
+                await anyio.sleep_forever()
+                raise AssertionError("unreachable")
+            return ExecResult(success=True, returncode=0, stdout=stdout, stderr="")
+
+        sandbox.exec = AsyncMock(side_effect=fake_exec)
+
+        with pytest.raises(TimeoutError):
+            await exec_remote_awaitable(
+                sandbox,
+                ["cmd"],
+                5,
+                ExecRemoteAwaitableOptions(timeout=0.1, poll_interval=0.01),
+            )
+
+        # output from the first poll, then the iterator's kill and nothing after
+        assert methods[:2] == ["exec_remote_start", "exec_remote_poll"]
+        assert methods[-1] == "exec_remote_kill"
+        assert methods.count("exec_remote_kill") == 1
 
 
 # ============================================================================

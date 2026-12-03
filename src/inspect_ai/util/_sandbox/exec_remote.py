@@ -452,8 +452,9 @@ class ExecRemoteProcess:
             await self._kill_key()
             raise
         self._pid = result.pid
-        # A waiting poll that overlaps a stdin write (same ack_seq) can return
-        # output twice, so stdin_open processes do not wait on the server.
+        # stdin_open processes poll without the server wait. `_merge_output`
+        # takes each chunk once, so a waiting poll that overlaps a stdin write
+        # would not repeat output either.
         if result.poll_wait and not stdin_open:
             self._server_wait_end = time.monotonic() + SERVER_WAIT_WINDOW_SECONDS
 
@@ -571,12 +572,7 @@ class ExecRemoteProcess:
                     # ExecCompleted is yielded for a killed process.
                     self._killed = True
 
-                if (
-                    self._pending_events
-                    or self._completed
-                    or self._killed
-                    or self._stop is not None
-                ):
+                if self._pending_events or self._terminated:
                     continue
 
                 # Still running with no output. Inside the server wait window
@@ -586,8 +582,7 @@ class ExecRemoteProcess:
 
         except anyio.get_cancelled_exc_class():
             # Kill the process on cancellation to avoid leaving orphaned processes.
-            with anyio.CancelScope(shield=True):
-                await self.kill()
+            await self.kill()
             raise
 
     async def _poll(self) -> _PollResult:
@@ -893,31 +888,21 @@ async def exec_remote_awaitable(
 
     timeout = opts.timeout if isinstance(opts, ExecRemoteAwaitableOptions) else None
 
-    try:
-        with anyio.fail_after(timeout):
-            async for event in proc:
-                if isinstance(event, ExecStdout):
-                    stdout_buffer.write(event.data.encode("utf-8"))
-                elif isinstance(event, ExecStderr):
-                    stderr_buffer.write(event.data.encode("utf-8"))
-                elif isinstance(event, ExecCompleted):
-                    return ExecResultClass[str](
-                        success=event.success,
-                        returncode=event.exit_code,
-                        stdout=stdout_buffer.getvalue().decode(
-                            "utf-8", errors="replace"
-                        ),
-                        stderr=stderr_buffer.getvalue().decode(
-                            "utf-8", errors="replace"
-                        ),
-                    )
-    except TimeoutError:
-        # Kill the process (the cancellation handler in __anext__ already
-        # does this, but we call it explicitly in case the timeout fires
-        # between iterations rather than inside __anext__)
-        with anyio.CancelScope(shield=True):
-            await proc.kill()
-        raise
+    # The loop awaits only in __anext__, so the timeout is delivered there and
+    # its cancellation handler kills the process.
+    with anyio.fail_after(timeout):
+        async for event in proc:
+            if isinstance(event, ExecStdout):
+                stdout_buffer.write(event.data.encode("utf-8"))
+            elif isinstance(event, ExecStderr):
+                stderr_buffer.write(event.data.encode("utf-8"))
+            elif isinstance(event, ExecCompleted):
+                return ExecResultClass[str](
+                    success=event.success,
+                    returncode=event.exit_code,
+                    stdout=stdout_buffer.getvalue().decode("utf-8", errors="replace"),
+                    stderr=stderr_buffer.getvalue().decode("utf-8", errors="replace"),
+                )
 
     # If we get here, the process was killed (no Completed event)
     return ExecResultClass[str](
