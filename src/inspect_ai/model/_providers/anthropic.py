@@ -1539,26 +1539,18 @@ class AnthropicAPI(ModelAPI):
         if config.effort is not None:
             betas.append("effort-2025-11-24")
 
-        # thinking is summarized unless the full-thinking beta is on, which
-        # may arrive via per-request betas or as a client default header
-        full_thinking_beta = "dev-full-thinking-2025-05-14"
-        display = (
-            {}
-            if full_thinking_beta in betas
-            or full_thinking_beta in self._client_default_betas()
-            else {"display": "summarized"}
-        )
-
         thinking = resolve_thinking(caps, config)
         match thinking:
             case Adaptive(effort=adaptive):
-                params["thinking"] = {"type": "adaptive"} | display
+                params["thinking"] = {"type": "adaptive"} | self._thinking_display(
+                    betas
+                )
                 effort = adaptive
             case Budget(tokens=tokens):
                 params["thinking"] = {
                     "type": "enabled",
                     "budget_tokens": tokens,
-                } | display
+                } | self._thinking_display(betas)
             case Off(type=off_type, max_effort=max_effort):
                 params["thinking"] = {"type": off_type}
                 if max_effort is not None and effort in ("xhigh", "max"):
@@ -1650,6 +1642,20 @@ class AnthropicAPI(ModelAPI):
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
         return resolve_thinking(self.claude_capabilities(), config)
+
+    def _thinking_display(self, betas: list[str]) -> dict[str, str]:
+        """The `display` field of a thinking config.
+
+        Summarized, unless the full-thinking beta is on. The beta may arrive
+        via per-request betas or as a client default header.
+        """
+        full_thinking_beta = "dev-full-thinking-2025-05-14"
+        if (
+            full_thinking_beta in betas
+            or full_thinking_beta in self._client_default_betas()
+        ):
+            return {}
+        return {"display": "summarized"}
 
     @override
     def max_tokens(self) -> int | None:

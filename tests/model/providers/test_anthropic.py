@@ -557,6 +557,26 @@ def test_anthropic_full_thinking_beta_via_client_default_header() -> None:
     assert "display" not in params["thinking"]
 
 
+@pytest.mark.parametrize("reasoning_effort", [None, "none"])
+def test_anthropic_client_default_betas_unread_without_thinking(
+    reasoning_effort: Literal["none"] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that sends no thinking config does not read the client's default betas.
+
+    A client can hold a header value that isn't a string there (the SDK's
+    `omit` removes a header), which the lookup cannot split.
+    """
+    api = AnthropicAPI(model_name="claude-opus-4-7", api_key="test-key")
+
+    def unread() -> list[str]:
+        raise AssertionError("client default betas were read")
+
+    monkeypatch.setattr(api, "_client_default_betas", unread)
+    config = GenerateConfig(max_tokens=64, reasoning_effort=reasoning_effort)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params.get("thinking", {}).get("type") != "adaptive"
+
+
 @skip_if_no_anthropic
 def test_anthropic_should_retry() -> None:
     import httpx2

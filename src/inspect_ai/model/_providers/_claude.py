@@ -33,18 +33,19 @@ class ClaudeModel(NamedTuple):
     major: int
 
     minor: int | None
-    """None when what follows the major version is neither a minor version nor a base release (e.g. `claude-opus-4-latest`)."""
+    """None for a Claude 4 name whose suffix is not a version (`claude-opus-4-latest`)."""
 
 
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
 _CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|[a-zA-Z])")
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
-_CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-(\d+)(?!\d)")
-# a minor version after the major: -5, .5, -10, but not a date (-20250514) or a
-# context-window suffix (-1m)
-_MINOR = re.compile(r"[-.](\d{1,2})(?![0-9A-Za-z])")
-# a base release: nothing after the major, or a date (-20250514, @20250514)
-_BASE_RELEASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
+_CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
+# a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
+_CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
+_CLAUDE_4_MINOR = re.compile(r"-([0-9])")
+# a point release: -1, .1 or -10, but not a date (-20260101) or a context-window
+# suffix (-1m)
+_POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
 
 
 def parse_claude_model(name: str) -> ClaudeModel | None:
@@ -53,18 +54,27 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     Reads the first-party id, alias, Bedrock and Vertex forms
     (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
     `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
+
+    It reads a name as the `is_claude_*` predicates do, which the providers
+    still use for other decisions, including where those are loose. A Claude
+    4 minor is one digit matched as a prefix, so `4-10` reads as 4.1. A Claude
+    4 version followed by anything but a dash or a date, such as the dotted
+    `claude-sonnet-4.5`, is not placed.
     """
     if match := _CLAUDE_3.search(name):
         return ClaudeModel(line=None, major=3, minor=int(match.group(1) or 0))
-    if match := _CLAUDE_LINE.search(name):
-        rest = name[match.end() :]
-        minor: int | None = None
-        if minor_match := _MINOR.match(rest):
-            minor = int(minor_match.group(1))
-        elif _BASE_RELEASE.match(rest):
-            minor = 0
-        return ClaudeModel(match.group(1), int(match.group(2)), minor)
-    return None
+    if not (match := _CLAUDE_LINE.search(name)):
+        return None
+    line, major, rest = match.group(1), int(match.group(2)), name[match.end() :]
+    if major == 4:
+        if _CLAUDE_4_BASE.match(rest):
+            return ClaudeModel(line, 4, 0)
+        if not rest.startswith("-"):
+            return None
+        minor = _CLAUDE_4_MINOR.match(rest)
+        return ClaudeModel(line, 4, int(minor.group(1)) if minor else None)
+    point = _POINT_RELEASE.match(rest)
+    return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
 
 # --- what a release supports ------------------------------------------------
@@ -126,7 +136,8 @@ class ClaudeCapabilities:
 _TO_HIGH: frozenset[Effort] = frozenset({"low", "medium", "high"})
 _TO_MAX: frozenset[Effort] = _TO_HIGH | {"xhigh", "max"}
 
-# Claude 3 and 3.5 top out at 4k and 8k output tokens
+# the ceiling is above these models' real output limits (4k and 8k) and is
+# reached only through the 64k floor for `xhigh`/`max` effort
 _CLAUDE_3_0 = ClaudeCapabilities(
     NoThinking(), _TO_HIGH, max_output_tokens=64_000, max_tokens=4096
 )

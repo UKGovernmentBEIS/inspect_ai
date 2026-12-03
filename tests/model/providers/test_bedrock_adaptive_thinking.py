@@ -18,14 +18,12 @@ from typing import Literal
 import pytest
 from test_helpers.utils import skip_if_trio
 
+from inspect_ai.model._providers._claude import DefaultThinking, thinks_adaptively
+
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
 
 from inspect_ai.model._generate_config import GenerateConfig  # noqa: E402
-from inspect_ai.model._providers._claude import (  # noqa: E402
-    DefaultThinking,
-    thinks_adaptively,
-)
 from inspect_ai.model._providers.bedrock import BedrockAPI  # noqa: E402
 
 
@@ -262,8 +260,7 @@ def test_adaptive_thinking_from_4_6():
 # fallback in the 4.6-or-later and 4.7-or-later checks misclassified
 # them as 4.6+/4.7+, emitting adaptive thinking on models that are
 # budget_tokens-only per the AWS extended-thinking docs (a 400 from Bedrock).
-# Fixed by including the `is_claude_4_0` date form in the recognised-minor
-# checks.
+# Fixed by reading the date form as 4.0.
 
 from pydantic import BaseModel  # noqa: E402
 

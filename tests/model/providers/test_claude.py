@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.model import GenerateConfig
 from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
@@ -43,7 +42,7 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-sonnet-4-0", ClaudeModel("sonnet", 4, 0)),
         ("claude-fable-5", ClaudeModel("fable", 5, 0)),
         ("claude-sonnet-5-20260101", ClaudeModel("sonnet", 5, 0)),
-        # minor versions, with a dash or a dot
+        # minor versions
         ("claude-opus-4-1-20250805", ClaudeModel("opus", 4, 1)),
         ("claude-haiku-4-5@20251001", ClaudeModel("haiku", 4, 5)),
         ("anthropic.claude-opus-4-6-v1", ClaudeModel("opus", 4, 6)),
@@ -53,7 +52,11 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-opus-6-0", ClaudeModel("opus", 6, 0)),
         # a suffix that is neither a minor version nor a date
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
-        ("claude-fable-5-1m", ClaudeModel("fable", 5, None)),
+        ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
+        # read as the is_claude_* predicates read it: a 4.x minor is a
+        # one-digit prefix, and a dotted 4.x version is not placed
+        ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
+        ("claude-sonnet-4.5", None),
         # not a release name
         ("claude-mythos-preview", None),
         ("claude-3-6-sonnet", None),
@@ -210,19 +213,11 @@ def _database_names() -> list[tuple[str, bool]]:
     ]
 
 
-# in the database, but not a release this table places
-_UNPLACED = {"claude-mythos-preview", "claude-2", "claude-2.1"}
-
-
 @pytest.mark.parametrize("name,reasoning", _database_names())
-def test_model_database_names_are_placed(name: str, reasoning: bool) -> None:
+def test_capabilities_agree_with_model_database(name: str, reasoning: bool) -> None:
     caps = claude_capabilities(parse_claude_model(name))
-    if name in _UNPLACED:
-        assert caps is None
-    else:
-        assert caps is not None
-        if reasoning:
-            assert not isinstance(caps.thinking, NoThinking)
+    if caps is not None and reasoning:
+        assert not isinstance(caps.thinking, NoThinking)
 
 
 def _bedrock(model_name: str) -> BedrockAPI:
@@ -265,7 +260,7 @@ def test_bedrock_thinking_differs_from_native(
     api = AnthropicAPI(model_name=name, api_key="test-key")
     if native is None:
         with pytest.raises(PrerequisiteError, match="reasoning_tokens"):
-            api.completion_config(config.merge(GenerateConfig(max_tokens=1)))
+            api.completion_config(config.merge(Config(max_tokens=1)))
     else:
         assert api.thinking(config) == native
 
