@@ -188,7 +188,31 @@ class OpenRouterAPI(OpenAICompatibleAPI):
                 f"tool_choice=ToolFunction('{tool_choice.name}'): OpenRouter runs it "
                 "when the model decides to search."
             )
-        return super().resolve_tools(tools, tool_choice, config)
+        tools, tool_choice, config = super().resolve_tools(tools, tool_choice, config)
+        if self.uses_responses_api(tools, config):
+            config = self._with_responses_reasoning(config)
+        return tools, tool_choice, config
+
+    def _with_responses_reasoning(self, config: GenerateConfig) -> GenerateConfig:
+        # the Responses request sets reasoning `effort` from the config, but
+        # not OpenRouter's `max_tokens` and `enabled` (see completion_params),
+        # which it takes from a `reasoning` object in extra_body
+        reasoning: dict[str, Any] = {}
+        if config.reasoning_tokens is not None:
+            if config.reasoning_effort is None:
+                reasoning["max_tokens"] = config.reasoning_tokens
+            else:
+                warn_once(
+                    logger,
+                    "You can only specify `reasoning_effort` or `reasoning_tokens`, not both. Ignoring `reasoning_tokens`.",
+                )
+        if self.reasoning_enabled is not None:
+            reasoning["enabled"] = self.reasoning_enabled
+        if not reasoning:
+            return config
+        extra_body = dict(config.extra_body or {})
+        extra_body["reasoning"] = {**(extra_body.get("reasoning") or {}), **reasoning}
+        return config.model_copy(update={"extra_body": extra_body})
 
     @override
     def responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:

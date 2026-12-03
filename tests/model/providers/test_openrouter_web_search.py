@@ -591,3 +591,45 @@ async def test_openrouter_web_search_live(model: str) -> None:
         isinstance(c, ContentToolUse) and c.tool_type == "web_search" for c in content
     )
     assert output.message.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config,model_args,expected",
+    [
+        (GenerateConfig(reasoning_tokens=4000), {}, {"max_tokens": 4000}),
+        (GenerateConfig(), {"reasoning_enabled": False}, {"enabled": False}),
+        (
+            GenerateConfig(reasoning_tokens=4000),
+            {"reasoning_enabled": True},
+            {"max_tokens": 4000, "enabled": True},
+        ),
+        # effort wins over tokens, as on Chat Completions
+        (
+            GenerateConfig(reasoning_effort="high", reasoning_tokens=4000),
+            {},
+            {"effort": "high"},
+        ),
+    ],
+)
+async def test_reasoning_options_sent_with_web_search(
+    monkeypatch: pytest.MonkeyPatch,
+    config: GenerateConfig,
+    model_args: dict[str, Any],
+    expected: dict[str, Any],
+) -> None:
+    """Reasoning options sent with Chat Completions are also sent to the Responses API."""
+    _, request = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5", **model_args),
+        [_web_search_info({"openrouter": {}})],
+        _response([_answer("ok")]),
+        config=config,
+    )
+    reasoning = request["reasoning"]
+    for key, value in expected.items():
+        assert reasoning[key] == value
+    if "effort" in expected:
+        assert "max_tokens" not in reasoning
+    # sent once, in the request's reasoning object
+    assert "reasoning" not in (request.get("extra_body") or {})
