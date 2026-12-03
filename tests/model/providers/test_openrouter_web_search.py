@@ -20,6 +20,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._openai_responses import RESPONSES_VERBATIM
+from inspect_ai.model._providers import openrouter as openrouter_module
 from inspect_ai.model._providers.openrouter import OpenRouterAPI
 from inspect_ai.tool import ToolDef, ToolFunction, ToolInfo, ToolParams, web_search
 
@@ -275,6 +276,20 @@ def test_web_search_uses_responses_api(responses_api: bool | None) -> None:
     assert api.uses_responses_api(tools, config)
 
 
+def test_unresolved_web_search_uses_responses_api() -> None:
+    # e.g. the agent bridge, which asks before the tools are resolved
+    tools = [_web_search_info({"openrouter": {}})]
+    assert _api().uses_responses_api(tools, GenerateConfig())
+    assert not _api().uses_responses_api(tools, GenerateConfig(internal_tools=False))
+
+
+def test_web_search_with_emulate_tools_is_an_error() -> None:
+    with pytest.raises(ValueError, match="emulate_tools"):
+        _api(emulate_tools=True).resolve_tools(
+            [_web_search_info({"openrouter": {}})], "auto", GenerateConfig()
+        )
+
+
 def test_without_web_search_responses_api_unchanged() -> None:
     assert not _api().uses_responses_api([_function_info()], GenerateConfig())
     assert _api(responses_api=True).uses_responses_api(
@@ -314,6 +329,47 @@ async def test_request_sends_server_tool_and_routing(
         "models": ["anthropic/claude-sonnet-4"],
         "transforms": ["middle-out"],
     }
+
+
+@pytest.mark.anyio
+async def test_request_sends_session_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        openrouter_module, "sample_cache_affinity_key", lambda: "sample-uuid-1"
+    )
+    _, request = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response([_answer("ok")]),
+    )
+    assert request["extra_headers"]["x-session-id"] == "sample-uuid-1"
+
+
+@pytest.mark.anyio
+async def test_chat_completions_reasoning_not_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # reasoning from an earlier Chat Completions request (before the search)
+    reasoning = ContentReasoning(
+        reasoning="Thinking.",
+        signature='reasoning-details://[{"type": "reasoning.text", "text": "Thinking.", "signature": "sig"}]',
+    )
+    _, request = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response([_answer("ok")]),
+        input=[
+            ChatMessageUser(content="Hello"),
+            ChatMessageAssistant(content=[reasoning, ContentText(text="Hi.")]),
+            ChatMessageUser(content="What happened today?"),
+        ],
+    )
+    assert not [item for item in request["input"] if item.get("type") == "reasoning"]
+    assert any(
+        item.get("role") == "assistant" and "Hi." in json.dumps(item)
+        for item in request["input"]
+    )
 
 
 @pytest.mark.anyio
@@ -435,29 +491,44 @@ async def test_no_server_tool_usage_without_searches(
 
 
 @pytest.mark.anyio
-async def test_openrouter_search_item_with_top_level_query(
+async def test_openrouter_search_item_with_unknown_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    item = _openrouter_search("ws-1", "weather in Paris", [])
+    item["status"] = "unknown"
     output, _ = await _generate(
         monkeypatch,
         _api("anthropic/claude-sonnet-4.5"),
         [_web_search_info({"openrouter": {}})],
-        _response(
-            [
-                {
-                    "id": "ws-1",
-                    "type": "openrouter:web_search",
-                    "status": "completed",
-                    "query": "weather in Paris",
-                },
-                _answer("Sunny."),
-            ]
-        ),
+        _response([item, _answer("Sunny.")]),
     )
     content = output.message.content
     assert isinstance(content, list)
     search = next(c for c in content if isinstance(c, ContentToolUse))
+    assert search.error is None
     assert "weather in Paris" in search.arguments
+
+
+@pytest.mark.anyio
+async def test_unsupported_openrouter_item_is_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="openrouter:web_fetch"):
+        await _generate(
+            monkeypatch,
+            _api("anthropic/claude-sonnet-4.5"),
+            [_web_search_info({"openrouter": {}})],
+            _response(
+                [
+                    {
+                        "id": "wf-1",
+                        "type": "openrouter:web_fetch",
+                        "status": "completed",
+                    },
+                    _answer("Fetched."),
+                ]
+            ),
+        )
 
 
 @pytest.mark.anyio

@@ -21,7 +21,7 @@ from inspect_ai._util.content import ContentReasoning
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
 from inspect_ai.model import _openrouter_reasoning
-from inspect_ai.model._chat_message import ChatMessage
+from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import (
@@ -171,16 +171,21 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # web searches are only returned as Responses API output items, so (as
         # with the OpenAI provider's native tools) they require the Responses API
         return bool(self.responses_api) or any(
-            _is_openrouter_web_search(tool) for tool in tools
+            _is_openrouter_web_search(tool, config) for tool in tools
         )
 
     @override
     def resolve_tools(
         self, tools: list[ToolInfo], tool_choice: ToolChoice, config: GenerateConfig
     ) -> tuple[list[ToolInfo], ToolChoice, GenerateConfig]:
+        web_search = any(_is_openrouter_web_search(tool, config) for tool in tools)
+        if web_search and self.emulate_tools:
+            raise ValueError(
+                "emulate_tools is not compatible with OpenRouter's web search server tool"
+            )
         tools = [_with_openrouter_web_search(tool, config) for tool in tools]
         if isinstance(tool_choice, ToolFunction) and any(
-            tool.name == tool_choice.name and _is_openrouter_web_search(tool)
+            tool.name == tool_choice.name and _is_openrouter_web_search(tool, config)
             for tool in tools
         ):
             raise ValueError(
@@ -190,29 +195,45 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             )
         tools, tool_choice, config = super().resolve_tools(tools, tool_choice, config)
         if self.uses_responses_api(tools, config):
-            config = self._with_responses_reasoning(config)
+            config = self._responses_config(config)
         return tools, tool_choice, config
 
-    def _with_responses_reasoning(self, config: GenerateConfig) -> GenerateConfig:
-        # the Responses request sets reasoning `effort` from the config, but
-        # not OpenRouter's `max_tokens` and `enabled` (see completion_params),
-        # which it takes from a `reasoning` object in extra_body
+    def _responses_config(self, config: GenerateConfig) -> GenerateConfig:
+        # the Responses request takes headers from config.extra_headers only,
+        # and sets reasoning `effort` from the config, but not OpenRouter's
+        # `max_tokens` and `enabled`, which it takes from extra_body
+        update: dict[str, Any] = {
+            "extra_headers": self.request_headers(config) | (config.extra_headers or {})
+        }
+        reasoning = self._reasoning(config, effort=False)
+        if reasoning:
+            extra_body = dict(config.extra_body or {})
+            extra_body["reasoning"] = {
+                **(extra_body.get("reasoning") or {}),
+                **reasoning,
+            }
+            update["extra_body"] = extra_body
+        return config.model_copy(update=update)
+
+    def _reasoning(self, config: GenerateConfig, effort: bool) -> dict[str, Any]:
+        # provide openrouter standard reasoning options
+        # https://openrouter.ai/docs/use-cases/reasoning-tokens
         reasoning: dict[str, Any] = {}
-        if config.reasoning_tokens is not None:
-            if config.reasoning_effort is None:
-                reasoning["max_tokens"] = config.reasoning_tokens
-            else:
+        # OpenRouter supports one of max_tokens or effort, prefer effort.
+        if config.reasoning_effort is not None:
+            if effort:
+                reasoning["effort"] = config.reasoning_effort
+            if config.reasoning_tokens is not None:
                 warn_once(
                     logger,
                     "You can only specify `reasoning_effort` or `reasoning_tokens`, not both. Ignoring `reasoning_tokens`.",
                 )
+        elif config.reasoning_tokens is not None:
+            reasoning["max_tokens"] = config.reasoning_tokens
         if self.reasoning_enabled is not None:
+            # enabled=false will disable reasoning on hybrid models
             reasoning["enabled"] = self.reasoning_enabled
-        if not reasoning:
-            return config
-        extra_body = dict(config.extra_body or {})
-        extra_body["reasoning"] = {**(extra_body.get("reasoning") or {}), **reasoning}
-        return config.model_copy(update={"extra_body": extra_body})
+        return reasoning
 
     @override
     def responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:
@@ -389,6 +410,8 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # Delegate to the OpenAI-compatible base and post-process usage to
         # surface Anthropic-style cache_creation_input_tokens (which OpenRouter
         # passes through for Anthropic-routed models but the base does not parse).
+        if self.uses_responses_api(tools, config):
+            input = _without_reasoning_details(input)
         result = await super().generate(input, tools, tool_choice, config)
         if isinstance(result, tuple):
             output, call = result
@@ -464,28 +487,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         if "reasoning_effort" in params:
             del params["reasoning_effort"]
 
-        # provide openrouter standard reasoning options
-        # https://openrouter.ai/docs/use-cases/reasoning-tokens
-        reasoning: dict[str, str | int] | None = None
-        if (
-            config.reasoning_effort is not None
-            or config.reasoning_tokens is not None
-            or self.reasoning_enabled is not None
-        ):
-            reasoning = dict()
-            # OpenRouter supports one of max_tokens or effort, prefer effort.
-            if config.reasoning_effort is not None:
-                reasoning["effort"] = config.reasoning_effort
-                if config.reasoning_tokens is not None:
-                    warn_once(
-                        logger,
-                        "You can only specify `reasoning_effort` or `reasoning_tokens`, not both. Ignoring `reasoning_tokens`.",
-                    )
-            elif config.reasoning_tokens is not None:
-                reasoning["max_tokens"] = config.reasoning_tokens
-            if self.reasoning_enabled is not None:
-                # enabled=false will disable reasoning on hybrid models
-                reasoning["enabled"] = self.reasoning_enabled
+        reasoning = self._reasoning(config, effort=True)
 
         # pass args if specifed
         EXTRA_BODY = "extra_body"
@@ -504,12 +506,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
 
 
 def _with_openrouter_web_search(tool: ToolInfo, config: GenerateConfig) -> ToolInfo:
-    if (
-        config.internal_tools is False
-        or tool.name != "web_search"
-        or not tool.options
-        or "openrouter" not in tool.options
-    ):
+    if not _is_openrouter_web_search(tool, config) or tool.options is None:
         return tool
     parameters = tool.options["openrouter"]
     if parameters is None:
@@ -526,9 +523,34 @@ def _with_openrouter_web_search(tool: ToolInfo, config: GenerateConfig) -> ToolI
     )
 
 
-def _is_openrouter_web_search(tool: ToolInfo) -> bool:
-    verbatim = (tool.options or {}).get(RESPONSES_VERBATIM)
-    return isinstance(verbatim, dict) and verbatim.get("type") == OPENROUTER_WEB_SEARCH
+def _is_openrouter_web_search(tool: ToolInfo, config: GenerateConfig) -> bool:
+    return (
+        config.internal_tools is not False
+        and tool.name == "web_search"
+        and "openrouter" in (tool.options or {})
+    )
+
+
+def _without_reasoning_details(input: list[ChatMessage]) -> list[ChatMessage]:
+    # reasoning returned as OpenRouter reasoning_details (by Chat Completions,
+    # e.g. before web_search() was added) cannot be replayed on the Responses API
+    def is_reasoning_details(content: object) -> bool:
+        return isinstance(content, ContentReasoning) and (
+            content.signature or ""
+        ).startswith(OPENROUTER_REASONING_DETAILS_SIGNATURE)
+
+    return [
+        message.model_copy(
+            update={
+                "content": [c for c in message.content if not is_reasoning_details(c)]
+            }
+        )
+        if isinstance(message, ChatMessageAssistant)
+        and not isinstance(message.content, str)
+        and any(is_reasoning_details(c) for c in message.content)
+        else message
+        for message in input
+    ]
 
 
 _web_search_action: TypeAdapter[Action] = TypeAdapter(Action)
@@ -544,15 +566,19 @@ def _web_search_call(item: ResponseOutputItem) -> ResponseOutputItem:
     # the SDK parses an item type it does not know as an output message
     item_type: str = item.type
     if item_type != OPENROUTER_WEB_SEARCH:
+        if item_type.startswith("openrouter:"):
+            raise ValueError(f"Unsupported OpenRouter output item: {item_type}")
         return item
-    extra = item.model_extra or {}
-    action = _web_search_item_action(extra)
-    status = extra.get("status", getattr(item, "status", None))
+    status: str | None = getattr(item, "status", None)
+    if status not in _WEB_SEARCH_STATUSES:
+        # the items of a returned response are finished searches
+        warn_once(logger, f"Unrecognized OpenRouter web search status: {status}")
+        status = "completed"
     return ResponseFunctionWebSearch.model_construct(
         type="web_search_call",
-        id=extra.get("id", getattr(item, "id", None)) or "",
-        status=status if status in _WEB_SEARCH_STATUSES else "completed",
-        action=action,
+        id=getattr(item, "id", None) or "",
+        status=status,
+        action=_web_search_item_action((item.model_extra or {}).get("action")),
     )
 
 
@@ -570,22 +596,13 @@ def _without_uncited_annotations(item: ResponseOutputItem) -> ResponseOutputItem
     return item
 
 
-def _web_search_item_action(extra: dict[str, Any]) -> Action | None:
-    # an OpenAI style action, or else a top-level query (and sources)
-    candidate: Any = extra.get("action")
-    if candidate is None and isinstance(extra.get("query"), str):
-        candidate = {"type": "search", "query": extra["query"]}
-        if isinstance(extra.get("sources"), list):
-            candidate["sources"] = extra["sources"]
-    if candidate is None:
+def _web_search_item_action(action: Any) -> Action | None:
+    if action is None:
         return None
     try:
-        return _web_search_action.validate_python(candidate)
+        return _web_search_action.validate_python(action)
     except ValidationError:
-        warn_once(
-            logger,
-            f"Unrecognized OpenRouter web search action: {candidate}",
-        )
+        warn_once(logger, f"Unrecognized OpenRouter web search action: {action}")
         return None
 
 
