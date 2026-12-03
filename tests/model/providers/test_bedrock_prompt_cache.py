@@ -62,6 +62,11 @@ UNSUPPORTED_MODELS = [
     "anthropic.claude-3-5-sonnet-20240620-v1:0",
     "anthropic.claude-instant-v1",
     "anthropic.claude-v2:1",
+    # Bedrock caches Ergo prompts implicitly (see
+    # test_bedrock_live_ergo_caches_implicitly), and Ergo rejects explicit
+    # cache points on tools, on assistant messages and after toolResult blocks.
+    "global.amazon.ergo-1.0",
+    "us.amazon.ergo-1.0",
 ]
 
 
@@ -468,3 +473,28 @@ async def test_bedrock_live_nova_accepts_cache_points() -> None:
     ]
     output = await model.generate(messages, tools=[_lookup_tool()], cache=False)
     assert output.usage is not None
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
+async def test_bedrock_live_ergo_caches_implicitly() -> None:
+    """Ergo reads the previous turn's prefix from cache with no cache points."""
+    model = get_model(
+        "bedrock/global.amazon.ergo-1.0", config=GenerateConfig(max_tokens=256)
+    )
+    messages: list[Any] = [
+        ChatMessageSystem(content="You are an auditor. " + _filler("live-ergo", 1500)),
+        ChatMessageUser(content="Audit aisle 1. " + _filler("live-ergo-u0", 600)),
+    ]
+    first = await model.generate(messages, tools=[_lookup_tool()], cache=False)
+    assert first.usage is not None
+
+    messages += [
+        ChatMessageAssistant(content="Checked. " + _filler("live-ergo-a0", 400)),
+        ChatMessageUser(content="Next please."),
+    ]
+    second = await model.generate(messages, tools=[_lookup_tool()], cache=False)
+    assert second.usage is not None
+    assert (second.usage.input_tokens_cache_read or 0) > 0, (
+        "second turn did not read the prefix cached by the first"
+    )
