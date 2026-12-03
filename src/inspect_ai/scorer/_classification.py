@@ -175,18 +175,26 @@ def _normalize_number(text: str) -> str:
         return text
 
 
+# dashes that are also written as a minus sign ("–5" from autocorrect, "−5", "－5") read
+# as "-", so the minus-sign rule below decides whether they are a sign or a separator
+_MINUS_LIKE = str.maketrans(
+    dict.fromkeys("\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d", "-")
+)
+
+
 def _tokenize(text: str) -> List[str]:
-    # split on whitespace and hyphens (including the Unicode hyphens and
-    # dashes U+2010-U+2015, such as an en dash), except a minus sign that opens a number
+    # split on whitespace and dashes (any Unicode dash, such as an em dash),
+    # except a minus sign that opens a number
     # ("-5", "(-5)", "((-5))"); a minus after a word and any run of opening
     # brackets ("f(-1)", "f([-1])") still splits, as before. Any whitespace
     # character separates tokens, so stop words after a newline or tab are
     # removed like the ones after a space.
     tokens = []
     start = 0
-    for match in re.finditer(r"\s|-|[\u2010-\u2015]", text):
-        index = match.start()
-        if text[index] == "-" and _is_minus_sign(text, index):
+    for index, ch in enumerate(text):
+        if not (ch.isspace() or unicodedata.category(ch) == "Pd"):
+            continue
+        if ch == "-" and _is_minus_sign(text, index):
             continue
         tokens.append(text[start:index])
         start = index + 1
@@ -210,7 +218,7 @@ def _is_minus_sign(text: str, index: int) -> bool:
 def _normalize(text: str, stop_words: list[str] | None = None) -> str:
     """Normalize text to remove extraneous characters and words."""
     tokens = []
-    tokenized_answer = _tokenize(text)
+    tokenized_answer = _tokenize(text.translate(_MINUS_LIKE))
 
     # Process stop words, if present
     if stop_words is not None:
