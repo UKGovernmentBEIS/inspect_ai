@@ -438,7 +438,9 @@ def test_resolve_dist_directory_without_built_viewer(
     monkeypatch.setattr(_dist, "_DIST_DIR", tmp_path)
     with pytest.raises(RuntimeError, match="log viewer is not built") as excinfo:
         resolve_dist_directory()
-    assert "ts-mono" in str(excinfo.value)
+    assert "git submodule update --init src/inspect_ai/_view/ts-mono" in str(
+        excinfo.value
+    )
 
 
 def test_shipped_viewer_csp_matches_its_index_html() -> None:
