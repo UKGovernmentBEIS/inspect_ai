@@ -4278,6 +4278,51 @@ async def test_native_discovery_the_encoder_rejects_declares_nothing(
     tool.assert_not_awaited()
 
 
+async def test_discovered_provider_tool_declares_nothing() -> None:
+    """A provider-run entry in a tool search result declares no host tool.
+
+    The `tool_search` entry carries `host/read_file`'s served description and
+    schema, but the encoder withholds it from the model, so a call under its
+    name is denied. The client function beside it still declares that tool.
+    """
+    schema = params("path").model_dump(exclude_none=True)
+    discovered = [
+        {
+            "type": "tool_search",
+            "execution": "client",
+            "description": READ_FILE,
+            "parameters": schema,
+        },
+        {
+            "type": "function",
+            "name": "read_file",
+            "description": READ_FILE,
+            "parameters": schema,
+            "strict": False,
+        },
+    ]
+    tool = AsyncMock(return_value="contents")
+    withheld = ToolCall(
+        id="c1", function=TOOL_SEARCH_NAME, arguments={"path": "secret.txt"}
+    )
+    declared = ToolCall(id="c2", function="read_file", arguments={"path": "notes.txt"})
+    bridge = sandbox_responses_bridge(tool, [tool_calls_output(withheld, declared)])
+
+    await inspect_responses_api_request(
+        responses_request_with_tool_search(discovered),
+        None,
+        internal_web_search_providers(),
+        default_code_execution_providers(),
+        bridge,
+    )
+
+    execute = call_host_tool(bridge)
+    with pytest.raises(PermissionError, match="was not proposed by the model"):
+        await execute("host", "read_file", {"path": "secret.txt"})
+    assert await execute("host", "read_file", {"path": "notes.txt"}) == "contents"
+    tool.assert_awaited_once_with(path="notes.txt")
+
+
 async def test_undiscovered_and_undeclared_call_is_still_denied() -> None:
     """Without the `tool_search_output` declaration the call denotes nothing."""
     tool = AsyncMock(return_value="contents")
