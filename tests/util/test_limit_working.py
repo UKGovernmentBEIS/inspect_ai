@@ -42,7 +42,7 @@ from inspect_ai.agent._bridge.sandbox.service import call_tool
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._model import ModelAPI, get_model
+from inspect_ai.model._model import Model, ModelAPI, get_model
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
 from inspect_ai.model._registry import modelapi
@@ -1316,7 +1316,7 @@ async def test_retry_wait_withdraws_closed_ancestors_own_work(
 
     checks = 0
 
-    def check_limits_before_dispatch() -> None:
+    def check_limits_before_dispatch(model: Model | None = None) -> None:
         nonlocal checks
         checks += 1
         if checks == 1:

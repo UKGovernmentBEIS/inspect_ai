@@ -310,6 +310,61 @@ def test_eval_sample_limit_values_reflect_final_retry_attempt() -> None:
     assert sample.token_limit_usage == 25
 
 
+def test_unpriced_model_under_a_cost_limit_fails_the_sample_after_its_retry() -> None:
+    from test_helpers.limits import priced_models
+
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+    from inspect_ai.util._limit import UnmeteredCallError
+
+    calls: list[str] = []
+
+    def outputs(model: str) -> Callable[..., ModelOutput]:
+        def output(*args: Any) -> ModelOutput:
+            calls.append(model)
+            output = ModelOutput.from_content(model, "hi")
+            output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+            return output
+
+        return output
+
+    priced = get_model("mockllm/model", custom_outputs=outputs("mockllm/model"))
+    unpriced = get_model("mockllm/unpriced", custom_outputs=outputs("mockllm/unpriced"))
+
+    @solver
+    def priced_then_unpriced() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await priced.generate("hi")
+            await unpriced.generate("hi")
+            return state
+
+        return solve
+
+    with priced_models({"model": 1.0}):
+        [log] = eval(
+            Task(
+                dataset=[Sample(input="hi")],
+                solver=priced_then_unpriced(),
+                cost_limit=1.0,
+            ),
+            model=priced,
+            retry_on_error=1,
+            display="none",
+        )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message.startswith(
+        "cost_limit requires cost data for every model called under it. "
+        "No cost data for 'mockllm/unpriced'."
+    )
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    # retried as a sample error: each attempt repeats its priced call, and
+    # neither sends the unpriced one
+    assert sample.error_retries is not None and len(sample.error_retries) == 1
+    assert calls == ["mockllm/model", "mockllm/model"]
+
+
 def _peak_model_concurrency(max_tasks: int | None) -> int:
     """Run one task against two models and return the peak concurrent models.
 
