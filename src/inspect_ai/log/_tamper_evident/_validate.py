@@ -438,7 +438,7 @@ def _read_eval(
         try:
             record = _parse_record(record_type, key, read(key))
             if isinstance(record, SampleRecord):
-                validate_events([json.loads(row.data) for row in record.rows.events])
+                validate_events([_json_loads(row.data) for row in record.rows.events])
         except _NoVersion as ex:
             finding("record_version", str(ex), key)
             continue
@@ -1094,6 +1094,14 @@ class _NoVersion(ValueError):
 _R = TypeVar("_R", bound=BaseModel)
 
 
+def _json_loads(text: str | bytes) -> Any:
+    """``json.loads``, with a body nested past the recursion limit a ``ValueError``."""
+    try:
+        return json.loads(text)
+    except RecursionError as ex:
+        raise ValueError("JSON nested too deeply to parse.") from ex
+
+
 def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
     """Parse a record of store format version 1 to ``STORE_VERSION``.
 
@@ -1106,7 +1114,7 @@ def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
        _NoVersion: The record has no version, or one that is not 1 or more.
        ValueError: The record is not a ``record_type``.
     """
-    data = json.loads(body)
+    data = _json_loads(body)
     if isinstance(data, dict):
         if "version" not in data:
             raise _NoVersion("The record has no store format version.")

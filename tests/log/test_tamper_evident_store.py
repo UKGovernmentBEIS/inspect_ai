@@ -3395,6 +3395,8 @@ def test_forged_late_event_version(
         "wrong_type",
         "bad_attempt_closing",
         "bad_attempt_record",
+        "too_deep",
+        "too_deep_event",
     ],
 )
 def test_malformed_record(
@@ -3421,6 +3423,19 @@ def test_malformed_record(
         case "bad_attempt_record":
             key = f"{clean_run.eval_id}/s0.1/bad/{seq}"
             body = clean_run.forged_record(seq)
+        case "too_deep":
+            key = clean_run.sample_key(seq)
+            deep = "[" * 100_000 + "]" * 100_000
+            body = clean_run.forged_record(seq)[:-1] + f',"x":{deep}}}'
+        case "too_deep_event":
+            key = clean_run.sample_key(seq)
+            deep = "[" * 100_000 + "]" * 100_000
+            body = json.dumps(
+                {
+                    **json.loads(clean_run.forged_record(seq)),
+                    "rows": {"events": [{"event_id": "u", "data": deep}]},
+                }
+            )
         case _:
             key = clean_run.sample_key(CLOSING, attempt=2)
             body = clean_run.read(f"{clean_run.eval_id}/{START}").decode()
