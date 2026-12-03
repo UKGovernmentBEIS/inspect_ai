@@ -1,11 +1,11 @@
 """ZIP file helpers and monkey-patches for zstd support.
 
-On Python < 3.14 we import ``zipfile_zstd`` to monkey-patch zstandard
-compression into the stdlib ``zipfile`` module. Python 3.14+ handles zstd
-natively via stdlib.
+Python 3.14+ handles zstd in the stdlib ``zipfile`` module. On Python < 3.14
+we register ``ZIP_ZSTANDARD`` with ``zipfile`` ourselves, using the
+``backports.zstd`` codec (see ``_register_zstd``).
 
-Additionally, we install a second monkey-patch on ``zipfile._get_compressor``
-that caps each emitted zstd frame at ``_MAX_INPUT_PER_FRAME`` bytes of input.
+On every version we patch ``zipfile._get_compressor`` so that each emitted
+zstd frame holds at most ``_MAX_INPUT_PER_FRAME`` bytes of input.
 Large single zstd frames (>= 256 MiB compressed) trigger an overflow bug in
 the pure-JS ``fzstd`` decoder used by our viewers; multi-framing keeps every
 frame well under that threshold.
@@ -19,19 +19,43 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import Any, BinaryIO
 
 import anyio
 import anyio.from_thread
 
-if TYPE_CHECKING:
-    import zstandard
+from .zstd import zstd
 
 logger = logging.getLogger(__name__)
 
-# On Python < 3.14, monkey-patch zipfile to support zstandard compression.
+
+def _register_zstd() -> None:
+    """Teach ``zipfile`` the zstd method (93) on Python < 3.14.
+
+    Python 3.14 added ``ZIP_ZSTANDARD``. Before that, ``zipfile`` refuses
+    unknown methods in ``_check_compression``; ``_install_multiframe_patches``
+    below supplies the compressor and decompressor for method 93.
+    """
+    # Through the module's namespace: typeshed declares none of these names
+    # before Python 3.14.
+    namespace = vars(zipfile)
+    if "ZIP_ZSTANDARD" in namespace:
+        return
+    zip_zstandard = 93
+    namespace["ZIP_ZSTANDARD"] = zip_zstandard
+    namespace["ZSTANDARD_VERSION"] = 20
+    namespace["compressor_names"][zip_zstandard] = "zstandard"
+    original_check = namespace["_check_compression"]
+
+    def check_compression(compression: int) -> None:
+        if compression != zip_zstandard:
+            original_check(compression)
+
+    namespace["_check_compression"] = check_compression
+
+
 if sys.version_info < (3, 14):
-    import zipfile_zstd  # type: ignore[import-not-found, import-untyped]  # noqa: F401
+    _register_zstd()
 
 # Resolve once so the rest of the module can use a plain int; also fails loudly
 # at import time rather than at first call if the attribute is ever missing.
@@ -66,24 +90,34 @@ zipfile_compress_kwargs: dict[str, Any] = {
 # or raise _MAX_INPUT_PER_FRAME, without staying under those limits.
 _MAX_INPUT_PER_FRAME = 200 * 1024 * 1024
 
-# Matches zipfile_zstd's hardcoded default so multi-frame and single-frame zip
-# writes use the same thread count. If zipfile_zstd ever changes its default,
-# update here too.
+# Compression threads, as Inspect used before it moved to the stdlib zstd
+# module. Capped at what the linked libzstd supports (0 when it was built
+# without multithreading, in which case compression runs on the calling thread).
 _ZSTD_THREADS = 12
+
+
+def _zstd_options(level: int) -> dict[int, int]:
+    """Compression parameters for a zip member: ``level``, plus threads where available."""
+    options: dict[int, int] = {zstd.CompressionParameter.compression_level: level}
+    workers = min(_ZSTD_THREADS, zstd.CompressionParameter.nb_workers.bounds()[1])
+    if workers > 0:
+        options[zstd.CompressionParameter.nb_workers] = workers
+    return options
 
 
 class _MultiFrameZstdCompressObj:
     """A zstd compressobj that chunks its output into multiple frames.
 
-    Wraps a ``zstandard`` compressobj and flushes it (finalizing the current
-    frame) and replaces it (starting a new frame) every
-    ``_MAX_INPUT_PER_FRAME`` bytes of input. Multi-frame zstd streams are
-    valid per spec -- any compliant decoder reads them transparently.
+    Wraps a ``ZstdCompressor`` and flushes it with ``FLUSH_FRAME`` (finalizing
+    the current frame, after which the next input starts a new one) every
+    ``_MAX_INPUT_PER_FRAME`` bytes of input. One compressor serves every
+    frame of the entry, so its worker threads start once. Multi-frame zstd
+    streams are valid per spec -- any compliant decoder reads them
+    transparently.
     """
 
-    def __init__(self, factory: Callable[[], zstandard.ZstdCompressionObj]) -> None:
-        self._factory = factory
-        self._obj = factory()
+    def __init__(self, compressor: zstd.ZstdCompressor) -> None:
+        self._obj = compressor
         self._input_bytes = 0
 
     def compress(self, data: bytes) -> bytes:
@@ -99,28 +133,28 @@ class _MultiFrameZstdCompressObj:
             self._input_bytes += end - offset
             offset = end
             if self._input_bytes >= _MAX_INPUT_PER_FRAME:
-                pieces.append(self._obj.flush())
-                self._obj = self._factory()
+                pieces.append(self._obj.flush(zstd.ZstdCompressor.FLUSH_FRAME))
                 self._input_bytes = 0
         return b"".join(pieces)
 
     def flush(self) -> bytes:
         # If the last ``compress()`` call landed exactly on the frame boundary,
-        # ``self._obj`` was replaced with a fresh compressobj that has received
-        # no bytes. Flushing it would append an empty 9-byte trailing frame.
+        # that frame is already finished and no bytes have arrived since.
+        # Flushing again would append an empty 9-byte trailing frame.
         if self._input_bytes == 0:
             return b""
-        return self._obj.flush()
+        return self._obj.flush(zstd.ZstdCompressor.FLUSH_FRAME)
 
 
 class _MultiFrameZstdDecompressObj:
     """A zstd decompressobj that transparently spans multiple frames.
 
-    ``zstandard.ZstdDecompressor().decompressobj()`` stops at the first frame
-    boundary and marks ``eof=True``.  When the compressor splits large entries
-    into multiple frames (see ``_MultiFrameZstdCompressObj``), the reader must
-    recognise the frame boundary, start a fresh inner decompressobj, and
-    continue until all compressed bytes have been consumed.
+    A ``ZstdDecompressor`` stops at the first frame boundary and marks
+    ``eof=True``, keeping the rest in ``unused_data``. When the compressor
+    splits large entries into multiple frames (see
+    ``_MultiFrameZstdCompressObj``), the reader must start a fresh
+    decompressor at each boundary and continue until all compressed bytes
+    have been consumed.
 
     The stdlib ``zipfile._read1`` path for non-deflate compression does:
 
@@ -128,40 +162,44 @@ class _MultiFrameZstdDecompressObj:
         self._eof = self._decompressor.eof or self._compress_left <= 0
 
     We return ``eof=False`` always so that ``self._eof`` is driven purely by
-    ``self._compress_left <= 0`` (all compressed bytes fed).  Meanwhile,
-    ``decompress`` buffers leftover bytes from a completed frame and feeds them
-    into the next inner decompressobj.
+    ``self._compress_left <= 0`` (all compressed bytes fed).
 
     Since CPython gh-156002, ``_read1`` calls ``decompress(data, max_length)``
-    and reads more compressed bytes only while ``needs_input`` is True (draining
-    with ``decompress(b"")`` otherwise); both are provided here.
+    and reads more compressed bytes only while ``needs_input`` is True
+    (draining with ``decompress(b"")`` otherwise). Both are honoured here:
+    output is held to ``max_length``, and input not yet decoded stays inside
+    the decompressor, or in ``_pending`` when it belongs to the next frame.
     """
 
     def __init__(self) -> None:
-        import zstandard as zstd  # local import -- already a hard dep
-
-        self._dctx: zstandard.ZstdDecompressor = zstd.ZstdDecompressor()
-        self._obj: zstandard.ZstdDecompressionObj = self._dctx.decompressobj()
+        self._obj = zstd.ZstdDecompressor()
+        # Input for a frame whose decompressor has not been fed yet: the
+        # bytes after a frame boundary, held back once max_length was reached.
         self._pending: bytes = b""
 
     def decompress(self, data: bytes, max_length: int = -1) -> bytes:
-        # max_length is accepted but not enforced: the zstandard decompressobj has
-        # no output bound, so withholding bytes here would only copy an expansion
-        # that is already allocated. ZipExtFile buffers oversize returns anyway.
-        self._pending += data
-        out = b""
-        while self._pending:
-            result = self._obj.decompress(self._pending)
-            out += result
-            if self._obj.eof:
-                # Inner frame complete; unused_data holds the start of the next.
-                self._pending = self._obj.unused_data
-                self._obj = self._dctx.decompressobj()
-            else:
-                # All pending input consumed; wait for more.
-                self._pending = b""
+        data = self._pending + data if self._pending else data
+        self._pending = b""
+        out: list[bytes] = []
+        produced = 0
+        while True:
+            limit = -1 if max_length < 0 else max_length - produced
+            if limit == 0:
+                self._pending = data
                 break
-        return out
+            piece = self._obj.decompress(data, limit)
+            data = b""
+            out.append(piece)
+            produced += len(piece)
+            if not self._obj.eof:
+                # Waiting for more input, or output pending past max_length.
+                break
+            # Frame complete; unused_data holds the start of the next.
+            data = self._obj.unused_data
+            self._obj = zstd.ZstdDecompressor()
+            if not data:
+                break
+        return b"".join(out)
 
     def flush(self) -> bytes:
         return b""
@@ -173,16 +211,14 @@ class _MultiFrameZstdDecompressObj:
 
     @property
     def needs_input(self) -> bool:
-        # decompress() never leaves input or output pending; nothing to drain.
-        return True
+        return not self._pending and self._obj.needs_input
 
 
 def _install_multiframe_patches() -> None:
     """Install multi-frame zstd compressor and decompressor patches.
 
     Idempotent. Wraps whatever ``_get_compressor`` / ``_get_decompressor`` were
-    installed before us (stdlib on Py >= 3.14; ``zipfile_zstd``'s versions on
-    Py < 3.14), so compression level and thread count are preserved.
+    installed before us, for methods other than zstd.
     """
     if getattr(zipfile, "_inspect_ai_multiframe_installed", False):
         return
@@ -192,18 +228,12 @@ def _install_multiframe_patches() -> None:
 
     def patched_compressor(compress_type: int, compresslevel: int | None = None) -> Any:
         if compress_type == _ZIP_ZSTANDARD:
-            # Share one ``ZstdCompressor`` across all frames of the entry.
-            # Delegating to ``original_compressor`` would instead create a
-            # fresh ``ZstdCompressor(threads=N)`` per frame, re-initialising
-            # its thread pool every 200 MiB.
-            import zstandard
-
             # Level and (implicit) window: stay under the viewer limits
             # documented at _MAX_INPUT_PER_FRAME above. The merge copies
             # these frames as-is, without recompressing them.
             level = 3 if compresslevel is None else compresslevel
-            compressor = zstandard.ZstdCompressor(level=level, threads=_ZSTD_THREADS)
-            return _MultiFrameZstdCompressObj(compressor.compressobj)
+            compressor = zstd.ZstdCompressor(options=_zstd_options(level))
+            return _MultiFrameZstdCompressObj(compressor)
         return original_compressor(compress_type, compresslevel)
 
     def patched_decompressor(compress_type: int) -> Any:

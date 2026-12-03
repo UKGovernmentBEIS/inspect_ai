@@ -13,20 +13,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import zstandard
 from test_helpers.zstd import (
     ZSTD_MAGIC,
     moderately_compressible_payload,
     read_raw_compressed_entry,
 )
 
-# Importing this module installs the zstd compression patches (both the
-# zipfile_zstd delegation on Python < 3.14 and our multi-frame wrapper).
+# Importing this module installs the zstd compression patches (registering
+# ZIP_ZSTANDARD on Python < 3.14, and our multi-frame wrapper).
 import inspect_ai._util.zipfile
+from inspect_ai._util.zstd import zstd
 
 MAX_INPUT_PER_FRAME = 200 * 1024 * 1024  # must match the value in _util/zipfile.py
 
-# zipfile_zstd adds ZIP_ZSTANDARD (93) to zipfile at import time; use getattr
+# inspect_ai._util.zipfile adds ZIP_ZSTANDARD (93) to zipfile on Python < 3.14; use getattr
 # so type checkers on Python < 3.14 (where stdlib zipfile doesn't declare it)
 # stay happy.
 ZIP_ZSTANDARD: int = getattr(zipfile, "ZIP_ZSTANDARD", 93)
@@ -40,13 +40,12 @@ def large_payload() -> bytes:
 
 def _iter_frames(compressed: bytes):
     """Yield (frame_index, decompressed_bytes) for each frame in a zstd stream."""
-    dctx = zstandard.ZstdDecompressor()
     idx = 0
     remaining = compressed
     while remaining:
-        obj = dctx.decompressobj()
+        obj = zstd.ZstdDecompressor()
         out = obj.decompress(remaining)
-        # decompressobj consumes one frame; remaining bytes are in unused_data
+        # a decompressor consumes one frame; remaining bytes are in unused_data
         yield idx, out
         idx += 1
         remaining = obj.unused_data
@@ -112,25 +111,29 @@ def _read_like_post_gh156002(decomp: Any, compressed: bytes, n: int) -> bytes:
 
     It probes ``needs_input`` (falling back to ``_needs_input`` like the stdlib)
     before reading more, calls ``decompress(data, max_length)``, and stops on
-    ``eof or (input exhausted and needs_input)``.
+    ``eof or (input exhausted and needs_input)``. Each call must return at most
+    ``max_length`` bytes, so a call either reads input or drains output.
     """
 
     def needs_input(d: Any) -> bool:
         probe = getattr(d, "needs_input", None)
         return d._needs_input if probe is None else probe
 
+    max_length = max(n, MIN_READ_SIZE)
     out, pos, eof, calls = bytearray(), 0, False, 0
     while not eof:
         calls += 1
-        assert calls <= len(compressed) // MIN_READ_SIZE + 4, (
+        assert calls <= (len(compressed) + len(out)) // MIN_READ_SIZE + 4, (
             "drain loop never terminates"
         )
         if needs_input(decomp):
-            chunk = compressed[pos : pos + max(n, MIN_READ_SIZE)]
+            chunk = compressed[pos : pos + max_length]
             pos += len(chunk)
         else:
             chunk = b""
-        out += decomp.decompress(chunk, max(n, MIN_READ_SIZE))
+        piece = decomp.decompress(chunk, max_length)
+        assert len(piece) <= max_length
+        out += piece
         eof = decomp.eof or (pos >= len(compressed) and needs_input(decomp))
     return bytes(out)
 
@@ -140,8 +143,7 @@ def _read_like_post_gh156002(decomp: Any, compressed: bytes, n: int) -> bytes:
 @pytest.mark.parametrize("n", [4096, 65_536])
 def test_post_gh156002_read1_loop_reassembles_multi_frame_entry(n: int) -> None:
     payload = random.Random(0).randbytes(50_000)  # incompressible: ~1:1
-    cctx = zstandard.ZstdCompressor(level=3)
-    stream = cctx.compress(payload[:17_000]) + cctx.compress(payload[17_000:])
+    stream = zstd.compress(payload[:17_000], 3) + zstd.compress(payload[17_000:], 3)
     get_decompressor = getattr(zipfile, "_get_decompressor", None)
     assert get_decompressor is not None
     assert (
@@ -173,3 +175,32 @@ def test_zip_member_read_paths_round_trip(
 
         with zf.open("entry.json") as fp:
             assert b"".join(iter(fp.readline, b"")) == payload
+
+
+def test_decompressor_holds_output_to_max_length_across_frame_boundaries() -> None:
+    """Small frames inside one input chunk: output stays within ``max_length``.
+
+    Each frame expands to more than ``max_length``, so every boundary is
+    reached with the next frame's bytes still unread; they must be held,
+    and ``needs_input`` stay False, until they have been decoded.
+    """
+    parts = [bytes([65 + i]) * 10_000 for i in range(5)]
+    stream = b"".join(zstd.compress(part) for part in parts)
+    get_decompressor = getattr(zipfile, "_get_decompressor", None)
+    assert get_decompressor is not None
+    decomp = get_decompressor(ZIP_ZSTANDARD)
+    out = bytearray(decomp.decompress(stream, 4096))
+    assert len(out) == 4096
+    while not decomp.needs_input:
+        piece = decomp.decompress(b"", 4096)
+        assert len(piece) <= 4096
+        out += piece
+    assert bytes(out) == b"".join(parts)
+
+
+def test_compressor_options_respect_libzstd_thread_support() -> None:
+    """Threads are requested only when the linked libzstd supports them."""
+    options = inspect_ai._util.zipfile._zstd_options(3)
+    assert options[zstd.CompressionParameter.compression_level] == 3
+    supported = zstd.CompressionParameter.nb_workers.bounds()[1]
+    assert options.get(zstd.CompressionParameter.nb_workers, 0) == min(12, supported)
