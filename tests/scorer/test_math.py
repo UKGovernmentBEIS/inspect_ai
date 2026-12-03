@@ -853,6 +853,19 @@ def test_long_output_extraction_is_bounded() -> None:
         _answer_candidates("x" * (math_module._MAX_COMPLETION_CHARS + 1))
 
 
+async def test_long_output_is_incorrect() -> None:
+    completion = "x" * (math_module._MAX_COMPLETION_CHARS + 1)
+    result = await math()(
+        simple_task_state(model_output=completion),
+        Target(["42"]),
+    )
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": "answer_limit"}
+
+
 async def test_target_timeout_is_unscored(monkeypatch: pytest.MonkeyPatch) -> None:
     async def slow_run_sync(*_args: Any, **_kwargs: Any) -> None:
         await anyio.sleep(1)
