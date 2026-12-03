@@ -420,13 +420,16 @@ async def test_openai_failed_compaction_links_the_error_response() -> None:
     ],
     ids=["no-output", "no-compaction-item"],
 )
+@pytest.mark.parametrize("via", ["model", "native"])
 async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
-    monkeypatch: pytest.MonkeyPatch, output: list[dict[str, Any]]
+    monkeypatch: pytest.MonkeyPatch, output: list[dict[str, Any]], via: str
 ) -> None:
     """A billed compact response with no compaction item fails, counting its usage once.
 
-    The usage reaches the failed event, the token limit, the sample's model
-    usage and the usage hook.
+    The error is a `ValueError`, as before its usage was recorded, from
+    `Model.compact()` and from `CompactionNative`. The usage reaches the
+    failed event, the token limit, the sample's model usage and the usage
+    hook.
     """
     from inspect_ai.event import CompactionEvent
     from inspect_ai.model._compaction._compaction import compaction
@@ -473,24 +476,29 @@ async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
     ) as model:
         handler = compaction(CompactionNative(threshold=1000), [], model=model)
         with token_limit(10_000) as limit:
-            with pytest.raises(NotImplementedError, match="has no compaction item"):
-                await handler.compact_input(
-                    [ChatMessageUser(content="hello")], force=True
-                )
+            with pytest.raises(ValueError, match="No ResponseCompactionItem") as raised:
+                if via == "model":
+                    await model.compact([ChatMessageUser(content="hello")], [])
+                else:
+                    await handler.compact_input(
+                        [ChatMessageUser(content="hello")], force=True
+                    )
 
+    assert not isinstance(raised.value, NotImplementedError)
     assert compact_requests == 1
     events = transcript().events
     (event,) = [e for e in events if isinstance(e, ModelEvent)]
-    assert event.error is not None and "has no compaction item" in event.error
+    assert event.error is not None and "No ResponseCompactionItem" in event.error
     assert event.output.empty
     assert event.output.usage is not None
     assert event.output.usage.total_tokens == 110
     assert limit.usage == 110
     assert sample_model_usage()["openai/test"].total_tokens == 110
     assert [u.total_tokens for u in hooked] == [110]
-    (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
-    assert failed.metadata is not None
-    assert failed.metadata["model_events"] == [event.uuid]
+    if via == "native":
+        (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+        assert failed.metadata is not None
+        assert failed.metadata["model_events"] == [event.uuid]
 
 
 @pytest.mark.anyio

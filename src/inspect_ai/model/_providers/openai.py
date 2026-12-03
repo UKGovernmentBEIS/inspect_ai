@@ -33,7 +33,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
-from .._model import CompactionNotApplied, ModelAPI, RetryDecision
+from .._model import CompactionResponseUnusable, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import ModelOutput, ModelUsage, ServedModelUsage
 from .._openai import (
@@ -871,7 +871,8 @@ class OpenAIAPI(ModelAPI):
         Raises:
             NotImplementedError: If the model is not using the Responses API or
                 the native compaction endpoint is unavailable.
-            CompactionNotApplied: If the response has no compaction item.
+            CompactionResponseUnusable: If the response has no compaction item
+                (a `ValueError`).
         """
         if not self.responses_api:
             raise NotImplementedError(
@@ -917,9 +918,8 @@ class OpenAIAPI(ModelAPI):
         if not any(
             isinstance(item, ResponseCompactionItem) for item in response.output
         ):
-            raise CompactionNotApplied(
-                f"Native compaction response for {self.service_model_name()} has no compaction item.",
-                usage,
+            raise CompactionResponseUnusable(
+                "No ResponseCompactionItem found in CompactedResponse output", usage
             )
 
         # Extract compaction item and create ChatMessage with ContentData

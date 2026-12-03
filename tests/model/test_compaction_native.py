@@ -9,7 +9,7 @@ import pytest
 from test_helpers.utils import skip_if_no_anthropic, skip_if_no_openai
 
 from inspect_ai import Task, eval
-from inspect_ai._sentinel._scope import sentinel_scope
+from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope
 from inspect_ai._util.content import ContentData, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.event import CompactionEvent, Event, ModelEvent
@@ -29,7 +29,11 @@ from inspect_ai.model._compaction._compaction import compaction
 from inspect_ai.model._compaction.auto import CompactionAuto
 from inspect_ai.model._compaction.edit import CompactionEdit
 from inspect_ai.model._compaction.native import CompactionNative
-from inspect_ai.model._model import CompactionNotApplied, get_model
+from inspect_ai.model._model import (
+    CompactionNotApplied,
+    CompactionResponseUnusable,
+    get_model,
+)
 from inspect_ai.model._providers.anthropic import (
     CONTEXT_MANAGEMENT,
     EDITS,
@@ -503,6 +507,37 @@ async def test_auto_fallback_compaction_event_links_native_and_summary_events(
     assert native.origin == summary.origin == "compaction"
 
 
+async def test_auto_falls_back_on_an_unusable_native_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A billed response with no compaction falls back, its usage counted once.
+
+    The error is a `ValueError` (as from OpenAI), not a `NotImplementedError`.
+    """
+    usage = ModelUsage(input_tokens=8, output_tokens=2, total_tokens=10)
+    _patch_compact(
+        monkeypatch,
+        [],
+        fail=[CompactionResponseUnusable("no compaction item", usage)],
+    )
+    init_transcript(Transcript())
+    model = get_model("mockllm/model", memoize=False)
+    handler = compaction(CompactionAuto(threshold=1_000_000), prefix=[], model=model)
+    with token_limit(1_000_000) as limit:
+        await handler.compact_input(_sample_messages(), force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    assert "error" not in event.metadata
+    assert "no compaction item" in event.metadata["fallback_reason"]
+    native, summary = _by_id(events, event.metadata["model_events"])
+    assert native.error is not None and native.output.usage == usage
+    assert summary.error is None
+    summary_tokens = summary.output.usage.total_tokens if summary.output.usage else 0
+    assert limit.usage == usage.total_tokens + summary_tokens
+
+
 async def test_failed_compaction_logs_a_compaction_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -636,6 +671,82 @@ async def test_compaction_in_a_final_scope_keeps_the_scope_origin(
     messages, output = accumulator.result()
     assert output.completion == generated.completion
     assert messages[-1].text == generated.completion
+
+
+@pytest.mark.parametrize(
+    "outcome,origin",
+    [
+        ("compacted", "compaction"),
+        ("retried", "compaction"),
+        ("not-applied", "compaction"),
+        ("compacted", "scorer"),
+    ],
+)
+async def test_live_acp_shows_no_assistant_message_for_compaction(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, origin: ModelOrigin
+) -> None:
+    """The live ACP stream sends nothing for a compaction request.
+
+    Events go through the mapper as the transcript emits them, pending then
+    complete, as the live router does. The event has no message from its
+    first emission, so no pending assistant message opens for it.
+    """
+    from inspect_ai.agent._acp.event_mapping import ReplayTranscriptor
+    from inspect_ai.agent._acp.tui.state import MessageGroup, SessionState
+
+    usage = ModelUsage(input_tokens=8, output_tokens=2, total_tokens=10)
+    failures: dict[str, list[Exception] | None] = {
+        "compacted": None,
+        "retried": [_CompactRetryError("overloaded")],
+        "not-applied": [CompactionNotApplied("nothing compacted", usage)],
+    }
+    fail = failures[outcome]
+    _patch_compact(monkeypatch, [usage], fail=fail)
+    init_transcript(Transcript())
+    mapper = ReplayTranscriptor("session")
+    state = SessionState()
+    phases: list[tuple[str, bool]] = []
+
+    def receive(event: Event) -> None:
+        if isinstance(event, ModelEvent) and event.uuid is not None:
+            phases.append((event.uuid, event.pending is True))
+        for notification in mapper.process(event):
+            state.consume(notification)
+
+    def assistant_groups() -> list[MessageGroup]:
+        return [
+            item
+            for item in state.items
+            if isinstance(item, MessageGroup) and item.role == "assistant"
+        ]
+
+    unsubscribe = transcript()._subscribe(receive)
+    try:
+        model = get_model("mockllm/model")
+        await model.generate(_sample_messages())
+        groups = assistant_groups()
+        assert len(groups) == 1
+        with sentinel_scope(origin, final=True):
+            if outcome == "not-applied":
+                with pytest.raises(NotImplementedError):
+                    await model.compact(_sample_messages(), [])
+            else:
+                await model.compact(_sample_messages(), [])
+    finally:
+        unsubscribe()
+
+    requests = [
+        e
+        for e in transcript().events
+        if isinstance(e, ModelEvent) and e.origin == origin
+    ]
+    assert len(requests) == (2 if outcome == "retried" else 1)
+    # each request reached the mapper while pending and again when complete
+    for request in requests:
+        assert (request.uuid, True) in phases
+        assert (request.uuid, False) in phases
+    assert assistant_groups() == groups
+    assert not groups[0].pending
 
 
 async def test_compaction_without_model_calls_links_none() -> None:

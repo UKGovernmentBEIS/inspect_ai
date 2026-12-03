@@ -858,6 +858,19 @@ class CompactionNotApplied(NotImplementedError):
         self.usage = usage
 
 
+class CompactionResponseUnusable(ValueError):
+    """A provider's compaction response was billed but holds no compaction.
+
+    A `ValueError`, as such a response raised before its usage was recorded,
+    so callers that catch `ValueError` still do. `Model.compact()` records the
+    response's usage before the error propagates.
+    """
+
+    def __init__(self, message: str, usage: ModelUsage | None) -> None:
+        super().__init__(message)
+        self.usage = usage
+
+
 def _check_remote_mcp_approval(tools: Sequence[ToolInfo]) -> None:
     """Refuse remote MCP servers while an approval policy is active.
 
@@ -1713,15 +1726,17 @@ class Model:
         Once a token, cost or turn limit has been reached, the call is refused
         before it reaches the provider. Compaction counts no turn.
 
-        Each attempt is recorded as a `ModelEvent` with `origin="compaction"`,
-        as a summary compaction's generate is, so the transcript's model events
-        account for the call's usage. The event's output holds only usage and
-        time: what the provider returned is not an assistant turn, so it is
-        left to the event's `call`, and readers that rebuild the conversation
-        from model events do not take it for one. A response that compacted
-        nothing (`CompactionNotApplied`) has its usage recorded before the
-        error propagates. A provider that does not implement
-        `ModelAPI.compact()` makes no request and records no event.
+        Each attempt is recorded as a `ModelEvent` with `origin="compaction"`
+        (inside a scorer, approver or other region whose origin is fixed, the
+        region's origin), as a summary compaction's generate is, so the
+        transcript's model events account for the call's usage. The event's
+        output holds only usage and time: what the provider returned is not an
+        assistant turn, so it is left to the event's `call`, and readers that
+        rebuild the conversation from model events do not take it for one. A
+        response that compacted nothing (`CompactionNotApplied`, or
+        `CompactionResponseUnusable` for a response with no compaction) has its
+        usage recorded before the error propagates. A provider that does not
+        implement `ModelAPI.compact()` makes no request and records no event.
 
         Args:
           input: Chat message input (if a `str` is passed it is converted to a `ChatUserMessage`).
@@ -1817,10 +1832,12 @@ class Model:
                     tool_choice="none",
                     config=config,
                     cache=None,
+                    # no placeholder assistant message: from its first
+                    # emission the event is not a turn, and a failed attempt
+                    # has no message
+                    pending_output=ModelOutput(model=str(self)),
                 )
                 assert isinstance(event, ModelEvent)
-                # no placeholder assistant message, so a failed attempt has none
-                event.output = ModelOutput(model=str(self))
                 time_start = sample_clock()
                 calls: list[ModelCall] = []
                 try:
@@ -1835,7 +1852,13 @@ class Model:
                         )
                 except Exception as ex:
                     elapsed = sample_clock() - time_start
-                    billed = ex.usage if isinstance(ex, CompactionNotApplied) else None
+                    billed = (
+                        ex.usage
+                        if isinstance(
+                            ex, (CompactionNotApplied, CompactionResponseUnusable)
+                        )
+                        else None
+                    )
                     if billed is not None:
                         event.output = ModelOutput(
                             model=str(self), usage=billed, time=elapsed
@@ -2759,6 +2782,7 @@ class Model:
         output: ModelOutput | None = None,
         call: ModelCall | None = None,
         event_uuid: str | None = None,
+        pending_output: ModelOutput | None = None,
     ) -> tuple[
         Callable[[ModelOutput | Exception, ModelCall | None], None],
         BaseModel,
@@ -2781,7 +2805,7 @@ class Model:
             tools=tools,
             tool_choice=tool_choice,
             config=config,
-            output=output if output else ModelOutput.from_content(model, ""),
+            output=output or pending_output or ModelOutput.from_content(model, ""),
             cache=cache,
             call=call,
             pending=output is None,
