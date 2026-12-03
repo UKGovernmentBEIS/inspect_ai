@@ -5,6 +5,7 @@ import pytest
 from openai import (
     APIError,
     APIStatusError,
+    BadRequestError,
     ContentFilterFinishReasonError,
     LengthFinishReasonError,
 )
@@ -250,6 +251,52 @@ def test_handle_bad_request_content_filter(
         assert response.stop_reason == expected_stop_reason
     else:
         assert isinstance(response, APIStatusError)
+
+
+def test_handle_bad_request_moonshot_content_filter_type() -> None:
+    """Moonshot's content-filter 400 uses type=content_filter and a numeric code.
+
+    The body in https://github.com/UKGovernmentBEIS/inspect_ai/issues/6801 is:
+
+        {'error': {'code': 400, 'message': 'The request was rejected because it
+        was considered high risk', 'param': 'prompt', 'type': 'content_filter'}}
+
+    The OpenAI SDK unwraps the nested `error` object before constructing
+    BadRequestError, so `.type` is `content_filter` and `.code` is `"400"`.
+    That shape missed both the `code == "content_filter"` branch and the
+    `invalid_request_error` + "blocked" heuristic, and was re-raised.
+    """
+    message = "The request was rejected because it was considered high risk"
+    raw_body: dict[str, dict[str, object]] = {
+        "error": {
+            "code": 400,
+            "message": message,
+            "param": "prompt",
+            "type": "content_filter",
+        }
+    }
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/kimi-k2.6",
+        api_key="test",
+        base_url="https://api.moonshot.ai/v1",
+    )
+    request = httpx2.Request(
+        method="POST", url="https://api.moonshot.ai/v1/chat/completions"
+    )
+    response = httpx2.Response(status_code=400, json=raw_body, request=request)
+    inner = raw_body["error"]
+    error = BadRequestError(
+        f"Error code: 400 - {message}",
+        response=response,
+        body=inner,
+    )
+    assert error.code == "400"
+    assert error.type == "content_filter"
+
+    mapped = api.handle_bad_request(error)
+    assert isinstance(mapped, ModelOutput)
+    assert mapped.stop_reason == "content_filter"
+    assert message in mapped.completion
 
 
 async def test_initialize_recreates_closed_http_client() -> None:
