@@ -203,8 +203,11 @@ def test_windows_file_path():
 @pytest.mark.parametrize(
     "extension,expected_mime",
     [
+        ("pdf", "application/pdf"),
         ("txt", "text/plain"),
+        ("md", "text/markdown"),
         ("html", "text/html"),
+        ("csv", "text/csv"),
         ("css", "text/css"),
         ("json", "application/json"),
         ("xml", "application/xml"),
@@ -226,6 +229,25 @@ def test_common_mime_types(extension, expected_mime):
     doc = ContentDocument(document=f"/path/to/file.{extension}")
     assert doc.filename == f"file.{extension}"
     assert doc.mime_type == expected_mime
+
+
+def test_document_mime_type_independent_of_host_db():
+    """Common document extensions resolve consistently regardless of host mimetypes."""
+    with patch(
+        "inspect_ai._util.content.mimetypes.guess_type",
+        return_value=("text/xml", None),
+    ) as mock_guess:
+        assert (
+            ContentDocument(document="/path/to/file.xml").mime_type == "application/xml"
+        )
+        assert (
+            ContentDocument(document="/path/to/FILE.XML").mime_type == "application/xml"
+        )
+        mock_guess.assert_not_called()
+
+        # Unmapped extensions still fall back to mimetypes.guess_type
+        assert ContentDocument(document="/path/to/file.custom").mime_type == "text/xml"
+        mock_guess.assert_called_once_with("/path/to/file.custom")
 
 
 # Test data_uri_mime_type function

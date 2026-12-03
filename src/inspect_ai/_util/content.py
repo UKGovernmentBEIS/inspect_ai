@@ -136,6 +136,20 @@ class ContentVideo(ContentBase):
     """Format of video data ('mp4', 'mpeg', or 'mov')"""
 
 
+# Explicit MIME types for common document extensions so detection does not
+# depend on the host MIME database (e.g. .xml is text/xml on some systems
+# and application/xml on others).
+_DOCUMENT_MIME_TYPES: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".html": "text/html",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".xml": "application/xml",
+}
+
+
 class ContentDocument(ContentBase):
     """Document content (e.g. a PDF)."""
 
@@ -187,8 +201,11 @@ class ContentDocument(ContentBase):
                 filename = path.name
 
             if not mime_type:
-                guessed_type, _ = mimetypes.guess_type(str(path))
-                mime_type = guessed_type or "application/octet-stream"
+                mime_type = (
+                    _DOCUMENT_MIME_TYPES.get(path.suffix.lower())
+                    or mimetypes.guess_type(str(path))[0]
+                    or "application/octet-stream"
+                )
 
         data["filename"] = filename
         data["mime_type"] = mime_type
