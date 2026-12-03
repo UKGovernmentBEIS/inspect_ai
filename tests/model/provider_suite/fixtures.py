@@ -66,6 +66,10 @@ class Wire:
     sse_event_names: bool
     """Whether this wire's SSE events carry an `event:` line."""
 
+    stop_reasons: dict[str, str]
+    """Inspect's stop reason for each wire stop reason a normal or max-token
+    fixture ends with."""
+
     def usage(self, fixture: Fixture) -> Usage | None:
         """Token usage a fixture reports, or None when it reports none."""
         return _USAGE_READERS[self.name](fixture.response)
@@ -210,6 +214,7 @@ WIRES: dict[str, Wire] = {
                 | _RETRY_HEADERS
             ),
             sse_event_names=False,
+            stop_reasons={"stop": "stop", "length": "max_tokens"},
         ),
         Wire(
             name="anthropic-messages",
@@ -234,6 +239,7 @@ WIRES: dict[str, Wire] = {
                 | _RETRY_HEADERS
             ),
             sse_event_names=True,
+            stop_reasons={"end_turn": "stop", "max_tokens": "max_tokens"},
         ),
     ]
 }

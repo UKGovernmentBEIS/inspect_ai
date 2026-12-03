@@ -20,7 +20,7 @@ from inspect_ai._util.retry import report_http_retry
 from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
 
 from .adapters import Adapter
-from .fixtures import WIRES, Fixture, Mode
+from .fixtures import WIRES, Fixture, Mode, Wire
 from .player import Delivery, Player, PlayerError
 from .scenarios import Gap, GapCheck, SuiteTest, Variant
 
@@ -37,6 +37,7 @@ class Outcome(NamedTuple):
     stop_reason: str
     input_tokens: int | None
     output_tokens: int | None
+    total_tokens: int | None
 
 
 def outcome(output: ModelOutput) -> Outcome:
@@ -46,7 +47,29 @@ def outcome(output: ModelOutput) -> Outcome:
         output.stop_reason,
         usage.input_tokens if usage else None,
         usage.output_tokens if usage else None,
+        usage.total_tokens if usage else None,
     )
+
+
+def check_against_fixture(actual: Outcome, wire: Wire, fixture: Fixture) -> None:
+    """Assert an output carries the fixture's text, stop reason and reported usage.
+
+    The expected values are read from the fixture, not through the provider,
+    so a decoding error cannot change both sides of a comparison. The total
+    is checked only where the wire reports one.
+    """
+    wire_stop = wire.stop_reason(fixture)
+    assert wire_stop is not None, f"{fixture.name} has no stop reason"
+    usage = wire.usage(fixture)
+    assert usage is not None, f"{fixture.name} reports no usage"
+    expected = Outcome(
+        wire.text(fixture),
+        wire.stop_reasons[wire_stop],
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens if usage.total_tokens is not None else actual.total_tokens,
+    )
+    assert actual == expected, f"{fixture.name}: got {actual}, expected {expected}"
 
 
 @contextmanager
@@ -141,9 +164,14 @@ async def generate(
 
 
 async def baseline(adapter: Adapter, mode: Mode, fixture: Fixture) -> Outcome:
-    """The output the provider returns when served `fixture` alone."""
+    """The output the provider returns when served `fixture` alone.
+
+    It is checked against the fixture before a scenario compares with it.
+    """
     outputs, _ = await generate(adapter, mode, [Delivery(fixture)])
-    return outcome(outputs[0])
+    result = outcome(outputs[0])
+    check_against_fixture(result, WIRES[adapter.wire], fixture)
+    return result
 
 
 def prepare(adapter: Adapter, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -255,15 +283,8 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
             test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
         )
     output = outputs[0]
-    wire = WIRES[test.adapter.wire]
     assert output.stop_reason == "max_tokens"
-    assert output.completion == wire.text(test.fixture)
-    usage = wire.usage(test.fixture)
-    assert usage is not None, f"{test.fixture.name} reports no usage"
-    assert output.usage is not None
-    assert (output.usage.input_tokens, output.usage.output_tokens) == usage[:2]
-    if usage.total_tokens is not None:
-        assert output.usage.total_tokens == usage.total_tokens
+    check_against_fixture(outcome(output), WIRES[test.adapter.wire], test.fixture)
     assert retries == []
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
@@ -14,6 +14,8 @@ import anyio
 import httpx
 import pytest
 from test_helpers.utils import skip_if_trio
+
+from inspect_ai.model import ModelOutput
 
 from . import capture as capture_module
 from . import player as player_module
@@ -29,7 +31,6 @@ from .fixtures import (
     load_fixture,
     load_fixtures,
 )
-from .matrix import GAPS
 from .player import Delivery, Player, PlayerError, bypass_proxies
 from .runner import Outcome, run
 from .scenarios import Gap, Missing, SuiteTest, check_matrix, plan
@@ -261,15 +262,48 @@ def _suite_test(test_id: str) -> SuiteTest:
     return next(t for t in tests if t.id == test_id)
 
 
-EMPTY_STREAM_GAP = next(g for g in GAPS if g.scenario == "empty_stream")
-ANTHROPIC_EMPTY_STREAM = _suite_test(
-    "anthropic-empty_stream-streamed-ok.recorded.streamed-inspect"
+class _ProviderFailure(Exception):
+    pass
+
+
+def _fail_in_provider() -> None:
+    raise _ProviderFailure("the provider failed")
+
+
+def _fail_call_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the call under test (not the baseline) raise `_ProviderFailure` here."""
+    model_for = runner_module.model_for
+
+    def failing(adapter: Any, player: Any, mode: Any, variant: Any) -> Any:
+        model = model_for(adapter, player, mode, variant)
+        if variant is not None:
+
+            async def generate(*args: Any, **kwargs: Any) -> Any:
+                _fail_in_provider()
+
+            monkeypatch.setattr(model, "generate", generate)
+        return model
+
+    monkeypatch.setattr(runner_module, "model_for", failing)
+
+
+RATE_LIMIT = "openai-rate_limit-streamed-rate_limit.slow_down.both-inspect"
+EXCEPTION_GAP = Gap(
+    "openai",
+    "rate_limit",
+    "streamed",
+    "rate_limit.slow_down.both",
+    "inspect",
+    "bug",
+    raises=_ProviderFailure,
+    origin=__name__,
 )
 
 
 @skip_if_trio
 async def test_gap_expects_only_its_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    test = replace(ANTHROPIC_EMPTY_STREAM, gap=EMPTY_STREAM_GAP)
+    _fail_call_under_test(monkeypatch)
+    test = replace(_suite_test(RATE_LIMIT), gap=EXCEPTION_GAP)
     with pytest.raises(pytest.xfail.Exception):
         await run(test, monkeypatch)
 
@@ -278,11 +312,10 @@ async def test_gap_expects_only_its_failure(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_gap_fails_on_a_failure_from_another_origin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    test = replace(
-        ANTHROPIC_EMPTY_STREAM, gap=replace(EMPTY_STREAM_GAP, origin="openai")
-    )
-    with pytest.raises(AssertionError):
-        await run(test, monkeypatch)
+    _fail_call_under_test(monkeypatch)
+    gap = replace(EXCEPTION_GAP, origin="openai")
+    with pytest.raises(_ProviderFailure):
+        await run(replace(_suite_test(RATE_LIMIT), gap=gap), monkeypatch)
 
 
 @skip_if_trio
@@ -290,12 +323,13 @@ async def test_gap_fails_on_a_failure_before_the_call_under_test(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # a baseline that fails (here, served a 400) is not the gap's failure
+    _fail_call_under_test(monkeypatch)
     bad_request = next(
         f
         for f in load_fixtures()
-        if f.wire == "anthropic-messages" and f.case == "bad_request"
+        if f.wire == "openai-chat" and f.case == "bad_request"
     )
-    test = replace(ANTHROPIC_EMPTY_STREAM, ok=bad_request, gap=EMPTY_STREAM_GAP)
+    test = replace(_suite_test(RATE_LIMIT), ok=bad_request, gap=EXCEPTION_GAP)
     with pytest.raises(BaseException) as info:
         await run(test, monkeypatch)
     assert not isinstance(info.value, pytest.xfail.Exception)
@@ -303,10 +337,71 @@ async def test_gap_fails_on_a_failure_before_the_call_under_test(
 
 @skip_if_trio
 async def test_gap_on_a_passing_test_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    test = _suite_test("openai-empty_stream-streamed-ok.recorded.streamed-inspect")
-    gap = replace(EMPTY_STREAM_GAP, adapter="openai", origin="openai")
+    test = replace(_suite_test(RATE_LIMIT), gap=EXCEPTION_GAP)
     with pytest.raises(pytest.fail.Exception, match="remove its gap entry"):
-        await run(replace(test, gap=gap), monkeypatch)
+        await run(test, monkeypatch)
+
+
+def _alter_outputs(
+    monkeypatch: pytest.MonkeyPatch, alter: Callable[[ModelOutput, int], None]
+) -> None:
+    """Pass every output of the provider through `alter(output, calls)`."""
+    generate = runner_module.generate
+
+    async def altered(*args: Any, **kwargs: Any) -> Any:
+        outputs, player = await generate(*args, **kwargs)
+        for output in outputs:
+            alter(output, kwargs.get("calls", 1))
+        return outputs, player
+
+    monkeypatch.setattr(runner_module, "generate", altered)
+
+
+def _erase_normal_text(output: ModelOutput, calls: int) -> None:
+    if output.stop_reason == "stop":
+        output.completion = ""
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "test_id",
+    [
+        RATE_LIMIT,
+        "anthropic-transient-non_streamed-transient.overloaded.both-inspect",
+        "openai-concurrent-streamed-max_tokens.recorded.streamed",
+        "anthropic-concurrent-non_streamed-max_tokens.recorded.non_streamed",
+    ],
+)
+async def test_consistently_wrong_normal_output_fails(
+    test_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _alter_outputs(monkeypatch, _erase_normal_text)
+    with pytest.raises(AssertionError, match="ok.recorded"):
+        await run(_suite_test(test_id), monkeypatch)
+
+
+def _concurrent_ids() -> list[str]:
+    tests = [t for cell in plan(load_fixtures()) for t in cell.tests]
+    return [t.id for t in tests if t.scenario.name == "concurrent"]
+
+
+def test_every_adapter_and_mode_has_a_concurrent_test() -> None:
+    assert len(_concurrent_ids()) == 6
+
+
+@skip_if_trio
+@pytest.mark.parametrize("test_id", _concurrent_ids())
+async def test_concurrent_checks_total_tokens(
+    test_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def bump_concurrent_total(output: ModelOutput, calls: int) -> None:
+        if calls > 1:
+            assert output.usage is not None
+            output.usage.total_tokens += 1
+
+    _alter_outputs(monkeypatch, bump_concurrent_total)
+    with pytest.raises(AssertionError):
+        await run(_suite_test(test_id), monkeypatch)
 
 
 @skip_if_trio
@@ -383,7 +478,6 @@ def test_openai_usage_excludes_cached_tokens(streamed: bool) -> None:
     assert WIRES["openai-chat"].usage(fixture) == Usage(1024, 10)
 
 
-RATE_LIMIT = "openai-rate_limit-streamed-rate_limit.slow_down.both-inspect"
 RETRY_GAP = Gap(
     "openai",
     "rate_limit",
@@ -435,7 +529,7 @@ async def test_check_gap_keeps_the_output_check_hard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def other_baseline(*args: Any) -> Outcome:
-        return Outcome("something else", "stop", 1, 1)
+        return Outcome("something else", "stop", 1, 1, 2)
 
     monkeypatch.setattr(runner_module, "recorded_retries", _no_retry_reports)
     monkeypatch.setattr(runner_module, "baseline", other_baseline)
