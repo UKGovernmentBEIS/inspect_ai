@@ -1,3 +1,4 @@
+import json
 import types
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -1530,6 +1531,88 @@ async def test_anthropic_initial_request_error_reports_no_usage(kind: str) -> No
     assert output.stop_reason == _HANDLED_ERROR_STOP_REASONS[kind]
     assert output.usage is None
     assert output.input_context_tokens is None
+
+
+def _sse_stream(events: list[dict[str, Any]]) -> bytes:
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
+_STREAMED_OK_EVENTS: list[dict[str, Any]] = [
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        },
+    },
+    {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "text", "text": ""},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "ok"},
+    },
+    {"type": "content_block_stop", "index": 0},
+    {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 2},
+    },
+    {"type": "message_stop"},
+]
+
+
+@pytest.mark.anyio
+async def test_anthropic_empty_stream_is_retried() -> None:
+    """A 200 event stream with no events is retried rather than failing the sample."""
+    import httpx2
+    from tenacity import RetryError
+
+    from inspect_ai.model._stream import NoStreamDataError
+
+    bodies = [b"", _sse_stream(_STREAMED_OK_EVENTS)]
+    requests: list[httpx2.Request] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    model = get_model(
+        "anthropic/claude-sonnet-4-6",
+        api_key="test-key",
+        base_url="https://example.com",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+        memoize=False,
+    )
+
+    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert output.completion == "ok"
+    assert len(requests) == 2
+
+    # with retries exhausted the attempt's error is NoStreamDataError
+    requests.clear()
+    bodies = [b""]
+    with pytest.raises(RetryError) as exc_info:
+        await model.generate("hello", config=GenerateConfig(max_retries=0))
+    assert isinstance(exc_info.value.last_attempt.exception(), NoStreamDataError)
+    assert len(requests) == 1
 
 
 @pytest.mark.anyio
