@@ -1570,6 +1570,8 @@ async def test_malformed_function_call_retry_error_keeps_earlier_usage():
     assert output.usage.input_tokens == 9
     assert output.usage.output_tokens == 2
     assert output.input_context_tokens == 10
+    # an earlier attempt delivered output, so the call is not a rejection
+    assert not output._rejection
 
 
 def _leg(
@@ -1703,8 +1705,8 @@ async def test_continuation_failing_partway_fails_like_one_request(
 ) -> None:
     """A continuation that fails fails the call as a single request would.
 
-    As in the SDK, the earlier legs and their usage are not kept, and only the
-    error is logged.
+    As in the SDK, the earlier legs are not kept, and only the error is logged.
+    A converted error keeps their usage, as each leg is billed.
     """
     calls = _capture_model_calls(monkeypatch)
     first = _leg([_thought("a")], FinishReason.CONTINUATION, b"t1", (10, 2, 30))
@@ -1734,8 +1736,11 @@ async def test_continuation_failing_partway_fails_like_one_request(
             mock_client, model_args=dict(streaming=streaming)
         )
         assert output.stop_reason == "model_length"
-        assert output.usage is None
-        assert output.input_context_tokens is None
+        assert output.usage is not None
+        assert output.usage.input_tokens == 9
+        assert output.usage.output_tokens == 32
+        assert output.input_context_tokens == 10
+        assert not output._rejection
         assert model_call.error is True
         assert model_call.response == {
             "error": {
@@ -2817,6 +2822,159 @@ async def test_dropped_stream_resumes_from_its_checkpoint() -> None:
     )
     assert output.completion == "kept rest"
     assert len(model_call.response["responses"]) == 2
+
+
+def _too_long_error() -> ClientError:
+    return ClientError(
+        400,
+        {
+            "error": {
+                "code": 400,
+                "message": "input exceeds the maximum number of tokens",
+                "status": "INVALID_ARGUMENT",
+            }
+        },
+    )
+
+
+def _failing_leg(chunks: list[GenerateContentResponse]) -> Any:
+    """A streamed leg that raises a context overflow after its chunks."""
+
+    async def stream() -> Any:
+        for chunk in chunks:
+            yield chunk
+        raise _too_long_error()
+
+    return stream()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "status",
+        "stream-status",
+        "first-event",
+        "after-part",
+        "after-usage",
+        "after-part-and-usage",
+        "several-candidates",
+    ],
+)
+async def test_converted_error_is_a_rejection_only_before_output_or_usage(
+    case: str,
+) -> None:
+    """A converted error is a rejection when its request delivered nothing.
+
+    Once it delivered output or usage, it is not, and it carries the last
+    usage the stream reported.
+    """
+    usage_only = _with_usage(GenerateContentResponse(), 10, 0, 0)
+    chunks: dict[str, list[GenerateContentResponse]] = {
+        "first-event": [],
+        "after-part": [_chunk([Part(text="partial")])],
+        "after-usage": [usage_only],
+        # a later chunk without usage keeps the usage reported before it
+        "after-part-and-usage": [
+            _chunk([Part(text="partial")], usage=(10, 2, 3)),
+            _chunk([Part(text=" more")]),
+        ],
+        "several-candidates": [_chunk([Part(text="partial")], usage=(10, 2, 3))],
+    }
+    mock_client = _create_mock_google_client(AsyncMock(side_effect=_too_long_error()))
+    if case != "status":
+        mock_client.aio.models.generate_content_stream = AsyncMock(
+            side_effect=_too_long_error()
+            if case == "stream-status"
+            else [_failing_leg(chunks[case])]
+        )
+
+    output, model_call = await _generate_with_client(
+        mock_client,
+        model_args=dict(streaming=case != "status"),
+        config=GenerateConfig(num_choices=2 if case == "several-candidates" else None),
+    )
+
+    assert output.stop_reason == "model_length"
+    assert model_call.error is True
+    rejection = case in ("status", "stream-status", "first-event")
+    assert output._rejection is rejection
+    if case in ("after-part-and-usage", "several-candidates"):
+        assert output.usage is not None
+        assert output.usage.input_tokens == 9
+        assert output.usage.output_tokens == 5
+        assert output.input_context_tokens == 10
+    elif case == "after-usage":
+        assert output.usage is not None
+        assert output.usage.input_tokens == 9
+        assert output.input_context_tokens == 10
+    else:
+        assert output.usage is None
+        assert output.input_context_tokens is None
+
+
+@pytest.mark.anyio
+async def test_converted_error_carries_every_request_of_the_call() -> None:
+    """A converted error carries the usage of every request of the call.
+
+    That is every attempt of the malformed-function-call loop, the failed
+    attempt's completed legs and the failing leg's own streamed usage. The
+    input size stays the first request's.
+    """
+    mock_stream = AsyncMock(
+        side_effect=[
+            _leg_chunks(
+                [_chunk([], FinishReason.MALFORMED_FUNCTION_CALL, usage=(10, 2, 0))]
+            ),
+            _leg_chunks([_leg([_thought("a")], FinishReason.CONTINUATION, b"t1")]),
+            _failing_leg([_chunk([Part(text="b")], usage=(30, 6, 0))]),
+        ]
+    )
+    mock_client = _create_mock_google_client(AsyncMock())
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    output, _ = await _generate_with_client(
+        mock_client,
+        tools=[_create_test_tool()],
+        model_args=dict(streaming=True),
+    )
+
+    assert mock_stream.call_count == 3
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is not None
+    # each request's prompt less its 1 cached token
+    assert output.usage.input_tokens == 9 + 9 + 29
+    assert output.usage.output_tokens == 2 + 5 + 6
+    assert output.input_context_tokens == 10
+
+
+@pytest.mark.anyio
+async def test_converted_error_after_unmeasured_head_leaves_input_size_unset() -> None:
+    """A first request cut off before it reported usage gives no input size.
+
+    The model layer then derives it from the summed usage, as for a chain
+    that succeeds.
+    """
+    mock_stream = AsyncMock(
+        side_effect=[
+            _leg_chunks([_chunk([Part(text="kept")], token=b"t1")]),
+            _failing_leg([_chunk([Part(text=" more")], usage=(20, 1, 0))]),
+        ]
+    )
+    mock_client = _create_mock_google_client(AsyncMock())
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    output, _ = await _generate_with_client(
+        mock_client, model_args=dict(streaming=True)
+    )
+
+    assert mock_stream.call_count == 2
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is not None
+    assert output.usage.input_tokens == 19
+    assert output.input_context_tokens is None
 
 
 def _capture_model_calls(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
