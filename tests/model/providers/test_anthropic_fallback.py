@@ -150,6 +150,8 @@ def test_fallback_ignored_in_batch_mode(monkeypatch: pytest.MonkeyPatch) -> None
         "claude-sonnet-4-6",
         "claude-opus-4-7",
         "claude-opus-4-8",
+        # a 4.x minor Inspect doesn't recognise is assumed to reject it too
+        "claude-opus-4-9",
         "claude-sonnet-5",
         "claude-haiku-5-5",
     ],

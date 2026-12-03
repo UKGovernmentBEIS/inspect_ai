@@ -1920,9 +1920,9 @@ class AnthropicAPI(ModelAPI):
 
         Only models that publish `allowed_fallback_models` do: Claude 5 and
         later, except Sonnet 5 and Haiku 5.5. The others return a 400 for the
-        param (verified live on Haiku 4.5, Opus 4.6 to 4.8, Sonnet 4.6, Sonnet
-        5 and Haiku 5.5). Names Inspect doesn't recognise are assumed to
-        accept it.
+        param (verified live on Opus 4.5, Haiku 4.5, Opus 4.6 to 4.8, Sonnet
+        4.6, Sonnet 5 and Haiku 5.5). A name that is not a Claude 3, 4 or 5
+        model (a new codename or major version) is assumed to accept it.
         """
         if self.is_claude_haiku_5_5_or_later():
             return False
