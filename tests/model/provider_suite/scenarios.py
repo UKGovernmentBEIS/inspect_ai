@@ -1,0 +1,211 @@
+"""The scenario table, the test plan it makes, and the completeness check.
+
+A cell is an (adapter, scenario, streaming mode). Each cell runs one test per
+eligible fixture of the case its scenario names (rows 4 and 5 serve the
+wire's `ok` and run once), and once per delivery variant. Every cell must
+have a runnable test or an entry in `matrix.py`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from .adapters import ADAPTERS, Adapter
+from .fixtures import Case, Fixture, Mode
+
+Variant = Literal["inspect", "sdk"]
+"""For the retryable rows: `inspect` turns the SDK's own retries off so the
+error reaches Inspect's classification; `sdk` leaves them as in production."""
+
+
+@dataclass(frozen=True)
+class Scenario:
+    number: int
+    name: str
+    modes: tuple[Mode, ...]
+    case: Case | None
+    """The case the row serves besides `ok` (None: rows 4 and 5)."""
+
+    serves_ok: bool
+    variants: tuple[Variant | None, ...] = (None,)
+
+
+BOTH: tuple[Mode, ...] = ("streamed", "non_streamed")
+
+SCENARIOS: dict[str, Scenario] = {
+    scenario.name: scenario
+    for scenario in [
+        Scenario(1, "rate_limit", BOTH, "rate_limit", True, ("inspect", "sdk")),
+        Scenario(2, "transient", BOTH, "transient", True, ("inspect", "sdk")),
+        Scenario(
+            3, "mid_stream_error", ("streamed",), "mid_stream_error", True, ("inspect",)
+        ),
+        Scenario(4, "connection_dropped", BOTH, None, True, ("inspect", "sdk")),
+        Scenario(5, "empty_stream", ("streamed",), None, True, ("inspect",)),
+        Scenario(6, "bad_request", ("non_streamed",), "bad_request", False),
+        Scenario(7, "content_filter", BOTH, "content_filter", False),
+        Scenario(8, "model_length", ("non_streamed",), "model_length", False),
+        Scenario(9, "max_tokens", BOTH, "max_tokens", False),
+        Scenario(10, "concurrent", BOTH, "max_tokens", True),
+    ]
+}
+
+
+@dataclass(frozen=True)
+class Gap:
+    """A test the provider fails today: a strict expected failure."""
+
+    adapter: str
+    scenario: str
+    mode: Mode
+    fixture: str
+    """The fixture under test (`ok` for rows 4 and 5)."""
+
+    variant: Variant | None
+    bug: str
+    """Link to the bug filed for it."""
+
+
+@dataclass(frozen=True)
+class Missing:
+    """A cell with no fixture yet."""
+
+    adapter: str
+    scenario: str
+    mode: Mode
+    issue: str
+    """Link to the issue tracking the missing fixture."""
+
+
+@dataclass(frozen=True)
+class DoesNotApply:
+    """A cell the provider cannot produce (for both modes when `mode` is None)."""
+
+    adapter: str
+    scenario: str
+    mode: Mode | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class SuiteTest:
+    adapter: Adapter
+    scenario: Scenario
+    mode: Mode
+    fixture: Fixture
+    """The fixture under test (the wire's `ok` for rows 4 and 5)."""
+
+    ok: Fixture | None
+    variant: Variant | None
+
+    @property
+    def id(self) -> str:
+        parts = [self.adapter.name, self.scenario.name, self.mode, self.fixture.name]
+        if self.variant is not None:
+            parts.append(self.variant)
+        return "-".join(parts)
+
+
+@dataclass(frozen=True)
+class Cell:
+    adapter: Adapter
+    scenario: Scenario
+    mode: Mode
+    tests: tuple[SuiteTest, ...]
+
+
+def eligible(
+    fixtures: list[Fixture], wire: str, case: Case, mode: Mode
+) -> list[Fixture]:
+    return [
+        f for f in fixtures if f.wire == wire and f.case == case and mode in f.modes
+    ]
+
+
+def plan(fixtures: list[Fixture]) -> list[Cell]:
+    """Every cell of the matrix, with the tests it can run."""
+    cells: list[Cell] = []
+    for adapter in ADAPTERS.values():
+        for scenario in SCENARIOS.values():
+            for mode in scenario.modes:
+                if mode not in adapter.modes:
+                    continue
+                oks = eligible(fixtures, adapter.wire, "ok", mode)
+                ok = oks[0] if oks else None
+                if scenario.case is None:
+                    under_test = [ok] if ok is not None else []
+                else:
+                    under_test = eligible(fixtures, adapter.wire, scenario.case, mode)
+                    if scenario.serves_ok and ok is None:
+                        under_test = []
+                tests = tuple(
+                    SuiteTest(adapter, scenario, mode, fixture, ok, variant)
+                    for fixture in under_test
+                    for variant in scenario.variants
+                )
+                cells.append(Cell(adapter, scenario, mode, tests))
+    return cells
+
+
+def check_matrix(
+    cells: list[Cell],
+    fixtures: list[Fixture],
+    gaps: list[Gap],
+    missing: list[Missing],
+    does_not_apply: list[DoesNotApply],
+) -> list[str]:
+    """Problems that make the matrix incomplete or its entries invalid."""
+    problems: list[str] = []
+    names = {f.name for f in fixtures}
+    by_cell = {(c.adapter.name, c.scenario.name, c.mode): c for c in cells}
+
+    def known(adapter: str, scenario: str, mode: Mode | None, entry: object) -> bool:
+        if adapter not in ADAPTERS:
+            problems.append(f"{entry}: unknown adapter {adapter!r}")
+            return False
+        if scenario not in SCENARIOS:
+            problems.append(f"{entry}: unknown scenario {scenario!r}")
+            return False
+        if mode is not None and (adapter, scenario, mode) not in by_cell:
+            problems.append(
+                f"{entry}: {adapter} has no {scenario} cell in mode {mode!r}"
+            )
+            return False
+        return True
+
+    excused: set[tuple[str, str, Mode]] = set()
+    for entry in does_not_apply:
+        if known(entry.adapter, entry.scenario, entry.mode, entry):
+            modes = (
+                [entry.mode] if entry.mode else list(SCENARIOS[entry.scenario].modes)
+            )
+            excused.update((entry.adapter, entry.scenario, m) for m in modes)
+    missing_cells: set[tuple[str, str, Mode]] = set()
+    for m in missing:
+        if not known(m.adapter, m.scenario, m.mode, m):
+            continue
+        key = (m.adapter, m.scenario, m.mode)
+        if by_cell[key].tests:
+            problems.append(f"{m}: the cell has a runnable test, so it is not missing")
+        if key in excused:
+            problems.append(f"{m}: the cell is also recorded as does not apply")
+        missing_cells.add(key)
+    for gap in gaps:
+        if not known(gap.adapter, gap.scenario, gap.mode, gap):
+            continue
+        if gap.fixture not in names:
+            problems.append(f"{gap}: unknown fixture {gap.fixture!r}")
+            continue
+        cell = by_cell[(gap.adapter, gap.scenario, gap.mode)]
+        if not any(
+            t.fixture.name == gap.fixture and t.variant == gap.variant
+            for t in cell.tests
+        ):
+            problems.append(f"{gap}: not a runnable test of its cell")
+    for key, cell in by_cell.items():
+        if key in excused:
+            continue
+        if not cell.tests and key not in missing_cells:
+            problems.append("{}/{}/{}: no runnable test and no entry".format(*key))
+    return problems

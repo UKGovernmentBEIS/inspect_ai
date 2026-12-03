@@ -1,0 +1,247 @@
+"""Run one suite test and assert its scenario's expected result.
+
+Assertions use only public outcomes: the `ModelOutput` returned, the exception
+raised, the retries reported through `report_http_retry` and their kind, and
+(row 6) the number of requests the player received.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, NamedTuple
+
+import pytest
+
+import inspect_ai.model._model as model_module
+import inspect_ai.model._providers.util.hooks as hooks_module
+from inspect_ai._util._async import tg_collect
+from inspect_ai._util.retry import report_http_retry
+from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
+
+from .adapters import Adapter
+from .fixtures import WIRES, Fixture, Mode
+from .player import Delivery, Player
+from .scenarios import SuiteTest, Variant
+
+PROMPT = "Reply with a short greeting."
+
+INSPECT_RETRIES = 3
+"""Inspect's own retry budget per call, so a regression fails instead of looping."""
+
+
+class Outcome(NamedTuple):
+    """The parts of a `ModelOutput` a scenario compares."""
+
+    completion: str
+    stop_reason: str
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+def outcome(output: ModelOutput) -> Outcome:
+    usage = output.usage
+    return Outcome(
+        output.completion,
+        output.stop_reason,
+        usage.input_tokens if usage else None,
+        usage.output_tokens if usage else None,
+    )
+
+
+@contextmanager
+def recorded_retries(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Record the kind of each retry reported through `report_http_retry`."""
+    kinds: list[str] = []
+
+    def record(kind: Any = "transient", *args: Any, **kwargs: Any) -> None:
+        kinds.append(kind)
+        report_http_retry(kind, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model_module, "report_http_retry", record)
+        patch.setattr(hooks_module, "report_http_retry", record)
+        yield kinds
+
+
+def model_for(
+    adapter: Adapter, player: Player, mode: Mode, variant: Variant | None
+) -> Model:
+    model_args = dict(adapter.model_args)
+    model_args[adapter.stream_arg] = mode == "streamed"
+    if variant == "inspect":
+        model_args.update(adapter.no_sdk_retries)
+    config = adapter.config.merge(
+        GenerateConfig(max_retries=INSPECT_RETRIES, timeout=60)
+    )
+    return get_model(
+        adapter.model,
+        base_url=player.base_url + adapter.base_url_path,
+        config=config,
+        memoize=False,
+        **model_args,
+    )
+
+
+async def generate(
+    adapter: Adapter,
+    mode: Mode,
+    deliveries: list[Delivery],
+    variant: Variant | None = None,
+    calls: int = 1,
+) -> tuple[list[ModelOutput], Player]:
+    """Serve `deliveries` and make `calls` concurrent generate calls."""
+    async with Player(WIRES[adapter.wire], deliveries) as player:
+        model = model_for(adapter, player, mode, variant)
+        async with model:
+            try:
+                outputs = await tg_collect(
+                    [lambda: model.generate(PROMPT) for _ in range(calls)]
+                )
+            except Exception:
+                # a problem the player saw explains the failure better
+                player.check()
+                raise
+        player.check()
+        return outputs, player
+
+
+async def baseline(adapter: Adapter, mode: Mode, fixture: Fixture) -> Outcome:
+    """The output the provider returns when served `fixture` alone."""
+    outputs, _ = await generate(adapter, mode, [Delivery(fixture)])
+    return outcome(outputs[0])
+
+
+def prepare(adapter: Adapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in adapter.env.items():
+        monkeypatch.setenv(name, value)
+    for name in adapter.unset_env:
+        monkeypatch.delenv(name, raising=False)
+    adapter.no_sdk_sleep(monkeypatch)
+
+
+async def run(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    prepare(test.adapter, monkeypatch)
+    runner = _RUNNERS[test.scenario.name]
+    await runner(test, monkeypatch)
+
+
+async def _recover(
+    test: SuiteTest,
+    monkeypatch: pytest.MonkeyPatch,
+    first: Delivery,
+    kind: str | None,
+) -> None:
+    """Rows 1 to 5: serve `first`, then `ok`; expect the `ok` output after one retry."""
+    assert test.ok is not None
+    expected = await baseline(test.adapter, test.mode, test.ok)
+    with recorded_retries(monkeypatch) as retries:
+        outputs, _ = await generate(
+            test.adapter, test.mode, [first, Delivery(test.ok)], test.variant
+        )
+    assert outcome(outputs[0]) == expected
+    assert len(retries) == 1, f"expected one retry, got {retries}"
+    if kind is not None:
+        assert retries == [kind]
+
+
+async def _rate_limit(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _recover(test, monkeypatch, Delivery(test.fixture), "rate_limit")
+
+
+async def _transient(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _recover(test, monkeypatch, Delivery(test.fixture), "transient")
+
+
+async def _mid_stream_error(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _recover(test, monkeypatch, Delivery(test.fixture), "transient")
+
+
+async def _connection_dropped(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the SDK retries a drop before any response; one cut part-way through
+    # the body reaches Inspect once the SDK's retries are off
+    if test.variant == "sdk":
+        first = Delivery(None, fault="drop")
+    else:
+        first = Delivery(test.fixture, fault="cut")
+    await _recover(test, monkeypatch, first, "transient")
+
+
+async def _empty_stream(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _recover(test, monkeypatch, Delivery(test.fixture, fault="empty"), None)
+
+
+async def _no_retry(
+    test: SuiteTest, monkeypatch: pytest.MonkeyPatch, stop_reason: str
+) -> None:
+    """Rows 7 and 8: an output with `stop_reason`, no exception, no retry."""
+    with recorded_retries(monkeypatch) as retries:
+        outputs, player = await generate(
+            test.adapter, test.mode, [Delivery(test.fixture)]
+        )
+    assert outputs[0].stop_reason == stop_reason
+    assert retries == []
+    assert player.requests == 1
+
+
+async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with Player(WIRES[test.adapter.wire], [Delivery(test.fixture)]) as player:
+        model = model_for(test.adapter, player, test.mode, None)
+        async with model:
+            with recorded_retries(monkeypatch) as retries:
+                with pytest.raises(Exception):
+                    await model.generate(PROMPT)
+        player.check()
+    assert player.requests == 1, f"{player.requests} requests reached the player"
+    assert retries == []
+
+
+async def _content_filter(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _no_retry(test, monkeypatch, "content_filter")
+
+
+async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _no_retry(test, monkeypatch, "model_length")
+
+
+async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    with recorded_retries(monkeypatch) as retries:
+        outputs, _ = await generate(test.adapter, test.mode, [Delivery(test.fixture)])
+    output = outputs[0]
+    assert output.stop_reason == "max_tokens"
+    assert output.completion, "expected the partial text"
+    usage = WIRES[test.adapter.wire].usage(test.fixture)
+    assert usage is not None, f"{test.fixture.name} reports no usage"
+    assert output.usage is not None
+    assert (output.usage.input_tokens, output.usage.output_tokens) == usage
+    assert retries == []
+
+
+async def _concurrent(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert test.ok is not None
+    expected_ok = await baseline(test.adapter, test.mode, test.ok)
+    expected_max = await baseline(test.adapter, test.mode, test.fixture)
+    assert expected_ok != expected_max, "the two fixtures must differ"
+    outputs, _ = await generate(
+        test.adapter,
+        test.mode,
+        [Delivery(test.ok, hold=2), Delivery(test.fixture, hold=2)],
+        calls=2,
+    )
+    assert sorted((outcome(o) for o in outputs), key=repr) == sorted(
+        [expected_ok, expected_max], key=repr
+    )
+
+
+_RUNNERS = {
+    "rate_limit": _rate_limit,
+    "transient": _transient,
+    "mid_stream_error": _mid_stream_error,
+    "connection_dropped": _connection_dropped,
+    "empty_stream": _empty_stream,
+    "bad_request": _bad_request,
+    "content_filter": _content_filter,
+    "model_length": _model_length,
+    "max_tokens": _max_tokens,
+    "concurrent": _concurrent,
+}
