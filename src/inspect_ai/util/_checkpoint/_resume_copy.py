@@ -155,8 +155,9 @@ async def copy_source_payload(
     Copies the source sample's checkpoints dir into this eval's dir for
     the same sample id, once per epoch, cut at the chosen checkpoint:
     the checkpoint files above it are left out, so it is the latest
-    committed checkpoint in each copy (resume discards the later
-    snapshots the repos still hold, as it does after a crash). The
+    committed checkpoint in each copy (the first restore from a copy
+    discards the later snapshots the repos still hold, and their data:
+    see ``SnapshotContext.from_source``). The
     source's own source record is left out too, and each copy gets a
     record of this source, written last so that a dir holding a record
     holds the whole payload. The source is only read.

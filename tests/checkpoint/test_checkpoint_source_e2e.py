@@ -2,27 +2,36 @@
 
 A ``react()`` agent counts with a host-side tool, one call per turn, under
 ``TurnInterval(every=1)``, so the first eval commits checkpoint N holding N
-assistant turns. No sandbox: the host restic repo is the only snapshot.
+assistant turns. No sandbox: the host restic repo is the only snapshot,
+except in the Docker test of what a sourced sample's sandbox can reach.
 Each test starts a new eval from one of those checkpoints through
 ``CheckpointConfig(source=CheckpointSource(...))``.
 """
 
 from __future__ import annotations
 
+import json
+import os
+import shlex
 import shutil
-from collections.abc import Iterator
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
+from test_helpers.utils import skip_if_no_docker
 
+from checkpoint.docker_projects import checkpoint_docker_projects
 from checkpoint.transcript_store_cache import (
     CACHE_DIR_ENV,
     redirect_transcript_store_cache_dir,
 )
 from inspect_ai import Task, eval, eval_retry, task, task_with
 from inspect_ai._util import asyncfiles
-from inspect_ai._util.file import file
+from inspect_ai._util.file import file, filesystem
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
@@ -42,7 +51,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.scorer import CORRECT, includes
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
-from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
+from inspect_ai.tool import Tool, ToolChoice, ToolInfo, bash, tool
 from inspect_ai.util import (
     CheckpointConfig,
     CheckpointSource,
@@ -56,7 +65,12 @@ from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     SOURCE_RECORD_FILE,
     sample_checkpoints_dir,
 )
-from inspect_ai.util._checkpoint._layout.schemas import CheckpointSourceRecord
+from inspect_ai.util._checkpoint._layout.schemas import (
+    CheckpointSourceRecord,
+    ResticConfig,
+)
+from inspect_ai.util._checkpoint._sandbox_restic.repo import _SANDBOX_RESTIC_DIR
+from inspect_ai.util._restic import resolve_restic
 
 MODEL = "mockllm/model"
 ANSWER = "done"
@@ -181,6 +195,36 @@ def _snapshot(directory: Path) -> dict[str, bytes]:
         for p in directory.rglob("*")
         if p.is_file()
     }
+
+
+def _sample_dir(log: EvalLog, epoch: int = 1) -> str:
+    assert log.location is not None
+    return sample_checkpoints_dir(eval_checkpoints_dir(log.location, None), 1, epoch)
+
+
+def _password(sample_dir: str) -> str:
+    with file(f"{sample_dir}/restic/restic-config.json", "r") as f:
+        return ResticConfig.model_validate_json(f.read()).restic_password
+
+
+def _assert_whole_and_pruned(repo: Path, password: str, tmp_path: Path) -> None:
+    """``repo`` passes ``restic check`` and ``restic recover`` finds nothing in it."""
+    restic = str(anyio.run(resolve_restic))
+    env = {"RESTIC_PASSWORD": password, "PATH": os.environ.get("PATH", "")}
+
+    def run(copy: Path, *args: str) -> bytes:
+        return subprocess.run(
+            [restic, "-r", str(copy), *args], env=env, capture_output=True, check=True
+        ).stdout
+
+    # on a copy: recover writes a snapshot of whatever it finds
+    with tempfile.TemporaryDirectory(dir=tmp_path) as scratch:
+        copy = Path(scratch) / "repo"
+        shutil.copytree(repo, copy)
+        run(copy, "check")
+        run(copy, "recover")
+        snapshots = json.loads(run(copy, "snapshots", "--json"))
+    assert not [s for s in snapshots if "recovered" in (s.get("tags") or [])]
 
 
 @pytest.fixture(scope="module")
@@ -479,6 +523,37 @@ def test_source_into_a_remote_log_dir(
 
 
 @pytest.mark.slow
+def test_restore_from_a_source_prunes_the_remote_copy(
+    first_log: EvalLog, mock_s3: None, unshared_async_fs: None, tmp_path: Path
+) -> None:
+    """The prune reaches S3 whole, without the source's later data.
+
+    The first tool call fails before any checkpoint fires, so the
+    destination is as the restore left it.
+    """
+    assert first_log.location is not None
+    config = _source(first_log.location, sample_id=1, checkpoint_id=2)
+    config.retention = "retain"
+
+    log = eval(
+        counting(fail_at=1),
+        log_dir=f"s3://test-bucket/{tmp_path.name}",
+        checkpoint=config,
+    )[0]
+
+    error = _only_sample(log).error
+    assert error is not None and "count failed on call 1" in error.message
+    record = _sample_dir(log)
+    host_repo = tmp_path / "host"
+    fs = filesystem(f"{record}/restic/host")
+    for uri in fs.fs.find(f"{record}/restic/host"):
+        rel = uri.split("/restic/host/", 1)[1]
+        (host_repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        fs.fs.get_file(uri, str(host_repo / rel))
+    _assert_whole_and_pruned(host_repo, _password(record), tmp_path)
+
+
+@pytest.mark.slow
 def test_retry_of_a_sourced_eval_ignores_the_source(
     first_log: EvalLog, tmp_path: Path
 ) -> None:
@@ -529,3 +604,85 @@ def test_invalidated_sourced_sample_fails_instead_of_starting_fresh(
         assert sample.error is not None
         assert "no committed checkpoint to restore" in sample.error.message
         assert not [e for e in sample.events if isinstance(e, ModelEvent)]
+
+
+LATER = "LATER-ONLY-DATA"
+"""Written to the sandbox only after the source's checkpoint 1."""
+
+
+def _bash_script(commands: list[str]) -> Callable[..., ModelOutput]:
+    """One bash call per turn, by the number of tool results so far, then submit."""
+
+    def script(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        n = sum(isinstance(m, ChatMessageTool) for m in input)
+        if n < len(commands):
+            return ModelOutput.for_tool_call(MODEL, "bash", {"command": commands[n]})
+        return ModelOutput.for_tool_call(MODEL, "submit", {"answer": ANSWER})
+
+    return script
+
+
+def _sandboxed(commands: list[str]) -> Task:
+    return Task(
+        dataset=[Sample(id=1, input="Work.", target=ANSWER)],
+        solver=react(tools=[bash(timeout=120)]),
+        scorer=includes(),
+        sandbox="docker",
+        # not memoized: the cache key ignores the script
+        model=get_model(MODEL, custom_outputs=_bash_script(commands), memoize=False),
+        checkpoint=CheckpointConfig(trigger=TurnInterval(every=1), retention="retain"),
+    )
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+def test_sourced_sandbox_cannot_recover_the_sources_later_data(tmp_path: Path) -> None:
+    """A root agent with the repo password recovers nothing from after the cut.
+
+    The probe does what an agent that read the password from a restic
+    process's environment can: ``restic recover`` on the repo the sandbox
+    holds, then restores every snapshot. The source's storage keeps it all.
+    """
+    restic = f"{_SANDBOX_RESTIC_DIR}/restic"
+    with checkpoint_docker_projects(tmp_path):
+        source = eval(
+            _sandboxed(["echo one > /root/f1", f"echo {LATER} > /root/later.txt"]),
+            log_dir=str(tmp_path / "source"),
+        )[0]
+        assert source.status == "success", source.error
+        assert source.location is not None
+        password = _password(_sample_dir(source))
+        probe = (
+            f"export RESTIC_PASSWORD={shlex.quote(password)}; cat /root/f1; "
+            f"cp -r {_SANDBOX_RESTIC_DIR}/repo /tmp/repo; "
+            f"{restic} -r /tmp/repo recover >/dev/null 2>&1; "
+            f"for s in $({restic} -r /tmp/repo list snapshots); do "
+            f"{restic} -r /tmp/repo restore $s --target /tmp/rec/$s >/dev/null 2>&1; "
+            # a pattern that is not the text, so the command never shows it
+            f"done; grep -rh '{LATER[:-1]}[{LATER[-1]}]' /tmp/rec; echo probed"
+        )
+
+        branch = eval(
+            # index 0 is the source's first turn, restored from checkpoint 1
+            _sandboxed(["echo fresh-start", probe]),
+            log_dir=str(tmp_path / "branch"),
+            checkpoint=CheckpointConfig(
+                source=CheckpointSource(
+                    log=source.location, sample_id=1, checkpoint_id=1
+                )
+            ),
+        )[0]
+
+    assert branch.status == "success", branch.error
+    result = _first_tool_result(_only_sample(branch))
+    assert isinstance(result, str) and "one" in result and "probed" in result
+    assert LATER not in result
+    # what a retry or resume of the branch would copy
+    sample_dir = Path(_sample_dir(branch))
+    for repo in ("restic/host", "restic/sandboxes/default"):
+        _assert_whole_and_pruned(sample_dir / repo, password, tmp_path)
