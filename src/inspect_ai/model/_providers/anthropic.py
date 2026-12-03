@@ -2632,12 +2632,19 @@ class AnthropicAPI(ModelAPI):
             and "anthropic" in tool.options
             and (_supports_web_search(self.model_family()) or self.is_claude_frontier())
         ):
+            # Bedrock rejects the web search and web fetch tools with a 400
+            if self.is_bedrock():
+                warn_once(
+                    logger,
+                    "Anthropic's native web search is not available on Bedrock. "
+                    "The web_search tool will use an external search provider "
+                    "if one is configured.",
+                )
+                return None
             # do we support dynamic filtering? (claude 4.6 and later; not
-            # available on vertex or bedrock)
+            # available on vertex)
             # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering
-            web_search_filtering = self.is_claude_frontier() and not (
-                self.is_vertex() or self.is_bedrock()
-            )
+            web_search_filtering = self.is_claude_frontier() and not self.is_vertex()
             return _web_search_tool_params(
                 tool.options["anthropic"], web_search_filtering
             )

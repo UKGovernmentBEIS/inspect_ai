@@ -227,7 +227,7 @@ class TestWebSearchFilteringGate:
     """Gating for web search dynamic filtering.
 
     Dynamic filtering is enabled for frontier models (Claude 4.6 and later)
-    but not on Vertex or Bedrock.
+    but not on Vertex. Bedrock has no native web search.
     """
 
     WEB_SEARCH_TOOL = ToolInfo(
@@ -269,12 +269,28 @@ class TestWebSearchFilteringGate:
             "web_search_20250305",
         ]
 
-    @pytest.mark.parametrize("service", ["vertex", "bedrock"])
-    def test_filtering_disabled_on_vertex_and_bedrock(self, service: str):
-        assert self._tool_types(self._api("claude-opus-4-8", service)) == [
+    def test_filtering_disabled_on_vertex(self):
+        assert self._tool_types(self._api("claude-opus-4-8", "vertex")) == [
             "web_fetch_20250910",
             "web_search_20250305",
         ]
+
+    @pytest.mark.parametrize("model_name", ["claude-sonnet-4-6", "claude-opus-4-8"])
+    def test_no_native_web_search_on_bedrock(
+        self, model_name: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Bedrock rejects the web search and web fetch tools, so neither is sent."""
+        from inspect_ai._util import logger as logger_mod
+        from inspect_ai.model._providers import anthropic as anthropic_mod
+
+        warnings: list[str] = []
+        logger_mod._warned.clear()
+        monkeypatch.setattr(
+            anthropic_mod.logger, "warning", lambda msg: warnings.append(msg)
+        )
+
+        assert self._tool_types(self._api(model_name, "bedrock")) is None
+        assert any("web search" in w and "Bedrock" in w for w in warnings)
 
     def test_no_params_without_anthropic_option(self):
         tool = ToolInfo(name="web_search", description="Search the web")
