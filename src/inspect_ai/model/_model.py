@@ -172,6 +172,7 @@ from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
 from ._model_output import (
+    ChatCompletionChoice,
     ModelFallback,
     ModelOutput,
     ModelUsage,
@@ -830,6 +831,48 @@ class ModelAPI(abc.ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not support native compaction."
         )
+
+
+def _implements_compact(api: ModelAPI) -> bool:
+    """Whether `api` overrides `ModelAPI.compact()`.
+
+    The base implementation raises without making a request, so a call to it
+    records no `ModelEvent`. `CompactionAuto` calls it at every compaction
+    with a provider that has no native compaction, before it falls back.
+    """
+    return getattr(api.compact, "__func__", None) is not ModelAPI.compact
+
+
+def _compaction_output(
+    model: str, compacted: list[ChatMessage], usage: ModelUsage | None
+) -> ModelOutput:
+    """The output a native compaction's `ModelEvent` records.
+
+    `ModelOutput` holds one assistant message, so the content of the compacted
+    messages the provider returned (`source="generate"`) is gathered into one.
+    Messages a provider adds itself (e.g. Anthropic's continuation prompt) are
+    left out, unless no message is marked as returned by the provider.
+    """
+    returned = [m for m in compacted if m.source == "generate"] or compacted
+    content: list[Content] = []
+    for message in returned:
+        if isinstance(message.content, str):
+            if message.content:
+                content.append(ContentText(text=message.content))
+        else:
+            content.extend(message.content)
+    return ModelOutput(
+        model=model,
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content=content, model=model, source="generate"
+                ),
+                stop_reason="stop",
+            )
+        ],
+        usage=usage,
+    )
 
 
 def _check_remote_mcp_approval(tools: Sequence[ToolInfo]) -> None:
@@ -1687,6 +1730,13 @@ class Model:
         Once a token, cost or turn limit has been reached, the call is refused
         before it reaches the provider. Compaction counts no turn.
 
+        Each attempt is recorded as a `ModelEvent` with `origin="compaction"`,
+        as a summary compaction's generate is, so the transcript's model events
+        account for the call's usage. Its output holds the content of the
+        compacted messages the provider returned (see `_compaction_output()`).
+        A provider that does not implement `ModelAPI.compact()` makes no
+        request and records no event.
+
         Args:
           input: Chat message input (if a `str` is passed it is converted to a `ChatUserMessage`).
           tools: Tools available for the model to call.
@@ -1704,6 +1754,10 @@ class Model:
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
 
+        if not _implements_compact(self.api):
+            # raises the provider's NotImplementedError
+            return await self.api.compact(input, tools, config, instructions)
+
         # provide max_tokens from the model api if required (same as generate)
         if config.max_tokens is None:
             config.max_tokens = self.api.max_tokens_for_config(config)
@@ -1716,6 +1770,14 @@ class Model:
         # Local import: model is imported very early and the pause gate is
         # only consulted per attempt (see wait_generate_dispatch's fast path).
         from inspect_ai._control.pause import wait_generate_dispatch
+        from inspect_ai._sentinel._scope import sentinel_scope
+        from inspect_ai.event._model import ModelEvent
+        from inspect_ai.hooks._hooks import emit_model_usage
+        from inspect_ai.hooks._legacy import send_telemetry_legacy
+        from inspect_ai.log._samples import (
+            cleared_retry_wait,
+            track_active_model_event,
+        )
         from inspect_ai.util._concurrency import get_or_create_semaphore
 
         compact_sem = await get_or_create_semaphore(
@@ -1745,27 +1807,68 @@ class Model:
             )
             async def _compact(
                 messages: list[ChatMessage],
-            ) -> tuple[list[ChatMessage], ModelUsage | None]:
+            ) -> tuple[list[ChatMessage], ModelOutput, float]:
                 await wait_generate_dispatch(self, slot)
                 await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
                 _check_limits_before_dispatch()
-                with self.api._client_requests.request(), attempts.attempt():
-                    return await self.api.compact(messages, tools, config, instructions)
 
-            from inspect_ai.log._samples import cleared_retry_wait
+                complete, event = self._record_model_interaction(
+                    input=messages,
+                    tools=tools,
+                    tool_choice="none",
+                    config=config,
+                    cache=None,
+                )
+                assert isinstance(event, ModelEvent)
+                time_start = sample_clock()
+                calls: list[ModelCall] = []
+                try:
+                    with (
+                        trace_action(logger, "Model", f"compact ({str(self)})"),
+                        self.api._client_requests.request(),
+                        attempts.attempt(),
+                        track_active_model_event(event) as calls,
+                    ):
+                        compacted, usage = await self.api.compact(
+                            messages, tools, config, instructions
+                        )
+                except Exception as ex:
+                    complete(ex, calls[-1] if calls else None)
+                    raise
+                except anyio.get_cancelled_exc_class():
+                    if event.pending:
+                        complete(RuntimeError("model call cancelled"), None)
+                    raise
+
+                elapsed = sample_clock() - time_start
+                output = _compaction_output(str(self), compacted, usage)
+                output.time = elapsed
+                event.completed = datetime.now(timezone.utc)
+                event.working_time = elapsed
+                complete(output, calls[-1] if calls else None)
+                return compacted, output, elapsed
 
             # Call compact with retry handling
-            with cleared_retry_wait():
+            with cleared_retry_wait(), sentinel_scope("compaction", final=True):
                 try:
-                    compacted_messages, usage = await _compact(input)
+                    compacted_messages, output, elapsed = await _compact(input)
                 finally:
                     attempts.commit()
 
             # checked also without usage: a concurrent call may have taken a
             # limit past its budget
+            usage = output.usage
             record_and_check_model_usage(self, usage, role=self.role)
+            if usage is not None:
+                await emit_model_usage(
+                    model_name=str(self), usage=usage, call_duration=elapsed
+                )
+                await send_telemetry_legacy(
+                    "model_usage",
+                    json.dumps(dict(model=str(self), usage=usage.model_dump())),
+                )
 
             return compacted_messages, usage
 

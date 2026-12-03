@@ -19,6 +19,8 @@ from inspect_ai._util.content import (
     ContentText,
 )
 from inspect_ai.dataset._dataset import Sample
+from inspect_ai.event import ModelEvent
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageTool,
@@ -178,6 +180,63 @@ async def test_openai_compact_propagates_other_endpoint_errors() -> None:
     ) as model:
         with pytest.raises(openai.PermissionDeniedError):
             await model.compact([ChatMessageUser(content="hello")], [])
+
+
+async def test_openai_compact_records_model_event_with_call() -> None:
+    """The compaction's ModelEvent records its request, response and usage."""
+    body = {
+        "id": "resp_1",
+        "object": "response.compaction",
+        "created_at": 0,
+        "output": [{"id": "cmp_1", "type": "compaction", "encrypted_content": "enc"}],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 1,
+            "total_tokens": 11,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=body, request=request)
+
+    init_transcript(Transcript())
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        _, usage = await model.compact(
+            [ChatMessageUser(content="hello")], [], instructions="be brief"
+        )
+
+    (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.origin == "compaction"
+    assert event.output.usage == usage
+    assert usage is not None and usage.total_tokens == 11
+    assert event.call is not None
+    assert event.call.request["instructions"] == "be brief"
+    assert event.call.response is not None
+    assert event.call.response["id"] == "resp_1"
+
+
+async def test_openai_compact_unavailable_endpoint_records_failed_call() -> None:
+    """A compact request the endpoint refuses logs its event with the error."""
+    init_transcript(Transcript())
+    async with _openai_model_with_status_response(
+        404, "/v1/responses/compact"
+    ) as model:
+        with pytest.raises(NotImplementedError):
+            await model.compact([ChatMessageUser(content="hello")], [])
+
+    (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.error is not None
+    assert event.call is not None and event.call.error
 
 
 @pytest.mark.anyio

@@ -103,6 +103,8 @@ react(
 
 Note that `CompactionNative` will raise `NotImplementedError` if the model provider doesn't support native compaction. Use `CompactionAuto` for automatic fallback to summary-based compaction.
 
+Each native compaction request is logged as a `ModelEvent` with `origin="compaction"`, as the summary request of summary compaction is. The event records the request's token usage, so the sample's model events account for all of its model usage. Its output holds the compacted content the provider returned.
+
 Here are all options available for `CompactionNative`:
 
 | Parameter | Default | Description |
