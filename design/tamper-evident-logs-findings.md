@@ -194,7 +194,8 @@ metadata or scores if they still do not serialize. The closing record then
 holds the scores as logged and names what was removed (`content_removed`),
 and each score's `sample_metadata` is dropped with the sample's metadata.
 So the closing record serializes whenever the logged sample does, and the
-store does not turn a sample that the fallback logs into an eval error. Once the sample is logged, `_task_run_sample_attempt` clears the
+store does not turn a sample that the fallback logs into an eval error.
+Once the sample is logged, `_task_run_sample_attempt` clears the
 sample's writer (`init_sample_record_writer(None)`), so a model call in a
 scanner or an `on_sample_end` hook adds no record after the closing record
 (`test_model_call_in_sample_end_hook_validates`). `TaskLogger.log_finish`
@@ -497,6 +498,7 @@ not yet known whether the path gives a finding.
 | Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_validates` |
 | Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_validate.py` | nothing | `test_deep_metadata_validates` |
 | Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | nothing; lists the sample as `content_removed`. The same run succeeds with the store off | `test_serialization_fallback_validates` |
+| Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_validate.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off validates | none: one manual run (MockLLM, 60 tool calls; 234 validates) |
 | Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
 | Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_validates` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
