@@ -65,6 +65,7 @@ from inspect_ai._sentinel._sidecar._received import (
     ReceivedCall,
     begin_attempt,
     call_stopped,
+    current_receiving,
     receiving_call,
     sending,
 )
@@ -2086,7 +2087,12 @@ class Model:
                     attempt_scope.enter_context(attempts.attempt())
                 # Another call may reach a limit while this attempt waits for
                 # the stream retry boundary or for credentials.
-                _check_limits_before_dispatch(self)
+                paused_call = current_receiving()
+                # A fetch gets what the sidecar holds for this paused attempt,
+                # which was admitted when sent; it calls no provider, so it
+                # needs no price.
+                fetching = paused_call is not None and paused_call.fetching
+                _check_limits_before_dispatch(None if fetching else self)
                 if idle_scope is not None:
                     assert stream_idle_timeout is not None
                     stream_observer.arm_stall_scope(idle_scope, stream_idle_timeout)
@@ -4137,7 +4143,11 @@ def _check_limits_before_dispatch(model: Model | None = None) -> None:
             with no cost data of its own is refused under a cost limit (see
             `under_cost_limit()`), since the limit could not meter it. The
             sandbox bridge's admission check passes none: a request it admits
-            may be served without a provider call.
+            may be served without a provider call. So does a fetch of what a
+            sentinel sidecar holds for a paused call: it calls no provider,
+            and the attempt it fetches for was checked when it was sent. A
+            continuation the provider's code sends after the fetched reply
+            belongs to that attempt, as it does when nothing is paused.
 
     Raises:
         LimitExceededError: If a token, cost or turn limit has been reached.

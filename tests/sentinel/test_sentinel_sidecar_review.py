@@ -1131,6 +1131,54 @@ def test_the_judged_reply_of_an_approved_call_is_fetched_on_the_same_model_event
     assert stand_in.cancelled == []
 
 
+def test_the_judged_reply_of_an_unpriced_model_is_fetched_once_a_budget_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meter = cost_limit(None)
+
+    async def budget_set() -> None:
+        # the meter the call started under gets a budget while the person decides
+        meter.limit = 1.0
+
+    Person("approve", meanwhile=budget_set).install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO])
+
+    @solver
+    def generate_once_under_a_cost_meter() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with meter:
+                return await generate(state, tool_calls="none")
+
+        return solve
+
+    # in the model database, without cost data
+    set_model_info("anthropic/claude-haiku-4-5", ModelInfo())
+    try:
+        sample = _sample(
+            _run(
+                stand_in,
+                solver=[use_tools(weather()), generate_once_under_a_cost_meter()],
+            )
+        )
+    finally:
+        clear_model_info_cache()
+
+    # fetching the reply the sidecar holds calls no provider, so it is not
+    # refused for price: the reply is the call's result, and its usage is
+    # counted once
+    assert sample.error is None
+    [_sent] = stand_in.model_calls
+    [_fetched] = stand_in.judged_reply_requests
+    [event] = _model_events(sample)
+    assert event.error is None
+    assert [c.function for c in event.output.message.tool_calls or []] == ["weather"]
+    assert event.output.usage is not None
+    assert (
+        sample.model_usage[str(_model(stand_in))].input_tokens
+        == event.output.usage.input_tokens
+    )
+
+
 def test_a_judged_reply_keeps_its_response_ids_and_its_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
