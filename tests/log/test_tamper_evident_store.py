@@ -2692,6 +2692,173 @@ def test_log_change_after_run(
     ], result.output
 
 
+def nest(depth: int) -> Any:
+    """A value nested in ``depth`` lists."""
+    leaf: Any = "leaf"
+    return reduce(lambda value, _: [value], range(depth), leaf)
+
+
+@tool
+def deep_tool() -> Tool:
+    async def execute(x: Any) -> str:
+        """Takes any value.
+
+        Args:
+           x: The value.
+        """
+        return "done"
+
+    return execute
+
+
+@solver
+def deep_content(where: str, depth: int) -> Solver:
+    """Puts a value nested ``depth`` deep where a user's task can.
+
+    Sample and score metadata are set by the task (see `deep_content_task`).
+    """
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if where == "store":
+            state.store.set("deep", nest(depth))
+        if where == "tool_args":
+            state.tools = [deep_tool()]
+        return await generate(state)
+
+    return solve
+
+
+@scorer(metrics=[mean()])
+def deep_metadata_score(depth: int | None) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        metadata = {"deep": nest(depth)} if depth is not None else None
+        return Score(value=1, metadata=metadata)
+
+    return score
+
+
+def deep_content_run(
+    store: MotoStore | None, log_dir: Path, where: str, depth: int
+) -> EvalLog:
+    """An eval with content nested ``depth`` deep in ``where`` (store off without ``store``)."""
+
+    # a function, not a list: the eval spec holds the model's arguments
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        if where == "tool_args" and input[-1].role != "tool":
+            return ModelOutput.for_tool_call(
+                "mockllm/model", "deep_tool", {"x": nest(depth)}
+            )
+        return ModelOutput.from_content("mockllm/model", "done")
+
+    return eval(
+        Task(
+            dataset=[
+                Sample(
+                    input="hi",
+                    target="done",
+                    metadata={"deep": nest(depth)}
+                    if where == "sample_metadata"
+                    else None,
+                )
+            ],
+            solver=deep_content(where, depth),
+            scorer=deep_metadata_score(depth if where == "score_metadata" else None),
+        ),
+        model=get_model("mockllm/model", custom_outputs=outputs),
+        log_dir=str(log_dir),
+        display="none",
+        tamper_evident_store=store.url if store else None,
+    )[0]
+
+
+@pytest.mark.parametrize("where", ["sample_metadata", "score_metadata"])
+def test_deep_metadata_validates(
+    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli, where: str
+) -> None:
+    """Metadata nested deeper than pydantic's JSON parser reads (about 200).
+
+    The closing record holds it, as the writer serializes it; the validator
+    reads every record the writer can write.
+    """
+    log = deep_content_run(evalhost_env, tmp_path, where, 230)
+    assert log.status == "success", log.error
+    assert log.samples and log.samples[0].events
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
+    assert "1 sample(s) compared" in result.output
+
+
+@pytest.mark.parametrize(
+    "where,depth,removed",
+    [
+        ("tool_args", 245, "messages, output, events, store, metadata"),
+        ("store", 251, "messages, output, events, store, metadata"),
+        (
+            "sample_metadata",
+            249,
+            "messages, output, events, store, metadata",
+        ),
+        (
+            "sample_metadata",
+            251,
+            "messages, output, events, store, metadata",
+        ),
+        (
+            "score_metadata",
+            249,
+            "messages, output, events, store, metadata, score metadata",
+        ),
+        (
+            "score_metadata",
+            252,
+            "messages, output, events, store, metadata, score metadata",
+        ),
+    ],
+)
+def test_serialization_fallback_validates(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    tmp_path_factory: pytest.TempPathFactory,
+    where: str,
+    depth: int,
+    removed: str,
+) -> None:
+    """A successful run whose sample `log_sample`'s fallback logs with content removed.
+
+    The store has the sample's events; the .eval file has none. The closing
+    record names what the fallback removed and holds the scores as logged,
+    so the sample validates and is listed as content_removed. The store does
+    not change the run's outcome: without it the run logs the same sample.
+    """
+    without_store = deep_content_run(
+        None, tmp_path_factory.mktemp("store_off"), where, depth
+    )
+    assert without_store.status == "success", without_store.error
+    assert without_store.samples and without_store.samples[0].events == []
+
+    log = deep_content_run(evalhost_env, tmp_path, where, depth)
+    assert log.status == "success", log.error
+    assert log.samples and log.samples[0].events == []
+    assert log.samples[0].scores
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
+    sample = sample_key_part(log.samples[0].id, 1)
+    assert result.listed("content_removed") == [f"{log.eval.eval_id}/{sample}/1"], (
+        result.output
+    )
+    assert f"Logged with {removed} removed" in result.output
+
+
 def test_json_log_format_fails_validation(
     evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
 ) -> None:

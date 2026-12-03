@@ -86,6 +86,11 @@ def validate_command(
             f"not_logged {key}: Closed, not in the .eval file: the eval stopped "
             "before it logged the sample."
         )
+    for key, removed in report.content_removed.items():
+        click.echo(
+            f"content_removed {key}: Logged with {', '.join(removed)} removed, "
+            "as the sample could not be serialized; compared as logged."
+        )
     for eval_id, later_ids in report.prior_without_file.items():
         for later_id in later_ids:
             click.echo(

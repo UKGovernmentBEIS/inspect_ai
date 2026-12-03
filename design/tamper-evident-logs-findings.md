@@ -61,8 +61,10 @@ version 1 records and their `.eval` file
   retry copied samples from).
 - `SampleRecord`: one attempt's sample buffer rows since its previous record
   (events, attachments, message and call pools), with its sequence number.
-- `SampleClosingRecord`: the number of sample records the attempt wrote, and
-  the sample's scores.
+- `SampleClosingRecord`: the number of sample records the attempt wrote, the
+  sample's scores as the `.eval` file logs them, and `content_removed`: what
+  the serialization fallback removed from the logged sample (absent when it
+  was logged whole).
 - `EvalClosingRecord`: the eval's status, stats and results, every sample
   attempt the eval started (`samples`), and `logged`, the
   `<sample-id>.<epoch>` of each sample in its `.eval` file when the eval
@@ -185,7 +187,14 @@ botocore retries these writes.
 
 The sample closing record is written after scoring and before the sample is
 written to the `.eval` file, for every outcome except a retry of the
-attempt. Once the sample is logged, `_task_run_sample_attempt` clears the
+attempt. `log_sample` condenses the sample first: when condensing fails
+(content nested beyond the serializer's depth limit),
+`sample_serialization_fallback` removes the sample's content, and its score
+metadata or scores if they still do not serialize. The closing record then
+holds the scores as logged and names what was removed (`content_removed`),
+and each score's `sample_metadata` is dropped with the sample's metadata.
+So the closing record serializes whenever the logged sample does, and the
+store does not turn a sample that the fallback logs into an eval error. Once the sample is logged, `_task_run_sample_attempt` clears the
 sample's writer (`init_sample_record_writer(None)`), so a model call in a
 scanner or an `on_sample_end` hook adds no record after the closing record
 (`test_model_call_in_sample_end_hook_validates`). `TaskLogger.log_finish`
@@ -296,6 +305,14 @@ id:
   for repeats only in `summaries.json`, not in the journal summaries of a
   `.eval` file still `started`.
 
+The validator parses each record with `json.loads` and then validates it:
+pydantic's JSON parser stops at about 200 nested containers, fewer than the
+writer serializes (about 250), so deep sample or score metadata in a closing
+record would otherwise be a `malformed_record`.
+
+A closing record that names `content_removed` with `events` is compared with
+no events (the `.eval` sample has none); its scores are compared as usual.
+
 The validator rebuilds a sample's events with the code that logs a sample
 whose events were evicted: it inserts the stored rows into a new sample
 buffer and reads them back with `open_sample_history` and
@@ -306,8 +323,8 @@ member name, so a member added under a new name is reported, whether or
 not the name is one the eval writes.
 
 These lines are listed before the count and do not change the exit code:
-`stopped`, `not_logged`, `prior_without_file`, `rescored` and
-`original_results`.
+`stopped`, `not_logged`, `content_removed`, `prior_without_file`, `rescored`
+and `original_results`.
 
 ## Guarantees
 
@@ -323,7 +340,9 @@ in its `logged` list. A finished `.eval` file must match its eval closing
 record. Its results must match its latest rescore's closing record, or the
 eval closing record when it is not rescored. An
 attempt, eval or rescore with no closing record is listed as `stopped`, not
-reported as a finding.
+reported as a finding. A sample whose closing record names
+`content_removed` is listed, and its events are compared only if the
+fallback kept them.
 
 ## Design decisions
 
@@ -476,6 +495,8 @@ not yet known whether the path gives a finding.
 |---|---|---|---|
 | Finish | `_eval/task/run.py`, `_tamper_evident/_writer.py` | nothing | `test_plain_eval_validates`, `test_agent_eval_validates` |
 | Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_validates` |
+| Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_validate.py` | nothing | `test_deep_metadata_validates` |
+| Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | nothing; lists the sample as `content_removed`. The same run succeeds with the store off | `test_serialization_fallback_validates` |
 | Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
 | Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_validates` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |

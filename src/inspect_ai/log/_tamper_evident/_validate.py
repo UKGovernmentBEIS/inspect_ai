@@ -146,6 +146,11 @@ class ValidationReport(BaseModel):
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
     deletes these files, but eval-host keys can forge a later eval that
     names any eval."""
+    content_removed: dict[str, list[str]] = {}
+    """Samples whose .eval copy the serialization fallback logged with content
+    removed, as their closing record says, with what it removed. Listed, not
+    findings: the run could not serialize them, and each is compared with the
+    store as logged (with no events when the fallback removed them)."""
     rescores: list[RescoreInfo] = []
     """Each rescore with a start record, oldest first. Listed, not findings:
     a rescore is a claim by whoever could add to the store."""
@@ -346,6 +351,12 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
         not_logged=[
             key for cs in compared.values() for c in cs for key in c.not_logged
         ],
+        content_removed={
+            key: removed
+            for cs in compared.values()
+            for c in cs
+            for key, removed in c.content_removed.items()
+        },
         prior_without_file={
             eval_id: c.named_by
             for eval_id, cs in compared.items()
@@ -524,6 +535,8 @@ class _Compared(NamedTuple):
     """The later evals that name the eval as prior, if it has no .eval file."""
     not_logged: list[str] = []
     """Closed samples not in the .eval file of a stopped eval."""
+    content_removed: dict[str, list[str]] = {}
+    """Compared samples the serialization fallback logged with content removed."""
 
 
 def _compare_eval_file(
@@ -660,6 +673,7 @@ def _compare_eval_file(
             )
 
     compared = 0
+    content_removed: dict[str, list[str]] = {}
     # the latest rescore of this eval each sample names (None: not rescored)
     file_rescores: set[RescoreRef | None] = set()
     prior_path = list(_prior_evals(evals, eval_id))
@@ -732,6 +746,9 @@ def _compare_eval_file(
         if chain:
             names = ", ".join(step.record.rescore_id for step in chain)
             note = f"{note} (after rescores {names})"
+        removed = final.closing.content_removed
+        if removed is not None:
+            content_removed[key] = removed
         expected = reduce(
             _rescored,
             chain,
@@ -741,7 +758,10 @@ def _compare_eval_file(
                 input="",
                 target="",
                 scores={k: v.score for k, v in final.closing.scores.items()},
-                events=final.events or [],
+                # the run logged the sample with no events
+                events=[]
+                if removed is not None and "events" in removed
+                else final.events or [],
             ),
         )
         if changed := _changed_keys(logged.scores or {}, expected.scores or {}):
@@ -812,7 +832,9 @@ def _compare_eval_file(
                 f"The .eval file's status is {header['status']}, and its "
                 f"samples name rescore {name}, which has no closing record.",
             )
-    return _Compared(findings, compared, not_logged=not_logged)
+    return _Compared(
+        findings, compared, not_logged=not_logged, content_removed=content_removed
+    )
 
 
 def _rescore_name(eval_id: str, rescore_id: str) -> str:
@@ -1075,6 +1097,10 @@ _R = TypeVar("_R", bound=BaseModel)
 def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
     """Parse a record of store format version 1 to ``STORE_VERSION``.
 
+    Validates the parsed JSON, not the body: pydantic's JSON parser stops at
+    about 200 nested containers, fewer than a record the writer stores can
+    hold.
+
     Raises:
        NewerStoreVersionError: The record has a later version.
        _NoVersion: The record has no version, or one that is not 1 or more.
@@ -1093,7 +1119,7 @@ def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
                 f"inspect_ai reads versions up to {STORE_VERSION}: upgrade "
                 "inspect_ai to validate it."
             )
-    return record_type.model_validate_json(body)
+    return record_type.model_validate(data)
 
 
 def _record_type(key: str) -> type[_EvalRecord] | None:
