@@ -688,6 +688,13 @@ class SampleAttempt:
     ``TaskState`` mints one).
     """
 
+    sample_started: bool = False
+    """Whether an earlier attempt of this run emitted sample start.
+
+    Sample start is emitted once per run, by the first attempt that starts;
+    an attempt that fails during initialization does not emit it.
+    """
+
     @property
     def number(self) -> int:
         """1-based attempt number."""
@@ -707,6 +714,7 @@ class SampleAttempt:
             retry_limit=self.retry_limit,
             errors=self.errors + (retry.error,),
             sample_uuid=retry.sample_uuid,
+            sample_started=self.sample_started or retry.sample_started,
         )
 
 
@@ -719,6 +727,9 @@ class _SampleRetry:
 
     sample_uuid: str
     """The attempt's sample uuid, carried to the retry."""
+
+    sample_started: bool
+    """Whether this attempt emitted sample start."""
 
 
 @dataclass(frozen=True)
@@ -3239,6 +3250,7 @@ async def _task_run_sample_attempt(
             limit: EvalSampleLimit | None = None
             sample_summary: EvalSampleSummary | None = None
             attempt_started = False
+            sample_start_emitted = False
             sample_row_started = False
             # the realtime row's start is the sample's admission; the flushed
             # record's `started_at` is taken later, after sandbox init, and
@@ -3587,8 +3599,10 @@ async def _task_run_sample_attempt(
                                 if logger is not None and not sample_row_started:
                                     await logger.start_sample(sample_summary)
 
-                                # only emit the sample start once: not on retries
-                                if attempt.is_first:
+                                # once per run, by the first attempt that
+                                # gets here
+                                if not attempt.sample_started:
+                                    sample_start_emitted = True
                                     await emit_sample_start(
                                         eval_set_id,
                                         run_id,
@@ -3775,7 +3789,7 @@ async def _task_run_sample_attempt(
                                                     results[scorer_name] = SampleScore(
                                                         score=score_result,
                                                         sample_id=sample.id,
-                                                        sample_metadata=sample.metadata,
+                                                        sample_metadata=state.metadata,
                                                         scorer=registry_unqualified_name(
                                                             scorer
                                                         ),
@@ -4052,7 +4066,11 @@ async def _task_run_sample_attempt(
 
             # hand the error back to the task_run_sample loop, which advances
             # the attempt (appending the error, carrying the uuid) and re-enters
-            return _SampleRetry(error=retry_error, sample_uuid=state.uuid)
+            return _SampleRetry(
+                error=retry_error,
+                sample_uuid=state.uuid,
+                sample_started=sample_start_emitted,
+            )
 
         case _AttemptAbandoned():
             await emit_attempt_end(will_retry=False)

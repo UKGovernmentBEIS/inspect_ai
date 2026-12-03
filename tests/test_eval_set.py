@@ -2922,6 +2922,33 @@ def test_eval_set_shuffle_seed_changed_not_reused_with_limit(tmp_path: Path):
     assert logs[0].eval.eval_id != first_eval_id
 
 
+def test_eval_set_shuffle_seed_zero_not_reused_with_limit(tmp_path: Path):
+    """An unshuffled log should not be reused for seed 0, though 0 == False."""
+    task1 = hello_world(samples=10)
+    log_dir = str(tmp_path)
+
+    [result, logs] = eval_set(
+        tasks=[task1],
+        log_dir=log_dir,
+        model="mockllm/model",
+        limit=5,
+        sample_shuffle=False,
+    )
+    assert result
+    verify_logs(logs, log_dir, samples=5)
+    first_eval_id = logs[0].eval.eval_id
+
+    [result, logs] = eval_set(
+        tasks=[task1],
+        log_dir=log_dir,
+        model="mockllm/model",
+        limit=5,
+        sample_shuffle=0,
+    )
+    assert result
+    assert logs[0].eval.eval_id != first_eval_id
+
+
 def test_eval_set_shuffle_reused_without_limit(tmp_path: Path):
     """A log should be reused when shuffle changes but limit covers the full dataset."""
     task1 = hello_world(samples=5)

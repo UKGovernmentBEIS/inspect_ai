@@ -1,5 +1,6 @@
 """Tests for model_info lookup functionality."""
 
+import contextlib
 import re
 from datetime import date
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 import pytest
 
 from inspect_ai.model import (
+    Model,
     ModelAPI,
     ModelInfo,
     get_model,
@@ -1388,6 +1390,87 @@ class TestServedModelPricing:
         usage = self._record([("openai/gpt-4o-2024-08-06", self._usage(3, 4))])
         assert usage.total_cost == pytest.approx(0.007)
         assert warnings == []
+
+    def _router(self, monkeypatch: Any, served: str, calls: list[str]) -> Model:
+        """A router whose calls (7 tokens) `served` serves, driven through `generate()`."""
+        from inspect_ai.model._model_output import ModelOutput, ModelUsage
+
+        model = get_model("servedtest/router", memoize=False)
+
+        async def generate(*args: Any, **kwargs: Any) -> ModelOutput:
+            calls.append(served)
+            output = ModelOutput.from_content(model="served", content="hi")
+            output.usage = ModelUsage(**self._usage(3, 4))
+            output.metadata = {"served": [(served, self._usage(3, 4))]}
+            return output
+
+        monkeypatch.setattr(model.api, "generate", generate)
+        return model
+
+    async def test_cost_limit_refuses_a_router_without_its_own_price(
+        self, monkeypatch: Any
+    ) -> None:
+        from inspect_ai.util._limit import UnmeteredCallError, cost_limit
+
+        set_model_info("served/other", ModelInfo(cost=self._cost(100.0)))
+        calls: list[str] = []
+        router = self._router(monkeypatch, "served/other", calls)
+
+        with cost_limit(1.0):
+            with pytest.raises(UnmeteredCallError, match="'servedtest/router'"):
+                await router.generate("hi")
+        assert calls == []
+
+        # its own price admits it, and its calls are priced from the model
+        # that served them
+        set_model_info("servedtest/router", ModelInfo(cost=self._cost(1000.0)))
+        with cost_limit(1.0) as limit:
+            output = await router.generate("hi")
+        assert calls == ["served/other"]
+        # 7 tokens at $100/M
+        assert limit.usage == pytest.approx(0.0007)
+        assert output.usage is not None
+        assert output.usage.total_cost == pytest.approx(0.0007)
+
+    async def test_router_with_its_own_price_prices_an_unpriced_serving_model(
+        self, monkeypatch: Any
+    ) -> None:
+        from inspect_ai.util._limit import cost_limit
+
+        set_model_info("servedtest/router", ModelInfo(cost=self._cost(1000.0)))
+        calls: list[str] = []
+        router = self._router(monkeypatch, "served/unpriced", calls)
+
+        with cost_limit(1.0) as limit:
+            await router.generate("hi")
+        # 7 tokens at the router's $1000/M
+        assert limit.usage == pytest.approx(0.007)
+
+    @pytest.mark.parametrize("scope", ["none", "meter", "suspended"])
+    async def test_unpriced_router_dispatched_outside_a_cost_limit(
+        self, monkeypatch: Any, scope: str
+    ) -> None:
+        from inspect_ai.util._limit import cost_limit, suspend_cost_limit
+
+        set_model_info("served/other", ModelInfo(cost=self._cost(100.0)))
+        calls: list[str] = []
+        router = self._router(monkeypatch, "served/other", calls)
+
+        # a meter (no budget) is not a cost limit
+        meter = cost_limit(None)
+        with meter if scope != "none" else contextlib.nullcontext():
+            if scope == "suspended":
+                with cost_limit(1.0), suspend_cost_limit():
+                    output = await router.generate("hi")
+            else:
+                output = await router.generate("hi")
+
+        assert calls == ["served/other"]
+        # priced from its serving model, as today: 7 tokens at $100/M
+        assert output.usage is not None
+        assert output.usage.total_cost == pytest.approx(0.0007)
+        # the meter records that cost, and nothing while cost is suspended
+        assert meter.usage == pytest.approx(0.0007 if scope == "meter" else 0.0)
 
     def test_cost_limit_sees_served_model_cost(self):
         from inspect_ai.util._limit import LimitExceededError, cost_limit
