@@ -9255,7 +9255,8 @@ def answers_as_a_person(decision: str, monkeypatch: pytest.MonkeyPatch) -> None:
         ("approve", "proceed"),
         ("reject", "reject"),
         ("terminate", "terminate"),
-        ("modify", "modify"),
+        # The built-in human UI cannot offer modify.
+        ("modify", "reject"),
         ("escalate", None),
     ],
 )
@@ -9265,7 +9266,8 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     from inspect_ai.approval import auto_approver, human_approver
 
     answers_as_a_person(decision, monkeypatch)
-    policies = [ApprovalPolicy(human_approver(), "*")]
+    offered: list[ApprovalDecision] = ["approve", "reject", "terminate", "escalate"]
+    policies = [ApprovalPolicy(human_approver(offered), "*")]
     if decision == "escalate":
         # the person passes the call on to the next approver
         policies.append(ApprovalPolicy(auto_approver(), "*"))
@@ -9298,9 +9300,9 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     reported = decisions[0].decided
     assert (reported.name, reported.path) == ("human", "human")
     assert reported.report.action == action
-    if action == "modify":
-        assert reported.report.modified is not None
-        assert reported.report.modified.arguments["x"] == 7
+    if decision == "modify":
+        assert reported.report.modified is None
+        assert "unoffered decision" in (reported.report.explanation or "")
 
 
 def _historical_approval_events(
@@ -9386,9 +9388,10 @@ def test_modern_approval_tool_stages_use_recorded_arguments(
     later = next(
         step for step in replay if step.stage == "model_input" and step.id == "m2"
     )
-    assert [
-        decision.decided.report.action for decision in later.step.human_decisions or []
-    ] == ["modify"]
+    [recorded] = later.step.human_decisions or []
+    assert recorded.decided.report.action == "modify"
+    assert recorded.decided.report.modified is not None
+    assert recorded.decided.report.modified.arguments == {"x": 7, "y": 1}
     warnings = [
         record.message
         for record in caplog.records
