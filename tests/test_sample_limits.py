@@ -77,7 +77,13 @@ from inspect_ai.tool import (
 )
 from inspect_ai.util import sandbox, subtask
 from inspect_ai.util._concurrency import concurrency
-from inspect_ai.util._limit import TokenLimit, sample_limits, suspend_working_limit
+from inspect_ai.util._limit import (
+    TokenLimit,
+    UnmeteredCallError,
+    sample_limits,
+    suspend_limits,
+    suspend_working_limit,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -621,7 +627,7 @@ def test_cost_limit() -> None:
 
 
 def test_cost_limit_without_cost_data_errors() -> None:
-    with pytest.raises(PrerequisiteError, match="Missing cost data for"):
+    with pytest.raises(PrerequisiteError, match="No cost data for 'mockllm/model'"):
         eval(
             Task(
                 dataset=[Sample(input="hi")],
@@ -637,7 +643,7 @@ def test_model_without_cost_data_errors() -> None:
     set_model_info("model", ModelInfo())
     with pytest.raises(
         PrerequisiteError,
-        match="Missing cost data for",
+        match="No cost data for 'mockllm/model'",
     ):
         eval(
             Task(
@@ -768,8 +774,63 @@ def test_two_models_both_with_cost_data_tracks_cost() -> None:
     assert cost2 == pytest.approx(0.014)
 
 
+@pytest.mark.parametrize("suspended", [True, False], ids=("suspended", "unsuspended"))
+def test_unpriced_role_model_is_refused_only_when_called_under_the_cost_limit(
+    suspended: bool,
+) -> None:
+    set_model_info(
+        "model",
+        ModelInfo(
+            cost=ModelCost(
+                input=1.0, output=1.0, input_cache_write=0.0, input_cache_read=0.0
+            )
+        ),
+    )
+    monitor_calls: list[str] = []
+
+    def monitor_output(*args: Any) -> ModelOutput:
+        monitor_calls.append("monitor")
+        return ModelOutput.from_content("mockllm/monitor", "ok")
+
+    @solver
+    def calls_the_monitor() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            monitor = get_model(role="monitor")
+            if suspended:
+                # as an in-process sentinel monitor calls its model
+                with suspend_limits():
+                    await monitor.generate("Judge this.")
+            else:
+                await monitor.generate("Judge this.")
+            return state
+
+        return solve
+
+    # an unpriced role model no longer fails the eval at start
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=calls_the_monitor()),
+        model="mockllm/model",
+        model_roles={
+            "monitor": get_model("mockllm/monitor", custom_outputs=monitor_output)
+        },
+        cost_limit=1.0,
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    if suspended:
+        assert sample.error is None
+        assert monitor_calls == ["monitor"]
+    else:
+        assert sample.error is not None
+        assert "No cost data for 'mockllm/monitor'" in sample.error.message
+        assert UnmeteredCallError.__name__ in sample.error.traceback
+        assert monitor_calls == []
+
+
 def test_task_level_cost_limit_without_cost_data_errors() -> None:
-    with pytest.raises(PrerequisiteError, match="Missing cost data for"):
+    with pytest.raises(PrerequisiteError, match="No cost data for 'mockllm/model'"):
         eval(
             Task(
                 dataset=[Sample(input="hi")],
