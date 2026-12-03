@@ -5,6 +5,7 @@ from collections import Counter, deque
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
+from functools import partial
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
@@ -110,6 +111,7 @@ from inspect_ai.model._providers._google_reasoning import (
     gemini_anchors_with_functions,
     gemini_shared_call_ids,
 )
+from inspect_ai.model._tool_search_policy import tool_search_tools_policy
 from inspect_ai.tool._tool import Tool
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
@@ -1340,6 +1342,27 @@ def narrow_to_false(current: Any, value: Any) -> Any:
     return False if value is False and current is not False else None
 
 
+def _granted_discovered_tools(tools: list[Any], *, allow_remote_mcp: bool) -> list[Any]:
+    # imported here: it needs the OpenAI SDK, which only the Responses encoder
+    # that applies this policy requires
+    from inspect_ai.agent._bridge.responses_impl import granted_discovered_tools
+
+    return granted_discovered_tools(tools, allow_remote_mcp)
+
+
+def granted_tool_search_tools(allow_remote_mcp: bool) -> AbstractContextManager[None]:
+    """Serve only the granted tools of a tool search result, as bridged generations do.
+
+    Bound to the grant, not the bridge, so a retained context keeps no bridge
+    alive. The grant is part of the model-output cache key, so a cached answer
+    is not served under another grant, nor outside a bridge.
+    """
+    return tool_search_tools_policy(
+        partial(_granted_discovered_tools, allow_remote_mcp=allow_remote_mcp),
+        cache_key=f"allow_remote_mcp={allow_remote_mcp}",
+    )
+
+
 async def bridge_generate(
     bridge: AgentBridge,
     model: Model,
@@ -1411,6 +1434,9 @@ async def bridge_generate(
     with (
         bridged_request_scope(requested_model),
         bridge_request(),
+        # every dialect's history can reach the Responses encoder's replay of a
+        # tool search result, which declares its tools to the model
+        granted_tool_search_tools(bridge.allow_remote_mcp),
         # for what produced the response (the sentinel's tool steps), and the
         # calls the request's generations made (`_hold_replay_state`)
         observe_generations(generations.record),

@@ -54,7 +54,7 @@ from inspect_ai.agent._bridge.types import (
     BridgedToolId,
     target_execution_id,
 )
-from inspect_ai.agent._bridge.util import bridge_generate
+from inspect_ai.agent._bridge.util import bridge_generate, granted_tool_search_tools
 from inspect_ai.approval import (
     Approval,
     ApprovalPolicy,
@@ -13022,14 +13022,16 @@ async def test_a_cached_gemini_regeneration_from_before_functions_were_recorded_
         wire=wire,
     )
     regenerate: list[ChatMessage] = [ChatMessageUser(content="Regenerate.")]
-    await model.model.generate(regenerate, ANTHROPIC_TOOLS)
+    bridge = in_process_bridge([])
+    # under the bridge's grant, which keys the bridge's cached generations
+    with granted_tool_search_tools(bridge.allow_remote_mcp):
+        await model.model.generate(regenerate, ANTHROPIC_TOOLS)
 
     async def response_filter(
         model: Model, output: ModelOutput, input: GenerateInput
     ) -> ModelOutput:
         return await model.generate(regenerate, input[1], input[2], input[3])
 
-    bridge = in_process_bridge([])
     bridge.response_filter = response_filter
     input: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with active([bridge_recording([])]) if checked else nullcontext():
