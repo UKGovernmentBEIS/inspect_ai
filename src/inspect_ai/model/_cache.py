@@ -32,6 +32,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from ._chat_message import ChatMessage
 from ._model_output import ModelOutput
+from ._tool_search_policy import tool_search_tools_policy_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,9 @@ class CacheEntry:
         tool_choice(ToolChoice | None): The tool choice, if any.
         tools(list[ToolInfo]): The tools provided to the model.
         model_args_key(str | None): Fingerprint of the model constructor arguments.
+        tool_search_policy(str | None): The cache key of the tool search policy
+          active where the entry is created (`tool_search_tools_policy`), which
+          changes the request after this key is computed.
     """
 
     def __init__(
@@ -216,6 +220,7 @@ class CacheEntry:
         self.tools = tools
         self.policy = policy
         self.model_args_key = model_args_key
+        self.tool_search_policy = tool_search_tools_policy_cache_key()
         self.key = _cache_key(self)
 
 
@@ -371,6 +376,10 @@ def _cache_key(entry: CacheEntry) -> str:
     # Preserve existing keys for models with no constructor arguments.
     if entry.model_args_key:
         components.append(f"model_args:{entry.model_args_key}")
+
+    # Only requests under a policy (the agent bridge's) get a new key.
+    if entry.tool_search_policy is not None:
+        components.append(f"tool_search_policy:{entry.tool_search_policy}")
 
     base_string = "|".join([str(component) for component in components])
 

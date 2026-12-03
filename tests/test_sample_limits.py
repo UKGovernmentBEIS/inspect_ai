@@ -26,6 +26,7 @@ from inspect_ai._util.working import (
     add_sample_wait,
     report_sample_waiting_time,
     sample_clock,
+    sample_waiting_time,
 )
 from inspect_ai.agent import sandbox_agent_bridge
 from inspect_ai.approval import (
@@ -1012,6 +1013,8 @@ class _FlakyAPI(ModelAPI):
         # (instead of `attempt_seconds`)
         self.started: anyio.Event | None = None
         self.until: anyio.Event | None = None
+        # start and end of each attempt, on the sample clock
+        self.attempt_times: list[tuple[float, float]] = []
 
     async def generate(
         self,
@@ -1048,12 +1051,14 @@ class _FlakyAPI(ModelAPI):
 
     async def _attempt(self, key: str) -> None:
         self.attempts[key] = self.attempts.get(key, 0) + 1
+        start = sample_clock()
         if self.started is not None:
             self.started.set()
         if self.until is not None:
             await self.until.wait()
         else:
             await anyio.sleep(self.attempt_seconds)
+        self.attempt_times.append((start, sample_clock()))
         if self.attempts[key] <= self.fail_times:
             raise _FlakyError(f"attempt {self.attempts[key]} failed")
 
@@ -1619,30 +1624,42 @@ def test_late_wait_after_generate_in_tool_is_waiting(
 
 def test_semaphore_wait_beside_generate_is_working(flaky_model: None) -> None:
     """A task queued on a semaphore while its holder generates is charged."""
+    times: dict[str, float] = {}
 
     @solver
     def queued_beside_generate() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             model = get_model("flakytiming/m", attempt_seconds=0.5, memoize=False)
-            held = anyio.Event()
+            assert isinstance(model.api, _FlakyAPI)
+            held, queued = anyio.Event(), anyio.Event()
 
             async def holder() -> None:
                 async with concurrency("working-time-generate", 1):
                     held.set()
+                    # the waiter's wait is open before the attempt starts
+                    await queued.wait()
                     await model.generate("held")
 
             async def waiter() -> None:
                 await held.wait()
+                times["queued"] = sample_clock()
+                queued.set()
                 async with concurrency("working-time-generate", 1):
-                    pass
+                    times["acquired"] = sample_clock()
 
             await tg_collect([holder, waiter])
+            ((times["start"], times["end"]),) = model.api.attempt_times
+            times["waiting"] = sample_waiting_time(times["start"], times["end"])
             return state
 
         return solve
 
-    sample = _run_timing_solver(queued_beside_generate())
-    assert _waiting(sample) < 0.1
+    _run_timing_solver(queued_beside_generate())
+    # the second task was queued for the whole attempt
+    assert times["queued"] < times["start"] and times["end"] < times["acquired"]
+    # The attempt is working. The time around it (the model call's plumbing
+    # and the semaphore handoffs) is waiting, and grows under CPU load.
+    assert times["waiting"] < 0.001
 
 
 def test_model_approver_generate_is_waiting(flaky_model: None) -> None:
