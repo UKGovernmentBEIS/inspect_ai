@@ -276,8 +276,8 @@ class _ContinuationChain:
         Args:
             response: The response.
             delivered: Whether the request delivered output or reported usage
-                (by default, whether the response has a candidate or reported
-                usage).
+                (by default, whether the response has output, see
+                `_has_output`, or reported usage).
         """
         self.responses.append(response)
         usage = usage_metadata_to_model_usage(response.usage_metadata)
@@ -285,7 +285,7 @@ class _ContinuationChain:
         if len(self.responses) == 1:
             self.input_context_tokens = usage_input_tokens(usage)
         self.delivered = self.delivered or (
-            bool(response.candidates) or usage_reported(usage)
+            _has_output(response) or usage_reported(usage)
             if delivered is None
             else delivered
         )
@@ -344,8 +344,7 @@ class _StreamedLeg:
         self.checkpoint_usage: GenerateContentResponseUsageMetadata | None = None
         self.prompt_feedback: GenerateContentResponsePromptFeedback | None = None
         self.last_chunk: GenerateContentResponse | None = None
-        # whether a chunk carried a candidate (output, even with no parts yet)
-        # or reported usage
+        # whether a chunk carried output or reported usage
         self.delivered = False
 
     @property
@@ -364,7 +363,7 @@ class _StreamedLeg:
         self.last_chunk = chunk
         if chunk.usage_metadata is not None:
             self.usage = chunk.usage_metadata
-        if chunk.candidates or usage_reported(
+        if _has_output(chunk) or usage_reported(
             usage_metadata_to_model_usage(chunk.usage_metadata)
         ):
             self.delivered = True
@@ -476,6 +475,18 @@ class _StreamedLeg:
                 - _output_token_count(self.usage),
             }
         )
+
+
+def _has_output(response: GenerateContentResponse) -> bool:
+    """Whether a response or chunk has output: a candidate's part or finish reason.
+
+    A candidate with neither only announces the message.
+    """
+    return any(
+        (candidate.content is not None and bool(candidate.content.parts))
+        or candidate.finish_reason is not None
+        for candidate in response.candidates or []
+    )
 
 
 def _output_token_count(usage: GenerateContentResponseUsageMetadata | None) -> int:

@@ -2888,8 +2888,10 @@ _FAILED_REQUESTS: dict[str, _FailedRequest] = {
         ModelUsage(reasoning_tokens=0),
     ),
     "after-part": _FailedRequest([_chunk([Part(text="partial")])], False, None),
-    # a candidate is output even with no parts yet
-    "after-empty-candidate": _FailedRequest([_chunk([])], False, None),
+    # a candidate with no part or finish reason only announces the message
+    "after-role-only-candidate": _FailedRequest([_chunk([])], True, None),
+    # a part with no text is output
+    "after-empty-part": _FailedRequest([_chunk([Part()])], False, None),
     # output stays delivered across a later empty chunk
     "after-part-then-empty-chunk": _FailedRequest(
         [_chunk([Part(text="partial")]), GenerateContentResponse()], False, None
