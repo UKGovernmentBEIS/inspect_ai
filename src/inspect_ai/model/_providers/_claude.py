@@ -37,7 +37,7 @@ class ClaudeModel(NamedTuple):
 
 
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
-_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|[a-zA-Z])")
+_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
 # a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
@@ -48,9 +48,20 @@ _CLAUDE_4_MINOR = re.compile(r"-([0-9])")
 _POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
 
 
-def _last_match(pattern: re.Pattern[str], name: str) -> re.Match[str] | None:
-    matches = list(pattern.finditer(name))
-    return matches[-1] if matches else None
+def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
+    """The release one Claude token of `name` refers to."""
+    if token.re is _CLAUDE_3:
+        return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
+    line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
+    if major == 4:
+        if _CLAUDE_4_BASE.match(rest):
+            return ClaudeModel(line, 4, 0)
+        if not rest.startswith("-"):
+            return None
+        minor = _CLAUDE_4_MINOR.match(rest)
+        return ClaudeModel(line, 4, int(minor.group(1)) if minor else None)
+    point = _POINT_RELEASE.match(rest)
+    return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
 
 def parse_claude_model(name: str) -> ClaudeModel | None:
@@ -67,27 +78,22 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     `claude-sonnet-4.5`, is not placed.
 
     Those predicates match substrings anywhere in a name. This reads one
-    token, the last, and takes the line from it. An alias with a tier word or
-    a second Claude token elsewhere (`opus-pool/claude-sonnet-4`,
-    `claude-3-migration-claude-fable-5`) can therefore be read differently.
+    token and takes the line from it: the last that names a release
+    `claude_capabilities` places, since a deployment name can hold another
+    Claude-like token (`claude-code-1/claude-opus-5`), or else the last. An
+    alias with a tier word or a second release elsewhere
+    (`opus-pool/claude-sonnet-4`, `claude-3-haiku-pool/claude-opus-5`) can
+    therefore be read differently.
     """
-    # the last token: a hosting prefix can hold a Claude-like token of its own
-    claude_3 = _last_match(_CLAUDE_3, name)
-    match = _last_match(_CLAUDE_LINE, name)
-    if claude_3 and (match is None or claude_3.start() > match.start()):
-        return ClaudeModel(line=None, major=3, minor=int(claude_3.group(1) or 0))
-    if match is None:
-        return None
-    line, major, rest = match.group(1), int(match.group(2)), name[match.end() :]
-    if major == 4:
-        if _CLAUDE_4_BASE.match(rest):
-            return ClaudeModel(line, 4, 0)
-        if not rest.startswith("-"):
-            return None
-        minor = _CLAUDE_4_MINOR.match(rest)
-        return ClaudeModel(line, 4, int(minor.group(1)) if minor else None)
-    point = _POINT_RELEASE.match(rest)
-    return ClaudeModel(line, major, int(point.group(1)) if point else 0)
+    tokens = sorted(
+        [*_CLAUDE_3.finditer(name), *_CLAUDE_LINE.finditer(name)],
+        key=lambda token: token.start(),
+    )
+    models = [_token_model(token, name) for token in tokens]
+    for model in reversed(models):
+        if claude_capabilities(model) is not None:
+            return model
+    return models[-1] if models else None
 
 
 # --- what a release supports ------------------------------------------------

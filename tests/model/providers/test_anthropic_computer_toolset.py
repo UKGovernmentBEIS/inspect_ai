@@ -127,6 +127,7 @@ def first_block(param: MessageParam) -> dict[str, Any]:
         ("claude-3-haiku-20240307", "computer_20250124"),
         # the model is read from the last Claude token in a deployment name
         ("azure/claude-3-migration-claude-fable-5-2", TOOLSET),
+        ("azure/claude-fable-5-2-claude-code-1", TOOLSET),
         # a name that is no known release keeps the legacy tool too
         ("claude-saga-6", LEGACY),
     ],
