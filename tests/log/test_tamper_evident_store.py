@@ -2600,36 +2600,6 @@ def nest(depth: int) -> Any:
     return reduce(lambda value, _: [value], range(depth), leaf)
 
 
-@tool
-def deep_tool() -> Tool:
-    async def execute(x: Any) -> str:
-        """Takes any value.
-
-        Args:
-           x: The value.
-        """
-        return "done"
-
-    return execute
-
-
-@solver
-def deep_content(where: str, depth: int) -> Solver:
-    """Puts a value nested ``depth`` deep where a user's task can.
-
-    Sample and score metadata are set by the task (see `deep_content_task`).
-    """
-
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        if where == "store":
-            state.store.set("deep", nest(depth))
-        if where == "tool_args":
-            state.tools = [deep_tool()]
-        return await generate(state)
-
-    return solve
-
-
 @scorer(metrics=[mean()])
 def deep_metadata_score(depth: int | None) -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:
@@ -2640,23 +2610,9 @@ def deep_metadata_score(depth: int | None) -> Scorer:
 
 
 def deep_content_run(
-    store: MotoStore | None, log_dir: Path, where: str, depth: int
+    store: MotoStore, log_dir: Path, where: str, depth: int
 ) -> EvalLog:
-    """An eval with content nested ``depth`` deep in ``where`` (store off without ``store``)."""
-
-    # a function, not a list: the eval spec holds the model's arguments
-    def outputs(
-        input: list[ChatMessage],
-        tools: list[ToolInfo],
-        tool_choice: ToolChoice,
-        config: GenerateConfig,
-    ) -> ModelOutput:
-        if where == "tool_args" and input[-1].role != "tool":
-            return ModelOutput.for_tool_call(
-                "mockllm/model", "deep_tool", {"x": nest(depth)}
-            )
-        return ModelOutput.from_content("mockllm/model", "done")
-
+    """An eval with content nested ``depth`` deep in ``where``."""
     return eval(
         Task(
             dataset=[
@@ -2668,13 +2624,12 @@ def deep_content_run(
                     else None,
                 )
             ],
-            solver=deep_content(where, depth),
             scorer=deep_metadata_score(depth if where == "score_metadata" else None),
         ),
-        model=get_model("mockllm/model", custom_outputs=outputs),
+        model="mockllm/model",
         log_dir=str(log_dir),
         display="none",
-        tamper_evident_store=store.url if store else None,
+        tamper_evident_store=store.url,
     )[0]
 
 

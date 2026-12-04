@@ -144,7 +144,7 @@ class MotoStore:
             S3Store(self.url, self.client(self.validator)), str(log_dir)
         )
 
-    def validate_cli(self, log_dir: str | Path, *options: str) -> CliResult:
+    def validate_cli(self, log_dir: str | Path) -> CliResult:
         """Run `inspect validate LOG_DIR --store URL` in a subprocess, with the validator's keys."""
         command = [
             sys.executable,
@@ -154,7 +154,6 @@ class MotoStore:
             str(log_dir),
             "--store",
             self.url,
-            *options,
         ]
         result = subprocess.run(
             command,
