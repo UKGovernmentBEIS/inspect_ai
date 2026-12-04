@@ -44,7 +44,7 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, UnmeteredCallError
 
 from .._person import (
     HUMAN_CHOICES,
@@ -130,12 +130,14 @@ After that, Inspect treats the call's judgment as unavailable.
 _INSPECT_OWN_ERRORS: tuple[type[Exception], ...] = (
     LimitExceededError,
     TerminateSampleError,
+    UnmeteredCallError,
     *SAMPLE_FAILURES,
 )
 """Errors that Inspect itself raises during a fetch or a resend.
 
-They are a limit, a terminated sample and a failed sample. Inspect re-raises
-them at once, because the sidecar has nothing to say about them.
+They are a limit, a terminated sample, a call refused for a model with no cost
+data under a cost limit, and a failed sample. Inspect re-raises them at once,
+because the sidecar has nothing to say about them.
 """
 
 _TOOL_CALL = TypeAdapter(ToolCall)

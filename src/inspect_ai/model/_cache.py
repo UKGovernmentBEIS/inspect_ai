@@ -32,6 +32,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from ._chat_message import ChatMessage
 from ._model_output import ModelOutput
+from ._tool_search_policy import tool_search_tools_policy_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,9 @@ class CacheEntry:
         tool_choice(ToolChoice | None): The tool choice, if any.
         tools(list[ToolInfo]): The tools provided to the model.
         model_args_key(str | None): Fingerprint of the model constructor arguments.
+        tool_search_policy(str | None): The cache key of the tool search policy
+          active where the entry is created (`tool_search_tools_policy`), which
+          changes the request after this key is computed.
     """
 
     def __init__(
@@ -216,6 +220,7 @@ class CacheEntry:
         self.tools = tools
         self.policy = policy
         self.model_args_key = model_args_key
+        self.tool_search_policy = tool_search_tools_policy_cache_key()
         self.key = _cache_key(self)
 
 
@@ -372,6 +377,10 @@ def _cache_key(entry: CacheEntry) -> str:
     if entry.model_args_key:
         components.append(f"model_args:{entry.model_args_key}")
 
+    # Only requests under a policy (the agent bridge's) get a new key.
+    if entry.tool_search_policy is not None:
+        components.append(f"tool_search_policy:{entry.tool_search_policy}")
+
     base_string = "|".join([str(component) for component in components])
 
     return md5(base_string.encode("utf-8")).hexdigest()
@@ -475,8 +484,9 @@ def _entry_bytes(key: str, expiry: datetime | None, output: ModelOutput) -> byte
     The body is written with non-finite floats as `NaN`/`Infinity` constants
     (as eval logs write them) and strings as UTF-8. It is then read back with
     the lookup's reader and compared with `output`, leaving out `metadata`
-    values (which may come back in their JSON form) and treating an empty
-    `completion` as the first choice's text (as validation fills it in).
+    values (which may come back in their JSON form) and the rejection label
+    (which is not serialized), and treating an empty `completion` as the
+    first choice's text (as validation fills it in).
 
     Raises:
        _OutputNotCacheable: If the output does not serialize or does not
@@ -497,8 +507,8 @@ def _entry_bytes(key: str, expiry: datetime | None, output: ModelOutput) -> byte
 
 
 def _comparable(output: ModelOutput) -> ModelOutput:
-    """`output` without `metadata` and with `completion` filled as validation fills it."""
-    return output.model_copy(
+    """`output` without `metadata` or its in-memory rejection label, and with `completion` filled as validation fills it."""
+    comparable = output.model_copy(
         update={
             "completion": output.completion
             or (output.choices[0].message.text if output.choices else ""),
@@ -516,6 +526,8 @@ def _comparable(output: ModelOutput) -> ModelOutput:
             ],
         }
     )
+    comparable._rejection = False
+    return comparable
 
 
 def _entry_name_key(name: str) -> str | None:

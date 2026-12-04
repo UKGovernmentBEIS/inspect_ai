@@ -49,7 +49,7 @@ from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.tool._tool import ToolParsingError
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.util import sandbox
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, UnmeteredCallError
 from inspect_ai.util._sandbox.environment import SandboxUnavailableError
 from inspect_ai.util._sandbox.limits import OutputLimitExceededError
 
@@ -1285,19 +1285,36 @@ def test_bridged_tool_model_facing_errors_follow_the_native_mapping(
 
 @pytest.mark.parametrize(
     "error",
-    [KeyError("missing"), TypeError("bad call"), ValueError("other"), RuntimeError()],
+    [
+        KeyError("missing"),
+        TypeError("bad call"),
+        ValueError("other"),
+        RuntimeError(),
+        UnmeteredCallError("No cost data for 'mockllm/model'."),
+    ],
     ids=lambda e: type(e).__name__,
 )
 def test_unexpected_exceptions_have_no_native_mapping(error: Exception) -> None:
     assert tool_call_error(error, "t") is None
 
 
-async def test_bridged_tool_unexpected_exception_fails_the_sample() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        KeyError("missing"),
+        # a model call in the tool refused for an unpriced model under a cost
+        # limit
+        UnmeteredCallError("No cost data for 'mockllm/model'."),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+async def test_bridged_tool_unexpected_exception_fails_the_sample(
+    error: Exception,
+) -> None:
     """A bug in a host tool answers the RPC with an error and fails the sample."""
-    error = KeyError("missing")
     bridge = _bridge_with_tools([raising_tool(error)])
 
-    with pytest.raises(KeyError):
+    with pytest.raises(type(error)):
         await call_tool(bridge)("srv", "raising_tool", {"text": "hi"})
 
     assert bridge._failure_requested.is_set()
