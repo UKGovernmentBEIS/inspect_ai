@@ -1504,6 +1504,8 @@ async def test_anthropic_continuation_error_keeps_earlier_usage(kind: str) -> No
     assert output.usage.input_tokens_cache_read == 1000 + 2000
     assert output.usage.reasoning_tokens == 1 + 2
     assert output.input_context_tokens == 10 + 100 + 1000
+    # earlier requests returned messages, so the converted error is no rejection
+    assert not output._rejection
 
 
 @pytest.mark.parametrize("kind", list(_HANDLED_ERROR_STOP_REASONS))
@@ -1531,6 +1533,7 @@ async def test_anthropic_initial_request_error_reports_no_usage(kind: str) -> No
     assert output.stop_reason == _HANDLED_ERROR_STOP_REASONS[kind]
     assert output.usage is None
     assert output.input_context_tokens is None
+    assert output._rejection
 
 
 def _sse_stream(events: list[dict[str, Any]]) -> bytes:
@@ -1613,6 +1616,188 @@ async def test_anthropic_empty_stream_is_retried() -> None:
         await model.generate("hello", config=GenerateConfig(max_retries=0))
     assert isinstance(exc_info.value.last_attempt.exception(), NoStreamDataError)
     assert len(requests) == 1
+
+
+_STREAM_ERRORS: dict[str, tuple[str, str, str]] = {
+    # error type, message, the stop reason generate() converts it to
+    "content_filter": (
+        "invalid_request_error",
+        "Output blocked by content filtering policy",
+        "content_filter",
+    ),
+    "too_large": ("request_too_large", "Request too large", "model_length"),
+}
+
+_COMPACTION_ITERATIONS = [
+    {
+        "type": "compaction",
+        "input_tokens": 7,
+        "output_tokens": 3,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    },
+    {
+        "type": "message",
+        "input_tokens": 4,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    },
+]
+
+
+def _stream_error_event(kind: str) -> dict[str, Any]:
+    error_type, message, _ = _STREAM_ERRORS[kind]
+    return {"type": "error", "error": {"type": error_type, "message": message}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", list(_STREAM_ERRORS))
+@pytest.mark.parametrize(
+    ("delivered", "rejection", "usage"),
+    [
+        # the error is the stream's first event: nothing came before it
+        (0, True, None),
+        # message_start reported usage but no output
+        (1, False, (5, 1)),
+        # a content block started and streamed text
+        (3, False, (5, 1)),
+        # message_delta reported the output so far
+        (5, False, (5, 2)),
+    ],
+)
+async def test_anthropic_stream_error_carries_usage_and_label(
+    kind: str, delivered: int, rejection: bool, usage: tuple[int, int] | None
+) -> None:
+    """A converted stream error carries the usage reported before it.
+
+    It is a rejection only when no output and no usage arrived before it.
+    """
+    import httpx2
+
+    sse = _sse_stream(_STREAMED_OK_EVENTS[:delivered] + [_stream_error_event(kind)])
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == _STREAM_ERRORS[kind][2]
+    assert output._rejection == rejection
+    if usage is None:
+        assert output.usage is None
+        assert output.input_context_tokens is None
+    else:
+        assert output.usage is not None
+        assert (output.usage.input_tokens, output.usage.output_tokens) == usage
+        assert output.usage.total_tokens == sum(usage)
+        assert output.input_context_tokens == usage[0]
+
+
+@pytest.mark.anyio
+async def test_anthropic_stream_error_sums_reported_iterations() -> None:
+    """A stream error after compaction iterations carries their summed usage."""
+    import httpx2
+
+    message_delta = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 2, "iterations": _COMPACTION_ITERATIONS},
+    }
+    sse = _sse_stream(
+        _STREAMED_OK_EVENTS[:4] + [message_delta, _stream_error_event("too_large")]
+    )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.usage is not None
+    assert output.usage.input_tokens == 7 + 4
+    assert output.usage.output_tokens == 3 + 2
+    # the first iteration read the request's input
+    assert output.input_context_tokens == 7
+
+
+@pytest.mark.anyio
+async def test_anthropic_stream_error_adds_to_chain_usage() -> None:
+    """A continuation's stream error adds its usage to the earlier requests'."""
+    import httpx2
+
+    pause = [
+        *_STREAMED_OK_EVENTS[:4],
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "pause_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    ]
+    bodies = [
+        _sse_stream(pause),
+        _sse_stream(_STREAMED_OK_EVENTS[:3] + [_stream_error_event("content_filter")]),
+    ]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert len(requests) == 2
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert not output._rejection
+    assert output.usage is not None
+    assert output.usage.input_tokens == 5 + 5
+    assert output.usage.output_tokens == 2 + 1
+    # the context size is the head request's input
+    assert output.input_context_tokens == 5
 
 
 @pytest.mark.anyio

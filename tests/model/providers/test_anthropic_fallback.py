@@ -16,6 +16,7 @@ from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.model import (
     ChatCompletionChoice,
     ChatMessageAssistant,
+    ChatMessageUser,
     GenerateConfig,
     ModelOutput,
     StopCategory,
@@ -916,3 +917,111 @@ async def test_streamed_fallback_priced_per_attempt(
     assert output.fallback.fallback_model == FALLBACK_MODEL
     cost = _REQUEST_COST["fallback" if sticky else "fallback_attempts"]
     assert _recorded_cost(output) == pytest.approx(cost)
+
+
+def _stream_events(
+    model: str,
+    content: list[dict[str, Any]],
+    iterations: list[dict[str, Any]] | None = None,
+    stop_reason: str | None = None,
+) -> str:
+    """A streamed message; with no `stop_reason` it ends in a content-filter error."""
+    import json
+
+    message: dict[str, Any] = _fallback_message([], model=model).to_dict()
+    events: list[dict[str, Any]] = [
+        {"type": "message_start", "message": message},
+        *(
+            event
+            for index, block in enumerate(content)
+            for event in (
+                {"type": "content_block_start", "index": index, "content_block": block},
+                {"type": "content_block_stop", "index": index},
+            )
+        ),
+    ]
+    if stop_reason is None:
+        events.append(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Output blocked by content filtering policy",
+                },
+            }
+        )
+    else:
+        events += [
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason},
+                "usage": {**message["usage"], "iterations": iterations},
+            },
+            {"type": "message_stop"},
+        ]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+
+@pytest.mark.parametrize(
+    ("head", "tail"), [("fallback_attempts", "requested"), ("requested", "fallback")]
+)
+@pytest.mark.anyio
+async def test_chain_stream_error_priced_by_serving_model(
+    fallback_costs: None, head: str, tail: str
+) -> None:
+    """A continuation's stream error adds its usage, priced at the model that served it.
+
+    The failed request joins the chain's per-request breakdown, whether an
+    earlier request or the failed one fell back.
+    """
+    import httpx2
+
+    text = {"type": "text", "text": "partial"}
+    bodies = [
+        _stream_events(REQUESTED_MODEL, [text], stop_reason="pause_turn")
+        if head == "requested"
+        else _stream_events(
+            REQUESTED_MODEL,
+            [text, _fallback_block(), text],
+            iterations=_DECLINED_THEN_SERVED,
+            stop_reason="pause_turn",
+        ),
+        _stream_events(REQUESTED_MODEL, [text])
+        if tail == "requested"
+        else _stream_events(REQUESTED_MODEL, [text, _fallback_block(), text]),
+    ]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=bodies[len(requests) - 1],
+        )
+
+    init_sample_anthropic_assistant_internal()
+    api = AnthropicAPI(
+        model_name=REQUESTED_MODEL,
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert len(requests) == 2
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert not output._rejection
+    assert output.usage is not None
+    assert output.usage.input_tokens == 412 * 2
+    assert output.fallback is not None
+    assert output.fallback.count == 1
+    assert _recorded_cost(output) == pytest.approx(
+        _REQUEST_COST[head] + _REQUEST_COST[tail]
+    )

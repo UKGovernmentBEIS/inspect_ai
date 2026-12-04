@@ -189,6 +189,7 @@ from inspect_ai.util._json import (
     json_schema_dump,
     set_additional_properties_false,
 )
+from inspect_ai.util._limit import usage_reported
 
 from ..._util.httpx import httpx_classify_retry
 from .._call_tools import TOOL_CALLS_FAIL_FAST, repeated_call_ids
@@ -340,6 +341,20 @@ _last_request_start: ContextVar[float | None] = ContextVar(
 
 
 @dataclass
+class _RequestProgress:
+    """What one request of a generate call delivered before it ended."""
+
+    output: bool = False
+    """Whether it delivered output: a content block, or a whole message."""
+
+    message: Message | None = None
+    """The message as far as it arrived: a stream's snapshot once `message_start` arrived."""
+
+    iterations: Any = None
+    """The stream's last reported `usage.iterations`, which its snapshot drops."""
+
+
+@dataclass
 class _ContinuationChain:
     """The requests sent so far for one generate call (a head and its continuations)."""
 
@@ -361,11 +376,38 @@ class _ContinuationChain:
     fallbacks: list[ModelFallback] = field(default_factory=list)
     """Refusal fallbacks of the requests that had one, in request order."""
 
+    produced: bool = False
+    """Whether a request returned a message, or delivered output or reported usage before an error."""
+
     def add(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         """Add a request's output, and its usage attributed by serving model."""
+        self._include(output, served)
         self.requests += 1
+        self.produced = True
+
+    def add_failed(
+        self,
+        output: ModelOutput,
+        served: list[ServedModelUsage],
+        delivered_output: bool,
+    ) -> None:
+        """Add what the request that raised delivered before its error.
+
+        Args:
+            output: The usage and fallback its message reported so far, as a
+                successful request's output would (no usage when no message
+                arrived).
+            served: That usage attributed by serving model.
+            delivered_output: Whether the request delivered any output.
+        """
+        if output.usage is not None:
+            self._include(output, served)
+        if delivered_output or usage_reported(output.usage):
+            self.produced = True
+
+    def _include(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         self.usage = sum_usage(self.usage, output.usage)
-        if self.requests == 1:
+        if self.requests == 0:
             self.input_context_tokens = (
                 output.input_context_tokens
                 if output.input_context_tokens is not None
@@ -374,6 +416,15 @@ class _ContinuationChain:
         self.served.extend(served)
         if output.fallback is not None:
             self.fallbacks.append(output.fallback)
+
+    def report_error(self, output: ModelOutput) -> None:
+        """Give an output converted from an error the chain's totals.
+
+        The output is a rejection (`ModelOutput._rejection`) when no request
+        of the chain produced anything (see `produced`).
+        """
+        output._rejection = not self.produced
+        self.report(output)
 
     def report(self, output: ModelOutput) -> None:
         """Give the output returned for the generate call the chain's totals.
@@ -918,7 +969,7 @@ class AnthropicAPI(ModelAPI):
             model_call: ModelCall | None = None
 
             # an error converted to an output below still reports the usage of
-            # the requests that succeeded before it
+            # the requests before it, and of the failed request up to its error
             chain = _ContinuationChain()
 
             # generate
@@ -1129,7 +1180,7 @@ class AnthropicAPI(ModelAPI):
             except BadRequestError as ex:
                 handled = self.handle_bad_request(ex)
                 if isinstance(handled, ModelOutput):
-                    chain.report(handled)
+                    chain.report_error(handled)
                 return handled, model_call or ModelCall(request={})
 
             except APIStatusError as ex:
@@ -1140,7 +1191,7 @@ class AnthropicAPI(ModelAPI):
                         stop_reason="model_length",
                         error=ex.message,
                     )
-                    chain.report(too_large)
+                    chain.report_error(too_large)
                     return too_large, model_call or ModelCall(request={})
                 # Content-filter errors that arrive mid-stream surface as a plain
                 # APIStatusError (the SDK can't infer the 400 subclass once the
@@ -1148,7 +1199,7 @@ class AnthropicAPI(ModelAPI):
                 # convert them into a content_filter refusal.
                 handled = self.handle_bad_request(ex)
                 if isinstance(handled, ModelOutput):
-                    chain.report(handled)
+                    chain.report_error(handled)
                     return handled, model_call or ModelCall(request={})
                 raise ex
 
@@ -1330,8 +1381,8 @@ class AnthropicAPI(ModelAPI):
         It considers the result from the initial request the "head" and the result
         from the continuation the "tail". The returned output's usage is the sum
         over the head and every continuation, since each one is billed; `chain`
-        holds that sum as requests complete, so a caller can still report it
-        when a later continuation raises.
+        holds that sum as requests complete, plus the usage a request that
+        raises reported before its error, so a caller can still report it.
         """
         # each continuation re-sends the same cache_control, so it refreshes the
         # cache entry at its own prefill -- record it as the gap baseline
@@ -1351,41 +1402,55 @@ class AnthropicAPI(ModelAPI):
         # TODO: Bogus that we have to do this on each call. Ideally, it would be
         # done only once and ideally by non-provider specific code.
         batch_config = normalized_batch_config(config.batch)
-        if batch_config:
-            if not self._batcher:
-                self._batcher = AnthropicBatcher(
-                    self.client,
-                    batch_config,
-                    # TODO: In the future, we could pass max_retries and timeout
-                    # from batch_config falling back to config
-                    batch_admin_retry_config(
-                        self.model_name,
-                        config,
-                        self.should_retry,
-                        qualified_model_name=self.qualified_model_name,
-                    ),
+        progress = _RequestProgress()
+        try:
+            if batch_config:
+                if not self._batcher:
+                    self._batcher = AnthropicBatcher(
+                        self.client,
+                        batch_config,
+                        # TODO: In the future, we could pass max_retries and timeout
+                        # from batch_config falling back to config
+                        batch_admin_retry_config(
+                            self.model_name,
+                            config,
+                            self.should_retry,
+                            qualified_model_name=self.qualified_model_name,
+                        ),
+                    )
+                head_message = await self._batcher.generate_for_request(request)
+            elif streaming:
+                async with self.client.messages.stream(
+                    **request, timeout=self._generate_timeout(request, True)
+                ) as stream:
+                    head_message, _ = await _capture_compaction_from_stream(
+                        stream, progress
+                    )
+            else:
+                head_message = await self.client.messages.create(
+                    **request,
+                    stream=False,
+                    timeout=self._generate_timeout(request, False),
                 )
-            head_message = await self._batcher.generate_for_request(request)
-        elif streaming:
-            async with self.client.messages.stream(
-                **request, timeout=self._generate_timeout(request, True)
-            ) as stream:
-                head_message, _ = await _capture_compaction_from_stream(stream)
-        else:
-            head_message = await self.client.messages.create(
-                **request, stream=False, timeout=self._generate_timeout(request, False)
-            )
+            progress.output = True
+            progress.message = head_message
 
-        head_model_output, continuation_required = await model_output_from_message(
-            self.client,
-            self.service_model_name(),
-            head_message,
-            tools,
-            pending_tool_uses=pending_tool_uses,
-            pending_mcp_tool_uses=pending_mcp_tool_uses,
-            cache_diagnostics=self.cache_diagnostics_enabled(config),
-            span_recorder=span_recorder,
-        )
+            head_model_output, continuation_required = await model_output_from_message(
+                self.client,
+                self.service_model_name(),
+                head_message,
+                tools,
+                pending_tool_uses=pending_tool_uses,
+                pending_mcp_tool_uses=pending_mcp_tool_uses,
+                cache_diagnostics=self.cache_diagnostics_enabled(config),
+                span_recorder=span_recorder,
+            )
+        except Exception:
+            partial = _partial_output(self.service_model_name(), progress)
+            chain.add_failed(
+                partial, self._request_served_usage(partial), progress.output
+            )
+            raise
         chain.add(head_model_output, self._request_served_usage(head_model_output))
 
         if continuation_required:
@@ -4703,21 +4768,7 @@ async def model_output_from_message(
     if fail_fast_tools:
         asst_metadata[TOOL_CALLS_FAIL_FAST] = fail_fast_tools
 
-    # server-side refusal fallback: collect handoffs (in content order) so we
-    # can surface the serving model and a structured metadata entry. on a
-    # streaming mid-output decline `message.model` names the *requested* model,
-    # so the serving model is the final handoff's `to` model.
-    fallback_handoffs = [
-        {"from": from_model, "to": to_model}
-        for block in message.content
-        if getattr(block, "type", None) == "fallback"
-        for from_model, to_model in [_fallback_block_models(block)]
-    ]
-    serving_model = (
-        fallback_handoffs[-1]["to"] or message.model
-        if fallback_handoffs
-        else message.model
-    )
+    accounting = _message_accounting(message, model, reasoning_tokens)
 
     # resolve choice
     stop_reason, pause_turn = message_stop_reason(message)
@@ -4725,7 +4776,7 @@ async def model_output_from_message(
         message=ChatMessageAssistant(
             content=content,
             tool_calls=tool_calls,
-            model=serving_model,
+            model=accounting.serving_model,
             source="generate",
             metadata=asst_metadata or None,
         ),
@@ -4748,7 +4799,97 @@ async def model_output_from_message(
     if message.container is not None and choice.message.id is not None:
         assistant_internal().containers[choice.message.id] = message.container.id
 
-    # return ModelOutput
+    # Capture any undeclared fields on the Message (SDK uses extra="allow")
+    # so callers can read response fields we don't model explicitly.
+    extra_body = getattr(message, "model_extra", None) or {}
+    metadata: dict[str, Any] | None = (
+        {"extra_body": dict(extra_body)} if extra_body else None
+    )
+
+    # thinking block binding (Fable 5.1, Mythos 5.2, Opus/Sonnet/Haiku 5.5): with the
+    # thinking-binding beta, replayed thinking blocks the server dropped (e.g.
+    # after a history edit) are reported via input_transformations. Warn so callers know
+    # reasoning context was lost; the raw entries (including the message path
+    # of each dropped block) are captured under metadata["extra_body"] above.
+    for transformation in extra_body.get("input_transformations") or []:
+        if (
+            isinstance(transformation, dict)
+            and transformation.get("type") == "thinking_dropped"
+        ):
+            warn_once(
+                logger,
+                _THINKING_DROPPED_WARNING.format(
+                    model=message.model,
+                    reason=transformation.get("reason", "unspecified"),
+                ),
+            )
+
+    # Cache diagnostics: surface the `diagnostics` response field as a
+    # top-level metadata key (in addition to its automatic capture under
+    # extra_body), and emit a one-time warning when a cache miss is named.
+    # Routed through ModelOutput.metadata rather than the assistant message
+    # because diagnostics is per-response, not part of the next-turn input.
+    if cache_diagnostics:
+        diagnostics = getattr(message, "diagnostics", None)
+        if diagnostics is not None:
+            diag_dict = (
+                diagnostics.model_dump()
+                if hasattr(diagnostics, "model_dump")
+                else dict(diagnostics)
+            )
+            metadata = (metadata or {}) | {"diagnostics": diag_dict}
+            reason = diag_dict.get("cache_miss_reason")
+            reason_type = reason.get("type") if isinstance(reason, dict) else None
+            if reason_type:
+                warn_once(logger, _CACHE_MISS_WARNING.format(reason=reason_type))
+
+    return (
+        ModelOutput(
+            model=accounting.serving_model,
+            choices=[choice],
+            usage=accounting.usage,
+            input_context_tokens=accounting.input_context_tokens,
+            fallback=accounting.fallback,
+            metadata=metadata,
+            response_id=message.id,
+        ),
+        pause_turn,
+    )
+
+
+class _MessageAccounting(NamedTuple):
+    serving_model: str
+    usage: ModelUsage
+    input_context_tokens: int | None
+    fallback: ModelFallback | None
+
+
+def _message_accounting(
+    message: Message, model: str | None, reasoning_tokens: int
+) -> _MessageAccounting:
+    """The serving model, usage, input context size and refusal fallback a message reports.
+
+    Args:
+        message: The message, complete or as far as a stream delivered it.
+        model: The requested model.
+        reasoning_tokens: Reasoning tokens of the message's output.
+    """
+    # server-side refusal fallback: collect handoffs (in content order) so we
+    # can surface the serving model and a structured metadata entry. on a
+    # streaming mid-output decline `message.model` names the *requested* model,
+    # so the serving model is the final handoff's `to` model.
+    fallback_handoffs = [
+        {"from": from_model, "to": to_model}
+        for block in message.content
+        if getattr(block, "type", None) == "fallback"
+        for from_model, to_model in [_fallback_block_models(block)]
+    ]
+    serving_model = (
+        fallback_handoffs[-1]["to"] or message.model
+        if fallback_handoffs
+        else message.model
+    )
+
     usage = message.usage.model_dump()
     input_tokens_cache_write = usage.get("cache_creation_input_tokens", None)
     input_tokens_cache_read = usage.get("cache_read_input_tokens", None)
@@ -4812,31 +4953,6 @@ async def model_output_from_message(
         + output_tokens  # includes reasoning tokens
     )
 
-    # Capture any undeclared fields on the Message (SDK uses extra="allow")
-    # so callers can read response fields we don't model explicitly.
-    extra_body = getattr(message, "model_extra", None) or {}
-    metadata: dict[str, Any] | None = (
-        {"extra_body": dict(extra_body)} if extra_body else None
-    )
-
-    # thinking block binding (Fable 5.1, Mythos 5.2, Opus/Sonnet/Haiku 5.5): with the
-    # thinking-binding beta, replayed thinking blocks the server dropped (e.g.
-    # after a history edit) are reported via input_transformations. Warn so callers know
-    # reasoning context was lost; the raw entries (including the message path
-    # of each dropped block) are captured under metadata["extra_body"] above.
-    for transformation in extra_body.get("input_transformations") or []:
-        if (
-            isinstance(transformation, dict)
-            and transformation.get("type") == "thinking_dropped"
-        ):
-            warn_once(
-                logger,
-                _THINKING_DROPPED_WARNING.format(
-                    model=message.model,
-                    reason=transformation.get("reason", "unspecified"),
-                ),
-            )
-
     # server-side refusal fallback: record a typed ModelFallback so log
     # analysis can detect a fallback without parsing assistant content. the
     # handoff chain and per-attempt `usage.iterations` are surfaced as
@@ -4857,43 +4973,41 @@ async def model_output_from_message(
             metadata={"handoffs": fallback_handoffs, "iterations": iterations},
         )
 
-    # Cache diagnostics: surface the `diagnostics` response field as a
-    # top-level metadata key (in addition to its automatic capture under
-    # extra_body), and emit a one-time warning when a cache miss is named.
-    # Routed through ModelOutput.metadata rather than the assistant message
-    # because diagnostics is per-response, not part of the next-turn input.
-    if cache_diagnostics:
-        diagnostics = getattr(message, "diagnostics", None)
-        if diagnostics is not None:
-            diag_dict = (
-                diagnostics.model_dump()
-                if hasattr(diagnostics, "model_dump")
-                else dict(diagnostics)
-            )
-            metadata = (metadata or {}) | {"diagnostics": diag_dict}
-            reason = diag_dict.get("cache_miss_reason")
-            reason_type = reason.get("type") if isinstance(reason, dict) else None
-            if reason_type:
-                warn_once(logger, _CACHE_MISS_WARNING.format(reason=reason_type))
-
-    return (
-        ModelOutput(
-            model=serving_model,
-            choices=[choice],
-            usage=ModelUsage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                input_tokens_cache_write=input_tokens_cache_write,
-                input_tokens_cache_read=input_tokens_cache_read,
-                reasoning_tokens=reasoning_tokens if reasoning_tokens > 0 else None,
-            ),
-            input_context_tokens=input_context_tokens,
-            fallback=fallback,
-            metadata=metadata,
-            response_id=message.id,
+    return _MessageAccounting(
+        serving_model=serving_model,
+        usage=ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            input_tokens_cache_write=input_tokens_cache_write,
+            input_tokens_cache_read=input_tokens_cache_read,
+            reasoning_tokens=reasoning_tokens if reasoning_tokens > 0 else None,
         ),
-        pause_turn,
+        input_context_tokens=input_context_tokens,
+        fallback=fallback,
+    )
+
+
+def _partial_output(model: str, progress: _RequestProgress) -> ModelOutput:
+    """The usage and fallback a request reported before it raised, as an output.
+
+    Usage is what a successful request would report from the message as far
+    as it arrived (none when no message arrived). Reasoning tokens are only
+    the count the API reported.
+    """
+    message = progress.message
+    if message is None:
+        return ModelOutput(model=model)
+    _patch_snapshot_iterations(message, progress.iterations)
+    details = message.usage.output_tokens_details
+    accounting = _message_accounting(
+        message, model, details.thinking_tokens if details is not None else 0
+    )
+    return ModelOutput(
+        model=accounting.serving_model,
+        usage=accounting.usage,
+        input_context_tokens=accounting.input_context_tokens,
+        fallback=accounting.fallback,
     )
 
 
@@ -5754,6 +5868,7 @@ def _strip_reasoning(message: ChatMessageAssistant) -> ChatMessageAssistant:
 
 async def _capture_compaction_from_stream(
     stream: AsyncMessageStream,
+    progress: _RequestProgress | None = None,
 ) -> tuple[Message, str | None]:
     """Consume a streaming response and capture content the SDK drops.
 
@@ -5767,6 +5882,8 @@ async def _capture_compaction_from_stream(
 
     Args:
         stream: The Anthropic AsyncMessageStream from messages.stream().
+        progress: Updated with the output and message snapshot received so
+            far, so that a caller can read them when the stream raises.
 
     Returns:
         A tuple of (message, compaction_content) where message is the final
@@ -5778,17 +5895,20 @@ async def _capture_compaction_from_stream(
     """
     compaction_content: str | None = None
     container: Container | None = None
-    iterations: Any = None
     # tool_use blocks by content index, so input_json_delta fragments can be
     # attributed to their call id / function when reported as stream deltas
     tool_blocks: dict[int, Any] = {}
 
     report_model_stream_start()
 
+    if progress is None:
+        progress = _RequestProgress()
+
     saw_event = False
     # Iterate through all streaming events to capture compaction_delta content
     async for event in stream:
         saw_event = True
+        _record_stream_progress(stream, event, progress)
         # WORKAROUND for an Anthropic python SDK bug: the non-beta stream
         # accumulator drops `message_delta.container`, so the final snapshot
         # always reports container=None even though the wire delivered the id
@@ -5840,7 +5960,6 @@ async def _capture_compaction_from_stream(
                 report_model_stream_progress()
         elif event.type == "message_delta":
             usage = getattr(event, "usage", None)
-            iterations = getattr(usage, "iterations", None) or iterations
             report_model_stream_progress(
                 getattr(usage, "output_tokens", None) if usage is not None else None
             )
@@ -5861,8 +5980,7 @@ async def _capture_compaction_from_stream(
         message.container = container
 
     # patch the usage.iterations the SDK snapshot dropped
-    if iterations is not None and getattr(message.usage, "iterations", None) is None:
-        setattr(message.usage, "iterations", iterations)
+    _patch_snapshot_iterations(message, progress.iterations)
 
     # Fix up compaction blocks with captured content
     if compaction_content is not None:
@@ -5872,6 +5990,30 @@ async def _capture_compaction_from_stream(
                 break
 
     return message, compaction_content
+
+
+def _record_stream_progress(
+    stream: AsyncMessageStream, event: Any, progress: _RequestProgress
+) -> None:
+    """Record the output, message snapshot and usage iterations a stream event delivered.
+
+    Events that only announce the message (`message_start`) or describe it
+    (`message_delta`) are not output; their usage is in the snapshot.
+    """
+    if event.type in ("content_block_start", "content_block_delta"):
+        progress.output = True
+    elif event.type == "message_delta":
+        usage = getattr(event, "usage", None)
+        progress.iterations = getattr(usage, "iterations", None) or progress.iterations
+    # the SDK keeps a snapshot from `message_start` on
+    if event.type == "message_start" or progress.message is not None:
+        progress.message = stream.current_message_snapshot
+
+
+def _patch_snapshot_iterations(message: Message, iterations: Any) -> None:
+    """Patch the `usage.iterations` the SDK's stream snapshot drops."""
+    if iterations is not None and getattr(message.usage, "iterations", None) is None:
+        setattr(message.usage, "iterations", iterations)
 
 
 def _internal_name_from_tool_call(tool_call: ToolCall) -> str | None:
