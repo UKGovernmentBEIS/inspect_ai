@@ -25,7 +25,7 @@ from . import capture as capture_module
 from . import player as player_module
 from . import runner as runner_module
 from .adapters import ADAPTERS
-from .capture import _events, capture
+from .capture import _aws_events, _events, _GenaiSSEDecoder, capture
 from .fixtures import (
     WIRES,
     Fixture,
@@ -35,8 +35,17 @@ from .fixtures import (
     load_fixture,
     load_fixtures,
 )
+from .matrix import MISSING
 from .player import Delivery, Player, PlayerError, bypass_proxies
-from .runner import Outcome, baseline, prepare, run
+from .runner import (
+    INSPECT_RETRIES,
+    Outcome,
+    baseline,
+    generate,
+    prepare,
+    recorded_retries,
+    run,
+)
 from .scenarios import (
     DoesNotApply,
     Gap,
@@ -110,6 +119,40 @@ def _write(directory: Path, name: str, fixture: dict[str, Any]) -> Path:
             },
             "no event name",
         ),
+        (
+            {
+                "mode": "streamed",
+                "response": {
+                    "status": 200,
+                    "events": [{"message_type": "event", "data": {}}],
+                },
+            },
+            "no message type",
+        ),
+        (
+            {
+                "wire": "bedrock-converse",
+                "mode": "streamed",
+                "response": {
+                    "status": 200,
+                    "events": [{"event": "messageStart", "data": {}}],
+                },
+            },
+            "name their message type",
+        ),
+        (
+            {
+                "wire": "bedrock-converse",
+                "mode": "streamed",
+                "response": {
+                    "status": 200,
+                    "events": [
+                        {"event": "messageStart", "message_type": "event", "data": []}
+                    ],
+                },
+            },
+            "JSON object",
+        ),
     ],
 )
 def test_schema_refuses(
@@ -142,17 +185,39 @@ def test_loader_refuses_second_ok(tmp_path: Path) -> None:
 
 def test_committed_fixtures_load() -> None:
     fixtures = load_fixtures()
-    assert {f.wire for f in fixtures} == {"openai-chat", "anthropic-messages"}
+    assert {f.wire for f in fixtures} == set(WIRES)
 
 
 @skip_if_trio
-async def test_player_fails_request_to_other_endpoint() -> None:
-    async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+@pytest.mark.parametrize(
+    "wire,path",
+    [
+        ("openai-chat", "/v1/models"),
+        ("google-genai", "/v1beta/models/gemini-3.8-flash:countTokens"),
+        ("google-genai", "/v1beta/models/a/b:generateContent"),
+        ("bedrock-converse", "/model/amazon.nova-pro-v1:0/invoke"),
+    ],
+)
+async def test_player_fails_request_to_other_endpoint(wire: str, path: str) -> None:
+    async with Player(WIRES[wire], [Delivery(OPENAI_OK)]) as player:
         async with httpx.AsyncClient() as client:
-            response = await client.post(player.base_url + "/v1/models", json={})
+            response = await client.post(player.base_url + path, json={})
         assert response.status_code == 404
-    with pytest.raises(PlayerError, match="not a openai-chat generate endpoint"):
+    with pytest.raises(PlayerError, match=f"not a {wire} generate endpoint"):
         player.check()
+
+
+@pytest.mark.parametrize(
+    "wire,path",
+    [
+        ("google-genai", "/v1beta/models/gemini-3.8-flash:generateContent"),
+        ("google-genai", "/v1beta/models/gemini-3.8-flash:streamGenerateContent"),
+        ("bedrock-converse", "/model/amazon.nova-pro-v1%3A0/converse"),
+        ("bedrock-converse", "/model/amazon.nova-pro-v1%3A0/converse-stream"),
+    ],
+)
+def test_wire_accepts_its_generate_endpoints(wire: str, path: str) -> None:
+    assert WIRES[wire].is_endpoint(path)
 
 
 @skip_if_trio
@@ -301,29 +366,51 @@ def test_every_adapter_wire_exists() -> None:
     assert all(adapter.wire in WIRES for adapter in ADAPTERS.values())
 
 
+def _capture_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Credentials for every capture script, none of them real."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    prepare(ADAPTERS["bedrock"], monkeypatch)
+
+
+def _capture_base_url(player: Player, wire: str) -> str:
+    return player.base_url + ("/v1" if wire.startswith("openai") else "")
+
+
 @skip_if_trio
-@pytest.mark.parametrize("wire", ["openai-chat", "anthropic-messages"])
-@pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
+@pytest.mark.parametrize(
+    "wire,served_name",
+    [
+        (wire, f"ok.recorded.{mode}")
+        for wire in ("openai-chat", "openai-responses", "anthropic-messages")
+        for mode in ("streamed", "non_streamed")
+    ]
+    + [
+        ("google-genai", "ok.recorded.streamed"),
+        ("google-genai", "ok.recorded.non_streamed"),
+        ("bedrock-converse", "ok.documented.non_streamed"),
+        ("bedrock-converse", "max_tokens.documented.streamed"),
+    ],
+)
 async def test_capture_stores_what_the_server_sent(
-    wire: str, mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    wire: str, served_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A capture against the player round-trips the served fixture.
 
     The Anthropic non-streamed text has an emoji, so the round trip also
     checks that the capture is written as UTF-8, as the loader reads it.
     """
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    served = load_fixture(
-        Path(__file__).parent / f"fixtures/{wire}/ok.recorded.{mode}.json"
-    )
+    _capture_env(monkeypatch)
+    served = load_fixture(Path(__file__).parent / f"fixtures/{wire}/{served_name}.json")
+    mode = served.modes[0]
     async with Player(WIRES[wire], [Delivery(served)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         path = await anyio.to_thread.run_sync(
             lambda: capture(
                 wire,
-                "ok",
+                served.case,
                 mode,
                 base_url=base_url,
                 directory=tmp_path,
@@ -468,7 +555,15 @@ def _concurrent_ids() -> list[str]:
 
 
 def test_every_adapter_and_mode_has_a_concurrent_test() -> None:
-    assert len(_concurrent_ids()) == 6
+    """Each adapter and mode has a concurrent test, unless its fixture is missing."""
+    tests = [t for cell in plan(load_fixtures()) for t in cell.tests]
+    covered = {
+        (t.adapter.name, t.mode) for t in tests if t.scenario.name == "concurrent"
+    }
+    missing = {(m.adapter, m.mode) for m in MISSING if m.scenario == "concurrent"}
+    expected = {(a.name, mode) for a in ADAPTERS.values() for mode in a.modes}
+    assert covered == expected - missing
+    assert len(covered) == 10
 
 
 @skip_if_trio
@@ -541,7 +636,9 @@ def test_capture_refuses_json_string_event(decoder: Any) -> None:
 
 _DECODERS: dict[str, Callable[[], Any]] = {
     "openai-chat": OpenAISSEDecoder,
+    "openai-responses": OpenAISSEDecoder,
     "anthropic-messages": AnthropicSSEDecoder,
+    "google-genai": _GenaiSSEDecoder,
 }
 
 
@@ -551,24 +648,104 @@ _DECODERS: dict[str, Callable[[], Any]] = {
     ids=lambda f: f"{f.wire}/{f.name}",
 )
 def test_capture_reads_back_every_committed_stream(fixture: Fixture) -> None:
-    """Splitting a committed stream's served bytes gives back its events."""
+    """Splitting a committed stream's served bytes gives back its events.
+
+    An AWS event stream is split by botocore's own parser, which also checks
+    each frame's CRCs.
+    """
     content = b"".join(fixture.encode_events())
     stored = [
-        {"data": e.data} if e.event is None else {"event": e.event, "data": e.data}
+        e.model_dump(exclude_none=True, exclude_defaults=False)
         for e in fixture.response.events or []
     ]
-    assert _events(_DECODERS[fixture.wire](), content) == stored
+    if WIRES[fixture.wire].aws_event_stream:
+        assert _aws_events(content) == stored
+    else:
+        assert _events(_DECODERS[fixture.wire](), content) == stored
+
+
+def test_event_stream_exception_frame_raises_its_error_in_botocore() -> None:
+    """An exception frame is raised by botocore as an error of the frame's type."""
+    from botocore.eventstream import EventStream
+    from botocore.exceptions import EventStreamError
+    from botocore.model import StructureShape
+    from botocore.parsers import EventStreamJSONParser
+    from botocore.session import get_session
+
+    fixture = load_fixture(
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/mid_stream_error.model_stream_error.streamed.json"
+    )
+    model = get_session().get_service_model("bedrock-runtime")
+    output = model.operation_model("ConverseStream").output_shape
+    assert output is not None
+
+    class _Raw:
+        def stream(self) -> Iterator[bytes]:
+            return iter(fixture.encode_events())
+
+    shape = output.members["stream"]
+    assert isinstance(shape, StructureShape)
+    stream: EventStream[dict[str, Any]] = EventStream(
+        _Raw(),
+        shape,
+        EventStreamJSONParser(),
+        "ConverseStream",
+    )
+    seen: list[str] = []
+    with pytest.raises(EventStreamError) as raised:
+        for event in stream:
+            seen.extend(event)
+    assert seen == ["messageStart"] + ["contentBlockDelta"] * 3
+    assert raised.value.response["Error"] == {
+        "Code": "modelStreamErrorException",
+        "Message": "A streaming error occurred. Retry your request.",
+    }
+
+
+@skip_if_trio
+async def test_bedrock_retries_a_mid_stream_exception_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider reads the exception frame as a transient error and retries it.
+
+    The suite's row 3 needs a streamed `ok` to recover with, which Bedrock
+    has no fixture for yet, so this runs the error alone until Inspect's
+    retries are spent.
+    """
+    from botocore.exceptions import ClientError
+    from tenacity import RetryError
+
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    error = load_fixture(
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/mid_stream_error.model_stream_error.streamed.json"
+    )
+    with recorded_retries(monkeypatch) as retries:
+        with pytest.raises(RetryError) as raised:
+            await generate(
+                adapter,
+                "streamed",
+                [Delivery(error)] * (INSPECT_RETRIES + 1),
+                variant="inspect",
+            )
+    last = raised.value.last_attempt.exception()
+    assert isinstance(last, ClientError)
+    assert last.response["Error"]["Code"] == "modelStreamErrorException"
+    # every failure is classified, the last one included
+    assert retries == ["transient"] * (INSPECT_RETRIES + 1)
 
 
 @skip_if_trio
 @pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
-@pytest.mark.parametrize("wire", ["openai-chat", "anthropic-messages"])
+@pytest.mark.parametrize(
+    "wire", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"]
+)
 async def test_capture_refuses_a_response_that_is_not_utf8(
     wire: str, mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    _capture_env(monkeypatch)
     served = load_fixture(
         Path(__file__).parent / f"fixtures/{wire}/ok.recorded.{mode}.json"
     )
@@ -576,7 +753,7 @@ async def test_capture_refuses_a_response_that_is_not_utf8(
 
     replaced: list[bytes] = []
 
-    async def invalid_utf8(writer: Any, delivery: Delivery) -> None:
+    async def invalid_utf8(writer: Any, wire_: Any, delivery: Delivery) -> None:
         # the text's first character, in the body, becomes a lone byte
         assert delivery.fixture is not None
         first = WIRES[wire].text(delivery.fixture)[0].encode()
@@ -592,14 +769,14 @@ async def test_capture_refuses_a_response_that_is_not_utf8(
             original(data.replace(target, b'"\xff', 1))
 
         writer.write = write
-        await write_delivery(writer, delivery)
+        await write_delivery(writer, wire_, delivery)
 
     monkeypatch.setattr(player_module, "_write_delivery", invalid_utf8)
     existing = tmp_path / wire / f"ok.recorded.{mode}.json"
     existing.parent.mkdir()
     existing.write_text("previous capture")
     async with Player(WIRES[wire], [Delivery(served)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         with pytest.raises(ValueError, match="not valid UTF-8"):
             await anyio.to_thread.run_sync(
                 lambda: capture(wire, "ok", mode, base_url=base_url, directory=tmp_path)
@@ -629,6 +806,102 @@ def test_openai_usage_excludes_cached_tokens(streamed: bool) -> None:
         )
     )
     assert WIRES["openai-chat"].usage(fixture) == Usage(1024, 10)
+
+
+def _ok(wire: str, mode: Mode, payload: dict[str, Any]) -> Fixture:
+    return Fixture.model_validate(
+        _fixture(
+            wire=wire,
+            case="ok",
+            mode=mode,
+            response={"status": 200, "headers": {}, **payload},
+        )
+    )
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_openai_responses_usage_excludes_cached_tokens(streamed: bool) -> None:
+    response = {
+        "status": "completed",
+        "output": [],
+        "usage": {
+            "input_tokens": 2048,
+            "input_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 24},
+            "output_tokens": 10,
+            "total_tokens": 2058,
+        },
+    }
+    payload: dict[str, Any] = (
+        {
+            "events": [
+                {
+                    "event": "response.completed",
+                    "data": {"type": "response.completed", "response": response},
+                }
+            ]
+        }
+        if streamed
+        else {"body": response}
+    )
+    fixture = _ok(
+        "openai-responses", "streamed" if streamed else "non_streamed", payload
+    )
+    assert WIRES["openai-responses"].usage(fixture) == Usage(1024, 10, 2058)
+    assert WIRES["openai-responses"].stop_reason(fixture) == "completed"
+
+
+def test_google_usage_reads_as_inspect_counts_it() -> None:
+    """Input leaves out the cached prompt and adds tool-use prompts; output adds thoughts."""
+    usage = {
+        "promptTokenCount": 2048,
+        "cachedContentTokenCount": 1024,
+        "toolUsePromptTokenCount": 5,
+        "candidatesTokenCount": 10,
+        "thoughtsTokenCount": 30,
+        "totalTokenCount": 2093,
+    }
+    fixture = _ok("google-genai", "non_streamed", {"body": {"usageMetadata": usage}})
+    assert WIRES["google-genai"].usage(fixture) == Usage(1029, 40, 2093)
+
+
+@skip_if_trio
+async def test_google_streamed_text_joins_fragments_as_inspect_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stream's text fragments are concatenated; thoughts are left out."""
+    recorded = Path(__file__).parent / "fixtures/google-genai"
+    fixture = json.loads((recorded / "ok.recorded.streamed.json").read_text())
+    first = fixture["response"]["events"][0]["data"]
+    parts = first["candidates"][0]["content"]["parts"]
+    text = parts[0]["text"]
+    parts[:] = [
+        {"text": "a thought", "thought": True},
+        {"text": text[:5]},
+        {"text": text[5:]},
+    ]
+    altered = load_fixture(_write(tmp_path, "ok.recorded.streamed", fixture))
+    assert WIRES["google-genai"].text(altered) == text
+    adapter = ADAPTERS["google"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "streamed", altered)
+    assert actual.completion == text
+
+
+@skip_if_trio
+async def test_bedrock_text_joins_blocks_as_inspect_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded = Path(__file__).parent / "fixtures/bedrock-converse"
+    fixture = json.loads((recorded / "ok.documented.non_streamed.json").read_text())
+    content = fixture["response"]["body"]["output"]["message"]["content"]
+    content.append({"text": "A second block."})
+    altered = load_fixture(_write(tmp_path, "ok.documented.non_streamed", fixture))
+    expected = content[0]["text"] + "\nA second block."
+    assert WIRES["bedrock-converse"].text(altered) == expected
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "non_streamed", altered)
+    assert actual.completion == expected
 
 
 _DELETE = object()
@@ -962,7 +1235,7 @@ async def test_capture_refuses_another_stop_reason(
     existing.parent.mkdir()
     existing.write_text("previous capture")
     async with Player(WIRES[wire], [Delivery(fixture)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         with pytest.raises(RuntimeError, match=message):
             await anyio.to_thread.run_sync(
                 lambda: capture(
@@ -1090,7 +1363,7 @@ async def test_model_length_capture_refuses_the_error_body_with_a_200(
     existing.parent.mkdir()
     existing.write_text("previous capture")
     async with Player(WIRES[wire], [Delivery(fixture)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         with pytest.raises(RuntimeError, match="got HTTP 200"):
             await anyio.to_thread.run_sync(
                 lambda: capture(

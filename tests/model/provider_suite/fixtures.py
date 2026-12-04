@@ -8,7 +8,10 @@ fails test collection.
 
 from __future__ import annotations
 
+import binascii
 import json
+import re
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -57,8 +60,9 @@ class Wire:
     """A wire format: its generate endpoints, header allowlist and payload readers."""
 
     name: str
-    endpoints: frozenset[str]
-    """Paths of the generate endpoints (POST). Any other request fails the test."""
+    endpoints: tuple[str, ...]
+    """Patterns (regular expressions, matched whole) of the generate endpoints'
+    paths (POST). Any other request fails the test."""
 
     allowed_headers: frozenset[str]
     """Response headers a fixture may carry (lowercase)."""
@@ -69,6 +73,26 @@ class Wire:
     stop_reasons: dict[str, str]
     """Inspect's stop reason for each wire stop reason a normal or max-token
     fixture ends with."""
+
+    aws_event_stream: bool = False
+    """Whether a stream is AWS event-stream frames rather than server-sent events.
+
+    Each event then names its message type (`event` or `exception`) and its
+    event or exception type, and its data is the frame's JSON payload.
+    """
+
+    def is_endpoint(self, path: str) -> bool:
+        """Whether `path` is one of the wire's generate endpoints."""
+        return any(re.fullmatch(pattern, path) for pattern in self.endpoints)
+
+    @property
+    def stream_content_type(self) -> str:
+        """The content type a stream is served with, unless a fixture sets one."""
+        return (
+            "application/vnd.amazon.eventstream"
+            if self.aws_event_stream
+            else "text/event-stream"
+        )
 
     def usage(self, fixture: Fixture) -> Usage | None:
         """Token usage a fixture reports, or None when it reports none."""
@@ -188,48 +212,211 @@ def _anthropic_messages_usage(response: Response) -> Usage | None:
     return Usage(input_tokens, output_tokens)
 
 
+def _openai_responses_final(response: Response) -> dict[str, Any] | None:
+    """The response object: the body, or the one a stream's terminal event carries."""
+    if response.body is not None:
+        return response.body
+    final = None
+    for data in _dicts(response):
+        if data.get("type") in ("response.completed", "response.incomplete"):
+            final = data["response"]
+    return final
+
+
+def _openai_responses_text(response: Response) -> str:
+    """The message items' output text parts, joined as `ChatMessage.text` joins them."""
+    final = _openai_responses_final(response) or {}
+    return "\n".join(
+        part["text"]
+        for item in final.get("output", [])
+        if item.get("type") == "message"
+        for part in item.get("content", [])
+        if part.get("type") == "output_text"
+    )
+
+
+def _openai_responses_stop_reason(response: Response) -> str | None:
+    """`completed`, or the reason an incomplete response gives."""
+    final = _openai_responses_final(response)
+    if final is None:
+        return None
+    if final.get("status") == "incomplete":
+        return (final.get("incomplete_details") or {}).get("reason")
+    return final.get("status")
+
+
+def _openai_responses_usage(response: Response) -> Usage | None:
+    usage = (_openai_responses_final(response) or {}).get("usage")
+    if not isinstance(usage, dict):
+        return None
+    # Inspect's input tokens exclude cache reads and writes
+    details = usage.get("input_tokens_details") or {}
+    cached = (details.get("cached_tokens") or 0) + (
+        details.get("cache_write_tokens") or 0
+    )
+    return Usage(
+        usage["input_tokens"] - cached,
+        usage["output_tokens"],
+        usage.get("total_tokens"),
+    )
+
+
+def _google_chunks(response: Response) -> list[dict[str, Any]]:
+    """The response bodies: the body, or each streamed chunk."""
+    return [response.body] if response.body is not None else _dicts(response)
+
+
+def _google_texts(chunk: dict[str, Any]) -> list[str]:
+    candidates = chunk.get("candidates") or [{}]
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    return [p["text"] for p in parts if "text" in p and not p.get("thought")]
+
+
+def _google_genai_text(response: Response) -> str:
+    """The first candidate's non-thought text.
+
+    A body's text parts are joined as `ChatMessage.text` joins them; a
+    stream's fragments are concatenated, as Inspect merges them into one part.
+    """
+    if response.body is not None:
+        return "\n".join(_google_texts(response.body))
+    return "".join(text for chunk in _dicts(response) for text in _google_texts(chunk))
+
+
+def _google_genai_stop_reason(response: Response) -> str | None:
+    reasons = [
+        candidate["finishReason"]
+        for chunk in _google_chunks(response)
+        for candidate in (chunk.get("candidates") or [])[:1]
+        if candidate.get("finishReason")
+    ]
+    return reasons[-1] if reasons else None
+
+
+def _google_genai_usage(response: Response) -> Usage | None:
+    usage = None
+    for chunk in _google_chunks(response):
+        if isinstance(chunk.get("usageMetadata"), dict):
+            usage = chunk["usageMetadata"]
+    if usage is None:
+        return None
+    # Inspect's input tokens exclude the cached prompt and include tool-use
+    # prompts; its output tokens include thoughts
+    prompt = usage.get("promptTokenCount") or 0
+    cached = usage.get("cachedContentTokenCount") or 0
+    return Usage(
+        max(prompt - cached, 0) + (usage.get("toolUsePromptTokenCount") or 0),
+        (usage.get("candidatesTokenCount") or 0)
+        + (usage.get("thoughtsTokenCount") or 0),
+        usage.get("totalTokenCount") or 0,
+    )
+
+
+def _bedrock_events(response: Response, event_type: str) -> list[dict[str, Any]]:
+    return [
+        e.data
+        for e in response.events or []
+        if e.message_type == "event" and e.event == event_type
+    ]
+
+
+def _bedrock_converse_text(response: Response) -> str:
+    """The text blocks' text, joined by newlines as `ChatMessage.text` joins them."""
+    if response.body is not None:
+        blocks = response.body.get("output", {}).get("message", {}).get("content", [])
+        return "\n".join(b["text"] for b in blocks if "text" in b)
+    texts: dict[int, str] = {}
+    for data in _bedrock_events(response, "contentBlockDelta"):
+        if "text" in data["delta"]:
+            texts[data["contentBlockIndex"]] = (
+                texts.get(data["contentBlockIndex"], "") + data["delta"]["text"]
+            )
+    return "\n".join(texts[index] for index in sorted(texts))
+
+
+def _bedrock_converse_stop_reason(response: Response) -> str | None:
+    if response.body is not None:
+        return response.body.get("stopReason")
+    reasons = [d["stopReason"] for d in _bedrock_events(response, "messageStop")]
+    return reasons[-1] if reasons else None
+
+
+def _bedrock_converse_usage(response: Response) -> Usage | None:
+    if response.body is not None:
+        usage = response.body.get("usage")
+    else:
+        metadata = _bedrock_events(response, "metadata")
+        usage = metadata[-1].get("usage") if metadata else None
+    if not isinstance(usage, dict):
+        return None
+    # Converse reports cache reads and writes apart from inputTokens
+    return Usage(
+        usage["inputTokens"],
+        usage["outputTokens"],
+        usage.get("totalTokens"),
+    )
+
+
 _USAGE_READERS = {
     "openai-chat": _openai_chat_usage,
+    "openai-responses": _openai_responses_usage,
     "anthropic-messages": _anthropic_messages_usage,
+    "google-genai": _google_genai_usage,
+    "bedrock-converse": _bedrock_converse_usage,
 }
 
 _TEXT_READERS = {
     "openai-chat": _openai_chat_text,
+    "openai-responses": _openai_responses_text,
     "anthropic-messages": _anthropic_messages_text,
+    "google-genai": _google_genai_text,
+    "bedrock-converse": _bedrock_converse_text,
 }
 
 _STOP_READERS = {
     "openai-chat": _openai_chat_stop_reason,
+    "openai-responses": _openai_responses_stop_reason,
     "anthropic-messages": _anthropic_messages_stop_reason,
+    "google-genai": _google_genai_stop_reason,
+    "bedrock-converse": _bedrock_converse_stop_reason,
 }
 
 _RETRY_HEADERS = frozenset({"retry-after", "retry-after-ms", "x-should-retry"})
+
+_OPENAI_HEADERS = frozenset(
+    {
+        "content-type",
+        "x-request-id",
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+    }
+    | _RETRY_HEADERS
+)
 
 WIRES: dict[str, Wire] = {
     wire.name: wire
     for wire in [
         Wire(
             name="openai-chat",
-            endpoints=frozenset({"/v1/chat/completions"}),
-            allowed_headers=frozenset(
-                {
-                    "content-type",
-                    "x-request-id",
-                    "x-ratelimit-limit-requests",
-                    "x-ratelimit-limit-tokens",
-                    "x-ratelimit-remaining-requests",
-                    "x-ratelimit-remaining-tokens",
-                    "x-ratelimit-reset-requests",
-                    "x-ratelimit-reset-tokens",
-                }
-                | _RETRY_HEADERS
-            ),
+            endpoints=("/v1/chat/completions",),
+            allowed_headers=_OPENAI_HEADERS,
             sse_event_names=False,
             stop_reasons={"stop": "stop", "length": "max_tokens"},
         ),
         Wire(
+            name="openai-responses",
+            endpoints=("/v1/responses",),
+            allowed_headers=_OPENAI_HEADERS,
+            sse_event_names=True,
+            stop_reasons={"completed": "stop", "max_output_tokens": "max_tokens"},
+        ),
+        Wire(
             name="anthropic-messages",
-            endpoints=frozenset({"/v1/messages"}),
+            endpoints=("/v1/messages",),
             allowed_headers=frozenset(
                 {
                     "content-type",
@@ -251,6 +438,26 @@ WIRES: dict[str, Wire] = {
             ),
             sse_event_names=True,
             stop_reasons={"end_turn": "stop", "max_tokens": "max_tokens"},
+        ),
+        Wire(
+            name="google-genai",
+            endpoints=(
+                r"/v1beta/models/[^/:]+:(generateContent|streamGenerateContent)",
+            ),
+            allowed_headers=frozenset({"content-type"}),
+            sse_event_names=False,
+            stop_reasons={"STOP": "stop", "MAX_TOKENS": "max_tokens"},
+        ),
+        Wire(
+            name="bedrock-converse",
+            endpoints=(r"/model/[^/]+/(converse|converse-stream)",),
+            # botocore reads the error code from x-amzn-errortype
+            allowed_headers=frozenset(
+                {"content-type", "x-amzn-requestid", "x-amzn-errortype"}
+            ),
+            sse_event_names=False,
+            stop_reasons={"end_turn": "stop", "max_tokens": "max_tokens"},
+            aws_event_stream=True,
         ),
     ]
 }
@@ -291,12 +498,15 @@ Source = RecordedSource | IncidentSource | DocumentedSource
 
 
 class Event(_Strict):
-    """One server-sent event: an optional event name and its data.
+    """One stream event: an optional event name and its data.
 
-    `data` is a JSON value, or a literal string served as is.
+    On an SSE wire, `data` is a JSON value, or a literal string served as is.
+    On an AWS event-stream wire, `message_type` is set, `event` is the event
+    or exception type, and `data` is the frame's JSON object.
     """
 
     event: str | None = None
+    message_type: Literal["event", "exception"] | None = None
     data: Any = Field(...)
 
 
@@ -345,6 +555,17 @@ class Fixture(_Strict):
             if self.mode != "streamed":
                 raise ValueError("a stream payload (events) must have mode 'streamed'")
             for event in self.response.events:
+                if wire.aws_event_stream:
+                    if event.message_type is None or event.event is None:
+                        raise ValueError(
+                            f"{self.wire} events name their message type and "
+                            "event or exception type"
+                        )
+                    if not isinstance(event.data, dict):
+                        raise ValueError(f"{self.wire} event data is a JSON object")
+                    continue
+                if event.message_type is not None:
+                    raise ValueError(f"{self.wire} events carry no message type")
                 if event.event is not None and not wire.sse_event_names:
                     raise ValueError(f"{self.wire} events carry no event name")
         if not set(self.modes) & set(CASE_MODES[self.case]):
@@ -359,9 +580,14 @@ class Fixture(_Strict):
         return ("streamed", "non_streamed") if self.mode == "both" else (self.mode,)
 
     def encode_events(self) -> list[bytes]:
-        """The SSE bytes of each event of a stream payload."""
+        """The bytes of each event of a stream payload: SSE or event-stream frames."""
         assert self.response.events is not None
-        return [encode_sse_event(event) for event in self.response.events]
+        encode = (
+            encode_event_stream_frame
+            if WIRES[self.wire].aws_event_stream
+            else encode_sse_event
+        )
+        return [encode(event) for event in self.response.events]
 
     def encode_body(self) -> bytes:
         """The bytes of a body or text payload."""
@@ -376,6 +602,42 @@ def encode_sse_event(event: Event) -> bytes:
     lines = [] if event.event is None else [f"event: {event.event}"]
     lines.extend(f"data: {line}" for line in data.split("\n"))
     return ("\n".join(lines) + "\n\n").encode()
+
+
+def encode_event_stream_frame(event: Event) -> bytes:
+    """One AWS event-stream message: prelude, headers, JSON payload and CRCs.
+
+    An `event` message carries `:event-type`, an `exception` message
+    `:exception-type`; both carry `:message-type` and `:content-type`.
+    """
+    assert event.message_type is not None and event.event is not None
+    type_header = ":event-type" if event.message_type == "event" else ":exception-type"
+    headers = b"".join(
+        _event_stream_header(name, value)
+        for name, value in [
+            (":message-type", event.message_type),
+            (type_header, event.event),
+            (":content-type", "application/json"),
+        ]
+    )
+    payload = json.dumps(event.data).encode()
+    total = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    prelude += struct.pack(">I", binascii.crc32(prelude))
+    message = prelude + headers + payload
+    return message + struct.pack(">I", binascii.crc32(message))
+
+
+def _event_stream_header(name: str, value: str) -> bytes:
+    """A string-valued (type 7) event-stream header."""
+    name_bytes = name.encode()
+    value_bytes = value.encode()
+    return (
+        struct.pack(">B", len(name_bytes))
+        + name_bytes
+        + struct.pack(">BH", 7, len(value_bytes))
+        + value_bytes
+    )
 
 
 class FixtureError(Exception):
