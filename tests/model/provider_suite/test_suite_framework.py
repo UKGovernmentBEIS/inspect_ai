@@ -902,6 +902,41 @@ async def test_capture_refuses_another_stop_reason(
     assert existing.read_text() == "previous capture"
 
 
+@skip_if_trio
+async def test_capture_refuses_a_stream_cut_inside_its_usage_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The text and stop reason arrived, but the SDK drops the cut usage event."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    served = load_fixture(
+        Path(__file__).parent / "fixtures/openai-chat/ok.recorded.streamed.json"
+    )
+    encode_events = Fixture.encode_events
+
+    def cut_in_usage(fixture: Fixture) -> list[bytes]:
+        chunks = encode_events(fixture)
+        usage = next(i for i, c in enumerate(chunks) if b'"prompt_tokens"' in c)
+        return [*chunks[:usage], chunks[usage][: len(chunks[usage]) // 2]]
+
+    monkeypatch.setattr(Fixture, "encode_events", cut_in_usage)
+    existing = tmp_path / "openai-chat/ok.recorded.streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+    async with Player(WIRES["openai-chat"], [Delivery(served)]) as player:
+        with pytest.raises(RuntimeError, match="reports no usage"):
+            await anyio.to_thread.run_sync(
+                lambda: capture(
+                    "openai-chat",
+                    "ok",
+                    "streamed",
+                    base_url=player.base_url + "/v1",
+                    directory=tmp_path,
+                )
+            )
+    player.check()
+    assert existing.read_text() == "previous capture"
+
+
 def test_capture_refuses_a_mode_no_scenario_runs_before_any_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -245,6 +245,8 @@ def _check_case(wire: str, case: str, fixture: Fixture) -> None:
         )
     if not WIRES[wire].text(fixture):
         raise RuntimeError(f"a {case} capture has no text; nothing was written")
+    if WIRES[wire].usage(fixture) is None:
+        raise RuntimeError(f"a {case} capture reports no usage; nothing was written")
 
 
 def capture(

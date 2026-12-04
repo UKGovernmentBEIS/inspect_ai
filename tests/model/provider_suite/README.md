@@ -90,7 +90,8 @@ date, model and SDK version. `model_length` sends a prompt of
 current fixtures used 1,100,000 for `gpt-4.1` and 1,500,000 for
 `claude-sonnet-4-6`). The script writes nothing when the response is not
 what the case asks for: a 200 with text that ends normally for `ok`, a 200
-with text cut at the token limit for `max_tokens`, the wire's
+with text cut at the token limit for `max_tokens` (each with its reported
+usage), the wire's
 prompt-too-long rejection for `model_length`. A stream is split into events
 by the wire's own SDK decoder, so a fixture holds the events the SDK read.
 The script also writes nothing for a payload that is not valid UTF-8, or an
