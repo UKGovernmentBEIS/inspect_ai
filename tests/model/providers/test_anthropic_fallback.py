@@ -152,6 +152,8 @@ def test_fallback_ignored_in_batch_mode(monkeypatch: pytest.MonkeyPatch) -> None
         "claude-opus-4-8",
         # a 4.x minor Inspect doesn't recognise is assumed to reject it too
         "claude-opus-4-9",
+        # so is a Claude 4 name whose version can't be read
+        "claude-sonnet-4.5",
         "claude-sonnet-5",
         "claude-haiku-5-5",
     ],

@@ -143,6 +143,13 @@ class ClaudeCapabilities:
     interleaved_thinking: bool = True
     """Whether a thinking request opts into the interleaved thinking beta."""
 
+    fallbacks: bool = False
+    """Whether the Claude API accepts the `fallbacks` param for the model.
+
+    Only a model that publishes `allowed_fallback_models` does. The others
+    return a 400 for it.
+    """
+
 
 # the ceiling is above these models' real output limits (4k and 8k) and is
 # reached only through the 64k floor for `xhigh`/`max` effort
@@ -171,18 +178,36 @@ _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
-_CLAUDE_5 = replace(_OPUS_4_7, thinking=AdaptiveOnly(off=None))
-_SONNET_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled")))
+# Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
+_CLAUDE_5 = replace(_OPUS_4_7, thinking=AdaptiveOnly(off=None), fallbacks=True)
+_SONNET_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled")), fallbacks=False)
 # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
 # effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
 _OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
 _SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
-_HAIKU_5_5 = _OPUS_5
+_HAIKU_5_5 = replace(_OPUS_5, fallbacks=False)
 
-UNRECOGNIZED_CLAUDE = _OPUS_4_7
-"""What the native provider assumes of a name that is no known release."""
+UNPLACED_CLAUDE_4 = _OPUS_4_7
+"""What the native provider assumes of a Claude 4 name whose version it can't read.
+
+A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
+"""
+
+UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
+    AdaptiveOnly(off=Off("disabled")),
+    max_output_tokens=128_000,
+    top_efforts=frozenset({"xhigh", "max"}),
+    fallbacks=True,
+)
+"""What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
+
+It is no release's row. The model is assumed to think adaptively, as every
+release since 4.7 does, and to accept each option such a model can be sent:
+`disabled`, the top efforts and fallbacks. A new model therefore works before
+this table lists it, and the API rejects what the model doesn't support.
+"""
 
 
 def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:

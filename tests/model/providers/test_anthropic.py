@@ -1900,6 +1900,9 @@ async def test_anthropic_prompt_caching_changing_suffix() -> None:
         ("claude-opus-4-5", "max", "high"),
         ("claude-opus-4-6", "max", "max"),
         ("claude-opus-4-7", "max", "max"),
+        # a name that is no known release is assumed to accept both
+        ("claude-saga-6", "xhigh", "xhigh"),
+        ("claude-saga-6", "max", "max"),
         # baseline values pass through on every supported model
         ("claude-opus-4-5", "low", "low"),
         ("claude-opus-4-6", "medium", "medium"),

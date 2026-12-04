@@ -233,6 +233,7 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
+    UNPLACED_CLAUDE_4,
     UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
@@ -1604,7 +1605,7 @@ class AnthropicAPI(ModelAPI):
                     "fallback_models is not supported with the Anthropic "
                     "Batches API and will be ignored.",
                 )
-            elif not self.supports_fallbacks():
+            elif not caps.fallbacks:
                 warn_once(
                     logger,
                     f"fallback_models is not supported by the model "
@@ -1631,13 +1632,14 @@ class AnthropicAPI(ModelAPI):
     def claude_capabilities(self) -> ClaudeCapabilities:
         """What the configured model supports.
 
-        A name that is no known release is assumed to behave like Opus 4.7,
-        so new models work without a package update.
+        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
+        models work without a package update. A Claude 4 name whose version
+        can't be read gets `UNPLACED_CLAUDE_4`.
         """
-        return (
-            claude_capabilities(parse_claude_model(self.model_family()))
-            or UNRECOGNIZED_CLAUDE
-        )
+        caps = claude_capabilities(parse_claude_model(self.model_family()))
+        if caps is not None:
+            return caps
+        return UNPLACED_CLAUDE_4 if self.is_claude_4() else UNRECOGNIZED_CLAUDE
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1915,23 +1917,6 @@ class AnthropicAPI(ModelAPI):
 
     def is_claude_4_8_or_later(self) -> bool:
         return self.is_claude_4_8() or self.is_claude_5() or self.is_claude_latest()
-
-    def supports_fallbacks(self) -> bool:
-        """Whether the model accepts the `fallbacks` param.
-
-        Only models that publish `allowed_fallback_models` do: Claude 5 and
-        later, except Sonnet 5 and Haiku 5.5. The others return a 400 for the
-        param (verified live on Opus 4.5, Haiku 4.5, Opus 4.6 to 4.8, Sonnet
-        4.6, Sonnet 5 and Haiku 5.5). A name that is not a Claude 3, 4 or 5
-        model (a new codename or major version) is assumed to accept it.
-        """
-        if self.is_claude_haiku_5_5_or_later():
-            return False
-        if self.is_claude_sonnet_5() and not self.is_claude_sonnet_5_5_or_later():
-            return False
-        return self.is_claude_5() or (
-            self.is_claude_latest() and not self.is_claude_4()
-        )
 
     # https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
     # Claude API and Claude Platform on AWS only; not Bedrock, Vertex, or Foundry.
@@ -5528,7 +5513,7 @@ def _warn_refusal_without_fallback(
         return
     if normalized_batch_config(config.batch):
         return
-    if not api.supports_fallbacks():
+    if not api.claude_capabilities().fallbacks:
         return
     # classifier refusal (stop_details.type == "refusal") distinguishes
     # rescuable safety-classifier declines from other content_filter stops

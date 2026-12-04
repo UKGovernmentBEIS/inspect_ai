@@ -685,7 +685,7 @@ class BedrockAPI(ModelAPI):
         """What the model supports, if it is Claude.
 
         A Claude name that is no known release is treated as budget-only here
-        (the native anthropic provider assumes Opus 4.7 behavior).
+        (the native anthropic provider assumes adaptive thinking).
         """
         if not self.is_claude():
             return None
