@@ -2374,6 +2374,7 @@ def test_anthropic_claude_5_computer_use_toolset(model_name: str) -> None:
         # Older 4.x → computer_20250124
         ("claude-sonnet-4-5", "computer_20250124"),
         ("claude-haiku-4-5", "computer_20250124"),
+        ("claude-opus-4-1", "computer_20250124"),
     ],
 )
 def test_anthropic_computer_use_tool_version(

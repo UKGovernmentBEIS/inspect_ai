@@ -1833,11 +1833,8 @@ class AnthropicAPI(ModelAPI):
     def computer_toolset_required(self) -> bool:
         """Whether the legacy computer tool is rejected for this model/platform.
 
-        Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API and Vertex
-        reject `computer_20251124`; Bedrock and Foundry keep accepting it there.
-        Fable 5.2 rejects it on every platform except Bedrock. Every other
-        model listed for the legacy tool (Fable 5/5.1 and Mythos included)
-        still accepts it.
+        A model that takes only the toolset rejects the legacy tool wherever
+        the platform offers the toolset, and keeps accepting it elsewhere.
         """
         return (
             self.claude_capabilities().computer.toolset == "only"
@@ -2479,9 +2476,6 @@ class AnthropicAPI(ModelAPI):
                         f"'{self.service_model_name()}' on this platform. Remove "
                         "computer_toolset=true to use the legacy computer tool."
                     )
-                # the toolset is documented for Opus 4.8, Sonnet 5/5.5, Opus 5/5.5,
-                # Haiku 5.5 and Fable/Mythos 5.x (so a forced opt-in on older
-                # models errors)
                 if computer.toolset is None:
                     raise PrerequisiteError(
                         f"Anthropic's computer toolset (computer_toolset_20260801) is "
@@ -2514,10 +2508,6 @@ class AnthropicAPI(ModelAPI):
             #
             # TODO: enhance this code to calculate the dimensions based on the scaled screen
             # size used by the container.
-            # computer_20251124 is supported by Claude Opus 5, Sonnet 5,
-            # Opus 4.6/4.7/4.8, Sonnet 4.6, and Opus 4.5 (and by Opus, Sonnet,
-            # and Haiku 5.5 on Bedrock and Foundry, where the toolset is not
-            # offered)
             if computer.tool == "computer_20251124":
                 return BetaToolComputerUse20251124Param(
                     type="computer_20251124",

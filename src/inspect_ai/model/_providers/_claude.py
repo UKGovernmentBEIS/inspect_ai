@@ -38,6 +38,7 @@ class ClaudeModel(NamedTuple):
 
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
 _CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+_CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
 # a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
@@ -78,22 +79,24 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     `claude-sonnet-4.5`, is not placed.
 
     Those predicates match substrings anywhere in a name. This reads one
-    token and takes the line from it: the last that names a release
-    `claude_capabilities` places, since a deployment name can hold another
-    Claude-like token (`claude-code-1/claude-opus-5`), or else the last. An
-    alias with a tier word or a second release elsewhere
-    (`opus-pool/claude-sonnet-4`, `claude-3-haiku-pool/claude-opus-5`) can
-    therefore be read differently.
+    token and takes the line from it: the last with a known line, since a
+    deployment name can hold another Claude-like token
+    (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
+    word or a second release elsewhere (`opus-pool/claude-sonnet-4`,
+    `claude-3-haiku-pool/claude-opus-5`) can therefore be read differently.
     """
     tokens = sorted(
         [*_CLAUDE_3.finditer(name), *_CLAUDE_LINE.finditer(name)],
         key=lambda token: token.start(),
     )
-    models = [_token_model(token, name) for token in tokens]
-    for model in reversed(models):
-        if claude_capabilities(model) is not None:
-            return model
-    return models[-1] if models else None
+    if not tokens:
+        return None
+    known = [
+        token
+        for token in tokens
+        if token.re is _CLAUDE_3 or token.group(1) in _CLAUDE_LINES
+    ]
+    return _token_model((known or tokens)[-1], name)
 
 
 # --- what a release supports ------------------------------------------------
