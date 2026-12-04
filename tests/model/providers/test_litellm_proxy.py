@@ -4624,6 +4624,95 @@ async def test_gemini_retries_priced_by_each_serving_model(
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize("outer", ["ordinary", "retry_chain"])
+async def test_nested_call_keeps_each_calls_serving_models(
+    model_info_stub: ModelInfoStub, monkeypatch: pytest.MonkeyPatch, outer: str
+) -> None:
+    """A call made from another call's `on_stream` callback leaves the other call's pricing alone."""
+    from inspect_ai.model._stream import (
+        StreamEvent,
+        StreamTextEvent,
+        model_stream_requested,
+        report_model_stream_delta,
+        report_model_stream_start,
+    )
+
+    _serve(
+        model_info_stub,
+        [
+            _row("gem-primary", "gemini/review-primary", **_proxy_price(10.0)),
+            _row("gem-backup", "gemini/review-backup", **_proxy_price(1.0)),
+            _row("gem-inner", "gemini/review-inner", **_proxy_price(10.0)),
+            _row("plain", "openai/review-plain", **_proxy_price(100.0)),
+        ],
+    )
+
+    def proxy_model(alias: str) -> Model:
+        return get_model(
+            f"litellm-proxy/{alias}",
+            base_url=model_info_stub.url,
+            api_key="sk-stub",
+            memoize=False,
+        )
+
+    def reply(model: str, tokens: int, text: str = "", stop: Any = "stop") -> Any:
+        output = ModelOutput.from_content(model, text, stop_reason=stop)
+        output.usage = ModelUsage(
+            input_tokens=tokens - 5, output_tokens=5, total_tokens=tokens
+        )
+        return output
+
+    tools = [ToolInfo(name="get_weather", description="Get the weather.")]
+    # the inner call is a retry chain: a malformed turn served by the called
+    # alias, then a policy error from its fallback
+    inner_model = proxy_model("gem-inner")
+    replies = {
+        "gem-inner": [
+            reply("gem-inner", 105),
+            reply("gem-backup", 13, "blocked", "content_filter"),
+        ]
+    }
+    if outer == "ordinary":
+        outer_model = proxy_model("plain")
+        outer_tools: list[ToolInfo] = []
+        replies["plain"] = [reply("plain", 1100, "Hello.")]
+        outer_cost = 1100 * 100.0
+    else:
+        # a retry chain too, which the inner call runs during
+        outer_model = proxy_model("gem-primary")
+        outer_tools = tools
+        replies["gem-primary"] = [
+            reply("gem-primary", 1000),
+            reply("gem-backup", 100, "Sunny."),
+        ]
+        outer_cost = 1000 * 10.0 + 100 * 1.0
+
+    async def generate(self: Any, *args: Any) -> ModelOutput:
+        output = replies[self.service_model_name()].pop(0)
+        report_model_stream_start()
+        if model_stream_requested():
+            await report_model_stream_delta(StreamTextEvent(text="."))
+        return output
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    inner: list[ModelOutput] = []
+
+    async def on_stream(event: StreamEvent) -> None:
+        if not inner:
+            inner.append(await inner_model.generate("Weather in Paris?", tools=tools))
+
+    output = await outer_model.generate("Hello", tools=outer_tools, on_stream=on_stream)
+
+    assert replies == {k: [] for k in replies}
+    assert inner[0].usage is not None
+    assert inner[0].usage.total_tokens == 118
+    assert inner[0].usage.total_cost == pytest.approx((105 * 10.0 + 13) / 1e6)
+    assert output.usage is not None
+    assert output.usage.total_tokens == 1100
+    assert output.usage.total_cost == pytest.approx(outer_cost / 1e6)
+
+
+@skip_if_no_openai_package
 def test_unlisted_upstream_priced_by_database_name(
     served_stub: ModelInfoStub,
 ) -> None:
