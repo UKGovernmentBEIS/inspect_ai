@@ -568,6 +568,25 @@ _ROLE_CHUNK = _groq_chunk(
 )
 
 
+async def test_groq_stream_without_delta_annotations() -> None:
+    """A stream from a Groq SDK whose ChoiceDelta has no `annotations` field."""
+    role_chunk = _groq_chunk(
+        dict(choices=[dict(index=0, delta=dict(role="assistant"), finish_reason=None)])
+    )
+    # Groq SDK 0.28.0 (the supported minimum) has no ChoiceDelta.annotations
+    delta = role_chunk.choices[0].delta
+    del delta.__dict__["annotations"]
+    with pytest.raises(AttributeError):
+        _ = delta.annotations
+
+    completion = await groq_completion_from_stream(
+        _chunk_iter([role_chunk, _PARTIAL_CHUNK, _USAGE_CHUNK])
+    )
+
+    assert completion.choices[0].message.content == "par"
+    assert completion.usage is not None and completion.usage.total_tokens == 13
+
+
 @pytest.mark.parametrize(
     ("chunks", "rejection", "total_tokens"),
     [

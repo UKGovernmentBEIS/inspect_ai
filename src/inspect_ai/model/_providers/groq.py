@@ -667,7 +667,8 @@ async def groq_completion_from_stream(
             if (
                 delta.content
                 or delta.reasoning
-                or delta.annotations
+                # Groq SDK 0.28.0 (the supported minimum) has no ChoiceDelta.annotations
+                or getattr(delta, "annotations", None)
                 or delta.tool_calls
                 or delta.executed_tools
                 or delta.function_call
