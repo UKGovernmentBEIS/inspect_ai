@@ -261,8 +261,6 @@ def _bedrock(model_name: str) -> BedrockAPI:
 @pytest.mark.parametrize(
     "name,config,native,bedrock",
     [
-        # `reasoning_effort` is not sent as a budget on Bedrock
-        ("claude-sonnet-4-5", Config(reasoning_effort="high"), Budget(16000), Unset()),
         # `none` does not turn thinking off on Bedrock
         (
             "claude-opus-4-8",
@@ -279,7 +277,12 @@ def _bedrock(model_name: str) -> BedrockAPI:
             Adaptive("max"),
         ),
         # an unplaced Claude name: adaptive on the native provider, budget-only on Bedrock
-        ("claude-opus-6", Config(reasoning_effort="high"), Adaptive("high"), Unset()),
+        (
+            "claude-opus-6",
+            Config(reasoning_effort="high"),
+            Adaptive("high"),
+            Budget(16000),
+        ),
         ("claude-opus-6", Config(reasoning_tokens=4096), None, Budget(4096)),
     ],
 )

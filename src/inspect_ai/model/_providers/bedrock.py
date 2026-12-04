@@ -697,9 +697,6 @@ class BedrockAPI(ModelAPI):
         """The native anthropic provider's thinking decision, less what this provider doesn't send."""
         thinking = resolve_thinking(caps, config)
         match thinking:
-            case Budget() if config.reasoning_tokens is None:
-                # `reasoning_effort` is not sent as a budget here
-                return Unset()
             case Budget() if isinstance(caps.thinking, AdaptiveOnly):
                 # the model rejects a budget (the native provider raises)
                 effort = accepted_effort(caps, config.effort)

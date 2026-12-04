@@ -718,13 +718,43 @@ async def test_bedrock_response_schema_honoured_with_reasoning_effort():
         )
 
 
-# --- behavior this provider keeps that the native anthropic provider doesn't --
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic.claude-3-7-sonnet-20250219-v1:0",
+        "anthropic.claude-sonnet-4-20250514-v1:0",
+        "anthropic.claude-opus-4-1-20250805-v1:0",
+        CLAUDE_45,
+    ],
+)
+def test_reasoning_effort_before_claude_46_sends_a_budget(model: str):
+    """Models that think with a budget get `reasoning_effort` as one (#5934)."""
+    api = _make_api(model)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {
+        "thinking": {"type": "enabled", "budget_tokens": 16000}
+    }
 
 
-def test_claude_45_reasoning_effort_alone_sends_no_thinking():
-    """`reasoning_effort` is not turned into a budget on Bedrock."""
+def test_reasoning_effort_budget_gets_room_in_max_tokens():
     api = _make_api(CLAUDE_45)
-    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
+    assert api.max_tokens_for_config(GenerateConfig()) == 32000
+    assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48000
+
+
+def test_reasoning_tokens_win_over_reasoning_effort_before_claude_46():
+    api = _make_api(CLAUDE_45)
+    config = GenerateConfig(reasoning_effort="high", reasoning_tokens=4096)
+    assert api.reasoning_config(config) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
+
+
+def test_reasoning_effort_none_sends_no_budget_before_claude_46():
+    api = _make_api(CLAUDE_45)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
+
+
+# --- behavior this provider keeps that the native anthropic provider doesn't --
 
 
 @pytest.mark.parametrize("model", [CLAUDE_47, "anthropic.claude-opus-5"])
@@ -735,7 +765,9 @@ def test_reasoning_effort_none_sends_no_thinking(model: str):
 
 def test_unrecognized_claude_name_is_budget_only():
     api = _make_api("anthropic.claude-opus-6")
-    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {
+        "thinking": {"type": "enabled", "budget_tokens": 16000}
+    }
     assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
         "thinking": {"type": "enabled", "budget_tokens": 4096}
     }
@@ -808,8 +840,8 @@ async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
         # earlier models reject them only while thinking
         (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), False),
         (CLAUDE_46, GenerateConfig(reasoning_effort="high"), False),
+        (CLAUDE_45, GenerateConfig(reasoning_effort="high"), False),
         (CLAUDE_45, GenerateConfig(), True),
-        (CLAUDE_45, GenerateConfig(reasoning_effort="high"), True),
         (NOVA_2_LITE, GenerateConfig(), True),
     ],
 )

@@ -451,14 +451,14 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         ),
         # the migration-guide floor for xhigh/max effort
         ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 64_000),
-        # where this provider's thinking differs from the anthropic provider's:
-        # reasoning_effort isn't sent as a budget before 4.6 ...
+        # reasoning_effort is sent as a budget before 4.6
         (
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
             GenerateConfig(reasoning_effort="high"),
-            32_000,
+            48_000,
         ),
-        # ... and reasoning_tokens becomes adaptive thinking on 4.7+
+        # where this provider's thinking differs from the anthropic provider's:
+        # reasoning_tokens becomes adaptive thinking on 4.7+
         (
             "us.anthropic.claude-opus-4-7",
             GenerateConfig(reasoning_tokens=2048),
