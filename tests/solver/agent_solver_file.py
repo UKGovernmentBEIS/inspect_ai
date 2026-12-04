@@ -2,23 +2,25 @@
 
 import shutil
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+
+from inspect_ai.agent import Agent, AgentState, agent
 
 # a function from another module, bound under a name with "agent" in it
 copy_agent = shutil.copyfile
 
 
-def flaky_agent(marker: str) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
-    """Bridged agent that fails until `marker` exists, then answers."""
+@agent
+def flaky_agent(marker: str) -> Agent:
+    """Agent that fails until `marker` exists."""
 
-    async def run(sample: dict[str, Any]) -> dict[str, Any]:
+    async def execute(state: AgentState) -> AgentState:
         path = Path(marker)
         if not path.exists():
             path.touch()
             raise ValueError("First attempt fails.")
-        return {"output": "Hello"}
+        return state
 
-    return run
+    return execute
 
 
 def touch(marker: str) -> None:
@@ -28,4 +30,9 @@ def touch(marker: str) -> None:
 
 def _private_agent(marker: str) -> None:
     """Create `marker`; private, so a log must not be able to call this."""
+    Path(marker).touch()
+
+
+def plain_agent(marker: str) -> None:
+    """Create `marker`; not decorated, so a log must not be able to call this."""
     Path(marker).touch()

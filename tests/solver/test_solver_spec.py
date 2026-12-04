@@ -82,14 +82,17 @@ def check_solver(log: EvalLog, solver_name="the_solver"):
     assert log.plan.steps[0].params["rate"] == 1.0
 
 
-BRIDGED_AGENT_FILE = os.path.relpath(
-    os.path.join(os.path.dirname(__file__), "bridged_agent_solver.py")
+AGENT_FILE = os.path.relpath(
+    os.path.join(os.path.dirname(__file__), "agent_solver_file.py")
+)
+UNDECORATED_FILE = os.path.relpath(
+    os.path.join(os.path.dirname(__file__), "undecorated_agent_solver.py")
 )
 
 
-def test_bridged_agent_retry(tmp_path: Path) -> None:
+def test_agent_file_retry(tmp_path: Path) -> None:
     marker = str(tmp_path / "marker")
-    spec = f"{BRIDGED_AGENT_FILE}@flaky_agent"
+    spec = f"{AGENT_FILE}@flaky_agent"
     log = eval(
         the_task(),
         solver=SolverSpec(spec, {"marker": marker}, {"marker": marker}),
@@ -109,14 +112,15 @@ def test_bridged_agent_retry(tmp_path: Path) -> None:
     [
         ("touch", {"marker": "{marker}"}),
         ("_private_agent", {"marker": "{marker}"}),
+        ("plain_agent", {"marker": "{marker}"}),
         ("copy_agent", {"src": __file__, "dst": "{marker}"}),
     ],
 )
-def test_retry_refuses_unregistered_function(
+def test_retry_refuses_undecorated_function(
     tmp_path: Path, function: str, args: dict[str, str]
 ) -> None:
     first_marker = str(tmp_path / "first")
-    spec = f"{BRIDGED_AGENT_FILE}@flaky_agent"
+    spec = f"{AGENT_FILE}@flaky_agent"
     log = eval(
         the_task(),
         solver=SolverSpec(spec, {"marker": first_marker}, {"marker": first_marker}),
@@ -126,10 +130,24 @@ def test_retry_refuses_unregistered_function(
 
     marker = tmp_path / "called"
     args = {k: v.format(marker=marker) for k, v in args.items()}
-    log.eval.solver = f"{BRIDGED_AGENT_FILE}@{function}"
+    log.eval.solver = f"{AGENT_FILE}@{function}"
     log.eval.solver_args = args
     log.eval.solver_args_passed = args
 
-    with pytest.raises(PrerequisiteError, match="not a @solver, @agent or bridged"):
+    with pytest.raises(PrerequisiteError, match="is not a @solver or @agent function"):
         eval_retry(log)
+    assert not marker.exists()
+
+
+def test_solver_file_without_solver_or_agent_is_refused(tmp_path: Path) -> None:
+    marker = tmp_path / "called"
+    args = {"marker": str(marker)}
+    with pytest.raises(
+        PrerequisiteError, match="does not contain any @solver or @agent"
+    ):
+        eval(
+            the_task(),
+            solver=SolverSpec(UNDECORATED_FILE, args, args),
+            model="mockllm/model",
+        )
     assert not marker.exists()

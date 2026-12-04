@@ -429,13 +429,11 @@ builds the log's model roles (see [Not this design](#not-this-design)).
 A retry imports the recorded task file and uses the model, base URL, model
 args, sandbox, approval, review, sentinel and ACP settings from the log, which
 is its purpose. From the recorded solver spec (`solver_from_spec()`) it
-creates only what an eval records: a registered `@solver` or `@agent`
-factory, by name or from the `file.py@name` file it imports, or a bridged
-agent function. A bridged agent function is a public function defined in that
-file with `agent` in its name, the same rule `--solver file.py` uses to
-discover one, so an eval refuses to record any other function and a retry
-never calls one with the log's arguments. The imported file's top-level code
-still runs. A retry's recovery passes `trust_log=True`
+creates only a registered `@solver` or `@agent` factory: by name, or, for a
+file-based spec (`file.py` or `file.py@name`), one the imported file defines.
+Eval applies the same rule, so it records no other spec, and a retry never
+calls any other function the log names with the log's arguments. The imported
+file's top-level code still runs. A retry's recovery passes `trust_log=True`
 ([above](#callers-inside-inspect)). It prints no record: the retry's new log
 stores the task file, solver, model and base URL, sandbox, sentinel and ACP
 settings it used (decision: Ransom, 2026-10-27).
@@ -471,7 +469,10 @@ retry or rescore runs from the original project directory. Resolving against
 the log's location would break every log kept in a `logs/` subdirectory, and
 requiring a user-supplied match adds a flag to every retry for no gain once
 read operations import nothing. Paths are not confined to a project root
-(decision: Ransom, 2026-10-06; see Alternatives considered).
+(decision: Ransom, 2026-10-06; see Alternatives considered). A recorded task
+or solver path can name any file on the machine, including one in an installed
+package, and importing it runs its top-level code, which is why retry and
+score trust the log.
 
 ## Registry names
 
@@ -520,8 +521,9 @@ factory does with ordinary string options.
 - 2026-10-27: the printed record is limited to `inspect score`; `eval-retry`
   prints none.
 - 2026-12-04: a retry trusts the log only for what it needs to reproduce the
-  recorded eval. A solver spec creates a registered `@solver` or `@agent`
-  factory or a bridged agent function, never another function the log names.
+  recorded eval. A file-based solver spec creates only a registered `@solver`
+  or `@agent` factory the file defines, never another function the log names;
+  undecorated agent functions are no longer bridged.
 
 ## Alternatives considered
 
@@ -603,11 +605,12 @@ see, by caller (the user docs linked in the Overview cover the fixes):
   names](#score-keys-are-registry-names)). A path-shaped name that is not
   registered under that literal name is no longer imported; it is handled as
   any unregistered name.
-- `--solver file.py@name` (and `eval(solver=SolverSpec(...))`) naming a
-  function that is not `@solver`, `@agent` or a bridged agent function (a
-  private function, one without `agent` in its name, or one imported from
-  another module): a `PrerequisiteError` at eval and at retry. Decorate the
-  function or rename it.
+- `--solver file.py` or `file.py@name` (and `eval(solver=SolverSpec(...))`)
+  whose file defines no `@solver` or `@agent`, or whose name is not one: a
+  `PrerequisiteError` at eval and at retry. An undecorated agent function
+  for the deprecated `bridge()` solver is no longer bridged; decorate it with
+  `@agent` and use `agent_bridge()`. `bridge(fn)` called from Python is
+  unchanged.
 
 A score-edit endpoint in the viewer
 ([viewer log editing](viewer_log_editing.md), Phase 3) must call
@@ -649,7 +652,7 @@ an eval set resumes from.
   `config_deserialize()` during parsing. A plugin that treats a string option
   as a path or model name is trusted installed code.
 - What remains in run operations is their purpose: the task file, the solver
-  file and the solver factory or bridged agent function it defines (retry),
+  file and the registered `@solver` or `@agent` factory it defines (retry),
   the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
   task), the model and its base URL and args, the model roles, the sandbox,
   approval and review policies, the sentinel configuration (installed monitor
