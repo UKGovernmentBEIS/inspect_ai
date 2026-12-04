@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from openai._models import construct_type
+from openai.types.chat import ChatCompletion
 from openai.types.responses import Response
 from test_helpers.utils import skip_if_no_openrouter
 
@@ -704,6 +705,58 @@ async def test_chat_completions_without_web_search(
         )
     responses_create.assert_not_called()
     chat_create.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_request_without_web_search_after_search_uses_chat_completions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later request without the web search (e.g. tool_choice="none") goes to Chat Completions."""
+    api = _api("anthropic/claude-sonnet-4.5")
+    first, _ = await _generate(
+        monkeypatch,
+        api,
+        [_web_search_info({"openrouter": {}})],
+        _response(_exa_search_output()),
+    )
+    completion = construct_type(
+        type_=ChatCompletion,
+        value={
+            "id": "gen-2",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "anthropic/claude-sonnet-4.5",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Summary."},
+                }
+            ],
+        },
+    )
+    chat_create = AsyncMock(return_value=completion)
+    monkeypatch.setattr(api.client.chat.completions, "create", chat_create)
+    responses_create = AsyncMock()
+    monkeypatch.setattr(api.client.responses, "create", responses_create)
+
+    result = await api.generate(
+        input=[
+            ChatMessageUser(content="What happened today?"),
+            first.message,
+            ChatMessageUser(content="Summarize."),
+        ],
+        tools=[],
+        tool_choice="none",
+        config=GenerateConfig(),
+    )
+    assert isinstance(result, tuple)
+    output, _ = result
+    assert isinstance(output, ModelOutput)
+    assert output.message.text == "Summary."
+    responses_create.assert_not_called()
+    messages = chat_create.call_args.kwargs["messages"]
+    assert "It was released." in json.dumps(messages)
 
 
 @pytest.mark.anyio
