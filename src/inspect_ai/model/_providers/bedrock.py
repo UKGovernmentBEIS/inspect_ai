@@ -43,7 +43,7 @@ from .._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
-from .._generate_config import GenerateConfig
+from .._generate_config import GenerateConfig, ResponseSchema
 from .._model import ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
@@ -334,6 +334,7 @@ class ConverseClientConverseRequest(BaseModel):
     inferenceConfig: ConverseInferenceConfig | None = None
     toolConfig: ConverseToolConfig | None = None
     guardrailConfig: ConverseGuardrailConfig | None = None
+    outputConfig: dict[str, Any] | None = None
     additionalModelRequestFields: (
         Union[dict[str, Any], list[Any], int, float, str, bool, None] | None
     ) = None
@@ -380,6 +381,17 @@ CACHE_UNSUPPORTED_CLAUDE = (
 )
 
 
+def _response_json_schema(response_schema: ResponseSchema) -> dict[str, Any]:
+    """Prepare a response schema for Bedrock structured output.
+
+    Bedrock requires objects to forbid additional properties and doesn't
+    accept Inspect's extended schema fields.
+    """
+    schema = response_schema.json_schema.model_copy(deep=True)
+    _lock_object_additional_properties(schema)
+    return json_schema_dump(schema, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
+
+
 def bedrock_error_code(ex: "ClientError") -> str:
     """The AWS error code of a `ClientError`, in shape-name (PascalCase) form.
 
@@ -423,8 +435,13 @@ class BedrockAPI(ModelAPI):
         # overrides — see resolve_streaming)
         self.streaming: bool | None = normalize_stream_arg(streaming, "streaming")
 
-        # extract timeout settings from model_args (coerce CLI strings to int)
-        self.read_timeout: int = int(str(model_args.pop("read_timeout", 60)))
+        # extract timeout settings from model_args (coerce CLI strings to int);
+        # an unset read_timeout is resolved per request (see resolved_read_timeout)
+        self.read_timeout: int | None = (
+            int(str(model_args.pop("read_timeout")))
+            if "read_timeout" in model_args
+            else None
+        )
         self.connect_timeout: int = int(str(model_args.pop("connect_timeout", 60)))
 
         # save model_args (filter out inference params that shouldn't go to session.create_client)
@@ -460,9 +477,28 @@ class BedrockAPI(ModelAPI):
     def connection_key(self) -> str:
         return self.model_name
 
+    def resolved_read_timeout(self) -> int:
+        """Read timeout for the Bedrock client.
+
+        Converse sends nothing until generation finishes, and a full
+        131,072-token Ergo response (see `max_tokens`) took about 300s in
+        testing, well past botocore's 60s default. Resolved per request, like
+        `max_tokens`, so a family registered after construction gets both
+        defaults.
+        """
+        if self.read_timeout is not None:
+            return self.read_timeout
+        return 900 if self.is_ergo() else 60
+
     @override
     def max_tokens(self) -> int | None:
         family = self.model_family().lower()
+        # Ergo always reasons, so the 2048 default stops it before it answers.
+        # Send no limit, as for OpenAI and Google models; Bedrock then applies
+        # the model's 131,072-token maximum.
+        if self.is_ergo():
+            return None
+
         if any(
             name in family
             for name in ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
@@ -569,6 +605,10 @@ class BedrockAPI(ModelAPI):
 
     def is_nova(self) -> bool:
         return "nova" in self.model_family().lower()
+
+    def is_ergo(self) -> bool:
+        family = self.model_family().lower()
+        return "amazon.ergo" in family or "amazon/ergo" in family
 
     def supports_nova_reasoning(self) -> bool:
         """Preserve reasoning unless the Nova model is known not to support it."""
@@ -754,7 +794,7 @@ class BedrockAPI(ModelAPI):
                 service_name="bedrock-runtime",
                 endpoint_url=self.base_url,
                 config=header_recording_config(
-                    read_timeout=self.read_timeout,
+                    read_timeout=self.resolved_read_timeout(),
                     connect_timeout=self.connect_timeout,
                     retries=dict(mode="adaptive"),
                     user_agent_extra=self._http_hooks.user_agent_extra(request_id),
@@ -841,6 +881,7 @@ class BedrockAPI(ModelAPI):
                     ),
                     additionalModelRequestFields=additionalModelRequestFields,
                     toolConfig=tool_config,
+                    outputConfig=self._converse_output_config(config),
                 )
 
                 streaming = self.resolve_streaming(config)
@@ -973,7 +1014,9 @@ class BedrockAPI(ModelAPI):
             schema_format = self._output_config_format(config)
             if schema_format is not None:
                 fields.setdefault("output_config", {})["format"] = schema_format
-            else:
+            elif not self.is_ergo():
+                # Ergo's schema goes in the top-level `outputConfig` instead
+                # (see _converse_output_config)
                 warn_once(
                     logger,
                     f"bedrock model '{self.model_name}' does not support "
@@ -999,11 +1042,37 @@ class BedrockAPI(ModelAPI):
         if config.response_schema is None or not self.is_claude():
             return None
 
-        schema = config.response_schema.json_schema.model_copy(deep=True)
-        _lock_object_additional_properties(schema)
         return {
             "type": "json_schema",
-            "schema": json_schema_dump(schema, exclude=JSON_SCHEMA_EXTENDED_FIELDS),
+            "schema": _response_json_schema(config.response_schema),
+        }
+
+    def _converse_output_config(self, config: GenerateConfig) -> dict[str, Any] | None:
+        """Build the Converse API's top-level `outputConfig` for Ergo.
+
+        Ergo accepts Claude's `output_config.format` but ignores it and
+        returns free text; it honours Converse's own `outputConfig.textFormat`,
+        which carries the schema as a JSON string. Returns None for other
+        models and for a config carrying no schema. Raises PrerequisiteError if
+        the installed botocore predates `outputConfig`.
+        """
+        response_schema = config.response_schema
+        if response_schema is None or not self.is_ergo():
+            return None
+        # older botocore rejects outputConfig as an unknown parameter
+        verify_required_version("Structured output for Ergo", "botocore", "1.42.42")
+
+        json_schema: dict[str, Any] = {
+            "name": response_schema.name,
+            "schema": json.dumps(_response_json_schema(response_schema)),
+        }
+        if response_schema.description is not None:
+            json_schema["description"] = response_schema.description
+        return {
+            "textFormat": {
+                "type": "json_schema",
+                "structure": {"jsonSchema": json_schema},
+            }
         }
 
     def reasoning_config(self, config: GenerateConfig) -> dict[str, Any]:
@@ -1030,6 +1099,12 @@ class BedrockAPI(ModelAPI):
                     f"bedrock model '{self.model_name}' does not support "
                     "'reasoning_effort'; ignoring it.",
                 )
+        elif self.is_ergo() and config.reasoning_effort is not None:
+            warn_once(
+                logger,
+                f"bedrock model '{self.model_name}' does not support "
+                "'reasoning_effort' over the Converse API; ignoring it.",
+            )
 
         return {}
 

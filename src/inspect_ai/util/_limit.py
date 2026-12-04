@@ -35,6 +35,7 @@ from inspect_ai._util.working import SampleTiming, sample_timing, sample_wait
 
 if TYPE_CHECKING:
     # These imports are used as type hints only - prevent circular imports.
+    from inspect_ai.model._model import Model
     from inspect_ai.model._model_output import ModelUsage
     from inspect_ai.solver._task_state import TaskState
 
@@ -914,9 +915,11 @@ class UnmeteredCallError(PrerequisiteError):
     """A model call under a cost limit that the limit cannot meter.
 
     Raised before dispatch for a call to a model with no cost data of its
-    own, so nothing is spent. It is not a `LimitExceededError`: no limit
-    owner catches it, nothing is marked, and it is never retried as a model
-    attempt. When it reaches the sample runner the sample fails with it.
+    own, so nothing is spent, and for a provider reply without reported
+    usage (see `check_usage_reported()`). It is not a `LimitExceededError`:
+    no limit owner catches it, nothing is marked, and it is never retried as
+    a model attempt. When it reaches the sample runner the sample fails with
+    it.
     """
 
 
@@ -934,6 +937,56 @@ def under_cost_limit() -> bool:
             return True
         node = node.parent
     return False
+
+
+def usage_reported(usage: ModelUsage | None) -> bool:
+    """Whether `usage` is reported, so that a cost limit can meter it.
+
+    Usage is reported when it is present and at least one of its input,
+    output, total, cache-read or cache-write counts is above zero.
+    `reasoning_tokens` is part of output and `total_cost` is computed by
+    Inspect, so neither is read.
+    """
+    if usage is None:
+        return False
+    counts = (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+        usage.input_tokens_cache_read,
+        usage.input_tokens_cache_write,
+    )
+    return any(count is not None and count > 0 for count in counts)
+
+
+def check_usage_reported(
+    model: Model, usage: ModelUsage | None, rejection: bool = False
+) -> None:
+    """Refuse a provider reply without reported usage under a cost limit.
+
+    Args:
+        model: The model that was called.
+        usage: The usage the provider returned for the whole call.
+        rejection: Whether the reply is a rejection: an output the provider
+            converted from an error it received before any output or usage.
+            A rejection is exempt.
+
+    Raises:
+        UnmeteredCallError: If the call is under a cost limit (see
+            `under_cost_limit()`), is not a rejection, and `usage` is not
+            reported (see `usage_reported()`).
+    """
+    if rejection or usage_reported(usage) or not under_cost_limit():
+        return
+    raise UnmeteredCallError(
+        "cost_limit requires usage for every model call made under it. "
+        f"The provider returned a response from '{model}' without usage, so "
+        "its cost is unknown. If the model streams its responses, its provider "
+        "may not report usage for streams; turn streaming off with "
+        "-M streaming=false (-M stream=false for OpenAI-compatible providers "
+        "and SageMaker) where the provider accepts it, or see the cost limit "
+        "documentation for providers that do not."
+    )
 
 
 def message_limit(limit: int | None) -> _MessageLimit:

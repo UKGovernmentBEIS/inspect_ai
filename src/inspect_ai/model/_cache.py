@@ -484,8 +484,9 @@ def _entry_bytes(key: str, expiry: datetime | None, output: ModelOutput) -> byte
     The body is written with non-finite floats as `NaN`/`Infinity` constants
     (as eval logs write them) and strings as UTF-8. It is then read back with
     the lookup's reader and compared with `output`, leaving out `metadata`
-    values (which may come back in their JSON form) and treating an empty
-    `completion` as the first choice's text (as validation fills it in).
+    values (which may come back in their JSON form) and the rejection label
+    (which is not serialized), and treating an empty `completion` as the
+    first choice's text (as validation fills it in).
 
     Raises:
        _OutputNotCacheable: If the output does not serialize or does not
@@ -506,8 +507,8 @@ def _entry_bytes(key: str, expiry: datetime | None, output: ModelOutput) -> byte
 
 
 def _comparable(output: ModelOutput) -> ModelOutput:
-    """`output` without `metadata` and with `completion` filled as validation fills it."""
-    return output.model_copy(
+    """`output` without `metadata` or its in-memory rejection label, and with `completion` filled as validation fills it."""
+    comparable = output.model_copy(
         update={
             "completion": output.completion
             or (output.choices[0].message.text if output.choices else ""),
@@ -525,6 +526,8 @@ def _comparable(output: ModelOutput) -> ModelOutput:
             ],
         }
     )
+    comparable._rejection = False
+    return comparable
 
 
 def _entry_name_key(name: str) -> str | None:
