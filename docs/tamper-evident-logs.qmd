@@ -290,6 +290,7 @@ A rescore writes its records with the eval's secret (the nonce), which only the 
 2.  On that host, put the nonce in the `INSPECT_TAMPER_EVIDENT_NONCE` environment variable, and pass the store location to `inspect score` (or to `score()`). The eval hosts' credentials are enough to add the records. For example:
 
     ``` bash
+    export INSPECT_TAMPER_EVIDENT_NONCE=<nonce from step 1>
     inspect score logs/2026-11-22T10-00-00_ctf_abc.eval --scorer match \
       --action append --tamper-evident-store s3://my-tamper-evident-store/team-a
     ```
@@ -297,6 +298,7 @@ A rescore writes its records with the eval's secret (the nonce), which only the 
     Or from Python:
 
     ``` python
+    os.environ["INSPECT_TAMPER_EVIDENT_NONCE"] = "<nonce from step 1>"
     score(log, match(), action="append",
           tamper_evident_store="s3://my-tamper-evident-store/team-a")
     ```
@@ -329,8 +331,8 @@ If the command cannot read or parse a record, or cannot rebuild a sample's event
 
 The command prints one of three results on its last lines:
 
--   **No evidence of tampering.** The command found no finding, and every sample closed. It exits with 0.
--   **No evidence of tampering, but N samples inconclusive.** The command found no finding, but N samples stopped before completion, or are listed as `not_logged`. It exits with 0.
+-   **No evidence of tampering.** The command found no finding, and no sample in the store stopped before completion. It exits with 0. A sample attempt that stopped before its first write is not in the store, so the checker cannot see it.
+-   **No evidence of tampering, but N samples inconclusive.** The command found no finding, but N samples in the store stopped before completion, or are listed as `not_logged`. A sample stays inconclusive unless a later retry of its eval closed it. The command lists each one on an `inconclusive` line. It exits with 0.
 -   **Evidence of tampering detected.** The command found at least one finding. It exits with 1.
 
 Here is the output for a clean run with three samples:
@@ -348,6 +350,7 @@ Here the eval host was killed while sample `s1` ran. The store has no closing re
 ``` default
 stopped K3KZYhJTCTCvtzBWCGJa8t: No closing record: cut short, or its host stopped writing.
 stopped K3KZYhJTCTCvtzBWCGJa8t/s1.1/1: No closing record: cut short, or its host stopped writing.
+inconclusive K3KZYhJTCTCvtzBWCGJa8t/s1.1: Stopped before completion, or not in the .eval file of a stopped eval.
 1 eval(s), 2 sample(s) compared, 0 finding(s).
 No evidence of tampering, but 1 sample inconclusive.
 Checked against the tamper-evident store: each sample's events, and which samples the .eval files have.
@@ -355,7 +358,7 @@ Not checked: everything else, including .json logs, the eval header (status, sta
 No evidence of tampering does not show that the run was honest.
 ```
 
-Lines that start with `stopped`, `not_logged`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For a rescored log, the checker lists each rescore with the time that S3 received its start record (for a record uploaded in parts, the time that its upload started) and its action, followed by the original results of the eval:
+Lines that start with `stopped`, `not_logged`, `inconclusive`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For a rescored log, the checker lists each rescore with the time that S3 received its start record (for a record uploaded in parts, the time that its upload started) and its action, followed by the original results of the eval:
 
 ``` default
 rescored X8V4zZ... by LumFze... at 2026-11-25T15:41:22+00:00 (append)
@@ -367,7 +370,7 @@ See the [Output Reference](#output-reference) below for what each line means.
 
 ### Findings
 
-When the command finds evidence of tampering, it prints one line for each finding, consisting of the kind of finding, the eval id or record key, and a message. For an `event_mismatch`, a diff of the first event that differs follows, from the version in the store (`---`) to the version in the `.eval` file (`+++`). For example, here the model's answer was changed in the `.eval` file:
+When the command finds evidence of tampering, it prints one line for each finding, consisting of the kind of finding, the eval id or record key, and a message. When an `event_mismatch` names an event that differs, a diff of that event follows, from the version in the store (`---`) to the version in the `.eval` file (`+++`). The diff shows at most 40 lines. An `event_mismatch` for events added or removed at the end of the sample has no diff. The store side of the diff can show content that was later redacted from the log. For example, here the model's answer was changed in the `.eval` file:
 
 ``` default
 event_mismatch hbK7GvQg8JMCtbnVnGeqEQ/s0.1/1: Event 5 (model oCJH33Vjxz85G2qrgWV6ou) differs in ['output'].
@@ -408,6 +411,7 @@ The following lines are listed in the output but are not findings, and do not ch
 |------------------------|------------------------------------|------------------------------------|
 | `stopped` | The store has no closing record for this eval, sample attempt or rescore (`rescores/<eval-id>/<rescore-id>`). A cancel, an error in another sample, a crash, a retry, or the attempt's own failed write to the store (the eval's error names it) cuts a run short. A compromised host can also stop writing. The checker still checks each record that the eval or attempt wrote. It does not compare a stopped attempt's events with the `.eval` file. A sample with a stopped attempt and no closed attempt in its eval counts as inconclusive. | Make sure that you know why the run stopped. If you do not, treat what the eval or attempt did as not checked. |
 | `not_logged` | The sample attempt wrote its closing record, but the sample is not in the `.eval` file. Shown only for an eval with no closing record whose `.eval` file has the status `started`. The sample counts as inconclusive. | If the eval host crashed or was killed, this is expected: Inspect writes samples to the `.eval` file in groups. Otherwise, someone may have deleted the sample from the file. |
+| `inconclusive` | A sample in the store that stopped before completion (it has a `stopped` attempt and no closed attempt in its eval), or a `not_logged` sample. A sample that a later retry of the eval closed is not listed. | Make sure that you know why the run stopped. If you do not, treat the sample as not checked. |
 | `prior_without_file` | No `.eval` file has this eval id, and a later eval names this eval as its prior eval. `eval_set()` deletes such files after a retry (`retry_cleanup`). | Make sure that you ran the later eval as a retry of this eval. Eval-host keys can forge the later eval, so a deleted `.eval` file can also show this way. |
 | `rescored` | The store has a rescore of this eval, with the time that S3 received its start record (or started its upload, for a record uploaded in parts) and its action (`append` or `overwrite`). | Make sure that you know who ran each rescore. Anyone with the eval's nonce and add rights to the store can write one. |
 | `original_results` | The results in the eval's closing record, before any rescore. | Compare them with the rescored results. |
@@ -428,7 +432,7 @@ The following lines are findings. Each finding makes the command exit with 1:
 | `missing_eval_file` | The store has an eval with an eval closing record or a closed sample attempt, but no `.eval` file in the log directory has its eval id. | Make sure that the log directory and the store prefix match. An eval run with `log_format="json"` causes this, because the checker reads only `.eval` files. So does a shard merge with `delete_shards` (`inspect log merge-shards --delete-shards`), for each deleted shard. Otherwise, someone deleted or moved the `.eval` file (the viewer's delete included). |
 | `unstored_sample` | A sample in the `.eval` file has no attempt with a closing record in the store, for this eval or for the earlier evals that a retry reused samples from, or the eval closing record does not list it as in the `.eval` file. Also a sample member of the `.eval` file under a name that the eval never writes (it writes `samples/<id>_epoch_<epoch>.json`); a full read of the log returns that member, and it is not compared. Also a sample member whose own id or epoch differs from the sample it is stored as (compared as JSON, so `1` and `"1"` differ). | A failed write to the store during a sample causes this in an honest run. The sample then has an error in the `.eval` file. So does a retry that copies a sample into its `.eval` file, fails to write the sample's summary, and still finishes, a recovered log of a crashed eval, for the samples that were running when the eval crashed, and `inspect log convert-chunked`, for each chunk member (with `missing_sample`). Otherwise, someone added the sample. |
 | `missing_sample` | A sample with a closing record in the store, or a sample that the eval closing record lists, is not in the `.eval` file. | `inspect log convert-chunked` causes this for each sample (with `unstored_sample` for each chunk member). Otherwise, someone deleted the sample. |
-| `event_mismatch` | A sample's events differ from the events rebuilt from the store (after the rescores that the sample names, if any: the message says `after rescores`). The message names the first event that differs, and a diff of that event follows it. | `inspect score` without the store location (even when the scores stay the same), `inspect log exclude`, `inspect log zero` and `edit_score()` (which add a score edit event), and a warning logged from a worker thread during the sample, cause this in an honest run. So does a run with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`) that moves events out of memory, when tool call arguments are nested about 235 to 245 levels deep: the events rebuilt from the store replace the most deeply nested content of the model event's `call` with `<max nesting depth exceeded>`, and the `.eval` file keeps it. So does a failed write to the store while a retry runs a sample again that the earlier eval completed with an error (the message says `reused from`): check the eval's errors for a failed write before treating it as a change. Otherwise, someone changed the events. |
+| `event_mismatch` | A sample's events differ from the events rebuilt from the store (after the rescores that the sample names, if any: the message says `after rescores`). The message names the first event that differs, and a diff of that event follows it. When the only difference is events added or removed at the end, the message gives the two event counts and has no diff. | `inspect score` without the store location (even when the scores stay the same), `inspect log exclude`, `inspect log zero` and `edit_score()` (which add a score edit event), and a warning logged from a worker thread during the sample, cause this in an honest run. So does a run with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`) that moves events out of memory, when tool call arguments are nested about 235 to 245 levels deep: the events rebuilt from the store replace the most deeply nested content of the model event's `call` with `<max nesting depth exceeded>`, and the `.eval` file keeps it. So does a failed write to the store while a retry runs a sample again that the earlier eval completed with an error (the message says `reused from`): check the eval's errors for a failed write before treating it as a change. Otherwise, someone changed the events. |
 | `missing_rescore` | A sample names a rescore that is not in the store, that has no record of the sample, or that rescores another eval (one that the sample's copy did not come through). The sample is not compared. | Treat the sample as changed. |
 | `rescore_mismatch` | The samples of a `.eval` file name different latest rescores of the eval. A rescore rescores every sample. | Someone replaced a sample with a copy from before or after a rescore. |
 
