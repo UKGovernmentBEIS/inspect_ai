@@ -1519,14 +1519,11 @@ async def test_litellm_proxy_thinking_block_before_stream_error_is_not_rejection
     assert output._rejection is False
 
 
-@skip_if_no_openai_package
-async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Usage carried to a converted stream error is priced at the cache-write TTL it reports, as a completed stream's is."""
+def _one_hour_cache_write_chunk() -> Any:
+    """A usage chunk reporting 2,000 cache-write tokens written with a 1-hour TTL."""
     from openai.types.chat import ChatCompletionChunk
 
-    usage_chunk = ChatCompletionChunk.model_validate(
+    return ChatCompletionChunk.model_validate(
         {
             "id": "c1",
             "object": "chat.completion.chunk",
@@ -1548,7 +1545,10 @@ async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
             },
         }
     )
-    error = APIError(
+
+
+def _content_policy_stream_error() -> APIError:
+    return APIError(
         message="blocked",
         request=httpx2.Request("POST", "http://localhost:4000/v1"),
         body=dict(
@@ -1558,26 +1558,38 @@ async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
         ),
     )
 
-    class _Stream:
-        def __init__(self, chunks: list[Any], error: Exception | None) -> None:
-            self._chunks = chunks
-            self._error = error
 
-        async def __aenter__(self) -> "_Stream":
-            return self
+class _ChunkStream:
+    """A stream of chunks that raises `error` (if any) after them."""
 
-        async def __aexit__(self, *exc: object) -> None:
-            return None
+    def __init__(self, chunks: list[Any], error: Exception | None) -> None:
+        self._chunks = chunks
+        self._error = error
 
-        def __aiter__(self) -> Any:
-            async def gen() -> Any:
-                for chunk in self._chunks:
-                    yield chunk
-                if self._error is not None:
-                    raise self._error
+    async def __aenter__(self) -> "_ChunkStream":
+        return self
 
-            return gen()
+    async def __aexit__(self, *exc: object) -> None:
+        return None
 
+    def __aiter__(self) -> Any:
+        async def gen() -> Any:
+            for chunk in self._chunks:
+                yield chunk
+            if self._error is not None:
+                raise self._error
+
+        return gen()
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage carried to a converted stream error is priced at the cache-write TTL it reports, as a completed stream's is."""
+    usage_chunk = _one_hour_cache_write_chunk()
+    error = _content_policy_stream_error()
+    _Stream = _ChunkStream
     content = _chunk({"role": "assistant", "content": "par"})
     streams = [
         _Stream([content, _chunk({}, finish_reason="stop"), usage_chunk], None),
@@ -1585,7 +1597,7 @@ async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
     ]
     api = _alias_provider("claude-metis")
 
-    async def create(**kwargs: Any) -> _Stream:
+    async def create(**kwargs: Any) -> _ChunkStream:
         assert kwargs.get("stream") is True
         return streams.pop(0)
 
@@ -1606,6 +1618,63 @@ async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
         billed.append((ttl, compute_model_cost(cost, output.usage, ttl)))
     assert billed[0][0] == "1h"
     assert billed[1] == billed[0]
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_recovered_cache_write_ttl_survives_nested_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A LiteLLM call made from `on_stream` leaves the cache-write TTL of the stream it interrupted."""
+    from inspect_ai.model._stream import (
+        ModelStreamObserver,
+        StreamEvent,
+        model_stream_observer,
+    )
+
+    outer = _alias_provider("claude-metis")
+    nested = _alias_provider("claude-sonnet-4-5")
+    content = _chunk({"role": "assistant", "content": "par"})
+    outer_stream = _ChunkStream(
+        [_one_hour_cache_write_chunk(), content], _content_policy_stream_error()
+    )
+    # the nested call writes no cache, so it records no TTL
+    nested_stream = _ChunkStream([content, _chunk({}, finish_reason="stop")], None)
+
+    async def outer_create(**kwargs: Any) -> _ChunkStream:
+        return outer_stream
+
+    async def nested_create(**kwargs: Any) -> _ChunkStream:
+        return nested_stream
+
+    monkeypatch.setattr(outer.client.chat.completions, "create", outer_create)
+    monkeypatch.setattr(nested.client.chat.completions, "create", nested_create)
+    nested_outputs: list[Any] = []
+    nested_started = False
+
+    async def on_stream(event: StreamEvent) -> None:
+        # once: the nested call's own stream reports to this callback too
+        nonlocal nested_started
+        if not nested_started:
+            nested_started = True
+            nested_outputs.append(
+                await nested.generate(
+                    [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+                )
+            )
+
+    with model_stream_observer(ModelStreamObserver("outer", on_stream)):
+        result = await outer.generate(
+            [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+        )
+
+    assert len(nested_outputs) == 1
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output.usage is not None
+    assert output.usage.input_tokens_cache_write == 2000
+    assert outer.cache_write_ttl() == "1h"
 
 
 # Upstream model resolution -----------------------------------------------------
@@ -4621,6 +4690,73 @@ async def test_gemini_retries_priced_by_each_serving_model(
     assert model_usage_cost(model, output.usage, output) == pytest.approx(
         (105 * 10.0 + 13 * 1.0) / 1_000_000
     )
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("metered", ["first", "last"])
+async def test_gemini_retries_with_one_metered_request(
+    model_info_stub: ModelInfoStub, monkeypatch: pytest.MonkeyPatch, metered: str
+) -> None:
+    """The one metered request of a retry chain is priced at its serving model, and its record goes with the output's usage."""
+    import gc
+
+    from inspect_ai.model._model import model_usage_cost
+    from inspect_ai.model._providers.litellm_proxy import _served_attempts
+
+    _serve(
+        model_info_stub,
+        [
+            _row("gem-primary", "gemini/review-primary", **_proxy_price(10.0)),
+            _row("gem-backup", "gemini/review-backup", **_proxy_price(1.0)),
+        ],
+    )
+    model = get_model(
+        "litellm-proxy/gem-primary",
+        base_url=model_info_stub.url,
+        api_key="sk-stub",
+        memoize=False,
+    )
+    api = _proxy_api(model)
+    # a malformed turn served by the called alias, then an answer from its
+    # fallback; only one of them reports usage
+    replies = [
+        ModelOutput.from_content("gem-primary", "", stop_reason="stop"),
+        ModelOutput.from_content("gem-backup", "Sunny.", stop_reason="stop"),
+    ]
+    metered_reply = replies[0 if metered == "first" else 1]
+    metered_reply.usage = ModelUsage(
+        input_tokens=100, output_tokens=5, total_tokens=105
+    )
+    rate = 10.0 if metered == "first" else 1.0
+
+    async def generate(self: Any, *args: Any) -> ModelOutput:
+        return replies.pop(0)
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    output = await api.generate(
+        [ChatMessageUser(content="Weather in Paris?")],
+        [ToolInfo(name="get_weather", description="Get the weather.")],
+        "auto",
+        GenerateConfig(),
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.model == "gem-backup"
+    assert output.usage is not None
+    assert output.usage.total_tokens == 105
+    assert model_usage_cost(model, output.usage, output) == pytest.approx(
+        105 * rate / 1e6
+    )
+
+    # the record lasts while a copy of the output holds the usage
+    key = id(output.usage)
+    assert key in _served_attempts
+    copy = output.model_copy()
+    del output, metered_reply
+    gc.collect()
+    assert key in _served_attempts
+    del copy
+    gc.collect()
+    assert key not in _served_attempts
 
 
 @skip_if_no_openai_package

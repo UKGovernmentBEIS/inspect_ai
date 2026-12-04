@@ -413,19 +413,24 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     def _record_served_attempts(
         self,
         attempts: list[tuple[list[ServedModelUsage] | None, ModelUsage]],
-        usage: ModelUsage,
+        output: ModelOutput,
     ) -> None:
-        """Record each retried request's usage by serving model, when any was served by another model.
+        """Record each retried request's usage by serving model, unless the call's output prices it so.
 
-        The call's output carries the sum of its requests' usage (`usage`)
-        and names the last request's serving model, which would price
-        earlier requests at its rates.
+        The call's output carries the sum of the requests' usage and names
+        the last request's serving model, which would price earlier requests
+        at its rates. The parts hold copies of the requests' usage, since
+        the sum can be one of them and the entry must not keep it alive.
         """
-        if all(served is None for served, _ in attempts):
+        usage = output.usage
+        if usage is None or (
+            all(served is None for served, _ in attempts)
+            and self.served_model_usage(output) is None
+        ):
             return
         key = id(usage)
         _served_attempts[key] = [
-            part
+            part._replace(usage=part.usage.model_copy())
             for served, attempt_usage in attempts
             for part in served
             or [ServedModelUsage(self._model_info_key(), attempt_usage)]
@@ -916,12 +921,17 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
         `on_response()` records it from a completed response; this also covers
         usage carried to an error converted after the usage chunk, so that it
-        is priced at the same rate.
+        is priced at the same rate. The TTL is set again whenever the consumer
+        asks for the next chunk, since a LiteLLM call made from an `on_stream`
+        callback while it handled this chunk sets its own.
         """
+        ttl = _cache_write_ttl.get()
         async for chunk in stream:
             if chunk.usage is not None:
                 self._record_cache_write_ttl(chunk.usage.model_dump())
+                ttl = _cache_write_ttl.get()
             yield chunk
+            _cache_write_ttl.set(ttl)
 
     @override
     async def generate(
@@ -1070,8 +1080,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                         # whatever its last attempt was
                         if discarded_output:
                             output._rejection = False
-                        if output.usage is not None:
-                            self._record_served_attempts(attempts_served, output.usage)
+                        self._record_served_attempts(attempts_served, output)
                         result = (output, call) if call is not None else output
                 if self._vendor == "meta" and isinstance(output, ModelOutput):
                     _flag_refusal_stop(output)
