@@ -184,22 +184,28 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
                 if self._resume_checkpoint.origin == "source"
                 else None
             )
-            transcript()._event(
-                InfoEvent(
-                    source="checkpoint",
-                    data={
-                        "event": "resume",
-                        "attempt": self._resume_checkpoint.attempt,
-                        "report": restored.model_dump(mode="json")
-                        if restored
-                        else None,
-                        "origin": self._resume_checkpoint.origin,
-                        "source": source.model_dump(mode="json") if source else None,
-                    },
+            try:
+                transcript()._event(
+                    InfoEvent(
+                        source="checkpoint",
+                        data={
+                            "event": "resume",
+                            "attempt": self._resume_checkpoint.attempt,
+                            "report": restored.model_dump(mode="json")
+                            if restored
+                            else None,
+                            "origin": self._resume_checkpoint.origin,
+                            "source": source.model_dump(mode="json")
+                            if source
+                            else None,
+                        },
+                    )
                 )
-            )
-        if spent is not None:
-            raise spent
+            finally:
+                # the limit error wins even if the write failed; only a
+                # resume checks limits, so `spent` is never left unraised
+                if spent is not None:
+                    raise spent
         self._cached = _EnteredCheckpointer(
             config=self._config,
             hydration=result,
