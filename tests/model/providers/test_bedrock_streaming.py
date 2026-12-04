@@ -15,7 +15,13 @@ from typing import Any, Iterable, Iterator
 import pytest
 from test_helpers.utils import skip_if_no_bedrock, skip_if_trio
 
-from inspect_ai.model import ChatMessageUser, ModelOutput, RetryDecision, get_model
+from inspect_ai.model import (
+    ChatMessageUser,
+    ModelOutput,
+    ModelUsage,
+    RetryDecision,
+    get_model,
+)
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._providers.bedrock import (
     BedrockAPI,
@@ -515,3 +521,200 @@ async def test_bedrock_stream_access_denied_fallback_restarts_request() -> None:
     assert isinstance(output, ModelOutput)
     assert output.completion == "hi"
     assert calls == [f"restart:{request_ids[0]}", "converse"]
+
+
+def _event_frame(event_type: str, payload: dict[str, Any]) -> bytes:
+    return _event_stream_frame(
+        {
+            ":message-type": "event",
+            ":event-type": event_type,
+            ":content-type": "application/json",
+        },
+        payload,
+    )
+
+
+_TEXT_DELTA = _event_frame(
+    "contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "par"}}
+)
+_TOOL_START = _event_frame(
+    "contentBlockStart",
+    {
+        "contentBlockIndex": 0,
+        "start": {"toolUse": {"toolUseId": "call_1", "name": "bash"}},
+    },
+)
+_REASONING_DELTA = _event_frame(
+    "contentBlockDelta",
+    {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}},
+)
+_TOOL_INPUT_DELTA = _event_frame(
+    "contentBlockDelta",
+    {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}},
+)
+_MESSAGE_STOP = _event_frame("messageStop", {"stopReason": "end_turn"})
+_METADATA = _event_frame(
+    "metadata",
+    {
+        "usage": {
+            "inputTokens": 10,
+            "outputTokens": 3,
+            "totalTokens": 19,
+            "cacheReadInputTokens": 4,
+            "cacheWriteInputTokens": 2,
+        },
+        "metrics": {"latencyMs": 1},
+    },
+)
+_ZERO_METADATA = _event_frame(
+    "metadata", {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}}
+)
+_TOO_LONG = _exception_frame("validationException", "Input is too long")
+
+_USAGE = ModelUsage(
+    input_tokens=10,
+    output_tokens=3,
+    total_tokens=19,
+    input_tokens_cache_read=4,
+    input_tokens_cache_write=2,
+)
+_ZERO_USAGE = ModelUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+
+
+class _ConverseClient:
+    """A bedrock-runtime client whose calls are given by the test."""
+
+    def __init__(
+        self, stream_frames: list[bytes] | None = None, error: Exception | None = None
+    ) -> None:
+        self._stream_frames = stream_frames
+        self._error = error
+
+    async def __aenter__(self) -> "_ConverseClient":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def converse_stream(self, **kwargs: Any) -> Any:
+        assert self._stream_frames is not None
+        return {"stream": _sdk_stream(self._stream_frames)}
+
+    async def converse(self, **kwargs: Any) -> Any:
+        assert self._error is not None
+        raise self._error
+
+
+async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutput:
+    from unittest.mock import patch
+
+    api = BedrockAPI(
+        model_name="anthropic.claude-sonnet-4-6-20260101-v1:0", base_url=None
+    )
+    with (
+        patch.object(api.session, "create_client", return_value=client),
+        patch.object(api, "resolve_streaming", return_value=streaming),
+    ):
+        result = await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+    assert isinstance(result, tuple)
+    output, _ = result
+    assert isinstance(output, ModelOutput)
+    return output
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    ("frames", "rejection", "usage"),
+    [
+        # the error comes first: a rejection
+        ([_TOO_LONG], True, None),
+        # messageStart announces the message, which is not output
+        ([_MESSAGE_START, _TOO_LONG], True, None),
+        # control events alone are not output
+        ([_MESSAGE_START, _MESSAGE_STOP, _TOO_LONG], True, None),
+        # usage of zero is not reported usage
+        ([_MESSAGE_START, _ZERO_METADATA, _TOO_LONG], True, _ZERO_USAGE),
+        # output without usage came first
+        ([_MESSAGE_START, _TEXT_DELTA, _TOO_LONG], False, None),
+        # an announced content block is output, as are reasoning and tool input
+        ([_MESSAGE_START, _TOOL_START, _TOO_LONG], False, None),
+        ([_MESSAGE_START, _REASONING_DELTA, _TOO_LONG], False, None),
+        ([_MESSAGE_START, _TOOL_START, _TOOL_INPUT_DELTA, _TOO_LONG], False, None),
+        # output and usage came first: the usage is carried
+        ([_MESSAGE_START, _TEXT_DELTA, _METADATA, _TOO_LONG], False, _USAGE),
+        # a later all-zero usage update does not erase reported usage
+        ([_MESSAGE_START, _METADATA, _ZERO_METADATA, _TOO_LONG], False, _USAGE),
+    ],
+)
+async def test_bedrock_stream_converted_error_settles_output(
+    frames: list[bytes], rejection: bool, usage: ModelUsage | None
+) -> None:
+    """A converted stream error is a rejection only when nothing came before it."""
+    output = await _generate_with(_ConverseClient(stream_frames=frames), True)
+
+    assert output.stop_reason == "model_length"
+    assert output._rejection is rejection
+    assert output.usage == usage
+
+
+@skip_if_trio
+async def test_bedrock_stream_keeps_latest_reported_usage() -> None:
+    """A later report replaces earlier usage; a later all-zero update does not."""
+    first = _event_frame(
+        "metadata", {"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}
+    )
+    frames = [
+        _MESSAGE_START,
+        _TEXT_DELTA,
+        _MESSAGE_STOP,
+        first,
+        _METADATA,
+        _ZERO_METADATA,
+    ]
+    output = await _generate_with(_ConverseClient(stream_frames=frames), True)
+
+    assert output.completion == "par"
+    assert output.usage == _USAGE
+
+
+@skip_if_trio
+async def test_bedrock_stream_converted_error_keeps_router_model() -> None:
+    """Usage carried to a converted error is attributed to the model a router invoked."""
+    invoked = "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+    router_metadata = _event_frame(
+        "metadata",
+        {
+            "usage": {"inputTokens": 10, "outputTokens": 3, "totalTokens": 13},
+            "trace": {"promptRouter": {"invokedModelId": invoked}},
+        },
+    )
+    frames = [_MESSAGE_START, _TEXT_DELTA, router_metadata, _TOO_LONG]
+    output = await _generate_with(_ConverseClient(stream_frames=frames), True)
+
+    assert output.stop_reason == "model_length"
+    assert output.model == invoked
+    assert output.message.model == invoked
+    served = _make_api().served_model_usage(output)
+    assert served is not None
+    assert served[0].model == "anthropic/claude-haiku-4-5-20251001"
+    assert served[0].usage.total_tokens == 13
+
+
+@skip_if_trio
+async def test_bedrock_converted_status_error_is_a_rejection() -> None:
+    from botocore.exceptions import ClientError
+
+    error = ClientError(
+        {"Error": {"Code": "ValidationException", "Message": "Input is too long"}},
+        "Converse",
+    )
+    output = await _generate_with(_ConverseClient(error=error), False)
+
+    assert output.stop_reason == "model_length"
+    assert output._rejection is True
+    assert output.usage is None

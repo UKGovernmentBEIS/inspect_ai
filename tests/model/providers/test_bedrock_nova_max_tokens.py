@@ -138,6 +138,27 @@ def test_nova_effort_above_high_drops_max_tokens(
     assert _nova_high_effort_reasoning(api, config) is True
 
 
+@pytest.mark.parametrize(
+    "effort,warned",
+    [("high", True), ("none", True), (None, False)],
+)
+def test_ergo_reasoning_effort_ignored_with_warning(
+    effort: Literal["none", "high"] | None,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Converse has no effort control for Ergo, so effort is dropped with a warning."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_nova_api("global.amazon.ergo-1.0")
+
+    assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == {}
+    assert len(warnings) == (1 if warned else 0)
+
+
 def test_unsupported_nova_reasoning_effort_none_does_not_warn(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -313,3 +334,84 @@ async def test_nova_generate_request(
         }
     else:
         assert "reasoningConfig" not in fields
+
+
+@pytest.mark.parametrize(
+    "model_name,model_args,max_tokens,expected_max_tokens,expected_read_timeout",
+    [
+        ("global.amazon.ergo-1.0", {}, None, None, 900),
+        ("us.amazon.ergo-1.0", {}, None, None, 900),
+        ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
+        ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
+        # opaque profile ids identified as Ergo after the model is created
+        ("custom-ergo-profile", {}, None, None, 900),
+        ("custom-ergo-canonical", {}, None, None, 900),
+    ],
+)
+@skip_if_trio
+async def test_ergo_default_max_tokens_and_read_timeout(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    model_args: dict[str, Any],
+    max_tokens: int | None,
+    expected_max_tokens: int | None,
+    expected_read_timeout: int,
+) -> None:
+    """Ergo sends no output limit, so Bedrock applies the model's maximum.
+
+    Explicit max_tokens and read_timeout override them; other models keep
+    the provider-wide defaults.
+    """
+    from inspect_ai.model import get_model
+
+    captured: dict[str, Any] = {}
+    client_kwargs: dict[str, Any] = {}
+
+    class Client:
+        async def converse(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "output": {
+                    "message": {"role": "assistant", "content": [{"text": "4"}]}
+                },
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+
+        async def __aenter__(self) -> "Client":
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    def create_client(**kwargs: Any) -> Client:
+        client_kwargs.update(kwargs)
+        return Client()
+
+    model = get_model(f"bedrock/{model_name}", streaming=False, **model_args)
+    api = model.api
+    assert isinstance(api, BedrockAPI)
+    monkeypatch.setattr(api.session, "create_client", create_client)
+    families = {
+        "custom-ergo-profile": "global.amazon.ergo-1.0",
+        "custom-ergo-canonical": "amazon/ergo-1.0",
+    }
+    if model_name in families:
+        set_model_info(model_name, ModelInfo(family=families[model_name]))
+        request.addfinalizer(clear_model_info_cache)
+    output = await model.generate(
+        "What is 2 + 2?", config=GenerateConfig(max_tokens=max_tokens, cache=False)
+    )
+    assert output.completion == "4"
+    assert captured["inferenceConfig"].get("maxTokens") == expected_max_tokens
+    assert client_kwargs["config"].read_timeout == expected_read_timeout
+
+
+def test_explicit_null_read_timeout_is_rejected() -> None:
+    """An explicit None is invalid, not a request for the default."""
+    with pytest.raises(ValueError):
+        BedrockAPI(
+            model_name="global.amazon.ergo-1.0", base_url=None, read_timeout=None
+        )

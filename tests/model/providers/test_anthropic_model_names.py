@@ -22,7 +22,6 @@ DETECTION_METHODS = [
     "is_claude_4_8",
     "is_claude_5",
     "is_claude_4_opus",
-    "is_thinking_model",
     "is_claude_latest",
 ]
 
@@ -41,11 +40,7 @@ def _make_stub(model_name: str) -> object:
     import types
 
     for name in dir(AnthropicAPI):
-        if (
-            name.startswith("is_claude")
-            or name.startswith("is_thinking")
-            or name == "_is_claude_4_x"
-        ):
+        if name.startswith("is_claude") or name == "_is_claude_4_x":
             method = getattr(AnthropicAPI, name)
             if callable(method):
                 setattr(stub, name, types.MethodType(method, stub))
@@ -78,7 +73,6 @@ _CLAUDE_3 = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": False,
     "is_claude_latest": False,
 }
 
@@ -95,7 +89,6 @@ _CLAUDE_3_5 = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": False,
     "is_claude_latest": False,
 }
 
@@ -112,7 +105,6 @@ _CLAUDE_3_7 = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -129,7 +121,6 @@ _CLAUDE_4_0_SONNET = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -146,7 +137,6 @@ _CLAUDE_4_0_OPUS = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": True,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -163,7 +153,6 @@ _CLAUDE_4_1_OPUS = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": True,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -180,7 +169,6 @@ _CLAUDE_4_5_SONNET = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -197,7 +185,6 @@ _CLAUDE_4_5_OPUS = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": True,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -214,7 +201,6 @@ _CLAUDE_4_5_HAIKU = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -231,7 +217,6 @@ _CLAUDE_4_6_SONNET = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -248,7 +233,6 @@ _CLAUDE_4_6_OPUS = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": True,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -265,7 +249,6 @@ _CLAUDE_4_7_OPUS = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": True,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -287,7 +270,6 @@ _CLAUDE_4_8_OPUS = {
     "is_claude_4_8": True,
     "is_claude_5": False,
     "is_claude_4_opus": True,
-    "is_thinking_model": True,
     "is_claude_latest": False,
 }
 
@@ -304,7 +286,6 @@ _CLAUDE_FUTURE = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": True,
 }
 
@@ -321,7 +302,6 @@ _CLAUDE_FUTURE_4_MINOR = {
     "is_claude_4_8": False,
     "is_claude_5": False,
     "is_claude_4_opus": False,
-    "is_thinking_model": True,
     "is_claude_latest": True,
 }
 
