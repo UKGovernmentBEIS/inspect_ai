@@ -43,9 +43,11 @@ until the gap entry is removed. A row records only some failures: rows 6
 and 10 take no gap, and only rows 1 to 5 run the `retry_reported` check.
 Row 6 passes on any exception, so no failure is left to record. In row 10,
 an exception gap could hide the other call's failure or output, so a
-provider bug there fails the suite until it is fixed. The matrix check
-refuses a gap its row cannot record, and a second gap or missing entry for
-the same test or cell.
+provider bug there fails the suite until it is fixed. A gap on row 9 does
+not exempt row 10: row 10 first runs the same `max_tokens` fixture alone,
+so a bug recorded on row 9 also fails row 10 until it is fixed. The matrix
+check refuses a gap its row cannot record, and a second gap or missing
+entry for the same test or cell.
 
 ## Fixtures
 
