@@ -47,8 +47,6 @@ There are also a number of things that tamper-evident logs do not protect agains
 
 -   **A summary added for a `not_logged` sample.** In the `.eval` file of an eval that stopped, the validator does not check a sample summary for a sample listed as `not_logged`. Someone can add such a summary, and `samples_df()` and the viewer then list the sample with any scores.
 
--   **The events of a sample that the run could not serialize.** When a sample's content is nested too deeply to serialize (about 250 levels, for example in tool call arguments, the sample store or metadata), Inspect logs the sample with its content removed: its events, messages, output, store and metadata, and its score metadata or scores if those still do not serialize. The sample's closing record names what was removed and holds the scores as logged, and the validator lists the sample as `content_removed`. It compares the scores, but not the events that the store holds, with the `.eval` file. A compromised host can write such a closing record for any sample.
-
 -   **Rescores by a holder of the eval's nonce.** Anyone who has the eval's nonce and can add to the store can write a rescore with any scores. A nonce that you hand out works for every later rescore of that eval, and a process that was compromised during the run already knows it. The validator lists each rescore, but does not vouch for it.
 
 -   **A rescored file put back to its copy from before the rescore.** If someone replaces a rescored `.eval` file with its copy from before the rescore (or from before a later rescore), the copy still matches the original run's records, and the validator passes it. The rescore shows only as a `rescored` line.
@@ -301,7 +299,7 @@ Not checked: everything else, including .json logs, the eval spec and plan, each
 A pass does not show that the run was honest.
 ```
 
-Lines that start with `stopped`, `not_logged`, `content_removed`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For example:
+Lines that start with `stopped`, `not_logged`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For example:
 
 ``` default
 stopped LdM2ww.../s0.1/1: No closing record: cut short, or its host stopped writing.
@@ -350,7 +348,6 @@ The following lines are listed in the output but are not findings, and do not ch
 |------------------------|------------------------------------|------------------------------------|
 | `stopped` | The store has no closing record for this eval, sample attempt or rescore (`rescores/<eval-id>/<rescore-id>`). A cancel, an error in another sample, a crash, a retry, or the attempt's own failed write to the store (the eval's error names it) cuts a run short. A compromised host can also stop writing. The validator still checks each record that the eval or attempt wrote. It does not compare a stopped attempt's events, or a stopped eval's status, stats and results, with the `.eval` file. | Make sure that you know why the run stopped. If you do not, treat what the eval or attempt did as not checked. |
 | `not_logged` | The sample attempt wrote its closing record, but the sample is not in the `.eval` file. Shown only for an eval with no closing record whose `.eval` file has the status `started`. | If the eval host crashed or was killed, this is expected: Inspect writes samples to the `.eval` file in groups. Otherwise, someone may have deleted the sample from the file. |
-| `content_removed` | The sample's closing record says that Inspect logged the sample with content removed (the line names it), because the sample could not be serialized. The validator compares the sample's scores as logged, and compares its events only if the events were kept. | Content nested about 250 levels deep (in tool call arguments, `store().set()` values, sample metadata or score metadata) causes this in an honest run, and the sample's error in the `.eval` file says what was removed. Otherwise, treat the sample's events as not checked: the store still holds them. |
 | `prior_without_file` | No `.eval` file has this eval id, and a later eval names this eval as its prior eval. `eval_set()` deletes such files after a retry (`retry_cleanup`). | Make sure that you ran the later eval as a retry of this eval. Eval-host keys can forge the later eval, so a deleted `.eval` file can also show this way. |
 | `rescored` | The store has a rescore of this eval, with the time that S3 received its start record (or started its upload, for a record uploaded in parts) and its action (`append` or `overwrite`). | Make sure that you know who ran each rescore. Anyone with the eval's nonce and add rights to the store can write one. |
 | `original_results` | The results in the eval's closing record, before any rescore. | Compare them with the rescored results. |
@@ -393,6 +390,8 @@ Tamper-evident logs currently have the following known limits:
 -   **A retry that cannot write a copied sample's summary.** If a retry copies a sample into its `.eval` file, fails to write the sample's summary, and still finishes, its eval closing record does not list the sample, and the validator reports `unstored_sample` and `summary_mismatch` for a run that was not changed.
 
 -   **Other changes after the run.** A tool that changes the eval's status, stats or results after the run will cause validation to fail, just as a hand edit does. For example, `inspect log exclude`, `inspect log zero` and `edit_score()` give `score_mismatch` and `event_mismatch` for each sample they change, and `eval_mismatch` when the recomputed results differ. `inspect log convert-chunked` gives `unstored_sample` for each chunk member and `missing_sample` for each sample. A merged shard log gives `unstored_eval`, and a merge with `--delete-shards` also gives `missing_eval_file` for each deleted shard. Merged shard logs and samples removed during the run are not yet handled.
+
+-   **Deeply nested content.** If a sample's content is nested deeper than about 250 levels (in tool call arguments, `store().set()` values or metadata), Inspect logs the sample with its content removed, and the validator reports `event_mismatch` for it, with `score_mismatch` when score metadata was removed. If sample or score metadata is nested about 251 levels or deeper, the eval stops with an error, because the sample's closing record cannot be written to the store.
 
 -   **Checkpoint resume.** The validator does not check a resumed sample's restored state against the earlier eval's records.
 

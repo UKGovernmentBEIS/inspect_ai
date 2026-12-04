@@ -211,20 +211,11 @@ class SampleRecordWriter:
         finally:
             self._unconfirmed.pop(seq).set()
 
-    async def close(
-        self,
-        scores: dict[str, SampleScore],
-        content_removed: list[str] | None = None,
-    ) -> None:
+    async def close(self, scores: dict[str, SampleScore]) -> None:
         """Write the last rows and the closing record.
 
         Writes nothing once a write has failed: the
         missing closing record shows the attempt was cut short.
-
-        Args:
-           scores: The sample's scores, as the .eval file logs them.
-           content_removed: What the .eval serialization fallback removed
-              from the sample (None: logged whole).
         """
         with suppress_events():
             if self._failure is not None:
@@ -240,7 +231,6 @@ class SampleRecordWriter:
                         sample=self._ref,
                         records=self._seq,
                         scores=scores,
-                        content_removed=content_removed,
                     )
                 ),
             )

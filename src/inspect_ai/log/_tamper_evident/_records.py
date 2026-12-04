@@ -78,11 +78,6 @@ class SampleClosingRecord(_StoreRecord):
     records: int
     """Number of sample records the attempt wrote."""
     scores: dict[str, SampleScore]
-    """The sample's scores, as the .eval file logs them."""
-    content_removed: list[str] | None = None
-    """Sample content the .eval file's serialization fallback removed (for
-    example "events", "score metadata", "scores"), because the sample could
-    not be serialized. None: the sample was logged whole."""
 
 
 class EvalClosingRecord(_StoreRecord):

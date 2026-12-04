@@ -155,7 +155,6 @@ from inspect_ai.log._samples import (
 )
 from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
 from inspect_ai.log._tamper_evident import (
-    SampleRecordWriter,
     TamperEvidentStoreError,
     init_sample_record_writer,
 )
@@ -3892,6 +3891,9 @@ async def _task_run_sample_attempt(
                 if not isinstance(outcome, _AttemptRetry):
                     reporter.progress()
 
+                    if sample_record_writer is not None:
+                        await sample_record_writer.close(results)
+
                     # a sample saved without being scored keeps its monitor
                     # state too, as in process, for `inspect score` to read
                     if not monitor_state_copied:
@@ -3975,8 +3977,6 @@ async def _task_run_sample_attempt(
                                 log_images=log_images,
                                 from_memory=log_from_memory,
                                 materialize_full_sample=materialize_full_sample,
-                                record_writer=sample_record_writer,
-                                results=results,
                             )
                             results = scores_as_logged(results, eval_sample)
                         else:
@@ -4250,32 +4250,46 @@ async def log_sample(
     *,
     from_memory: bool,
     materialize_full_sample: bool,
-    record_writer: SampleRecordWriter | None = None,
-    results: ScoresByScorer | None = None,
 ) -> EvalSample:
     """Log a sample, returning the data needed by finalization consumers.
 
     With ``from_memory=True``, ``eval_sample`` must contain the full history.
     On buffer readback, ``materialize_full_sample=False`` returns a sample
     without events, attachments or timelines; the written log remains complete.
-
-    With ``record_writer``, the sample's closing record goes to the
-    tamper-evident store after the sample is condensed and before it is
-    written: it holds ``results`` as the sample logs them, and names what
-    `sample_serialization_fallback` removed, so the validator compares the
-    .eval sample with what the run actually logged.
     """
-    streaming = logger.buffer_db is not None and not from_memory
-    content_removed: list[str] | None = None
     try:
-        # Events bounded-evicted from memory are streamed back from the buffer
-        # DB below, so they are not condensed here.
+        # Avoid reading resident events back from the buffer. complete_sample
+        # still finalizes the buffer for live viewing.
+        if logger.buffer_db is None or from_memory:
+            await logger.complete_sample(
+                condense_sample(eval_sample, log_images), flush=True
+            )
+            return eval_sample
+
+        # Events were bounded-evicted from memory: stream them back from the buffer
+        # DB (the only place the full history still lives) without re-materializing
+        # the whole sample in memory at once.
         logging_sample = condense_sample(
-            eval_sample.model_copy(update={"events": [], "events_data": None})
-            if streaming
-            else eval_sample,
+            eval_sample.model_copy(update={"events": [], "events_data": None}),
             log_images,
         )
+        with logger.buffer_db.open_sample_history(
+            eval_sample.id, eval_sample.epoch
+        ) as sample_history:
+            # Restored attachments may exist only in eval_sample, so retain
+            # them in logging_sample. Clear timelines only in the reduced
+            # return value: their event references also retain history.
+            materialized_sample = (
+                materialize_streaming_sample(eval_sample, sample_history)
+                if materialize_full_sample
+                else eval_sample.model_copy(
+                    update={"attachments": {}, "timelines": None}
+                )
+            )
+            await logger.complete_sample_streaming(
+                logging_sample, sample_history, flush=True
+            )
+        return materialized_sample
     except SampleSerializationError as ex:
         # A sample whose content defeats condensation/serialization (e.g.
         # structures nested beyond pydantic-core's serialization depth limit)
@@ -4293,72 +4307,14 @@ async def log_sample(
             f"(id: {eval_sample.id}, epoch: {eval_sample.epoch}): {ex}. "
             f"Logging the sample with its content removed."
         )
-        eval_sample, content_removed = sample_serialization_fallback(eval_sample, ex)
-        logging_sample = condense_sample(eval_sample, log_images)
-        streaming = False
-
-    if record_writer is not None:
-        await record_writer.close(
-            _closing_scores(results or {}, eval_sample, content_removed),
-            content_removed,
+        fallback_sample = sample_serialization_fallback(eval_sample, ex)
+        await logger.complete_sample(
+            condense_sample(fallback_sample, log_images), flush=True
         )
-
-    # Avoid reading resident events back from the buffer. complete_sample
-    # still finalizes the buffer for live viewing.
-    if logger.buffer_db is None or not streaming:
-        await logger.complete_sample(logging_sample, flush=True)
-        return eval_sample
-
-    # Events were bounded-evicted from memory: stream them back from the buffer
-    # DB (the only place the full history still lives) without re-materializing
-    # the whole sample in memory at once.
-    with logger.buffer_db.open_sample_history(
-        eval_sample.id, eval_sample.epoch
-    ) as sample_history:
-        # Restored attachments may exist only in eval_sample, so retain
-        # them in logging_sample. Clear timelines only in the reduced
-        # return value: their event references also retain history.
-        materialized_sample = (
-            materialize_streaming_sample(eval_sample, sample_history)
-            if materialize_full_sample
-            else eval_sample.model_copy(update={"attachments": {}, "timelines": None})
-        )
-        await logger.complete_sample_streaming(
-            logging_sample, sample_history, flush=True
-        )
-    return materialized_sample
+        return fallback_sample
 
 
-def _closing_scores(
-    results: ScoresByScorer,
-    eval_sample: EvalSample,
-    content_removed: list[str] | None,
-) -> ScoresByScorer:
-    """The scores for the sample's closing record: as ``eval_sample`` logs them.
-
-    A sample logged through `sample_serialization_fallback` loses its metadata,
-    and each score's ``sample_metadata`` is that metadata, so it is dropped
-    too. The closing record then serializes whenever the sample does.
-    """
-    scores = scores_as_logged(results, eval_sample)
-    if content_removed is None or "metadata" not in content_removed:
-        return scores
-    return {
-        name: score.model_copy(update=dict(sample_metadata=None))
-        for name, score in scores.items()
-    }
-
-
-class SampleFallback(NamedTuple):
-    sample: EvalSample
-    """The sample with its content removed."""
-    removed: list[str]
-    """What was removed (for example "events", "score metadata", "scores")."""
-
-
-def sample_serialization_fallback(
-    eval_sample: EvalSample, ex: Exception
-) -> SampleFallback:
+def sample_serialization_fallback(eval_sample: EvalSample, ex: Exception) -> EvalSample:
     """Copy of `eval_sample` with content fields stripped so it can be logged.
 
     Used when condensing/serializing the full sample for logging fails.
@@ -4423,7 +4379,7 @@ def sample_serialization_fallback(
         error = eval_error(ex, type(ex), ex, ex.__traceback__).model_copy(
             update=dict(message=note)
         )
-    return SampleFallback(stripped.model_copy(update=dict(error=error)), removed)
+    return stripped.model_copy(update=dict(error=error))
 
 
 def scores_as_logged(
