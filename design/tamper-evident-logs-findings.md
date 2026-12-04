@@ -804,8 +804,7 @@ If-None-Match policy can only be checked on real AWS.
 - The `--tamper-evident-store` flag of `inspect eval`: it is passed through
   and type-checked, but no test runs a CLI eval with it.
 - The sentinel sidecar, sandboxed bridged agents (the bridge runs in
-  process), checkpoint resume, evicted events (the buffer read-back path at
-  log time), and large model inputs.
+  process), checkpoint resume, and large model inputs.
 - The cross-account setup in the user docs.
 - The known gaps in [Paths that write or change a log](#paths-that-write-or-change-a-log),
   each expected to give nothing: `uninvalidate_samples()`, the viewer's
