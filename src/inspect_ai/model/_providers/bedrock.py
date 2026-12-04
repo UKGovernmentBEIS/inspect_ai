@@ -2,7 +2,16 @@ import base64
 import json
 import re
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Tuple, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Literal,
+    Tuple,
+    Union,
+    assert_never,
+    cast,
+)
 
 from pydantic import BaseModel, Field
 from typing_extensions import override
@@ -35,6 +44,7 @@ from inspect_ai.util._json import (
     JSONSchema,
     json_schema_dump,
 )
+from inspect_ai.util._limit import usage_reported
 
 from .._chat_message import (
     ChatMessage,
@@ -43,7 +53,7 @@ from .._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
-from .._generate_config import GenerateConfig
+from .._generate_config import GenerateConfig, ResponseSchema
 from .._model import ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
@@ -64,9 +74,23 @@ from .._stream import (
     report_model_stream_progress,
     report_model_stream_start,
 )
+from ._claude import (
+    CLAUDE_4,
+    Adaptive,
+    AdaptiveOnly,
+    Budget,
+    ClaudeCapabilities,
+    Off,
+    Thinking,
+    Unset,
+    accepted_effort,
+    claude_capabilities,
+    is_thinking,
+    parse_claude_model,
+    resolve_thinking,
+)
 from .util import (
     forced_tool_choice_degraded_metadata,
-    is_claude_4_0_model,
     is_claude_fable_5_1_model,
     is_claude_opus_5_5_model,
     is_forced_tool_choice,
@@ -334,6 +358,7 @@ class ConverseClientConverseRequest(BaseModel):
     inferenceConfig: ConverseInferenceConfig | None = None
     toolConfig: ConverseToolConfig | None = None
     guardrailConfig: ConverseGuardrailConfig | None = None
+    outputConfig: dict[str, Any] | None = None
     additionalModelRequestFields: (
         Union[dict[str, Any], list[Any], int, float, str, bool, None] | None
     ) = None
@@ -380,6 +405,17 @@ CACHE_UNSUPPORTED_CLAUDE = (
 )
 
 
+def _response_json_schema(response_schema: ResponseSchema) -> dict[str, Any]:
+    """Prepare a response schema for Bedrock structured output.
+
+    Bedrock requires objects to forbid additional properties and doesn't
+    accept Inspect's extended schema fields.
+    """
+    schema = response_schema.json_schema.model_copy(deep=True)
+    _lock_object_additional_properties(schema)
+    return json_schema_dump(schema, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
+
+
 def bedrock_error_code(ex: "ClientError") -> str:
     """The AWS error code of a `ClientError`, in shape-name (PascalCase) form.
 
@@ -423,8 +459,13 @@ class BedrockAPI(ModelAPI):
         # overrides — see resolve_streaming)
         self.streaming: bool | None = normalize_stream_arg(streaming, "streaming")
 
-        # extract timeout settings from model_args (coerce CLI strings to int)
-        self.read_timeout: int = int(str(model_args.pop("read_timeout", 60)))
+        # extract timeout settings from model_args (coerce CLI strings to int);
+        # an unset read_timeout is resolved per request (see resolved_read_timeout)
+        self.read_timeout: int | None = (
+            int(str(model_args.pop("read_timeout")))
+            if "read_timeout" in model_args
+            else None
+        )
         self.connect_timeout: int = int(str(model_args.pop("connect_timeout", 60)))
 
         # save model_args (filter out inference params that shouldn't go to session.create_client)
@@ -460,9 +501,28 @@ class BedrockAPI(ModelAPI):
     def connection_key(self) -> str:
         return self.model_name
 
+    def resolved_read_timeout(self) -> int:
+        """Read timeout for the Bedrock client.
+
+        Converse sends nothing until generation finishes, and a full
+        131,072-token Ergo response (see `max_tokens`) took about 300s in
+        testing, well past botocore's 60s default. Resolved per request, like
+        `max_tokens`, so a family registered after construction gets both
+        defaults.
+        """
+        if self.read_timeout is not None:
+            return self.read_timeout
+        return 900 if self.is_ergo() else 60
+
     @override
     def max_tokens(self) -> int | None:
         family = self.model_family().lower()
+        # Ergo always reasons, so the 2048 default stops it before it answers.
+        # Send no limit, as for OpenAI and Google models; Bedrock then applies
+        # the model's 131,072-token maximum.
+        if self.is_ergo():
+            return None
+
         if any(
             name in family
             for name in ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
@@ -570,6 +630,10 @@ class BedrockAPI(ModelAPI):
     def is_nova(self) -> bool:
         return "nova" in self.model_family().lower()
 
+    def is_ergo(self) -> bool:
+        family = self.model_family().lower()
+        return "amazon.ergo" in family or "amazon/ergo" in family
+
     def supports_nova_reasoning(self) -> bool:
         """Preserve reasoning unless the Nova model is known not to support it."""
         return (
@@ -599,69 +663,34 @@ class BedrockAPI(ModelAPI):
         )
         return cache_prompt and self.supports_prompt_cache()
 
-    def _is_claude_4_x(self, x: int) -> bool:
-        # bedrock model ids look like
-        # `anthropic.claude-opus-4-7-20260101-v1:0` or
-        # `eu.anthropic.claude-opus-4-7-...` for cross-region inference profiles.
-        return (
-            re.search(r"claude-[a-zA-Z]+-4-" + str(x), self.model_family()) is not None
-        )
+    def claude_capabilities(self) -> ClaudeCapabilities | None:
+        """What the model supports, if it is Claude.
 
-    def is_claude_3(self) -> bool:
-        return (
-            self.is_claude()
-            and re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
-        )
-
-    def is_claude_3_5(self) -> bool:
-        return self.is_claude() and "claude-3-5-" in self.model_family()
-
-    def is_claude_4_0(self) -> bool:
-        """Mirrors `is_claude_4_0` in the native anthropic provider.
-
-        Claude 4.0 ids carry a release date where later minors carry a minor
-        version (`anthropic.claude-opus-4-20250514-v1:0` vs
-        `anthropic.claude-sonnet-4-6-20260101-v1:0`), so they must be matched
-        on the date form or the "unrecognised future minor" fallbacks below
-        misclassify them as 4.6+/4.7+ and emit adaptive thinking on a model
-        that only accepts `budget_tokens`.
-        """
-        return is_claude_4_0_model(self.model_family())
-
-    def is_claude_4_6_or_later(self) -> bool:
-        """Mirrors `is_claude_frontier` in the native anthropic provider.
-
-        Claude 4.6 was the first Claude on which Bedrock supports adaptive
-        thinking (`{"thinking": {"type": "adaptive"}}` + `output_config`).
-        Everything `is_claude_4_7_or_later` matches (4.7, Claude 5 and
-        unrecognised future claude-4 minors) keeps adaptive.
+        A Claude name that is no known release is treated as budget-only here
+        (the native anthropic provider assumes Opus 4.7 behavior).
         """
         if not self.is_claude():
-            return False
-        return self._is_claude_4_x(6) or self.is_claude_4_7_or_later()
+            return None
+        return claude_capabilities(parse_claude_model(self.model_family())) or CLAUDE_4
 
-    def is_claude_4_7_or_later(self) -> bool:
-        # claude 4.7+ runs adaptive-thinking-only and rejects temperature /
-        # top_p / top_k. assume future minor versions of claude 4 keep the
-        # 4.7 capability set unless a specific older minor is matched.
-        if not self.is_claude():
-            return False
-        if self._is_claude_4_x(7):
-            return True
-        # claude 5 (e.g. anthropic.claude-opus-5, anthropic.claude-fable-5)
-        # shares the 4.7+ capability set (adaptive-thinking-only, no sampling
-        # params). names with a digit before the trailing -5 (claude-haiku-4-5)
-        # do not match.
-        if re.search(r"claude-[a-zA-Z]+-5", self.model_family()):
-            return True
-        # future claude 4 minor not yet recognised
-        if re.search(r"claude-[a-zA-Z]+-4-", self.model_family()):
-            recognised = self.is_claude_4_0() or any(
-                self._is_claude_4_x(x) for x in (1, 5, 6)
-            )
-            if not recognised:
-                return True
-        return False
+    def claude_thinking(
+        self, caps: ClaudeCapabilities, config: GenerateConfig
+    ) -> Thinking:
+        """The native anthropic provider's thinking decision, less what this provider doesn't send."""
+        thinking = resolve_thinking(caps, config)
+        match thinking:
+            case Budget() if config.reasoning_tokens is None:
+                # `reasoning_effort` is not sent as a budget here
+                return Unset()
+            case Budget() if isinstance(caps.thinking, AdaptiveOnly):
+                # the model rejects a budget (the native provider raises)
+                effort = accepted_effort(caps, config.effort)
+                return Adaptive("high" if effort is None else effort)
+            case Off():
+                # `reasoning_effort="none"` does not turn thinking off here
+                return Unset()
+            case _:
+                return thinking
 
     def is_claude_fable_5_1_or_later(self) -> bool:
         return is_claude_fable_5_1_model(self.model_family())
@@ -682,48 +711,6 @@ class BedrockAPI(ModelAPI):
             )
             return "auto"
         return tool_choice
-
-    def is_thinking_model(self) -> bool:
-        """Mirrors the native anthropic provider — claude-3 / claude-3.5 don't think."""
-        return self.is_claude() and not self.is_claude_3() and not self.is_claude_3_5()
-
-    def is_using_thinking(self, config: GenerateConfig) -> bool:
-        """Mirrors anthropic.is_using_thinking for Bedrock.
-
-        Thinking is active when the model supports thinking AND either
-        `reasoning_tokens` is set or `reasoning_effort` resolves to a non-None
-        adaptive effort.
-        """
-        if not self.is_thinking_model():
-            return False
-        if config.reasoning_tokens is not None:
-            return True
-        return self.effort_from_reasoning_effort(config) is not None
-
-    def effort_from_reasoning_effort(self, config: GenerateConfig) -> str | None:
-        """Mirrors anthropic.effort_from_reasoning_effort for Bedrock.
-
-        Returns a `low|medium|high|xhigh|max` effort string when
-        `reasoning_effort` is set on a Claude model that supports adaptive
-        thinking (4.6+). Otherwise None.
-        """
-        if (
-            config.reasoning_effort is not None
-            and config.reasoning_effort != "none"
-            and self.is_claude_4_6_or_later()
-        ):
-            match config.reasoning_effort:
-                case "low" | "minimal":
-                    return "low"
-                case "medium":
-                    return "medium"
-                case "high":
-                    return "high"
-                case "xhigh":
-                    return "xhigh" if self.is_claude_4_7_or_later() else "high"
-                case "max":
-                    return "max"
-        return None
 
     def resolve_streaming(self, config: GenerateConfig) -> bool:
         """Whether to use the ConverseStream API for this generate call.
@@ -754,7 +741,7 @@ class BedrockAPI(ModelAPI):
                 service_name="bedrock-runtime",
                 endpoint_url=self.base_url,
                 config=header_recording_config(
-                    read_timeout=self.read_timeout,
+                    read_timeout=self.resolved_read_timeout(),
                     connect_timeout=self.connect_timeout,
                     retries=dict(mode="adaptive"),
                     user_agent_extra=self._http_hooks.user_agent_extra(request_id),
@@ -789,8 +776,10 @@ class BedrockAPI(ModelAPI):
                 # Claude 4.7+ runs adaptive-thinking-only and rejects sampling
                 # parameters; other thinking-enabled Claude models also reject
                 # sampling params while thinking is on. See issues #3765, #3766.
-                forbid_sampling_params = self.is_claude_4_7_or_later() or (
-                    self.is_claude() and self.is_using_thinking(config)
+                caps = self.claude_capabilities()
+                forbid_sampling_params = caps is not None and (
+                    isinstance(caps.thinking, AdaptiveOnly)
+                    or is_thinking(self.claude_thinking(caps, config))
                 )
 
                 # additional model request fields
@@ -841,6 +830,7 @@ class BedrockAPI(ModelAPI):
                     ),
                     additionalModelRequestFields=additionalModelRequestFields,
                     toolConfig=tool_config,
+                    outputConfig=self._converse_output_config(config),
                 )
 
                 streaming = self.resolve_streaming(config)
@@ -854,6 +844,7 @@ class BedrockAPI(ModelAPI):
                     ),
                 )
 
+                progress = _StreamProgress()
                 try:
                     # Process the response
                     response: dict[str, Any] | None = None
@@ -864,7 +855,7 @@ class BedrockAPI(ModelAPI):
                                 **request.model_dump(exclude_none=True)
                             )
                             converse_response = await converse_response_from_stream(
-                                stream_response["stream"]
+                                stream_response["stream"], progress
                             )
                             # exclude_none keeps the logged shape consistent
                             # with the raw boto response of a non-streamed call
@@ -927,10 +918,12 @@ class BedrockAPI(ModelAPI):
                             or "is too long" in error_message
                         ):
                             return (
-                                ModelOutput.from_content(
-                                    model=self.model_name,
-                                    content=error_message,
-                                    stop_reason="model_length",
+                                progress.settle(
+                                    ModelOutput.from_content(
+                                        model=self.model_name,
+                                        content=error_message,
+                                        stop_reason="model_length",
+                                    )
                                 ),
                                 model_call,
                             )
@@ -973,7 +966,9 @@ class BedrockAPI(ModelAPI):
             schema_format = self._output_config_format(config)
             if schema_format is not None:
                 fields.setdefault("output_config", {})["format"] = schema_format
-            else:
+            elif not self.is_ergo():
+                # Ergo's schema goes in the top-level `outputConfig` instead
+                # (see _converse_output_config)
                 warn_once(
                     logger,
                     f"bedrock model '{self.model_name}' does not support "
@@ -999,11 +994,37 @@ class BedrockAPI(ModelAPI):
         if config.response_schema is None or not self.is_claude():
             return None
 
-        schema = config.response_schema.json_schema.model_copy(deep=True)
-        _lock_object_additional_properties(schema)
         return {
             "type": "json_schema",
-            "schema": json_schema_dump(schema, exclude=JSON_SCHEMA_EXTENDED_FIELDS),
+            "schema": _response_json_schema(config.response_schema),
+        }
+
+    def _converse_output_config(self, config: GenerateConfig) -> dict[str, Any] | None:
+        """Build the Converse API's top-level `outputConfig` for Ergo.
+
+        Ergo accepts Claude's `output_config.format` but ignores it and
+        returns free text; it honours Converse's own `outputConfig.textFormat`,
+        which carries the schema as a JSON string. Returns None for other
+        models and for a config carrying no schema. Raises PrerequisiteError if
+        the installed botocore predates `outputConfig`.
+        """
+        response_schema = config.response_schema
+        if response_schema is None or not self.is_ergo():
+            return None
+        # older botocore rejects outputConfig as an unknown parameter
+        verify_required_version("Structured output for Ergo", "botocore", "1.42.42")
+
+        json_schema: dict[str, Any] = {
+            "name": response_schema.name,
+            "schema": json.dumps(_response_json_schema(response_schema)),
+        }
+        if response_schema.description is not None:
+            json_schema["description"] = response_schema.description
+        return {
+            "textFormat": {
+                "type": "json_schema",
+                "structure": {"jsonSchema": json_schema},
+            }
         }
 
     def reasoning_config(self, config: GenerateConfig) -> dict[str, Any]:
@@ -1013,8 +1034,8 @@ class BedrockAPI(ModelAPI):
             effort = clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
             if effort is not None:
                 return {"reasoning_effort": effort}
-        elif self.is_claude():
-            return self._claude_reasoning_config(config)
+        elif (caps := self.claude_capabilities()) is not None:
+            return self._claude_reasoning_config(caps, config)
         elif self.is_nova():
             effort = clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
             if effort is not None:
@@ -1030,30 +1051,19 @@ class BedrockAPI(ModelAPI):
                     f"bedrock model '{self.model_name}' does not support "
                     "'reasoning_effort'; ignoring it.",
                 )
+        elif self.is_ergo() and config.reasoning_effort is not None:
+            warn_once(
+                logger,
+                f"bedrock model '{self.model_name}' does not support "
+                "'reasoning_effort' over the Converse API; ignoring it.",
+            )
 
         return {}
 
-    def _claude_reasoning_config(self, config: GenerateConfig) -> dict[str, Any]:
+    def _claude_reasoning_config(
+        self, caps: ClaudeCapabilities, config: GenerateConfig
+    ) -> dict[str, Any]:
         """Build the Claude `additionalModelRequestFields` for thinking + effort.
-
-        Mirrors the native anthropic provider (see `anthropic.py` ~L800-L825):
-
-        - Adaptive thinking (`{"thinking": {"type": "adaptive"},
-          "output_config": {"effort": ...}}`) on Claude 4.6+ whenever
-          `reasoning_effort` resolves to an adaptive effort.
-        - Budgeted thinking (`{"thinking": {"type": "enabled",
-          "budget_tokens": N}}`) on pre-4.6 Claude when `reasoning_tokens`
-          is set.
-        - Claude 4.7+ deprecates manual `budget_tokens` thinking; if
-          `reasoning_tokens` is set on 4.7+, promote to adaptive with
-          `effort="high"`.
-        - `config.effort` independently emits `output_config.effort` with
-          the same version-gated `max`/`xhigh` -> `high` demotions used by
-          the native anthropic provider.
-
-        Claude 4.0 ids are budget-only and never emit adaptive thinking; they
-        carry a date rather than a minor version, so `is_claude_4_0` matches
-        them explicitly (see `is_claude_4_6_or_later`).
 
         Whenever an `output_config` is emitted it also carries the structured
         output `format`, since `output_config` is shared with
@@ -1065,44 +1075,58 @@ class BedrockAPI(ModelAPI):
         """
         fields: dict[str, Any] = {}
 
-        # effort (independent of thinking)
-        if config.effort is not None:
-            effort = config.effort
-            if effort == "max" and not self.is_claude_4_6_or_later():
-                effort = "high"
-            if effort == "xhigh" and not self.is_claude_4_7_or_later():
-                effort = "high"
-            fields["output_config"] = {"effort": effort}
+        # effort (the effort adaptive thinking runs at replaces it)
+        effort = accepted_effort(caps, config.effort)
 
-        # thinking
-        if self.is_using_thinking(config):
-            reasoning_effort = self.effort_from_reasoning_effort(config)
-            if reasoning_effort is not None:
-                # adaptive: claude 4.6+ with reasoning_effort
+        thinking = self.claude_thinking(caps, config)
+        match thinking:
+            case Adaptive(effort=adaptive):
                 fields["thinking"] = {"type": "adaptive"}
-                # reasoning_effort takes precedence over effort (matches
-                # anthropic.py L815-L816)
-                fields["output_config"] = {"effort": reasoning_effort}
-            elif config.reasoning_tokens is not None:
-                if self.is_claude_4_7_or_later():
-                    # 4.7+ rejects budget_tokens thinking; promote to adaptive.
-                    fields["thinking"] = {"type": "adaptive"}
-                    fields.setdefault("output_config", {"effort": "high"})
-                else:
-                    fields["thinking"] = {
-                        "type": "enabled",
-                        "budget_tokens": config.reasoning_tokens,
-                    }
+                effort = adaptive
+            case Budget(tokens=tokens):
+                fields["thinking"] = {"type": "enabled", "budget_tokens": tokens}
+            case Off() | Unset():
+                pass
+            case _:
+                assert_never(thinking)
 
-        # `generate()` shallow-merges these fields over the ones built by
-        # `_additional_model_request_fields()`, so an `output_config` carrying
-        # only `effort` would replace the structured-output entry wholesale.
-        if "output_config" in fields:
+        if effort is not None:
+            fields["output_config"] = {"effort": effort}
             schema_format = self._output_config_format(config)
             if schema_format is not None:
                 fields["output_config"]["format"] = schema_format
 
         return fields
+
+
+class _StreamProgress:
+    """What a stream delivered before it ended or failed.
+
+    `converse_response_from_stream` records whether any output arrived, the
+    last usage reported and the model a prompt router invoked, so that
+    `generate()` can settle an error it converts from a failed stream.
+    """
+
+    def __init__(self) -> None:
+        self.output = False
+        self.usage: ConverseUsage | None = None
+        self.model: str | None = None
+
+    def settle(self, converted: ModelOutput) -> ModelOutput:
+        """Give an output converted from an error the stream's usage and label.
+
+        The output carries the usage the stream reported before the error,
+        attributed to the model a prompt router invoked when it named one. It
+        is a rejection when nothing (no output, no reported usage) came first.
+        """
+        usage = _converse_model_usage(self.usage) if self.usage is not None else None
+        converted.usage = usage
+        converted._rejection = not self.output and not usage_reported(usage)
+        if self.model is not None:
+            converted.model = self.model
+            for choice in converted.choices:
+                choice.message.model = self.model
+        return converted
 
 
 class _StreamContentBlock:
@@ -1119,6 +1143,7 @@ class _StreamContentBlock:
 
 async def converse_response_from_stream(
     stream: AsyncIterator[dict[str, Any]],
+    progress: _StreamProgress | None = None,
 ) -> ConverseResponse:
     """Consume a ConverseStream event stream into a Converse response.
 
@@ -1137,14 +1162,15 @@ async def converse_response_from_stream(
     `bedrock_error_code` for how retry classification reconciles that with
     the non-streaming codes. Content deltas are gated on
     `model_stream_requested()` (see `report_model_stream_delta`); the
-    usage/heartbeat progress channel runs regardless.
+    usage/heartbeat progress channel runs regardless. `progress`, when given,
+    records what arrived, for an error that ends the stream.
     """
     report_model_stream_start()
+    progress = progress if progress is not None else _StreamProgress()
     blocks: dict[int, _StreamContentBlock] = {}
     role: ConverseRole = "assistant"
     stop_reason: ConverseStopReason | None = None
     additional_fields: Any | None = None
-    usage: ConverseUsage | None = None
     latency_ms: int | None = None
     trace: dict[str, Any] | None = None
 
@@ -1153,6 +1179,7 @@ async def converse_response_from_stream(
             role = event["messageStart"].get("role", "assistant")
             report_model_stream_progress()
         elif "contentBlockStart" in event:
+            progress.output = True
             index = event["contentBlockStart"].get("contentBlockIndex", 0)
             block = blocks.setdefault(index, _StreamContentBlock())
             tool_use = (event["contentBlockStart"].get("start") or {}).get("toolUse")
@@ -1161,6 +1188,7 @@ async def converse_response_from_stream(
                 block.tool_name = tool_use.get("name")
             report_model_stream_progress()
         elif "contentBlockDelta" in event:
+            progress.output = True
             index = event["contentBlockDelta"].get("contentBlockIndex", 0)
             block = blocks.setdefault(index, _StreamContentBlock())
             delta = event["contentBlockDelta"].get("delta") or {}
@@ -1209,7 +1237,7 @@ async def converse_response_from_stream(
             if event_usage is not None:
                 input_tokens = event_usage.get("inputTokens", 0)
                 output_tokens = event_usage.get("outputTokens", 0)
-                usage = ConverseUsage(
+                reported = ConverseUsage(
                     inputTokens=input_tokens,
                     outputTokens=output_tokens,
                     totalTokens=event_usage.get(
@@ -1218,17 +1246,24 @@ async def converse_response_from_stream(
                     cacheReadInputTokens=event_usage.get("cacheReadInputTokens"),
                     cacheWriteInputTokens=event_usage.get("cacheWriteInputTokens"),
                 )
+                # a later update without usage does not erase reported usage
+                if progress.usage is None or usage_reported(
+                    _converse_model_usage(reported)
+                ):
+                    progress.usage = reported
             metrics = metadata.get("metrics")
             if metrics is not None:
                 latency_ms = metrics.get("latencyMs")
             if metadata.get("trace") is not None:
                 trace = metadata["trace"]
+                progress.model = _prompt_router_model(trace)
             report_model_stream_progress(
-                usage.outputTokens if usage is not None else None
+                progress.usage.outputTokens if progress.usage is not None else None
             )
 
     if stop_reason is None:
         raise RuntimeError("Streaming response ended without delivering a stop reason.")
+    usage = progress.usage
     if usage is None:
         # the metadata event trails messageStop on every well-formed stream;
         # fabricating zero usage here would silently under-count tokens
@@ -1439,10 +1474,7 @@ def model_output_from_response(
         else:
             raise ValueError("Unexpected message response in Bedrock provider")
 
-    # a prompt router reports the model it invoked (an ARN)
-    prompt_router = (response.trace or {}).get("promptRouter")
-    if isinstance(prompt_router, dict) and prompt_router.get("invokedModelId"):
-        model = prompt_router["invokedModelId"]
+    model = _prompt_router_model(response.trace) or model
 
     # resolve choice
     choice = ChatCompletionChoice(
@@ -1455,31 +1487,36 @@ def model_output_from_response(
         ),
     )
 
-    # Compute usage. Converse reports cache reads/writes separately from
-    # inputTokens, matching ModelUsage's convention that input_tokens excludes
-    # both and total_tokens sums all four.
-    input_tokens = response.usage.inputTokens
-    cache_read_tokens = response.usage.cacheReadInputTokens
-    cache_write_tokens = response.usage.cacheWriteInputTokens
-    output_tokens = response.usage.outputTokens
-    total_tokens = (
-        input_tokens
-        + (cache_read_tokens or 0)
-        + (cache_write_tokens or 0)
-        + output_tokens
-    )
-
     # return ModelOutput
     return ModelOutput(
-        model=model,
-        choices=[choice],
-        usage=ModelUsage(
-            input_tokens=input_tokens,
-            input_tokens_cache_read=cache_read_tokens,
-            input_tokens_cache_write=cache_write_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-        ),
+        model=model, choices=[choice], usage=_converse_model_usage(response.usage)
+    )
+
+
+def _prompt_router_model(trace: dict[str, Any] | None) -> str | None:
+    """The model a prompt router reports it invoked (an ARN), if any."""
+    prompt_router = (trace or {}).get("promptRouter")
+    if isinstance(prompt_router, dict) and prompt_router.get("invokedModelId"):
+        return str(prompt_router["invokedModelId"])
+    return None
+
+
+def _converse_model_usage(usage: ConverseUsage) -> ModelUsage:
+    """Convert Converse usage to `ModelUsage`.
+
+    Converse reports cache reads/writes separately from inputTokens, matching
+    ModelUsage's convention that input_tokens excludes both and total_tokens
+    sums all four.
+    """
+    return ModelUsage(
+        input_tokens=usage.inputTokens,
+        input_tokens_cache_read=usage.cacheReadInputTokens,
+        input_tokens_cache_write=usage.cacheWriteInputTokens,
+        output_tokens=usage.outputTokens,
+        total_tokens=usage.inputTokens
+        + (usage.cacheReadInputTokens or 0)
+        + (usage.cacheWriteInputTokens or 0)
+        + usage.outputTokens,
     )
 
 
