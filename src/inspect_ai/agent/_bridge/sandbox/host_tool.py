@@ -378,8 +378,13 @@ async def _execute_granted(
         sample.execution_observer if sample is not None else null_execution_observer()
     )
     # a tool can compromise the process, so store the response that
-    # requested it first, as execute_tools does for each stage
-    await store_boundary()
+    # requested it first, as execute_tools does for each stage; a failed
+    # write fails the sample, not just this call
+    try:
+        await store_boundary()
+    except Exception as ex:
+        bridge.request_fail(ex)
+        raise
     call_start = sample_clock()
     recorded = False
     scope = anyio.CancelScope()

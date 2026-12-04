@@ -142,6 +142,7 @@ from inspect_ai.log import EvalLog, read_eval_log, resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._log import EvalSample
 from inspect_ai.log._samples import _sample_active
+from inspect_ai.log._tamper_evident import TamperEvidentStoreError
 from inspect_ai.log._transcript import Transcript, _transcript, transcript
 from inspect_ai.model._call_tools import parse_tool_call
 from inspect_ai.model._chat_message import (
@@ -9959,6 +9960,25 @@ async def test_host_tool_stores_before_it_runs() -> None:
         await call_host_tool(bridge)("host", "read_file", {"path": "x"})
 
     assert order == ["boundary", "tool"]
+
+
+async def test_host_tool_store_failure_fails_the_sample() -> None:
+    """A failed store write before a bridged host tool fails the sample, and the tool does not run."""
+    tool = AsyncMock(return_value="contents")
+    error = TamperEvidentStoreError("The store refused the write.")
+    bridge = sandbox_bridge_with_tool(tool, None, require_proposal=False)
+
+    with (
+        patch(
+            "inspect_ai.agent._bridge.sandbox.host_tool.store_boundary",
+            AsyncMock(side_effect=error),
+        ),
+        pytest.raises(TamperEvidentStoreError),
+    ):
+        await call_host_tool(bridge)("host", "read_file", {"path": "x"})
+
+    tool.assert_not_awaited()
+    assert bridge._failure is error
 
 
 async def _one_at_a_time(funcs: list[Callable[[], Awaitable[Any]]]) -> list[Any]:
