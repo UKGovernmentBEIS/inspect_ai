@@ -11,6 +11,7 @@ the same way. The first tests check that a call with no sidecar is unchanged.
 """
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -30,6 +31,7 @@ from test_helpers.stand_in_sidecar import (
     StandInSidecar,
     Turn,
 )
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
@@ -47,6 +49,7 @@ from inspect_ai._sentinel._sidecar._received import (
     receiving_call,
     request_id_to_reuse,
     route_fetch_to_sidecar,
+    timeout_left,
 )
 from inspect_ai._sentinel._sidecar._review import (
     FAILED_TRY_HEADER,
@@ -77,6 +80,7 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
+from inspect_ai.model._model import ConnectionSlot
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers.anthropic import AnthropicAPI
@@ -84,6 +88,7 @@ from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, ToolCall, ToolCallContent, ToolCallView, tool
 from inspect_ai.tool._tool_call import substitute_tool_call_content
+from inspect_ai.util._concurrency import ResizableLimiter
 from inspect_ai.util._limit import UnmeteredCallError, cost_limit
 
 _LOOKED_UP: list[str] = []
@@ -1859,6 +1864,213 @@ def test_an_answer_at_a_generate_stage_that_came_too_late_says_what_it_was_about
 
 
 # --- a call paused at its request ---------------------------------------------
+
+
+@dataclass
+class _WatchingSidecar(ReviewingSidecar):
+    """A reviewing stand-in that says when model calls under two `x-irid`s have reached it.
+
+    With `hold_until_cancelled`, it holds every model call after the first
+    until Inspect has cancelled a paused call at the sidecar.
+    """
+
+    hold_until_cancelled: bool = False
+    irids: list[str] = field(default_factory=list)
+    _events: dict[str, anyio.Event] = field(default_factory=dict)
+
+    def event(self, name: str) -> anyio.Event:
+        # made on first use, in the eval's event loop
+        if name not in self._events:
+            self._events[name] = anyio.Event()
+        return self._events[name]
+
+    async def _handle_async(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.path in _MODEL_ROUTES:
+            irid = request.headers.get("x-irid", "")
+            if irid not in self.irids:
+                self.irids.append(irid)
+            if len(self.irids) >= 2:
+                self.event("arrived").set()
+            if self.hold_until_cancelled and irid != self.irids[0]:
+                await self.event("cancelled").wait()
+        response = await super()._handle_async(request)
+        if request.url.path == ENDPOINT and self.cancelled:
+            self.event("cancelled").set()
+        return response
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai-api"])
+def test_a_call_a_person_is_deciding_leaves_its_connection_to_other_samples(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One connection to the model, and two samples running. The first
+    # sample's call is paused for a person, who answers only once the second
+    # sample has called the model. A paused call holding the connection would
+    # keep the second sample waiting until the person gave up.
+    stand_in = _WatchingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn(), Turn()])
+
+    async def other_sample_called() -> None:
+        with anyio.fail_after(10):
+            await stand_in.event("arrived").wait()
+
+    person = Person("approve", meanwhile=other_sample_called)
+    person.install(monkeypatch)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?") for _ in range(2)],
+        solver=[use_tools(weather()), generate()],
+        # a watchdog, so a slot that is never given back fails the test
+        time_limit=60,
+    )
+
+    [log] = inspect_eval(
+        task,
+        model=_model(stand_in, provider),
+        display="none",
+        sentinel_proxy="auto",
+        max_connections=1,
+        max_samples=2,
+    )
+
+    assert log.status == "success", log.error
+    assert log.samples is not None and len(log.samples) == 2
+    assert all(sample.error is None and sample.limit is None for sample in log.samples)
+    # the person answered, rather than giving up waiting, so the call ran
+    assert len(person.asked) == 1
+    assert _LOOKED_UP == ["Oslo"]
+
+
+def test_a_sample_ended_while_a_person_decides_doesnt_wait_for_a_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One connection, three samples, two running at once. The first sample's
+    # call is paused for a person. Once the second sample has the connection,
+    # the first sample is ended while the person decides. The stand-in holds
+    # the second sample's call until the paused call is cancelled at the
+    # sidecar, so ending the first sample mustn't wait for the connection the
+    # second holds. The third sample gets the connection after both.
+    stand_in = _WatchingSidecar(
+        pauses=["tool_call"],
+        turns=[_OSLO, Turn(text="Done."), Turn(text="Done.")],
+        hold_until_cancelled=True,
+    )
+
+    async def end_the_sample() -> None:
+        with anyio.fail_after(10):
+            await stand_in.event("arrived").wait()
+        active = sample_active()
+        assert active is not None
+        active.interrupt("cancel")
+        await anyio.sleep_forever()
+
+    person = Person("approve", meanwhile=end_the_sample)
+    person.install(monkeypatch)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?") for _ in range(3)],
+        solver=[use_tools(weather()), generate()],
+        # a watchdog, so a call that waits for the connection fails the test
+        time_limit=60,
+    )
+
+    [log] = inspect_eval(
+        task,
+        model=_model(stand_in),
+        display="none",
+        sentinel_proxy="auto",
+        max_connections=1,
+        max_samples=2,
+    )
+
+    assert log.status == "success", log.error
+    assert log.samples is not None and len(log.samples) == 3
+    assert all(sample.limit is None for sample in log.samples)
+    assert len(person.asked) == 1
+    assert stand_in.cancelled == [stand_in.irids[0]]
+    # the reviewed sample was cancelled, and the other two finished
+    [ended] = [sample for sample in log.samples if sample.error is not None]
+    done = [sample for sample in log.samples if sample.error is None]
+    assert [sample.output.completion for sample in done] == ["Done.", "Done."]
+    assert ended.output.completion != "Done."
+    assert _LOOKED_UP == []
+
+
+@skip_if_trio
+async def test_a_review_cancelled_by_asyncio_doesnt_wait_for_the_connection() -> None:
+    # asyncio's `Task.cancel()` cancels once, so a cancelled review that took
+    # its connection slot again would wait for whoever holds it. Here that
+    # holder waits for the review to end.
+    limiter = ResizableLimiter(1)
+    slot = ConnectionSlot(limiter)
+    in_review = anyio.Event()
+    sibling_holds = anyio.Event()
+    review_ended = anyio.Event()
+
+    async def review() -> None:
+        # the review's own task takes the slot, as the model call's does
+        await slot.acquire()
+        try:
+            async with review_module.connection_freed(ReceivedCall(connection=slot)):
+                in_review.set()
+                await anyio.sleep_forever()
+        finally:
+            review_ended.set()
+
+    async def sibling() -> None:
+        async with limiter:
+            sibling_holds.set()
+            await review_ended.wait()
+
+    task = asyncio.ensure_future(review())
+    try:
+        with anyio.fail_after(5):
+            await in_review.wait()
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(sibling)
+                await sibling_holds.wait()
+                task.cancel()
+                await review_ended.wait()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not slot.held
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_the_wait_to_take_the_connection_again_isnt_the_calls_time() -> None:
+    # The call's `timeout` counts its own time, and not the time it waited for
+    # another call to give back the model's one connection after a person
+    # decided.
+    limiter = ResizableLimiter(1)
+    slot = ConnectionSlot(limiter)
+    await slot.acquire()
+    received = ReceivedCall(connection=slot, timeout=60)
+    received.began = time.monotonic()
+    sibling_holds = anyio.Event()
+    decided = anyio.Event()
+
+    async def sibling() -> None:
+        async with limiter:
+            sibling_holds.set()
+            await decided.wait()
+            await anyio.sleep(0.5)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            async with review_module.connection_freed(received):
+                tasks.start_soon(sibling)
+                await sibling_holds.wait()
+                decided.set()
+
+    assert slot.held
+    assert received.connection_wait >= 0.5
+    waited = time.monotonic() - received.began
+    left = timeout_left(received)
+    assert left is not None
+    assert left == pytest.approx(60 - waited + received.connection_wait, abs=0.05)
+    await slot.release()
 
 
 def test_a_call_paused_at_its_request_is_resent_for_the_provider(

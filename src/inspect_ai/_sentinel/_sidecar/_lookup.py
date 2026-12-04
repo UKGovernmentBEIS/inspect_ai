@@ -492,7 +492,7 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                 # has paused it. No connection waits for the person. Inspect
                 # shows the person the question, sends their answer, and then
                 # asks the sidecar for the call's state again.
-                from ._review import ask_person, mark_paused
+                from ._review import ask_person, connection_freed, mark_paused
 
                 # If the provider had the request, a question means that
                 # the provider has replied. Inspect may never have seen the
@@ -502,7 +502,8 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                 # wait.
                 provider_has_request = False
                 mark_paused(received)
-                await ask_person(received)
+                async with connection_freed(received):
+                    await ask_person(received)
                 continue
             if (
                 replied
