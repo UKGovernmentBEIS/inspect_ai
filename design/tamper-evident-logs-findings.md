@@ -591,10 +591,11 @@ What no findings shows:
 - A retry's `prior_eval_id` is a claim by the retry's eval host. The earlier
   eval's records are protected, so a wrong id gives a finding for each
   reused sample.
-- The checker does not compare the eval spec and plan, each sample's
-  messages, output and error, the sample summaries' fields other than
-  their scores, the score reductions, invalidation,
-  `log_updates`, or the eval's error.
+- The checker compares only each sample's events and which samples the
+  `.eval` file has. It does not compare the sample `scores` field, the
+  sample summaries, the eval's status, stats and results, the eval spec
+  and plan, each sample's messages, output and error, the score
+  reductions, invalidation, `log_updates`, or the eval's error.
 - The checker reads only `.eval` files (`_eval_files` lists
   `formats=["eval"]`). A `.json` log in the log directory, such as a copy
   with edited scores, is not checked and gives no finding.
@@ -613,12 +614,6 @@ Stopped runs:
   closing record, status `started`) gives a `not_logged` line, not a
   finding. A sample that such an eval copied from its prior log gives no
   line.
-- In the same case (no eval closing record, `.eval` file still `started`),
-  a summary row for a sample listed as `not_logged` is not checked: the
-  checker skips the sample before the summary checks. An added row with
-  any scores gives no finding, and `samples_df` and the viewer list the sample with
-  those scores. An honest run writes a sample and its summary row in the
-  same flush, so an honest `not_logged` sample has no summary row.
 - A retry with no eval closing record has no `logged` list, so a copied
   sample deleted from its `.eval` file, or a prior eval's sample added to
   it, is not reported.
@@ -648,11 +643,11 @@ Rescores:
   gives no finding: that copy names no rescore (or an earlier one), and matches the
   original run's records. The rescore shows only as a `rescored` line. The
   store does not record which rescore a `.eval` file must name.
-- A rescore without the store option gives findings, as any other change
-  to the scores or events does.
+- A rescore without the store option gives `event_mismatch`, as any other
+  change to the events does.
 - The rescore does not check its input. An input edited before the
-  rescore still gives a finding, because the checker checks the sample's
-  other events and kept scores against the original records. An edit that
+  rescore still gives a finding when it changed an event, because the
+  checker checks the sample's other events against the original records. An edit that
   the rescore replaces, such as a score that an overwrite drops, leaves
   nothing in the output to report.
 

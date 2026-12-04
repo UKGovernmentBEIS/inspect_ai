@@ -331,7 +331,7 @@ If the command cannot read or parse a record, or cannot rebuild a sample's event
 
 The command prints one of three results on its last lines:
 
--   **No evidence of tampering.** The command found no finding, and no sample in the store stopped before completion. It exits with 0. A sample attempt that stopped before its first write is not in the store, so the checker cannot see it.
+-   **No evidence of tampering.** The command found no finding, and no sample in the store stopped before completion. It exits with 0. A sample attempt that stopped before its first write has no records. If its eval has a closing record, the closing record lists the attempt, and the checker lists the attempt as `stopped` and the sample as inconclusive. If its eval has no closing record, the checker cannot see the attempt.
 -   **No evidence of tampering, but N samples inconclusive.** The command found no finding, but N samples in the store stopped before completion, or are listed as `not_logged`. A sample stays inconclusive unless a later retry of its eval closed it. The command lists each one on an `inconclusive` line. It exits with 0.
 -   **Evidence of tampering detected.** The command found at least one finding. It exits with 1.
 
