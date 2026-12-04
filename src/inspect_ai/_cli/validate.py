@@ -3,11 +3,10 @@
 import click
 
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.log._log import EvalResults
 
 
 @click.command("validate")
-@click.argument("log_dir", type=str, required=False)
+@click.argument("log_dir", type=str)
 @click.option(
     "--store",
     type=str,
@@ -23,23 +22,10 @@ from inspect_ai.log._log import EvalResults
     default=False,
     help="List every record with its arrival time.",
 )
-@click.option(
-    "--nonce",
-    "nonce_eval_id",
-    type=str,
-    default=None,
-    metavar="EVAL_ID",
-    help="Print only the nonce of eval EVAL_ID, from its start record, and "
-    "check nothing (no LOG_DIR). `inspect score --tamper-evident-store` reads "
-    "it from the INSPECT_TAMPER_EVIDENT_NONCE environment variable. Anyone "
-    "with the nonce can rescore the eval, so give it only to the host that "
-    "runs the rescore.",
-)
 def validate_command(
-    log_dir: str | None,
+    log_dir: str,
     store: str,
     verbose: bool,
-    nonce_eval_id: str | None,
 ) -> None:
     """Check tamper-evident logs: compare the .eval files in LOG_DIR with the tamper-evident store.
 
@@ -50,7 +36,6 @@ def validate_command(
     from inspect_ai.log._tamper_evident import store_from_url
     from inspect_ai.log._tamper_evident._validate import (
         NewerStoreVersionError,
-        read_eval_nonce,
         validate_store,
     )
 
@@ -58,17 +43,6 @@ def validate_command(
         tamper_evident_store = store_from_url(store)
     except ValueError as ex:
         raise click.BadParameter(str(ex), param_hint="'--store'") from ex
-
-    if nonce_eval_id is not None:
-        if log_dir is not None:
-            raise click.UsageError("--nonce takes no LOG_DIR.")
-        try:
-            click.echo(read_eval_nonce(tamper_evident_store, nonce_eval_id))
-        except (ValueError, NewerStoreVersionError) as ex:
-            raise PrerequisiteError(str(ex)) from ex
-        return
-    if log_dir is None:
-        raise click.UsageError("Missing argument 'LOG_DIR'.")
 
     try:
         report = validate_store(tamper_evident_store, log_dir)
@@ -92,15 +66,6 @@ def validate_command(
                 f"prior_without_file {eval_id}: No .eval file; {later_id} names "
                 "it as its prior eval."
             )
-    for rescore in report.rescores:
-        click.echo(
-            f"rescored {rescore.eval_id} by {rescore.rescore_id} at "
-            f"{rescore.arrival.isoformat()} ({rescore.action})"
-        )
-    for eval_id, results in {
-        r.eval_id: r.original_results for r in report.rescores
-    }.items():
-        click.echo(f"original_results {eval_id}: {_results_line(results)}")
     for finding in report.findings:
         click.echo(
             f"{finding.kind} {finding.key or finding.eval_id or ''}: {finding.message}"
@@ -112,17 +77,6 @@ def validate_command(
     if not report.passed:
         raise PrerequisiteError(summary)
     click.echo(f"{summary}\n{CHECKED}")
-
-
-def _results_line(results: EvalResults | None) -> str:
-    """Each scorer's metrics, as ``<scorer> <metric>=<value>``."""
-    if results is None:
-        return "none (no eval closing record, or it has no results)"
-    return ", ".join(
-        f"{score.name} {metric.name}={metric.value}"
-        for score in results.scores
-        for metric in score.metrics.values()
-    )
 
 
 CHECKED = (

@@ -9,11 +9,6 @@ exist, the eval's status, stats and results) match it, and that each
 sample summary has its sample's scores, not that the run was honest: records
 written after a compromise pass too. Other .eval fields (for example sample
 messages and output, the summaries' other fields) are not checked.
-
-A rescored .eval file names its latest rescore in each sample's events. Its
-expected samples are the original run's, with each rescore of the chain
-applied by ``inspect score``'s own functions; its results come from the
-latest rescore's closing record.
 """
 
 import json
@@ -22,17 +17,11 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
-from functools import reduce
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from inspect_ai._eval.score import (
-    ScoreAction,
-    _get_updated_events,
-    _get_updated_scores,
-)
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
@@ -45,7 +34,7 @@ from inspect_ai.log._file import (
     read_eval_log_sample,
     read_eval_log_sample_summaries,
 )
-from inspect_ai.log._log import EvalResults, EvalSample, EvalSampleSummary
+from inspect_ai.log._log import EvalSample, EvalSampleSummary
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import BufferRows
 from inspect_ai.log._recorders.eval import (
@@ -61,18 +50,12 @@ from inspect_ai.scorer._metric import Score
 
 from ._records import (
     CLOSING,
-    RESCORES,
     START,
     STORE_VERSION,
     EvalClosingRecord,
-    RescoreClosingRecord,
-    RescoreRef,
-    RescoreSampleRecord,
-    RescoreStartRecord,
     SampleClosingRecord,
     SampleRecord,
     StartRecord,
-    latest_marker,
 )
 from ._store import RecordVersion, TamperEvidentStore, sample_key_part, url_path
 
@@ -93,8 +76,6 @@ FindingKind = Literal[
     "unstored_sample",
     "score_mismatch",
     "eval_mismatch",
-    "missing_rescore",
-    "rescore_mismatch",
     "summary_mismatch",
     "record_version",
 ]
@@ -117,16 +98,6 @@ class StoredRecordInfo(BaseModel):
     """When the store recorded the record's arrival (the host cannot set it)."""
 
 
-class RescoreInfo(BaseModel):
-    eval_id: str
-    rescore_id: str
-    arrival: datetime
-    """When the store recorded the rescore's start record."""
-    action: ScoreAction
-    original_results: EvalResults | None
-    """The eval closing record's results (None without one)."""
-
-
 class ValidationReport(BaseModel):
     evals: list[str]
     records: list[StoredRecordInfo]
@@ -146,9 +117,6 @@ class ValidationReport(BaseModel):
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
     deletes these files, but eval-host keys can forge a later eval that
     names any eval."""
-    rescores: list[RescoreInfo] = []
-    """Each rescore with a start record, oldest first. Listed, not findings:
-    a rescore is a claim by whoever could add to the store."""
 
     @property
     def passed(self) -> bool:
@@ -156,7 +124,6 @@ class ValidationReport(BaseModel):
 
 
 _EvalRecord = StartRecord | SampleRecord | SampleClosingRecord | EvalClosingRecord
-_RescoreRecord = RescoreStartRecord | RescoreSampleRecord | RescoreClosingRecord
 
 
 class _FinalAttempt(NamedTuple):
@@ -180,21 +147,6 @@ class _StoredEval(NamedTuple):
     """The start record's nonce (None without a start record)."""
 
 
-class _StoredRescore(NamedTuple):
-    """One rescore's records, checked."""
-
-    findings: list[Finding]
-    start: RescoreStartRecord | None
-    closing: RescoreClosingRecord | None
-    samples: dict[str, RescoreSampleRecord]
-    """By ``<sample-id>.<epoch>``."""
-
-
-class _RescoreStep(NamedTuple):
-    action: ScoreAction
-    record: RescoreSampleRecord
-
-
 class _ToCompare(NamedTuple):
     """A .eval sample and the closed attempt it is compared with."""
 
@@ -202,9 +154,6 @@ class _ToCompare(NamedTuple):
     """For findings."""
     note: str
     """For messages."""
-    source: str
-    """The eval that closed the attempt: the file's eval, or an earlier one
-    for a reused sample."""
     final: _FinalAttempt
 
 
@@ -259,24 +208,10 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
         """
         return store.read(key, by_key[key][0].version)
 
-    # group keys by eval id (the first part), and rescore
-    # keys ("rescores/<eval-id>/<rescore-id>/<last>") by eval and rescore id
+    # group keys by eval id (the first part)
     evals: dict[str, list[str]] = defaultdict(list)
-    rescore_keys: dict[tuple[str, str], list[str]] = defaultdict(list)
     for key in by_key:
-        parts = key.split("/")
-        if parts[0] != RESCORES:
-            evals[parts[0]].append(key)
-        elif len(parts) == 4:
-            rescore_keys[(parts[1], parts[2])].append(parts[3])
-        else:
-            findings.append(
-                Finding(
-                    kind="malformed_record",
-                    key=_display_key(store, key),
-                    message="Not a key a rescore writes.",
-                )
-            )
+        evals[key.split("/")[0]].append(key)
 
     eval_files = _eval_files(log_dir)
     findings.extend(
@@ -292,21 +227,10 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
         eval_id: _read_eval(eval_id, keys, read)
         for eval_id, keys in sorted(evals.items())
     }
-    rescores = {
-        (eval_id, rescore_id): _read_rescore(
-            eval_id,
-            rescore_id,
-            lasts,
-            read,
-            stored[eval_id].nonce if eval_id in stored else None,
-        )
-        for (eval_id, rescore_id), lasts in sorted(rescore_keys.items())
-    }
-    # every .eval file with the eval id (for example an original and its
-    # rescored copy)
+    # every .eval file with the eval id (for example an original and a copy)
     compared = {
         eval_id: [
-            _compare_eval_file(eval_id, stored, rescores, eval_file)
+            _compare_eval_file(eval_id, stored, eval_file)
             for eval_file in eval_files.get(eval_id, [None])
         ]
         for eval_id in stored
@@ -319,7 +243,6 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
             *(f for c in compared[eval_id] for f in c.findings),
         ]
     )
-    findings.extend(f for r in rescores.values() for f in r.findings)
 
     return ValidationReport(
         evals=sorted(evals),
@@ -335,14 +258,7 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
         samples_compared=sum(
             c.samples_compared for cs in compared.values() for c in cs
         ),
-        stopped=[
-            *(key for e in stored.values() for key in e.stopped),
-            *(
-                _rescore_name(*ids)
-                for ids, r in rescores.items()
-                if r.start is not None and r.closing is None
-            ),
-        ],
+        stopped=[key for e in stored.values() for key in e.stopped],
         not_logged=[
             key for cs in compared.values() for c in cs for key in c.not_logged
         ],
@@ -352,45 +268,7 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
             for c in cs
             if c.named_by
         },
-        rescores=sorted(
-            (
-                RescoreInfo(
-                    eval_id=eval_id,
-                    rescore_id=rescore_id,
-                    arrival=by_key[f"{_rescore_name(eval_id, rescore_id)}/{START}"][
-                        0
-                    ].arrival,
-                    action=r.start.action,
-                    original_results=_original_results(stored.get(eval_id)),
-                )
-                for (eval_id, rescore_id), r in rescores.items()
-                if r.start is not None
-            ),
-            key=lambda info: (info.arrival, info.rescore_id),
-        ),
     )
-
-
-def read_eval_nonce(store: TamperEvidentStore, eval_id: str) -> str:
-    """The eval's nonce, from the latest version of its start record.
-
-    A rescore of the eval writes it in each record. A second version is an
-    ``overwrite`` finding, and a rescore with its nonce gets ``nonce``
-    findings. Needs the validator's read access.
-
-    Raises:
-       ValueError: The store has no readable start record for the eval.
-       NewerStoreVersionError: The start record has a later store format
-          version than this inspect_ai reads.
-    """
-    key = f"{eval_id}/{START}"
-    try:
-        body = store.read(key, None)
-    except Exception as ex:
-        raise ValueError(
-            f"Cannot read the start record of eval {eval_id}: {ex}"
-        ) from ex
-    return _parse_record(StartRecord, key, body).nonce
 
 
 def _display_key(store: TamperEvidentStore, key: str) -> str:
@@ -529,15 +407,12 @@ class _Compared(NamedTuple):
 def _compare_eval_file(
     eval_id: str,
     evals: Mapping[str, _StoredEval],
-    rescores: Mapping[tuple[str, str], _StoredRescore],
     eval_file: str | None,
 ) -> _Compared:
     """Compare a .eval file of the eval with its records.
 
     A .eval sample with no closed attempt of its own is one a retry reused:
-    it is compared with the records of the earlier eval that ran it. A
-    rescored sample is compared with its records after the rescores its
-    markers name.
+    it is compared with the records of the earlier eval that ran it.
     """
     findings: list[Finding] = []
 
@@ -581,7 +456,6 @@ def _compare_eval_file(
         _ToCompare(
             f"{eval_id}/{sample_part}/{final.closing.sample.attempt}",
             "",
-            eval_id,
             final,
         )
         for sample_part, final in stored.final_attempts.items()
@@ -633,7 +507,6 @@ def _compare_eval_file(
             _ToCompare(
                 f"{eval_id}/{sample_part}",
                 f" (reused from {source}/{sample_part}/{final.closing.sample.attempt})",
-                source,
                 final,
             )
         )
@@ -660,10 +533,7 @@ def _compare_eval_file(
             )
 
     compared = 0
-    # the latest rescore of this eval each sample names (None: not rescored)
-    file_rescores: set[RescoreRef | None] = set()
-    prior_path = list(_prior_evals(evals, eval_id))
-    for key, note, source, final in to_compare:
+    for key, note, final in to_compare:
         ref = final.closing.sample
         try:
             logged = read_eval_log_sample(
@@ -717,34 +587,8 @@ def _compare_eval_file(
                     f"the sample has {json.dumps(sample_ids)}{note}.",
                     key,
                 )
-        marker = latest_marker(logged.events)
-        latest = marker.rescore if marker else None
-        file_rescores.add(latest if latest and latest.eval_id == eval_id else None)
-        chain = _rescore_chain(
-            rescores,
-            latest,
-            sample_key_part(ref.sample_id, ref.epoch),
-            set(prior_path[: prior_path.index(source) + 1]),
-        )
-        if isinstance(chain, str):
-            finding("missing_rescore", f"{chain}{note}", key)
-            continue
-        if chain:
-            names = ", ".join(step.record.rescore_id for step in chain)
-            note = f"{note} (after rescores {names})"
-        expected = reduce(
-            _rescored,
-            chain,
-            EvalSample(
-                id=ref.sample_id,
-                epoch=ref.epoch,
-                input="",
-                target="",
-                scores={k: v.score for k, v in final.closing.scores.items()},
-                events=final.events or [],
-            ),
-        )
-        if changed := _changed_keys(logged.scores or {}, expected.scores or {}):
+        closing_scores = {k: v.score for k, v in final.closing.scores.items()}
+        if changed := _changed_keys(logged.scores or {}, closing_scores):
             finding(
                 "score_mismatch",
                 f"Scores {changed} differ from the sample closing record's{note}.",
@@ -754,36 +598,11 @@ def _compare_eval_file(
         if final.events is None:
             continue
         compared += 1
-        if difference := _compare_events(logged, expected.events):
+        if difference := _compare_events(logged, final.events):
             finding("event_mismatch", f"{difference}{note}", key)
 
-    # status and stats come from the eval closing record, results from the
-    # closing record of the latest rescore the samples name
-    mixed = len(file_rescores) > 1
-    if mixed:
-        latest_names = sorted(
-            _rescore_name(r.eval_id, r.rescore_id) if r else "none"
-            for r in file_rescores
-        )
-        finding(
-            "rescore_mismatch",
-            f"The samples of {eval_file} name different latest rescores: "
-            f"{latest_names}.",
-        )
-    file_rescore = None if mixed else next(iter(file_rescores), None)
-
-    def compare(source: str, closing: BaseModel, fields: set[str]) -> None:
-        closing_fields = closing.model_dump(mode="json", include=fields)
-        if changed := sorted(
-            f for f in fields if not _same_json(header.get(f), closing_fields.get(f))
-        ):
-            finding(
-                "eval_mismatch",
-                f"The .eval file's {changed} differ from the {source}'s.",
-            )
-
     # a .eval file that is not still "started" was finished, and the eval
-    # (or the rescore) writes its closing record before or after that
+    # writes its closing record before or after that
     if stored.closing is None:
         if header["status"] != "started":
             finding(
@@ -791,139 +610,18 @@ def _compare_eval_file(
                 f"The .eval file's status is {header['status']}, and the store "
                 "has no eval closing record.",
             )
-    else:
-        compare(
-            "eval closing record",
-            stored.closing,
-            {"status", "stats"} | (set() if mixed or file_rescore else {"results"}),
+    elif changed := sorted(
+        f
+        for f in ("results", "stats", "status")
+        if not _same_json(
+            header.get(f), stored.closing.model_dump(mode="json", include={f}).get(f)
         )
-    rescore = file_rescore and rescores.get(
-        (file_rescore.eval_id, file_rescore.rescore_id)
-    )
-    # a rescore not in the store has a missing_rescore finding
-    if rescore and rescore.start is not None:
-        assert file_rescore is not None
-        name = _rescore_name(file_rescore.eval_id, file_rescore.rescore_id)
-        if rescore.closing is not None:
-            compare(f"rescore closing record ({name})", rescore.closing, {"results"})
-        elif header["status"] != "started":
-            finding(
-                "missing_eval_closing",
-                f"The .eval file's status is {header['status']}, and its "
-                f"samples name rescore {name}, which has no closing record.",
-            )
+    ):
+        finding(
+            "eval_mismatch",
+            f"The .eval file's {changed} differ from the eval closing record's.",
+        )
     return _Compared(findings, compared, not_logged=not_logged)
-
-
-def _rescore_name(eval_id: str, rescore_id: str) -> str:
-    return f"{RESCORES}/{eval_id}/{rescore_id}"
-
-
-def _original_results(stored: _StoredEval | None) -> EvalResults | None:
-    return stored.closing.results if stored and stored.closing else None
-
-
-def _read_rescore(
-    eval_id: str,
-    rescore_id: str,
-    lasts: list[str],
-    read: Callable[[str], bytes],
-    eval_nonce: str | None,
-) -> _StoredRescore:
-    """Read and check one rescore's records (``lasts``: the last key parts).
-
-    Each record must have the eval's nonce (``eval_nonce``; None when the
-    store has no start record of the eval, and then it is not checked).
-    """
-    name = _rescore_name(eval_id, rescore_id)
-    findings: list[Finding] = []
-
-    def finding(kind: FindingKind, message: str, key: str) -> None:
-        findings.append(Finding(kind=kind, eval_id=eval_id, key=key, message=message))
-
-    stored: dict[str, _RescoreRecord] = {}
-    for last in lasts:
-        key = f"{name}/{last}"
-        record_type: type[_RescoreRecord] = (
-            RescoreStartRecord
-            if last == START
-            else RescoreClosingRecord
-            if last == CLOSING
-            else RescoreSampleRecord
-        )
-        try:
-            stored[last] = _parse_record(record_type, key, read(key))
-        except _NoVersion as ex:
-            finding("record_version", str(ex), key)
-        except ValueError as ex:
-            finding("malformed_record", f"Cannot read it: {_first_error(ex)}", key)
-
-    findings.extend(
-        Finding(
-            kind="nonce",
-            eval_id=eval_id,
-            key=f"{name}/{last}",
-            message="Nonce differs from the eval's start record's.",
-        )
-        for last, record in stored.items()
-        if eval_nonce is not None and record.nonce != eval_nonce
-    )
-    start = stored.pop(START, None)
-    if start is None:
-        finding("missing_start", "No start record.", name)
-        return _StoredRescore(findings, None, None, {})
-    assert isinstance(start, RescoreStartRecord)
-    closing = stored.pop(CLOSING, None)
-    assert closing is None or isinstance(closing, RescoreClosingRecord)
-    samples = {
-        last: record
-        for last, record in stored.items()
-        if isinstance(record, RescoreSampleRecord)
-    }
-    return _StoredRescore(findings, start, closing, samples)
-
-
-def _rescore_chain(
-    rescores: Mapping[tuple[str, str], _StoredRescore],
-    latest: RescoreRef | None,
-    sample_part: str,
-    eval_ids: set[str],
-) -> list[_RescoreStep] | str:
-    """The rescores to apply to the sample, oldest first, or why they cannot be.
-
-    Each must be a rescore of one of ``eval_ids``: the evals the sample's
-    copy came through.
-    """
-    chain: list[_RescoreStep] = []
-    ref = latest
-    while ref is not None:
-        name = _rescore_name(ref.eval_id, ref.rescore_id)
-        if ref.eval_id not in eval_ids:
-            return (
-                f"The sample names rescore {name}, of an eval this copy of the "
-                "sample did not come through."
-            )
-        rescore = rescores.get((ref.eval_id, ref.rescore_id))
-        if rescore is None or rescore.start is None:
-            return f"The sample names rescore {name}, which is not in the store."
-        record = rescore.samples.get(sample_part)
-        if record is None:
-            return f"The sample names rescore {name}, which has no record of it."
-        if any(step.record is record for step in chain):
-            return f"The sample's rescores name each other in a loop at {name}."
-        chain.append(_RescoreStep(rescore.start.action, record))
-        ref = record.built_on
-    return chain[::-1]
-
-
-def _rescored(sample: EvalSample, step: _RescoreStep) -> EvalSample:
-    """The sample after one rescore, as ``inspect score`` changes it."""
-    return sample.model_copy(
-        update={
-            "scores": _get_updated_scores(sample, step.record.scores, step.action),
-            "events": _get_updated_events(sample, step.record.events, step.action),
-        }
-    )
 
 
 def _earlier_attempt(

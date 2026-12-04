@@ -35,9 +35,6 @@ All keys are under the store prefix:
 <eval-id>/closing
 <eval-id>/<sample-id>.<epoch>/<attempt>/<seq>
 <eval-id>/<sample-id>.<epoch>/<attempt>/closing
-rescores/<eval-id>/<rescore-id>/start
-rescores/<eval-id>/<rescore-id>/<sample-id>.<epoch>
-rescores/<eval-id>/<rescore-id>/closing
 ```
 
 The records are JSON models in `src/inspect_ai/log/_tamper_evident/_records.py`.
@@ -46,8 +43,7 @@ keeps only in memory, and `version`, the store format version that wrote it
 (`STORE_VERSION`, now 1).
 
 Compatibility: the validator reads every store format version from 1 to its
-own `STORE_VERSION`, record by record, so one store (and one rescore chain)
-can hold records of several versions. A change to a record's format raises
+own `STORE_VERSION`, record by record, so one store can hold records of several versions. A change to a record's format raises
 `STORE_VERSION` and keeps the reading of the earlier versions. A record with
 a later version stops the validator (`NewerStoreVersionError`; the CLI says
 to upgrade inspect_ai), since it cannot read it; eval-host keys can stop
@@ -67,8 +63,6 @@ version 1 records and their `.eval` file
   attempt the eval started (`samples`), and `logged`, the
   `<sample-id>.<epoch>` of each sample in its `.eval` file when the eval
   finished.
-- `RescoreStartRecord`, `RescoreSampleRecord` and `RescoreClosingRecord`: see
-  [How a rescore writes](#how-a-rescore-writes).
 
 A sample id in a key is URL-encoded with `quote(safe="")`, so a `/` in the id
 cannot add a key level. The epoch is the digits after the last `.`, so a `.`
@@ -202,34 +196,11 @@ The eval closing record's `logged` list is the key of each sample in
 So a pruned record, and an admission copy that failed or was cancelled
 before its summary, are not listed.
 
-## How a rescore writes
+## Rescores
 
-`inspect score` and `score()` take `--tamper-evident-store` and
-`tamper_evident_store`. A rescore writes with the eval's nonce, which it
-takes from the `INSPECT_TAMPER_EVIDENT_NONCE` environment variable, never
-from a CLI option. It fails before it scores when the option is set and the
-variable is not. `inspect validate --nonce <eval-id> --store ...` reads the
-nonce from the eval's start record with one `get_object`, using the
-validator's read access. So the rescorer needs only add rights, like the
-eval host.
-
-A rescore has its own id and writes:
-
-- `start`: eval id, rescore id, nonce and action (`append` or `overwrite`),
-  with the same store check as an eval's start record.
-- One record per sample, written after the sample's scorers finish and
-  before the sample is logged: its new scores, the events its scorers added
-  (attachments resolved), and `built_on`, the sample's latest rescore before
-  this one.
-- `closing`: the new results.
-
-Before its scorers run, the rescore adds an info event to each sample's new
-scorers span (`source="tamper_evident_rescore"`, a `RescoreMarker`). The
-marker names the eval id and the rescore id, and holds `chain_length`, the
-number of rescores in the sample's chain including this one. The rescorer
-takes the latest marker from its input (`latest_marker`, the one with the
-longest chain) for the sample record's `built_on` and the new marker's
-length.
+A rescore (`inspect score`, `score()`) writes nothing to the store. A
+rescored `.eval` file fails validation as any other edit does; the original
+file still validates.
 
 ## What the validator checks
 
@@ -282,11 +253,9 @@ id:
 - `missing_sample`: a closed sample, or a sample in the eval closing
   record's `logged` list, that is not in the `.eval` file.
 - `event_mismatch` and `score_mismatch`: the sample's events and scores
-  against the records, after the rescores the sample names.
-- `missing_eval_closing` and `eval_mismatch`: the file's status and stats
-  against the eval closing record, and its results against the eval closing
-  record or the latest rescore's closing record.
-- `missing_rescore` and `rescore_mismatch`.
+  against the records.
+- `missing_eval_closing` and `eval_mismatch`: the file's status, stats and
+  results against the eval closing record.
 - `summary_mismatch`: a compared sample with no sample summary, or a
   summary whose scores differ from the sample's (thinned as a summary
   thins them), or more than one `summaries.json` row with its
@@ -316,23 +285,20 @@ member name, so a member added under a new name is reported, whether or
 not the name is one the eval writes.
 
 These lines are listed before the count and do not change the exit code:
-`stopped`, `not_logged`, `prior_without_file`, `rescored`
-and `original_results`.
+`stopped`, `not_logged` and `prior_without_file`.
 
 ## Guarantees
 
 Every record under the prefix is checked, whether or not its attempt or
 eval closed. Every sample in a `.eval` file must match a closed attempt of
 its own eval or, if it has none, of the nearest earlier eval along the
-prior-eval chain that closed it, after each rescore it names, and have one
+prior-eval chain that closed it, and have one
 sample summary, with its scores. Every closed
 sample, and every sample in the eval closing record's `logged` list, must be
 in the `.eval` file, unless the eval stopped before it finished the file.
 When the eval has a closing record, every sample in the `.eval` file must be
 in its `logged` list. A finished `.eval` file must match its eval closing
-record. Its results must match its latest rescore's closing record, or the
-eval closing record when it is not rescored. An
-attempt, eval or rescore with no closing record is listed as `stopped`, not
+record. An attempt or eval with no closing record is listed as `stopped`, not
 reported as a finding.
 
 ## Design decisions
@@ -396,41 +362,13 @@ reported as a finding.
     finding.** `eval_set`'s `retry_cleanup` deletes the failed attempt's
     file (Eric's decision). The eval shows as `prior_without_file`, because
     eval-host keys can forge the later eval.
-14. **Rescore authority is the eval's nonce** (Eric, Nov-25). A separate
-    rescorer role is not needed, and a rescore record without the nonce is
-    a `nonce` finding.
-15. **The rescore marker is an event, and the latest marker has the longest
-    chain.** An event reaches the `.eval` file with no log schema change,
-    with append, overwrite and `--stream`. Event order does not show the
-    latest rescore: an append moves its events under the old scorers span,
-    and an overwrite can remove the marker that an earlier append's marker
-    builds on.
-16. **`built_on` is in each rescore sample record, not in the start
-    record.** With `--stream`, the rescorer has only the log header when it
-    writes the start record. The closing record does not list the rescored
-    samples, because the nonce covers forged records and `rescore_mismatch`
-    covers a sample put back to its copy from before a rescore.
-17. **A rescore in a sample's chain must be of an eval the sample's copy
-    came through**, from the file's eval back to the eval that closed the
-    attempt. Otherwise a rescore copied from another eval in the same store
-    would pass (`test_rescore_of_another_eval`).
-18. **The validator applies rescores with `inspect score`'s own functions**
-    (`_get_updated_scores`, `_get_updated_events`), so the event order that
-    a rescore produces is reproduced, not checked against a second
-    implementation.
-19. **Arrival times are only printed.** No check uses them. For a record
+14. **Arrival times are only printed.** No check uses them. For a record
     uploaded in parts, S3 lists the time its upload started (AWS docs, not
     testable on moto). Such a record still needs the nonce.
-20. **The validator does not check bucket versioning.** Object Lock turns
+15. **The validator does not check bucket versioning.** Object Lock turns
     versioning on, and real S3 refuses to suspend it on an Object Lock
     bucket.
-21. **Rescore records under an eval id with no other records give no
-    `nonce` finding.** They cannot affect a comparison, because a sample can
-    name only rescores of evals that its copy came through, and there is no
-    eval start record to check their nonce against. Each rescore is still
-    read: one with no rescore start record gives `missing_start`, and an
-    unreadable record gives `malformed_record`.
-22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
+16. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `check_setup` for the eval host, and `settings`, `versions`
     and `read` for the validator. A provider is one subclass and one `case`
@@ -463,9 +401,6 @@ The store tests run each of these end to end against moto and validate with
   `test_eval_set_limited_feed_retry_validates`,
   `test_eval_set_retry_pruned_sample_not_copied`,
   `test_eval_set_limited_feed_retry_interrupted_copy_validates`).
-- Rescores: append, overwrite, chains of both, `--stream`, and a retry of a
-  rescored log (`test_rescore_validates`,
-  `test_eval_retry_of_rescored_log_validates`).
 - Stopped runs: a cancel while a hook waits, a retry that waits for a sample
   slot, a retry that stops while it runs a sample again, and a host that
   crashes before its first `.eval` write or with samples still buffered
@@ -496,8 +431,7 @@ not yet known whether the path gives a finding.
 | `eval_retry` | `_eval/eval.py:1342` | nothing | `test_eval_retry_validates` |
 | `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_validates` |
 | `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_validates`, `test_eval_set_narrower_retry_validates`, `test_eval_set_limited_feed_retry_validates` |
-| Rescore with the store | `_eval/score.py:256` | nothing | `test_rescore_validates`, `test_eval_retry_of_rescored_log_validates`, `tests/_cli/test_score.py` |
-| Rescore without the store | `_eval/score.py:256` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_fails_validation` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
+| Rescore (`inspect score`, `score()`) | `_eval/score.py:256` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_fails_validation` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
 | `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:566`, `_cli/log.py:629`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
 | `invalidate_samples()`, `uninvalidate_samples()` and `write_eval_log` | `log/_edit.py:202`, `log/_edit.py:229` | nothing: invalidation is not compared | `test_log_change_after_run[invalidate]`; uninvalidate none: known gap |
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
@@ -589,8 +523,7 @@ What a pass shows:
 - A pass shows that the `.eval` file matches what was stored. It does not
   show that the run was honest.
 - A process compromised while the eval runs knows the nonce. It can write
-  false events, a later attempt, a fake retry that names a real eval, or a
-  rescore. Events that a sample recorded after its last confirmed write and
+  false events, a later attempt, or a fake retry that names a real eval. Events that a sample recorded after its last confirmed write and
   before the compromise are not protected.
 - A compromised eval host can write the records of an eval that never ran.
   The validator reports it only if no `.eval` file has its eval id.
@@ -634,33 +567,6 @@ Retries:
 - A deleted `.eval` file of an eval that a later eval names gives a
   `prior_without_file` line, not a finding. Eval-host keys can forge such a
   later eval.
-
-Rescores:
-
-- A rescore is a claim by whoever held the eval's nonce and could add to the
-  store. A nonce once handed out works for every later rescore of the eval.
-  The validator lists each rescore and does not vouch for it.
-- If a retry was not rescored, a sample it reused can be replaced with the
-  earlier eval's copy from before or after one of that eval's rescores, and
-  the validator passes it. `rescore_mismatch` compares only the rescores of
-  the file's own eval, because the store does not record which rescores a
-  retry's copy came with.
-- A nonce holder's rescore sample record whose events are not one top-level
-  scorers span, or an overwrite whose sample has a scorers span with a
-  parent that is not in the events, stops the validator with an error in
-  `_get_updated_events` when a `.eval` sample names that rescore. Removing
-  that marker from the `.eval` sample clears it.
-- A rescored `.eval` file put back to its copy from before the rescore
-  passes: that copy names no rescore (or an earlier one), and matches the
-  original run's records. The rescore shows only as a `rescored` line. The
-  store does not record which rescore a `.eval` file must name.
-- A rescore without the store option fails validation, as any other change
-  to the scores or events does.
-- The rescore does not validate its input. An input edited before the
-  rescore still gives a finding, because the validator checks the sample's
-  other events and kept scores against the original records. An edit that
-  the rescore replaces, such as a score that an overwrite drops, leaves
-  nothing in the output to report.
 
 Honest runs that give a finding:
 
@@ -905,8 +811,7 @@ If-None-Match policy can only be checked on real AWS.
 - Real S3 in this note's runs. The PR description records separate real-S3
   runs.
 - The `--tamper-evident-store` flag of `inspect eval`: it is passed through
-  and type-checked, but no test runs a CLI eval with it. The rescore tests
-  run `inspect score --tamper-evident-store`.
+  and type-checked, but no test runs a CLI eval with it.
 - The sentinel sidecar, sandboxed bridged agents (the bridge runs in
   process), checkpoint resume, evicted events (the buffer read-back path at
   log time), and large model inputs.
