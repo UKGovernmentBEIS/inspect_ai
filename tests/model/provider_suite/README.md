@@ -38,11 +38,12 @@ the exception the provider raises in the call under test, with the package
 it comes from, or a named result check (`retry_reported`, for a retry that
 works but is not reported). Only that failure makes the test an expected
 failure: any other failure, such as a baseline that fails, a wrong output
-or a player error, fails the test. When a fix makes the test pass, it fails
-until the gap entry is removed. A row records only some failures: row 6
-passes on any exception, so it takes no gap, and only rows 1 to 5 run the
-`retry_reported` check. The matrix check refuses a gap its row cannot
-record, and a second gap or missing entry for the same test or cell.
+or a player error, fails the test. In row 10, every failed call must fail
+that way. When a fix makes the test pass, it fails until the gap entry is
+removed. A row records only some failures: row 6 passes on any exception,
+so it takes no gap, and only rows 1 to 5 run the `retry_reported` check.
+The matrix check refuses a gap its row cannot record, and a second gap or
+missing entry for the same test or cell.
 
 ## Fixtures
 
