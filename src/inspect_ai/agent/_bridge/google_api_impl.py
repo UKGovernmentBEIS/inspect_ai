@@ -840,6 +840,25 @@ def _canonical_thought_signature(signature: str | bytes) -> str:
     return signature if decoded is None else base64.b64encode(decoded).decode()
 
 
+# Signatures Gemini accepts in place of a real one, skipping validation. Gemini
+# CLI puts one on a function call whose signature its history lost.
+_PLACEHOLDER_THOUGHT_SIGNATURES = frozenset(
+    {b"skip_thought_signature_validator", b"context_engineering_is_the_way_to_go"}
+)
+
+
+def _is_placeholder_thought_signature(signature: str | bytes) -> bool:
+    """Whether a thought signature is a placeholder rather than Gemini's own.
+
+    A placeholder is matched as bytes, base64 in either alphabet, or plain text.
+    """
+    if isinstance(signature, str) and signature.encode() in (
+        _PLACEHOLDER_THOUGHT_SIGNATURES
+    ):
+        return True
+    return _decode_base64(signature) in _PLACEHOLDER_THOUGHT_SIGNATURES
+
+
 # Google signatures are redacted reasoning with no provider signature and are
 # canonicalized. Other capsules (readable reasoning, other providers' tokens) keep
 # their own spelling and match verbatim or by decoded bytes, since the SDK
@@ -910,7 +929,9 @@ def _extract_model_parts(
 
             thought_sig = part.get("thoughtSignature", part.get("thought_signature"))
 
-            if not thought_sig and not first_fc_signature_captured:
+            if (
+                not thought_sig or _is_placeholder_thought_signature(thought_sig)
+            ) and not first_fc_signature_captured:
                 if embedded_capsule:
                     thought_sig = embedded_capsule.reasoning
 
