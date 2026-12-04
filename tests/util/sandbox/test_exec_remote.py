@@ -365,6 +365,31 @@ class TestPollTimeoutRecovery:
         assert isinstance(raised.value, SandboxTimeoutError)
         assert 2 <= len(_polls(sandbox)) <= 10
 
+    @pytest.mark.parametrize(
+        "recovery", [None, 0.1], ids=["recovery_unset", "recovery_exhausted"]
+    )
+    async def test_awaitable_kills_the_process_when_a_poll_timeout_escapes(
+        self, recovery: float | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            exec_remote_module, "POLL_TIMEOUT_RECOVERY_WAIT_SECONDS", 0.05
+        )
+        sandbox = _make_scripted_sandbox(
+            [_start_response(42), SandboxTimeoutError("the pod is not answering.")]
+        )
+
+        with pytest.raises(SandboxTimeoutError, match="the pod is not answering"):
+            await exec_remote_awaitable(
+                sandbox,
+                ["cmd"],
+                5,
+                ExecRemoteAwaitableOptions(poll_timeout_recovery=recovery),
+            )
+
+        methods = [method for method, _ in sandbox.requests]
+        assert methods[-1] == "exec_remote_kill"
+        assert methods.count("exec_remote_kill") == 1
+
     async def test_cancellation_during_recovery_ends_it_and_kills_the_process(
         self,
     ) -> None:

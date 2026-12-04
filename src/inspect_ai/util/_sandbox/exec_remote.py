@@ -871,21 +871,31 @@ async def exec_remote_awaitable(
 
     timeout = opts.timeout if isinstance(opts, ExecRemoteAwaitableOptions) else None
 
-    # The loop awaits only in __anext__, so the timeout is delivered there and
-    # its cancellation handler kills the process.
-    with anyio.fail_after(timeout):
-        async for event in proc:
-            if isinstance(event, ExecStdout):
-                stdout_buffer.write(event.data.encode("utf-8"))
-            elif isinstance(event, ExecStderr):
-                stderr_buffer.write(event.data.encode("utf-8"))
-            elif isinstance(event, ExecCompleted):
-                return ExecResultClass[str](
-                    success=event.success,
-                    returncode=event.exit_code,
-                    stdout=stdout_buffer.getvalue().decode("utf-8", errors="replace"),
-                    stderr=stderr_buffer.getvalue().decode("utf-8", errors="replace"),
-                )
+    try:
+        with anyio.fail_after(timeout):
+            async for event in proc:
+                if isinstance(event, ExecStdout):
+                    stdout_buffer.write(event.data.encode("utf-8"))
+                elif isinstance(event, ExecStderr):
+                    stderr_buffer.write(event.data.encode("utf-8"))
+                elif isinstance(event, ExecCompleted):
+                    return ExecResultClass[str](
+                        success=event.success,
+                        returncode=event.exit_code,
+                        stdout=stdout_buffer.getvalue().decode(
+                            "utf-8", errors="replace"
+                        ),
+                        stderr=stderr_buffer.getvalue().decode(
+                            "utf-8", errors="replace"
+                        ),
+                    )
+    except TimeoutError:
+        # The fail_after deadline is delivered in __anext__, whose cancellation
+        # handler has already killed the process (this kill() is then a no-op).
+        # A poll that timed out (recovery unset or exhausted) escapes __anext__
+        # as an ordinary exception, so kill the process here.
+        await proc.kill()
+        raise
 
     # If we get here, the process was killed (no Completed event)
     return ExecResultClass[str](
