@@ -28,6 +28,7 @@ from inspect_ai.log._samples import sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
+from inspect_ai.util._limit import usage_reported
 
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
@@ -918,6 +919,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         gemini_tools = self._vendor == "google" and len(tools) > 0
         tool_calling_attempts = 0
         discarded_usage: ModelUsage | None = None
+        discarded_output = False
         # the first attempt is the request built from the input
         input_context_tokens: int | None = None
         # ends: each rejection is recorded, so the next attempt sends a value
@@ -990,6 +992,11 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                             # of this attempt is stale
                             await report_model_stream_restart()
                             discarded_usage = sum_usage(discarded_usage, output.usage)
+                            discarded_output = (
+                                discarded_output
+                                or not output.empty
+                                or usage_reported(output.usage)
+                            )
                             input = input + malformed_function_retry(malformed)
                             if tool_choice == "auto":
                                 tool_choice = "any"
@@ -1006,9 +1013,11 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                                 },
                             }
                         )
-                        # the discarded attempts produced output, so the call
-                        # is not a rejection whatever its last attempt was
-                        output._rejection = False
+                        # a discarded attempt that delivered a choice or
+                        # reported usage means the call is not a rejection,
+                        # whatever its last attempt was
+                        if discarded_output:
+                            output._rejection = False
                         result = (output, call) if call is not None else output
                 if self._vendor == "meta" and isinstance(output, ModelOutput):
                     _flag_refusal_stop(output)

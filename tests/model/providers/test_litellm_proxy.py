@@ -63,6 +63,7 @@ from inspect_ai.model import (
     ModelInfo,
     ModelOutput,
     ModelUsage,
+    StopReason,
     get_model,
     set_model_info,
 )
@@ -3541,18 +3542,36 @@ async def test_reasoning_tokens_warns(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @skip_if_no_openai_package
-@pytest.mark.parametrize("after_malformed", [False, True])
-async def test_gemini_rejection_label_only_without_earlier_attempts(
-    monkeypatch: pytest.MonkeyPatch, after_malformed: bool
+@pytest.mark.parametrize(
+    "before,stop_reason,rejection_kept",
+    [
+        (None, "content_filter", True),
+        # an attempt with a choice or reported usage is output
+        ("metered", "content_filter", False),
+        ("choice", "content_filter", False),
+        # an attempt with neither (older LiteLLM's choices=[]) is not
+        ("empty", "content_filter", True),
+        ("empty", "model_length", True),
+    ],
+)
+async def test_gemini_rejection_label_only_without_earlier_output(
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    stop_reason: StopReason,
+    rejection_kept: bool,
 ) -> None:
-    """A final rejection keeps its label only when no malformed-function-call attempt came before it."""
-    rejection = ModelOutput.from_content(
-        "gemini", "blocked", stop_reason="content_filter"
-    )
+    """A final rejection keeps its label unless a malformed-function-call attempt before it delivered output or usage."""
+    rejection = ModelOutput.from_content("gemini", "blocked", stop_reason=stop_reason)
     rejection._rejection = True
-    malformed = ModelOutput.from_content("gemini", "", stop_reason="stop")
-    malformed.usage = ModelUsage(input_tokens=100, output_tokens=7, total_tokens=107)
-    outputs = [malformed, rejection] if after_malformed else [rejection]
+    usage = ModelUsage(input_tokens=100, output_tokens=7, total_tokens=107)
+    earlier = {
+        "metered": ModelOutput.from_content("gemini", "", stop_reason="stop"),
+        "choice": ModelOutput.from_content("gemini", "", stop_reason="stop"),
+        "empty": ModelOutput(model="gemini"),
+    }
+    if before == "metered":
+        earlier["metered"].usage = usage
+    outputs = [rejection] if before is None else [earlier[before], rejection]
 
     async def generate(self: Any, *args: Any) -> ModelOutput:
         return outputs.pop(0)
@@ -3567,10 +3586,10 @@ async def test_gemini_rejection_label_only_without_earlier_attempts(
         GenerateConfig(),
     )
     assert isinstance(output, ModelOutput)
-    assert output.stop_reason == "content_filter"
+    assert output.stop_reason == stop_reason
     assert outputs == []
-    assert output._rejection is not after_malformed
-    assert output.usage == (malformed.usage if after_malformed else None)
+    assert output._rejection is rejection_kept
+    assert output.usage == (usage if before == "metered" else None)
 
 
 @skip_if_no_openai_package
