@@ -330,15 +330,24 @@ def resolve_thinking(caps: ClaudeCapabilities, config: GenerateConfig) -> Thinki
             return Unset()
 
 
-def default_max_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int:
+def default_max_tokens(
+    caps: ClaudeCapabilities, config: GenerateConfig, thinking: Thinking | None = None
+) -> int:
     """`max_tokens` for a config that sets none.
 
     The model's default plus room for the thinking the config asks for, at
     least the 64k that Anthropic's migration guide recommends for
     `xhigh`/`max` effort, capped at the model's output limit.
+
+    Args:
+        caps: What the model supports.
+        config: The request's generate config.
+        thinking: The thinking the provider sends, when it differs from
+            `resolve_thinking` (the Bedrock provider's does).
     """
     max_tokens = caps.max_tokens
-    thinking = resolve_thinking(caps, config)
+    if thinking is None:
+        thinking = resolve_thinking(caps, config)
     match thinking:
         case Adaptive(effort=effort):
             max_tokens += ANTHROPIC_EFFORT_MAX_TOKENS[effort]
