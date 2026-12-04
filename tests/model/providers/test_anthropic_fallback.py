@@ -141,8 +141,25 @@ def test_fallback_ignored_in_batch_mode(monkeypatch: pytest.MonkeyPatch) -> None
     assert any("Batches" in w for w in warnings)
 
 
-def test_fallback_ignored_on_haiku_5_5(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Haiku 5.5 rejects the `fallbacks` param, so it is not sent."""
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "claude-3-7-sonnet-20250219",
+        "claude-haiku-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        # a 4.x minor Inspect doesn't recognise is assumed to reject it too
+        "claude-opus-4-9",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+    ],
+)
+def test_fallback_ignored_on_models_that_reject_it(
+    model_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Models before Claude 5, Sonnet 5 and Haiku 5.5 reject `fallbacks`, so it is not sent."""
     from inspect_ai._util import logger as logger_mod
     from inspect_ai.model._providers import anthropic as anthropic_mod
 
@@ -152,12 +169,33 @@ def test_fallback_ignored_on_haiku_5_5(monkeypatch: pytest.MonkeyPatch) -> None:
         anthropic_mod.logger, "warning", lambda msg: warnings.append(msg)
     )
 
-    api = AnthropicAPI(model_name="claude-haiku-5-5", api_key="test-key")
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(max_tokens=64, fallback_models=[FALLBACK_MODEL])
     _params, extra_body, _headers, betas = api.completion_config(config)
     assert "fallbacks" not in extra_body
     assert FALLBACK_BETA not in betas
-    assert any("fallback_models" in w and "claude-haiku-5-5" in w for w in warnings)
+    assert any("fallback_models" in w and model_name in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "claude-opus-5",
+        "claude-fable-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        # a name Inspect doesn't recognise is assumed to accept it
+        "claude-saga-6",
+    ],
+)
+def test_fallback_sent_on_models_that_accept_it(model_name: str) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(max_tokens=64, fallback_models=[FALLBACK_MODEL])
+    _params, extra_body, _headers, betas = api.completion_config(config)
+    assert extra_body["fallbacks"] == [{"model": FALLBACK_MODEL}]
+    assert FALLBACK_BETA in betas
 
 
 # ---------------------------------------------------------------------------
@@ -498,9 +536,12 @@ def test_refusal_hint_suppressed_on_non_claude_5(hint_warnings: list[str]) -> No
     assert hint_warnings == []
 
 
-def test_refusal_hint_suppressed_on_haiku_5_5(hint_warnings: list[str]) -> None:
-    # Haiku 5.5 runs refusal classifiers but rejects the fallbacks param
-    api = AnthropicAPI(model_name="claude-haiku-5-5", api_key="test-key")
+@pytest.mark.parametrize("model_name", ["claude-haiku-5-5", "claude-sonnet-5"])
+def test_refusal_hint_suppressed_on_claude_5_without_fallbacks(
+    model_name: str, hint_warnings: list[str]
+) -> None:
+    # Haiku 5.5 and Sonnet 5 run refusal classifiers but reject the fallbacks param
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
     _warn_refusal_without_fallback(
         api, GenerateConfig(), _refusal_output(_refusal_details())
     )

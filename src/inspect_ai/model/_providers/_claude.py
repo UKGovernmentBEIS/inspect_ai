@@ -1,0 +1,362 @@
+"""Claude model facts and the thinking decision they imply.
+
+Shared by the providers that reach Claude, so that what a release supports is
+stated once. Everything here is a pure function of the model name and the
+`GenerateConfig`: no provider state, no request mutation.
+"""
+
+import re
+from dataclasses import dataclass, replace
+from typing import Literal, NamedTuple, TypeAlias, assert_never
+
+from .._generate_config import GenerateConfig
+from .._reasoning import effort_to_reasoning_tokens
+from ._anthropic_max_tokens import (
+    ANTHROPIC_EFFORT_MAX_TOKENS,
+    ANTHROPIC_HIGH_EFFORT_MAX_TOKENS,
+    ANTHROPIC_MAX_TOKENS,
+)
+
+Effort: TypeAlias = Literal["low", "medium", "high", "xhigh", "max"]
+ReasoningEffort: TypeAlias = Literal["none", "minimal"] | Effort
+
+
+# --- the release a model name refers to ------------------------------------
+
+
+class ClaudeModel(NamedTuple):
+    """The Claude release a model name refers to."""
+
+    line: str | None
+    """`opus`, `sonnet`, `haiku`, `fable`, `mythos` or another codename. None for Claude 3 names, which put the version first."""
+
+    major: int
+
+    minor: int | None
+    """None for a Claude 4 name whose suffix is not a version (`claude-opus-4-latest`)."""
+
+
+# claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
+_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|[a-zA-Z])")
+# claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
+_CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
+# a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
+_CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
+_CLAUDE_4_MINOR = re.compile(r"-([0-9])")
+# a point release: -1, .1 or -10, but not a date (-20260101) or a context-window
+# suffix (-1m)
+_POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
+
+
+def parse_claude_model(name: str) -> ClaudeModel | None:
+    """The release `name` refers to, or None if it names no Claude release.
+
+    Reads the first-party id, alias, Bedrock and Vertex forms
+    (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
+    `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
+
+    It reads a name as the `is_claude_*` predicates do, which the providers
+    still use for other decisions, including where those are loose. A Claude
+    4 minor is one digit matched as a prefix, so `4-10` reads as 4.1. A Claude
+    4 version followed by anything but a dash or a date, such as the dotted
+    `claude-sonnet-4.5`, is not placed.
+
+    Those predicates match substrings anywhere in a name. This reads one
+    token, the last, and takes the line from it. An alias with a tier word
+    elsewhere (`opus-pool/claude-sonnet-4`) or a Claude 3 token beside a later
+    one can therefore be read differently.
+    """
+    if match := _CLAUDE_3.search(name):
+        return ClaudeModel(line=None, major=3, minor=int(match.group(1) or 0))
+    # the last token: a hosting prefix can hold a Claude-like token of its own
+    matches = list(_CLAUDE_LINE.finditer(name))
+    if not matches:
+        return None
+    match = matches[-1]
+    line, major, rest = match.group(1), int(match.group(2)), name[match.end() :]
+    if major == 4:
+        if _CLAUDE_4_BASE.match(rest):
+            return ClaudeModel(line, 4, 0)
+        if not rest.startswith("-"):
+            return None
+        minor = _CLAUDE_4_MINOR.match(rest)
+        return ClaudeModel(line, 4, int(minor.group(1)) if minor else None)
+    point = _POINT_RELEASE.match(rest)
+    return ClaudeModel(line, major, int(point.group(1)) if point else 0)
+
+
+# --- what a release supports ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NoThinking:
+    """The model has no thinking mode."""
+
+
+@dataclass(frozen=True)
+class OptInThinking:
+    """Thinking is off unless requested, with a token budget."""
+
+    adaptive: bool = False
+    """Also accepts adaptive thinking at an effort, which `reasoning_effort` then uses."""
+
+
+@dataclass(frozen=True)
+class Off:
+    """Thinking turned off explicitly."""
+
+    type: Literal["disabled", "between_tools"]
+
+    max_effort: Literal["high"] | None = None
+    """The highest `effort` the API accepts alongside this (None: any)."""
+
+
+@dataclass(frozen=True)
+class AdaptiveOnly:
+    """The model thinks adaptively and rejects a token budget."""
+
+    off: Off | None
+    """What `reasoning_effort="none"` sends. None when thinking can't be turned off."""
+
+
+ThinkingSupport: TypeAlias = NoThinking | OptInThinking | AdaptiveOnly
+
+
+@dataclass(frozen=True)
+class ClaudeCapabilities:
+    """What a Claude release supports."""
+
+    thinking: ThinkingSupport
+
+    max_output_tokens: int
+    """Ceiling for the default `max_tokens`."""
+
+    top_efforts: frozenset[Literal["xhigh", "max"]] = frozenset()
+    """Which of the `xhigh` and `max` efforts the model accepts.
+
+    The other is lowered to `high`. Lower levels are sent as given.
+    """
+
+    max_tokens: int = ANTHROPIC_MAX_TOKENS
+    """Default `max_tokens`, before room for thinking is added."""
+
+    interleaved_thinking: bool = True
+    """Whether a thinking request opts into the interleaved thinking beta."""
+
+
+# the ceiling is above these models' real output limits (4k and 8k) and is
+# reached only through the 64k floor for `xhigh`/`max` effort
+_CLAUDE_3_0 = ClaudeCapabilities(
+    NoThinking(), max_output_tokens=64_000, max_tokens=4096
+)
+# 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
+_CLAUDE_3_7 = ClaudeCapabilities(
+    OptInThinking(), max_output_tokens=128_000, interleaved_thinking=False
+)
+CLAUDE_4 = ClaudeCapabilities(OptInThinking(), max_output_tokens=64_000)
+"""Claude 4.0 to 4.5: thinking on request, with a token budget."""
+_OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
+# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget
+_CLAUDE_4_6 = replace(
+    CLAUDE_4, thinking=OptInThinking(adaptive=True), top_efforts=frozenset({"max"})
+)
+_OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
+# 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
+_CLAUDE_4_7 = replace(
+    CLAUDE_4,
+    thinking=AdaptiveOnly(off=Off("disabled")),
+    top_efforts=frozenset({"xhigh", "max"}),
+)
+_OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
+
+# Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
+# a 400. A Claude 5 name with no row of its own is assumed to do the same.
+_CLAUDE_5 = replace(_OPUS_4_7, thinking=AdaptiveOnly(off=None))
+_SONNET_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled")))
+# Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
+# effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
+_OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
+# Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
+# thinking) as its lowest setting
+_SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
+_HAIKU_5_5 = _OPUS_5
+
+UNRECOGNIZED_CLAUDE = _OPUS_4_7
+"""What the native provider assumes of a name that is no known release."""
+
+
+def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
+    """What a release supports, or None if this table doesn't place it.
+
+    The first matching case wins. A 4.x minor that isn't listed is treated as
+    the newest 4.x, and a later point release of a Claude 5 line keeps the
+    capabilities of the last one listed for it.
+    """
+    match model:
+        case ClaudeModel(line=None, major=3, minor=0 | 5):
+            return _CLAUDE_3_0
+        case ClaudeModel(line=None, major=3, minor=7):
+            return _CLAUDE_3_7
+        case ClaudeModel(line="opus", major=4, minor=0 | 1):
+            return _OPUS_4
+        case ClaudeModel(major=4, minor=0 | 1 | 5):
+            return CLAUDE_4
+        case ClaudeModel(line="opus", major=4, minor=6):
+            return _OPUS_4_6
+        case ClaudeModel(major=4, minor=6):
+            return _CLAUDE_4_6
+        case ClaudeModel(line="opus", major=4):
+            return _OPUS_4_7
+        case ClaudeModel(major=4):
+            return _CLAUDE_4_7
+        case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
+            return _CLAUDE_5
+        case ClaudeModel(line="opus", major=5):
+            return _OPUS_5
+        case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 5:
+            return _SONNET_5_5
+        case ClaudeModel(line="sonnet", major=5):
+            return _SONNET_5
+        case ClaudeModel(line="haiku", major=5, minor=minor) if (minor or 0) >= 5:
+            return _HAIKU_5_5
+        case ClaudeModel(major=5):
+            return _CLAUDE_5
+        case _:
+            return None
+
+
+# --- what a request does ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Unset:
+    """Send no `thinking` field: the model's default applies."""
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Extended thinking with a token budget."""
+
+    tokens: int
+
+
+@dataclass(frozen=True)
+class Adaptive:
+    """Adaptive thinking at an effort."""
+
+    effort: Effort
+
+
+Thinking: TypeAlias = Unset | Budget | Adaptive | Off
+
+
+def is_thinking(thinking: Thinking) -> bool:
+    """Whether the request asks the model to think."""
+    return isinstance(thinking, Budget | Adaptive)
+
+
+def thinks_adaptively(support: ThinkingSupport) -> bool:
+    """Whether the model accepts adaptive thinking at an effort."""
+    match support:
+        case NoThinking():
+            return False
+        case OptInThinking(adaptive=adaptive):
+            return adaptive
+        case AdaptiveOnly():
+            return True
+        case _:
+            assert_never(support)
+
+
+def accepted_effort(caps: ClaudeCapabilities, effort: Effort | None) -> Effort | None:
+    """`effort`, with `xhigh` or `max` lowered to `high` if the model doesn't accept it."""
+    if effort in ("xhigh", "max") and effort not in caps.top_efforts:
+        return "high"
+    return effort
+
+
+def adaptive_effort(
+    caps: ClaudeCapabilities, reasoning_effort: ReasoningEffort | None
+) -> Effort | None:
+    """The effort adaptive thinking runs at for a `reasoning_effort`.
+
+    None when the model doesn't think adaptively or no reasoning was asked for.
+    """
+    if not thinks_adaptively(caps.thinking):
+        return None
+    match reasoning_effort:
+        case "minimal" | "low":
+            return "low"
+        case "medium" | "high":
+            return reasoning_effort
+        case "xhigh" | "max":
+            return accepted_effort(caps, reasoning_effort)
+        case _:
+            return None
+
+
+def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | None:
+    """The thinking budget a config asks for.
+
+    `reasoning_tokens` when set. Otherwise `reasoning_effort` as a token
+    count, on models that don't think adaptively.
+    """
+    if config.reasoning_tokens is not None:
+        return config.reasoning_tokens
+    if not thinks_adaptively(caps.thinking):
+        return effort_to_reasoning_tokens(config.reasoning_effort)
+    return None
+
+
+def resolve_thinking(caps: ClaudeCapabilities, config: GenerateConfig) -> Thinking:
+    """What a config asks of the model's thinking. The first matching case wins.
+
+    `reasoning_tokens` on a model that rejects a budget (`AdaptiveOnly`)
+    still resolves to `Budget`: each provider decides whether to refuse it or
+    send something else.
+    """
+    effort = adaptive_effort(caps, config.reasoning_effort)
+    tokens = budget_tokens(caps, config)
+    match caps.thinking:
+        case NoThinking():
+            return Unset()
+        case _ if effort is not None:
+            return Adaptive(effort)
+        case _ if tokens is not None:
+            return Budget(tokens)
+        case AdaptiveOnly(off=Off() as off) if config.reasoning_effort == "none":
+            return off
+        case _:
+            return Unset()
+
+
+def default_max_tokens(
+    caps: ClaudeCapabilities, config: GenerateConfig, thinking: Thinking | None = None
+) -> int:
+    """`max_tokens` for a config that sets none.
+
+    The model's default plus room for the thinking the config asks for, at
+    least the 64k that Anthropic's migration guide recommends for
+    `xhigh`/`max` effort, capped at the model's output limit.
+
+    Args:
+        caps: What the model supports.
+        config: The request's generate config.
+        thinking: The thinking the provider sends, when it differs from
+            `resolve_thinking` (the Bedrock provider's does).
+    """
+    max_tokens = caps.max_tokens
+    if thinking is None:
+        thinking = resolve_thinking(caps, config)
+    match thinking:
+        case Adaptive(effort=effort):
+            max_tokens += ANTHROPIC_EFFORT_MAX_TOKENS[effort]
+        case Budget(tokens=tokens):
+            max_tokens += tokens
+        case Off() | Unset():
+            pass
+        case _:
+            assert_never(thinking)
+    if config.effort in ("xhigh", "max"):
+        max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
+    return min(max_tokens, caps.max_output_tokens)
