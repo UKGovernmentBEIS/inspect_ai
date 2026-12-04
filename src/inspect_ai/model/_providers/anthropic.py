@@ -221,6 +221,7 @@ from .._providers._anthropic_citations import (
 )
 from .._reasoning import effort_to_reasoning_tokens
 from .._stream import (
+    NoStreamDataError,
     StreamReasoningEvent,
     StreamTextEvent,
     StreamToolCallEvent,
@@ -5771,6 +5772,9 @@ async def _capture_compaction_from_stream(
         A tuple of (message, compaction_content) where message is the final
         message snapshot with compaction blocks fixed up, and compaction_content
         is the raw content captured from compaction_delta events (or None).
+
+    Raises:
+        NoStreamDataError: The stream ended without delivering any events.
     """
     compaction_content: str | None = None
     container: Container | None = None
@@ -5781,8 +5785,10 @@ async def _capture_compaction_from_stream(
 
     report_model_stream_start()
 
+    saw_event = False
     # Iterate through all streaming events to capture compaction_delta content
     async for event in stream:
+        saw_event = True
         # WORKAROUND for an Anthropic python SDK bug: the non-beta stream
         # accumulator drops `message_delta.container`, so the final snapshot
         # always reports container=None even though the wire delivered the id
@@ -5840,6 +5846,13 @@ async def _capture_compaction_from_stream(
             )
         else:
             report_model_stream_progress()
+
+    if not saw_event:
+        # the SDK's snapshot would fail on a bare assert; raise the retryable
+        # error the other providers raise for a 200 stream with no data
+        raise NoStreamDataError(
+            "Streaming response ended without delivering any events."
+        )
 
     # Get the final message snapshot
     message = stream.current_message_snapshot
