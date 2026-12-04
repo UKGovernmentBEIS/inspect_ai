@@ -18,6 +18,8 @@ from typing import Literal
 import pytest
 from test_helpers.utils import skip_if_trio
 
+from inspect_ai.model._providers._claude import AdaptiveOnly, thinks_adaptively
+
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
 
@@ -33,6 +35,18 @@ def _make_api(model_name: str) -> BedrockAPI:
     api = BedrockAPI.__new__(BedrockAPI)
     api.model_name = model_name
     return api
+
+
+def _adaptive(api: BedrockAPI) -> bool:
+    """Whether the model is a Claude that thinks adaptively (4.6 or later)."""
+    caps = api.claude_capabilities()
+    return caps is not None and thinks_adaptively(caps.thinking)
+
+
+def _adaptive_only(api: BedrockAPI) -> bool:
+    """Whether the model is a Claude that rejects a thinking budget (4.7 or later)."""
+    caps = api.claude_capabilities()
+    return caps is not None and isinstance(caps.thinking, AdaptiveOnly)
 
 
 # Concrete Bedrock model ids.
@@ -208,27 +222,29 @@ def test_claude_46_reasoning_effort_wins_over_reasoning_tokens():
 # --- helper methods ------------------------------------------------------
 
 
-def test_is_using_thinking_false_on_claude_3():
+def test_no_thinking_on_claude_3():
     api = _make_api(CLAUDE_3_SONNET)
     assert (
-        api.is_using_thinking(
+        api.reasoning_config(
             GenerateConfig(reasoning_effort="high", reasoning_tokens=4096)
         )
-        is False
+        == {}
     )
 
 
-def test_is_using_thinking_true_on_4_5_with_reasoning_tokens():
+def test_thinking_on_4_5_with_reasoning_tokens():
     api = _make_api(CLAUDE_45)
-    assert api.is_using_thinking(GenerateConfig(reasoning_tokens=4096)) is True
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
 
 
-def test_is_claude_4_6_or_later():
-    assert _make_api(CLAUDE_47).is_claude_4_6_or_later() is True
-    assert _make_api(CLAUDE_46).is_claude_4_6_or_later() is True
-    assert _make_api(CLAUDE_45).is_claude_4_6_or_later() is False
-    assert _make_api(CLAUDE_3_SONNET).is_claude_4_6_or_later() is False
-    assert _make_api(NOVA_2_LITE).is_claude_4_6_or_later() is False
+def test_adaptive_thinking_from_4_6():
+    assert _adaptive(_make_api(CLAUDE_47)) is True
+    assert _adaptive(_make_api(CLAUDE_46)) is True
+    assert _adaptive(_make_api(CLAUDE_45)) is False
+    assert _adaptive(_make_api(CLAUDE_3_SONNET)) is False
+    assert _adaptive(_make_api(NOVA_2_LITE)) is False
 
 
 # --- review-finding regressions (both fixed) -------------------------------
@@ -241,11 +257,10 @@ def test_is_claude_4_6_or_later():
 #
 # Bug 2: Claude 4.0 Bedrock ids have no minor version (e.g.
 # `anthropic.claude-opus-4-20250514-v1:0`), so the "unrecognised future minor"
-# fallback in `is_claude_4_6_or_later` / `is_claude_4_7_or_later` misclassified
+# fallback in the 4.6-or-later and 4.7-or-later checks misclassified
 # them as 4.6+/4.7+, emitting adaptive thinking on models that are
 # budget_tokens-only per the AWS extended-thinking docs (a 400 from Bedrock).
-# Fixed by including the `is_claude_4_0` date form in the recognised-minor
-# checks.
+# Fixed by reading the date form as 4.0.
 
 from pydantic import BaseModel  # noqa: E402
 
@@ -295,13 +310,13 @@ def test_response_schema_preserved_with_effort():
 
 
 def test_claude_40_dated_ids_not_classified_as_4_6_or_later():
-    assert _make_api(CLAUDE_40_OPUS).is_claude_4_6_or_later() is False
-    assert _make_api(CLAUDE_40_SONNET).is_claude_4_6_or_later() is False
+    assert _adaptive(_make_api(CLAUDE_40_OPUS)) is False
+    assert _adaptive(_make_api(CLAUDE_40_SONNET)) is False
 
 
 def test_claude_40_dated_ids_not_classified_as_4_7_or_later():
-    assert _make_api(CLAUDE_40_OPUS).is_claude_4_7_or_later() is False
-    assert _make_api(CLAUDE_40_SONNET).is_claude_4_7_or_later() is False
+    assert _adaptive_only(_make_api(CLAUDE_40_OPUS)) is False
+    assert _adaptive_only(_make_api(CLAUDE_40_SONNET)) is False
 
 
 def test_claude_40_reasoning_effort_does_not_emit_adaptive():
@@ -333,8 +348,8 @@ CLAUDE_5_IDS = [
 
 
 @pytest.mark.parametrize("model", CLAUDE_5_IDS)
-def test_claude_5_is_claude_4_6_or_later(model: str):
-    assert _make_api(model).is_claude_4_6_or_later() is True
+def test_claude_5_thinks_adaptively(model: str):
+    assert _adaptive(_make_api(model)) is True
 
 
 @pytest.mark.parametrize("model", CLAUDE_5_IDS)
@@ -363,7 +378,7 @@ def test_claude_5_effort_max_preserved(model: str):
 
 def test_claude_haiku_4_5_not_classified_as_4_6_or_later():
     api = _make_api("anthropic.claude-haiku-4-5-20251001-v1:0")
-    assert api.is_claude_4_6_or_later() is False
+    assert _adaptive(api) is False
     assert api.reasoning_config(GenerateConfig(effort="max")) == {
         "output_config": {"effort": "high"}
     }
@@ -402,11 +417,11 @@ def test_opus_5_5_degrades_forced_tool_choice():
     api = _make_api("anthropic.claude-opus-5-5")
     assert api.is_claude_opus_5_5_or_later() is True
     # 4.7+ capability set: adaptive thinking only, sampling params stripped
-    assert api.is_claude_4_7_or_later() is True
+    assert _adaptive_only(api) is True
     # cross-region inference profile id form
     regional = _make_api("us.anthropic.claude-opus-5-5-20260922-v1:0")
     assert regional.is_claude_opus_5_5_or_later() is True
-    assert regional.is_claude_4_7_or_later() is True
+    assert _adaptive_only(regional) is True
     assert api.resolved_tool_choice("any") == "auto"
     assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
     assert api.resolved_tool_choice("auto") == "auto"
@@ -422,7 +437,7 @@ def test_sonnet_5_5_degrades_forced_tool_choice():
         "us.anthropic.claude-sonnet-5-5-20260928-v1:0",
     ):
         api = _make_api(model_name)
-        assert api.is_claude_4_7_or_later() is True
+        assert _adaptive_only(api) is True
         assert api.resolved_tool_choice("any") == "auto"
         assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
         assert api.resolved_tool_choice("auto") == "auto"
@@ -643,3 +658,107 @@ async def test_bedrock_response_schema_honoured_with_reasoning_effort():
             f"(structured output clobbered by reasoning output_config): "
             f"{output.completion!r} ({ex})"
         )
+
+
+# --- behavior this provider keeps that the native anthropic provider doesn't --
+
+
+def test_claude_45_reasoning_effort_alone_sends_no_thinking():
+    """`reasoning_effort` is not turned into a budget on Bedrock."""
+    api = _make_api(CLAUDE_45)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
+
+
+@pytest.mark.parametrize("model", [CLAUDE_47, "anthropic.claude-opus-5"])
+def test_reasoning_effort_none_sends_no_thinking(model: str):
+    api = _make_api(model)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
+
+
+def test_unrecognized_claude_name_is_budget_only():
+    api = _make_api("anthropic.claude-opus-6")
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
+
+
+def test_dotted_claude_4_version_is_not_read_as_a_newer_release():
+    api = _make_api("anthropic.claude-sonnet-4.5")
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
+
+
+def test_claude_47_promoted_reasoning_tokens_keep_configured_effort():
+    api = _make_api(CLAUDE_47)
+    fields = api.reasoning_config(GenerateConfig(reasoning_tokens=4096, effort="max"))
+    assert fields == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "max"},
+    }
+
+
+async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
+    """The `inferenceConfig` of the Converse request `generate()` sends."""
+    from typing import Any
+    from unittest.mock import patch
+
+    from inspect_ai.model import ChatMessageUser
+
+    api = BedrockAPI(model_name=model_name, base_url=None)
+    captured: dict[str, Any] = {}
+
+    class _FakeClient:
+        async def converse(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "output": {
+                    "message": {"role": "assistant", "content": [{"text": "ok"}]}
+                },
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+
+    class _FakeClientContext:
+        async def __aenter__(self) -> Any:
+            return _FakeClient()
+
+        async def __aexit__(self, *exc: Any) -> bool:
+            return False
+
+    with patch.object(
+        api.session, "create_client", lambda *args, **kwargs: _FakeClientContext()
+    ):
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=config,
+        )
+    return captured["inferenceConfig"]
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "model,config,sampling_sent",
+    [
+        # 4.7 and later reject sampling params whether or not they think
+        (CLAUDE_47, GenerateConfig(), False),
+        ("anthropic.claude-opus-5", GenerateConfig(), False),
+        # earlier models reject them only while thinking
+        (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), False),
+        (CLAUDE_46, GenerateConfig(reasoning_effort="high"), False),
+        (CLAUDE_45, GenerateConfig(), True),
+        (CLAUDE_45, GenerateConfig(reasoning_effort="high"), True),
+        (NOVA_2_LITE, GenerateConfig(), True),
+    ],
+)
+async def test_claude_sampling_params_dropped_when_rejected(
+    model: str, config: GenerateConfig, sampling_sent: bool
+):
+    sampling = GenerateConfig(temperature=0.5, top_p=0.9, max_tokens=4096)
+    inference = await _inference_config(model, config.merge(sampling))
+    assert ("temperature" in inference) is sampling_sent
+    assert ("topP" in inference) is sampling_sent

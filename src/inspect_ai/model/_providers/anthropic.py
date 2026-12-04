@@ -17,6 +17,7 @@ from typing import (
     Tuple,
     TypeGuard,
     Union,
+    assert_never,
     cast,
 )
 
@@ -219,7 +220,6 @@ from .._providers._anthropic_citations import (
     to_anthropic_citation,
     to_inspect_citation,
 )
-from .._reasoning import effort_to_reasoning_tokens
 from .._stream import (
     NoStreamDataError,
     StreamReasoningEvent,
@@ -231,10 +231,22 @@ from .._stream import (
     report_model_stream_start,
 )
 from ._anthropic_batch import AnthropicBatcher
-from ._anthropic_max_tokens import (
-    ANTHROPIC_HIGH_EFFORT_MAX_TOKENS,
-    ANTHROPIC_MAX_TOKENS,
-    anthropic_effort_max_tokens,
+from ._claude import (
+    UNRECOGNIZED_CLAUDE,
+    Adaptive,
+    AdaptiveOnly,
+    Budget,
+    ClaudeCapabilities,
+    Effort,
+    Off,
+    Thinking,
+    Unset,
+    accepted_effort,
+    claude_capabilities,
+    default_max_tokens,
+    is_thinking,
+    parse_claude_model,
+    resolve_thinking,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -972,7 +984,7 @@ class AnthropicAPI(ModelAPI):
                         )
                         resolved_choice = "auto"
                     tool_choice_degraded = resolved_choice != tool_choice
-                    if not self.is_using_extended_thinking(config):
+                    if not isinstance(self.thinking(config), Budget):
                         request["tool_choice"] = message_tool_choice(
                             resolved_choice, config
                         )
@@ -991,8 +1003,9 @@ class AnthropicAPI(ModelAPI):
                     betas.append("mcp-client-2025-04-04")
 
                 # beta param for interleaved thinking
-                if self.is_using_thinking(config) and (
-                    self.is_claude_4() or self.is_claude_5() or self.is_claude_latest()
+                if (
+                    is_thinking(self.thinking(config))
+                    and self.claude_capabilities().interleaved_thinking
                 ):
                     betas.append("interleaved-thinking-2025-05-14")
 
@@ -1492,7 +1505,10 @@ class AnthropicAPI(ModelAPI):
         # Fail fast with an actionable error that names `reasoning_tokens` and
         # points to `reasoning_effort`, rather than letting the request 400 with
         # a message about `budget_tokens` the caller never set.
-        if config.reasoning_tokens is not None and self.is_claude_4_7_or_later():
+        caps = self.claude_capabilities()
+        if config.reasoning_tokens is not None and isinstance(
+            caps.thinking, AdaptiveOnly
+        ):
             raise PrerequisiteError(
                 _REASONING_TOKENS_UNSUPPORTED_ERROR.format(
                     model=self.service_model_name()
@@ -1519,77 +1535,43 @@ class AnthropicAPI(ModelAPI):
             if value is not None:
                 warn_once(logger, _SAMPLING_PARAM_WARNING.format(parameter=parameter))
 
-        # effort
+        # effort (the effort adaptive thinking runs at replaces it below)
+        effort: Effort | None = accepted_effort(caps, config.effort)
         if config.effort is not None:
             betas.append("effort-2025-11-24")
-            effort = config.effort
-            if effort == "max" and not (self.is_claude_frontier()):
-                effort = "high"
-            if effort == "xhigh" and not self.is_claude_4_7_or_later():
-                effort = "high"
-            params["output_config"] = OutputConfigParam(effort=effort)  # type: ignore[typeddict-item] # (no support for 'xhigh' in sdk yet)
 
-        # some thinking-only stuff
-        if self.is_using_thinking(config):
-            reasoning_effort = self.effort_from_reasoning_effort(config)
-            if reasoning_effort is not None:
-                thinking: dict[str, Any] = dict(type="adaptive", display="summarized")
-                # reasoning_effort takes precedence over effort
-                params["output_config"] = OutputConfigParam(effort=reasoning_effort)  # type: ignore[typeddict-item]  # (no support for 'xhigh' in sdk yet)
-            else:
-                # pre-4.6 Claude: extended thinking with an explicit budget.
-                # bridged_reasoning_tokens prefers reasoning_tokens, falling
-                # back to a fixed-table translation of reasoning_effort.
-                thinking = dict(
-                    type="enabled",
-                    budget_tokens=self.bridged_reasoning_tokens(config),
-                    display="summarized",
+        thinking = resolve_thinking(caps, config)
+        match thinking:
+            case Adaptive(effort=adaptive):
+                params["thinking"] = {"type": "adaptive"} | self._thinking_display(
+                    betas
                 )
+                effort = adaptive
+            case Budget(tokens=tokens):
+                params["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": tokens,
+                } | self._thinking_display(betas)
+            case Off(type=off_type, max_effort=max_effort):
+                params["thinking"] = {"type": off_type}
+                if max_effort is not None and effort in ("xhigh", "max"):
+                    warn_once(
+                        logger,
+                        _DISABLED_THINKING_EFFORT_WARNING.format(
+                            model=self.service_model_name()
+                        ),
+                    )
+                    effort = max_effort
+            case Unset():
+                pass
+            case _:
+                assert_never(thinking)
 
-            # set thinking (remove 'display' for full-thinking). the beta may
-            # arrive via per-request betas or as a client default header.
-            full_thinking_beta = "dev-full-thinking-2025-05-14"
-            if (
-                full_thinking_beta in betas
-                or full_thinking_beta in self._client_default_betas()
-            ):
-                thinking.pop("display", None)
-            params["thinking"] = thinking
+        if is_thinking(thinking) and max_tokens > 8192:
+            betas.append("output-128k-2025-02-19")
 
-            if max_tokens > 8192:
-                betas.append("output-128k-2025-02-19")
-
-        elif config.reasoning_effort == "none" and self._supports_disabling_thinking():
-            # Claude 4.7+ (incl. Sonnet 5, Opus 5, Haiku 5.5) run adaptive thinking by
-            # default, so `reasoning_effort="none"` must explicitly disable it.
-            # Pre-4.7 models default to no thinking, so omitting the field
-            # already suffices. Sonnet 5.5 rejects `disabled` and names
-            # `between_tools` (no up-front thinking) as its lowest setting.
-            params["thinking"] = {
-                "type": "between_tools"
-                if self.is_claude_sonnet_5_5_or_later()
-                else "disabled"
-            }
-            # Opus 5, Sonnet 5.5, and Haiku 5.5 return a 400 for turned-off
-            # thinking combined with effort above `high` (Opus 4.8 and Sonnet 5
-            # accept the combination).
-            output_config = params.get("output_config")
-            if (
-                (
-                    self.is_claude_opus_5()
-                    or self.is_claude_sonnet_5_5_or_later()
-                    or self.is_claude_haiku_5_5_or_later()
-                )
-                and isinstance(output_config, dict)
-                and output_config.get("effort") in ("xhigh", "max")
-            ):
-                warn_once(
-                    logger,
-                    _DISABLED_THINKING_EFFORT_WARNING.format(
-                        model=self.service_model_name()
-                    ),
-                )
-                params["output_config"] = OutputConfigParam(effort="high")
+        if effort is not None:
+            params["output_config"] = OutputConfigParam(effort=effort)
 
         # config that applies to all models
         if config.stop_seqs is not None:
@@ -1647,110 +1629,44 @@ class AnthropicAPI(ModelAPI):
         # return config
         return params, extra_body, headers, betas
 
+    def claude_capabilities(self) -> ClaudeCapabilities:
+        """What the configured model supports.
+
+        A name that is no known release is assumed to behave like Opus 4.7,
+        so new models work without a package update.
+        """
+        return (
+            claude_capabilities(parse_claude_model(self.model_family()))
+            or UNRECOGNIZED_CLAUDE
+        )
+
+    def thinking(self, config: GenerateConfig) -> Thinking:
+        """What `config` asks of the configured model's thinking."""
+        return resolve_thinking(self.claude_capabilities(), config)
+
+    def _thinking_display(self, betas: list[str]) -> dict[str, str]:
+        """The `display` field of a thinking config.
+
+        Summarized, unless the full-thinking beta is on. The beta may arrive
+        via per-request betas or as a client default header.
+        """
+        full_thinking_beta = "dev-full-thinking-2025-05-14"
+        if (
+            full_thinking_beta in betas
+            or full_thinking_beta in self._client_default_betas()
+        ):
+            return {}
+        return {"display": "summarized"}
+
     @override
     def max_tokens(self) -> int | None:
-        # Anthropic requires you to explicitly specify max_tokens (most others
-        # set it to the maximum allowable output tokens for the model).
-        # Claude 4 models currently have maxes of 32k (Opus 4 and 4.1) or
-        # 64k (Sonnet 4 and 4.5 and Haiku 4.5). Claude 3.0 maxes at 4k and
-        # Claude 3.5 at 8k (3.7 Sonnet can go all the way to 128k since we
-        # automatically include the header that enables that features).
-        # Therefore, we use 4k as the default for Claude 3 and 3.5 and
-        # 32,000 as the default for everything else.
-        if self.is_claude_3() or self.is_claude_3_5():
-            return 4096
-        else:
-            return ANTHROPIC_MAX_TOKENS
+        # Anthropic requires max_tokens (most others default to the model's
+        # maximum output)
+        return self.claude_capabilities().max_tokens
 
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
-        max_tokens = cast(int, self.max_tokens())
-        if self.is_thinking_model():
-            reasoning_effort = self.effort_from_reasoning_effort(config)
-            if reasoning_effort is not None:
-                # xhigh/max sized to reach the migration-guide floor of 64k
-                # on top of the 32k base for thinking models.
-                max_tokens = max_tokens + anthropic_effort_max_tokens(reasoning_effort)
-            else:
-                # pre-4.6 path: size for explicit reasoning_tokens, or for
-                # the bridged effort->tokens translation when only effort is set.
-                bridged = self.bridged_reasoning_tokens(config)
-                if bridged is not None:
-                    max_tokens = max_tokens + bridged
-
-        # migration-guide floor: xhigh/max effort wants ≥64k max_tokens
-        # (model caps below will still clamp on older models)
-        if config.effort in ("xhigh", "max"):
-            max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
-
-        # apply caps after bumping for reasoning
-        if self.is_claude_frontier() and self.is_claude_4_opus():
-            # Opus 4.6+ (and future 4.x minor opus versions)
-            max_tokens = min(max_tokens, 128000)
-        elif self.is_claude_5() or (self.is_claude_latest() and not self.is_claude_4()):
-            # Claude 5+ and future major versions: assume opus-class limits
-            max_tokens = min(max_tokens, 128000)
-        elif self.is_claude_4_5() or self.is_claude_frontier():
-            # All other 4.5 / 4.6+ non-opus models (incl. future 4.x minor versions)
-            max_tokens = min(max_tokens, 64000)
-        elif self.is_claude_4_opus():
-            max_tokens = min(max_tokens, 32000)
-        elif self.is_claude_3_7():
-            max_tokens = min(max_tokens, 128000)
-        else:
-            max_tokens = min(max_tokens, 64000)
-
-        return max_tokens
-
-    def is_using_thinking(self, config: GenerateConfig) -> bool:
-        return self.is_thinking_model() and (
-            (self.bridged_reasoning_tokens(config) is not None)
-            or (self.effort_from_reasoning_effort(config) is not None)
-        )
-
-    def is_using_extended_thinking(self, config: GenerateConfig) -> bool:
-        """Whether the request uses extended thinking (`budget_tokens`).
-
-        Pre-4.6 Claude, and 4.6 with `reasoning_tokens` but no
-        `reasoning_effort`, use extended thinking; otherwise thinking is
-        adaptive (`effort`). Matches the `thinking` type chosen in
-        `completion_config`.
-        """
-        return (
-            self.is_using_thinking(config)
-            and self.effort_from_reasoning_effort(config) is None
-        )
-
-    def _supports_disabling_thinking(self) -> bool:
-        """Whether `reasoning_effort="none"` should send a thinking-off config.
-
-        Claude 4.7+ (Opus 4.7/4.8, Sonnet 5, Opus 5, Haiku 5.5) run adaptive
-        thinking by default and accept `disabled` to turn it off (on Opus 5 and
-        Haiku 5.5 only at effort `high` or below — see completion_config).
-        Sonnet 5.5 rejects `disabled`
-        but accepts `between_tools`, which turns off up-front thinking.
-        Fable/Mythos 5 and Opus 5.5 always think and reject `disabled` (400),
-        so `"none"` leaves thinking on for them (the field is omitted).
-        """
-        if not self.is_claude_4_7_or_later():
-            # pre-4.7 models default to no thinking, so `"none"` is honored by
-            # simply omitting the `thinking` field
-            return False
-        if not self.is_claude_5():
-            # Opus 4.7 / 4.8 (and future 4.x minors)
-            return True
-        if self.is_claude_opus_5_5_or_later():
-            # unlike Opus 5, Opus 5.5 can't disable thinking at any effort
-            return False
-        # Claude 5: only tier-named models accept `disabled`. Fable/Mythos also
-        # always think but reject `disabled` (400) — as do unknown codename
-        # Claude 5 models, which are assumed to follow Fable rather than the
-        # tier-named (opus/sonnet) models and Haiku 5.5.
-        return (
-            self.is_claude_sonnet_5()
-            or self.is_claude_opus_5()
-            or self.is_claude_haiku_5_5_or_later()
-        )
+        return default_max_tokens(self.claude_capabilities(), config)
 
     def apply_thinking_block_binding(
         self, request: dict[str, Any], betas: list[str]
@@ -1826,36 +1742,12 @@ class AnthropicAPI(ModelAPI):
             return "auto"
         return tool_choice
 
-    def bridged_reasoning_tokens(self, config: GenerateConfig) -> int | None:
-        """Effective `budget_tokens` for pre-4.6 Claude (uses extended thinking).
-
-        Explicit `reasoning_tokens` wins; otherwise `reasoning_effort` is
-        translated via the shared fixed-table bridge. Frontier Claude uses
-        adaptive thinking with `effort` and ignores this path (returns None).
-
-        Note: `reasoning_tokens` on Claude 4.7+ (incl. Claude 5) is rejected up
-        front in `completion_config` (those models removed `budget_tokens`), so
-        this method is never reached with `reasoning_tokens` set on them.
-        """
-        if config.reasoning_tokens is not None:
-            return config.reasoning_tokens
-        if (
-            not self.is_claude_frontier()
-            and config.reasoning_effort is not None
-            and config.reasoning_effort != "none"
-        ):
-            return effort_to_reasoning_tokens(config.reasoning_effort)
-        return None
-
     # see https://github.com/anthropics/anthropic-sdk-python?tab=readme-ov-file#long-requests
     def auto_streaming(self, config: GenerateConfig) -> bool:
-        return self.is_using_thinking(config) or (
+        return is_thinking(self.thinking(config)) or (
             config.max_tokens is not None
             and config.max_tokens >= AUTO_STREAMING_MAX_TOKENS
         )
-
-    def is_thinking_model(self) -> bool:
-        return not self.is_claude_3() and not self.is_claude_3_5()
 
     def is_claude_3(self) -> bool:
         return re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
@@ -2017,15 +1909,6 @@ class AnthropicAPI(ModelAPI):
         return (
             self.is_claude_4_6()
             or self.is_claude_4_7()
-            or self.is_claude_4_8()
-            or self.is_claude_5()
-            or self.is_claude_latest()
-        )
-
-    # some features (e.g. xhigh effort) require 4.7 or any future minor version
-    def is_claude_4_7_or_later(self) -> bool:
-        return (
-            self.is_claude_4_7()
             or self.is_claude_4_8()
             or self.is_claude_5()
             or self.is_claude_latest()
@@ -2803,30 +2686,6 @@ class AnthropicAPI(ModelAPI):
                 )
             else:
                 return None
-        else:
-            return None
-
-    def effort_from_reasoning_effort(
-        self, config: GenerateConfig
-    ) -> Literal["max", "high", "medium", "low", "xhigh"] | None:
-        # claude 4.6 supports reasoning effort via type: "adaptive"
-        if (
-            config.reasoning_effort is not None
-            and config.reasoning_effort != "none"
-            and (self.is_claude_frontier())
-        ):
-            match config.reasoning_effort:
-                case "low" | "minimal":
-                    return "low"
-                case "medium":
-                    return "medium"
-                case "high":
-                    return "high"
-                case "xhigh":
-                    return "xhigh" if self.is_claude_4_7_or_later() else "high"
-                case "max":
-                    return "max"
-
         else:
             return None
 
