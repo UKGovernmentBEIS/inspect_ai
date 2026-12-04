@@ -41,7 +41,6 @@ def test_anthropic_alias_uses_family_for_capabilities() -> None:
 
     assert api.model_family() == "claude-opus-4-7"
     assert api.is_claude_4_7()
-    assert api.is_claude_4_opus()
     assert api.service_model_name() == "custom-alias"
 
 

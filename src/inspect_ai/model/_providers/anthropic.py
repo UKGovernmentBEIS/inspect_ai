@@ -257,7 +257,6 @@ from .util import (
     forced_tool_choice_degraded_metadata,
     is_claude_4_0_model,
     is_claude_fable_5_1_model,
-    is_claude_fable_5_2_model,
     is_claude_haiku_5_5_model,
     is_claude_opus_5_5_model,
     is_claude_sonnet_5_5_model,
@@ -1783,28 +1782,15 @@ class AnthropicAPI(ModelAPI):
     def is_claude_5(self) -> bool:
         return _is_claude_5(self.model_family())
 
-    def is_claude_4_opus(self) -> bool:
-        return self.is_claude_4() and "opus" in self.model_family()
-
-    def is_claude_sonnet_5(self) -> bool:
-        return self.is_claude_5() and "sonnet" in self.model_family()
-
-    def is_claude_opus_5(self) -> bool:
-        return self.is_claude_5() and "opus" in self.model_family()
-
     def is_claude_fable_5_1_or_later(self) -> bool:
         return is_claude_fable_5_1_model(self.model_family())
 
-    def is_claude_fable_5_2_or_later(self) -> bool:
-        """Fable 5.2 or a later Fable 5 point release (a subset of 5.1-or-later)."""
-        return is_claude_fable_5_2_model(self.model_family())
-
     def is_claude_opus_5_5_or_later(self) -> bool:
-        """Opus 5.5 or a later point release (a subset of is_claude_opus_5)."""
+        """Opus 5.5 or a later Opus 5 point release."""
         return is_claude_opus_5_5_model(self.model_family())
 
     def is_claude_sonnet_5_5_or_later(self) -> bool:
-        """Sonnet 5.5 or a later point release (a subset of is_claude_sonnet_5)."""
+        """Sonnet 5.5 or a later Sonnet 5 point release."""
         return is_claude_sonnet_5_5_model(self.model_family())
 
     def is_claude_haiku_5_5_or_later(self) -> bool:
@@ -1815,32 +1801,16 @@ class AnthropicAPI(ModelAPI):
         """Whether the computer tool is declared as Anthropic's computer toolset.
 
         Auto mode (no `computer_toolset` model arg) uses the toolset where the
-        legacy `computer_20251124` tool is rejected (Opus 5.5, Sonnet 5.5, and
-        Haiku 5.5 on the Claude API and Vertex; Fable 5.2 everywhere but
-        Bedrock) and, where the platform offers
-        it, for Fable/Mythos 5.x and other Claude 5 models treated like them. Every other model keeps the
-        legacy tool, matching prior behavior; so do Fable/Mythos on Bedrock,
-        and Fable before 5.2 and Mythos on Foundry, which offer only the
-        legacy tool.
+        platform offers it, for a model that defaults to it or rejects the
+        legacy `computer_20251124` tool there (see `ComputerUse.toolset`).
+        Every other model keeps the legacy tool, and so does every model on a
+        platform that doesn't offer the toolset.
         """
         if self.computer_toolset is not None:
             return self.computer_toolset
-        return self.computer_toolset_required() or (
-            self.computer_toolset_preferred() and self.computer_toolset_available()
-        )
-
-    def computer_toolset_preferred(self) -> bool:
-        """Whether the toolset is the default computer use path where offered.
-
-        Fable/Mythos 5.x (and any other Claude 5 model not known to follow
-        the Sonnet/Opus 5 or Haiku 5.5 rules) default to the toolset, which is GA for them on the Claude API and
-        Vertex; they also accept the legacy tool, so `computer_toolset=false`
-        and platforms without the toolset fall back to it.
-        """
-        return self.is_claude_5() and not (
-            self.is_claude_sonnet_5()
-            or self.is_claude_opus_5()
-            or self.is_claude_haiku_5_5_or_later()
+        return (
+            self.claude_capabilities().computer.toolset in ("default", "only")
+            and self.computer_toolset_available()
         )
 
     def computer_toolset_available(self) -> bool:
@@ -1855,24 +1825,21 @@ class AnthropicAPI(ModelAPI):
         """
         if self.is_bedrock():
             return False
-        return not self.is_azure() or self.is_claude_fable_5_2_or_later()
+        return (
+            not self.is_azure()
+            or self.claude_capabilities().computer.toolset_on_foundry
+        )
 
     def computer_toolset_required(self) -> bool:
         """Whether the legacy computer tool is rejected for this model/platform.
 
-        Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API and Vertex
-        reject `computer_20251124`; Bedrock and Foundry keep accepting it there.
-        Fable 5.2 rejects it on every platform except Bedrock. Every other
-        model listed for the legacy tool (Fable 5/5.1 and Mythos included)
-        still accepts it.
+        A model that takes only the toolset rejects the legacy tool wherever
+        the platform offers the toolset, and keeps accepting it elsewhere.
         """
-        if self.is_claude_fable_5_2_or_later():
-            return not self.is_bedrock()
         return (
-            self.is_claude_opus_5_5_or_later()
-            or self.is_claude_sonnet_5_5_or_later()
-            or self.is_claude_haiku_5_5_or_later()
-        ) and self.computer_toolset_available()
+            self.claude_capabilities().computer.toolset == "only"
+            and self.computer_toolset_available()
+        )
 
     def _is_claude_4_x(self, x: int) -> bool:
         return (
@@ -2492,7 +2459,8 @@ class AnthropicAPI(ModelAPI):
     ):
         # check for compatible 'computer' tool
         if is_computer_tool_info(tool):
-            if self.is_claude_3_5():
+            computer = self.claude_capabilities().computer
+            if computer.tool is None:
                 warn_once(
                     logger,
                     "Use of Anthropic's native computer use support is not enabled in Claude 3.5. Please use 3.7 or later to leverage the native support.",
@@ -2508,10 +2476,7 @@ class AnthropicAPI(ModelAPI):
                         f"'{self.service_model_name()}' on this platform. Remove "
                         "computer_toolset=true to use the legacy computer tool."
                     )
-                # the toolset is documented for Opus 4.8, Sonnet 5/5.5, Opus 5/5.5,
-                # Haiku 5.5 and Fable/Mythos 5.x (so a forced opt-in on older
-                # models errors)
-                if not self.is_claude_4_8_or_later():
+                if computer.toolset is None:
                     raise PrerequisiteError(
                         f"Anthropic's computer toolset (computer_toolset_20260801) is "
                         f"not supported by the model '{self.service_model_name()}'. "
@@ -2543,13 +2508,7 @@ class AnthropicAPI(ModelAPI):
             #
             # TODO: enhance this code to calculate the dimensions based on the scaled screen
             # size used by the container.
-            # computer_20251124 is supported by Claude Opus 5, Sonnet 5,
-            # Opus 4.6/4.7/4.8, Sonnet 4.6, and Opus 4.5 (and by Opus, Sonnet,
-            # and Haiku 5.5 on Bedrock and Foundry, where the toolset is not
-            # offered)
-            if self.is_claude_frontier() or (
-                self.is_claude_4_5() and self.is_claude_4_opus()
-            ):
+            if computer.tool == "computer_20251124":
                 return BetaToolComputerUse20251124Param(
                     type="computer_20251124",
                     name="computer",
