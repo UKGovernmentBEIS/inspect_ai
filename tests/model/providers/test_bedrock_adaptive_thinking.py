@@ -18,7 +18,6 @@ from typing import Literal
 import pytest
 from test_helpers.utils import skip_if_trio
 
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._providers._claude import AdaptiveOnly, thinks_adaptively
 
 pytest.importorskip("aiobotocore")
@@ -54,6 +53,7 @@ def _adaptive_only(api: BedrockAPI) -> bool:
 CLAUDE_47 = "anthropic.claude-opus-4-7-20260101-v1:0"
 CLAUDE_46 = "anthropic.claude-sonnet-4-6-20260101-v1:0"
 CLAUDE_46_LIVE = "us.anthropic.claude-sonnet-4-6"
+CLAUDE_45_LIVE = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 CLAUDE_45 = "anthropic.claude-sonnet-4-5-20250929-v1:0"
 CLAUDE_37 = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 CLAUDE_3_SONNET = "anthropic.claude-3-sonnet-20240229-v1:0"
@@ -474,18 +474,47 @@ def test_opus_5_base_keeps_forced_tool_choice():
 @pytest.mark.anyio
 @skip_if_trio
 @pytest.mark.parametrize(
-    "model_name,expected_choice,expect_degraded",
+    "model_name,config,expected_choice,expect_degraded",
     [
-        ("anthropic.claude-fable-5-1", {"auto": {}}, True),
-        ("anthropic.claude-fable-5", {"tool": {"name": "addition"}}, False),
-        ("anthropic.claude-opus-5-5", {"auto": {}}, True),
-        ("anthropic.claude-opus-5", {"tool": {"name": "addition"}}, False),
-        ("anthropic.claude-sonnet-5-5", {"auto": {}}, True),
-        ("anthropic.claude-haiku-5-5", {"tool": {"name": "addition"}}, False),
+        ("anthropic.claude-fable-5-1", GenerateConfig(), {"auto": {}}, True),
+        (
+            "anthropic.claude-fable-5",
+            GenerateConfig(),
+            {"tool": {"name": "addition"}},
+            False,
+        ),
+        ("anthropic.claude-opus-5-5", GenerateConfig(), {"auto": {}}, True),
+        (
+            "anthropic.claude-opus-5",
+            GenerateConfig(),
+            {"tool": {"name": "addition"}},
+            False,
+        ),
+        ("anthropic.claude-sonnet-5-5", GenerateConfig(), {"auto": {}}, True),
+        (
+            "anthropic.claude-haiku-5-5",
+            GenerateConfig(),
+            {"tool": {"name": "addition"}},
+            False,
+        ),
+        # a thinking budget rejects forced tool choice, however it was asked for
+        (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), {"auto": {}}, True),
+        (CLAUDE_45, GenerateConfig(reasoning_effort="low"), {"auto": {}}, True),
+        (CLAUDE_45, GenerateConfig(), {"tool": {"name": "addition"}}, False),
+        # adaptive thinking accepts it
+        (
+            CLAUDE_46,
+            GenerateConfig(reasoning_effort="high"),
+            {"tool": {"name": "addition"}},
+            False,
+        ),
     ],
 )
-async def test_bedrock_fable_5_1_forced_tool_choice_wiring(
-    model_name: str, expected_choice: dict, expect_degraded: bool
+async def test_bedrock_forced_tool_choice_wiring(
+    model_name: str,
+    config: GenerateConfig,
+    expected_choice: dict,
+    expect_degraded: bool,
 ):
     """The degraded tool choice lands in the Converse request and output metadata."""
     from typing import Any
@@ -534,7 +563,7 @@ async def test_bedrock_fable_5_1_forced_tool_choice_wiring(
                 )
             ],
             tool_choice=ToolFunction(name="addition"),
-            config=GenerateConfig(max_tokens=64),
+            config=config.merge(GenerateConfig(max_tokens=8192)),
         )
 
     assert isinstance(result, tuple)
@@ -609,6 +638,21 @@ async def test_bedrock_budget_thinking_tool_round_trip():
     completion = await _tool_round_trip(
         f"bedrock/{CLAUDE_46_LIVE}",
         GenerateConfig(reasoning_tokens=1024, max_tokens=4096),
+    )
+    assert completion
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
+async def test_bedrock_reasoning_effort_budget_tool_round_trip():
+    """Claude 4.5: `reasoning_effort` as a budget, with a forced tool choice.
+
+    The budget rejects forced tool choice, so the provider sends `auto`.
+    """
+    completion = await _tool_round_trip(
+        f"bedrock/{CLAUDE_45_LIVE}",
+        GenerateConfig(reasoning_effort="low", max_tokens=8192),
+        tool_choice="any",
     )
     assert completion
 
@@ -750,18 +794,38 @@ def test_reasoning_tokens_win_over_reasoning_effort_before_claude_46():
     }
 
 
-def test_reasoning_effort_budget_must_fit_under_max_tokens():
+def test_reasoning_effort_budget_is_fitted_under_max_tokens():
     """Converse rejects a budget that is not below `max_tokens`."""
     api = _make_api(CLAUDE_45)
-    with pytest.raises(PrerequisiteError, match="reasoning_effort='high'"):
-        api.reasoning_config(GenerateConfig(reasoning_effort="high", max_tokens=16000))
     assert api.reasoning_config(
         GenerateConfig(reasoning_effort="high", max_tokens=16001)
     ) == {"thinking": {"type": "enabled", "budget_tokens": 16000}}
+    assert api.reasoning_config(
+        GenerateConfig(reasoning_effort="high", max_tokens=16000)
+    ) == {"thinking": {"type": "enabled", "budget_tokens": 15999}}
+    assert api.reasoning_config(
+        GenerateConfig(reasoning_effort="high", max_tokens=1025)
+    ) == {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+    # no room for the smallest budget the model accepts
+    assert (
+        api.reasoning_config(GenerateConfig(reasoning_effort="high", max_tokens=1024))
+        == {}
+    )
     # a budget the caller set is sent as given
     assert api.reasoning_config(
         GenerateConfig(reasoning_tokens=8000, max_tokens=4096)
     ) == {"thinking": {"type": "enabled", "budget_tokens": 8000}}
+
+
+def test_opus_41_top_effort_budget_fits_the_output_limit():
+    """`xhigh` maps to 32,000 tokens, which is all Opus 4.1 can output."""
+    api = _make_api("anthropic.claude-opus-4-1-20250805-v1:0")
+    config = GenerateConfig(reasoning_effort="xhigh")
+    config.max_tokens = api.max_tokens_for_config(config)
+    assert config.max_tokens == 32000
+    assert api.reasoning_config(config) == {
+        "thinking": {"type": "enabled", "budget_tokens": 31999}
+    }
 
 
 def test_reasoning_effort_none_sends_no_budget_before_claude_46():
@@ -780,9 +844,7 @@ def test_reasoning_effort_none_sends_no_thinking(model: str):
 
 def test_unrecognized_claude_name_is_budget_only():
     api = _make_api("anthropic.claude-opus-6")
-    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {
-        "thinking": {"type": "enabled", "budget_tokens": 16000}
-    }
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
     assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
         "thinking": {"type": "enabled", "budget_tokens": 4096}
     }
