@@ -32,7 +32,7 @@ from .fixtures import (
     load_fixtures,
 )
 from .player import Delivery, Player, PlayerError, bypass_proxies
-from .runner import Outcome, run
+from .runner import Outcome, baseline, prepare, run
 from .scenarios import (
     DoesNotApply,
     Gap,
@@ -487,6 +487,33 @@ def test_openai_usage_excludes_cached_tokens(streamed: bool) -> None:
         )
     )
     assert WIRES["openai-chat"].usage(fixture) == Usage(1024, 10)
+
+
+_DELETE = object()
+
+
+@skip_if_trio
+@pytest.mark.parametrize("final,expected", [(27, 27), (None, 13), (_DELETE, 13)])
+async def test_anthropic_usage_takes_the_final_input_count(
+    final: object, expected: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded = Path(__file__).parent / "fixtures/anthropic-messages"
+    fixture = json.loads((recorded / "ok.recorded.streamed.json").read_text())
+    for event in fixture["response"]["events"]:
+        data = event.get("data")
+        if isinstance(data, dict) and data.get("type") == "message_start":
+            assert data["message"]["usage"]["input_tokens"] == 13
+        if isinstance(data, dict) and data.get("type") == "message_delta":
+            if final is _DELETE:
+                del data["usage"]["input_tokens"]
+            else:
+                data["usage"]["input_tokens"] = final
+    altered = load_fixture(_write(tmp_path, "ok.recorded.streamed", fixture))
+    assert WIRES["anthropic-messages"].usage(altered) == Usage(expected, 16)
+    adapter = ADAPTERS["anthropic"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "streamed", altered)
+    assert actual.input_tokens == expected
 
 
 RETRY_GAP = Gap(

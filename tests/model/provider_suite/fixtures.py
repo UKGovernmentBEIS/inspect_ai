@@ -171,7 +171,11 @@ def _anthropic_messages_usage(response: Response) -> Usage | None:
             input_tokens = usage["input_tokens"]
             output_tokens = usage.get("output_tokens")
         elif event.data.get("type") == "message_delta":
-            output_tokens = event.data["usage"]["output_tokens"]
+            usage = event.data["usage"]
+            output_tokens = usage["output_tokens"]
+            # The final counts are totals; a null input count keeps the first
+            if usage.get("input_tokens") is not None:
+                input_tokens = usage["input_tokens"]
     if input_tokens is None or output_tokens is None:
         return None
     return Usage(input_tokens, output_tokens)
