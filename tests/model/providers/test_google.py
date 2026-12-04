@@ -2914,6 +2914,23 @@ _FAILED_REQUESTS: dict[str, _FailedRequest] = {
         False,
         _usage(10, 6, 3),
     ),
+    # output on a later candidate, after a role-only first one
+    "output-on-later-candidate": _FailedRequest(
+        [
+            GenerateContentResponse(
+                candidates=[
+                    Candidate(content=Content(role="model", parts=[]), index=0),
+                    Candidate(
+                        content=Content(role="model", parts=[Part(text="partial")]),
+                        index=1,
+                    ),
+                ]
+            )
+        ],
+        False,
+        None,
+        num_choices=2,
+    ),
     # a request for several candidates is never resumed
     "several-candidates": _FailedRequest(
         [_chunk([Part(text="partial")], usage=(10, 2, 3))],
@@ -3024,6 +3041,33 @@ async def test_converted_error_carries_every_request_of_the_call() -> None:
     assert output.usage.input_tokens == 9 + 9 + 29
     assert output.usage.output_tokens == 2 + 5 + 6
     assert output.input_context_tokens == 10
+
+
+@pytest.mark.anyio
+async def test_converted_error_after_trimmed_output_is_not_a_rejection() -> None:
+    """Output a cut-off request trimmed away still makes the call no rejection.
+
+    The first request's checkpoint covers no part, so its kept response has
+    no output, but the text after the checkpoint was received.
+    """
+    mock_stream = AsyncMock(
+        side_effect=[
+            _leg_chunks([_chunk([], token=b"t1"), _chunk([Part(text="lost")])]),
+            _failing_leg([]),
+        ]
+    )
+    mock_client = _create_mock_google_client(AsyncMock())
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    output, _ = await _generate_with_client(
+        mock_client, model_args=dict(streaming=True)
+    )
+
+    tokens = [c.kwargs["config"].continuation_token for c in mock_stream.call_args_list]
+    assert tokens == [None, b"t1"]
+    assert output.stop_reason == "model_length"
+    assert not output._rejection
+    assert output.usage is None
 
 
 @pytest.mark.anyio

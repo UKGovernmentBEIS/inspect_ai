@@ -248,16 +248,20 @@ class _ContinuationChain:
     """The requests sent so far for one generate call (continuations and retries)."""
 
     responses: list[GenerateContentResponse] = field(default_factory=list)
-    """Response of each request that returned one, in order."""
+    """Response of each request of this call that returned one, in order."""
 
     usage: ModelUsage | None = None
-    """Usage summed over those requests and a failed one (each one is billed)."""
+    """Usage reported by every request of this call so far.
+
+    That includes a stream that failed (its last report). It is summed because
+    each request is billed.
+    """
 
     input_context_tokens: int | None = None
     """Input size of the first request, the one built from the generate input."""
 
     delivered: bool = False
-    """Whether any request so far delivered output or reported usage."""
+    """Whether any request of this call so far delivered output or reported usage."""
 
     http_hooks: HttpHooks | None = None
     """Hooks tracking the requests under `request_id`."""
