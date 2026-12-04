@@ -189,13 +189,19 @@ _OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
 _SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
 _HAIKU_5_5 = replace(_OPUS_5, fallbacks=False)
 
+UNPLACED_CLAUDE_4 = _OPUS_4_7
+"""What the native provider assumes of a Claude 4 name whose version it can't read.
+
+A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
+"""
+
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     AdaptiveOnly(off=Off("disabled")),
     max_output_tokens=128_000,
     top_efforts=frozenset({"xhigh", "max"}),
     fallbacks=True,
 )
-"""What the native provider assumes of a name that is no known release.
+"""What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
 
 It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:

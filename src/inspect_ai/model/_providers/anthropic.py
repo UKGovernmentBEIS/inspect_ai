@@ -233,6 +233,7 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
+    UNPLACED_CLAUDE_4,
     UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
@@ -1604,7 +1605,7 @@ class AnthropicAPI(ModelAPI):
                     "fallback_models is not supported with the Anthropic "
                     "Batches API and will be ignored.",
                 )
-            elif not self.claude_capabilities().fallbacks:
+            elif not caps.fallbacks:
                 warn_once(
                     logger,
                     f"fallback_models is not supported by the model "
@@ -1632,12 +1633,13 @@ class AnthropicAPI(ModelAPI):
         """What the configured model supports.
 
         A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
-        models work without a package update.
+        models work without a package update. A Claude 4 name whose version
+        can't be read gets `UNPLACED_CLAUDE_4`.
         """
-        return (
-            claude_capabilities(parse_claude_model(self.model_family()))
-            or UNRECOGNIZED_CLAUDE
-        )
+        caps = claude_capabilities(parse_claude_model(self.model_family()))
+        if caps is not None:
+            return caps
+        return UNPLACED_CLAUDE_4 if self.is_claude_4() else UNRECOGNIZED_CLAUDE
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
