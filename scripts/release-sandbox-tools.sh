@@ -248,8 +248,8 @@ BUILD_WORKFLOW="sandbox-tools-build.yml"
 PUBLISH_WORKFLOW="sandbox-tools-publish.yml"
 
 # watch_run RUN_ID — wait for a run and exit with its status. --auto runs feed
-# agent logs, so they poll every 30 s and print only the final status, not the
-# live view gh redraws every 3 s.
+# agent logs, so they poll every 30 s and print only the final status (and, for
+# a failed run, its jobs summary), not the live view gh redraws every 3 s.
 watch_run() {
   if [[ "$AUTO" == 0 ]]; then
     gh run watch "$1" --repo "$UPSTREAM_REPO" --exit-status
