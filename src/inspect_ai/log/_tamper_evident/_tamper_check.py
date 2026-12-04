@@ -360,9 +360,13 @@ def read_eval_nonce(store: TamperEvidentStore, eval_id: str) -> str:
     findings. Needs the checker's read access.
 
     Raises:
-       ValueError: The store has no readable start record for the eval.
+       ValueError: The store cannot read the eval's start record (for
+          example, it has none).
+       UnreadableRecordError: The start record is not a start record of a
+          store format version from 1 to ``STORE_VERSION``.
        NewerStoreVersionError: The start record has a later store format
-          version than this inspect_ai reads.
+          version than this inspect_ai reads (a subclass of
+          ``UnreadableRecordError``).
     """
     key = f"{eval_id}/{START}"
     try:

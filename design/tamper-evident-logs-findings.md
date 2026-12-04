@@ -231,6 +231,11 @@ takes the latest marker from its input (`latest_marker`, the one with the
 longest chain) for the sample record's `built_on` and the new marker's
 length.
 
+A failed store write or scorer stops the rescore with the error, with no
+closing record and the input `.eval` file unchanged; the checker lists it
+as `stopped`. A new output file that `inspect score --stream` flushed
+before the failure gets findings and must be deleted.
+
 ## What the checker checks
 
 `inspect log tamper-check LOG_DIR --store s3://bucket/prefix` (or
@@ -486,21 +491,21 @@ not yet known whether the path gives a finding.
 | Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
 | Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
-| Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1764`, `_eval/evalset.py:1688`, `_cli/log.py:346`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `missing_eval_closing` and `unstored_sample` when it stays | `test_eval_retry_of_crashed_log` |
-| `eval_retry` | `_eval/eval.py:1342` | nothing | `test_eval_retry_has_no_findings` |
+| Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `missing_eval_closing` and `unstored_sample` when it stays | `test_eval_retry_of_crashed_log` |
+| `eval_retry` | `_eval/eval.py:1349` | nothing | `test_eval_retry_has_no_findings` |
 | `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_has_no_findings` |
 | `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`, `test_eval_set_limited_feed_retry_has_no_findings` |
-| Rescore with the store | `_eval/score.py:258` | nothing | `test_rescore_has_no_findings`, `test_eval_retry_of_rescored_log_has_no_findings`, `tests/_cli/test_score.py` |
-| Rescore without the store | `_eval/score.py:258` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_has_findings` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
-| `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:566`, `_cli/log.py:629`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
+| Rescore with the store | `_eval/score.py:259` | nothing | `test_rescore_has_no_findings`, `test_eval_retry_of_rescored_log_has_no_findings`, `tests/_cli/test_score.py` |
+| Rescore without the store | `_eval/score.py:259` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_has_findings` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
+| `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:567`, `_cli/log.py:630`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
 | `invalidate_samples()`, `uninvalidate_samples()` and `write_eval_log` | `log/_edit.py:202`, `log/_edit.py:229` | nothing: invalidation is not compared | `test_log_change_after_run[invalidate]`; uninvalidate none: known gap |
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
 | Viewer delete (`delete_log`) | `_view/common.py:520` | `missing_eval_file` | `test_delete_eval_file[viewer]` |
-| Mid-run config update (`inspect ctl config`) | `_eval/task/log.py:1115`, `log/_recorders/eval.py:285` | nothing expected: `config_updates` is written before the eval closing record and is not compared | none: known gap |
+| Mid-run config update (`inspect ctl config`) | `_eval/task/log.py:1111`, `log/_recorders/eval.py:285` | nothing expected: `config_updates` is written before the eval closing record and is not compared | none: known gap |
 | Eval with `log_format="json"` | `log/_recorders/json.py` | `missing_eval_file`: the checker reads only `.eval` files | `test_json_log_format_has_findings` |
 | `inspect log convert` `.eval` to `.eval` | `log/_convert.py:104` | nothing expected | none: known gap |
-| `inspect log convert-chunked` | `_cli/log.py:231`, `log/_recorders/chunked/convert.py:170` | `unstored_sample` for each chunk member, `missing_sample` for each sample | `test_convert_chunked_has_findings` |
-| Shard merge (`merge_eval_log_shards()`, `inspect log merge-shards`) | `log/_shards/_api.py:72`, `_cli/log_merge_shards.py` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)); with `delete_shards` (`--delete-shards`, which `eval_set()` tells users to run), also `missing_eval_file` for each deleted shard | `test_shard_merge_has_findings` |
+| `inspect log convert-chunked` | `_cli/log.py:232`, `log/_recorders/chunked/convert.py:170` | `unstored_sample` for each chunk member, `missing_sample` for each sample | `test_convert_chunked_has_findings` |
+| Shard merge (`merge_eval_log_shards()`, `inspect log merge-shards`) | `log/_shards/_api.py:77`, `_cli/log_merge_shards.py` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)); with `delete_shards` (`--delete-shards`, which `eval_set()` tells users to run), also `missing_eval_file` for each deleted shard | `test_shard_merge_has_findings` |
 | Checkpoint resume | none | not checked (see Not handled in [Known limits](#known-limits)) | none |
 
 `Transcript._event_updated` callers. A caller that updates a pending event
@@ -509,15 +514,15 @@ gives nothing; one that updates a complete event can give
 
 | Caller | Honest run gives | Test |
 |---|---|---|
-| `model/_model.py:1401` (timing) | nothing: same record | `test_agent_eval_has_no_findings`, `test_samples_at_once_have_no_findings` |
-| `model/_model.py:1453` (sidecar `act_on_judgment`) | undetermined | none |
+| `model/_model.py:1403` (timing) | nothing: same record | `test_agent_eval_has_no_findings`, `test_samples_at_once_have_no_findings` |
+| `model/_model.py:1455` (sidecar `act_on_judgment`) | undetermined | none |
 | `_sentinel/_sidecar/_judging.py:98` | undetermined | none |
 | `_sentinel/_dispatch.py:411` (`covered_message`) | `late_event_version` | `test_bridged_human_decision_against_tamper_evident_store` |
 | `agent/_bridge/types.py:728` (`message_id`) | `late_event_version` when tools are called one at a time | `test_host_tools_against_tamper_evident_store[serial]` |
-| `agent/_bridge/util.py:1840` (`agent_tool_call_ids`) | undetermined | none |
+| `agent/_bridge/util.py:1866` (`agent_tool_call_ids`) | undetermined | none |
 | `agent/_bridge/sandbox/host_tool.py:451` | nothing: pending | `test_host_tools_against_tamper_evident_store` |
 | `model/_call_tools.py:595, 643, 732, 787, 855` | nothing: pending | 643: `test_agent_eval_has_no_findings`; others (cancel, timeout) none: known gap |
-| `model/_model.py:2762` (an error clears pending) | nothing expected | none: known gap |
+| `model/_model.py:2759` (an error clears pending) | nothing expected | none: known gap |
 | `model/_stream.py:396, 509` | nothing: pending | `test_streaming_eval_has_no_findings` |
 | `log/_samples.py:796` | nothing: pending | every store eval |
 | `util/_subtask.py:149` | nothing expected: pending | none: known gap |
@@ -762,21 +767,21 @@ bullet covers two of them):
   later record. `test_bridged_human_decision_against_tamper_evident_store`
   gets 1 `late_event_version`.
 - **Sentinel sidecar updates** (`_sentinel/_sidecar/_judging.py:98`, and
-  the output update after `act_on_judgment` in `model/_model.py:1453`).
+  the output update after `act_on_judgment` in `model/_model.py:1455`).
   Not run.
   `count_judging_as_waiting` and the sidecar output update run after the
   generate call awaits the sidecar's decision. No boundary of the same agent
   falls in between, but a boundary of another sub-agent of the same sample
   can, and it stores the model event complete.
 - **Bridge `agent_tool_call_ids`.** `_record_agent_tool_call_ids`
-  (`agent/_bridge/util.py:1840`) updates a completed model event when the bridge
+  (`agent/_bridge/util.py:1866`) updates a completed model event when the bridge
   gives the agent fresh tool-call ids. No run checked whether a boundary
   can store the event before this update.
 
 The other callers of `Transcript._event_updated` complete a pending event
 (the ACP cancel at `agent/_acp/transport_live.py:1374` clears the pending
 flag of cancelled events), or, as the timing re-emit at
-`model/_model.py:1401` does, update a complete event before any boundary
+`model/_model.py:1403` does, update a complete event before any boundary
 stores it, so both versions are in the same record. See the
 `_event_updated` table in
 [Paths that write or change a log](#paths-that-write-or-change-a-log).
@@ -916,10 +921,10 @@ If-None-Match policy can only be checked on real AWS.
   `inspect log convert` from `.eval` to `.eval`, and the
   `_event_updated` callers for a tool call's cancel and timeout
   (`model/_call_tools.py`), an error that clears a pending model event
-  (`model/_model.py:2762`), `util/_subtask.py:149` and
+  (`model/_model.py:2759`), `util/_subtask.py:149` and
   `agent/_acp/transport_live.py:1374`.
-- The undetermined `_event_updated` callers: `model/_model.py:1453`,
-  `_sentinel/_sidecar/_judging.py:98` and `agent/_bridge/util.py:1840`.
+- The undetermined `_event_updated` callers: `model/_model.py:1455`,
+  `_sentinel/_sidecar/_judging.py:98` and `agent/_bridge/util.py:1866`.
 
 Run the tests from the repo root:
 
