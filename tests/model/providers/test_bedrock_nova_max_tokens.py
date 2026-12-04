@@ -159,6 +159,52 @@ def test_ergo_reasoning_effort_ignored_with_warning(
     assert len(warnings) == (1 if warned else 0)
 
 
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "us.openai.gpt-5.6-sol",
+        "us.meta.llama3-3-70b-instruct-v1:0",
+        "mistral.mistral-large-2407-v1:0",
+    ],
+)
+@pytest.mark.parametrize(
+    "effort,warned",
+    [("high", True), ("none", True), (None, False)],
+)
+def test_unrecognized_family_reasoning_effort_ignored_with_warning(
+    model_name: str,
+    effort: Literal["none", "high"] | None,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A family the provider has no effort mapping for says so (#5302)."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_nova_api(model_name)
+
+    assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == {}
+    assert len(warnings) == (1 if warned else 0)
+    assert all(model_name in w and "reasoning_effort" in w for w in warnings)
+
+
+def test_gpt_oss_reasoning_effort_none_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A recognized family that sends nothing for `none` is not an ignored setting."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_nova_api("openai.gpt-oss-120b-1:0")
+
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
+    assert warnings == []
+
+
 def test_unsupported_nova_reasoning_effort_none_does_not_warn(
     monkeypatch: pytest.MonkeyPatch,
 ):

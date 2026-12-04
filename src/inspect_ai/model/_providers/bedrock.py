@@ -1138,6 +1138,14 @@ class BedrockAPI(ModelAPI):
                 f"bedrock model '{self.model_name}' does not support "
                 "'reasoning_effort' over the Converse API; ignoring it.",
             )
+        elif config.reasoning_effort is not None:
+            # a family with no effort mapping here: say the setting did nothing
+            warn_once(
+                logger,
+                f"bedrock model '{self.model_name}': the bedrock provider has no "
+                "'reasoning_effort' setting for this model family, so it is "
+                "ignored and the model's default applies.",
+            )
 
         return {}
 
