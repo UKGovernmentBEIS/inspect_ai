@@ -708,9 +708,9 @@ class BedrockAPI(ModelAPI):
     ) -> Thinking:
         """The native anthropic provider's thinking decision, less what this provider doesn't send.
 
-        A thinking budget that Converse would reject is not sent, and a
-        warning says so: the request then runs as it did before thinking was
-        asked for.
+        Two budgets Converse would reject are not sent, and a warning says
+        so: any budget on a request that forces a tool, and one that comes
+        from `reasoning_effort` and is not below `max_tokens`.
         """
         thinking = resolve_thinking(caps, config)
         match thinking:
@@ -741,9 +741,9 @@ class BedrockAPI(ModelAPI):
                     f"bedrock model '{self.model_name}': reasoning_effort="
                     f"'{config.reasoning_effort}' asks for a thinking budget "
                     f"of {tokens} tokens, which must be less than max_tokens "
-                    f"({config.max_tokens}); ignoring reasoning_effort. Raise "
-                    "max_tokens, lower reasoning_effort or set "
-                    "reasoning_tokens.",
+                    f"({config.max_tokens}); ignoring reasoning_effort. Lower "
+                    "reasoning_effort, set reasoning_tokens, or raise "
+                    "max_tokens if the model allows more.",
                 )
                 return Unset()
             case Unset() if (

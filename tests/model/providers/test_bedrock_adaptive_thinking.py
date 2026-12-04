@@ -677,6 +677,16 @@ async def test_bedrock_reasoning_effort_budget():
 
 @pytest.mark.anyio
 @skip_if_no_bedrock
+async def test_bedrock_reasoning_effort_budget_tool_round_trip():
+    """Claude 4.5: a `reasoning_effort` budget across a tool call."""
+    completion = await _tool_round_trip(
+        f"bedrock/{CLAUDE_45_LIVE}", GenerateConfig(reasoning_effort="low")
+    )
+    assert completion
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
 async def test_bedrock_adaptive_thinking_tool_round_trip():
     """Claude 4.6: adaptive thinking + output_config.effort across a tool call."""
     completion = await _tool_round_trip(
