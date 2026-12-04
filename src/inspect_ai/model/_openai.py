@@ -1443,10 +1443,14 @@ def _chunk_has_output(chunk: ChatCompletionChunk) -> bool:
     """Whether a chunk carries output: any delta field but the role, a finish reason or logprobs.
 
     Empty values do not count, so a first chunk that carries only the
-    assistant role (often with empty content) is not output.
+    assistant role (often with empty content or empty logprobs) is not output.
     """
     for choice in chunk.choices:
-        if choice.finish_reason is not None or choice.logprobs is not None:
+        if choice.finish_reason is not None:
+            return True
+        if choice.logprobs is not None and (
+            choice.logprobs.content or choice.logprobs.refusal
+        ):
             return True
         delta = choice.delta.model_dump(exclude={"role"}, exclude_none=True)
         if any(value not in ("", [], {}) for value in delta.values()):

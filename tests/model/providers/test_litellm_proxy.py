@@ -4573,6 +4573,57 @@ def test_called_deployment_keeps_alias_price(served_stub: ModelInfoStub) -> None
 
 
 @skip_if_no_openai_package
+async def test_gemini_retries_priced_by_each_serving_model(
+    model_info_stub: ModelInfoStub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Usage of malformed-function-call retries is priced by the model that served each request."""
+    from inspect_ai.model._model import model_usage_cost
+
+    _serve(
+        model_info_stub,
+        [
+            _row("gem-primary", "gemini/review-primary", **_proxy_price(10.0)),
+            _row("gem-backup", "gemini/review-backup", **_proxy_price(1.0)),
+        ],
+    )
+    model = get_model(
+        "litellm-proxy/gem-primary",
+        base_url=model_info_stub.url,
+        api_key="sk-stub",
+        memoize=False,
+    )
+    api = _proxy_api(model)
+    assert api._vendor == "google"
+    # a malformed turn served by the called alias, then a policy error from
+    # its fallback whose usage the stream reported before the error
+    malformed = ModelOutput.from_content("gem-primary", "", stop_reason="stop")
+    malformed.usage = ModelUsage(input_tokens=100, output_tokens=5, total_tokens=105)
+    blocked = ModelOutput.from_content(
+        "gem-backup", "blocked", stop_reason="content_filter"
+    )
+    blocked.usage = ModelUsage(input_tokens=10, output_tokens=3, total_tokens=13)
+    outputs = [malformed, blocked]
+
+    async def generate(self: Any, *args: Any) -> ModelOutput:
+        return outputs.pop(0)
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    output = await api.generate(
+        [ChatMessageUser(content="Weather in Paris?")],
+        [ToolInfo(name="get_weather", description="Get the weather.")],
+        "auto",
+        GenerateConfig(),
+    )
+    assert isinstance(output, ModelOutput)
+    assert outputs == []
+    assert output.usage is not None
+    assert output.usage.total_tokens == 118
+    assert model_usage_cost(model, output.usage, output) == pytest.approx(
+        (105 * 10.0 + 13 * 1.0) / 1_000_000
+    )
+
+
+@skip_if_no_openai_package
 def test_unlisted_upstream_priced_by_database_name(
     served_stub: ModelInfoStub,
 ) -> None:

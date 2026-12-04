@@ -1,5 +1,6 @@
 from typing import Any, Literal
 
+import anyio
 import httpx2
 import pytest
 from openai import (
@@ -659,6 +660,14 @@ _ROLE_ONLY = dict(
     ]
 )
 _CONTENT = dict(choices=[dict(index=0, delta=dict(content="par"), finish_reason=None)])
+_TOKEN_LOGPROB = dict(token="par", logprob=-0.1, bytes=None, top_logprobs=[])
+
+
+def _role_only_with_logprobs(content: list[dict[str, Any]]) -> dict[str, Any]:
+    choice = dict(_ROLE_ONLY["choices"][0], logprobs=dict(content=content))
+    return dict(choices=[choice])
+
+
 _USAGE_ONLY = dict(choices=[], usage=_USAGE)
 _BLOCK = dict(
     message="Your prompt was blocked by our content policy.",
@@ -685,6 +694,16 @@ def _status_error(status_code: int) -> APIStatusError:
         pytest.param([], None, True, None, id="stream-error-first"),
         pytest.param([_ROLE_ONLY], None, True, None, id="after-role-only"),
         pytest.param([_ROLE_ONLY, _CONTENT], None, False, None, id="after-output"),
+        pytest.param(
+            [_role_only_with_logprobs([])], None, True, None, id="after-empty-logprobs"
+        ),
+        pytest.param(
+            [_role_only_with_logprobs([_TOKEN_LOGPROB])],
+            None,
+            False,
+            None,
+            id="after-logprobs",
+        ),
         pytest.param([_USAGE_ONLY], None, False, 3, id="after-usage"),
         pytest.param(
             [_CONTENT, _USAGE_ONLY, _ROLE_ONLY], None, False, 3, id="usage-kept"
@@ -1093,6 +1112,143 @@ async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
     )
     with pytest.raises(ValueError, match="reported usage and then reported zero"):
         await openai_chat_completion_stream_final(fake_stream)
+
+
+class _ScriptedChunkStream(_FakeChunkStream):
+    """Yields its chunks, sets `sent`, then waits for `proceed` before raising `error`."""
+
+    def __init__(
+        self,
+        chunks: list[ChatCompletionChunk],
+        sent: anyio.Event,
+        proceed: anyio.Event,
+        error: APIError,
+    ) -> None:
+        super().__init__(chunks)
+        self._sent = sent
+        self._proceed = proceed
+        self._error = error
+        self.closed = False
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed = True
+
+    def __aiter__(self) -> Any:
+        async def gen() -> Any:
+            for chunk in self._chunks:
+                yield chunk
+            self._sent.set()
+            await self._proceed.wait()
+            raise self._error
+
+        return gen()
+
+
+async def test_stream_receipts_isolated_across_concurrent_and_cancelled_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each request settles from its own stream, also when a concurrent one is cancelled mid-stream or a request raises."""
+    from inspect_ai.model._openai import (
+        _chat_completion_stream_receipt,
+        chat_completion_stream_receipt,
+    )
+
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=True,
+    )
+    a_sent, b_sent, c_sent, never = (anyio.Event() for _ in range(4))
+    block = _mid_stream_error(_BLOCK)
+
+    def usage_chunk(model: str, completion_tokens: int) -> ChatCompletionChunk:
+        usage = dict(
+            prompt_tokens=10,
+            completion_tokens=completion_tokens,
+            total_tokens=10 + completion_tokens,
+        )
+        return _chunk(dict(model=model, choices=[], usage=usage))
+
+    streams = {
+        # no output and no usage, and raises only once b has output and usage
+        "a": _ScriptedChunkStream([_chunk(_ROLE_ONLY)], a_sent, b_sent, block),
+        # output and usage from another model, then cancelled mid-stream
+        "b": _ScriptedChunkStream(
+            [_chunk(dict(_CONTENT, model="served-b")), usage_chunk("served-b", 5)],
+            b_sent,
+            never,
+            block,
+        ),
+        "c": _ScriptedChunkStream([usage_chunk("served-c", 3)], c_sent, c_sent, block),
+        # an error that is not converted
+        "d": _ScriptedChunkStream(
+            [usage_chunk("served-d", 7)],
+            anyio.Event(),
+            c_sent,
+            _mid_stream_error(dict(message="oops", type="server_error")),
+        ),
+    }
+
+    async def fake_create(**kwargs: Any) -> _ScriptedChunkStream:
+        return streams[kwargs["messages"][0]["content"]]
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    async def generate(text: str) -> ModelOutput:
+        result = await api.generate(
+            input=[ChatMessageUser(content=text)],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(result, tuple)
+        assert isinstance(result[0], ModelOutput)
+        return result[0]
+
+    outputs: dict[str, ModelOutput] = {}
+    a_done = anyio.Event()
+    b_scope = anyio.CancelScope()
+
+    async def run_a() -> None:
+        outputs["a"] = await generate("a")
+        a_done.set()
+
+    async def run_b() -> None:
+        with b_scope:
+            outputs["b"] = await generate("b")
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_a)
+            tg.start_soon(run_b)
+            await a_done.wait()
+            b_scope.cancel()
+
+        # a saw b's output and usage arrive before its own error
+        assert outputs["a"].stop_reason == "content_filter"
+        assert outputs["a"]._rejection is True
+        assert outputs["a"].usage is None
+        assert outputs["a"].model == "openai/gpt-5"
+        # b was cancelled mid-stream, and its stream closed
+        assert "b" not in outputs
+        assert streams["b"].closed
+        # a later request settles from its own stream only
+        outputs["c"] = await generate("c")
+        assert outputs["c"]._rejection is False
+        assert outputs["c"].usage is not None
+        assert outputs["c"].usage.output_tokens == 3
+        assert outputs["c"].model == "served-c"
+        # an error that is not converted restores the enclosing receipt
+        with chat_completion_stream_receipt() as enclosing:
+            with pytest.raises(APIError):
+                await generate("d")
+            assert _chat_completion_stream_receipt.get() is enclosing
+        assert enclosing.usage is None
+        assert not enclosing.output
+        assert _chat_completion_stream_receipt.get() is None
+    finally:
+        await api.aclose()
 
 
 async def test_streaming_requests_usage(monkeypatch: pytest.MonkeyPatch) -> None:

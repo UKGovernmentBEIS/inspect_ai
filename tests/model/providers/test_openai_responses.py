@@ -3258,6 +3258,161 @@ async def test_responses_streaming_converts_error_event_safeguard_block(
     assert output._rejection is (before_error is None)
 
 
+async def _generate_responses_from_events(events: list[Any]) -> Any:
+    """Run a streamed generate_responses() whose stream yields `events`."""
+    from unittest.mock import MagicMock
+
+    from openai._types import NOT_GIVEN
+
+    from inspect_ai.model._providers.openai_responses import generate_responses
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    class _FakeStream:
+        async def __aenter__(self) -> "_FakeStream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for event in events:
+                    yield event
+
+            return gen()
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            return _FakeStream()
+
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+    model_info = MagicMock()
+    model_info.is_o_series.return_value = False
+    model_info.is_gpt.return_value = True
+    model_info.is_gpt_5.return_value = False
+
+    client: Any = SimpleNamespace(responses=_FakeResponses())
+    return await generate_responses(
+        client=client,
+        http_hooks=http_hooks,
+        model_name="gpt-5",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        background=None,
+        service_tier=None,
+        prompt_cache_key=NOT_GIVEN,
+        prompt_cache_retention=NOT_GIVEN,
+        safety_identifier=NOT_GIVEN,
+        responses_store=None,
+        synthesize_phase=False,
+        model_info=model_info,
+        batcher=None,
+        streaming=True,
+    )
+
+
+@pytest.mark.parametrize("before_failed", ["bookkeeping", "text_delta", "usage"])
+async def test_responses_streaming_failed_response_rejection_and_usage(
+    before_failed: str,
+) -> None:
+    """A stream ending in `response.failed` keeps the output seen before it, and carries the failed response's usage and serving model."""
+    from openai.types.responses import (
+        Response,
+        ResponseCreatedEvent,
+        ResponseError,
+        ResponseFailedEvent,
+        ResponseInProgressEvent,
+        ResponseQueuedEvent,
+        ResponseTextDeltaEvent,
+        ResponseUsage,
+    )
+
+    def response(status: str, **fields: Any) -> Response:
+        values: dict[str, Any] = dict(
+            id="resp_failed",
+            created_at=0.0,
+            model="gpt-5",
+            object="response",
+            output=[],
+            tools=[],
+            status=status,
+        )
+        return Response.model_construct(**(values | fields))
+
+    events: list[Any] = [
+        ResponseCreatedEvent.model_construct(
+            type="response.created", response=response("queued"), sequence_number=0
+        ),
+        ResponseQueuedEvent.model_construct(
+            type="response.queued", response=response("queued"), sequence_number=1
+        ),
+        ResponseInProgressEvent.model_construct(
+            type="response.in_progress",
+            response=response("in_progress"),
+            sequence_number=2,
+        ),
+    ]
+    if before_failed == "text_delta":
+        events.append(
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=3,
+                type="response.output_text.delta",
+            )
+        )
+    usage = (
+        ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if before_failed == "usage"
+        else None
+    )
+    # the failed response has no output items, and usage only in one case
+    events.append(
+        ResponseFailedEvent.model_construct(
+            type="response.failed",
+            response=response(
+                "failed",
+                usage=usage,
+                error=ResponseError.model_construct(
+                    code="content_policy_violation",
+                    message="Your prompt was blocked by our content policy.",
+                ),
+                **({"model": "gpt-5-2025-08-07"} if usage is not None else {}),
+            ),
+            sequence_number=4,
+        )
+    )
+
+    result = await _generate_responses_from_events(events)
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (before_failed == "bookkeeping")
+    if usage is None:
+        assert output.usage is None
+        assert output.model == "gpt-5"
+    else:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        assert output.model == "gpt-5-2025-08-07"
+
+
 @pytest.mark.parametrize(
     "model_name,expected",
     [

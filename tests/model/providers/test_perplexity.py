@@ -529,18 +529,23 @@ async def test_perplexity_agent_api_response(monkeypatch: pytest.MonkeyPatch) ->
     assert search_item["queries"] == ["query a"]
 
 
+def _failed_response(value: dict[str, Any]) -> Response:
+    """An Agent API response body marked as failed by a content policy."""
+    value["status"] = "failed"
+    value["error"] = {
+        "code": "content_policy_violation",
+        "message": "Your prompt was blocked by our content policy.",
+    }
+    response = construct_type(type_=Response, value=value)
+    assert isinstance(response, Response)
+    return response
+
+
 async def test_perplexity_terminal_error_usage_normalized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A converted terminal error carries its response's usage with cache writes counted as a completed response's are."""
-    failed_value = _agent_response_value("b", 2, cache_creation=5)
-    failed_value["status"] = "failed"
-    failed_value["error"] = {
-        "code": "content_policy_violation",
-        "message": "Your prompt was blocked by our content policy.",
-    }
-    failed = construct_type(type_=Response, value=failed_value)
-    assert isinstance(failed, Response)
+    failed = _failed_response(_agent_response_value("b", 2, cache_creation=5))
     provider = _provider(
         monkeypatch, {"a": _agent_response("a", 2, cache_creation=5), "b": failed}
     )
@@ -559,12 +564,61 @@ async def test_perplexity_terminal_error_usage_normalized(
     assert isinstance(converted, ModelOutput)
     assert converted.stop_reason == "content_filter"
     assert call.error is True
-    # the search results the response held were output, so not a rejection
     assert converted._rejection is False
     assert converted.usage is not None
     assert converted.usage == completed.usage
     assert converted.usage.input_tokens == 2
     assert converted.usage.input_tokens_cache_write == 5
+    # the search results and search count, as for a completed response
+    assert converted.metadata is not None
+    assert converted.metadata["search_results"][0]["title"] == "b"
+    assert converted.metadata["num_search_queries"] == 1
+
+
+async def test_perplexity_terminal_error_with_only_search_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Search results a failed response held are output, though processing removes them."""
+    value = _agent_response_value("a", 2)
+    value["output"] = value["output"][:1]
+    del value["usage"]
+    provider = _provider(monkeypatch, {"a": _failed_response(value)})
+
+    try:
+        converted, _ = await provider.generate(
+            [ChatMessageUser(content="a")], [], "none", GenerateConfig()
+        )
+    finally:
+        await provider.aclose()
+
+    assert isinstance(converted, ModelOutput)
+    assert converted.stop_reason == "content_filter"
+    assert converted.usage is None
+    assert converted._rejection is False
+    assert converted.metadata is not None
+    assert converted.metadata["search_results"][0]["title"] == "a"
+
+
+async def test_perplexity_terminal_error_rejects_unsupported_tool_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed response with result items Inspect cannot read raises, as a completed one does."""
+    value = _agent_response_value("a", 1)
+    value["output"].insert(
+        1, {"type": "image_search_results", "results": [{"url": "https://x.com"}]}
+    )
+    provider = _provider(monkeypatch, {"a": _failed_response(value)})
+
+    try:
+        with pytest.raises(ValueError, match="image_search_results"):
+            await provider.generate(
+                [ChatMessageUser(content="a")],
+                [_web_search_tool(True)],
+                "auto",
+                GenerateConfig(extra_body={"tools": [{"type": "image_search"}]}),
+            )
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.anyio

@@ -174,6 +174,12 @@ _cache_write_ttl: ContextVar[Literal["5m", "1h"] | None] = ContextVar(
 )
 """TTL of the current request's cache writes, from its usage (for cost)."""
 
+_served_attempts: ContextVar[list[ServedModelUsage] | None] = ContextVar(
+    "litellm_proxy_served_attempts", default=None
+)
+"""Usage of each request of the current call by serving model, when its
+malformed-function-call retries were served by different models (for cost)."""
+
 _EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa", "google")
 
 _PREFILL_REJECTED = re.compile(
@@ -398,9 +404,31 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             user=user, registered=info, base_url=self.base_url
         )
 
+    def _record_served_attempts(
+        self, attempts: list[tuple[list[ServedModelUsage] | None, ModelUsage]]
+    ) -> None:
+        """Record each retried request's usage by serving model, when any was served by another model.
+
+        The call's output carries the sum of its requests' usage and names
+        the last request's serving model, which would price earlier requests
+        at its rates.
+        """
+        if all(served is None for served, _ in attempts):
+            return
+        _served_attempts.set(
+            [
+                part
+                for served, usage in attempts
+                for part in served or [ServedModelUsage(self._model_info_key(), usage)]
+            ]
+        )
+
     @override
     def served_model_usage(self, output: ModelOutput) -> list[ServedModelUsage] | None:
         """The deployment that served the request, when the response names one.
+
+        For a call that retried malformed function calls with requests served
+        by different models, each request's usage by its serving model.
 
         The proxy reports the model either as an alias (the requested one, or
         the fallback's for streamed Chat Completions) or as the serving
@@ -409,6 +437,9 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         deployment, which is priced on its own; an alias stands for all of
         its deployments, and the requested alias keeps its price.
         """
+        served_attempts = _served_attempts.get()
+        if served_attempts is not None:
+            return served_attempts
         if output.usage is None or not output.model:
             return None
         called = self._routed_name()
@@ -914,12 +945,15 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             )
         _cache_prompt.set(self._is_claude() and config.cache_prompt is not False)
         _cache_write_ttl.set(None)
+        _served_attempts.set(None)
         config = self._with_grok_conv_id(config)
         requested = config.reasoning_effort
         gemini_tools = self._vendor == "google" and len(tools) > 0
         tool_calling_attempts = 0
         discarded_usage: ModelUsage | None = None
         discarded_output = False
+        # each attempt's serving models (None for the called model) and usage
+        attempts_served: list[tuple[list[ServedModelUsage] | None, ModelUsage]] = []
         # the first attempt is the request built from the input
         input_context_tokens: int | None = None
         # ends: each rejection is recorded, so the next attempt sends a value
@@ -997,12 +1031,21 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                                 or not output.empty
                                 or usage_reported(output.usage)
                             )
+                            if output.usage is not None:
+                                attempts_served.append(
+                                    (self.served_model_usage(output), output.usage)
+                                )
                             input = input + malformed_function_retry(malformed)
                             if tool_choice == "auto":
                                 tool_choice = "any"
                             continue
                         output = with_malformed_function_apology(output, malformed)
                     if tool_calling_attempts:
+                        if output.usage is not None:
+                            attempts_served.append(
+                                (self.served_model_usage(output), output.usage)
+                            )
+                        self._record_served_attempts(attempts_served)
                         output = output.model_copy(
                             update={
                                 "usage": sum_usage(discarded_usage, output.usage),
