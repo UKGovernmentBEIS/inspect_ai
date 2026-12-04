@@ -529,6 +529,44 @@ async def test_perplexity_agent_api_response(monkeypatch: pytest.MonkeyPatch) ->
     assert search_item["queries"] == ["query a"]
 
 
+async def test_perplexity_terminal_error_usage_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A converted terminal error carries its response's usage with cache writes counted as a completed response's are."""
+    failed_value = _agent_response_value("b", 2, cache_creation=5)
+    failed_value["status"] = "failed"
+    failed_value["error"] = {
+        "code": "content_policy_violation",
+        "message": "Your prompt was blocked by our content policy.",
+    }
+    failed = construct_type(type_=Response, value=failed_value)
+    assert isinstance(failed, Response)
+    provider = _provider(
+        monkeypatch, {"a": _agent_response("a", 2, cache_creation=5), "b": failed}
+    )
+
+    try:
+        completed, _ = await provider.generate(
+            [ChatMessageUser(content="a")], [], "none", GenerateConfig()
+        )
+        converted, call = await provider.generate(
+            [ChatMessageUser(content="b")], [], "none", GenerateConfig()
+        )
+    finally:
+        await provider.aclose()
+
+    assert isinstance(completed, ModelOutput)
+    assert isinstance(converted, ModelOutput)
+    assert converted.stop_reason == "content_filter"
+    assert call.error is True
+    # the search results the response held were output, so not a rejection
+    assert converted._rejection is False
+    assert converted.usage is not None
+    assert converted.usage == completed.usage
+    assert converted.usage.input_tokens == 2
+    assert converted.usage.input_tokens_cache_write == 5
+
+
 @pytest.mark.anyio
 async def test_perplexity_without_search_count(
     monkeypatch: pytest.MonkeyPatch,

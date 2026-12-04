@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, AsyncIterator
 from contextvars import ContextVar
 from logging import getLogger
 from typing import Any, Literal, NamedTuple
@@ -632,7 +632,12 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     @override
     def on_response(self, response: dict[str, Any]) -> None:
         usage = response.get("usage")
-        if not self._is_claude() or not isinstance(usage, dict):
+        if isinstance(usage, dict):
+            self._record_cache_write_ttl(usage)
+
+    def _record_cache_write_ttl(self, usage: dict[str, Any]) -> None:
+        """Record the TTL of the cache writes a Claude response's usage reports."""
+        if not self._is_claude():
             return
         ttl = cache_write_ttl(usage)
         _cache_write_ttl.set(ttl)
@@ -855,10 +860,25 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         accumulators: dict[int, ThinkingBlocksAccumulator] = {}
         completion = await openai_chat_completion_stream_final(
             without_thinking_block_deltas(
-                record_chat_completion_chunks(stream), accumulators
+                self._with_cache_write_ttl(record_chat_completion_chunks(stream)),
+                accumulators,
             )
         )
         return with_streamed_thinking_blocks(completion, accumulators)
+
+    async def _with_cache_write_ttl(
+        self, stream: AsyncIterable[ChatCompletionChunk]
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Pass chunks through, recording the cache-write TTL their usage reports.
+
+        `on_response()` records it from a completed response; this also covers
+        usage carried to an error converted after the usage chunk, so that it
+        is priced at the same rate.
+        """
+        async for chunk in stream:
+            if chunk.usage is not None:
+                self._record_cache_write_ttl(chunk.usage.model_dump())
+            yield chunk
 
     @override
     async def generate(

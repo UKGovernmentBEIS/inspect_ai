@@ -309,6 +309,14 @@ async def generate_responses(
             # check for error (recognized block codes, including invalid_prompt,
             # convert to model output in the handler below)
             if model_response.error is not None:
+                # the converted error carries this response's usage, normalized
+                # as a completed response's is; output items the processing
+                # removes still count as received
+                stream_state.output = (
+                    stream_state.output or len(model_response.output) > 0
+                )
+                if process_response is not None:
+                    stream_state.response = process_response(model_response)
                 raise OpenAIResponseError(
                     code=model_response.error.code,
                     message=model_response.error.message,
@@ -389,7 +397,7 @@ class _StreamState:
     """Id from `response.created`, for errors that end the stream early."""
 
     output: bool = False
-    """Whether the stream delivered output: any event but those that only describe the response (see `_DESCRIBES_RESPONSE`)."""
+    """Whether the request delivered output: a stream event other than those that only describe the response (see `_DESCRIBES_RESPONSE`), or an output item of a terminal response with an error."""
 
     response: Response | None = None
     """The request's last `Response`: a terminal event's, or the one returned by create, background polling or a batch."""

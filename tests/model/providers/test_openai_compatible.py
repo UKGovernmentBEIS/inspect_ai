@@ -1041,6 +1041,43 @@ async def test_chat_completion_stream_keeps_usage_after_usage_less_chunk() -> No
     assert completion.usage.total_tokens == 7
 
 
+async def test_converted_error_refuses_unnormalized_cache_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage reporting cache writes only as cache_creation_input_tokens is refused rather than carried to a converted error as uncached input."""
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=True,
+    )
+    usage = dict(
+        prompt_tokens=2100,
+        completion_tokens=3,
+        total_tokens=2103,
+        cache_creation_input_tokens=2000,
+    )
+
+    async def fake_create(**kwargs: Any) -> _ErroringChunkStream:
+        return _ErroringChunkStream(
+            [_chunk(_CONTENT), _chunk(dict(choices=[], usage=usage))],
+            _mid_stream_error(_BLOCK),
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    try:
+        with pytest.raises(ValueError, match="cache_creation_input_tokens"):
+            await api.generate(
+                input=[ChatMessageUser(content="hi")],
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+            )
+    finally:
+        await api.aclose()
+
+
 async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
     """A stream that reports usage and then zero usage is refused."""
     fake_stream: Any = _FakeChunkStream(

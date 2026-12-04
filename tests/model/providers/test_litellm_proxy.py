@@ -67,7 +67,7 @@ from inspect_ai.model import (
     set_model_info,
 )
 from inspect_ai.model._call_tools import get_tools_info
-from inspect_ai.model._model import RetryDecision
+from inspect_ai.model._model import RetryDecision, compute_model_cost
 from inspect_ai.model._model_info import (
     MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
@@ -1516,6 +1516,95 @@ async def test_litellm_proxy_thinking_block_before_stream_error_is_not_rejection
     assert isinstance(output, ModelOutput)
     assert output.stop_reason == "content_filter"
     assert output._rejection is False
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage carried to a converted stream error is priced at the cache-write TTL it reports, as a completed stream's is."""
+    from openai.types.chat import ChatCompletionChunk
+
+    usage_chunk = ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "claude",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 2100,
+                "completion_tokens": 5,
+                "total_tokens": 2105,
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 2000,
+                    "cache_creation_token_details": {
+                        "ephemeral_5m_input_tokens": 0,
+                        "ephemeral_1h_input_tokens": 2000,
+                    },
+                },
+            },
+        }
+    )
+    error = APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "http://localhost:4000/v1"),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            type="invalid_request_error",
+            code="content_policy_violation",
+        ),
+    )
+
+    class _Stream:
+        def __init__(self, chunks: list[Any], error: Exception | None) -> None:
+            self._chunks = chunks
+            self._error = error
+
+        async def __aenter__(self) -> "_Stream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for chunk in self._chunks:
+                    yield chunk
+                if self._error is not None:
+                    raise self._error
+
+            return gen()
+
+    content = _chunk({"role": "assistant", "content": "par"})
+    streams = [
+        _Stream([content, _chunk({}, finish_reason="stop"), usage_chunk], None),
+        _Stream([content, usage_chunk], error),
+    ]
+    api = _alias_provider("claude-metis")
+
+    async def create(**kwargs: Any) -> _Stream:
+        assert kwargs.get("stream") is True
+        return streams.pop(0)
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    cost = ModelCost(input=3, output=15, input_cache_write=3.75, input_cache_read=0.3)
+    billed: list[tuple[str | None, float]] = []
+    for stop_reason in ("stop", "content_filter"):
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == stop_reason
+        assert output.usage is not None
+        assert output.usage.input_tokens_cache_write == 2000
+        ttl = api.cache_write_ttl()
+        billed.append((ttl, compute_model_cost(cost, output.usage, ttl)))
+    assert billed[0][0] == "1h"
+    assert billed[1] == billed[0]
 
 
 # Upstream model resolution -----------------------------------------------------

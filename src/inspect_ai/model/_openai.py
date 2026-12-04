@@ -1290,7 +1290,32 @@ class ChatCompletionStreamReceipt:
             self.output = True
 
     def settle(self, output: ModelOutput | Exception) -> None:
-        """Settle an output converted from an error that ended this request (see `settle_converted_error()`)."""
+        """Settle an output converted from an error that ended this request (see `settle_converted_error()`).
+
+        Raises:
+            ValueError: If the usage to carry reports cache writes only as
+                `cache_creation_input_tokens`, which this conversion cannot
+                count (an unsupported shape).
+        """
+        if (
+            isinstance(output, ModelOutput)
+            and output.usage is None
+            and self.usage is not None
+        ):
+            details = self.usage.prompt_tokens_details
+            cache_creation = (self.usage.model_extra or {}).get(
+                "cache_creation_input_tokens"
+            )
+            if (
+                isinstance(cache_creation, int)
+                and cache_creation > 0
+                and not (details is not None and details.cache_write_tokens)
+            ):
+                raise ValueError(
+                    f"A Chat Completions stream from '{self.model}' reported "
+                    "cache writes only as cache_creation_input_tokens before an "
+                    "error. Inspect cannot count them for the converted error."
+                )
         settle_converted_error(
             output, self.output, model_usage_from_openai(self.usage), self.model
         )
