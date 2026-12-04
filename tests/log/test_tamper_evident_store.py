@@ -418,6 +418,43 @@ def test_agent_eval_validates(
     assert any(kind == "tool" for kind, _, _ in spans), spans
 
 
+def test_evicted_sample_streamed_from_buffer_validates(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sample whose events were evicted is written from the buffer DB, after its closing record."""
+    import inspect_ai._eval.task.run as run_module
+
+    monkeypatch.setattr(run_module, "DEFAULT_RESIDENT_TAIL", 3)
+    monkeypatch.setenv("INSPECT_TRANSCRIPT_BOUNDED", "true")
+    streamed: list[str] = []
+    complete_sample_streaming = TaskLogger.complete_sample_streaming
+
+    async def spy(
+        self: TaskLogger, sample: EvalSample, *args: Any, **kwargs: Any
+    ) -> None:
+        streamed.append(str(sample.id))
+        await complete_sample_streaming(self, sample, *args, **kwargs)
+
+    monkeypatch.setattr(TaskLogger, "complete_sample_streaming", spy)
+
+    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    assert log.status == "success", log.error
+    assert streamed == ["s0"]
+    log = read_eval_log(log.location)
+    assert log.samples
+    events = log.samples[0].events
+    assert len(events) > 3
+    assert {"model", "tool"} <= {e.event for e in events}
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == []
+    assert "1 eval(s), 1 sample(s) compared, 0 finding(s)." in result.output
+
+
 def test_samples_at_once_validate(
     evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
 ) -> None:
