@@ -397,9 +397,10 @@ class _StreamState:
     def settle(self, output: ModelOutput | Exception) -> None:
         """Settle an output converted from an error that ended the request.
 
-        The output carries the usage of the request's last response, and is
-        a rejection only when neither that response nor the stream carried
-        output or usage (see `settle_converted_error()`).
+        The output carries the usage of the request's last response, with
+        the model that response names, and is a rejection only when neither
+        that response nor the stream carried output or usage (see
+        `settle_converted_error()`).
         """
         response = self.response
         settle_converted_error(
@@ -407,6 +408,7 @@ class _StreamState:
             received_output=self.output
             or (response is not None and len(response.output) > 0),
             usage=model_usage_from_response(response) if response is not None else None,
+            model=response.model if response is not None else None,
         )
 
 

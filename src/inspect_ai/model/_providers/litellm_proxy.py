@@ -55,6 +55,7 @@ from .._openai import (
     is_o_series_model,
     openai_chat_completion_stream_final,
     openai_refusal_model_output,
+    record_chat_completion_chunks,
 )
 from .._openai_responses import (
     RESPONSES_VERBATIM,
@@ -853,7 +854,9 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     ) -> ChatCompletion:
         accumulators: dict[int, ThinkingBlocksAccumulator] = {}
         completion = await openai_chat_completion_stream_final(
-            without_thinking_block_deltas(stream, accumulators)
+            without_thinking_block_deltas(
+                record_chat_completion_chunks(stream), accumulators
+            )
         )
         return with_streamed_thinking_blocks(completion, accumulators)
 

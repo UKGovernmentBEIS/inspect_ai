@@ -1460,6 +1460,64 @@ async def test_litellm_proxy_streams_thinking_blocks() -> None:
     assert message.content == "Answer."
 
 
+@skip_if_no_openai_package
+async def test_litellm_proxy_thinking_block_before_stream_error_is_not_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thinking block is output, though the thinking-block wrapper removes it before the stream helper sees the chunk."""
+    block = dict(
+        message="Your prompt was blocked by our content policy.",
+        type="invalid_request_error",
+        code="content_policy_violation",
+    )
+    error = APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "http://localhost:4000/v1"),
+        body=block,
+    )
+    chunks = [
+        _chunk(
+            {
+                "role": "assistant",
+                "reasoning_content": "",
+                "thinking_blocks": [REDACTED],
+                "provider_specific_fields": {"thinking_blocks": [REDACTED]},
+            }
+        )
+    ]
+
+    class _Stream:
+        async def __aenter__(self) -> "_Stream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for chunk in chunks:
+                    yield chunk
+                raise error
+
+            return gen()
+
+    api = _provider()
+
+    async def create(**kwargs: Any) -> _Stream:
+        assert kwargs.get("stream") is True
+        return _Stream()
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    result = await api.generate(
+        [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+    )
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is False
+
+
 # Upstream model resolution -----------------------------------------------------
 
 # upstream model string (litellm_params.model or base_model) -> Inspect database

@@ -648,7 +648,8 @@ async def test_responses_api_terminal_error_rejection_and_usage(
     blocked_response = Response.model_construct(
         id="resp_test",
         created_at=0.0,
-        model="gpt-4o",
+        # the served model differs from the requested one
+        model="gpt-4o-2024-08-06",
         object="response",
         output=[
             ResponseOutputMessage(
@@ -690,8 +691,11 @@ async def test_responses_api_terminal_error_rejection_and_usage(
     if has_usage:
         assert output.usage is not None
         assert output.usage.output_tokens == 3
+        # recovered usage names the model that served it
+        assert output.model == "gpt-4o-2024-08-06"
     else:
         assert output.usage is None
+        assert output.model == "gpt-4o"
 
 
 async def test_responses_api_bad_request_is_rejection() -> None:

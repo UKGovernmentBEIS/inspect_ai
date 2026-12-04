@@ -2,7 +2,7 @@ import functools
 import json
 import logging
 import re
-from collections.abc import AsyncIterable, Collection, Iterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -1264,9 +1264,36 @@ class ChatCompletionStreamReceipt:
     usage: CompletionUsage | None = None
     """The last usage a chunk carried."""
 
+    model: str | None = None
+    """The last model a chunk named: the model that served the request."""
+
+    def record(self, chunk: ChatCompletionChunk) -> None:
+        """Record a chunk's output, usage and model.
+
+        Raises:
+            ValueError: If the chunk reports zero usage after an earlier chunk
+                reported usage (an unsupported sequence).
+        """
+        if chunk.model:
+            self.model = chunk.model
+        if chunk.usage is not None:
+            if usage_reported(model_usage_from_openai(self.usage)) and not (
+                usage_reported(model_usage_from_openai(chunk.usage))
+            ):
+                raise ValueError(
+                    f"A Chat Completions stream from '{chunk.model}' reported "
+                    "usage and then reported zero usage. Inspect does not "
+                    "support streams whose usage goes back to zero."
+                )
+            self.usage = chunk.usage
+        if not self.output and _chunk_has_output(chunk):
+            self.output = True
+
     def settle(self, output: ModelOutput | Exception) -> None:
         """Settle an output converted from an error that ended this request (see `settle_converted_error()`)."""
-        settle_converted_error(output, self.output, model_usage_from_openai(self.usage))
+        settle_converted_error(
+            output, self.output, model_usage_from_openai(self.usage), self.model
+        )
 
 
 _chat_completion_stream_receipt: ContextVar[ChatCompletionStreamReceipt | None] = (
@@ -1291,22 +1318,43 @@ def chat_completion_stream_receipt() -> Iterator[ChatCompletionStreamReceipt]:
         _chat_completion_stream_receipt.reset(token)
 
 
+async def record_chat_completion_chunks(
+    stream: AsyncIterable[ChatCompletionChunk],
+) -> AsyncIterator[ChatCompletionChunk]:
+    """Pass `stream` through, recording each chunk in the current receipt.
+
+    For a provider that removes content from chunks before
+    `openai_chat_completion_stream_final()` sees them, so that the receipt
+    still counts that content as output.
+    """
+    receipt = _chat_completion_stream_receipt.get()
+    async for chunk in stream:
+        if receipt is not None:
+            receipt.record(chunk)
+        yield chunk
+
+
 def settle_converted_error(
     output: ModelOutput | Exception,
     received_output: bool,
     usage: ModelUsage | None,
+    model: str | None,
 ) -> None:
     """Settle an output a provider converted from an error, for a cost limit.
 
     The output carries `usage` (what the request reported before the error)
-    unless it has usage of its own. It is labelled a rejection when the
-    request delivered no output (`received_output`) and no reported usage
-    before the error. An `Exception` (an error not converted) is left as is.
+    unless it has usage of its own, and then names `model`, the model that
+    served the request when the provider reported one, so the usage is priced
+    at that model's rates. It is labelled a rejection when the request
+    delivered no output (`received_output`) and no reported usage before the
+    error. An `Exception` (an error not converted) is left as is.
     """
     if not isinstance(output, ModelOutput):
         return
-    if output.usage is None:
+    if output.usage is None and usage is not None:
         output.usage = usage
+        if model:
+            output.model = model
     output._rejection = not received_output and not usage_reported(output.usage)
 
 
@@ -1341,10 +1389,7 @@ async def openai_chat_completion_stream_final(
     async for chunk in stream:
         saw_chunk = True
         state.handle_chunk(chunk)
-        if chunk.usage is not None:
-            receipt.usage = chunk.usage
-        if not receipt.output and _chunk_has_output(chunk):
-            receipt.output = True
+        receipt.record(chunk)
         await _report_chat_completion_chunk(chunk, tool_calls)
     if not saw_chunk:
         # get_final_completion() would fail on a bare assert; raise a

@@ -1041,6 +1041,23 @@ async def test_chat_completion_stream_keeps_usage_after_usage_less_chunk() -> No
     assert completion.usage.total_tokens == 7
 
 
+async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
+    """A stream that reports usage and then zero usage is refused."""
+    fake_stream: Any = _FakeChunkStream(
+        [
+            _chunk(dict(choices=[], usage=_USAGE)),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                )
+            ),
+        ]
+    )
+    with pytest.raises(ValueError, match="reported usage and then reported zero"):
+        await openai_chat_completion_stream_final(fake_stream)
+
+
 async def test_streaming_requests_usage(monkeypatch: pytest.MonkeyPatch) -> None:
     """Streaming requests ask for usage on the final chunk (include_usage).
 

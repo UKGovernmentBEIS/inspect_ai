@@ -1052,9 +1052,15 @@ async def test_chat_completions_converted_error_rejection_and_usage(
         response=httpx2.Response(status_code=400, request=request),
         body=body,
     )
+    # the served model differs from the requested one (e.g. an Azure deployment)
     chunks = [
         ChatCompletionChunk.model_validate(
-            dict(id="c", object="chat.completion.chunk", created=0, model="gpt-4o")
+            dict(
+                id="c",
+                object="chat.completion.chunk",
+                created=0,
+                model="gpt-4o-2024-08-06",
+            )
             | chunk
         )
         for chunk in before_error or []
@@ -1118,9 +1124,12 @@ async def test_chat_completions_converted_error_rejection_and_usage(
     assert output._rejection is rejection
     if output_tokens is None:
         assert output.usage is None
+        assert output.model == "gpt-4o"
     else:
         assert output.usage is not None
         assert output.usage.output_tokens == output_tokens
+        # recovered usage names the model that served it
+        assert output.model == "gpt-4o-2024-08-06"
 
 
 # -- GPT-6 Astra (live) --
