@@ -343,6 +343,7 @@ async def test_nova_generate_request(
         ("us.amazon.ergo-1.0", {}, None, None, 900),
         ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
         ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
+        ("us.anthropic.claude-sonnet-4-6", {}, None, 32_000, 3600),
         # opaque profile ids identified as Ergo after the model is created
         ("custom-ergo-profile", {}, None, None, 900),
         ("custom-ergo-canonical", {}, None, None, 900),
@@ -358,10 +359,11 @@ async def test_ergo_default_max_tokens_and_read_timeout(
     expected_max_tokens: int | None,
     expected_read_timeout: int,
 ) -> None:
-    """Ergo sends no output limit, so Bedrock applies the model's maximum.
+    """The defaults each model's request reaches the client with.
 
-    Explicit max_tokens and read_timeout override them; other models keep
-    the provider-wide defaults.
+    Ergo sends no output limit, so Bedrock applies the model's maximum; Claude
+    gets the anthropic provider's default. Explicit max_tokens and
+    read_timeout override them; other models keep the provider-wide defaults.
     """
     from inspect_ai.model import get_model
 
@@ -415,3 +417,146 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         BedrockAPI(
             model_name="global.amazon.ergo-1.0", base_url=None, read_timeout=None
         )
+
+
+@pytest.mark.parametrize(
+    "model_name,config,expected",
+    [
+        # the anthropic provider's 32k default, or 4k for Claude 3 and 3.5
+        ("us.anthropic.claude-sonnet-4-6", GenerateConfig(), 32_000),
+        ("anthropic.claude-3-5-sonnet-20241022-v2:0", GenerateConfig(), 4096),
+        ("anthropic.claude-3-haiku-20240307-v1:0", GenerateConfig(), 4096),
+        ("global.anthropic.claude-opus-5-5", GenerateConfig(), 32_000),
+        # adaptive thinking adds room for the effort, capped per model
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            GenerateConfig(reasoning_effort="high"),
+            48_000,
+        ),
+        (
+            "global.anthropic.claude-opus-5-5",
+            GenerateConfig(reasoning_effort="max"),
+            64_000,
+        ),
+        # a thinking budget adds the budget
+        (
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            GenerateConfig(reasoning_tokens=4096),
+            36_096,
+        ),
+        (
+            "anthropic.claude-opus-4-1-20250805-v1:0",
+            GenerateConfig(reasoning_tokens=8000),
+            32_000,
+        ),
+        # the migration-guide floor for xhigh/max effort
+        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 64_000),
+        # where this provider's thinking differs from the anthropic provider's:
+        # reasoning_effort isn't sent as a budget before 4.6 ...
+        (
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            GenerateConfig(reasoning_effort="high"),
+            32_000,
+        ),
+        # ... and reasoning_tokens becomes adaptive thinking on 4.7+
+        (
+            "us.anthropic.claude-opus-4-7",
+            GenerateConfig(reasoning_tokens=2048),
+            48_000,
+        ),
+        (
+            "us.anthropic.claude-opus-4-7",
+            GenerateConfig(reasoning_tokens=2048, effort="max"),
+            64_000,
+        ),
+        # other models keep the provider-wide default
+        ("amazon.nova-pro-v1:0", GenerateConfig(reasoning_effort="high"), 2048),
+    ],
+)
+def test_claude_default_max_tokens(
+    model_name: str, config: GenerateConfig, expected: int
+) -> None:
+    """Claude on Bedrock gets the anthropic provider's default max_tokens.
+
+    The 2048 fallback cut off thinking and long tool calls (#5569). Sizes
+    follow the thinking this provider sends.
+    """
+    api = BedrockAPI.__new__(BedrockAPI)
+    api.model_name = model_name
+    # resolved the way Model.generate() resolves an unset max_tokens
+    resolved = api.max_tokens_for_config(config)
+    if resolved is None:
+        resolved = api.max_tokens()
+    assert resolved == expected
+
+
+_PARITY_MODELS = [
+    ("us.anthropic.claude-sonnet-4-6", "claude-sonnet-4-6"),
+    ("global.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+    ("anthropic.claude-opus-4-1-20250805-v1:0", "claude-opus-4-1-20250805"),
+    ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5-20250929"),
+]
+
+
+@pytest.mark.parametrize(
+    "bedrock_id,anthropic_name,config",
+    [
+        (bedrock_id, anthropic_name, config)
+        for bedrock_id, anthropic_name in _PARITY_MODELS
+        for config in [
+            GenerateConfig(),
+            GenerateConfig(effort="high"),
+            GenerateConfig(effort="max"),
+        ]
+    ]
+    + [
+        # a thinking budget, on models that accept one
+        (bedrock_id, anthropic_name, GenerateConfig(reasoning_tokens=4096))
+        for bedrock_id, anthropic_name in _PARITY_MODELS
+        if "opus-5" not in bedrock_id
+    ]
+    + [
+        # adaptive thinking, on models that have it
+        (bedrock_id, anthropic_name, GenerateConfig(reasoning_effort="high"))
+        for bedrock_id, anthropic_name in _PARITY_MODELS[:2]
+    ],
+)
+def test_claude_default_max_tokens_match_anthropic_provider(
+    bedrock_id: str, anthropic_name: str, config: GenerateConfig
+) -> None:
+    """Where both providers send the same thinking, they size it the same."""
+    from inspect_ai.model._providers.anthropic import AnthropicAPI
+
+    bedrock = BedrockAPI.__new__(BedrockAPI)
+    bedrock.model_name = bedrock_id
+    anthropic = AnthropicAPI(model_name=anthropic_name, api_key="test-key")
+    assert bedrock.max_tokens_for_config(config) == anthropic.max_tokens_for_config(
+        config
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name,model_args,max_tokens,expected",
+    [
+        ("us.anthropic.claude-sonnet-4-6", {}, 32_000, 3600),
+        ("us.anthropic.claude-sonnet-4-6", {}, 8000, 3600),
+        ("us.anthropic.claude-sonnet-4-6", {}, 2048, 60),
+        ("us.anthropic.claude-sonnet-4-6", {"read_timeout": 120}, 32_000, 120),
+        ("amazon.nova-pro-v1:0", {}, 8000, 60),
+        ("global.amazon.ergo-1.0", {}, None, 900),
+    ],
+)
+def test_claude_read_timeout(
+    model_name: str,
+    model_args: dict[str, Any],
+    max_tokens: int | None,
+    expected: int,
+) -> None:
+    """Converse sends nothing until Claude finishes, so long requests wait longer.
+
+    Claude writes about 90 tokens per second on Bedrock: 8,000 tokens timed
+    out at 60s, while 4,096 or fewer finish inside it.
+    """
+    api = BedrockAPI(model_name=model_name, base_url=None, **model_args)
+    config = GenerateConfig(max_tokens=max_tokens)
+    assert api.resolved_read_timeout(config) == expected
