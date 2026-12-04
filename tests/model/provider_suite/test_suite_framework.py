@@ -262,6 +262,11 @@ def _gap_on(test_id: str, **kind: Any) -> Gap:
             {"check": "retry_reported"},
             "max_tokens cannot record a 'retry_reported' gap",
         ),
+        (
+            "openai-concurrent-streamed-max_tokens.recorded.streamed",
+            {"raises": AssertionError, "origin": "openai"},
+            "concurrent cannot record a 'exception' gap",
+        ),
     ],
 )
 def test_matrix_check_refuses_a_gap_its_row_cannot_record(
@@ -410,63 +415,6 @@ async def test_gap_fails_on_a_failure_before_the_call_under_test(
     with pytest.raises(BaseException) as info:
         await run(test, monkeypatch)
     assert not isinstance(info.value, pytest.xfail.Exception)
-
-
-class _OtherFailure(Exception):
-    pass
-
-
-def _fail_concurrent_calls(
-    monkeypatch: pytest.MonkeyPatch, failures: list[type[Exception]]
-) -> None:
-    """Make concurrent call `i` raise `failures[i]` here, before either awaits.
-
-    Neither call awaits, so both fail before the task group cancels either.
-    """
-    model_for = runner_module.model_for
-
-    def failing(adapter: Any, player: Any, mode: Any, variant: Any) -> Any:
-        model = model_for(adapter, player, mode, variant)
-        calls: list[int] = []
-
-        async def generate(*args: Any, **kwargs: Any) -> Any:
-            index = len(calls)
-            calls.append(index)
-            raise failures[index]("the provider failed")
-
-        monkeypatch.setattr(model, "generate", generate)
-        return model
-
-    monkeypatch.setattr(runner_module, "model_for", failing)
-
-
-@skip_if_trio
-async def test_gap_fails_when_a_concurrent_call_fails_another_way(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # the first call fails as the gap records, the second does not
-    _fail_concurrent_calls(monkeypatch, [_ProviderFailure, _OtherFailure])
-    # BaseException, so an expected failure (xfail) is caught and fails below
-    with pytest.raises(BaseException) as info:
-        await runner_module.generate(
-            ADAPTERS["openai"], "streamed", [], calls=2, gap=EXCEPTION_GAP
-        )
-    assert isinstance(info.value, ExceptionGroup), repr(info.value)
-    assert [type(ex) for ex in info.value.exceptions] == [
-        _ProviderFailure,
-        _OtherFailure,
-    ]
-
-
-@skip_if_trio
-async def test_gap_expects_concurrent_calls_that_all_fail_its_way(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _fail_concurrent_calls(monkeypatch, [_ProviderFailure, _ProviderFailure])
-    with pytest.raises(pytest.xfail.Exception):
-        await runner_module.generate(
-            ADAPTERS["openai"], "streamed", [], calls=2, gap=EXCEPTION_GAP
-        )
 
 
 @skip_if_trio

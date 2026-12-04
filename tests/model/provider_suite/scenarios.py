@@ -77,7 +77,8 @@ SCENARIOS: dict[str, Scenario] = {
         Scenario(7, "content_filter", BOTH, "content_filter", False),
         Scenario(8, "model_length", ("non_streamed",), "model_length", False),
         Scenario(9, "max_tokens", BOTH, "max_tokens", False),
-        Scenario(10, "concurrent", BOTH, "max_tokens", True),
+        # an exception gap could hide the other call's failure or output
+        Scenario(10, "concurrent", BOTH, "max_tokens", True, (None,), frozenset()),
     ]
 }
 

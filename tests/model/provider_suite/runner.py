@@ -17,7 +17,7 @@ import pytest
 
 import inspect_ai.model._model as model_module
 import inspect_ai.model._providers.util.hooks as hooks_module
-from inspect_ai._util._async import raise_unwrapped, tg_collect
+from inspect_ai._util._async import tg_collect
 from inspect_ai._util.retry import report_http_retry
 from inspect_ai.model import (
     GenerateConfig,
@@ -155,9 +155,7 @@ async def generate(
 ) -> tuple[list[ModelOutput], Player]:
     """Serve `deliveries` and make `calls` concurrent generate calls.
 
-    With `gap`, the failure it records ends the test as an expected failure,
-    but only when every failed call failed that way. One failure is raised
-    as it is; several are raised together as an `ExceptionGroup`.
+    With `gap`, the failure it records ends the test as an expected failure.
     `on_stream` holds one stream handler per call.
     """
     handlers: list[StreamHandler | None] = (
@@ -169,17 +167,13 @@ async def generate(
         async with model:
             try:
                 outputs = await tg_collect(
-                    [partial(model.generate, PROMPT, on_stream=h) for h in handlers],
-                    exception_group=True,
+                    [partial(model.generate, PROMPT, on_stream=h) for h in handlers]
                 )
-            except ExceptionGroup as group:
+            except Exception as ex:
                 # a problem the player saw explains the failure better
                 player.check()
-                failures = group.exceptions
-                if gap is not None and all(is_gap_failure(gap, ex) for ex in failures):
+                if gap is not None and is_gap_failure(gap, ex):
                     pytest.xfail(f"gap: {gap.bug}")
-                if len(failures) == 1:
-                    raise_unwrapped(group, failures[0])
                 raise
         player.check()
         return outputs, player
@@ -371,7 +365,6 @@ async def _concurrent(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
         test.mode,
         [Delivery(test.ok, hold=2), Delivery(test.fixture, hold=2)],
         calls=2,
-        gap=test.gap,
         on_stream=barrier.handlers() if barrier else None,
     )
     if barrier is not None:
