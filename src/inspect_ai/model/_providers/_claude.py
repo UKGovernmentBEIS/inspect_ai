@@ -330,7 +330,8 @@ def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | Non
     """The thinking budget a config asks for.
 
     `reasoning_tokens` when set. Otherwise `reasoning_effort` as a token
-    count, on models that don't think adaptively.
+    count, on models that don't think adaptively (see
+    `OptInThinking.effort_as_budget`).
     """
     if config.reasoning_tokens is not None:
         return config.reasoning_tokens

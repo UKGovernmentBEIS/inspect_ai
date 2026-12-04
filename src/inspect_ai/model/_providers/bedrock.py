@@ -114,9 +114,6 @@ REDACTED_CONTENT_KEY = "bedrock_redacted_content"
 # a Claude name the capability table doesn't place: a new model or a prompt router
 _UNPLACED_CLAUDE = replace(CLAUDE_4, thinking=OptInThinking(effort_as_budget=False))
 
-# the smallest thinking budget Claude accepts
-_MIN_THINKING_BUDGET = 1024
-
 NOVA_NON_REASONING_MODEL_PATTERN = re.compile(
     r"(?:^|[./])amazon\.nova-(?:micro|lite|pro|premier)-v1(?::|$)"
 )
@@ -704,35 +701,63 @@ class BedrockAPI(ModelAPI):
         )
 
     def claude_thinking(
-        self, caps: ClaudeCapabilities, config: GenerateConfig
+        self,
+        caps: ClaudeCapabilities,
+        config: GenerateConfig,
+        forced_tool_choice: bool = False,
     ) -> Thinking:
-        """The native anthropic provider's thinking decision, less what this provider doesn't send."""
+        """The native anthropic provider's thinking decision, less what this provider doesn't send.
+
+        A thinking budget that Converse would reject is not sent, and a
+        warning says so: the request then runs as it did before thinking was
+        asked for.
+        """
         thinking = resolve_thinking(caps, config)
         match thinking:
             case Budget() if isinstance(caps.thinking, AdaptiveOnly):
                 # the model rejects a budget (the native provider raises)
                 effort = accepted_effort(caps, config.effort)
                 return Adaptive("high" if effort is None else effort)
+            case Budget() if forced_tool_choice:
+                # a budget rejects forced tool choice (400). Adaptive thinking
+                # accepts it, and the model then skips thinking for the turn
+                warn_once(
+                    logger,
+                    f"bedrock model '{self.model_name}' does not support a "
+                    "thinking budget with a forced tool choice (tool_choice "
+                    "'any' or a specific tool); requests that force a tool "
+                    "are sent without thinking.",
+                )
+                return Unset()
             case Budget(tokens=tokens) if (
                 config.reasoning_tokens is None
                 and config.max_tokens is not None
                 and tokens >= config.max_tokens
             ):
                 # Converse rejects a budget that is not below `max_tokens`
-                # (the native provider's interleaved thinking beta allows
-                # one), so a budget that comes from `reasoning_effort` is
-                # fitted under it
-                fitted = config.max_tokens - 1
-                if fitted < _MIN_THINKING_BUDGET:
-                    warn_once(
-                        logger,
-                        f"bedrock model '{self.model_name}': max_tokens "
-                        f"({config.max_tokens}) leaves no room for a thinking "
-                        f"budget of at least {_MIN_THINKING_BUDGET} tokens, so "
-                        "reasoning_effort is ignored.",
-                    )
-                    return Unset()
-                return Budget(fitted)
+                # (the native provider's interleaved thinking beta allows one)
+                warn_once(
+                    logger,
+                    f"bedrock model '{self.model_name}': reasoning_effort="
+                    f"'{config.reasoning_effort}' asks for a thinking budget "
+                    f"of {tokens} tokens, which must be less than max_tokens "
+                    f"({config.max_tokens}); ignoring reasoning_effort. Raise "
+                    "max_tokens, lower reasoning_effort or set "
+                    "reasoning_tokens.",
+                )
+                return Unset()
+            case Unset() if (
+                isinstance(caps.thinking, OptInThinking)
+                and not caps.thinking.effort_as_budget
+                and config.reasoning_effort not in (None, "none")
+            ):
+                warn_once(
+                    logger,
+                    f"bedrock model '{self.model_name}' is not a Claude "
+                    "release Inspect recognizes, so 'reasoning_effort' is "
+                    "ignored; set 'reasoning_tokens' to turn thinking on.",
+                )
+                return Unset()
             case Off():
                 # `reasoning_effort="none"` does not turn thinking off here
                 return Unset()
@@ -795,31 +820,15 @@ class BedrockAPI(ModelAPI):
                 ),
                 **self.model_args,
             ) as client:
-                caps = self.claude_capabilities()
-                thinking = (
-                    self.claude_thinking(caps, config) if caps is not None else None
-                )
-
                 # Process the tools
                 resolved_tools = converse_tools(tools)
                 tool_config = None
                 tool_choice_degraded = False
+                forced_tool_choice = False
                 if resolved_tools is not None:
                     resolved_choice = self.resolved_tool_choice(tool_choice)
-                    # a thinking budget rejects forced tool choice (400);
-                    # adaptive thinking accepts it
-                    if is_forced_tool_choice(resolved_choice) and isinstance(
-                        thinking, Budget
-                    ):
-                        warn_once(
-                            logger,
-                            f"bedrock model '{self.model_name}' does not support "
-                            "forced tool choice with a thinking budget "
-                            "(tool_choice 'any' or a specific tool returns a 400 "
-                            "error); using tool_choice 'auto' instead.",
-                        )
-                        resolved_choice = "auto"
                     tool_choice_degraded = resolved_choice != tool_choice
+                    forced_tool_choice = is_forced_tool_choice(resolved_choice)
                     choice = converse_tool_choice(resolved_choice)
                     tool_config = ConverseToolConfig(
                         tools=resolved_tools, toolChoice=choice
@@ -841,16 +850,19 @@ class BedrockAPI(ModelAPI):
                 # Claude 4.7+ runs adaptive-thinking-only and rejects sampling
                 # parameters; other thinking-enabled Claude models also reject
                 # sampling params while thinking is on. See issues #3765, #3766.
+                caps = self.claude_capabilities()
                 forbid_sampling_params = caps is not None and (
                     isinstance(caps.thinking, AdaptiveOnly)
-                    or (thinking is not None and is_thinking(thinking))
+                    or is_thinking(
+                        self.claude_thinking(caps, config, forced_tool_choice)
+                    )
                 )
 
                 # additional model request fields
                 additionalModelRequestFields = self._additional_model_request_fields(
                     config, forbid_sampling_params
                 )
-                reasoning_cfg = self.reasoning_config(config)
+                reasoning_cfg = self.reasoning_config(config, forced_tool_choice)
                 additionalModelRequestFields = (
                     additionalModelRequestFields | reasoning_cfg
                 )
@@ -1012,7 +1024,8 @@ class BedrockAPI(ModelAPI):
     def _sampling_param_warning(self, parameter: str) -> str:
         return (
             f"bedrock model '{self.model_name}' does not support the "
-            f"'{parameter}' parameter (adaptive thinking only)."
+            f"'{parameter}' parameter (thinking is on, or the model thinks "
+            "adaptively only); ignoring it."
         )
 
     def _additional_model_request_fields(
@@ -1093,7 +1106,9 @@ class BedrockAPI(ModelAPI):
             }
         }
 
-    def reasoning_config(self, config: GenerateConfig) -> dict[str, Any]:
+    def reasoning_config(
+        self, config: GenerateConfig, forced_tool_choice: bool = False
+    ) -> dict[str, Any]:
         if self.is_gpt_oss():
             # gpt-oss and Nova 2 accept only low/medium/high; "none" means no
             # reasoning config at all.
@@ -1101,7 +1116,7 @@ class BedrockAPI(ModelAPI):
             if effort is not None:
                 return {"reasoning_effort": effort}
         elif (caps := self.claude_capabilities()) is not None:
-            return self._claude_reasoning_config(caps, config)
+            return self._claude_reasoning_config(caps, config, forced_tool_choice)
         elif self.is_nova():
             effort = clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
             if effort is not None:
@@ -1127,7 +1142,7 @@ class BedrockAPI(ModelAPI):
         return {}
 
     def _claude_reasoning_config(
-        self, caps: ClaudeCapabilities, config: GenerateConfig
+        self, caps: ClaudeCapabilities, config: GenerateConfig, forced_tool_choice: bool
     ) -> dict[str, Any]:
         """Build the Claude `additionalModelRequestFields` for thinking + effort.
 
@@ -1144,7 +1159,7 @@ class BedrockAPI(ModelAPI):
         # effort (the effort adaptive thinking runs at replaces it)
         effort = accepted_effort(caps, config.effort)
 
-        thinking = self.claude_thinking(caps, config)
+        thinking = self.claude_thinking(caps, config, forced_tool_choice)
         match thinking:
             case Adaptive(effort=adaptive):
                 fields["thinking"] = {"type": "adaptive"}
