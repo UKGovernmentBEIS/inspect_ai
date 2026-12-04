@@ -638,7 +638,7 @@ def test_claude_read_timeout(
     [
         ("meta.llama3-1-405b-instruct-v1:0", 4096),
         ("us.meta.llama3-2-90b-instruct-v1:0", 4096),
-        # the 8B and 70B Llama 3 models take the provider default
+        # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
         ("meta.llama3-70b-instruct-v1:0", 2048),
         ("meta.llama3-8b-instruct-v1:0", 2048),
         ("mistral.mistral-large-2407-v1:0", 8192),

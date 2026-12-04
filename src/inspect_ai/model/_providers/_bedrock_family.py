@@ -1,6 +1,6 @@
 """What each model family supports on Bedrock's Converse API.
 
-The bedrock provider reads the family from the model name once, with
+The bedrock provider reads the family from the model name with
 `bedrock_family`, and reads these records wherever a request depends on it.
 A family the provider knows nothing about gets `UNRECOGNIZED`.
 """
@@ -82,14 +82,14 @@ class BedrockFamily:
     """Where `top_k` goes in the additional model request fields."""
 
 
-UNRECOGNIZED = BedrockFamily(
-    NoEffort(
-        "bedrock model '{model}': the bedrock provider has no 'reasoning_effort' "
-        "setting for this model's family, so it is ignored and the model's "
-        "default applies. If the model id doesn't name its family (an inference "
-        "profile ARN, for example), register it with set_model_info()."
-    )
+_NO_EFFORT_SETTING = NoEffort(
+    "bedrock model '{model}': the bedrock provider has no 'reasoning_effort' "
+    "setting for this model's family, so it is ignored and the model's "
+    "default applies. If the model id doesn't name its family (an inference "
+    "profile ARN, for example), register it with set_model_info()."
 )
+
+UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
 """A family the provider knows nothing about: every setting at its default."""
 
 GPT_OSS = BedrockFamily(EffortField())
@@ -131,8 +131,10 @@ ERGO = BedrockFamily(
     response_schema="text_format",
 )
 
-LLAMA_3 = replace(UNRECOGNIZED, max_tokens=4096)
-MISTRAL_LARGE = replace(UNRECOGNIZED, max_tokens=8192)
+LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
+# the 8B and 70B Llama 3 models can output no more than 2,048 tokens
+LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
+MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 
 # Claude models AWS documents as not supporting Converse prompt caching. Every
 # other Claude is assumed to support it, so a new release keeps caching
@@ -150,8 +152,7 @@ _CLAUDE_WITHOUT_PROMPT_CACHE = (
     "claude-3-5-sonnet-20240620",
 )
 _NOVA_1 = re.compile(r"(?:^|[./])amazon\.nova-(?:micro|lite|pro|premier)-v1(?::|$)")
-# the 8B and 70B Llama 3 models take the provider default of 2048
-_LLAMA_3_SMALL = ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
+_LLAMA_3_8B_70B = ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
 
 
 def bedrock_family(name: str) -> BedrockFamily:
@@ -167,8 +168,8 @@ def bedrock_family(name: str) -> BedrockFamily:
         return ERGO
     if "nova" in name:
         return NOVA_1 if _NOVA_1.search(name) else NOVA
-    if any(model in name for model in _LLAMA_3_SMALL):
-        return UNRECOGNIZED
+    if any(model in name for model in _LLAMA_3_8B_70B):
+        return LLAMA_3_8B_70B
     if "llama3" in name or "llama-3" in name:
         return LLAMA_3
     if "mistral-large" in name:
