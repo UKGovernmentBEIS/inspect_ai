@@ -757,14 +757,6 @@ def _summary_scores(scores: dict[str, Score]) -> dict[str, Score]:
 _R = TypeVar("_R", bound=BaseModel)
 
 
-def _json_loads(text: str | bytes) -> Any:
-    """``json.loads``, with a body nested past the recursion limit a ``ValueError``."""
-    try:
-        return json.loads(text)
-    except RecursionError as ex:
-        raise ValueError("JSON nested too deeply to parse.") from ex
-
-
 def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
     """Parse a record of store format version 1 to ``STORE_VERSION``.
 
@@ -778,7 +770,7 @@ def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
           version from 1 to ``STORE_VERSION``.
     """
     try:
-        data = _json_loads(body)
+        data = json.loads(body)
         version = data.get("version") if isinstance(data, dict) else None
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise ValueError(f"{json.dumps(version)} is not a store format version.")
