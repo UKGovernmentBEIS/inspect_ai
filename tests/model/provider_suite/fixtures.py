@@ -111,15 +111,22 @@ def _openai_chat_stop_reason(response: Response) -> str | None:
 
 
 def _anthropic_messages_text(response: Response) -> str:
+    """The text blocks' text, joined by newlines as `ChatMessage.text` joins them."""
     if response.body is not None:
         blocks = response.body.get("content", [])
-        return "".join(b["text"] for b in blocks if b.get("type") == "text")
-    return "".join(
-        data["delta"]["text"]
-        for data in _dicts(response)
-        if data.get("type") == "content_block_delta"
-        and data["delta"].get("type") == "text_delta"
-    )
+        return "\n".join(b["text"] for b in blocks if b.get("type") == "text")
+    texts: dict[int, str] = {}
+    for data in _dicts(response):
+        if data.get("type") == "content_block_start":
+            block = data["content_block"]
+            if block.get("type") == "text":
+                texts[data["index"]] = block.get("text", "")
+        elif (
+            data.get("type") == "content_block_delta"
+            and data["delta"].get("type") == "text_delta"
+        ):
+            texts[data["index"]] += data["delta"]["text"]
+    return "\n".join(texts[index] for index in sorted(texts))
 
 
 def _anthropic_messages_stop_reason(response: Response) -> str | None:

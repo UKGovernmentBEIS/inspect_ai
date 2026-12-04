@@ -937,6 +937,131 @@ async def test_capture_refuses_a_stream_cut_inside_its_usage_event(
     assert existing.read_text() == "previous capture"
 
 
+def _two_text_blocks(mode: Mode) -> tuple[dict[str, Any], str]:
+    """The recorded Anthropic `ok` with two text blocks, and its expected text.
+
+    The streamed one's first block also starts with text, before its deltas.
+    """
+    path = (
+        Path(__file__).parent / f"fixtures/anthropic-messages/ok.recorded.{mode}.json"
+    )
+    fixture = json.loads(path.read_text())
+    if mode == "non_streamed":
+        fixture["response"]["body"]["content"] = [
+            {"type": "text", "text": "first"},
+            {"type": "text", "text": "second"},
+        ]
+        return fixture, "first\nsecond"
+    events: list[dict[str, Any]] = []
+    first = ""
+    for event in fixture["response"]["events"]:
+        data = event["data"]
+        if data.get("type") == "content_block_start":
+            data["content_block"]["text"] = "Start: "
+            first += "Start: "
+        if data.get("type") == "content_block_delta":
+            first += data["delta"]["text"]
+        events.append(event)
+        if data.get("type") == "content_block_stop":
+            second: list[dict[str, Any]] = [
+                {
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": {"type": "text_delta", "text": "second"},
+                },
+                {"type": "content_block_stop", "index": 1},
+            ]
+            events.extend({"event": d["type"], "data": d} for d in second)
+    fixture["response"]["events"] = events
+    return fixture, f"{first}\nsecond"
+
+
+@skip_if_trio
+@pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
+async def test_anthropic_text_joins_blocks_as_inspect_does(
+    mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw, expected = _two_text_blocks(mode)
+    fixture = load_fixture(_write(tmp_path, f"ok.recorded.{mode}", raw))
+    assert WIRES["anthropic-messages"].text(fixture) == expected
+    adapter = ADAPTERS["anthropic"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, mode, fixture)
+    assert actual.completion == expected
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "wire,served",
+    [
+        ("openai-chat", "openai-chat/model_length.recorded.non_streamed.json"),
+        (
+            "anthropic-messages",
+            "anthropic-messages/model_length.recorded.non_streamed.json",
+        ),
+    ],
+)
+async def test_model_length_capture_refuses_the_error_body_with_a_200(
+    wire: str, served: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    raw = json.loads((Path(__file__).parent / "fixtures" / served).read_text())
+    raw["response"]["status"] = 200
+    fixture = load_fixture(_write(tmp_path / "served", "model_length.ok", raw))
+    existing = tmp_path / wire / "model_length.recorded.non_streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+    async with Player(WIRES[wire], [Delivery(fixture)]) as player:
+        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        with pytest.raises(RuntimeError, match="got HTTP 200"):
+            await anyio.to_thread.run_sync(
+                lambda: capture(
+                    wire,
+                    "model_length",
+                    "non_streamed",
+                    base_url=base_url,
+                    directory=tmp_path,
+                )
+            )
+    player.check()
+    assert existing.read_text() == "previous capture"
+
+
+@skip_if_trio
+async def test_capture_refuses_a_payload_it_cannot_store_as_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An escaped lone surrogate is valid JSON but has no UTF-8 encoding."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    path = Path(__file__).parent / "fixtures/openai-chat/ok.recorded.non_streamed.json"
+    raw = json.loads(path.read_text())
+    raw["response"]["body"]["choices"][0]["message"]["content"] += "\ud800"
+    served = load_fixture(_write(tmp_path / "served", "ok.recorded.non_streamed", raw))
+    existing = tmp_path / "openai-chat/ok.recorded.non_streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+    async with Player(WIRES["openai-chat"], [Delivery(served)]) as player:
+        with pytest.raises(ValueError, match="cannot be stored as UTF-8"):
+            await anyio.to_thread.run_sync(
+                lambda: capture(
+                    "openai-chat",
+                    "ok",
+                    "non_streamed",
+                    base_url=player.base_url + "/v1",
+                    directory=tmp_path,
+                )
+            )
+    player.check()
+    assert existing.read_text() == "previous capture"
+
+
 def test_capture_refuses_a_mode_no_scenario_runs_before_any_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

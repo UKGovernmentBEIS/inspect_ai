@@ -229,7 +229,8 @@ def _check_case(wire: str, case: str, fixture: Fixture) -> None:
     """Refuse a response that is not the case the capture asked for."""
     status = fixture.response.status
     if case == "model_length":
-        if not CONTEXT_LENGTH_ERRORS[wire](fixture.response):
+        # a 400 reaches the SDK's status-error path, as the scenario needs
+        if status != 400 or not CONTEXT_LENGTH_ERRORS[wire](fixture.response):
             raise RuntimeError(
                 f"a model_length capture got HTTP {status}, not a rejection of "
                 "a prompt that is too long; nothing was written"
@@ -280,11 +281,16 @@ def capture(
     }
     # refuse what the suite would refuse, before anything is written
     _check_case(wire, case, Fixture.model_validate(fixture))
+    text = json.dumps(fixture, indent=2, ensure_ascii=False) + "\n"
+    try:
+        content = text.encode("utf-8")
+    except UnicodeEncodeError as ex:
+        raise ValueError(
+            f"the response cannot be stored as UTF-8 ({ex}); nothing was written"
+        ) from ex
     path = directory / wire / f"{case}.recorded.{mode}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(fixture, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    path.write_bytes(content)
     return path
 
 

@@ -91,13 +91,13 @@ current fixtures used 1,100,000 for `gpt-4.1` and 1,500,000 for
 `claude-sonnet-4-6`). The script writes nothing when the response is not
 what the case asks for: a 200 with text that ends normally for `ok`, a 200
 with text cut at the token limit for `max_tokens` (each with its reported
-usage), the wire's
-prompt-too-long rejection for `model_length`. A stream is split into events
-by the wire's own SDK decoder, so a fixture holds the events the SDK read.
-The script also writes nothing for a payload that is not valid UTF-8, or an
-event whose data is a JSON string (the fixture format would serve it
-without its quotes). A wire has one `ok` per mode, so delete the `ok`
-fixture a capture replaces.
+usage), the wire's prompt-too-long rejection, with HTTP 400, for
+`model_length`. A stream is split into events by the wire's own SDK decoder,
+so a fixture holds the events the SDK read. The script also writes nothing
+for a payload that is not valid UTF-8 or cannot be stored as UTF-8, or an
+event whose data is a JSON string (the fixture format would serve it without
+its quotes). A wire has one `ok` per mode, so delete the `ok` fixture a
+capture replaces.
 
 ### Incident fixtures
 
