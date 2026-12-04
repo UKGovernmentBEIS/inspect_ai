@@ -58,6 +58,8 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
+        ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
+        ("claude-opus-5-pool/claude-3-5-sonnet", ClaudeModel(None, 3, 5)),
         ("claude-sonnet-4.5", None),
         # not a release name
         ("claude-mythos-preview", None),

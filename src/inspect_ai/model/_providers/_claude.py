@@ -48,6 +48,11 @@ _CLAUDE_4_MINOR = re.compile(r"-([0-9])")
 _POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
 
 
+def _last_match(pattern: re.Pattern[str], name: str) -> re.Match[str] | None:
+    matches = list(pattern.finditer(name))
+    return matches[-1] if matches else None
+
+
 def parse_claude_model(name: str) -> ClaudeModel | None:
     """The release `name` refers to, or None if it names no Claude release.
 
@@ -62,17 +67,17 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     `claude-sonnet-4.5`, is not placed.
 
     Those predicates match substrings anywhere in a name. This reads one
-    token, the last, and takes the line from it. An alias with a tier word
-    elsewhere (`opus-pool/claude-sonnet-4`) or a Claude 3 token beside a later
-    one can therefore be read differently.
+    token, the last, and takes the line from it. An alias with a tier word or
+    a second Claude token elsewhere (`opus-pool/claude-sonnet-4`,
+    `claude-3-migration-claude-fable-5`) can therefore be read differently.
     """
-    if match := _CLAUDE_3.search(name):
-        return ClaudeModel(line=None, major=3, minor=int(match.group(1) or 0))
     # the last token: a hosting prefix can hold a Claude-like token of its own
-    matches = list(_CLAUDE_LINE.finditer(name))
-    if not matches:
+    claude_3 = _last_match(_CLAUDE_3, name)
+    match = _last_match(_CLAUDE_LINE, name)
+    if claude_3 and (match is None or claude_3.start() > match.start()):
+        return ClaudeModel(line=None, major=3, minor=int(claude_3.group(1) or 0))
+    if match is None:
         return None
-    match = matches[-1]
     line, major, rest = match.group(1), int(match.group(2)), name[match.end() :]
     if major == 4:
         if _CLAUDE_4_BASE.match(rest):

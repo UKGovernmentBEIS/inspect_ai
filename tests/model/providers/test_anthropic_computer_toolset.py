@@ -121,8 +121,12 @@ def first_block(param: MessageParam) -> dict[str, Any]:
         ("claude-sonnet-4-6", LEGACY),
         ("vertex/claude-opus-5", LEGACY),
         ("bedrock/anthropic.claude-opus-5", LEGACY),
+        ("claude-opus-4-7", LEGACY),
         ("claude-sonnet-4-5", "computer_20250124"),
+        ("claude-3-7-sonnet-20250219", "computer_20250124"),
         ("claude-3-haiku-20240307", "computer_20250124"),
+        # the model is read from the last Claude token in a deployment name
+        ("azure/claude-3-migration-claude-fable-5-2", TOOLSET),
         # a name that is no known release keeps the legacy tool too
         ("claude-saga-6", LEGACY),
     ],
@@ -139,6 +143,7 @@ def test_computer_use_mode_by_model_and_platform(
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-opus-4-8",
+        "claude-sonnet-4-8",
         "vertex/claude-sonnet-5",
         # a name that is no known release is assumed to support the toolset
         "claude-saga-6",

@@ -1786,11 +1786,11 @@ class AnthropicAPI(ModelAPI):
         return is_claude_fable_5_1_model(self.model_family())
 
     def is_claude_opus_5_5_or_later(self) -> bool:
-        """Opus 5.5 or a later point release (a subset of is_claude_opus_5)."""
+        """Opus 5.5 or a later Opus 5 point release."""
         return is_claude_opus_5_5_model(self.model_family())
 
     def is_claude_sonnet_5_5_or_later(self) -> bool:
-        """Sonnet 5.5 or a later point release (a subset of is_claude_sonnet_5)."""
+        """Sonnet 5.5 or a later Sonnet 5 point release."""
         return is_claude_sonnet_5_5_model(self.model_family())
 
     def is_claude_haiku_5_5_or_later(self) -> bool:
