@@ -12,6 +12,8 @@ from urllib.parse import quote, urlparse
 
 import anyio.to_thread
 
+from inspect_ai.log._transcript import suppress_events
+
 
 class TamperEvidentStoreError(Exception):
     """A write to the tamper-evident store failed, or the store is set up wrong.
@@ -94,8 +96,15 @@ async def put_start_and_check(store: TamperEvidentStore, key: str, body: bytes) 
 async def _fail_closed(
     action: Callable[[str, bytes], None], key: str, body: bytes
 ) -> None:
+    """Run ``action`` in a worker thread, inside ``suppress_events()``.
+
+    A warning that a library logs in the worker thread would otherwise be
+    recorded as an event that skips the sample buffer, so the store would
+    not have it.
+    """
     try:
-        await anyio.to_thread.run_sync(action, key, body)
+        with suppress_events():
+            await anyio.to_thread.run_sync(action, key, body)
     except TamperEvidentStoreError:
         raise
     except Exception as ex:

@@ -59,7 +59,7 @@ from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
-from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
+from inspect_ai.event import LoggerEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
     Hooks,
     SampleAttemptEnd,
@@ -87,7 +87,6 @@ from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import (
     BufferEventRow,
     BufferRows,
-    SampleRowsAfter,
 )
 from inspect_ai.log._recorders.eval import EvalRecorder
 from inspect_ai.log._tamper_evident._records import (
@@ -120,7 +119,6 @@ from inspect_ai.log._tamper_evident._writer import (
     EvalRecordWriter,
     store_boundary,
 )
-from inspect_ai.log._transcript import transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -3508,13 +3506,8 @@ async def test_cancel_during_eval_closing_write_validates(
 def test_writer_events_stay_out_of_the_sample(
     evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Events that the writer's own work records are not recorded in the sample.
-
-    A warning logged in a put's worker thread, and an event recorded while the
-    writer reads the sample buffer.
-    """
+    """A warning logged in a put's worker thread is not recorded in the sample."""
     write = S3Store.write
-    rows_after = SampleBufferDatabase.sample_rows_after
 
     def warn_and_write(self: S3Store, key: str, body: bytes) -> None:
         logging.getLogger("urllib3.connectionpool").warning(
@@ -3522,22 +3515,12 @@ def test_writer_events_stay_out_of_the_sample(
         )
         write(self, key, body)
 
-    def record_and_read(
-        self: SampleBufferDatabase, *args: Any, **kwargs: Any
-    ) -> SampleRowsAfter:
-        transcript().info("buffer read")
-        return rows_after(self, *args, **kwargs)
-
     monkeypatch.setattr(S3Store, "write", warn_and_write)
-    monkeypatch.setattr(SampleBufferDatabase, "sample_rows_after", record_and_read)
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
     assert log.status == "success", log.error
     assert log.samples
     events = log.samples[0].events
     assert not [e for e in events if isinstance(e, LoggerEvent)]
-    assert not [
-        e for e in events if isinstance(e, InfoEvent) and e.data == "buffer read"
-    ]
     assert validate(evalhost_env, tmp_path).findings == []
 
 

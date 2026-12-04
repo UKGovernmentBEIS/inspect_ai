@@ -721,13 +721,15 @@ Evidence: the pool warnings showed as `LoggerEvent`s in 6 of 20 samples of
 one timing run, the mismatched sample's records had two of them next to the
 missing completion, and a short script with two threads showed the skip.
 
-Each method of the writers in `log/_tamper_evident/_writer.py` runs inside
+`_fail_closed` (`log/_tamper_evident/_store.py`), which runs each store
+call (a put, the start check) in a worker thread, runs it inside
 `suppress_events()` (`log/_transcript.py`). It sets a context variable that
 makes the transcript drop every event recorded or updated while it is set.
-This covers the client setup, the buffer reads, the waits, the
-serialization and the puts. The put's worker thread copies the context, so
-the warnings that boto3 and urllib3 log there are not recorded, and the
-writer adds no events to the sample. With the pool set to botocore's default
+The worker thread copies the context, so the warnings that boto3 and
+urllib3 log there (the client is built there too) are not recorded. The
+writer's work on the event loop thread (the buffer reads, the waits, the
+serialization) records no events; an event recorded there would reach the
+buffer and the `.eval` file the same way. With the pool set to botocore's default
 (10 connections), 5 runs of the 20 x 2 eval had 59 to 83 pool warnings as
 `LoggerEvent`s each and 7 to 11 `event_mismatch` findings each with the
 context turned off, and none of either with it on. Any other warning logged from a worker thread during a
