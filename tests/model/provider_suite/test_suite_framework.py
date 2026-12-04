@@ -1480,25 +1480,26 @@ async def test_model_length_capture_refuses_the_error_body_with_a_200(
     assert existing.read_text() == "previous capture"
 
 
-_BEDROCK_TOO_LONG: dict[str, Any] = {
-    "wire": "bedrock-converse",
-    "case": "bad_request",
-    "mode": "both",
-    "source": {
-        "kind": "documented",
-        "date": "2026-12-04",
-        "url": "https://example.com",
-        "evidence": "test",
-    },
-    "response": {
-        "status": 400,
-        "headers": {
-            "content-type": "application/json",
-            "x-amzn-errortype": "ValidationException",
+def _bedrock_validation_error(message: str) -> dict[str, Any]:
+    return {
+        "wire": "bedrock-converse",
+        "case": "bad_request",
+        "mode": "both",
+        "source": {
+            "kind": "documented",
+            "date": "2026-12-04",
+            "url": "https://example.com",
+            "evidence": "test",
         },
-        "body": {"message": "Input is too long for requested model."},
-    },
-}
+        "response": {
+            "status": 400,
+            "headers": {
+                "content-type": "application/json",
+                "x-amzn-errortype": "ValidationException",
+            },
+            "body": {"message": message},
+        },
+    }
 
 
 @skip_if_trio
@@ -1507,7 +1508,19 @@ _BEDROCK_TOO_LONG: dict[str, Any] = {
     [
         ("google-genai", "google-genai/model_length.recorded.non_streamed.json", True),
         ("google-genai", "google-genai/bad_request.invalid_argument.both.json", False),
-        ("bedrock-converse", _BEDROCK_TOO_LONG, True),
+        (
+            "bedrock-converse",
+            _bedrock_validation_error("Input is too long for requested model."),
+            True,
+        ),
+        (
+            "bedrock-converse",
+            _bedrock_validation_error(
+                "The model returned the following errors: input length and "
+                "`max_tokens` exceed context limit: 175116 + 32000 > 200000"
+            ),
+            True,
+        ),
         (
             "bedrock-converse",
             "bedrock-converse/bad_request.validation.both.json",

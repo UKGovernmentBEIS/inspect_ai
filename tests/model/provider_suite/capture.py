@@ -403,7 +403,10 @@ def _bedrock_context_length(response: Response) -> bool:
     error_type = response.headers.get("x-amzn-errortype", "")
     message = str((response.body or {}).get("message", "")).lower()
     return error_type.startswith("ValidationException") and (
-        "too long" in message or "too many input tokens" in message
+        "too long" in message
+        or "too many input tokens" in message
+        # input plus max_tokens over Claude's window
+        or "exceed context limit" in message
     )
 
 
