@@ -4,18 +4,18 @@ Tamper-evident logs. Runs outside the eval, with
 read access to the store. Takes the store's location from its caller, never
 from a .eval file.
 
-No findings means the .eval fields the store holds (events, scores, which
-samples exist, the eval's status, stats and results) match it, and that each
-sample summary has its sample's scores, not that the run was honest: records
-written after a compromise match too. Other .eval fields (for example sample
-messages and output, the summaries' other fields) are not checked.
+Only each sample's events and the set of samples are checked. No findings
+means they match the store, not that the run was honest: records written
+after a compromise match too. Other .eval fields (for example the sample
+scores and summaries, the eval's status, stats and results) are not checked.
 
 A rescored .eval file names its latest rescore in each sample's events. Its
 expected samples are the original run's, with each rescore of the chain
-applied by ``inspect score``'s own functions; its results come from the
-latest rescore's closing record.
+applied by ``inspect score``'s own functions; the samples of one .eval file
+must name the same latest rescore.
 """
 
+import difflib
 import json
 import tempfile
 from collections import defaultdict
@@ -43,19 +43,15 @@ from inspect_ai.log._file import (
     read_eval_log_sample,
     read_eval_log_sample_summaries,
 )
-from inspect_ai.log._log import EvalResults, EvalSample, EvalSampleSummary
+from inspect_ai.log._log import EvalResults, EvalSample
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import BufferRows
 from inspect_ai.log._recorders.eval import (
     SAMPLES_DIR,
-    SUMMARIES_JSON,
-    _parse_summaries,
-    _read_member_json,
     _sample_filename,
     _sample_key,
 )
 from inspect_ai.log._recorders.streaming import materialize_streaming_sample
-from inspect_ai.scorer._metric import Score
 
 from ._records import (
     CLOSING,
@@ -82,18 +78,14 @@ FindingKind = Literal[
     "record_count",
     "late_event_version",
     "unlisted_attempt",
-    "missing_eval_closing",
     "missing_eval_file",
     "missing_sample",
     "event_mismatch",
     "malformed_record",
     "unstored_eval",
     "unstored_sample",
-    "score_mismatch",
-    "eval_mismatch",
     "missing_rescore",
     "rescore_mismatch",
-    "summary_mismatch",
 ]
 
 
@@ -110,6 +102,9 @@ class Finding(BaseModel):
     eval_id: str | None = None
     key: str | None = None
     message: str
+    diff: str | None = None
+    """For ``event_mismatch``: a unified diff of the first event that differs,
+    from the store's version to the .eval file's."""
 
 
 class RescoreInfo(BaseModel):
@@ -135,6 +130,10 @@ class TamperCheckReport(BaseModel):
     """Closed samples not in the .eval file of a stopped eval (one with no
     eval closing record and a .eval file still "started"): the eval stopped
     before it logged them. Listed, not findings."""
+    inconclusive: list[str] = []
+    """Samples (``<eval-id>/<sample-id>.<epoch>``) the check cannot settle:
+    stopped before completion (no closed attempt in their eval), or
+    ``not_logged``. Not findings."""
     prior_without_file: dict[str, list[str]] = {}
     """Evals with no .eval file, with the later evals that name each one as
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
@@ -161,6 +160,9 @@ class _StoredEval(NamedTuple):
     findings: list[Finding]
     stopped: list[str]
     """The eval id and attempt prefixes with no closing record."""
+    stopped_samples: set[str]
+    """Samples (``<sample-id>.<epoch>``) with no closed attempt, of those
+    with a stopped attempt."""
     closing: EvalClosingRecord | None
     final_attempts: dict[str, _FinalAttempt]
     """The last closed attempt of each sample, by ``<sample-id>.<epoch>``."""
@@ -310,6 +312,7 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
     )
     findings.extend(f for r in rescores.values() for f in r.findings)
 
+    not_logged = [key for cs in compared.values() for c in cs for key in c.not_logged]
     return TamperCheckReport(
         evals=sorted(evals),
         findings=findings,
@@ -324,9 +327,17 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
                 if r.start is not None and r.closing is None
             ),
         ],
-        not_logged=[
-            key for cs in compared.values() for c in cs for key in c.not_logged
-        ],
+        not_logged=not_logged,
+        inconclusive=sorted(
+            {
+                *(
+                    f"{eval_id}/{sample_part}"
+                    for eval_id, e in stored.items()
+                    for sample_part in e.stopped_samples
+                ),
+                *(key.rpartition("/")[0] for key in not_logged),
+            }
+        ),
         prior_without_file={
             eval_id: c.named_by
             for eval_id, cs in compared.items()
@@ -419,7 +430,7 @@ def _read_eval(
     start = stored.get(f"{eval_id}/{START}")
     if start is None:
         finding("missing_start", "No start record.")
-        return _StoredEval(findings, stopped, None, {}, None, None)
+        return _StoredEval(findings, stopped, set(), None, {}, None, None)
     assert isinstance(start, StartRecord)
     nonce = start.nonce
 
@@ -485,6 +496,11 @@ def _read_eval(
     return _StoredEval(
         findings,
         stopped,
+        {
+            prefix.split("/")[1]
+            for prefix in stopped
+            if prefix != eval_id and prefix.split("/")[1] not in final_attempts
+        },
         eval_closing,
         final_attempts,
         start.prior_eval_id,
@@ -516,8 +532,15 @@ def _compare_eval_file(
     """
     findings: list[Finding] = []
 
-    def finding(kind: FindingKind, message: str, key: str | None = None) -> None:
-        findings.append(Finding(kind=kind, eval_id=eval_id, key=key, message=message))
+    def finding(
+        kind: FindingKind,
+        message: str,
+        key: str | None = None,
+        diff: str | None = None,
+    ) -> None:
+        findings.append(
+            Finding(kind=kind, eval_id=eval_id, key=key, message=message, diff=diff)
+        )
 
     stored = evals[eval_id]
     if stored.nonce is None:
@@ -538,16 +561,14 @@ def _compare_eval_file(
             )
         return _Compared(findings, 0, named_by)
 
-    header = read_eval_log(eval_file, header_only=True).model_dump(
-        mode="json", include={"status", "stats", "results"}
-    )
+    status = read_eval_log(eval_file, header_only=True).status
 
     # an eval stopped before it finished its .eval file (or its host
     # stopped writing) may not have logged every sample it closed
     not_logged: list[str] = []
 
     def missing_sample(message: str, key: str) -> None:
-        if stored.closing is None and header["status"] == "started":
+        if stored.closing is None and status == "started":
             not_logged.append(key)
         else:
             finding("missing_sample", message, key)
@@ -561,8 +582,8 @@ def _compare_eval_file(
         )
         for sample_part, final in stored.final_attempts.items()
     ]
-    summaries, members, other_members, summary_rows = _eval_file_samples(eval_file)
-    eval_file_samples = summaries.keys() | members
+    summaries, members, other_members = _eval_file_samples(eval_file)
+    eval_file_samples = summaries | members
     for name in other_members:
         finding(
             "unstored_sample",
@@ -571,21 +592,6 @@ def _compare_eval_file(
             "it; it is not compared with the store.",
             f"{eval_id}/{name}",
         )
-    # the recorder writes summaries.json when the eval finishes; without it
-    # the viewer lists the journal's summary rows, which are not compared
-    if summary_rows is None and header["status"] != "started":
-        finding(
-            "summary_mismatch",
-            f"{eval_file} has no summaries.json, which a finished eval writes.",
-        )
-    for sample_part, rows in (summary_rows or {}).items():
-        if len(rows) > 1:
-            finding(
-                "summary_mismatch",
-                "summaries.json has more than one row for this sample. The "
-                "viewer can list each.",
-                f"{eval_id}/{sample_part}",
-            )
     unstored: set[str] = set()
     for sample_part in sorted(eval_file_samples - stored.final_attempts.keys()):
         earlier = _earlier_attempt(evals, stored.prior_eval_id, sample_part)
@@ -662,36 +668,6 @@ def _compare_eval_file(
                 f"store has {json.dumps(sample_ids)}{note}.",
                 key,
             )
-        # the viewer's sample list and samples_df read the summaries
-        summary = summaries.get(sample_key_part(ref.sample_id, ref.epoch))
-        if summary is None:
-            finding(
-                "summary_mismatch",
-                f"Sample {ref.sample_id} epoch {ref.epoch} has no sample summary "
-                f"in {eval_file}{note}.",
-                key,
-            )
-        elif changed := _changed_keys(
-            summary.scores or {}, _summary_scores(logged.scores or {})
-        ):
-            finding(
-                "summary_mismatch",
-                f"Scores {changed} of the sample summary differ from the "
-                f"sample's{note}.",
-                key,
-            )
-        # the viewer keys rows by their JSON id and epoch, and drops a row
-        # whose epoch is not a number
-        for row_ids in (summary_rows or {}).get(
-            sample_key_part(ref.sample_id, ref.epoch), []
-        ):
-            if not _same_json(row_ids, sample_ids):
-                finding(
-                    "summary_mismatch",
-                    f"A summaries.json row has id and epoch {json.dumps(row_ids)}; "
-                    f"the sample has {json.dumps(sample_ids)}{note}.",
-                    key,
-                )
         marker = latest_marker(logged.events)
         latest = marker.rescore if marker else None
         file_rescores.add(latest if latest and latest.eval_id == eval_id else None)
@@ -719,20 +695,14 @@ def _compare_eval_file(
                 events=final.events or [],
             ),
         )
-        if changed := _changed_keys(logged.scores or {}, expected.scores or {}):
-            finding(
-                "score_mismatch",
-                f"Scores {changed} differ from the sample closing record's{note}.",
-                key,
-            )
         compared += 1
         if difference := _compare_events(logged, expected.events):
-            finding("event_mismatch", f"{difference}{note}", key)
+            finding(
+                "event_mismatch", f"{difference.message}{note}", key, difference.diff
+            )
 
-    # status and stats come from the eval closing record, results from the
-    # closing record of the latest rescore the samples name
-    mixed = len(file_rescores) > 1
-    if mixed:
+    # a rescore rescores every sample
+    if len(file_rescores) > 1:
         latest_names = sorted(
             _rescore_name(r.eval_id, r.rescore_id) if r else "none"
             for r in file_rescores
@@ -742,48 +712,6 @@ def _compare_eval_file(
             f"The samples of {eval_file} name different latest rescores: "
             f"{latest_names}.",
         )
-    file_rescore = None if mixed else next(iter(file_rescores), None)
-
-    def compare(source: str, closing: BaseModel, fields: set[str]) -> None:
-        closing_fields = closing.model_dump(mode="json", include=fields)
-        if changed := sorted(
-            f for f in fields if not _same_json(header.get(f), closing_fields.get(f))
-        ):
-            finding(
-                "eval_mismatch",
-                f"The .eval file's {changed} differ from the {source}'s.",
-            )
-
-    # a .eval file that is not still "started" was finished, and the eval
-    # (or the rescore) writes its closing record before or after that
-    if stored.closing is None:
-        if header["status"] != "started":
-            finding(
-                "missing_eval_closing",
-                f"The .eval file's status is {header['status']}, and the store "
-                "has no eval closing record.",
-            )
-    else:
-        compare(
-            "eval closing record",
-            stored.closing,
-            {"status", "stats"} | (set() if mixed or file_rescore else {"results"}),
-        )
-    rescore = file_rescore and rescores.get(
-        (file_rescore.eval_id, file_rescore.rescore_id)
-    )
-    # a rescore not in the store has a missing_rescore finding
-    if rescore and rescore.start is not None:
-        assert file_rescore is not None
-        name = _rescore_name(file_rescore.eval_id, file_rescore.rescore_id)
-        if rescore.closing is not None:
-            compare(f"rescore closing record ({name})", rescore.closing, {"results"})
-        elif header["status"] != "started":
-            finding(
-                "missing_eval_closing",
-                f"The .eval file's status is {header['status']}, and its "
-                f"samples name rescore {name}, which has no closing record.",
-            )
     return _Compared(findings, compared, not_logged=not_logged)
 
 
@@ -926,21 +854,6 @@ def _prior_evals(
         eval_id = evals[eval_id].prior_eval_id
 
 
-def _changed_keys(
-    lhs: Mapping[str, BaseModel], rhs: Mapping[str, BaseModel]
-) -> list[str]:
-    """Keys whose values differ (as JSON) or are in only one mapping."""
-    return sorted(
-        key
-        for key in lhs.keys() | rhs.keys()
-        if key not in lhs
-        or key not in rhs
-        or not _same_json(
-            lhs[key].model_dump(mode="json"), rhs[key].model_dump(mode="json")
-        )
-    )
-
-
 def _same_json(lhs: Any, rhs: Any) -> bool:
     """Whether two JSON values are the same JSON text.
 
@@ -952,8 +865,8 @@ def _same_json(lhs: Any, rhs: Any) -> bool:
 class _EvalFileSamples(NamedTuple):
     """The samples of a .eval file, by ``<sample-id>.<epoch>``."""
 
-    summaries: dict[str, EvalSampleSummary]
-    """The sample summaries (which the viewer lists)."""
+    summaries: set[str]
+    """From the sample summaries (which the viewer lists)."""
     members: set[str]
     """From the names of the sample members of the zip (which a full read
     returns), not the ids in the sample JSON: a member added under a new name
@@ -962,17 +875,6 @@ class _EvalFileSamples(NamedTuple):
     """Names of ``samples/*.json`` members the eval does not write (not
     ``_sample_filename`` of the id and epoch in the name): a full read
     returns them too, and they are not compared."""
-    summary_rows: dict[str, list[list[Any]]] | None
-    """The JSON id and epoch of each summaries.json row, by sample (None: no
-    summaries.json, as in a log still running). inspect_ai keeps the last
-    row per ``(str(id), epoch)``; the viewer keys rows by the JSON id and
-    epoch (1 and "1" differ), so it can list another row too."""
-
-
-class _ZipContents(NamedTuple):
-    sample_members: list[str]
-    summary_rows: list[Any] | None
-    """summaries.json's rows as JSON, not deduplicated (None: no summaries.json)."""
 
 
 def _eval_file_samples(eval_file: str) -> _EvalFileSamples:
@@ -981,57 +883,32 @@ def _eval_file_samples(eval_file: str) -> _EvalFileSamples:
     Both, since an edit can add to one only.
     """
 
-    async def read_zip() -> _ZipContents:
+    async def read_names() -> list[str]:
         async with AsyncFilesystem() as fs:
-            reader = AsyncZipReader(fs, eval_file)
-            names = [e.filename for e in (await reader.entries()).entries]
-            rows = (
-                await _read_member_json(reader, SUMMARIES_JSON)
-                if SUMMARIES_JSON in names
-                else None
-            )
-        # the members a full read loads; a re-logged sample repeats its name
-        return _ZipContents(
-            list(
-                dict.fromkeys(
-                    name
-                    for name in names
-                    if name.startswith(f"{SAMPLES_DIR}/") and name.endswith(".json")
-                )
-            ),
-            rows,
-        )
+            entries = await AsyncZipReader(fs, eval_file).entries()
+        return [e.filename for e in entries.entries]
 
-    names, rows = run_coroutine(read_zip())
+    # the members a full read loads; a re-logged sample repeats its name
+    names = list(
+        dict.fromkeys(
+            name
+            for name in run_coroutine(read_names())
+            if name.startswith(f"{SAMPLES_DIR}/") and name.endswith(".json")
+        )
+    )
     keys = {name: _sample_key(name) for name in names}
     canonical = {
         name: key
         for name, key in keys.items()
         if key is not None and _sample_filename(key.sample_id, key.epoch) == name
     }
-    summary_rows: dict[str, list[list[Any]]] | None = None
-    if rows is not None:
-        summary_rows = defaultdict(list)
-        for raw, row in zip(rows, _parse_summaries(rows, SUMMARIES_JSON), strict=True):
-            summary_rows[sample_key_part(row.id, row.epoch)].append(
-                [raw["id"], raw["epoch"]]
-            )
     return _EvalFileSamples(
         {
-            sample_key_part(s.id, s.epoch): s
+            sample_key_part(s.id, s.epoch)
             for s in read_eval_log_sample_summaries(eval_file)
         },
         {sample_key_part(k.sample_id, k.epoch) for k in canonical.values()},
         [name for name in names if name not in canonical],
-        summary_rows,
-    )
-
-
-def _summary_scores(scores: dict[str, Score]) -> dict[str, Score]:
-    """Scores as a sample summary holds them (long text and metadata thinned)."""
-    return (
-        EvalSampleSummary(id=0, epoch=0, input="", target="", scores=scores).scores
-        or {}
     )
 
 
@@ -1133,7 +1010,15 @@ def rebuild_events(records: list[SampleRecord]) -> list[Event]:
             db.cleanup()
 
 
-def _compare_events(logged: EvalSample, expected: list[Event]) -> str | None:
+class _EventDifference(NamedTuple):
+    message: str
+    diff: str | None
+    """Unified diff of the first differing event's JSON, store to .eval."""
+
+
+def _compare_events(
+    logged: EvalSample, expected: list[Event]
+) -> _EventDifference | None:
     """The first difference between the logged events and the expected ones, if any."""
     logged_events = [e.model_dump(mode="json") for e in logged.events]
     stored_events = [e.model_dump(mode="json") for e in expected]
@@ -1144,13 +1029,29 @@ def _compare_events(logged: EvalSample, expected: list[Event]) -> str | None:
                 for k in lhs.keys() | rhs.keys()
                 if not _same_json(lhs.get(k), rhs.get(k))
             )
-            return (
+            return _EventDifference(
                 f"Event {index} ({rhs.get('event')} {rhs.get('uuid')}) differs in "
-                f"{fields}."
+                f"{fields}.",
+                _event_diff(rhs, lhs),
             )
     if len(logged_events) != len(stored_events):
-        return (
+        return _EventDifference(
             f".eval has {len(logged_events)} events, the store has "
-            f"{len(stored_events)}."
+            f"{len(stored_events)}.",
+            None,
         )
     return None
+
+
+def _event_diff(stored: dict[str, Any], logged: dict[str, Any]) -> str:
+    """Unified diff of an event's JSON, from the store's version to the .eval file's."""
+    return "\n".join(
+        difflib.unified_diff(
+            json.dumps(stored, indent=2, sort_keys=True).splitlines(),
+            json.dumps(logged, indent=2, sort_keys=True).splitlines(),
+            "store",
+            ".eval",
+            n=2,
+            lineterm="",
+        )
+    )

@@ -137,7 +137,7 @@ closing record.
 The eval closing record is the exception: it is written after the `.eval`
 file is finished, so when its write cannot be confirmed,
 `TaskLogger.log_finish` logs a warning with the eval id and the error, and
-keeps the eval's status. The checker reports `missing_eval_closing` if the
+keeps the eval's status. The checker lists the eval as `stopped` if the
 record is absent. After a lost response (the put reached S3 and the retry got
 a 412), the record exists and the checker reports nothing.
 
@@ -187,8 +187,7 @@ The sample closing record is written after scoring and before the sample is
 written to the `.eval` file, for every outcome except a retry of the
 attempt. A sample that `sample_serialization_fallback` logs with its content
 removed (content nested about 250 deep) has no events in the `.eval` file,
-so it gives `event_mismatch`, and `score_mismatch` when the fallback also
-removed score metadata. Sample or score metadata about 251 deep or more
+so it gives `event_mismatch`. Sample or score metadata about 251 deep or more
 fails the closing record's write, and the eval stops with an error. Once
 the sample is logged, `_task_run_sample_attempt` clears the
 sample's writer (`init_sample_record_writer(None)`), so a model call in a
@@ -280,25 +279,16 @@ id:
   the stored attempt's (the member is found by its name).
 - `missing_sample`: a closed sample, or a sample in the eval closing
   record's `logged` list, that is not in the `.eval` file.
-- `event_mismatch` and `score_mismatch`: the sample's events and scores
-  against the records, after the rescores the sample names.
-- `missing_eval_closing` and `eval_mismatch`: the file's status and stats
-  against the eval closing record, and its results against the eval closing
-  record or the latest rescore's closing record.
+- `event_mismatch`: the sample's events against the records, after the
+  rescores the sample names, with a unified diff of the first event that
+  differs.
 - `missing_rescore` and `rescore_mismatch`.
-- `summary_mismatch`: a compared sample with no sample summary, or a
-  summary whose scores differ from the sample's (thinned as a summary
-  thins them), or more than one `summaries.json` row with its
-  `(str(id), epoch)`. Python keeps the last such row; the viewer keys rows
-  by the JSON id and epoch (`1` and `"1"` differ), so it can list another.
-  Also a `summaries.json` row whose JSON id or epoch differs from the
-  sample's (for example `1` and `"1"`), and a finished `.eval` file (status
-  not `started`) with no `summaries.json`, where the viewer lists the
-  journal summary rows, which are not compared.
-  The viewer's sample list and `samples_df` read the summaries. A summary
-  with no sample is `unstored_sample` or `missing_sample`. Rows are checked
-  for repeats only in `summaries.json`, not in the journal summaries of a
-  `.eval` file still `started`.
+
+A sample summary with no sample member is `unstored_sample` or
+`missing_sample`. The checker compares nothing else in the `.eval` file:
+not the sample `scores` field, the summaries, or the eval's status, stats
+and results. A finding on one of those fields would make its absence read
+as a claim that the field is right, and the store does not protect them.
 
 The checker parses each record with `json.loads` and then validates it:
 pydantic's JSON parser stops at about 200 nested containers, fewer than the
@@ -362,11 +352,11 @@ reported as a finding.
    sample. Eric accepted this on Nov-27 as a rare case, and the checker
    reports the result as `event_mismatch`.
 7. **The eval closing record comes after the `.eval` file is finished**, so
-   an outage at the end still leaves a finished copy. The cost is
-   `missing_eval_closing` for an honest run whose last write fails. That
-   failure is a warning, and the eval keeps its status.
-8. **Events are the record.** The checker compares events, scores, which
-   samples exist, and the eval's status, stats and results. Messages are a
+   an outage at the end still leaves a finished copy. When that last write
+   fails, the checker lists the eval as `stopped`. The failure is a
+   warning, and the eval keeps its status.
+8. **Events are the record.** The checker compares events and which
+   samples exist, and nothing else (Eric and Charles, Dec-4). Messages are a
    copy of what the model events hold, so they are not compared. Eric kept
    events as the record.
 9. **A stopped attempt or eval is listed, not a finding.** Eric, Nov-25: "I'd
@@ -374,8 +364,9 @@ reported as a finding.
    validation. How to interpret what that means is a separate issue". A
    sample in a `.eval` file still needs a closed attempt, so a compromised
    process cannot skip a closing record and then edit the sample's confirmed
-   events in its copy. A finished `.eval` file still needs its eval closing
-   record.
+   events in its copy. A sample with a stopped attempt and no closed
+   attempt in its eval, and a `not_logged` sample, make the result
+   inconclusive, not a finding (Eric and Charles, Dec-4).
 10. **A retry names one prior eval.** Every sample that one eval copies
     comes from the same earlier eval, so the start record's
     `prior_eval_id` is enough. The checker follows the chain of start
@@ -486,18 +477,18 @@ not yet known whether the path gives a finding.
 | Finish | `_eval/task/run.py`, `_tamper_evident/_writer.py` | nothing | `test_plain_eval_has_no_findings`, `test_agent_eval_has_no_findings` |
 | Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_has_no_findings` |
 | Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_tamper_check.py` | nothing | `test_deep_metadata_has_no_findings` |
-| Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | `event_mismatch`, and `score_mismatch` when score metadata was removed; with sample or score metadata about 251 deep, an eval error (the closing record cannot be written) | none |
+| Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | `event_mismatch`; with sample or score metadata about 251 deep, an eval error (the closing record cannot be written) | none |
 | Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_tamper_check.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off gives no finding | none: one manual run (MockLLM, 60 tool calls; 234 gives no finding) |
-| Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
+| Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; the eval `stopped` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
 | Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
-| Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `missing_eval_closing` and `unstored_sample` when it stays | `test_eval_retry_of_crashed_log` |
+| Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `unstored_sample` (and the eval `stopped`) when it stays | `test_eval_retry_of_crashed_log` |
 | `eval_retry` | `_eval/eval.py:1349` | nothing | `test_eval_retry_has_no_findings` |
 | `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_has_no_findings` |
 | `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`, `test_eval_set_limited_feed_retry_has_no_findings` |
 | Rescore with the store | `_eval/score.py:259` | nothing | `test_rescore_has_no_findings`, `test_eval_retry_of_rescored_log_has_no_findings`, `tests/_cli/test_score.py` |
-| Rescore without the store | `_eval/score.py:259` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_has_findings` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
-| `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:567`, `_cli/log.py:630`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
+| Rescore without the store | `_eval/score.py:259` | `event_mismatch` (the new scorers span) | `test_rescore_without_store_has_findings` |
+| `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:567`, `_cli/log.py:630`, `log/_disposition.py`, `log/_score.py:13` | `event_mismatch` (the score edit event) per changed sample | `test_log_change_after_run` |
 | `invalidate_samples()`, `uninvalidate_samples()` and `write_eval_log` | `log/_edit.py:202`, `log/_edit.py:229` | nothing: invalidation is not compared | `test_log_change_after_run[invalidate]`; uninvalidate none: known gap |
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
 | Viewer delete (`delete_log`) | `_view/common.py:520` | `missing_eval_file` | `test_delete_eval_file[viewer]` |
@@ -535,11 +526,11 @@ these cases. This section has the full text.
 
 ### Lost samples and closing records
 
-- **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the checker reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the checker reports `missing_sample`. A finished `.eval` file must have its eval closing record, or the checker reports `missing_eval_closing`. Each attempt and eval with no closing record is also listed as `stopped`, and the checker still checks every record that it wrote.
+- **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the checker reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the checker reports `missing_sample`. Each attempt and eval with no closing record is also listed as `stopped`, and the checker still checks every record that it wrote.
 
-- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the checker reports `unstored_sample` for a run that was not changed. If the failed write is one of the sample's last writes, in `close()` (its last rows or its closing record), the sample is not logged and the eval stops with status `error`. Its eval closing record is written, and the checker lists the attempt as `stopped` with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) gives `missing_eval_closing` in the same way.
+- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the checker reports `unstored_sample` for a run that was not changed. If the failed write is one of the sample's last writes, in `close()` (its last rows or its closing record), the sample is not logged and the eval stops with status `error`. Its eval closing record is written, and the checker lists the attempt as `stopped` with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) is listed as `stopped`.
 
-- **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `missing_eval_closing` (with its status) and `unstored_sample` for each of those samples. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then gives no finding (`test_eval_retry_of_crashed_log`).
+- **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `unstored_sample` for each of those samples, and the crashed eval is listed as `stopped`. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then gives no finding (`test_eval_retry_of_crashed_log`).
 
 ### Attempts and evals that stop
 
@@ -669,16 +660,16 @@ Honest runs that give a finding:
   copy has no closed attempt. A failure of the sample's last writes, in
   `close()`, gives neither: the sample is not logged.
 - A failed write of the eval closing record, after the `.eval` file is
-  finished, gives `missing_eval_closing`.
+  finished, lists the eval as `stopped`.
 - A recovered log of a crashed eval that stays (`inspect log recover`, a
   failed `eval_retry`, `incomplete_action="error"`, or an `eval_set` retry
-  with `retry_cleanup=False`) gives `missing_eval_closing`
-  and `unstored_sample` for the samples running at the crash (see
+  with `retry_cleanup=False`) gives `unstored_sample` for the samples
+  running at the crash (see
   [Lost samples and closing records](#lost-samples-and-closing-records)).
 - `logged` comes from the recorder's sample summaries. If an admission copy
   writes the sample to the `.eval` file and then fails to write its summary,
   and the retry still finishes, the sample is not listed, and the checker
-  reports `unstored_sample` and `summary_mismatch`. A review found the failed summary write with
+  reports `unstored_sample`. A review found the failed summary write with
   fault injection.
 - An event that the sample buffer cannot insert (a full disk, a database
   error), or that skips the buffer because a worker thread logged a warning
@@ -689,10 +680,8 @@ Honest runs that give a finding:
 - A `human()` decision at an agent bridge's `tool_call` stage for a bridged
   host tool gives `late_event_version` (same section).
 - `inspect log exclude`, `inspect log zero` and `edit_score()` give
-  `score_mismatch` and `event_mismatch` (the score edit event) for each
-  sample they change, and `eval_mismatch` when the recomputed results
-  differ (not for an edit of a score's explanation only, or with
-  `recompute_metrics=False`) (`test_log_change_after_run`).
+  `event_mismatch` (the score edit event) for each sample they change
+  (`test_log_change_after_run`).
 - `inspect log convert-chunked` gives `unstored_sample` for each chunk
   member and `missing_sample` for each sample
   (`test_convert_chunked_has_findings`).
@@ -701,8 +690,6 @@ Honest runs that give a finding:
 - A merged shard log gives `unstored_eval`, and with `delete_shards`
   (`inspect log merge-shards --delete-shards`) also `missing_eval_file` for
   each deleted shard (`test_shard_merge_has_findings`).
-- A tool that changes the eval's status, stats or results after the run
-  gives `eval_mismatch`.
 
 Not handled:
 

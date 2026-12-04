@@ -302,7 +302,7 @@ def assert_fails_with(result: CliResult, *kinds: str) -> None:
     assert result.exit_code != 0, result.output
     assert result.kinds() == set(kinds), result.output
     assert (
-        f"{len(result.findings())} finding(s).\nFound evidence of tampering."
+        f"{len(result.findings())} finding(s).\nEvidence of tampering detected."
         in result.output
     )
 
@@ -328,15 +328,14 @@ def test_plain_eval_has_no_findings(
     assert result.findings() == []
     assert result.output.endswith(
         "1 eval(s), 1 sample(s) compared, 0 finding(s).\n"
-        "No evidence of tampering found.\n"
-        "Checked against the tamper-evident store: each sample's events and scores, "
-        "which samples the .eval files have, and each eval's status, stats and "
-        "results. Each sample summary is checked against its sample's scores.\n"
-        "Not checked: everything else, including .json logs, the eval spec and "
-        "plan, each sample's messages, output and error, the sample summaries' "
-        "other fields, reductions, invalidation, log_updates and the eval's "
-        "error.\n"
-        "Finding no evidence of tampering does not show that the run was honest.\n"
+        "No evidence of tampering.\n"
+        "Checked against the tamper-evident store: each sample's events, and which "
+        "samples the .eval files have.\n"
+        "Not checked: everything else, including .json logs, the eval header "
+        "(status, stats, results and metrics), each sample's scores, messages, "
+        "output, error, metadata and tags outside its events, and the sample "
+        "summaries.\n"
+        "No evidence of tampering does not show that the run was honest.\n"
     ), result.output
 
 
@@ -1484,6 +1483,11 @@ def test_eval_host_crash_lists_stopped(
     assert len(not_logged) == (0 if crash == "before_first_flush" else 1)
     assert all(key.startswith(f"{eval_id}/") for key in not_logged), result.output
     assert "1 eval(s), 0 sample(s) compared, 0 finding(s)." in result.output
+    assert (
+        "\nNo evidence of tampering.\n"
+        if crash == "before_first_flush"
+        else "\nNo evidence of tampering, but 1 sample inconclusive.\n"
+    ) in result.output
 
 
 def test_eval_host_crash_eval_file_deleted(
@@ -1663,13 +1667,9 @@ def test_eval_retry_of_crashed_log(
         assert result.exit_code == 0, result.output
         assert result.findings() == [], result.output
     else:
-        assert_fails_with(result, "missing_eval_closing", "unstored_sample")
+        assert_fails_with(result, "unstored_sample")
+        assert eval_id in result.stopped(), result.output
         assert sorted(result.findings()) == [
-            (
-                "missing_eval_closing",
-                f"{eval_id}: The .eval file's status is {recovered_status}, "
-                "and the store has no eval closing record.",
-            ),
             (
                 "unstored_sample",
                 f"{eval_id}/s1.1: In the .eval file, with no closed attempt "
@@ -2128,6 +2128,9 @@ def test_edit_event_in_zip(
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     assert "(model " in result.output and "differs in ['output']" in result.output
+    # a diff of the event follows, from the store's version to the .eval's
+    assert "\n    --- store\n    +++ .eval\n    @@ " in result.output
+    assert '\n    +          "content": "a different answer",\n' in result.output
 
 
 def test_edit_model_input_in_pool(
@@ -2251,10 +2254,8 @@ def test_swap_eval_file_keep_eval_id(
     other.eval.eval_id = clean_run.eval_id
     write_eval_log(other, clean_run.location)
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    # the other run's events; its stats differ too (start and end times, in
-    # whole seconds) unless both runs fell in the same seconds
-    assert result.exit_code != 0, result.output
-    assert result.kinds() - {"eval_mismatch"} == {"event_mismatch"}, result.output
+    # the other run's events
+    assert_fails_with(result, "event_mismatch")
 
 
 def test_extra_eval_file(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
@@ -2342,131 +2343,42 @@ def test_add_noncanonical_sample_member(
     assert f"unstored_sample {clean_run.eval_id}/{member}:" in result.output
 
 
-def test_edit_score(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
-    """The sample's score changed; its score event left as it was."""
-
-    def edit(sample: EvalSample) -> None:
-        assert sample.scores
-        sample.scores["includes"].value = "I"
-
-    edit_sample(clean_run, edit)
-    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "score_mismatch")
-    assert "score_mismatch " in result.output and "'includes'" in result.output
-
-
-@pytest.mark.parametrize("edit", ["score", "removed"])
-def test_edit_sample_summaries(
+@pytest.mark.parametrize(
+    "edit", ["score", "summary_score", "summaries_removed", "results"]
+)
+def test_edits_outside_events_not_checked(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli, edit: str
 ) -> None:
-    """summaries.json edited, which the viewer's sample list and samples_df read.
+    """Fields outside the events and the set of samples: no finding.
 
-    The summary's score changed, or every summary removed.
+    The sample's score (its score event left as it was), the summaries'
+    scores, every summary removed, or the eval's accuracy.
     """
+    if edit == "score":
 
-    def edit_score(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        for summary in summaries:
-            for value in summary["scores"].values():
-                value["value"] = "I"
-        return summaries
+        def edit_score(sample: EvalSample) -> None:
+            assert sample.scores
+            sample.scores["includes"].value = "I"
 
-    edit_zip_entry(
-        clean_run.location,
-        "summaries.json",
-        edit_score if edit == "score" else lambda _: [],
-    )
+        edit_sample(clean_run, edit_score)
+    elif edit == "results":
+        log = read_eval_log(clean_run.location)
+        assert log.results
+        log.results.scores[0].metrics["accuracy"].value = 0.5
+        write_eval_log(log, clean_run.location)
+    else:
+
+        def edit_summaries(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            for summary in summaries:
+                for value in summary["scores"].values():
+                    value["value"] = "I"
+            return summaries if edit == "summary_score" else []
+
+        edit_zip_entry(clean_run.location, "summaries.json", edit_summaries)
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "summary_mismatch")
-    assert f"summary_mismatch {clean_run.eval_id}/s0.1" in result.output
-    assert ("'includes'" in result.output) == (edit == "score")
-
-
-@pytest.mark.parametrize("row_id", [1, "1"], ids=["int_id", "str_id"])
-def test_repeated_sample_summary(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    tamper_check_cli: TamperCheckCli,
-    row_id: Any,
-) -> None:
-    """A summaries.json row with edited scores added before int-id sample 1's row.
-
-    Python keeps the last row per `(str(id), epoch)`, so it reads the honest
-    row; the viewer keys rows by JSON id and epoch, so it can list an id "1"
-    row as well.
-    """
-    log = numeric_score_run(evalhost_env, tmp_path)
-    eval_id = log.eval.eval_id
-
-    def add_row(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        assert summaries[0]["id"] == 1
-        edited = json.loads(json.dumps(summaries[0]))
-        edited["id"] = row_id
-        edited["scores"]["one_score"]["value"] = 0
-        return [edited, *summaries]
-
-    edit_zip_entry(Path(log.location), "summaries.json", add_row)
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert_fails_with(result, "summary_mismatch")
-    assert f"summary_mismatch {eval_id}/1.1:" in result.output
-
-
-def test_finished_eval_without_summaries_json(
-    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
-) -> None:
-    """summaries.json removed from a finished .eval, and journal summary rows written.
-
-    Python keeps the last journal row per `(str(id), epoch)` (the honest
-    row); the viewer can list the edited id "1" row as well.
-    """
-    log = numeric_score_run(evalhost_env, tmp_path)
-    path = Path(log.location)
-    with zipfile.ZipFile(path) as zf:
-        entries = {info.filename: zf.read(info) for info in zf.infolist()}
-    summaries = json.loads(entries.pop("summaries.json"))
-    edited = json.loads(json.dumps(summaries[0]))
-    edited["id"] = "1"
-    edited["scores"]["one_score"]["value"] = 0
-    entries = {
-        **{n: d for n, d in entries.items() if not n.startswith("_journal/summaries/")},
-        "_journal/summaries/1.json": json.dumps([edited]).encode(),
-        "_journal/summaries/2.json": json.dumps(summaries).encode(),
-    }
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, data in entries.items():
-            zf.writestr(name, data)
-
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert_fails_with(result, "summary_mismatch")
-    assert f"summary_mismatch {log.eval.eval_id}: file://" in result.output
-    assert f"{path.name} has no summaries.json" in result.output
-
-
-@pytest.mark.parametrize("field", ["id", "epoch"])
-def test_sample_summary_id_type(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    tamper_check_cli: TamperCheckCli,
-    field: str,
-) -> None:
-    """Int-id sample 1's summaries.json row given id "1" or epoch "1".
-
-    Python reads either as the sample's row; the viewer keys rows by JSON id
-    and drops a row whose epoch is not a number.
-    """
-    log = numeric_score_run(evalhost_env, tmp_path)
-
-    def edit(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        summaries[0][field] = str(summaries[0][field])
-        return summaries
-
-    edit_zip_entry(Path(log.location), "summaries.json", edit)
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert_fails_with(result, "summary_mismatch")
-    row = '["1", 1]' if field == "id" else '[1, "1"]'
-    assert (
-        f"summary_mismatch {log.eval.eval_id}/1.1/1: A summaries.json row has id "
-        f"and epoch {row}; the sample has [1, 1]." in result.output
-    )
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
+    assert "\nNo evidence of tampering.\n" in result.output
 
 
 @pytest.mark.parametrize(
@@ -2527,8 +2439,7 @@ def test_edit_score_one_to_true(
     write_eval_log(log, log.location)
 
     result = tamper_check_cli(evalhost_env, tmp_path)
-    assert_fails_with(result, "score_mismatch", "event_mismatch")
-    assert "Scores ['one_score'] differ" in result.output
+    assert_fails_with(result, "event_mismatch")
     assert "differs in ['score']" in result.output
 
 
@@ -2678,15 +2589,9 @@ def test_rescored_copy_has_no_findings(
     assert "1 eval(s), 2 sample(s) compared, 0 finding(s)." in result.output
 
 
-@pytest.mark.parametrize(
-    "scorer,kinds",
-    [
-        ("match", {"score_mismatch", "eval_mismatch", "event_mismatch"}),
-        ("includes", {"event_mismatch"}),
-    ],
-)
+@pytest.mark.parametrize("scorer", ["match", "includes"])
 def test_rescore_without_store_has_findings(
-    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, scorer: str, kinds: set[str]
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, scorer: str
 ) -> None:
     """`inspect score` without the store option: the rescore is not stored.
 
@@ -2701,26 +2606,27 @@ def test_rescore_without_store_has_findings(
     assert set(log.samples[0].scores) == {scorer}
 
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, *kinds)
+    assert_fails_with(result, "event_mismatch")
 
 
 def test_edit_score_after_rescore(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """A rescored score changed with inspect's own log API."""
+    """A rescored score event changed with inspect's own log API."""
     rescore(clean_run.location, "append", store=clean_run.store)
 
     def edit(sample: EvalSample) -> None:
-        assert sample.scores
-        sample.scores["match"].value = "I"
+        event = next(
+            e
+            for e in sample.events
+            if isinstance(e, ScoreEvent) and e.scorer == "match"
+        )
+        event.score.value = "I"
 
     edit_sample(clean_run, edit)
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "score_mismatch")
-    assert (
-        "Scores ['match'] differ from the sample closing record's (after rescores"
-        in (result.output)
-    )
+    assert_fails_with(result, "event_mismatch")
+    assert "differs in ['score']. (after rescores" in result.output
 
 
 STRING_ID_DATASET = [Sample(id=id, input="hi", target="Default") for id in ("a", "b")]
@@ -2805,11 +2711,8 @@ def test_log_change_after_run(
     """Honest changes to a stored log after the run, which write nothing to the store.
 
     `inspect log exclude`, `inspect log zero` and `edit_score()` change sample
-    a's scores, add a score edit event and recompute the eval's results,
-    which differ only when the score's value changed and the metrics are
-    recomputed (not for an edit of its explanation, or with
-    `recompute_metrics=False`). `invalidate_samples()` changes only fields
-    the checker does not compare.
+    a's scores and add a score edit event. `invalidate_samples()` changes
+    only fields the checker does not compare.
     """
     log_dir = tmp_path / "logs"
     log = string_id_run(evalhost_env, log_dir)
@@ -2834,17 +2737,9 @@ def test_log_change_after_run(
         assert result.exit_code == 0, result.output
         assert result.findings() == [], result.output
         return
-    results_changed = change not in (
-        "edit_score_explanation",
-        "edit_score_no_recompute",
-    )
     assert result.exit_code != 0, result.output
-    assert sorted(
-        (kind, rest.partition(":")[0]) for kind, rest in result.findings()
-    ) == [
-        *([("eval_mismatch", eval_id)] if results_changed else []),
+    assert [(kind, rest.partition(":")[0]) for kind, rest in result.findings()] == [
         ("event_mismatch", f"{eval_id}/a.1/1"),
-        ("score_mismatch", f"{eval_id}/a.1/1"),
     ], result.output
 
 
@@ -3285,17 +3180,6 @@ def test_retry_takes_prior_rescore_of_own_sample(
     assert f"rescores/{log.eval.eval_id}/{record.rescore_id}, of an eval" in message
 
 
-def test_edit_results(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
-    """The eval's accuracy changed in the .eval header."""
-    log = read_eval_log(clean_run.location)
-    assert log.results
-    log.results.scores[0].metrics["accuracy"].value = 0.5
-    write_eval_log(log, clean_run.location)
-    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "eval_mismatch")
-    assert "results" in result.output
-
-
 # ---------------------------------------------- tampering, tamper-evident store
 #
 # The eval host can add keys (put with If-None-Match) and nothing else. Its
@@ -3715,11 +3599,13 @@ def test_remove_middle_record(
 def test_remove_eval_closing(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """The eval is listed as stopped, and its finished .eval file is a finding."""
+    """The eval is listed as stopped. Its samples closed, so none is inconclusive."""
     clean_run.store.remove_version(f"{clean_run.eval_id}/{CLOSING}")
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "missing_eval_closing")
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
     assert result.stopped() == [clean_run.eval_id]
+    assert "\nNo evidence of tampering.\n" in result.output
 
 
 def test_eval_host_stops_before_finish(
@@ -3768,6 +3654,7 @@ def test_stopped_attempt_records_checked(
     stored = _read_eval(eval_id, list(records), records.__getitem__)
     assert [f.kind for f in stored.findings] == ([change] if change else [])
     assert stored.stopped == [eval_id, f"{eval_id}/s0.1/1"]
+    assert stored.stopped_samples == {"s0.1"}
 
 
 def test_remove_start(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
@@ -3896,10 +3783,7 @@ def test_failed_write_stops_eval(
         # the sample is logged with its error, and the store refused its
         # closing record and the eval's, as it refused the record
         report = tamper_check(store, tmp_path)
-        assert sorted(f.kind for f in report.findings) == [
-            "missing_eval_closing",
-            "unstored_sample",
-        ]
+        assert [f.kind for f in report.findings] == ["unstored_sample"]
         eval_id = log.eval.eval_id
         assert report.stopped == [eval_id, f"{eval_id}/1.1/1"]
 
@@ -3932,8 +3816,9 @@ def test_failed_eval_closing_write_warns(
         for r in caplog.records
     )
     report = tamper_check(evalhost_env, tmp_path)
-    assert [f.kind for f in report.findings] == ["missing_eval_closing"]
+    assert report.findings == []
     assert report.stopped == [eval_id]
+    assert report.inconclusive == []
 
 
 def test_failed_sample_closing_write_stops_eval(

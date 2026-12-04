@@ -1,5 +1,7 @@
 """`inspect log tamper-check`: look for evidence of tampering in .eval files and the tamper-evident store."""
 
+import textwrap
+
 import click
 
 from inspect_ai._util.error import PrerequisiteError
@@ -36,10 +38,13 @@ def tamper_check_command(
 ) -> None:
     """Look for evidence of tampering: compare the .eval files in LOG_DIR with the tamper-evident store.
 
-    Also checks the tamper-evident store's settings and records. Exits non-zero on
-    any finding. With no findings, the .eval fields the store holds match it (see
-    the output), which does not show that the run was honest: records written
-    after a compromise match too.
+    Also checks the tamper-evident store's settings and records. Prints one of
+    three results: no evidence of tampering; no evidence of tampering, but some
+    samples inconclusive (stopped before completion); or evidence of tampering
+    detected, which exits non-zero. Only each sample's events and which samples
+    the .eval files have are checked (see the output). No evidence of tampering
+    does not show that the run was honest: records written after a compromise
+    match too.
     """
     from inspect_ai.log._tamper_evident import store_from_url
     from inspect_ai.log._tamper_evident._tamper_check import (
@@ -96,13 +101,22 @@ def tamper_check_command(
         click.echo(
             f"{finding.kind} {finding.key or finding.eval_id or ''}: {finding.message}"
         )
+        if finding.diff:
+            click.echo(textwrap.indent(finding.diff, "    "))
     summary = (
         f"{len(report.evals)} eval(s), {report.samples_compared} sample(s) "
         f"compared, {len(report.findings)} finding(s)."
     )
     if report.findings:
-        raise PrerequisiteError(f"{summary}\nFound evidence of tampering.")
-    click.echo(f"{summary}\nNo evidence of tampering found.\n{CHECKED}")
+        raise PrerequisiteError(f"{summary}\nEvidence of tampering detected.")
+    inconclusive = len(report.inconclusive)
+    verdict = (
+        f"No evidence of tampering, but {inconclusive} "
+        f"sample{'s' if inconclusive != 1 else ''} inconclusive."
+        if inconclusive
+        else "No evidence of tampering."
+    )
+    click.echo(f"{summary}\n{verdict}\n{CHECKED}")
 
 
 def _results_line(results: EvalResults | None) -> str:
@@ -117,14 +131,12 @@ def _results_line(results: EvalResults | None) -> str:
 
 
 CHECKED = (
-    "Checked against the tamper-evident store: each sample's events and scores, which "
-    "samples the .eval files have, and each eval's status, stats and results. "
-    "Each sample summary is checked against its sample's scores.\n"
-    "Not checked: everything else, including .json logs, the eval spec and "
-    "plan, each sample's messages, output and error, the sample summaries' "
-    "other fields, reductions, invalidation, log_updates and the eval's error.\n"
-    "Finding no evidence of tampering does not show that the run was honest."
+    "Checked against the tamper-evident store: each sample's events, and which "
+    "samples the .eval files have.\n"
+    "Not checked: everything else, including .json logs, the eval header "
+    "(status, stats, results and metrics), each sample's scores, messages, "
+    "output, error, metadata and tags outside its events, and the sample "
+    "summaries.\n"
+    "No evidence of tampering does not show that the run was honest."
 )
-"""What a check with no findings covers (see ``_tamper_check.py``: events
-through the buffer read-back, scores and eval fields against the closing
-records)."""
+"""What a check with no findings covers (see ``_tamper_check.py``)."""
