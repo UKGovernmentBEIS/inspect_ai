@@ -20,6 +20,7 @@ from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
     ModelOutput,
+    ModelUsage,
     ResponseSchema,
     get_model,
 )
@@ -1104,9 +1105,22 @@ def test_grok_usage_counts_reasoning_in_output_tokens(
 
 
 def _grok_chunk(
-    content: str = "", completion_tokens: int = 0, citations: list[str] | None = None
+    content: str = "",
+    completion_tokens: int = 0,
+    citations: list[str] | None = None,
+    *,
+    inline_citations: list[str] | None = None,
+    cached_tokens: int = 0,
+    outputs: bool = True,
+    finish: bool = False,
+    **delta: Any,
 ) -> Any:
-    """A streamed assistant chunk with optional text, usage (zero means none) and citations."""
+    """A streamed chunk with optional text, usage (zero means none) and citations.
+
+    `inline_citations` are web citations on the delta, `delta` adds other delta
+    fields, `outputs=False` leaves the chunk without outputs (usage only) and
+    `finish` sets a stop finish reason.
+    """
     from xai_sdk.chat import chat_pb2
 
     chunk = chat_pb2.GetChatCompletionChunk(
@@ -1116,13 +1130,23 @@ def _grok_chunk(
             chat_pb2.CompletionOutputChunk(
                 index=0,
                 delta=chat_pb2.Delta(
-                    role=chat_pb2.MessageRole.ROLE_ASSISTANT, content=content
+                    role=chat_pb2.MessageRole.ROLE_ASSISTANT,
+                    content=content,
+                    citations=[
+                        dict(id=str(i), web_citation=dict(url=url))
+                        for i, url in enumerate(inline_citations or [])
+                    ],
+                    **delta,
                 ),
+                finish_reason="REASON_STOP" if finish else "REASON_INVALID",
             )
-        ],
+        ]
+        if outputs
+        else [],
     )
     if completion_tokens:
         chunk.usage.prompt_tokens = 100
+        chunk.usage.cached_prompt_text_tokens = cached_tokens
         chunk.usage.completion_tokens = completion_tokens
         chunk.usage.total_tokens = 100 + completion_tokens
     return chunk
@@ -1172,7 +1196,11 @@ async def test_grok_stream_keeps_last_reported_usage(
 
     _stub_grok_stream(
         monkeypatch,
-        [_grok_chunk("hel"), _grok_chunk("lo", completion_tokens=5), _grok_chunk()],
+        [
+            _grok_chunk("hel", completion_tokens=2),
+            _grok_chunk("lo", completion_tokens=5),
+            _grok_chunk(),
+        ],
     )
     _stub_active_sample(monkeypatch, None)
 
@@ -1187,25 +1215,67 @@ async def test_grok_stream_keeps_last_reported_usage(
 
 @skip_if_trio
 @pytest.mark.parametrize(
-    ("chunks", "rejection", "output_tokens"),
+    ("chunks", "rejection", "usage"),
     [
         # the error comes first: a rejection
         ([], True, None),
         # a chunk with only a role announces the message, which is not output
         ([_grok_chunk()], True, None),
+        # a finish reason alone is not output
+        ([_grok_chunk(), _grok_chunk(finish=True)], True, None),
         # output without usage came first
         ([_grok_chunk("partial")], False, None),
-        # citations on the chunk are output
+        # reasoning, encrypted reasoning, tool calls and citations are output
+        ([_grok_chunk(reasoning_content="hmm")], False, None),
+        ([_grok_chunk(encrypted_content="opaque")], False, None),
+        (
+            [
+                _grok_chunk(
+                    tool_calls=[
+                        dict(id="call_1", function=dict(name="bash", arguments="{}"))
+                    ]
+                )
+            ],
+            False,
+            None,
+        ),
+        (
+            [_grok_chunk(inline_citations=["https://example.com"])],
+            False,
+            None,
+        ),
         ([_grok_chunk(citations=["https://example.com"])], False, None),
+        # reported usage alone means the request was metered: not a rejection
+        (
+            [_grok_chunk(completion_tokens=7, cached_tokens=40, outputs=False)],
+            False,
+            ModelUsage(
+                input_tokens=60,
+                output_tokens=7,
+                total_tokens=107,
+                input_tokens_cache_read=40,
+                reasoning_tokens=0,
+            ),
+        ),
         # output and usage came first: the usage is carried
-        ([_grok_chunk("partial", completion_tokens=7)], False, 7),
+        (
+            [_grok_chunk("partial", completion_tokens=7)],
+            False,
+            ModelUsage(
+                input_tokens=100,
+                output_tokens=7,
+                total_tokens=107,
+                input_tokens_cache_read=0,
+                reasoning_tokens=0,
+            ),
+        ),
     ],
 )
 async def test_grok_stream_error_settles_converted_output(
     monkeypatch: pytest.MonkeyPatch,
     chunks: list[Any],
     rejection: bool,
-    output_tokens: int | None,
+    usage: ModelUsage | None,
 ) -> None:
     """A stream error converted to output is a rejection only when nothing came first."""
     from inspect_ai.model._providers._grok_batch import _BatchRpcError
@@ -1226,11 +1296,7 @@ async def test_grok_stream_error_settles_converted_output(
 
     assert output.stop_reason == "content_filter"
     assert output._rejection is rejection
-    if output_tokens is None:
-        assert output.usage is None
-    else:
-        assert output.usage is not None
-        assert output.usage.output_tokens == output_tokens
+    assert output.usage == usage
 
 
 @skip_if_trio

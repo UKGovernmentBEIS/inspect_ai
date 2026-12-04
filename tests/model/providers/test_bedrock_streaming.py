@@ -15,7 +15,13 @@ from typing import Any, Iterable, Iterator
 import pytest
 from test_helpers.utils import skip_if_no_bedrock, skip_if_trio
 
-from inspect_ai.model import ChatMessageUser, ModelOutput, RetryDecision, get_model
+from inspect_ai.model import (
+    ChatMessageUser,
+    ModelOutput,
+    ModelUsage,
+    RetryDecision,
+    get_model,
+)
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._providers.bedrock import (
     BedrockAPI,
@@ -531,10 +537,32 @@ def _event_frame(event_type: str, payload: dict[str, Any]) -> bytes:
 _TEXT_DELTA = _event_frame(
     "contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "par"}}
 )
+_TOOL_START = _event_frame(
+    "contentBlockStart",
+    {
+        "contentBlockIndex": 0,
+        "start": {"toolUse": {"toolUseId": "call_1", "name": "bash"}},
+    },
+)
+_REASONING_DELTA = _event_frame(
+    "contentBlockDelta",
+    {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}},
+)
+_TOOL_INPUT_DELTA = _event_frame(
+    "contentBlockDelta",
+    {"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}},
+)
+_MESSAGE_STOP = _event_frame("messageStop", {"stopReason": "end_turn"})
 _METADATA = _event_frame(
     "metadata",
     {
-        "usage": {"inputTokens": 10, "outputTokens": 3, "totalTokens": 13},
+        "usage": {
+            "inputTokens": 10,
+            "outputTokens": 3,
+            "totalTokens": 19,
+            "cacheReadInputTokens": 4,
+            "cacheWriteInputTokens": 2,
+        },
         "metrics": {"latencyMs": 1},
     },
 )
@@ -542,6 +570,15 @@ _ZERO_METADATA = _event_frame(
     "metadata", {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}}
 )
 _TOO_LONG = _exception_frame("validationException", "Input is too long")
+
+_USAGE = ModelUsage(
+    input_tokens=10,
+    output_tokens=3,
+    total_tokens=19,
+    input_tokens_cache_read=4,
+    input_tokens_cache_write=2,
+)
+_ZERO_USAGE = ModelUsage(input_tokens=0, output_tokens=0, total_tokens=0)
 
 
 class _ConverseClient:
@@ -592,33 +629,57 @@ async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutpu
 
 @skip_if_trio
 @pytest.mark.parametrize(
-    ("frames", "rejection", "total_tokens"),
+    ("frames", "rejection", "usage"),
     [
         # the error comes first: a rejection
         ([_TOO_LONG], True, None),
         # messageStart announces the message, which is not output
         ([_MESSAGE_START, _TOO_LONG], True, None),
+        # control events alone are not output
+        ([_MESSAGE_START, _MESSAGE_STOP, _TOO_LONG], True, None),
+        # usage of zero is not reported usage
+        ([_MESSAGE_START, _ZERO_METADATA, _TOO_LONG], True, _ZERO_USAGE),
         # output without usage came first
         ([_MESSAGE_START, _TEXT_DELTA, _TOO_LONG], False, None),
+        # an announced content block is output, as are reasoning and tool input
+        ([_MESSAGE_START, _TOOL_START, _TOO_LONG], False, None),
+        ([_MESSAGE_START, _REASONING_DELTA, _TOO_LONG], False, None),
+        ([_MESSAGE_START, _TOOL_START, _TOOL_INPUT_DELTA, _TOO_LONG], False, None),
         # output and usage came first: the usage is carried
-        ([_MESSAGE_START, _TEXT_DELTA, _METADATA, _TOO_LONG], False, 13),
+        ([_MESSAGE_START, _TEXT_DELTA, _METADATA, _TOO_LONG], False, _USAGE),
         # a later all-zero usage update does not erase reported usage
-        ([_MESSAGE_START, _METADATA, _ZERO_METADATA, _TOO_LONG], False, 13),
+        ([_MESSAGE_START, _METADATA, _ZERO_METADATA, _TOO_LONG], False, _USAGE),
     ],
 )
 async def test_bedrock_stream_converted_error_settles_output(
-    frames: list[bytes], rejection: bool, total_tokens: int | None
+    frames: list[bytes], rejection: bool, usage: ModelUsage | None
 ) -> None:
     """A converted stream error is a rejection only when nothing came before it."""
     output = await _generate_with(_ConverseClient(stream_frames=frames), True)
 
     assert output.stop_reason == "model_length"
     assert output._rejection is rejection
-    if total_tokens is None:
-        assert output.usage is None
-    else:
-        assert output.usage is not None
-        assert output.usage.total_tokens == total_tokens
+    assert output.usage == usage
+
+
+@skip_if_trio
+async def test_bedrock_stream_keeps_latest_reported_usage() -> None:
+    """A later report replaces earlier usage; a later all-zero update does not."""
+    first = _event_frame(
+        "metadata", {"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}
+    )
+    frames = [
+        _MESSAGE_START,
+        _TEXT_DELTA,
+        _MESSAGE_STOP,
+        first,
+        _METADATA,
+        _ZERO_METADATA,
+    ]
+    output = await _generate_with(_ConverseClient(stream_frames=frames), True)
+
+    assert output.completion == "par"
+    assert output.usage == _USAGE
 
 
 @skip_if_trio
