@@ -114,6 +114,12 @@ class OptInThinking:
     adaptive: bool = False
     """Also accepts adaptive thinking at an effort, which `reasoning_effort` then uses."""
 
+    effort_as_budget: bool = True
+    """Whether `reasoning_effort` asks for a budget when it can't ask for adaptive thinking.
+
+    False where only `reasoning_tokens` turns thinking on.
+    """
+
 
 @dataclass(frozen=True)
 class Off:
@@ -427,13 +433,16 @@ def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | Non
     """The thinking budget a config asks for.
 
     `reasoning_tokens` when set. Otherwise `reasoning_effort` as a token
-    count, on models that don't think adaptively.
+    count, on models that don't think adaptively (see
+    `OptInThinking.effort_as_budget`).
     """
     if config.reasoning_tokens is not None:
         return config.reasoning_tokens
-    if not thinks_adaptively(caps.thinking):
-        return effort_to_reasoning_tokens(config.reasoning_effort)
-    return None
+    match caps.thinking:
+        case OptInThinking(adaptive=False, effort_as_budget=True) | NoThinking():
+            return effort_to_reasoning_tokens(config.reasoning_effort)
+        case _:
+            return None
 
 
 def resolve_thinking(caps: ClaudeCapabilities, config: GenerateConfig) -> Thinking:
