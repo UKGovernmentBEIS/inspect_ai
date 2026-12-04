@@ -198,7 +198,7 @@ Effort validity is model-dependent. No Fireworks model accepts `minimal` (→ `l
 
 #### Bedrock
 
-Varies by hosted model family. Claude on Bedrock accepts only `reasoning_tokens` (no effort); Nova uses its own `reasoningConfig.maxReasoningEffort` scale; GPT-OSS passes effort through. Amazon Ergo has no effort setting over Converse, so `reasoning_effort` is ignored with a warning (see [Amazon Ergo](providers.qmd#amazon-ergo-on-bedrock)).
+Varies by hosted model family. Claude 4.6 and later on Bedrock take `reasoning_effort` as adaptive thinking, and earlier Claude takes only `reasoning_tokens` (Inspect doesn't convert effort to a budget there); Nova uses its own `reasoningConfig.maxReasoningEffort` scale; GPT-OSS passes effort through. Amazon Ergo has no effort setting over Converse, so `reasoning_effort` is ignored with a warning (see [Amazon Ergo](providers.qmd#amazon-ergo-on-bedrock)).
 
 ### Model Defaults
 
