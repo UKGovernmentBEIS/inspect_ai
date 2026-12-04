@@ -1749,6 +1749,47 @@ async def test_anthropic_stream_error_sums_reported_iterations() -> None:
 
 
 @pytest.mark.anyio
+async def test_anthropic_azure_stream_error_names_serving_model() -> None:
+    """A converted Azure stream error is priced at the model the deployment serves.
+
+    A Foundry model name is a deployment name, so the converted output names
+    the model the response reported, as a successful output does.
+    """
+    import httpx2
+
+    from inspect_ai.model._model_output import ServedModelUsage
+
+    sse = _sse_stream(_STREAMED_OK_EVENTS[:3] + [_stream_error_event("content_filter")])
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="azure/my-claude",
+        base_url="https://fake.services.ai.azure.com/anthropic",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output.model == "claude-sonnet-4-6"
+    assert output.usage is not None
+    assert api.served_model_usage(output) == [
+        ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage)
+    ]
+
+
+@pytest.mark.anyio
 async def test_anthropic_stream_error_adds_to_chain_usage() -> None:
     """A continuation's stream error adds its usage to the earlier requests'."""
     import httpx2

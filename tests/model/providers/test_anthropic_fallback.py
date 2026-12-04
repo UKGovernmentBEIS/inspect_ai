@@ -962,8 +962,67 @@ def _stream_events(
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
 
+def _stream_api(bodies: list[str], requests: list[Any]) -> AnthropicAPI:
+    """An API whose stream responses are `bodies` in turn."""
+    import httpx2
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=bodies[len(requests) - 1],
+        )
+
+    return AnthropicAPI(
+        model_name=REQUESTED_MODEL,
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+
+
+@pytest.mark.anyio
+async def test_sticky_stream_error_priced_at_fallback_model(
+    fallback_costs: None,
+) -> None:
+    """A sticky-routed stream that errors before `message_delta` is priced as a fallback.
+
+    Only `message_start` names the fallback model; the `fallback_message`
+    iteration that marks a sticky turn would arrive in `message_delta`.
+    """
+    init_sample_anthropic_assistant_internal()
+    requests: list[Any] = []
+    api = _stream_api(
+        [_stream_events(FALLBACK_MODEL, [{"type": "text", "text": "partial"}])],
+        requests,
+    )
+
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64, fallback_models=[FALLBACK_MODEL]),
+    )
+
+    assert len(requests) == 1
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert not output._rejection
+    assert output.fallback is not None
+    assert output.fallback.model == REQUESTED_MODEL
+    assert output.fallback.fallback_model == FALLBACK_MODEL
+    assert _recorded_cost(output) == pytest.approx(_REQUEST_COST["fallback"])
+
+
 @pytest.mark.parametrize(
-    ("head", "tail"), [("fallback_attempts", "requested"), ("requested", "fallback")]
+    ("head", "tail"),
+    [
+        ("fallback_attempts", "requested"),
+        ("requested", "fallback"),
+        ("requested", "sticky"),
+        ("fallback_attempts", "sticky"),
+    ],
 )
 @pytest.mark.anyio
 async def test_chain_stream_error_priced_by_serving_model(
@@ -972,10 +1031,9 @@ async def test_chain_stream_error_priced_by_serving_model(
     """A continuation's stream error adds its usage, priced at the model that served it.
 
     The failed request joins the chain's per-request breakdown, whether an
-    earlier request or the failed one fell back.
+    earlier request or the failed one fell back, including a failed request
+    that sticky routing sent to the fallback model.
     """
-    import httpx2
-
     text = {"type": "text", "text": "partial"}
     bodies = [
         _stream_events(REQUESTED_MODEL, [text], stop_reason="pause_turn")
@@ -986,32 +1044,23 @@ async def test_chain_stream_error_priced_by_serving_model(
             iterations=_DECLINED_THEN_SERVED,
             stop_reason="pause_turn",
         ),
-        _stream_events(REQUESTED_MODEL, [text])
-        if tail == "requested"
-        else _stream_events(REQUESTED_MODEL, [text, _fallback_block(), text]),
+        {
+            "requested": _stream_events(REQUESTED_MODEL, [text]),
+            "fallback": _stream_events(
+                REQUESTED_MODEL, [text, _fallback_block(), text]
+            ),
+            "sticky": _stream_events(FALLBACK_MODEL, [text]),
+        }[tail],
     ]
-    requests: list[httpx2.Request] = []
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            text=bodies[len(requests) - 1],
-        )
+    requests: list[Any] = []
 
     init_sample_anthropic_assistant_internal()
-    api = AnthropicAPI(
-        model_name=REQUESTED_MODEL,
-        api_key="test-key",
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
-        streaming=True,
-    )
+    api = _stream_api(bodies, requests)
     output, _ = await api.generate(
         input=[ChatMessageUser(content="hello")],
         tools=[],
         tool_choice="auto",
-        config=GenerateConfig(max_tokens=64),
+        config=GenerateConfig(max_tokens=64, fallback_models=[FALLBACK_MODEL]),
     )
 
     assert len(requests) == 2
@@ -1021,7 +1070,7 @@ async def test_chain_stream_error_priced_by_serving_model(
     assert output.usage is not None
     assert output.usage.input_tokens == 412 * 2
     assert output.fallback is not None
-    assert output.fallback.count == 1
+    assert output.fallback.count == sum(kind != "requested" for kind in (head, tail))
     assert _recorded_cost(output) == pytest.approx(
-        _REQUEST_COST[head] + _REQUEST_COST[tail]
+        _REQUEST_COST[head] + _REQUEST_COST["fallback" if tail == "sticky" else tail]
     )
