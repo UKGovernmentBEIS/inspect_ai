@@ -446,7 +446,7 @@ gives nothing; one that updates a complete event can give
 | `_sentinel/_dispatch.py:411` (`covered_message`) | `late_event_version` | `test_bridged_human_decision_against_tamper_evident_store` |
 | `agent/_bridge/types.py:728` (`message_id`) | `late_event_version` when tools are called one at a time | `test_host_tools_against_tamper_evident_store[serial]` |
 | `agent/_bridge/util.py:1840` (`agent_tool_call_ids`) | undetermined | none |
-| `agent/_bridge/sandbox/host_tool.py:446` | nothing: pending | `test_host_tools_against_tamper_evident_store` |
+| `agent/_bridge/sandbox/host_tool.py:451` | nothing: pending | `test_host_tools_against_tamper_evident_store` |
 | `model/_call_tools.py:595, 643, 732, 787, 855` | nothing: pending | 643: `test_agent_eval_validates`; others (cancel, timeout) none: known gap |
 | `model/_model.py:2762` (an error clears pending) | nothing expected | none: known gap |
 | `model/_stream.py:396, 509` | nothing: pending | `test_streaming_eval_validates` |
