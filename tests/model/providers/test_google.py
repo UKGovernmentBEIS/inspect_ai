@@ -699,6 +699,67 @@ def test_distribute_citations_multiple_text_parts():
     assert result[2].citations[0].cited_text == (0, 10)  # Adjusted from (25, 35)
 
 
+def _web_grounded_candidate(text: str, cited: list[str]) -> Candidate:
+    """A candidate citing each of `cited` with UTF-8 byte offsets, as Gemini does."""
+    encoded = text.encode("utf-8")
+    chunks: list[GroundingChunk] = []
+    supports: list[GroundingSupport] = []
+    for i, sentence in enumerate(cited):
+        start = encoded.index(sentence.encode("utf-8"))
+        chunks.append(
+            GroundingChunk(
+                web=GroundingChunkWeb(uri=f"https://example.com/{i}", title=str(i))
+            )
+        )
+        supports.append(
+            GroundingSupport(
+                grounding_chunk_indices=[i],
+                segment=Segment(
+                    start_index=start,
+                    end_index=start + len(sentence.encode("utf-8")),
+                    text=sentence,
+                ),
+            )
+        )
+    return Candidate(
+        content=Content(role="model", parts=[Part(text=text)]),
+        finish_reason=FinishReason.STOP,
+        grounding_metadata=GroundingMetadata(
+            grounding_chunks=chunks, grounding_supports=supports
+        ),
+    )
+
+
+def _cited_spans(candidate: Candidate) -> list[str]:
+    content = completion_choice_from_candidate("test-model", candidate).message.content
+    assert isinstance(content, list) and isinstance(content[0], ContentText)
+    text = content[0].text
+    spans: list[str] = []
+    for citation in content[0].citations or []:
+        assert isinstance(citation.cited_text, tuple)
+        start, end = citation.cited_text
+        spans.append(text[start:end])
+    return spans
+
+
+def test_citation_offsets_after_non_ascii_text():
+    """Gemini segment offsets count UTF-8 bytes, not characters."""
+    candidate = _web_grounded_candidate(
+        "Café prices in Zürich rose 5%. The Eiffel Tower is 330 m tall.",
+        ["The Eiffel Tower is 330 m tall."],
+    )
+
+    assert _cited_spans(candidate) == ["The Eiffel Tower is 330 m tall."]
+
+
+def test_citations_in_cjk_text_are_kept():
+    """Byte offsets past the character length must not drop citations."""
+    sentences = ["东京是日本的首都。", "巴黎是法国的首都。", "柏林是德国的首都。"]
+    candidate = _web_grounded_candidate("".join(sentences), sentences)
+
+    assert _cited_spans(candidate) == sentences
+
+
 def test_distribute_citations_with_reasoning():
     """Test that ContentReasoning parts are skipped when calculating offsets."""
     content = [
@@ -2523,6 +2584,29 @@ async def test_continuation_citations_follow_their_leg() -> None:
 
     assert _citations(output) == [
         ("Alpha", [("https://a", (0, 5))]),
+        ("Bravo", [("https://b", (0, 5))]),
+    ]
+
+
+@pytest.mark.anyio
+async def test_continuation_citations_follow_their_leg_non_ascii() -> None:
+    """Each leg's byte offsets map to characters, after a non-ASCII leg too."""
+    output, _, _ = await _generate_with_legs(
+        [
+            _grounded_leg(
+                [Part(text="Café")],
+                "https://a",
+                0,
+                len("Café".encode("utf-8")),
+                FinishReason.CONTINUATION,
+                b"t1",
+            ),
+            _grounded_leg([Part(text="Bravo")], "https://b", 0, 5, FinishReason.STOP),
+        ]
+    )
+
+    assert _citations(output) == [
+        ("Café", [("https://a", (0, 4))]),
         ("Bravo", [("https://b", (0, 5))]),
     ]
 
