@@ -209,9 +209,6 @@ def test_registered_family_gets_its_effort_mapping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A model id that doesn't name its family uses the one registered for it."""
-    from inspect_ai.model import ModelInfo, set_model_info
-    from inspect_ai.model._model_info import clear_model_info_cache
-
     warnings: list[str] = []
     monkeypatch.setattr(
         "inspect_ai.model._providers.bedrock.warn_once",
