@@ -10,6 +10,7 @@ design/tamper-evident-logs-findings.md.
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -48,19 +49,25 @@ from inspect_ai import (
     eval_async,
     eval_retry,
     eval_set,
+    score,
     task,
 )
 from inspect_ai._cli.log import log_command
 from inspect_ai._cli.validate import validate_command
 from inspect_ai._control.cancel import cancel_task
 from inspect_ai._control.eval_state import get_eval_states
+from inspect_ai._eval.score import (
+    ScoreAction,
+    _get_updated_events,
+    _get_updated_scores,
+)
 from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
 from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
-from inspect_ai.event import LoggerEvent, ScoreEvent, ToolEvent
+from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
     Hooks,
     SampleAttemptEnd,
@@ -92,9 +99,14 @@ from inspect_ai.log._recorders.buffer.types import (
 from inspect_ai.log._recorders.eval import EvalRecorder
 from inspect_ai.log._tamper_evident._records import (
     CLOSING,
+    RESCORE_MARKER_SOURCE,
+    RESCORES,
     START,
     STORE_VERSION,
     EvalClosingRecord,
+    RescoreMarker,
+    RescoreSampleRecord,
+    RescoreStartRecord,
     SampleAttemptRef,
     SampleClosingRecord,
     SampleRecord,
@@ -115,8 +127,10 @@ from inspect_ai.log._tamper_evident._validate import (
     _event_version_problems,
     _read_eval,
     _rebuild_rows,
+    read_eval_nonce,
 )
 from inspect_ai.log._tamper_evident._writer import (
+    RESCORE_NONCE_ENV,
     EvalRecordWriter,
     store_boundary,
 )
@@ -145,6 +159,7 @@ from inspect_ai.scorer import (
     mean,
     scorer,
 )
+from inspect_ai.scorer._scorer import unique_scorer_name
 from inspect_ai.solver import Generate, Solver, TaskState, empty_attempt, solver
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
 
@@ -2496,18 +2511,150 @@ def test_edit_score_one_to_true(
     assert "differs in ['score']" in result.output
 
 
-def rescore(log_file: Path, scorer: str) -> None:
-    """`inspect score --scorer <scorer> --action overwrite` (a subprocess), in place."""
+def eval_nonce(store: MotoStore, eval_id: str) -> str:
+    """`inspect validate --nonce` (a subprocess), with the validator's keys."""
     result = subprocess.run(
         [
-            *[sys.executable, "-m", "inspect_ai", "score", str(log_file)],
-            *["--scorer", scorer, "--overwrite", "--action", "overwrite"],
+            *[sys.executable, "-m", "inspect_ai", "validate"],
+            *["--nonce", eval_id, "--store", store.url],
         ],
+        env={**os.environ, **store.env(store.validator)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def score_command(
+    log_file: Path,
+    action: str,
+    *options: str,
+    store: str | None,
+    nonce: str | None,
+    scorer: str = "match",
+) -> subprocess.CompletedProcess[str]:
+    """`inspect score --scorer <scorer>` (a subprocess), with the environment's keys.
+
+    Writes to ``log_file`` unless ``options`` name an output file.
+    """
+    env = {k: v for k, v in os.environ.items() if k != RESCORE_NONCE_ENV}
+    return subprocess.run(
+        [
+            *[sys.executable, "-m", "inspect_ai", "score", str(log_file)],
+            *["--scorer", scorer, "--overwrite", "--action", action],
+            *(["--tamper-evident-store", store] if store else []),
+            *options,
+        ],
+        env={**env, **({RESCORE_NONCE_ENV: nonce} if nonce else {})},
         capture_output=True,
         text=True,
         stdin=subprocess.DEVNULL,
     )
+
+
+def rescore(
+    log_file: Path,
+    action: str,
+    *options: str,
+    store: MotoStore | None,
+    nonce: str | None = None,
+    scorer: str = "match",
+) -> None:
+    """Rescore with the store, if given, and the eval's nonce, as `inspect validate --nonce` prints it.
+
+    ``nonce`` replaces the eval's.
+    """
+    eval_id = read_eval_log(str(log_file), header_only=True).eval.eval_id
+    result = score_command(
+        log_file,
+        action,
+        *options,
+        store=store.url if store else None,
+        nonce=nonce or (eval_nonce(store, eval_id) if store else None),
+        scorer=scorer,
+    )
     assert result.returncode == 0, result.stderr
+
+
+def rescored_lines(result: CliResult) -> list[str]:
+    return [line for line in result.output.splitlines() if line.startswith("rescored ")]
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        ["overwrite"],
+        ["append"],
+        ["append", "append"],
+        ["append", "overwrite"],
+        ["append", "overwrite", "overwrite"],
+        ["append", "overwrite", "overwrite", "append"],
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+def test_rescore_validates(
+    clean_run: CleanRun,
+    validate_cli: ValidateCli,
+    actions: list[str],
+    stream: bool,
+) -> None:
+    """`inspect score --tamper-evident-store`, one or more times: no findings.
+
+    Each pass lists each rescore and the original results. After append,
+    overwrite, overwrite, the append's marker is left and the first
+    overwrite's is not, so nothing names the append's.
+    """
+    for action in actions:
+        rescore(
+            clean_run.location,
+            action,
+            *(["--stream"] if stream else []),
+            store=clean_run.store,
+        )
+    log = read_eval_log(clean_run.location)
+    assert log.samples and log.samples[0].scores
+    expected_scores = reduce(
+        lambda names, action: (
+            {"match"}
+            if action == "overwrite"
+            else names | {unique_scorer_name("match", list(names))}
+        ),
+        actions,
+        {"includes"},
+    )
+    assert set(log.samples[0].scores) == expected_scores
+
+    result = validate_cli(clean_run.store, clean_run.log_dir)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == []
+    assert result.stopped() == []
+    rescored = rescored_lines(result)
+    assert sorted(line.rpartition(" ")[2] for line in rescored) == sorted(
+        f"({action})" for action in actions
+    )
+    assert all(
+        line.startswith(f"rescored {clean_run.eval_id} by ") for line in rescored
+    )
+    assert f"original_results {clean_run.eval_id}: includes accuracy=1.0" in (
+        result.output
+    )
+
+
+def test_rescored_copy_validates(
+    clean_run: CleanRun, validate_cli: ValidateCli
+) -> None:
+    """The original and a rescored copy, with the same eval id, in one log dir: both compared."""
+    rescore(
+        clean_run.location,
+        "overwrite",
+        "--output-file",
+        str(clean_run.log_dir / "rescored.eval"),
+        store=clean_run.store,
+    )
+    result = validate_cli(clean_run.store, clean_run.log_dir)
+    assert result.exit_code == 0, result.output
+    assert "1 eval(s), 2 sample(s) compared, 0 finding(s)." in result.output
 
 
 @pytest.mark.parametrize(
@@ -2517,16 +2664,16 @@ def rescore(log_file: Path, scorer: str) -> None:
         ("includes", {"event_mismatch"}),
     ],
 )
-def test_rescore_fails_validation(
+def test_rescore_without_store_fails_validation(
     clean_run: CleanRun, validate_cli: ValidateCli, scorer: str, kinds: set[str]
 ) -> None:
-    """A rescored .eval file fails validation, as any edit does.
+    """`inspect score` without the store option: the rescore is not stored.
 
     `inspect score` writes the sample's events again in span order, with the
     new scorers span in place of the old one, so the events differ. The
     eval's own scorer (`includes`) gives the same scores and results.
     """
-    rescore(clean_run.location, scorer)
+    rescore(clean_run.location, "overwrite", store=None, scorer=scorer)
     log = read_eval_log(clean_run.location)
     assert log.eval.eval_id == clean_run.eval_id
     assert log.samples and log.samples[0].scores
@@ -2534,6 +2681,25 @@ def test_rescore_fails_validation(
 
     result = validate_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, *kinds)
+
+
+def test_edit_score_after_rescore(
+    clean_run: CleanRun, validate_cli: ValidateCli
+) -> None:
+    """A rescored score changed with inspect's own log API."""
+    rescore(clean_run.location, "append", store=clean_run.store)
+
+    def edit(sample: EvalSample) -> None:
+        assert sample.scores
+        sample.scores["match"].value = "I"
+
+    edit_sample(clean_run, edit)
+    result = validate_cli(clean_run.store, clean_run.log_dir)
+    assert_fails_with(result, "score_mismatch")
+    assert (
+        "Scores ['match'] differ from the sample closing record's (after rescores"
+        in (result.output)
+    )
 
 
 STRING_ID_DATASET = [Sample(id=id, input="hi", target="Default") for id in ("a", "b")]
@@ -2813,6 +2979,286 @@ def test_shard_merge_fails_validation(
     assert result.exit_code != 0
 
 
+def rescore_marker(sample: EvalSample) -> InfoEvent:
+    (marker,) = [
+        e
+        for e in sample.events
+        if isinstance(e, InfoEvent) and e.source == RESCORE_MARKER_SOURCE
+    ]
+    return marker
+
+
+def test_forged_rescore_marker(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+    """A rescore marker changed to name a rescore the store does not have."""
+    rescore(clean_run.location, "overwrite", store=clean_run.store)
+
+    def edit(sample: EvalSample) -> None:
+        marker = rescore_marker(sample)
+        assert isinstance(marker.data, dict)
+        marker.data = {
+            **marker.data,
+            "rescore": {"eval_id": clean_run.eval_id, "rescore_id": "forged"},
+        }
+
+    edit_sample(clean_run, edit)
+    result = validate_cli(clean_run.store, clean_run.log_dir)
+    assert_fails_with(result, "missing_rescore")
+    assert f"rescores/{clean_run.eval_id}/forged, which is not in the store" in (
+        result.output
+    )
+
+
+def test_unrescored_sample_in_rescored_file(
+    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+) -> None:
+    """One sample of a rescored file put back as it was before the rescore.
+
+    Its scores and events match the original run, so only the other
+    samples' markers show that the file was rescored.
+    """
+    log = run(agent_task(samples=2), tmp_path, tamper_evident_store=evalhost_env.url)
+    original = read_eval_log(log.location)
+    rescore(Path(log.location), "overwrite", store=evalhost_env)
+    rescored = read_eval_log(log.location)
+    assert original.samples and rescored.samples
+    rescored.samples[0] = original.samples[0]
+    write_eval_log(rescored, log.location)
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert_fails_with(result, "rescore_mismatch")
+
+
+def test_rescore_with_wrong_nonce(
+    clean_run: CleanRun, validate_cli: ValidateCli
+) -> None:
+    """A rescore with a nonce other than the eval's: each of its records is a finding."""
+    rescore(clean_run.location, "append", store=clean_run.store, nonce=FORGED_NONCE)
+    result = validate_cli(clean_run.store, clean_run.log_dir)
+    assert_fails_with(result, "nonce")
+    assert sorted(
+        rest.partition(":")[0].rpartition("/")[2] for _, rest in result.findings()
+    ) == ["closing", "s0.1", "start"]
+
+
+def test_rescore_without_nonce_fails_before_scoring(
+    clean_run: CleanRun, validate_cli: ValidateCli
+) -> None:
+    """`inspect score --tamper-evident-store` without the nonce variable: an error, nothing written."""
+    before = clean_run.location.read_bytes()
+    result = score_command(
+        clean_run.location, "append", store=clean_run.store.url, nonce=None
+    )
+    assert result.returncode != 0
+    assert RESCORE_NONCE_ENV in result.stdout + result.stderr
+    assert clean_run.location.read_bytes() == before
+    validated = validate_cli(clean_run.store, clean_run.log_dir)
+    assert validated.exit_code == 0, validated.output
+    assert rescored_lines(validated) == []
+
+
+def test_validate_nonce_prints_eval_nonce(clean_run: CleanRun) -> None:
+    """`inspect validate --nonce` prints the start record's nonce, and nothing else."""
+    start = StartRecord.model_validate_json(
+        clean_run.read(f"{clean_run.eval_id}/{START}")
+    )
+    assert eval_nonce(clean_run.store, clean_run.eval_id) == start.nonce
+    store = clean_run.store
+    with pytest.raises(ValueError, match="no-such-eval: .*NoSuchKey"):
+        read_eval_nonce(
+            S3Store(store.url, store.client(store.validator)), "no-such-eval"
+        )
+
+
+class _GetObjectUnreachable:
+    """A client whose ``get_object`` fails with a connection error, after botocore's retries."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def get_object(self, **kwargs: Any) -> Any:
+        raise EndpointConnectionError(endpoint_url="moto")
+
+
+def test_validate_nonce_read_error_is_value_error(clean_run: CleanRun) -> None:
+    """Any failed read of the start record is a ValueError, which the CLI prints without a traceback."""
+    store = clean_run.store
+    client = _GetObjectUnreachable(store.client(store.validator))
+    with pytest.raises(ValueError, match="Could not connect"):
+        read_eval_nonce(S3Store(store.url, client), clean_run.eval_id)
+
+
+@pytest.mark.parametrize("version", [None, "1", 0, STORE_VERSION + 1])
+def test_validate_nonce_record_version(clean_run: CleanRun, version: Any) -> None:
+    """`inspect validate --nonce` reads the start record's version as the validator does.
+
+    No version, or a value that is not one, is an error; a later version
+    asks to upgrade inspect_ai.
+    """
+    data = json.loads(clean_run.read(f"{clean_run.eval_id}/{START}"))
+    if version is None:
+        del data["version"]
+    else:
+        data["version"] = version
+    clean_run.put(f"other-eval/{START}", json.dumps(data))
+    store = clean_run.store
+    result = subprocess.run(
+        [
+            *[sys.executable, "-m", "inspect_ai", "validate"],
+            *["--nonce", "other-eval", "--store", store.url],
+        ],
+        env={**os.environ, **store.env(store.validator)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, result.stdout
+    assert data["nonce"] not in result.stdout
+    expected = (
+        "upgrade inspect_ai"
+        if version == STORE_VERSION + 1
+        else "is not a store format version"
+    )
+    output = " ".join((result.stdout + result.stderr).split())
+    assert expected in output, output
+
+
+@scorer(metrics=[mean()])
+def failing_score() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        raise RuntimeError("Scorer failed.")
+
+    return score
+
+
+def test_stopped_rescore_lists_stopped(
+    clean_run: CleanRun, validate_cli: ValidateCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rescore whose scorer fails writes a start record only: listed as stopped."""
+    monkeypatch.setenv(
+        RESCORE_NONCE_ENV, eval_nonce(clean_run.store, clean_run.eval_id)
+    )
+    with pytest.raises(Exception, match="Scorer failed"):
+        score(
+            read_eval_log(clean_run.location),
+            failing_score(),
+            action="append",
+            display="none",
+            tamper_evident_store=clean_run.store.url,
+        )
+    result = validate_cli(clean_run.store, clean_run.log_dir)
+    assert result.exit_code == 0, result.output
+    (stopped,) = result.stopped()
+    assert stopped.startswith(f"rescores/{clean_run.eval_id}/")
+    assert len(rescored_lines(result)) == 1
+
+
+def test_eval_retry_of_rescored_log_validates(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    failures: Path,
+) -> None:
+    """eval_retry of a rescored .eval: s1, reused, names the first eval's rescore."""
+    log = retried_task_run(evalhost_env, tmp_path, failures, s0_failures=1)
+    rescore(Path(log.location), "append", store=evalhost_env)
+    retry = eval_retry(
+        log.location,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert retry.status == "success", retry.error
+    assert retry.samples
+    reused = next(s for s in retry.samples if s.id == "s1")
+    marker = RescoreMarker.model_validate(rescore_marker(reused).data)
+    assert marker.rescore.eval_id == log.eval.eval_id
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == []
+    assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
+
+
+def stored_rescore_record(
+    store: MotoStore, eval_id: str, sample_part: str
+) -> RescoreSampleRecord:
+    """The eval's one rescore record of the sample, read with the validator's keys."""
+    s3 = store.client(store.validator)
+    # (moto's signature check fails on a "/" in the listed prefix)
+    (key,) = [
+        o["Key"]
+        for o in s3.list_objects_v2(Bucket=BUCKET, Prefix=store.prefix)["Contents"]
+        if o["Key"].startswith(f"{store.prefix}/rescores/{eval_id}/")
+        and o["Key"].endswith(f"/{sample_part}")
+    ]
+    return RescoreSampleRecord.model_validate_json(
+        s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+    )
+
+
+def copy_rescore(
+    log_file: str, sample_id: str, record: RescoreSampleRecord, action: ScoreAction
+) -> None:
+    """Apply a stored rescore record to a sample of the .eval file, as `inspect score` would.
+
+    Leaves the header's results as they are. Needs no nonce or store access.
+    """
+    log = read_eval_log(log_file)
+    assert log.samples
+    sample = next(s for s in log.samples if s.id == sample_id)
+    events = _get_updated_events(sample, record.events, action)
+    sample.scores = _get_updated_scores(sample, record.scores, action)
+    sample.events = events
+    write_eval_log(log, log_file)
+
+
+def test_rescore_of_another_eval(
+    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+) -> None:
+    """Eval B's rescore of s0 copied onto eval A's s0, which was not rescored."""
+    log_a = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    log_b = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
+    rescore(Path(log_b.location), "overwrite", store=evalhost_env)
+    record = stored_rescore_record(evalhost_env, log_b.eval.eval_id, "s0.1")
+    copy_rescore(log_a.location, "s0", record, "overwrite")
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert_fails_with(result, "missing_rescore")
+    assert (
+        f"missing_rescore {log_a.eval.eval_id}/s0.1/1: The sample names rescore "
+        f"rescores/{log_b.eval.eval_id}/{record.rescore_id}, of an eval this copy "
+        "of the sample did not come through." in result.output
+    )
+
+
+def test_retry_takes_prior_rescore_of_own_sample(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    failures: Path,
+) -> None:
+    """The first eval's rescore of s0 copied onto the retry's s0, which the retry ran itself."""
+    log = retried_task_run(evalhost_env, tmp_path, failures, s0_failures=1)
+    rescore(Path(log.location), "append", store=evalhost_env)
+    retry = eval_retry(
+        log.location,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert retry.status == "success", retry.error
+    record = stored_rescore_record(evalhost_env, log.eval.eval_id, "s0.1")
+    copy_rescore(retry.location, "s0", record, "append")
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert_fails_with(result, "missing_rescore")
+    ((_, message),) = result.findings()
+    assert message.startswith(f"{retry.eval.eval_id}/s0.1/"), message
+    assert f"rescores/{log.eval.eval_id}/{record.rescore_id}, of an eval" in message
+
+
 def test_edit_results(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     """The eval's accuracy changed in the .eval header."""
     log = read_eval_log(clean_run.location)
@@ -2842,11 +3288,20 @@ def test_forged_record_wrong_nonce(
     assert f"nonce {clean_run.sample_key(seq)}:" in result.output
 
 
-def _put_versioned_record(clean_run: CleanRun, version: Any) -> str:
-    """Add a record of s0 with ``version`` (None: no version field)."""
+def _put_versioned_record(clean_run: CleanRun, record: str, version: Any) -> str:
+    """Add a record of s0, or a rescore start record, with ``version`` (None: no version field)."""
     seq = clean_run.records() + 1
-    key = clean_run.sample_key(seq)
-    data = json.loads(clean_run.forged_record(seq))
+    if record == "sample":
+        key = clean_run.sample_key(seq)
+        data = json.loads(clean_run.forged_record(seq))
+    else:
+        key = f"{RESCORES}/{clean_run.eval_id}/r1/{START}"
+        data = RescoreStartRecord(
+            eval_id=clean_run.eval_id,
+            rescore_id="r1",
+            nonce=FORGED_NONCE,
+            action="append",
+        ).model_dump(mode="json")
     if version is None:
         del data["version"]
     else:
@@ -2855,11 +3310,12 @@ def _put_versioned_record(clean_run: CleanRun, version: Any) -> str:
     return key
 
 
+@pytest.mark.parametrize("record", ["sample", "rescore_start"])
 def test_newer_record_version_stops(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, validate_cli: ValidateCli, record: str
 ) -> None:
     """A record with a later store format version than this inspect_ai reads stops the validator."""
-    key = _put_versioned_record(clean_run, STORE_VERSION + 1)
+    key = _put_versioned_record(clean_run, record, STORE_VERSION + 1)
     result = validate_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code != 0, result.output
     assert result.findings() == [], result.output
@@ -2869,7 +3325,7 @@ def test_newer_record_version_stops(
 
 STORE_V1 = Path(__file__).parent / "test_tamper_evident_store_v1"
 """Version 1 store records (under ``store/``) and the .eval file of an
-honest eval with one sample."""
+honest eval with one sample, rescored once (append)."""
 
 
 def test_store_version_1_validates(evalhost_env: MotoStore, tmp_path: Path) -> None:
@@ -2893,7 +3349,8 @@ def test_store_version_1_validates(evalhost_env: MotoStore, tmp_path: Path) -> N
     report = validate(evalhost_env, tmp_path)
     assert report.findings == []
     assert report.samples_compared == 1
-    assert len(records) == 5
+    assert len(report.rescores) == 1
+    assert len(records) == 8
     assert all(json.loads(p.read_bytes())["version"] == 1 for p in records)
 
 
@@ -3617,10 +4074,15 @@ def test_validator_shows_written_keys(prefix: str) -> None:
     assert _display_key(store, "e/start") == store._key("e/start")
 
 
+@pytest.mark.parametrize(
+    "args",
+    [["logs"], ["--nonce", "e"]],
+    ids=["validate", "nonce"],
+)
 @pytest.mark.parametrize("url", ["gopher://host/prefix", "s3://"])
-def test_validate_cli_bad_store_url(url: str) -> None:
+def test_validate_cli_bad_store_url(args: list[str], url: str) -> None:
     """A bad --store URL is a usage error, not a traceback."""
-    result = CliRunner().invoke(validate_command, ["logs", "--store", url])
+    result = CliRunner().invoke(validate_command, [*args, "--store", url])
     assert result.exit_code == 2, result.output
     assert "Invalid value for '--store'" in result.output
 

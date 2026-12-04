@@ -165,10 +165,15 @@ class S3Store(TamperEvidentStore):
             for v in page.get("Versions", []):
                 if v["Key"].startswith(prefix):
                     key = v["Key"].removeprefix(prefix)
-                    by_key[key].append(RecordVersion(key, v["VersionId"]))
+                    by_key[key].append(
+                        RecordVersion(key, v["VersionId"], v["LastModified"])
+                    )
             deleted.extend(
                 RecordVersion(
-                    m["Key"].removeprefix(prefix), m["VersionId"], deleted=True
+                    m["Key"].removeprefix(prefix),
+                    m["VersionId"],
+                    m["LastModified"],
+                    deleted=True,
                 )
                 for m in page.get("DeleteMarkers", [])
                 if m["Key"].startswith(prefix)
