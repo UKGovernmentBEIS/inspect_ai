@@ -3891,15 +3891,16 @@ async def _task_run_sample_attempt(
                 if not isinstance(outcome, _AttemptRetry):
                     reporter.progress()
 
-                    if sample_record_writer is not None:
-                        await sample_record_writer.close(results)
-
                     # a sample saved without being scored keeps its monitor
                     # state too, as in process, for `inspect score` to read
                     if not monitor_state_copied:
                         await save_sidecar_monitor_state(
                             state, cancelled=isinstance(outcome, _AttemptCancelled)
                         )
+
+                    if sample_record_writer is not None:
+                        await sample_record_writer.close(results)
+
                     sidecar_stats = sidecar_sample_stats(
                         state.uuid, cancelled=isinstance(outcome, _AttemptCancelled)
                     )

@@ -26,6 +26,7 @@ import anyio
 import pytest
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
 from click.testing import CliRunner
+from test_helpers.stand_in_sidecar import StandInSidecar
 from test_helpers.tamper_evident_agents import (
     agent_task,
     run,
@@ -964,6 +965,66 @@ def test_model_call_in_sample_end_hook_validates(
     result = validate_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
+
+
+@solver
+def calls_then_fails() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        await generate(state)
+        raise RuntimeError("ordinary solver error")
+
+    return solve
+
+
+def test_failed_sample_with_withheld_monitor_state_validates(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    validate_cli: ValidateCli,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed, unscored sample's sidecar warning is stored before its closing record.
+
+    The sidecar withholds the monitor state, so saving it logs a warning into
+    the sample after the solver's error.
+    """
+    for name in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]:
+        monkeypatch.delenv(name, raising=False)
+    stand_in = StandInSidecar(
+        methods={
+            "sample_result": lambda _: {
+                "error": {"code": -32601, "message": "no method"}
+            }
+        }
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input="Hi.")],
+            solver=calls_then_fails(),
+            scorer=includes(),
+        ),
+        model=get_model(
+            "anthropic/claude-haiku-4-5",
+            base_url="http://proxy.test",
+            api_key="test-key",
+            memoize=False,
+            http_client=stand_in.http_client(),
+        ),
+        log_dir=str(tmp_path),
+        display="none",
+        fail_on_error=False,
+        score_on_error=False,
+        sentinel_proxy="auto",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert log.samples and log.samples[0].error
+    assert any(
+        isinstance(e, LoggerEvent) and "withheld" in e.message.message
+        for e in log.samples[0].events
+    )
+
+    result = validate_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
 
 
 @solver
