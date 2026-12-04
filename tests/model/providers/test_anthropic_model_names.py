@@ -21,7 +21,6 @@ DETECTION_METHODS = [
     "is_claude_4_7",
     "is_claude_4_8",
     "is_claude_5",
-    "is_claude_4_opus",
     "is_claude_latest",
 ]
 
@@ -72,7 +71,6 @@ _CLAUDE_3 = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -88,7 +86,6 @@ _CLAUDE_3_5 = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -104,7 +101,6 @@ _CLAUDE_3_7 = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -120,7 +116,6 @@ _CLAUDE_4_0_SONNET = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -136,7 +131,6 @@ _CLAUDE_4_0_OPUS = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": True,
     "is_claude_latest": False,
 }
 
@@ -152,7 +146,6 @@ _CLAUDE_4_1_OPUS = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": True,
     "is_claude_latest": False,
 }
 
@@ -168,7 +161,6 @@ _CLAUDE_4_5_SONNET = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -184,7 +176,6 @@ _CLAUDE_4_5_OPUS = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": True,
     "is_claude_latest": False,
 }
 
@@ -200,7 +191,6 @@ _CLAUDE_4_5_HAIKU = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -216,7 +206,6 @@ _CLAUDE_4_6_SONNET = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": False,
 }
 
@@ -232,7 +221,6 @@ _CLAUDE_4_6_OPUS = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": True,
     "is_claude_latest": False,
 }
 
@@ -248,13 +236,7 @@ _CLAUDE_4_7_OPUS = {
     "is_claude_4_7": True,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": True,
     "is_claude_latest": False,
-}
-
-_CLAUDE_4_7_NON_OPUS = {
-    **_CLAUDE_4_7_OPUS,
-    "is_claude_4_opus": False,
 }
 
 _CLAUDE_4_8_OPUS = {
@@ -269,7 +251,6 @@ _CLAUDE_4_8_OPUS = {
     "is_claude_4_7": False,
     "is_claude_4_8": True,
     "is_claude_5": False,
-    "is_claude_4_opus": True,
     "is_claude_latest": False,
 }
 
@@ -285,7 +266,6 @@ _CLAUDE_FUTURE = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": True,
 }
 
@@ -301,13 +281,7 @@ _CLAUDE_FUTURE_4_MINOR = {
     "is_claude_4_7": False,
     "is_claude_4_8": False,
     "is_claude_5": False,
-    "is_claude_4_opus": False,
     "is_claude_latest": True,
-}
-
-_CLAUDE_FUTURE_4_MINOR_OPUS = {
-    **_CLAUDE_FUTURE_4_MINOR,
-    "is_claude_4_opus": True,
 }
 
 # Claude 5 (any claude-*-5) is a known frontier version, not "latest"/unknown.
@@ -600,7 +574,7 @@ def test_future_4_minor_version(model_name: str) -> None:
     ],
 )
 def test_future_4_minor_version_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_FUTURE_4_MINOR_OPUS)
+    _check_model(model_name, _CLAUDE_FUTURE_4_MINOR)
 
 
 # ── Claude 4.7 Opus ──────────────────────────────────────────────────────────
@@ -654,7 +628,7 @@ def test_claude_4_8_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_7_non_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_7_NON_OPUS)
+    _check_model(model_name, _CLAUDE_4_7_OPUS)
 
 
 @pytest.mark.parametrize(
