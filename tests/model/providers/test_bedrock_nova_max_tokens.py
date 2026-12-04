@@ -176,7 +176,7 @@ def test_unrecognized_family_reasoning_effort_ignored_with_warning(
     effort: Literal["none", "high"] | None,
     warned: bool,
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A family the provider has no effort mapping for says so (#5302)."""
     warnings: list[str] = []
     monkeypatch.setattr(
@@ -192,7 +192,7 @@ def test_unrecognized_family_reasoning_effort_ignored_with_warning(
 
 def test_gpt_oss_reasoning_effort_none_does_not_warn(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A recognized family that sends nothing for `none` is not an ignored setting."""
     warnings: list[str] = []
     monkeypatch.setattr(
@@ -203,6 +203,33 @@ def test_gpt_oss_reasoning_effort_none_does_not_warn(
 
     assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
     assert warnings == []
+
+
+def test_registered_family_gets_its_effort_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model id that doesn't name its family uses the one registered for it."""
+    from inspect_ai.model import ModelInfo, set_model_info
+    from inspect_ai.model._model_info import clear_model_info_cache
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    api = _make_nova_api(arn)
+    config = GenerateConfig(reasoning_effort="high")
+
+    assert api.reasoning_config(config) == {}
+    assert len(warnings) == 1 and "set_model_info" in warnings[0]
+
+    set_model_info(arn, ModelInfo(family="openai.gpt-oss-120b-1:0"))
+    try:
+        assert api.reasoning_config(config) == {"reasoning_effort": "high"}
+        assert len(warnings) == 1
+    finally:
+        clear_model_info_cache()
 
 
 def test_unsupported_nova_reasoning_effort_none_does_not_warn(

@@ -204,7 +204,7 @@ Varies by hosted model family:
 -   Nova uses its own `reasoningConfig.maxReasoningEffort` scale.
 -   GPT-OSS passes effort through.
 -   Amazon Ergo has no effort setting over Converse, so `reasoning_effort` is ignored with a warning (see [Amazon Ergo](providers.qmd#amazon-ergo-on-bedrock)).
--   For any other family, including the OpenAI GPT models, `reasoning_effort` is ignored with a warning and the model's default applies.
+-   For any other family, `reasoning_effort` is ignored with a warning and the model's default applies. That includes OpenAI's GPT-5.6 models; for those, use the `openai` provider with the `bedrock` qualifier (see [OpenAI on AWS Bedrock](providers.qmd#openai-on-aws-bedrock)).
 
 ### Model Defaults
 
