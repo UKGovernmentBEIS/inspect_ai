@@ -1,4 +1,5 @@
 import os
+import sys
 import zlib
 
 import pytest
@@ -142,3 +143,23 @@ def test_decompress_bytes_reads_every_zstd_frame() -> None:
         )
         == data
     )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="stdlib zstd is 3.14+")
+def test_python_built_without_zstd_gets_a_clear_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    import inspect_ai._util.zstd as zstd_module
+
+    # as if CPython had been built without its _zstd extension
+    compression = importlib.import_module("compression")
+    monkeypatch.setitem(sys.modules, "compression.zstd", None)
+    monkeypatch.delattr(compression, "zstd")
+    try:
+        with pytest.raises(ImportError, match="built without"):
+            importlib.reload(zstd_module)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(zstd_module)

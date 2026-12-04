@@ -130,7 +130,8 @@ class PieceDecompressor:
             self._deflate = zlib.decompressobj(-15)  # Raw DEFLATE
         elif method == ZipCompressionMethod.ZSTD:
             self._zstd = zstd.ZstdDecompressor()
-            # decompressing cannot tell whether the data ended mid-frame
+            # follows the frame structure: refuses skippable frames and
+            # reports a member that ended mid-frame with a consistent error
             self._zstd_frames = _ZstdFrames()
         elif method != ZipCompressionMethod.STORED:
             raise NotImplementedError(f"Unsupported compression method: {method}")

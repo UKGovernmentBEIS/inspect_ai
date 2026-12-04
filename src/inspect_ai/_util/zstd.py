@@ -9,7 +9,16 @@ Python version.
 import sys
 
 if sys.version_info >= (3, 14):
-    from compression import zstd
+    try:
+        from compression import zstd
+    except ImportError as ex:
+        # compression.zstd is optional: CPython builds it only when the
+        # zstd library is present at build time.
+        raise ImportError(
+            "Inspect needs the compression.zstd module, which this Python was "
+            "built without. Use a Python build that includes it (official "
+            "python.org, python:3.x Docker and uv-managed builds do)."
+        ) from ex
 else:
     from backports import zstd
 
