@@ -231,7 +231,7 @@ By default, `eval_set()` deletes the `.eval` file of a failed attempt after its 
 
 ### Rescoring
 
-Rescoring with `inspect score` or `score()` writes nothing to the store. A rescored `.eval` file fails validation like any other edit, with `score_mismatch`, `event_mismatch` and often `eval_mismatch`. Validate the original: write the rescored log to a new file outside the log directory that you validate (`inspect score --output-file`).
+Rescoring with `inspect score` or `score()` writes nothing to the store. A rescored `.eval` file fails validation like any other edit, with `event_mismatch`, and also `score_mismatch` and `eval_mismatch` when the new scores and results differ. Validate the original: write the rescored log to a new file outside the log directory that you validate (`inspect score --output-file`).
 
 ## Validating Logs
 
@@ -243,7 +243,7 @@ inspect validate logs --store s3://my-tamper-evident-store/team-a
 
 You can also set the store location using the `INSPECT_VALIDATE_STORE` environment variable. Be sure to run the validator on a host that the eval hosts cannot control. The validator checks only the `.eval` files in the log directory, not `.json` logs.
 
-If the command cannot read or parse a record, or cannot rebuild a sample's events from its records, it stops with an error that names the record (or the sample attempt) and reports no findings. S3 refusing the read causes this (for example `AccessDenied`, `NoSuchBucket`, a record in an archive storage class, or a record encrypted with a KMS key that the validator cannot use), as does a server error (HTTP 5xx) after the S3 client's retries, and a record that Inspect did not write. Anyone who can add to the store, including someone with the eval hosts' keys, can stop the command this way. If S3 was unavailable, run the command again; otherwise, treat the named record as forged.
+If the command cannot read or parse a record, or cannot rebuild a sample's events from its records, it stops with an error that names the record (or the sample attempt) and reports no findings. S3 refusing the read causes this (for example `AccessDenied`, `NoSuchBucket`, a record in an archive storage class, or a record encrypted with a KMS key that the validator cannot use), as does a server error (HTTP 5xx) after the S3 client's retries, and a record that Inspect did not write. A forged event row that a later version of the same event replaced can instead stop the command with a traceback; it still exits with 1. Anyone who can add to the store, including someone with the eval hosts' keys, can stop the command this way. If S3 was unavailable, run the command again; otherwise, treat the named record as forged.
 
 ### Pass
 

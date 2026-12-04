@@ -422,7 +422,7 @@ not yet known whether the path gives a finding.
 | `eval_retry` | `_eval/eval.py:1342` | nothing | `test_eval_retry_validates` |
 | `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_validates` |
 | `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_validates`, `test_eval_set_narrower_retry_validates`, `test_eval_set_limited_feed_retry_validates` |
-| Rescore (`inspect score`, `score()`) | `_eval/score.py:256` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_fails_validation` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
+| Rescore (`inspect score`, `score()`) | `_eval/score.py:246` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_fails_validation` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
 | `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:566`, `_cli/log.py:629`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
 | `invalidate_samples()`, `uninvalidate_samples()` and `write_eval_log` | `log/_edit.py:202`, `log/_edit.py:229` | nothing: invalidation is not compared | `test_log_change_after_run[invalidate]`; uninvalidate none: known gap |
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
@@ -609,6 +609,12 @@ Not handled:
   restored state against the earlier eval's records.
 - Validation cost: the validator reads every record of every eval under the
   prefix, with one S3 request per record.
+- A forged event row that is not JSON, or not a JSON object, and that a
+  later version of the same event replaced, is not parsed by
+  `rebuild_events`.
+  `_event_version_problems` then raises outside `UnreadableRecordError`, so
+  `inspect validate` exits with 1 and a traceback, not an error that names
+  the record.
 - The sentinel sidecar's output and timing updates can be late versions when
   sub-agents of one sample run at once (code reading, not run).
 
