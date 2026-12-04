@@ -240,7 +240,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         return {**(config.extra_body or {}), **self._routing()} or None
 
     def _routing(self) -> dict[str, Any]:
-        # pass args if specifed
+        # pass args if specified
         routing: dict[str, Any] = {}
         if self.models:
             routing["models"] = self.models
@@ -412,7 +412,8 @@ class OpenRouterAPI(OpenAICompatibleAPI):
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
         # Delegate to the OpenAI-compatible base and post-process usage to
         # surface Anthropic-style cache_creation_input_tokens (which OpenRouter
-        # passes through for Anthropic-routed models but the base does not parse).
+        # passes through for Anthropic-routed models but the base does not parse)
+        # and server tool usage.
         if self.uses_responses_api(tools, config):
             input = _without_reasoning_details(input)
         result = await super().generate(input, tools, tool_choice, config)

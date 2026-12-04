@@ -347,6 +347,23 @@ async def test_request_sends_session_header(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.anyio
+async def test_extra_headers_override_session_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        openrouter_module, "sample_cache_affinity_key", lambda: "sample-uuid-1"
+    )
+    _, request = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response([_answer("ok")]),
+        config=GenerateConfig(extra_headers={"x-session-id": "mine"}),
+    )
+    assert request["extra_headers"]["x-session-id"] == "mine"
+
+
+@pytest.mark.anyio
 async def test_responses_api_without_web_search_sends_openrouter_args(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -582,6 +599,26 @@ async def test_openrouter_search_item_without_action(
     assert search.tool_type == "web_search"
     assert search.error == "failed"
     assert output.message.text == "I could not search."
+
+
+@pytest.mark.anyio
+async def test_openrouter_search_item_with_unrecognized_action(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    item = _openrouter_search("ws-1", "weather in Paris", [])
+    item["action"] = {"type": "unknown"}
+    output, _ = await _generate(
+        monkeypatch,
+        _api("anthropic/claude-sonnet-4.5"),
+        [_web_search_info({"openrouter": {}})],
+        _response([item, _answer("Sunny.")]),
+    )
+    assert "Unrecognized OpenRouter web search action" in caplog.text
+    content = output.message.content
+    assert isinstance(content, list)
+    search = next(c for c in content if isinstance(c, ContentToolUse))
+    assert search.tool_type == "web_search"
+    assert output.message.text == "Sunny."
 
 
 @pytest.mark.anyio

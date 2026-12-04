@@ -124,7 +124,7 @@ For more details, see [Web Search](https://openrouter.ai/docs/guides/features/se
 
 OpenRouter uses the model provider's built-in search when the endpoint serving the request has one, and otherwise its own search engine (Exa by default), which it bills per request. Endpoints with built-in search list `openrouter:web_search` in their `native_tools` (see `https://openrouter.ai/api/v1/models/<model>/endpoints`). To use only those endpoints, name their providers in the `provider` model arg (by slug, e.g. `-M provider='{"only": ["openai"]}'`). A model with no such endpoint always searches with OpenRouter's engine.
 
-Requests with OpenRouter web search use OpenRouter's Responses API, which returns the searches the model made. Inspect's Anthropic cache breakpoints, and the generation options the Responses API does not support (`seed`, `stop_seqs`, `frequency_penalty`, `presence_penalty` and `logit_bias`), are not sent with these requests. The model decides whether to search. To make it search, set `tool_choice` to `"any"` (`ToolFunction("web_search")` is not supported).
+Requests with OpenRouter web search use OpenRouter's Responses API, which returns the searches the model made. Inspect's Anthropic cache breakpoints, and generation options the Responses API does not support (such as `seed`, `stop_seqs`, `frequency_penalty`, `presence_penalty` and `logit_bias`), are not sent with these requests. The model decides whether to search. To make it search, set `tool_choice` to `"any"` (`ToolFunction("web_search")` is not supported).
 
 Inspect's cost, and so `cost_limit`, does not include search fees. OpenRouter's search usage and its reported cost (which does) are recorded in the output metadata as `server_tool_use_details` and `openrouter_cost`.
 
