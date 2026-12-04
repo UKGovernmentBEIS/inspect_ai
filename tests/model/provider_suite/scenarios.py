@@ -224,6 +224,9 @@ def check_matrix(
         if gap.fixture not in names:
             problems.append(f"{gap}: unknown fixture {gap.fixture!r}")
             continue
+        if (gap.adapter, gap.scenario, gap.mode) in excused:
+            problems.append(f"{gap}: the cell is also recorded as does not apply")
+            continue
         cell = by_cell[(gap.adapter, gap.scenario, gap.mode)]
         if not any(
             t.fixture.name == gap.fixture and t.variant == gap.variant

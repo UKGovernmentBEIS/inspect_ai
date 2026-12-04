@@ -33,7 +33,14 @@ from .fixtures import (
 )
 from .player import Delivery, Player, PlayerError, bypass_proxies
 from .runner import Outcome, run
-from .scenarios import Gap, Missing, SuiteTest, check_matrix, plan
+from .scenarios import (
+    DoesNotApply,
+    Gap,
+    Missing,
+    SuiteTest,
+    check_matrix,
+    plan,
+)
 
 OPENAI_OK = load_fixture(
     Path(__file__).parent / "fixtures/openai-chat/ok.recorded.non_streamed.json"
@@ -229,7 +236,11 @@ def test_every_adapter_wire_exists() -> None:
 async def test_capture_stores_what_the_server_sent(
     wire: str, mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A capture against the player round-trips the served fixture."""
+    """A capture against the player round-trips the served fixture.
+
+    The Anthropic non-streamed text has an emoji, so the round trip also
+    checks that the capture is written as UTF-8, as the loader reads it.
+    """
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
@@ -663,3 +674,94 @@ def test_capture_refuses_a_mode_no_scenario_runs_before_any_request(
     with pytest.raises(ValueError, match="no scenario runs"):
         capture("openai-chat", "model_length", "streamed", directory=tmp_path)
     assert not any(tmp_path.iterdir())
+
+
+def _share_openai_stream_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every Chat Completions stream accumulate into the newest one's state.
+
+    Correct for one stream at a time; wrong when two are decoded at once.
+    """
+    from openai.lib.streaming.chat import ChatCompletionStreamState
+
+    import inspect_ai.model._openai as openai_module
+
+    state_class = ChatCompletionStreamState
+    current: dict[str, Any] = {}
+
+    class Shared:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            current["state"] = state_class(*args, **kwargs)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(current["state"], name)
+
+    monkeypatch.setattr(openai_module, "ChatCompletionStreamState", Shared)
+
+
+def _share_anthropic_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every Messages stream accumulate into the newest one's snapshot.
+
+    Correct for one stream at a time; wrong when two are decoded at once.
+    """
+    import anthropic.lib.streaming._messages as messages_module
+
+    accumulate = messages_module.accumulate_event
+    current: dict[str, Any] = {}
+
+    def shared(*, event: Any, current_snapshot: Any, **kwargs: Any) -> Any:
+        if event.type == "message_start":
+            current["snapshot"] = None
+        current["snapshot"] = accumulate(
+            event=event, current_snapshot=current.get("snapshot"), **kwargs
+        )
+        return current["snapshot"]
+
+    monkeypatch.setattr(messages_module, "accumulate_event", shared)
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "test_id,share",
+    [
+        (
+            "openai-concurrent-streamed-max_tokens.recorded.streamed",
+            _share_openai_stream_state,
+        ),
+        (
+            "openai-api-concurrent-streamed-max_tokens.recorded.streamed",
+            _share_openai_stream_state,
+        ),
+        (
+            "anthropic-concurrent-streamed-max_tokens.recorded.streamed",
+            _share_anthropic_snapshot,
+        ),
+    ],
+)
+async def test_concurrent_streams_overlap(
+    test_id: str,
+    share: Callable[[pytest.MonkeyPatch], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decoder state shared between streams fails row 10, not the baselines."""
+    share(monkeypatch)
+    with pytest.raises(AssertionError, match="concurrent outputs"):
+        await run(_suite_test(test_id), monkeypatch)
+
+
+@pytest.mark.parametrize("mode", ["streamed", None])
+def test_matrix_check_refuses_a_gap_on_a_cell_that_does_not_apply(
+    mode: Mode | None,
+) -> None:
+    fixtures = load_fixtures()
+    cells = plan(fixtures)
+    test = _suite_test(RATE_LIMIT)
+    gap = replace(EXCEPTION_GAP, raises=AssertionError, origin="openai")
+    assert (gap.fixture, gap.variant) == (test.fixture.name, test.variant)
+    problems = check_matrix(
+        cells,
+        fixtures,
+        gaps=[gap],
+        missing=[],
+        does_not_apply=[DoesNotApply("openai", "rate_limit", mode, "test")],
+    )
+    assert any("also recorded as does not apply" in p for p in problems)

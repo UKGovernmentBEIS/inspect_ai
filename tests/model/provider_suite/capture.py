@@ -253,7 +253,9 @@ def capture(
     _check_case(wire, case, Fixture.model_validate(fixture))
     path = directory / wire / f"{case}.recorded.{mode}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(fixture, indent=2, ensure_ascii=False) + "\n")
+    path.write_text(
+        json.dumps(fixture, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     return path
 
 

@@ -9,19 +9,29 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import Any, NamedTuple
 
+import anyio
 import pytest
 
 import inspect_ai.model._model as model_module
 import inspect_ai.model._providers.util.hooks as hooks_module
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.retry import report_http_retry
-from inspect_ai.model import GenerateConfig, Model, ModelOutput, get_model
+from inspect_ai.model import (
+    GenerateConfig,
+    Model,
+    ModelOutput,
+    StreamEvent,
+    StreamHandler,
+    StreamTextEvent,
+    get_model,
+)
 
 from .adapters import Adapter
 from .fixtures import WIRES, Fixture, Mode, Wire
-from .player import Delivery, Player, PlayerError
+from .player import HOLD_TIMEOUT, Delivery, Player, PlayerError
 from .scenarios import Gap, GapCheck, SuiteTest, Variant
 
 PROMPT = "Reply with a short greeting."
@@ -141,17 +151,23 @@ async def generate(
     variant: Variant | None = None,
     calls: int = 1,
     gap: Gap | None = None,
+    on_stream: list[StreamHandler] | None = None,
 ) -> tuple[list[ModelOutput], Player]:
     """Serve `deliveries` and make `calls` concurrent generate calls.
 
     With `gap`, the failure it records ends the test as an expected failure.
+    `on_stream` holds one stream handler per call.
     """
+    handlers: list[StreamHandler | None] = (
+        list(on_stream) if on_stream is not None else [None] * calls
+    )
+    assert len(handlers) == calls
     async with Player(WIRES[adapter.wire], deliveries) as player:
         model = model_for(adapter, player, mode, variant)
         async with model:
             try:
                 outputs = await tg_collect(
-                    [lambda: model.generate(PROMPT) for _ in range(calls)]
+                    [partial(model.generate, PROMPT, on_stream=h) for h in handlers]
                 )
             except Exception as ex:
                 # a problem the player saw explains the failure better
@@ -288,21 +304,63 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     assert retries == []
 
 
+class StreamBarrier:
+    """Hold each streamed call at its first text delta until every call has one.
+
+    Row 10 uses it so the concurrent responses are decoded at the same time:
+    each call has started reading its stream, and none has finished, when
+    the barrier opens, however the bytes arrive.
+    """
+
+    def __init__(self, calls: int) -> None:
+        self.calls = calls
+        self.arrived = 0
+        self._open = anyio.Event()
+
+    def handlers(self) -> list[StreamHandler]:
+        return [self._handler() for _ in range(self.calls)]
+
+    def _handler(self) -> StreamHandler:
+        waited = False
+
+        async def on_stream(event: StreamEvent) -> None:
+            nonlocal waited
+            if waited or not isinstance(event, StreamTextEvent):
+                return
+            waited = True
+            self.arrived += 1
+            if self.arrived == self.calls:
+                self._open.set()
+            with anyio.move_on_after(HOLD_TIMEOUT):
+                await self._open.wait()
+            if not self._open.is_set():
+                raise AssertionError(
+                    f"{self.arrived} of {self.calls} streams reached a text "
+                    f"delta within {HOLD_TIMEOUT}s"
+                )
+
+        return on_stream
+
+
 async def _concurrent(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     assert test.ok is not None
     expected_ok = await baseline(test.adapter, test.mode, test.ok)
     expected_max = await baseline(test.adapter, test.mode, test.fixture)
     assert expected_ok != expected_max, "the two fixtures must differ"
+    barrier = StreamBarrier(2) if test.mode == "streamed" else None
     outputs, _ = await generate(
         test.adapter,
         test.mode,
         [Delivery(test.ok, hold=2), Delivery(test.fixture, hold=2)],
         calls=2,
         gap=test.gap,
+        on_stream=barrier.handlers() if barrier else None,
     )
-    assert sorted((outcome(o) for o in outputs), key=repr) == sorted(
-        [expected_ok, expected_max], key=repr
-    )
+    if barrier is not None:
+        assert barrier.arrived == 2, f"{barrier.arrived} of 2 streams sent text"
+    actual = sorted((outcome(o) for o in outputs), key=repr)
+    expected = sorted([expected_ok, expected_max], key=repr)
+    assert actual == expected, f"concurrent outputs {actual}, expected {expected}"
 
 
 _RUNNERS = {
