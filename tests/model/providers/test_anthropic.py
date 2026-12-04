@@ -1848,11 +1848,15 @@ async def test_anthropic_azure_chain_error_keeps_earlier_model() -> None:
     """A failed continuation with zero usage keeps the earlier usage at its own model.
 
     The underlying model of an Azure deployment can change between requests:
-    each request's usage is priced at the model that served it.
+    each request's usage is priced at the model that served it. A request
+    with no usage costs nothing, so its model needs no cost data.
     """
     import httpx2
 
-    from inspect_ai.model._model_output import ModelUsage, ServedModelUsage
+    from inspect_ai.model import ModelCost, ModelInfo, get_model, set_model_cost
+    from inspect_ai.model._model import record_and_check_model_usage
+    from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
+    from inspect_ai.model._model_output import ServedModelUsage
 
     pause = [
         *_STREAMED_OK_EVENTS[:4],
@@ -1885,33 +1889,43 @@ async def test_anthropic_azure_chain_error_keeps_earlier_model() -> None:
             content=bodies[len(requests) - 1],
         )
 
-    api = AnthropicAPI(
-        model_name="azure/my-claude",
-        base_url="https://fake.services.ai.azure.com/anthropic",
-        api_key="test-key",
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
-        streaming=True,
-    )
-    output, _ = await api.generate(
-        input=[ChatMessageUser(content="hello")],
-        tools=[],
-        tool_choice="auto",
-        config=GenerateConfig(max_tokens=64),
-    )
+    def cost(rate: float) -> ModelCost:
+        return ModelCost(
+            input=rate, output=rate, input_cache_write=rate, input_cache_read=rate
+        )
 
-    assert len(requests) == 2
-    assert isinstance(output, ModelOutput)
-    assert output.stop_reason == "content_filter"
-    assert not output._rejection
-    assert output.usage is not None
-    assert (output.usage.input_tokens, output.usage.output_tokens) == (5, 2)
-    assert api.served_model_usage(output) == [
-        ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage),
-        ServedModelUsage(
-            "anthropic/claude-opus-4-8",
-            ModelUsage(input_tokens=0, output_tokens=0, total_tokens=0),
-        ),
-    ]
+    # the deployment and the head's model are priced; the zero-usage tail's
+    # model (claude-opus-4-8) has no cost data
+    set_model_info("anthropic/azure/my-claude", ModelInfo(cost=cost(25.0)))
+    set_model_cost("anthropic/claude-sonnet-4-6", cost(5.0))
+    try:
+        model = get_model(
+            "anthropic/azure/my-claude",
+            base_url="https://fake.services.ai.azure.com/anthropic",
+            api_key="test-key",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+            streaming=True,
+        )
+        output, _ = await model.api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(max_tokens=64),
+        )
+
+        assert len(requests) == 2
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert not output._rejection
+        assert output.usage is not None
+        assert (output.usage.input_tokens, output.usage.output_tokens) == (5, 2)
+        assert model.api.served_model_usage(output) == [
+            ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage)
+        ]
+        record_and_check_model_usage(model, output.usage, output=output)
+        assert output.usage.total_cost == pytest.approx(7 * 5.0 / 1e6)
+    finally:
+        clear_model_info_cache()
 
 
 @pytest.mark.anyio

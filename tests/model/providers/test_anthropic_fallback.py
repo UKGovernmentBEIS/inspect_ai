@@ -1172,3 +1172,60 @@ async def test_chain_stream_error_priced_by_serving_model(
     assert _recorded_cost(output) == pytest.approx(
         _REQUEST_COST[head] + _STREAM_ERROR_COST[tail]
     )
+
+
+def test_unreported_usage_not_priced() -> None:
+    """A part of a call's usage with nothing reported is left out of its pricing.
+
+    It costs nothing, so its model needs no cost data. Cache-only usage is
+    reported.
+    """
+    from inspect_ai.model import ModelUsage
+    from inspect_ai.model._model_output import ModelFallback, ServedModelUsage
+
+    api = AnthropicAPI(model_name=REQUESTED_MODEL, api_key="test-key")
+    priced = ModelUsage(input_tokens=5, output_tokens=2, total_tokens=7)
+    zero = ModelUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+    cache_only = ModelUsage(
+        input_tokens=0, output_tokens=0, total_tokens=50, input_tokens_cache_read=50
+    )
+
+    # a chain's per-request breakdown (completed and failed requests)
+    breakdown = ModelOutput(
+        model=REQUESTED_MODEL,
+        usage=priced + cache_only,
+        metadata={
+            "served_usage": [
+                {"model": f"anthropic/{model}", "usage": usage.model_dump()}
+                for model, usage in [
+                    (REQUESTED_MODEL, priced),
+                    ("claude-unpriced", zero),
+                    (FALLBACK_MODEL, cache_only),
+                ]
+            ]
+        },
+    )
+    assert api.served_model_usage(breakdown) == [
+        ServedModelUsage(f"anthropic/{REQUESTED_MODEL}", priced),
+        ServedModelUsage(f"anthropic/{FALLBACK_MODEL}", cache_only),
+    ]
+
+    # a fallback's per-attempt usage
+    attempts = ModelOutput(
+        model=FALLBACK_MODEL,
+        usage=priced,
+        fallback=ModelFallback(
+            model=REQUESTED_MODEL,
+            fallback_model=FALLBACK_MODEL,
+            metadata={
+                "handoffs": [],
+                "iterations": [
+                    _iteration("message", REQUESTED_MODEL, 5, 2),
+                    _iteration("fallback_message", "claude-unpriced", 0, 0),
+                ],
+            },
+        ),
+    )
+    served = api.served_model_usage(attempts)
+    assert served is not None
+    assert [part.model for part in served] == [f"anthropic/{REQUESTED_MODEL}"]

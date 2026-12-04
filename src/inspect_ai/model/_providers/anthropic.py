@@ -919,6 +919,15 @@ class AnthropicAPI(ModelAPI):
 
     @override
     def served_model_usage(self, output: ModelOutput) -> list[ServedModelUsage] | None:
+        # a part with no reported usage costs nothing, and must not need cost
+        # data: a part without it prices the whole call at the called model
+        served = self._served_parts(output)
+        if served is None:
+            return None
+        return [part for part in served if usage_reported(part.usage)] or None
+
+    def _served_parts(self, output: ModelOutput) -> list[ServedModelUsage] | None:
+        """Usage of a generate call split by the model that served it (see `served_model_usage`)."""
         fallback = output.fallback
         if output.usage is None:
             return None
