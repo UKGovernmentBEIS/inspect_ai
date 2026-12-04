@@ -13,10 +13,9 @@ in-process server other tests use). Creates three users:
   ``s3:ListBucket`` here.
 - ``validator``: read-only.
 
-moto does not evaluate the ``s3:if-none-match`` condition key: a bucket
-policy that denies a put without the header denies every put. So
-``require_if_none_match_policy`` is applied only after the eval has written,
-so the validator's settings check has a policy to read.
+The bucket has no policy: moto does not evaluate the ``s3:if-none-match``
+condition key, so a policy that denies a put without the header denies
+every put.
 """
 
 import json
@@ -26,7 +25,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,7 +48,6 @@ PAGED_BUCKET_PREFIX = f"{BUCKET}-paged-"
 """Buckets a test makes for itself (the same users' access as ``BUCKET``)."""
 REGION = "us-east-1"
 
-IF_NONE_MATCH_CONDITION: dict[str, Any] = {"Null": {"s3:if-none-match": "true"}}
 
 _BUCKETS = (BUCKET, NO_LOCK_BUCKET, f"{PAGED_BUCKET_PREFIX}*")
 
@@ -140,70 +138,14 @@ class MotoStore:
             **keys.env(),
         }
 
-    def require_if_none_match_policy(
-        self,
-        resource: str | None = None,
-        condition: dict[str, Any] = IF_NONE_MATCH_CONDITION,
-    ) -> None:
-        """Deny a put without If-None-Match (default Resource: every key in the bucket)."""
-        self.client(self.admin).put_bucket_policy(
-            Bucket=self.bucket,
-            Policy=json.dumps(
-                {
-                    "Version": "2012-10-17",
-                    "Statement": [
-                        {
-                            "Sid": "RequireIfNoneMatch",
-                            "Effect": "Deny",
-                            "Principal": "*",
-                            "Action": "s3:PutObject",
-                            "Resource": resource or f"arn:aws:s3:::{self.bucket}/*",
-                            "Condition": condition,
-                        }
-                    ],
-                }
-            ),
+    def validate(self, log_dir: str | Path) -> ValidationReport:
+        """Validate in process, with the validator's keys."""
+        return validate_store(
+            S3Store(self.url, self.client(self.validator)), str(log_dir)
         )
 
-    @contextmanager
-    def _policy_in_place(
-        self,
-        resource: str | None = None,
-        condition: dict[str, Any] = IF_NONE_MATCH_CONDITION,
-    ) -> Iterator[None]:
-        """The bucket policy, for the validator's settings check.
-
-        moto refuses every put while it is in place, so it is removed after.
-        """
-        self.require_if_none_match_policy(resource, condition)
-        try:
-            yield
-        finally:
-            self.client(self.admin).delete_bucket_policy(Bucket=self.bucket)
-
-    def validate(
-        self,
-        log_dir: str | Path,
-        resource: str | None = None,
-        condition: dict[str, Any] = IF_NONE_MATCH_CONDITION,
-    ) -> ValidationReport:
-        """Validate in process, with the validator's keys.
-
-        resource and condition are those of the policy that requires
-        If-None-Match.
-        """
-        with self._policy_in_place(resource, condition):
-            return validate_store(
-                S3Store(self.url, self.client(self.validator)), str(log_dir)
-            )
-
-    def validate_cli(
-        self, log_dir: str | Path, *options: str, policy: bool = True
-    ) -> CliResult:
-        """Run `inspect validate LOG_DIR --store URL` in a subprocess, with the validator's keys.
-
-        Without ``policy``, the bucket has no policy that requires If-None-Match.
-        """
+    def validate_cli(self, log_dir: str | Path, *options: str) -> CliResult:
+        """Run `inspect validate LOG_DIR --store URL` in a subprocess, with the validator's keys."""
         command = [
             sys.executable,
             "-m",
@@ -214,15 +156,14 @@ class MotoStore:
             self.url,
             *options,
         ]
-        with self._policy_in_place() if policy else nullcontext():
-            result = subprocess.run(
-                command,
-                env={**os.environ, **self.env(self.validator), "COLUMNS": "200"},
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=120,
-            )
+        result = subprocess.run(
+            command,
+            env={**os.environ, **self.env(self.validator), "COLUMNS": "200"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=120,
+        )
         return CliResult(command, result.returncode, result.stdout)
 
     def remove_version(self, key: str) -> None:

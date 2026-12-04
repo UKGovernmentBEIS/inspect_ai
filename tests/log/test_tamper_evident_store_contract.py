@@ -11,7 +11,6 @@ import re
 import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -21,7 +20,6 @@ import pytest
 from botocore.exceptions import ClientError
 from test_helpers.tamper_evident_moto import (
     BUCKET,
-    IF_NONE_MATCH_CONDITION,
     NO_LOCK_BUCKET,
     PAGED_BUCKET_PREFIX,
     REGION,
@@ -45,7 +43,7 @@ from inspect_ai.log._tamper_evident._validate import validate_store
 from inspect_ai.scorer import includes
 
 HostProblem = Literal["can_read", "can_delete", "no_lock"]
-SettingsProblem = Literal["no_lock", "unreadable", "narrowed"]
+SettingsProblem = Literal["no_lock", "unreadable"]
 
 
 class Backend(Protocol):
@@ -63,10 +61,6 @@ class Backend(Protocol):
 
     def host_env(self) -> dict[str, str]:
         """The environment for an eval that writes as the eval host."""
-        ...
-
-    def configured(self) -> AbstractContextManager[None]:
-        """The settings the validator checks, in place."""
         ...
 
     def wrong_host(self, problem: HostProblem) -> TamperEvidentStore:
@@ -149,9 +143,6 @@ class S3Backend:
         self._monkeypatch = monkeypatch
         self._paged = paged
 
-    def _at(self, url: str | None) -> MotoStore:
-        return replace(self.moto, url=url or self.url)
-
     def host(self, url: str | None = None) -> TamperEvidentStore:
         return S3Store(url or self.url, self.moto.client(self.moto.evalhost))
 
@@ -161,10 +152,6 @@ class S3Backend:
 
     def host_env(self) -> dict[str, str]:
         return self.moto.env(self.moto.evalhost)
-
-    def configured(self) -> AbstractContextManager[None]:
-        # moto refuses every put while the policy is in place
-        return self._at(None)._policy_in_place()
 
     def wrong_host(self, problem: HostProblem) -> TamperEvidentStore:
         if problem == "no_lock":
@@ -210,28 +197,18 @@ class S3Backend:
         match problem:
             case "no_lock":
                 url = f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}"
-                with self._at(url)._policy_in_place():
-                    yield self.validator(url), "Object Lock is not enabled"
+                yield self.validator(url), "Object Lock is not enabled"
             case "unreadable":
                 client = self.moto.client(self.moto.validator)
-                with self.configured():
-                    yield (
-                        S3Store(
-                            self.url,
-                            _Refused(client, "get_bucket_policy", "AccessDenied"),
+                yield (
+                    S3Store(
+                        self.url,
+                        _Refused(
+                            client, "get_object_lock_configuration", "AccessDenied"
                         ),
-                        "Cannot read the bucket policy: AccessDenied",
-                    )
-            case "narrowed":
-                condition = {
-                    **IF_NONE_MATCH_CONDITION,
-                    "IpAddress": {"aws:SourceIp": "10.0.0.0/8"},
-                }
-                with self._at(None)._policy_in_place(condition=condition):
-                    yield (
-                        self.validator(),
-                        "No bucket policy statement denies a put without If-None-Match",
-                    )
+                    ),
+                    "Cannot read the Object Lock settings: AccessDenied",
+                )
 
     def _admin_key(self, key: str) -> dict[str, str]:
         store = S3Store(self.url)
@@ -364,11 +341,10 @@ async def test_check_setup_fails(backend: Backend, problem: HostProblem) -> None
 
 
 async def test_settings_pass(backend: Backend) -> None:
-    with backend.configured():
-        assert backend.validator().settings() == []
+    assert backend.validator().settings() == []
 
 
-@pytest.mark.parametrize("problem", ["no_lock", "unreadable", "narrowed"])
+@pytest.mark.parametrize("problem", ["no_lock", "unreadable"])
 def test_settings_report_problem(backend: Backend, problem: SettingsProblem) -> None:
     with backend.wrong_settings(problem) as (validator, message):
         (reported,) = validator.settings()
@@ -448,7 +424,6 @@ def test_eval_validates(
         tamper_evident_store=backend.url,
     )[0]
     assert log.status == "success", log.error
-    with backend.configured():
-        report = validate_store(backend.validator(), str(tmp_path))
+    report = validate_store(backend.validator(), str(tmp_path))
     assert report.findings == []
     assert report.samples_compared == 1

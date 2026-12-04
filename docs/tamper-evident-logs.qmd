@@ -146,7 +146,7 @@ Here are the steps required to create the store:
 
     Don't allow the eval hosts' role anything else. The [start check](#start-check) fails if the role can read or delete a record.
 
-4.  In the bucket's account, create a read-only role for the validator. The validator reads the bucket policy, and S3 refuses that read to every other account (see [GetBucketPolicy](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketPolicy.html)), so a validator in another account cannot check the bucket's settings. Within the bucket's account, the role's own IAM policy is enough:
+4.  In the bucket's account, create a read-only role for the validator. Within the bucket's account, the role's own IAM policy is enough:
 
     ``` json
     {
@@ -156,7 +156,6 @@ Here are the steps required to create the store:
           "Effect": "Allow",
           "Action": [
             "s3:ListBucketVersions",
-            "s3:GetBucketPolicy",
             "s3:GetBucketObjectLockConfiguration"
           ],
           "Resource": "arn:aws:s3:::my-tamper-evident-store"
@@ -305,7 +304,7 @@ The following lines are findings. Each finding makes the command exit with 1:
 
 | Finding | What it means | What to do |
 |------------------------|------------------------------------|------------------------------------|
-| `settings` | The bucket does not have Object Lock in COMPLIANCE mode, or the bucket policy has no statement that refuses a put without `If-None-Match` for every object under the store prefix (its `Resource`, with S3's `*` wildcards, must cover the prefix, as `arn:aws:s3:::my-tamper-evident-store/*` does). A statement with any other condition does not count, because AWS joins conditions with AND. The validator also reports a setting that it cannot read. | Fix the bucket with the steps in [Store Setup](#store-setup), and run the validator in the bucket's account. While a setting was wrong, someone could change or delete records. |
+| `settings` | The bucket does not have Object Lock in COMPLIANCE mode, or the validator cannot read the Object Lock settings. The validator does not read the bucket policy: an overwrite that got through shows as `overwrite`. | Fix the bucket with the steps in [Store Setup](#store-setup). While a setting was wrong, someone could change or delete records. |
 | `overwrite` | A record has more than one version, or a delete marker. The validator uses the earliest version. | Find out who could write or delete in the bucket. |
 | `missing_start` | The store has records under this eval id, but no start record. The validator checks nothing else for this eval, and does not compare its `.eval` file. | Treat the records as forged. The eval writes its start record before any other record. |
 | `nonce` | A record's nonce differs from the eval's start record's. The eval host's keys cannot read the nonce from the store. | Treat the record as forged. |

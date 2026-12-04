@@ -3,8 +3,6 @@
 Tamper-evident logs. See design/tamper-evident-logs-findings.md.
 """
 
-import json
-import re
 from collections import defaultdict
 from functools import cached_property
 from typing import Any
@@ -24,6 +22,7 @@ S3_MAX_ATTEMPTS = 8
 Its backoff waits at most 71 s over 8 attempts (36 s on average). The plan
 leaves the limit open.
 """
+
 
 def s3_client() -> Any:
     """A boto3 S3 client (honours ``AWS_ENDPOINT_URL`` and the usual credentials).
@@ -133,9 +132,11 @@ class S3Store(TamperEvidentStore):
             )
 
     def settings(self) -> list[str]:
-        return [*self._lock_problems(), *self._policy_problems()]
+        """The Object Lock settings.
 
-    def _lock_problems(self) -> list[str]:
+        The bucket policy is not read: an overwrite that got through is a
+        second version, which the validator reports from the listing.
+        """
         try:
             lock = self._client.get_object_lock_configuration(Bucket=self.bucket).get(
                 "ObjectLockConfiguration", {}
@@ -147,53 +148,6 @@ class S3Store(TamperEvidentStore):
         if not _compliance_lock(lock):
             return [f"Object Lock is not in COMPLIANCE mode: {lock}"]
         return []
-
-    def _policy_problems(self) -> list[str]:
-        try:
-            policy = json.loads(
-                self._client.get_bucket_policy(Bucket=self.bucket)["Policy"]
-            )
-        except ClientError as ex:
-            if error_code(ex) != "NoSuchBucketPolicy":
-                return [f"Cannot read the bucket policy: {error_code(ex)}."]
-            policy = {}
-        if any(self._requires_if_none_match(st) for st in policy.get("Statement", [])):
-            return []
-        return ["No bucket policy statement denies a put without If-None-Match."]
-
-    def _requires_if_none_match(self, statement: dict[str, Any]) -> bool:
-        actions = statement.get("Action", [])
-        actions = [actions] if isinstance(actions, str) else actions
-        resources = statement.get("Resource", [])
-        resources = [resources] if isinstance(resources, str) else resources
-        return (
-            statement.get("Effect") == "Deny"
-            and statement.get("Principal") in ("*", {"AWS": "*"})
-            and any(a in ("s3:PutObject", "s3:*", "*") for a in actions)
-            and any(self._covers_prefix(r) for r in resources)
-            # the whole condition: AWS joins conditions with AND, so any other
-            # one narrows the deny
-            and statement.get("Condition") == {"Null": {"s3:if-none-match": "true"}}
-        )
-
-    def _covers_prefix(self, resource: str) -> bool:
-        """Whether a policy Resource matches every object key under the store prefix.
-
-        S3 policies match ``*`` to any characters and ``?`` to one. A pattern
-        covers the prefix when it ends in ``*`` and matches the prefix's ARN
-        with that ``*`` matching any text, including none. The prefix's ARN
-        takes its partition (``aws``, ``aws-cn``, ``aws-us-gov``, ...) from the
-        pattern.
-        """
-        parts = resource.split(":")
-        partition = parts[1] if len(parts) > 1 and parts[0] == "arn" else "aws"
-        arn = f"arn:{partition}:s3:::{self.bucket}/{self._key('')}"
-        pattern = "".join(
-            ".*" if c == "*" else "." if c == "?" else re.escape(c) for c in resource
-        )
-        return (
-            resource.endswith("*") and re.fullmatch(pattern, arn, re.DOTALL) is not None
-        )
 
     def versions(self) -> list[RecordVersion]:
         """Every version and delete marker under the prefix.

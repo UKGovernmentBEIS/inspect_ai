@@ -211,9 +211,9 @@ any finding. `--verbose` lists each record with its S3 arrival time.
 
 Store checks:
 
-- `settings`: Object Lock in COMPLIANCE mode, and a bucket policy statement
-  that denies a put without `If-None-Match`, with a Resource that covers
-  the store prefix (`*` and `?` wildcards, as S3 matches them).
+- `settings`: Object Lock in COMPLIANCE mode. The validator does not read
+  the bucket policy: an overwrite that the policy should have refused is a
+  second version, which `overwrite` reports.
 - `overwrite`: a key with more than one version, or a delete marker. The
   validator reads the earliest version (S3 lists versions newest first).
 - `missing_start`, `nonce`, `malformed_record` (a key the eval never
@@ -784,8 +784,7 @@ host: put key with '%' in it                                 allowed            
   then delete the version, and lets versioning be suspended. Real S3 refuses
   both. So moto cannot show that compliance mode keeps originals.
 - moto applies a Deny with the `s3:if-none-match` condition key to every
-  put, with or without the header. The tests set this policy only after the
-  eval has written, so the validator's settings check has a policy to read.
+  put, with or without the header, so the tests run with no bucket policy.
 - With IAM on, moto enforces user policies on S3 actions, so the start check
   is real under moto: the eval host user can put, and cannot get, delete or
   change settings. moto files the Object Lock settings read under
