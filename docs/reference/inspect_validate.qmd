@@ -1,4 +1,0 @@
----
-reference: inspect validate
-description: Check .eval files against the tamper-evident store.
----

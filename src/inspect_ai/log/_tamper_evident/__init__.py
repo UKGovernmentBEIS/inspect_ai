@@ -1,4 +1,4 @@
-"""Tamper-evident logs: store writes and validation."""
+"""Tamper-evident logs: store writes and tamper checks."""
 
 from ._store import TamperEvidentStore, TamperEvidentStoreError, store_from_url
 from ._writer import (

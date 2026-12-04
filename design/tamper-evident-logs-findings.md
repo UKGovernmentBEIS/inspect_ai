@@ -1,7 +1,7 @@
 # Tamper-evident logs: design and findings
 
 This note describes the tamper-evident logs prototype on branch
-`epatey/tamper-evident-logs-prototype`: what the store and the validator do,
+`epatey/tamper-evident-logs-prototype`: what the store and the checker do,
 what they guarantee, why the design is as it is, and where it stops. The
 user docs are `docs/tamper-evident-logs.qmd`. The feature is experimental.
 
@@ -14,7 +14,7 @@ such below.
 An eval writes each sample's events to a tamper-evident store while it runs. The
 store is an S3 bucket in a separate account where the eval host can add
 objects but cannot read, change or delete them. The `.eval` file is then a
-copy, and `inspect validate` compares the copy with the store.
+copy, and `inspect log tamper-check` compares the copy with the store.
 
 The plan asked four questions. The answers, with the runs that back them,
 are in [Probe results](#probe-results).
@@ -45,15 +45,15 @@ Each record holds the eval's nonce, a secret that the eval makes at start and
 keeps only in memory, and `version`, the store format version that wrote it
 (`STORE_VERSION`, now 1).
 
-Compatibility: the validator reads every store format version from 1 to its
+Compatibility: the checker reads every store format version from 1 to its
 own `STORE_VERSION`, record by record, so one store (and one rescore chain)
 can hold records of several versions. A change to a record's format raises
 `STORE_VERSION` and keeps the reading of the earlier versions. A record with
-a later version stops the validator (`NewerStoreVersionError`; the CLI says
+a later version stops the checker (`NewerStoreVersionError`; the CLI says
 to upgrade inspect_ai), since it cannot read it; eval-host keys can stop
-the validator this way, as with any record it cannot read or parse (see
-[What the validator checks](#what-the-validator-checks)).
-`test_store_version_1_validates` validates saved
+the checker this way, as with any record it cannot read or parse (see
+[What the checker checks](#what-the-checker-checks)).
+`test_store_version_1_has_no_findings` checks saved
 version 1 records and their `.eval` file
 (`tests/log/test_tamper_evident_store_v1/`) on every run.
 
@@ -137,12 +137,12 @@ closing record.
 The eval closing record is the exception: it is written after the `.eval`
 file is finished, so when its write cannot be confirmed,
 `TaskLogger.log_finish` logs a warning with the eval id and the error, and
-keeps the eval's status. The validator reports `missing_eval_closing` if the
+keeps the eval's status. The checker reports `missing_eval_closing` if the
 record is absent. After a lost response (the put reached S3 and the retry got
-a 412), the record exists and the validator reports nothing.
+a 412), the record exists and the checker reports nothing.
 
 An event that the sample buffer cannot insert does not reach the store. The
-transcript logs the error and the sample goes on, and the validator then
+transcript logs the error and the sample goes on, and the checker then
 reports `event_mismatch`.
 
 ### Retry time
@@ -154,21 +154,21 @@ botocore 1.43.117 and changes with its retry behavior.
 
 ### Cancellation
 
-With the store on, two shields keep an honest cancelled run valid:
+With the store on, two shields keep an honest cancelled run free of findings:
 
 - `SampleRecordWriter._put` shields each put. Without it, a pending cancel
   can stop a put after its sequence number was taken, and the sample is then
   logged with no closing record (`unstored_sample` in
-  `test_eval_retry_after_cancel_at_boundary_validates`).
+  `test_eval_retry_after_cancel_at_boundary_has_no_findings`).
 - In `_task_run_sample_attempt` (`run.py`), `completion_scope` shields the
   sample's completion through its closing record and its log write. Without
   it, a sample cancelled after its closing record and before it is logged
   gives `missing_sample` in the retry
-  (`test_eval_retry_after_cancel_in_close_validates[closing]`). The
+  (`test_eval_retry_after_cancel_in_close_has_no_findings[closing]`). The
   sample's `on_sample_event` hooks are drained before the shield, and the
   shield drops after the sample is logged, so the store adds no shield to
   hooks, scanners or sidecar teardown
-  (`test_eval_retry_after_cancel_in_sample_event_hook_validates`). The
+  (`test_eval_retry_after_cancel_in_sample_event_hook_has_no_findings`). The
   drain waits up to 5 s for the event emitter, then runs the hooks of any
   events still queued. A sample cancelled during the drain stops before its
   closing record, as a sample cancelled before scoring does. As without the
@@ -193,7 +193,7 @@ fails the closing record's write, and the eval stops with an error. Once
 the sample is logged, `_task_run_sample_attempt` clears the
 sample's writer (`init_sample_record_writer(None)`), so a model call in a
 scanner or an `on_sample_end` hook adds no record after the closing record
-(`test_model_call_in_sample_end_hook_validates`). `TaskLogger.log_finish`
+(`test_model_call_in_sample_end_hook_has_no_findings`). `TaskLogger.log_finish`
 writes the eval closing record after the `.eval` file is finished, so a
 store outage still leaves a finished copy.
 
@@ -208,9 +208,9 @@ before its summary, are not listed.
 `tamper_evident_store`. A rescore writes with the eval's nonce, which it
 takes from the `INSPECT_TAMPER_EVIDENT_NONCE` environment variable, never
 from a CLI option. It fails before it scores when the option is set and the
-variable is not. `inspect validate --nonce <eval-id> --store ...` reads the
+variable is not. `inspect log tamper-check --nonce <eval-id> --store ...` reads the
 nonce from the eval's start record with one `get_object`, using the
-validator's read access. So the rescorer needs only add rights, like the
+checker's read access. So the rescorer needs only add rights, like the
 eval host.
 
 A rescore has its own id and writes:
@@ -231,31 +231,31 @@ takes the latest marker from its input (`latest_marker`, the one with the
 longest chain) for the sample record's `built_on` and the new marker's
 length.
 
-## What the validator checks
+## What the checker checks
 
-`inspect validate LOG_DIR --store s3://bucket/prefix` (or
-`INSPECT_VALIDATE_STORE`) runs `validate_store`. It takes the store location
+`inspect log tamper-check LOG_DIR --store s3://bucket/prefix` (or
+`INSPECT_TAMPER_CHECK_STORE`) runs `tamper_check_store`. It takes the store location
 from its own configuration, never from a `.eval` file. It exits non-zero on
 any finding.
 
 Store checks:
 
-- `settings`: Object Lock in COMPLIANCE mode. The validator does not read
+- `settings`: Object Lock in COMPLIANCE mode. The checker does not read
   the bucket policy: an overwrite that the policy should have refused is a
   second version, which `overwrite` reports.
 - `overwrite`: a key with more than one version, or a delete marker. The
-  validator reads the earliest version (S3 lists versions newest first).
+  checker reads the earliest version (S3 lists versions newest first).
 - `missing_start`, `nonce`, `malformed_record` (a key the eval never
   writes; it is not read), `unlisted_attempt` (an attempt the eval closing
   record does not list), `record_count` (a closed attempt's records not
   numbered 1 to its count), and `late_event_version`.
-- A record that the validator cannot read or parse (an S3 refusal or
+- A record that the checker cannot read or parse (an S3 refusal or
   server error, a body that is not JSON, a record of the wrong type or with
   no valid `version`), or an attempt whose events cannot be rebuilt from
-  its records, stops the validator with an error that names the key or the
-  attempt (`UnreadableRecordError`). It fails; it does not pass. Eval-host
+  its records, stops the checker with an error that names the key or the
+  attempt (`UnreadableRecordError`). It exits non-zero; it does not report no findings. Eval-host
   keys can cause this, for example with a record in an archive storage
-  class or under another KMS key, so the validator does not report the
+  class or under another KMS key, so the checker does not report the
   other evals under the prefix. The docs' bucket policy has a statement
   (`DenyEncryptionHeaders`) that refuses a put naming SSE-S3, SSE-KMS or
   DSSE-KMS encryption, so each record gets the bucket's default
@@ -270,7 +270,7 @@ id:
   `logged` list does not have. Also a `samples/*.json` zip member whose
   name is not `_sample_filename` of the id and epoch it parses to (or does
   not parse): a full read returns every `samples/*.json` member, and the
-  validator reads samples by their canonical names.
+  checker reads samples by their canonical names.
   Also a sample member whose own `id` and `epoch` differ, as JSON, from
   the stored attempt's (the member is found by its name).
 - `missing_sample`: a closed sample, or a sample in the eval closing
@@ -295,12 +295,12 @@ id:
   for repeats only in `summaries.json`, not in the journal summaries of a
   `.eval` file still `started`.
 
-The validator parses each record with `json.loads` and then validates it:
+The checker parses each record with `json.loads` and then validates it:
 pydantic's JSON parser stops at about 200 nested containers, fewer than the
 writer serializes (about 250), so deep sample or score metadata in a closing
-record would otherwise stop the validator.
+record would otherwise stop the checker.
 
-The validator rebuilds a sample's events with the code that logs a sample
+The checker rebuilds a sample's events with the code that logs a sample
 whose events were evicted: it inserts the stored rows into a new sample
 buffer and reads them back with `open_sample_history` and
 `materialize_streaming_sample`. It reads the `.eval` sample with attachments
@@ -332,13 +332,13 @@ reported as a finding.
 ## Design decisions
 
 1. **The store location is an eval option, and the log does not record it.**
-   A retry needs the option again. The validator takes `--store`, never a
+   A retry needs the option again. The checker takes `--store`, never a
    value from a `.eval` file, so an editor of the file cannot point the
-   validator at another store.
-2. **One store prefix per log directory.** The validator reports every eval
+   checker at another store.
+2. **One store prefix per log directory.** The checker reports every eval
    under its prefix that has no `.eval` file, so this scope needs no new
    option. The listing matches `prefix/`, so `evals` does not match `evalsx`
-   (`test_prefix_per_log_dir_scopes_validation`).
+   (`test_prefix_per_log_dir_scopes_tamper_check`).
 3. **A synchronous boto3 client in a worker thread**, from a new boto3
    session per eval. It works under asyncio and trio, and avoids fsspec. A
    new session is needed because the default session keeps the first
@@ -354,18 +354,18 @@ reported as a finding.
    sample made sub-agents wait for each other's puts.
 6. **A failed write stops the eval.** A sample cannot go past a boundary
    that the store did not confirm. A failed buffer insert does not stop the
-   sample. Eric accepted this on Nov-27 as a rare case, and the validator
+   sample. Eric accepted this on Nov-27 as a rare case, and the checker
    reports the result as `event_mismatch`.
 7. **The eval closing record comes after the `.eval` file is finished**, so
    an outage at the end still leaves a finished copy. The cost is
    `missing_eval_closing` for an honest run whose last write fails. That
    failure is a warning, and the eval keeps its status.
-8. **Events are the record.** The validator compares events, scores, which
+8. **Events are the record.** The checker compares events, scores, which
    samples exist, and the eval's status, stats and results. Messages are a
    copy of what the model events hold, so they are not compared. Eric kept
    events as the record.
 9. **A stopped attempt or eval is listed, not a finding.** Eric, Nov-25: "I'd
-   like the validator to record that it stopped rather than failed
+   like the checker to record that it stopped rather than failed
    validation. How to interpret what that means is a separate issue". A
    sample in a `.eval` file still needs a closed attempt, so a compromised
    process cannot skip a closing record and then edit the sample's confirmed
@@ -373,10 +373,10 @@ reported as a finding.
    record.
 10. **A retry names one prior eval.** Every sample that one eval copies
     comes from the same earlier eval, so the start record's
-    `prior_eval_id` is enough. The validator follows the chain of start
+    `prior_eval_id` is enough. The checker follows the chain of start
     records to the nearest eval that closed each copied sample.
 11. **The eval closing record lists the samples in the `.eval` file.** The
-    `logged` list states what the `.eval` file must hold, so the validator
+    `logged` list states what the `.eval` file must hold, so the checker
     does not infer a retry's copies from its selection. The list holds every
     sample in the log, so the logger does not track which samples it copied.
     The list is per attempt, so `task_retry_attempts` and `eval_set` retries
@@ -407,15 +407,15 @@ reported as a finding.
 17. **A rescore in a sample's chain must be of an eval the sample's copy
     came through**, from the file's eval back to the eval that closed the
     attempt. Otherwise a rescore copied from another eval in the same store
-    would pass (`test_rescore_of_another_eval`).
-18. **The validator applies rescores with `inspect score`'s own functions**
+    would give no finding (`test_rescore_of_another_eval`).
+18. **The checker applies rescores with `inspect score`'s own functions**
     (`_get_updated_scores`, `_get_updated_events`), so the event order that
     a rescore produces is reproduced, not checked against a second
     implementation.
 19. **Arrival times are only printed.** No check uses them. For a record
     uploaded in parts, S3 lists the time its upload started (AWS docs, not
     testable on moto). Such a record still needs the nonce.
-20. **The validator does not check bucket versioning.** Object Lock turns
+20. **The checker does not check bucket versioning.** Object Lock turns
     versioning on, and real S3 refuses to suspend it on an Object Lock
     bucket.
 21. **Rescore records under an eval id with no other records give no
@@ -423,84 +423,84 @@ reported as a finding.
     name only rescores of evals that its copy came through, and there is no
     eval start record to check their nonce against. Each rescore is still
     read: one with no rescore start record gives `missing_start`, and an
-    unreadable record stops the validator.
+    unreadable record stops the checker.
 22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `check_setup` for the eval host, and `settings`, `versions`
-    and `read` for the validator. A provider is one subclass and one `case`
+    and `read` for the checker. A provider is one subclass and one `case`
     in `store_from_url`, which picks it by the URL scheme and imports it
     only then. The writer calls the module functions `put` and
     `put_start_and_check`, not the methods. They run the methods in a
     worker thread and turn every error into `TamperEvidentStoreError`, so no
     provider can make a failed write a normal sample error. The provider
     builds its client on the first write, in that worker thread. The
-    validator reads each key at the version that `versions()` lists, oldest
+    checker reads each key at the version that `versions()` lists, oldest
     first, and shows keys under the store URL's path. Every provider runs
     `tests/log/test_tamper_evident_store_contract.py` on its emulator. An emulator
     cannot prove the WORM property, so a provider also needs a run against
     the real service before it ships.
 
-## Honest runs that validate
+## Honest runs with no findings
 
-The store tests run each of these end to end against moto and validate with
+The store tests run each of these end to end against moto and check them with
 0 findings:
 
 - `retry_on_error`: the failed attempt has no closing record and is listed
-  as `stopped` (`test_retry_on_error_validates`).
+  as `stopped` (`test_retry_on_error_has_no_findings`).
 - `task_retry_attempts`, `eval_retry`, and a retry of a retry
-  (`test_task_retry_attempts_validates`, `test_eval_retry_validates`). The
+  (`test_task_retry_attempts_has_no_findings`, `test_eval_retry_has_no_findings`). The
   tests assert each eval's `logged` list.
 - `eval_set` retries with and without `retry_cleanup`, narrower retries by
   `sample_id` or epochs, a limited dynamic feed, a pruned prior record, and
   an admission copy that fails or is cancelled
-  (`test_eval_set_retry_validates`, `test_eval_set_narrower_retry_validates`,
-  `test_eval_set_limited_feed_retry_validates`,
+  (`test_eval_set_retry_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`,
+  `test_eval_set_limited_feed_retry_has_no_findings`,
   `test_eval_set_retry_pruned_sample_not_copied`,
-  `test_eval_set_limited_feed_retry_interrupted_copy_validates`).
+  `test_eval_set_limited_feed_retry_interrupted_copy_has_no_findings`).
 - Rescores: append, overwrite, chains of both, `--stream`, and a retry of a
-  rescored log (`test_rescore_validates`,
-  `test_eval_retry_of_rescored_log_validates`).
+  rescored log (`test_rescore_has_no_findings`,
+  `test_eval_retry_of_rescored_log_has_no_findings`).
 - Stopped runs: a cancel while a hook waits, a retry that waits for a sample
   slot, a retry that stops while it runs a sample again, and a host that
   crashes before its first `.eval` write or with samples still buffered
   (`test_eval_stopped_while_hook_waits_lists_stopped`,
   `test_eval_stopped_while_retry_waits_lists_stopped`,
-  `test_retry_stopped_while_hook_waits_validates`,
+  `test_retry_stopped_while_hook_waits_has_no_findings`,
   `test_eval_host_crash_lists_stopped`). These list `stopped` or
   `not_logged` lines.
 
 ## Paths that write or change a log
 
 Each path that writes a stored eval's `.eval` file or its store records, or
-changes them later, and what `inspect validate` gives on an honest run.
+changes them later, and what `inspect log tamper-check` gives on an honest run.
 "Known gap" means no store test runs the path; "undetermined" means it is
 not yet known whether the path gives a finding.
 
 | Path | Code | Honest run gives | Test |
 |---|---|---|---|
-| Finish | `_eval/task/run.py`, `_tamper_evident/_writer.py` | nothing | `test_plain_eval_validates`, `test_agent_eval_validates` |
-| Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_validates` |
-| Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_validate.py` | nothing | `test_deep_metadata_validates` |
+| Finish | `_eval/task/run.py`, `_tamper_evident/_writer.py` | nothing | `test_plain_eval_has_no_findings`, `test_agent_eval_has_no_findings` |
+| Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_has_no_findings` |
+| Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_tamper_check.py` | nothing | `test_deep_metadata_has_no_findings` |
 | Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | `event_mismatch`, and `score_mismatch` when score metadata was removed; with sample or score metadata about 251 deep, an eval error (the closing record cannot be written) | none |
-| Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_validate.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off validates | none: one manual run (MockLLM, 60 tool calls; 234 validates) |
+| Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_tamper_check.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off validates | none: one manual run (MockLLM, 60 tool calls; 234 validates) |
 | Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; `missing_eval_closing` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
-| Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_validates` |
+| Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
 | Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1764`, `_eval/evalset.py:1688`, `_cli/log.py:346`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `missing_eval_closing` and `unstored_sample` when it stays | `test_eval_retry_of_crashed_log` |
-| `eval_retry` | `_eval/eval.py:1342` | nothing | `test_eval_retry_validates` |
-| `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_validates` |
-| `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_validates`, `test_eval_set_narrower_retry_validates`, `test_eval_set_limited_feed_retry_validates` |
-| Rescore with the store | `_eval/score.py:258` | nothing | `test_rescore_validates`, `test_eval_retry_of_rescored_log_validates`, `tests/_cli/test_score.py` |
-| Rescore without the store | `_eval/score.py:258` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_fails_validation` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
+| `eval_retry` | `_eval/eval.py:1342` | nothing | `test_eval_retry_has_no_findings` |
+| `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_has_no_findings` |
+| `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`, `test_eval_set_limited_feed_retry_has_no_findings` |
+| Rescore with the store | `_eval/score.py:258` | nothing | `test_rescore_has_no_findings`, `test_eval_retry_of_rescored_log_has_no_findings`, `tests/_cli/test_score.py` |
+| Rescore without the store | `_eval/score.py:258` | `event_mismatch` (the new scorers span); also `score_mismatch` and `eval_mismatch` when the new scores and results differ from the stored ones | `test_rescore_without_store_has_findings` (`match`: all three; `includes`, the eval's own scorer: `event_mismatch` only) |
 | `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:566`, `_cli/log.py:629`, `log/_disposition.py`, `log/_score.py:13` | `score_mismatch` and `event_mismatch` (the score edit event) per changed sample; also `eval_mismatch` when the recomputed results differ (not for an edit of a score's explanation only, or with `recompute_metrics=False`) | `test_log_change_after_run` |
 | `invalidate_samples()`, `uninvalidate_samples()` and `write_eval_log` | `log/_edit.py:202`, `log/_edit.py:229` | nothing: invalidation is not compared | `test_log_change_after_run[invalidate]`; uninvalidate none: known gap |
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
 | Viewer delete (`delete_log`) | `_view/common.py:520` | `missing_eval_file` | `test_delete_eval_file[viewer]` |
 | Mid-run config update (`inspect ctl config`) | `_eval/task/log.py:1115`, `log/_recorders/eval.py:285` | nothing expected: `config_updates` is written before the eval closing record and is not compared | none: known gap |
-| Eval with `log_format="json"` | `log/_recorders/json.py` | `missing_eval_file`: the validator reads only `.eval` files | `test_json_log_format_fails_validation` |
+| Eval with `log_format="json"` | `log/_recorders/json.py` | `missing_eval_file`: the checker reads only `.eval` files | `test_json_log_format_has_findings` |
 | `inspect log convert` `.eval` to `.eval` | `log/_convert.py:104` | nothing expected | none: known gap |
-| `inspect log convert-chunked` | `_cli/log.py:231`, `log/_recorders/chunked/convert.py:170` | `unstored_sample` for each chunk member, `missing_sample` for each sample | `test_convert_chunked_fails_validation` |
-| Shard merge (`merge_eval_log_shards()`, `inspect log merge-shards`) | `log/_shards/_api.py:72`, `_cli/log_merge_shards.py` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)); with `delete_shards` (`--delete-shards`, which `eval_set()` tells users to run), also `missing_eval_file` for each deleted shard | `test_shard_merge_fails_validation` |
+| `inspect log convert-chunked` | `_cli/log.py:231`, `log/_recorders/chunked/convert.py:170` | `unstored_sample` for each chunk member, `missing_sample` for each sample | `test_convert_chunked_has_findings` |
+| Shard merge (`merge_eval_log_shards()`, `inspect log merge-shards`) | `log/_shards/_api.py:72`, `_cli/log_merge_shards.py` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)); with `delete_shards` (`--delete-shards`, which `eval_set()` tells users to run), also `missing_eval_file` for each deleted shard | `test_shard_merge_has_findings` |
 | Checkpoint resume | none | not checked (see Not handled in [Known limits](#known-limits)) | none |
 
 `Transcript._event_updated` callers. A caller that updates a pending event
@@ -509,50 +509,50 @@ gives nothing; one that updates a complete event can give
 
 | Caller | Honest run gives | Test |
 |---|---|---|
-| `model/_model.py:1401` (timing) | nothing: same record | `test_agent_eval_validates`, `test_samples_at_once_validate` |
+| `model/_model.py:1401` (timing) | nothing: same record | `test_agent_eval_has_no_findings`, `test_samples_at_once_have_no_findings` |
 | `model/_model.py:1453` (sidecar `act_on_judgment`) | undetermined | none |
 | `_sentinel/_sidecar/_judging.py:98` | undetermined | none |
 | `_sentinel/_dispatch.py:411` (`covered_message`) | `late_event_version` | `test_bridged_human_decision_against_tamper_evident_store` |
 | `agent/_bridge/types.py:728` (`message_id`) | `late_event_version` when tools are called one at a time | `test_host_tools_against_tamper_evident_store[serial]` |
 | `agent/_bridge/util.py:1840` (`agent_tool_call_ids`) | undetermined | none |
 | `agent/_bridge/sandbox/host_tool.py:451` | nothing: pending | `test_host_tools_against_tamper_evident_store` |
-| `model/_call_tools.py:595, 643, 732, 787, 855` | nothing: pending | 643: `test_agent_eval_validates`; others (cancel, timeout) none: known gap |
+| `model/_call_tools.py:595, 643, 732, 787, 855` | nothing: pending | 643: `test_agent_eval_has_no_findings`; others (cancel, timeout) none: known gap |
 | `model/_model.py:2762` (an error clears pending) | nothing expected | none: known gap |
-| `model/_stream.py:396, 509` | nothing: pending | `test_streaming_eval_validates` |
+| `model/_stream.py:396, 509` | nothing: pending | `test_streaming_eval_has_no_findings` |
 | `log/_samples.py:796` | nothing: pending | every store eval |
 | `util/_subtask.py:149` | nothing expected: pending | none: known gap |
 | `agent/_acp/transport_live.py:1374` | nothing expected | none: known gap |
 
-## Validation edge cases
+## Tamper-check edge cases
 
 The user docs (`docs/tamper-evident-logs.qmd`) give one line for each of
 these cases. This section has the full text.
 
 ### Lost samples and closing records
 
-- **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the validator reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the validator reports `missing_sample`. A finished `.eval` file must have its eval closing record, or the validator reports `missing_eval_closing`. Each attempt and eval with no closing record is also listed as `stopped`, and the validator still checks every record that it wrote.
+- **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the checker reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the checker reports `missing_sample`. A finished `.eval` file must have its eval closing record, or the checker reports `missing_eval_closing`. Each attempt and eval with no closing record is also listed as `stopped`, and the checker still checks every record that it wrote.
 
-- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the validator reports `unstored_sample` for a run that was not changed. If the failed write is one of the sample's last writes, in `close()` (its last rows or its closing record), the sample is not logged and the eval stops with status `error`. Its eval closing record is written, and the validator lists the attempt as `stopped` with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) gives `missing_eval_closing` in the same way.
+- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the checker reports `unstored_sample` for a run that was not changed. If the failed write is one of the sample's last writes, in `close()` (its last rows or its closing record), the sample is not logged and the eval stops with status `error`. Its eval closing record is written, and the checker lists the attempt as `stopped` with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) gives `missing_eval_closing` in the same way.
 
-- **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `missing_eval_closing` (with its status) and `unstored_sample` for each of those samples. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then validates with no finding (`test_eval_retry_of_crashed_log`).
+- **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `missing_eval_closing` (with its status) and `unstored_sample` for each of those samples. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then gives no finding (`test_eval_retry_of_crashed_log`).
 
 ### Attempts and evals that stop
 
-- **An attempt or eval that stops writing.** A compromised process can stop writing a sample attempt before its closing record. The validator lists the attempt as `stopped` and does not compare its events with the `.eval` file. If the sample is not in the `.eval` file, or the process writes a later attempt of the sample with a closing record, the stopped attempt's events show only in the store. In the same way, an eval with no closing record and a `.eval` file that is not finished is listed as `stopped`, and its status, stats and results are not compared.
+- **An attempt or eval that stops writing.** A compromised process can stop writing a sample attempt before its closing record. The checker lists the attempt as `stopped` and does not compare its events with the `.eval` file. If the sample is not in the `.eval` file, or the process writes a later attempt of the sample with a closing record, the stopped attempt's events show only in the store. In the same way, an eval with no closing record and a `.eval` file that is not finished is listed as `stopped`, and its status, stats and results are not compared.
 
 ```
 stopped LdM2ww.../s0.1/1: No closing record: cut short, or its host stopped writing.
 ```
 
-The line means that the store has no closing record for the attempt or the eval. The attempt or the eval was cut short, for example by a cancel, an error in another sample, a crash or a retry, or its host stopped writing. The validator still checks every record that it wrote. An eval that stopped before it wrote its `.eval` file has only this line.
+The line means that the store has no closing record for the attempt or the eval. The attempt or the eval was cut short, for example by a cancel, an error in another sample, a crash or a retry, or its host stopped writing. The checker still checks every record that it wrote. An eval that stopped before it wrote its `.eval` file has only this line.
 
-- **A sample that a retry stopped running.** A retry copies the samples that the earlier eval completed with an error into its `.eval` file before it runs them again. If the retry stops writing such a sample, its `.eval` file can keep the earlier eval's copy. The validator compares that copy with the records of the nearest earlier eval that closed the sample, so the retry's own stored events for the sample are not compared. The retry's attempt is listed as `stopped`.
+- **A sample that a retry stopped running.** A retry copies the samples that the earlier eval completed with an error into its `.eval` file before it runs them again. If the retry stops writing such a sample, its `.eval` file can keep the earlier eval's copy. The checker compares that copy with the records of the nearest earlier eval that closed the sample, so the retry's own stored events for the sample are not compared. The retry's attempt is listed as `stopped`.
 
-- **What a `stopped` line means.** How to interpret a stopped attempt or eval is an open question. It can come from an honest cancel or crash, but a compromised host can also stop writing to hide what a sample did. The validator lists it and does not decide. The same applies to a `not_logged` line.
+- **What a `stopped` line means.** How to interpret a stopped attempt or eval is an open question. It can come from an honest cancel or crash, but a compromised host can also stop writing to hide what a sample did. The checker lists it and does not decide. The same applies to a `not_logged` line.
 
 ### Samples not logged by an eval that stopped
 
-- **Samples deleted from the `.eval` file of an eval that stopped.** Inspect writes samples to the `.eval` file in groups of several samples (the `log_buffer` option), not one at a time. So when an honest eval host dies, the store usually has closed samples that are not in the file. When an eval has no closing record and its `.eval` file has the status `started`, the validator lists each closed sample that is not in the file as `not_logged`. So if someone deletes samples from the `.eval` file of such an eval, the validator shows a `not_logged` line for each sample, not a finding. A sample that such an eval copied from an earlier eval's log shows no line at all, because only the eval closing record lists those samples. An eval with no closing record, no closed sample attempt and no `.eval` file is listed only as `stopped`. An eval with a closed sample attempt and no `.eval` file is a `missing_eval_file` finding, because an honest eval writes its `.eval` file before any sample runs.
+- **Samples deleted from the `.eval` file of an eval that stopped.** Inspect writes samples to the `.eval` file in groups of several samples (the `log_buffer` option), not one at a time. So when an honest eval host dies, the store usually has closed samples that are not in the file. When an eval has no closing record and its `.eval` file has the status `started`, the checker lists each closed sample that is not in the file as `not_logged`. So if someone deletes samples from the `.eval` file of such an eval, the checker shows a `not_logged` line for each sample, not a finding. A sample that such an eval copied from an earlier eval's log shows no line at all, because only the eval closing record lists those samples. An eval with no closing record, no closed sample attempt and no `.eval` file is listed only as `stopped`. An eval with a closed sample attempt and no `.eval` file is a `missing_eval_file` finding, because an honest eval writes its `.eval` file before any sample runs.
 
 ```
 not_logged LdM2ww.../s0.1/1: Closed, not in the .eval file: the eval stopped before it logged the sample.
@@ -562,7 +562,7 @@ The line means that the sample attempt wrote its closing record, and the eval st
 
 ### Evals with no `.eval` file that a later eval names
 
-- **A deleted `.eval` file of an eval that a later eval names.** When a later eval's start record names an eval as the one it retried, the validator does not report a missing `.eval` file for the earlier eval. It lists the eval as `prior_without_file`, which does not change the exit code. Eval-host keys can forge a later eval that names any eval. So when someone deletes the `.eval` file of any eval, successful or not, and forges such an eval, the deletion shows only in this list, not as a finding. If the forged eval has its own records of the same samples, the validator compares the samples with these records, not with the records of the earlier eval. The earlier eval's records stay in the store.
+- **A deleted `.eval` file of an eval that a later eval names.** When a later eval's start record names an eval as the one it retried, the checker does not report a missing `.eval` file for the earlier eval. It lists the eval as `prior_without_file`, which does not change the exit code. Eval-host keys can forge a later eval that names any eval. So when someone deletes the `.eval` file of any eval, successful or not, and forges such an eval, the deletion shows only in this list, not as a finding. If the forged eval has its own records of the same samples, the checker compares the samples with these records, not with the records of the earlier eval. The earlier eval's records stay in the store.
 
 An eval with no `.eval` file that a later eval names as its prior eval also shows as one line before the count. It is not a finding. Make sure that you ran the later eval as a retry of the eval, because eval-host keys can forge the later eval:
 
@@ -570,43 +570,43 @@ An eval with no `.eval` file that a later eval names as its prior eval also show
 prior_without_file MBjNiQ...: No .eval file; EMhV3K... names it as its prior eval.
 ```
 
-`eval_set()` deletes the `.eval` file of a failed attempt after its retry (`retry_cleanup`, on by default). This does not cause a finding: the retry's records name the failed attempt's eval, and the validator still uses that eval's records to check the samples that the retry reused. The validator lists the failed attempt's eval as `prior_without_file`.
+`eval_set()` deletes the `.eval` file of a failed attempt after its retry (`retry_cleanup`, on by default). This does not cause a finding: the retry's records name the failed attempt's eval, and the checker still uses that eval's records to check the samples that the retry reused. The checker lists the failed attempt's eval as `prior_without_file`.
 
 ### Samples a retry copied
 
-- **Samples a retry copied.** A retry copies the samples that it selects from the earlier eval's log into its own before it runs any sample, with or without an error. A dataset that adds samples while it runs, with `limit` set, copies each one when it admits it. The retry's eval closing record lists each sample in its `.eval` file when it finished, the copies included, and each one must still be in that file, or the validator reports `missing_sample`. A sample in the file that the list does not have, such as one of the earlier eval's samples that a narrower retry did not select, is an `unstored_sample` finding. A copy that the retry ran again and closed is compared through that attempt instead. A retry with no eval closing record has no list, so a copied sample deleted from its `.eval` file, or added to it, is not reported.
+- **Samples a retry copied.** A retry copies the samples that it selects from the earlier eval's log into its own before it runs any sample, with or without an error. A dataset that adds samples while it runs, with `limit` set, copies each one when it admits it. The retry's eval closing record lists each sample in its `.eval` file when it finished, the copies included, and each one must still be in that file, or the checker reports `missing_sample`. A sample in the file that the list does not have, such as one of the earlier eval's samples that a narrower retry did not select, is an `unstored_sample` finding. A copy that the retry ran again and closed is compared through that attempt instead. A retry with no eval closing record has no list, so a copied sample deleted from its `.eval` file, or added to it, is not reported.
 
 ## Known limits
 
-What a pass shows:
+What no findings shows:
 
-- A pass shows that the `.eval` file matches what was stored. It does not
+- No findings shows that the `.eval` file matches what was stored. It does not
   show that the run was honest.
 - A process compromised while the eval runs knows the nonce. It can write
   false events, a later attempt, a fake retry that names a real eval, or a
   rescore. Events that a sample recorded after its last confirmed write and
   before the compromise are not protected.
 - A compromised eval host can write the records of an eval that never ran.
-  The validator reports it only if no `.eval` file has its eval id.
+  The checker reports it only if no `.eval` file has its eval id.
 - A retry's `prior_eval_id` is a claim by the retry's eval host. The earlier
   eval's records are protected, so a wrong id gives a finding for each
   reused sample.
-- The validator does not compare the eval spec and plan, each sample's
+- The checker does not compare the eval spec and plan, each sample's
   messages, output and error, the sample summaries' fields other than
   their scores, the score reductions, invalidation,
   `log_updates`, or the eval's error.
-- The validator reads only `.eval` files (`_eval_files` lists
+- The checker reads only `.eval` files (`_eval_files` lists
   `formats=["eval"]`). A `.json` log in the log directory, such as a copy
   with edited scores, is not checked and gives no finding.
 
 Stopped runs:
 
 - A `stopped` line can be an honest cancel or crash, or a compromised host
-  that stopped writing. The validator does not decide, and the same applies
+  that stopped writing. The checker does not decide, and the same applies
   to `not_logged`. A stopped attempt's events, and a stopped eval's status,
   stats and results, are not compared with the `.eval` file.
 - A retry that stops while it runs a sample again can keep the earlier
-  eval's copy. The validator compares that copy with the nearest earlier
+  eval's copy. The checker compares that copy with the nearest earlier
   eval that closed the sample, so the retry's own stored events for the
   sample are not compared.
 - A sample deleted from the `.eval` file of an eval that stopped (no eval
@@ -615,8 +615,8 @@ Stopped runs:
   line.
 - In the same case (no eval closing record, `.eval` file still `started`),
   a summary row for a sample listed as `not_logged` is not checked: the
-  validator skips the sample before the summary checks. An added row with
-  any scores passes, and `samples_df` and the viewer list the sample with
+  checker skips the sample before the summary checks. An added row with
+  any scores gives no finding, and `samples_df` and the viewer list the sample with
   those scores. An honest run writes a sample and its summary row in the
   same flush, so an honest `not_logged` sample has no summary row.
 - A retry with no eval closing record has no `logged` list, so a copied
@@ -633,25 +633,25 @@ Rescores:
 
 - A rescore is a claim by whoever held the eval's nonce and could add to the
   store. A nonce once handed out works for every later rescore of the eval.
-  The validator lists each rescore and does not vouch for it.
+  The checker lists each rescore and does not vouch for it.
 - If a retry was not rescored, a sample it reused can be replaced with the
   earlier eval's copy from before or after one of that eval's rescores, and
-  the validator passes it. `rescore_mismatch` compares only the rescores of
+  the checker finds nothing. `rescore_mismatch` compares only the rescores of
   the file's own eval, because the store does not record which rescores a
   retry's copy came with.
 - A nonce holder's rescore sample record whose events are not one top-level
   scorers span, or an overwrite whose sample has a scorers span with a
-  parent that is not in the events, stops the validator with an error in
+  parent that is not in the events, stops the checker with an error in
   `_get_updated_events` when a `.eval` sample names that rescore. Removing
   that marker from the `.eval` sample clears it.
 - A rescored `.eval` file put back to its copy from before the rescore
-  passes: that copy names no rescore (or an earlier one), and matches the
+  gives no finding: that copy names no rescore (or an earlier one), and matches the
   original run's records. The rescore shows only as a `rescored` line. The
   store does not record which rescore a `.eval` file must name.
-- A rescore without the store option fails validation, as any other change
+- A rescore without the store option gives findings, as any other change
   to the scores or events does.
-- The rescore does not validate its input. An input edited before the
-  rescore still gives a finding, because the validator checks the sample's
+- The rescore does not check its input. An input edited before the
+  rescore still gives a finding, because the checker checks the sample's
   other events and kept scores against the original records. An edit that
   the rescore replaces, such as a score that an overwrite drops, leaves
   nothing in the output to report.
@@ -672,12 +672,12 @@ Honest runs that give a finding:
   [Lost samples and closing records](#lost-samples-and-closing-records)).
 - `logged` comes from the recorder's sample summaries. If an admission copy
   writes the sample to the `.eval` file and then fails to write its summary,
-  and the retry still finishes, the sample is not listed, and the validator
+  and the retry still finishes, the sample is not listed, and the checker
   reports `unstored_sample` and `summary_mismatch`. A review found the failed summary write with
   fault injection.
 - An event that the sample buffer cannot insert (a full disk, a database
   error), or that skips the buffer because a worker thread logged a warning
-  during the sample, never reaches the store. The validator reports
+  during the sample, never reaches the store. The checker reports
   `event_mismatch`.
 - A scaffold that calls bridged host tools one at a time gives
   `late_event_version` (see [Answers, 1](#1-no-legitimate-late-event-versions)).
@@ -690,27 +690,27 @@ Honest runs that give a finding:
   `recompute_metrics=False`) (`test_log_change_after_run`).
 - `inspect log convert-chunked` gives `unstored_sample` for each chunk
   member and `missing_sample` for each sample
-  (`test_convert_chunked_fails_validation`).
+  (`test_convert_chunked_has_findings`).
 - An eval run with `log_format="json"` gives `missing_eval_file`
-  (`test_json_log_format_fails_validation`).
+  (`test_json_log_format_has_findings`).
 - A merged shard log gives `unstored_eval`, and with `delete_shards`
   (`inspect log merge-shards --delete-shards`) also `missing_eval_file` for
-  each deleted shard (`test_shard_merge_fails_validation`).
+  each deleted shard (`test_shard_merge_has_findings`).
 - A tool that changes the eval's status, stats or results after the run
   gives `eval_mismatch`.
 
 Not handled:
 
 - Merged shard logs, and samples removed during the run.
-- Checkpoint resume: the validator does not check a resumed sample's
+- Checkpoint resume: the checker does not check a resumed sample's
   restored state against the earlier eval's records.
-- Validation cost: the validator reads every record of every eval under the
+- Cost of a check: the checker reads every record of every eval under the
   prefix, with one S3 request per record.
 - A forged event row that is not JSON, or not a JSON object, and that a
   later version of the same event replaced, is not parsed by
   `rebuild_events`.
   `_event_version_problems` then raises outside `UnreadableRecordError`, so
-  `inspect validate` exits with 1 and a traceback, not an error that names
+  `inspect log tamper-check` exits with 1 and a traceback, not an error that names
   the record.
 - The sentinel sidecar's output and timing updates can be late versions when
   sub-agents of one sample run at once (code reading, not run).
@@ -721,19 +721,19 @@ Not handled:
 
 #### 1. No legitimate late event versions
 
-The validator flags any version of an event that comes in a later record
+The checker flags any version of an event that comes in a later record
 than one where the event was stored complete (not `pending`).
 `test_late_event_version_flagged` shows that the rule flags a late version
 and accepts pending-then-complete and several versions in one record.
 
 No late version was found in:
 
-- `test_agent_eval_validates`: a react agent with two sub-agents run as
+- `test_agent_eval_has_no_findings`: a react agent with two sub-agents run as
   tools in one parallel stage, 1 sample. The test also asserts that some
   tool events were stored pending and completed in a later record.
-- `test_samples_at_once_validate`: the same agent, 3 samples x 2 epochs
+- `test_samples_at_once_have_no_findings`: the same agent, 3 samples x 2 epochs
   run at once.
-- `test_streaming_eval_validates`: pending model versions with partial
+- `test_streaming_eval_has_no_findings`: pending model versions with partial
   output, then the complete version.
 - `test_host_tools_against_tamper_evident_store[parallel]`: bridged host tools
   called two at a time.
@@ -789,9 +789,9 @@ any subscriber sees it: `BaseEvent.model_post_init` sets it unless the event
 is read from a log, `Transcript._event` calls `_ensure_event_key` before it
 notifies subscribers, and restored checkpoint events get uuids in
 `_normalize_seeded_events`. So the `event.event.uuid or uuid()` fallback in
-`SampleBufferDatabase` does not fire for sample events. A validator check
+`SampleBufferDatabase` does not fire for sample events. A checker check
 that each row's `event_id` equals the event's `uuid` found no case in any
-run. The rebuild and the late-version check go by row id, so the validator
+run. The rebuild and the late-version check go by row id, so the checker
 does not check this.
 
 #### 3. Rebuilt samples match samples logged from memory
@@ -875,7 +875,7 @@ admin: delete that version after shortening                  refused (never shor
 admin: suspend versioning on an Object Lock bucket           refused (InvalidBucketState)  allowed
 policy Deny if s3:if-none-match is Null: put without header  refused (403)                 refused (403)
 policy Deny if s3:if-none-match is Null: put with header     allowed                       refused (403)
-validator: list versions, Prefix with '/'                    allowed                       refused (SignatureDoesNotMatch)
+checker: list versions, Prefix with '/'                    allowed                       refused (SignatureDoesNotMatch)
 host: put key with '%' in it                                 allowed                       refused (SignatureDoesNotMatch)
 ```
 
@@ -892,7 +892,7 @@ host: put key with '%' in it                                 allowed            
   change settings. moto files the Object Lock settings read under
   `s3:ListBucket`, so the moto eval host user can also list.
 - moto's signature check fails for a `/` in a list Prefix and for a `%` in a
-  key. The validator lists without the trailing `/` and filters. The moto
+  key. The checker lists without the trailing `/` and filters. The moto
   tests use sample ids that need no encoding, and a unit test covers the
   encoding. The same check fails on a paginated listing once a prefix holds
   more than 1,000 versions, so tests use a new prefix per run.

@@ -37,10 +37,10 @@ class RecordVersion(NamedTuple):
 
 
 class TamperEvidentStore(abc.ABC):
-    """A store that keeps every record an eval adds, with what the validator reads.
+    """A store that keeps every record an eval adds, with what the checker reads.
 
     The eval host may add records, and must not read, overwrite or delete
-    them. The validator reads, from outside the eval. Methods are
+    them. The checker reads, from outside the eval. Methods are
     synchronous: the writer runs them in worker threads, at the same time
     from many samples, so ``write`` must be thread safe.
 
@@ -74,7 +74,7 @@ class TamperEvidentStore(abc.ABC):
     def read(self, key: str, version: str | None) -> bytes:
         """The value pinned by ``version``, or the current value when None.
 
-        Raise on any failure: the validator stops.
+        Raise on any failure: the checker stops.
         """
 
 

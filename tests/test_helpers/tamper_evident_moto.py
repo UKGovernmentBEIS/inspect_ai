@@ -11,7 +11,7 @@ in-process server other tests use). Creates three users:
   moto files ``GET ?object-lock`` under ``s3:ListBucket`` (real S3:
   ``s3:GetBucketObjectLockConfiguration``), so the user also gets
   ``s3:ListBucket`` here.
-- ``validator``: read-only.
+- ``checker``: read-only.
 
 The bucket has no policy: moto does not evaluate the ``s3:if-none-match``
 condition key, so a policy that denies a put without the header denies
@@ -35,10 +35,10 @@ import boto3
 import httpx
 
 from inspect_ai.log._tamper_evident._s3 import S3Store
-from inspect_ai.log._tamper_evident._validate import (
+from inspect_ai.log._tamper_evident._tamper_check import (
     FindingKind,
-    ValidationReport,
-    validate_store,
+    TamperCheckReport,
+    tamper_check_store,
 )
 
 BUCKET = "tamper-evident-store"
@@ -68,7 +68,7 @@ class Keys:
 
 
 class CliResult(NamedTuple):
-    """Exit code and output (stdout and stderr) of `inspect validate`."""
+    """Exit code and output (stdout and stderr) of `inspect log tamper-check`."""
 
     command: list[str]
     exit_code: int
@@ -111,7 +111,7 @@ class MotoStore:
     endpoint: str
     admin: Keys
     evalhost: Keys
-    validator: Keys
+    checker: Keys
     url: str = f"s3://{BUCKET}/evals"
 
     @property
@@ -138,26 +138,27 @@ class MotoStore:
             **keys.env(),
         }
 
-    def validate(self, log_dir: str | Path) -> ValidationReport:
-        """Validate in process, with the validator's keys."""
-        return validate_store(
-            S3Store(self.url, self.client(self.validator)), str(log_dir)
+    def tamper_check(self, log_dir: str | Path) -> TamperCheckReport:
+        """Run the tamper check in process, with the checker's keys."""
+        return tamper_check_store(
+            S3Store(self.url, self.client(self.checker)), str(log_dir)
         )
 
-    def validate_cli(self, log_dir: str | Path) -> CliResult:
-        """Run `inspect validate LOG_DIR --store URL` in a subprocess, with the validator's keys."""
+    def tamper_check_cli(self, log_dir: str | Path) -> CliResult:
+        """Run `inspect log tamper-check LOG_DIR --store URL` in a subprocess, with the checker's keys."""
         command = [
             sys.executable,
             "-m",
             "inspect_ai",
-            "validate",
+            "log",
+            "tamper-check",
             str(log_dir),
             "--store",
             self.url,
         ]
         result = subprocess.run(
             command,
-            env={**os.environ, **self.env(self.validator), "COLUMNS": "200"},
+            env={**os.environ, **self.env(self.checker), "COLUMNS": "200"},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -170,7 +171,7 @@ class MotoStore:
 
         Real S3 refuses this under COMPLIANCE retention, for every user. moto
         lets the admin shorten the retention first, so the tests use it to show
-        what the validator sees when a record is gone.
+        what the checker sees when a record is gone.
         """
         s3 = self.client(self.admin)
         full_key = f"{self.prefix}/{key}"
@@ -263,9 +264,9 @@ def moto_tamper_evident_store() -> Iterator[MotoStore]:
                 },
             ),
         )
-        validator = user(
+        checker = user(
             iam(admin),
-            "validator",
+            "checker",
             _policy(
                 {
                     "Effect": "Allow",
@@ -278,7 +279,7 @@ def moto_tamper_evident_store() -> Iterator[MotoStore]:
                 }
             ),
         )
-        store = MotoStore(endpoint, admin, evalhost, validator)
+        store = MotoStore(endpoint, admin, evalhost, checker)
         s3 = store.client(admin)
         s3.create_bucket(Bucket=BUCKET, ObjectLockEnabledForBucket=True)
         s3.put_object_lock_configuration(

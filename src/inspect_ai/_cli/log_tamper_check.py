@@ -1,4 +1,4 @@
-"""`inspect validate`: check .eval files against the tamper-evident store."""
+"""`inspect log tamper-check`: look for evidence of tampering in .eval files and the tamper-evident store."""
 
 import click
 
@@ -6,13 +6,13 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.log._log import EvalResults
 
 
-@click.command("validate")
+@click.command("tamper-check")
 @click.argument("log_dir", type=str, required=False)
 @click.option(
     "--store",
     type=str,
     required=True,
-    envvar="INSPECT_VALIDATE_STORE",
+    envvar="INSPECT_TAMPER_CHECK_STORE",
     help="URL of the tamper-evident store (s3://bucket/prefix). Taken from this option, "
     "never from a .eval file. Use one prefix per log directory: every eval "
     "under the prefix with no .eval file in LOG_DIR is reported.",
@@ -29,22 +29,23 @@ from inspect_ai.log._log import EvalResults
     "with the nonce can rescore the eval, so give it only to the host that "
     "runs the rescore.",
 )
-def validate_command(
+def tamper_check_command(
     log_dir: str | None,
     store: str,
     nonce_eval_id: str | None,
 ) -> None:
-    """Check tamper-evident logs: compare the .eval files in LOG_DIR with the tamper-evident store.
+    """Look for evidence of tampering: compare the .eval files in LOG_DIR with the tamper-evident store.
 
     Also checks the tamper-evident store's settings and records. Exits non-zero on
-    any finding. A pass covers the .eval fields the store holds (see the success line),
-    not that the run was honest: records written after a compromise pass too.
+    any finding. With no findings, the .eval fields the store holds match it (see
+    the output), which does not show that the run was honest: records written
+    after a compromise match too.
     """
     from inspect_ai.log._tamper_evident import store_from_url
-    from inspect_ai.log._tamper_evident._validate import (
+    from inspect_ai.log._tamper_evident._tamper_check import (
         UnreadableRecordError,
         read_eval_nonce,
-        validate_store,
+        tamper_check_store,
     )
 
     try:
@@ -64,7 +65,7 @@ def validate_command(
         raise click.UsageError("Missing argument 'LOG_DIR'.")
 
     try:
-        report = validate_store(tamper_evident_store, log_dir)
+        report = tamper_check_store(tamper_evident_store, log_dir)
     except UnreadableRecordError as ex:
         raise PrerequisiteError(str(ex)) from ex
     for key in report.stopped:
@@ -99,9 +100,9 @@ def validate_command(
         f"{len(report.evals)} eval(s), {report.samples_compared} sample(s) "
         f"compared, {len(report.findings)} finding(s)."
     )
-    if not report.passed:
-        raise PrerequisiteError(summary)
-    click.echo(f"{summary}\n{CHECKED}")
+    if report.findings:
+        raise PrerequisiteError(f"{summary}\nFound evidence of tampering.")
+    click.echo(f"{summary}\nNo evidence of tampering found.\n{CHECKED}")
 
 
 def _results_line(results: EvalResults | None) -> str:
@@ -122,7 +123,8 @@ CHECKED = (
     "Not checked: everything else, including .json logs, the eval spec and "
     "plan, each sample's messages, output and error, the sample summaries' "
     "other fields, reductions, invalidation, log_updates and the eval's error.\n"
-    "A pass does not show that the run was honest."
+    "Finding no evidence of tampering does not show that the run was honest."
 )
-"""What a pass covers (see ``_validate.py``: events through the buffer
-read-back, scores and eval fields against the closing records)."""
+"""What a check with no findings covers (see ``_tamper_check.py``: events
+through the buffer read-back, scores and eval fields against the closing
+records)."""

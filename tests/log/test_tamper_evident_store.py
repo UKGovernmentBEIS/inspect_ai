@@ -2,9 +2,9 @@
 
 Runs real evals (mockllm, react agents, parallel and serial tool stages, a
 sub-agent used as a tool, two sub-agents at once, streamed output) with the
-tamper-evident store on, then validates the store and the .eval files. The
+tamper-evident store on, then runs the tamper check on the store and the .eval files. The
 tampering tests change a clean run's .eval file or store, then run the
-`inspect validate` command and check its findings. See
+`inspect log tamper-check` command and check its findings. See
 design/tamper-evident-logs-findings.md.
 """
 
@@ -53,7 +53,7 @@ from inspect_ai import (
     task,
 )
 from inspect_ai._cli.log import log_command
-from inspect_ai._cli.validate import validate_command
+from inspect_ai._cli.log_tamper_check import tamper_check_command
 from inspect_ai._control.cancel import cancel_task
 from inspect_ai._control.eval_state import get_eval_states
 from inspect_ai._eval.score import (
@@ -120,9 +120,9 @@ from inspect_ai.log._tamper_evident._store import (
     sample_key_part,
     store_from_url,
 )
-from inspect_ai.log._tamper_evident._validate import (
+from inspect_ai.log._tamper_evident._tamper_check import (
     FindingKind,
-    ValidationReport,
+    TamperCheckReport,
     _display_key,
     _event_version_problems,
     _read_eval,
@@ -184,8 +184,8 @@ def evalhost_env(moto_store: MotoStore, monkeypatch: pytest.MonkeyPatch) -> Moto
     return store
 
 
-def validate(store: MotoStore, log_dir: Path) -> ValidationReport:
-    return store.validate(log_dir)
+def tamper_check(store: MotoStore, log_dir: Path) -> TamperCheckReport:
+    return store.tamper_check(log_dir)
 
 
 def logged_samples(store: MotoStore, eval_id: str) -> list[str]:
@@ -198,17 +198,17 @@ def logged_samples(store: MotoStore, eval_id: str) -> list[str]:
     return EvalClosingRecord.model_validate_json(body).logged
 
 
-ValidateCli = Callable[..., CliResult]
+TamperCheckCli = Callable[..., CliResult]
 
 
 @pytest.fixture
-def validate_cli() -> ValidateCli:
-    """Runs `inspect validate` (a subprocess)."""
-    return MotoStore.validate_cli
+def tamper_check_cli() -> TamperCheckCli:
+    """Runs `inspect log tamper-check` (a subprocess)."""
+    return MotoStore.tamper_check_cli
 
 
 class CleanRun(NamedTuple):
-    """An agent eval with one sample, run with the store on, that validates clean."""
+    """An agent eval with one sample, run with the store on, that the tamper check finds nothing in."""
 
     store: MotoStore
     log_dir: Path
@@ -275,7 +275,7 @@ FORGED_NONCE = "0" * 64
 def clean_run(evalhost_env: MotoStore, tmp_path: Path) -> CleanRun:
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
     assert log.status == "success", log.error
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
     return CleanRun(evalhost_env, tmp_path, log)
 
 
@@ -298,17 +298,20 @@ def edit_zip_entry(path: Path, name: str, edit: Callable[[Any], Any]) -> None:
 
 
 def assert_fails_with(result: CliResult, *kinds: str) -> None:
-    """The validator failed, with exactly these finding kinds."""
+    """The check found evidence of tampering, with exactly these finding kinds."""
     assert result.exit_code != 0, result.output
     assert result.kinds() == set(kinds), result.output
-    assert f"{len(result.findings())} finding(s)." in result.output
+    assert (
+        f"{len(result.findings())} finding(s).\nFound evidence of tampering."
+        in result.output
+    )
 
 
 # --------------------------------------------------------- end-to-end runs
 
 
-def test_plain_eval_validates(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_plain_eval_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """One generate, no tools."""
     log = eval(
@@ -320,11 +323,12 @@ def test_plain_eval_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.output.endswith(
         "1 eval(s), 1 sample(s) compared, 0 finding(s).\n"
+        "No evidence of tampering found.\n"
         "Checked against the tamper-evident store: each sample's events and scores, "
         "which samples the .eval files have, and each eval's status, stats and "
         "results. Each sample summary is checked against its sample's scores.\n"
@@ -332,7 +336,7 @@ def test_plain_eval_validates(
         "plan, each sample's messages, output and error, the sample summaries' "
         "other fields, reductions, invalidation, log_updates and the eval's "
         "error.\n"
-        "A pass does not show that the run was honest.\n"
+        "Finding no evidence of tampering does not show that the run was honest.\n"
     ), result.output
 
 
@@ -394,8 +398,8 @@ def test_store_without_sample_logging_refused(
     assert "Versions" not in listing and "DeleteMarkers" not in listing
 
 
-def test_agent_eval_validates(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_agent_eval_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """An agent with tool calls and sub-agents; the paths ran."""
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
@@ -404,7 +408,7 @@ def test_agent_eval_validates(
     tools = {e.function for e in log.samples[0].events if isinstance(e, ToolEvent)}
     assert tools == {"add", "researcher", "lookup", "note", "submit"}
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert "1 eval(s), 1 sample(s) compared, 0 finding(s)." in result.output
 
@@ -415,10 +419,10 @@ def test_agent_eval_validates(
     assert any(kind == "tool" for kind, _, _ in spans), spans
 
 
-def test_evicted_sample_streamed_from_buffer_validates(
+def test_evicted_sample_streamed_from_buffer_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A sample whose events were evicted is written from the buffer DB, after its closing record."""
@@ -446,14 +450,14 @@ def test_evicted_sample_streamed_from_buffer_validates(
     assert len(events) > 3
     assert {"model", "tool"} <= {e.event for e in events}
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "1 eval(s), 1 sample(s) compared, 0 finding(s)." in result.output
 
 
-def test_samples_at_once_validate(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_samples_at_once_have_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """3 samples x 2 epochs, all at once."""
     log = run(
@@ -464,13 +468,15 @@ def test_samples_at_once_validate(
     )
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert "1 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
 
 
-def test_streaming_eval_validates(evalhost_env: MotoStore, tmp_path: Path) -> None:
-    """Streamed partial output (pending event versions) validates."""
+def test_streaming_eval_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """Streamed partial output (pending event versions) has no findings."""
 
     @modelapi(name="mockstream")
     def mockstream() -> type[ModelAPI]:
@@ -509,7 +515,7 @@ def test_streaming_eval_validates(evalhost_env: MotoStore, tmp_path: Path) -> No
         del _registry["modelapi:mockstream"]
     assert log.status == "success", log.error
 
-    report = validate(evalhost_env, tmp_path)
+    report = tamper_check(evalhost_env, tmp_path)
     assert report.findings == []
     assert report.samples_compared == 1
 
@@ -552,15 +558,15 @@ def numeric_score_run(store: MotoStore, log_dir: Path) -> EvalLog:
     return log
 
 
-def test_nan_score_validates(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_nan_score_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A NaN score and metric match the store (NaN equals NaN in JSON text)."""
     log = numeric_score_run(evalhost_env, tmp_path)
     assert log.results
     assert any(m.value != m.value for m in log.results.scores[0].metrics.values())
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
 
@@ -580,8 +586,8 @@ def fail_attempts(failures: dict[str, int]) -> Solver:
     return solve
 
 
-def test_retry_on_error_validates(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_retry_on_error_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """Attempt 1 errors and is retried: it has no closing record, so it is listed as stopped."""
     log = eval(
@@ -598,7 +604,7 @@ def test_retry_on_error_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.stopped() == [f"{log.eval.eval_id}/s0.1/1"], result.output
@@ -693,10 +699,10 @@ def retried_task_run(
     return log
 
 
-def test_eval_retry_validates(
+def test_eval_retry_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """eval_retry twice: s0 fails twice, s1 is reused from the first eval each time.
@@ -717,7 +723,7 @@ def test_eval_retry_validates(
         assert log.status == status, log.error
         assert logged_samples(evalhost_env, log.eval.eval_id) == ["s0.1", "s1.1"]
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "3 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
@@ -762,10 +768,10 @@ def cancel_in_close_task(fail: str) -> Task:
 
 
 @pytest.mark.parametrize("gated", ["2", CLOSING])
-def test_eval_retry_after_cancel_in_close_validates(
+def test_eval_retry_after_cancel_in_close_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
     gated: str,
 ) -> None:
@@ -816,7 +822,7 @@ def test_eval_retry_after_cancel_in_close_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "2 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
@@ -856,10 +862,10 @@ def stuck_hook_task(fail: str) -> Task:
     )
 
 
-def test_eval_retry_after_cancel_in_sample_end_hook_validates(
+def test_eval_retry_after_cancel_in_sample_end_hook_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """s1 fails while s0, scored and logged, waits in its sample end hook.
@@ -894,7 +900,7 @@ def test_eval_retry_after_cancel_in_sample_end_hook_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
@@ -914,10 +920,10 @@ class StuckScoreEventHook(Hooks):
             cancel_gates["hook_timed_out"].set()
 
 
-def test_eval_retry_after_cancel_in_sample_event_hook_validates(
+def test_eval_retry_after_cancel_in_sample_event_hook_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """s1 fails while s0, scored, waits for its sample event hook.
@@ -953,7 +959,7 @@ def test_eval_retry_after_cancel_in_sample_event_hook_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
 
@@ -963,8 +969,8 @@ class ModelCallSampleEndHook(Hooks):
         await get_model("mockllm/model").generate("Summarize the sample.")
 
 
-def test_model_call_in_sample_end_hook_validates(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_model_call_in_sample_end_hook_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A sample end hook calls a model after the sample closing record."""
     hooks("model_call_sample_end", "Calls a model.")(ModelCallSampleEndHook)
@@ -983,7 +989,7 @@ def test_model_call_in_sample_end_hook_validates(
         del _registry["hooks:model_call_sample_end"]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
 
@@ -997,10 +1003,10 @@ def calls_then_fails() -> Solver:
     return solve
 
 
-def test_failed_sample_with_withheld_monitor_state_validates(
+def test_failed_sample_with_withheld_monitor_state_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed, unscored sample's sidecar warning is stored before its closing record.
@@ -1043,7 +1049,7 @@ def test_failed_sample_with_withheld_monitor_state_validates(
         for e in log.samples[0].events
     )
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
 
@@ -1100,10 +1106,10 @@ def boundary_after_cancel_task(fail: str, first: bool) -> Task:
 
 
 @pytest.mark.parametrize("first", [True, False])
-def test_eval_retry_after_cancel_at_boundary_validates(
+def test_eval_retry_after_cancel_at_boundary_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
     first: bool,
 ) -> None:
@@ -1137,7 +1143,7 @@ def test_eval_retry_after_cancel_at_boundary_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "2 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
@@ -1196,7 +1202,7 @@ def fail_once_s0_hook_waits(s0_fails: bool) -> Solver:
 def test_eval_stopped_while_hook_waits_lists_stopped(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
     hook: str,
 ) -> None:
@@ -1238,7 +1244,7 @@ def test_eval_stopped_while_hook_waits_lists_stopped(
     assert not cancel_gates["hook_timed_out"].is_set()
     assert [s.id for s in log.samples or []] == ["s1"]
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     # with retry_on_error, s1's first attempt is stopped too (its retry closed)
@@ -1273,10 +1279,10 @@ def stopped_retry_task(phase: str) -> Task:
 
 @pytest.mark.parametrize("retries", [1, 2])
 @pytest.mark.parametrize("hook", ["init", "scoring"])
-def test_retry_stopped_while_hook_waits_validates(
+def test_retry_stopped_while_hook_waits_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
     hook: str,
     retries: int,
@@ -1330,7 +1336,7 @@ def test_retry_stopped_while_hook_waits_validates(
         assert {str(s.id): s.uuid for s in logged}["s0"] == s0_uuid
         retry_ids.append(log.eval.eval_id)
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert sorted(result.stopped()) == sorted(
@@ -1347,13 +1353,13 @@ def test_retry_stopped_while_hook_waits_validates(
     retry = read_eval_log(log.location)
     retry.samples = [s for s in retry.samples or [] if s.id != "s0"]
     write_eval_log(retry, retry.location)
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     assert_fails_with(result, "missing_sample")
     assert f"missing_sample {retry_ids[-1]}/s0.1:" in result.output
 
 
 def test_eval_stopped_while_retry_waits_lists_stopped(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """The eval fails while a retry waits for a free sample slot.
 
@@ -1379,7 +1385,7 @@ def test_eval_stopped_while_retry_waits_lists_stopped(
     assert log.status == "error"
     assert len(log.samples or []) == 2
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.stopped() == [f"{log.eval.eval_id}/{id}.1/1" for id in samples], (
@@ -1441,7 +1447,10 @@ eval(
 
 @pytest.mark.parametrize("crash", ["before_first_flush", "sample_not_logged"])
 def test_eval_host_crash_lists_stopped(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli, crash: str
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    crash: str,
 ) -> None:
     """The eval's process exits partway, as when its host dies.
 
@@ -1466,8 +1475,8 @@ def test_eval_host_crash_lists_stopped(
         log = read_eval_log(eval_file)
         assert log.status == "started" and not log.samples
 
-    (eval_id,) = validate(evalhost_env, tmp_path).evals
-    result = validate_cli(evalhost_env, tmp_path)
+    (eval_id,) = tamper_check(evalhost_env, tmp_path).evals
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.stopped() == [eval_id], result.output
@@ -1478,7 +1487,7 @@ def test_eval_host_crash_lists_stopped(
 
 
 def test_eval_host_crash_eval_file_deleted(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """The eval's process exits after a sample closed, and its .eval file is deleted.
 
@@ -1502,8 +1511,8 @@ def test_eval_host_crash_eval_file_deleted(
     (eval_file,) = tmp_path.glob("*.eval")
     eval_file.unlink()
 
-    (eval_id,) = validate(evalhost_env, tmp_path).evals
-    result = validate_cli(evalhost_env, tmp_path)
+    (eval_id,) = tamper_check(evalhost_env, tmp_path).evals
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {eval_id}:" in result.output
     assert result.stopped() == [eval_id], result.output
@@ -1560,7 +1569,7 @@ def crash_task():
 def test_eval_retry_of_crashed_log(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     case: Literal[
         "retry",
         "retry_fails",
@@ -1576,7 +1585,7 @@ def test_eval_retry_of_crashed_log(
     Recovery writes `<name>-recovered.eval` from the sample buffer, with the
     crashed eval's id, outside the store's closing path. An eval_retry that
     succeeds removes it, and so does eval_set's final sweep (retry_cleanup, the
-    default) whether its retry succeeds or fails; the log dir then validates
+    default) whether its retry succeeds or fails; the log dir then checks
     clean. A recovered file that stays (an eval_retry that fails,
     incomplete_action="error", eval_set with retry_cleanup=False, or recover
     alone) is finished, but the crashed eval wrote no eval closing record and
@@ -1649,7 +1658,7 @@ def test_eval_retry_of_crashed_log(
         for f in log_dir.glob("*-recovered.eval")
     ] == ([recovered_status] if recovered_status else [])
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     if recovered_status is None:
         assert result.exit_code == 0, result.output
         assert result.findings() == [], result.output
@@ -1669,10 +1678,10 @@ def test_eval_retry_of_crashed_log(
         ], result.output
 
 
-def test_task_retry_attempts_validates(
+def test_task_retry_attempts_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """task_retry_attempts: the second eval reuses s1 from the first."""
@@ -1690,16 +1699,16 @@ def test_task_retry_attempts_validates(
     assert log.status == "success", log.error
     assert logged_samples(evalhost_env, log.eval.eval_id) == ["s0.1", "s1.1"]
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     assert result.exit_code == 0, result.output
     assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
 
 
 @pytest.mark.parametrize("retry_cleanup", [True, False])
-def test_eval_set_retry_validates(
+def test_eval_set_retry_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
     retry_cleanup: bool,
 ) -> None:
@@ -1725,7 +1734,7 @@ def test_eval_set_retry_validates(
     assert len(list(log_dir.glob("*.eval"))) == (1 if retry_cleanup else 2)
     assert logged_samples(evalhost_env, logs[0].eval.eval_id) == ["s0.1", "s1.1"]
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     assert result.exit_code == 0, result.output
     compared = 2 if retry_cleanup else 4
     assert f"2 eval(s), {compared} sample(s) compared, 0 finding(s)." in result.output
@@ -1737,10 +1746,10 @@ def test_eval_set_retry_validates(
     [({}, {"sample_id": ["s0"]}), ({"epochs": 2}, {"epochs": 1})],
     ids=["sample_id", "epochs"],
 )
-def test_eval_set_narrower_retry_validates(
+def test_eval_set_narrower_retry_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
     first: dict[str, Any],
     retry: dict[str, Any],
@@ -1773,7 +1782,7 @@ def test_eval_set_narrower_retry_validates(
         ["s0.1"] if "sample_id" in retry else ["s0.1", "s1.1"]
     )
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
 
@@ -1781,7 +1790,7 @@ def test_eval_set_narrower_retry_validates(
 def test_add_prior_sample_to_narrower_retry(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """The earlier eval's s1 added to a retry that selected only s0.
@@ -1810,7 +1819,7 @@ def test_add_prior_sample_to_narrower_retry(
     retry.samples.append(next(s for s in first.samples or [] if s.id == "s1"))
     write_eval_log(retry, retry.location)
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     assert_fails_with(result, "unstored_sample")
     assert f"unstored_sample {retry.eval.eval_id}/s1.1:" in result.output
     assert "eval closing record" in result.output
@@ -1865,7 +1874,7 @@ def failed_limited_feed(store: MotoStore, log_dir: Path) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("limit", [2, 3])
-def test_eval_set_limited_feed_retry_validates(
+def test_eval_set_limited_feed_retry_has_no_findings(
     evalhost_env: MotoStore, tmp_path: Path, limit: int
 ) -> None:
     """A limited dynamic feed's retry lists the samples it admitted.
@@ -1878,11 +1887,11 @@ def test_eval_set_limited_feed_retry_validates(
     assert logged_samples(evalhost_env, logs[0].eval.eval_id) == [
         f"{id}.1" for id in range(1, limit + 1)
     ]
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
 
 
 @pytest.mark.parametrize("interrupt", ["error", "cancel"])
-def test_eval_set_limited_feed_retry_interrupted_copy_validates(
+def test_eval_set_limited_feed_retry_interrupted_copy_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1920,7 +1929,7 @@ def test_eval_set_limited_feed_retry_interrupted_copy_validates(
     final = read_eval_log(logs[0].location)
     assert [s.id for s in final.samples or []] == [1]
     assert logged_samples(evalhost_env, final.eval.eval_id) == ["1.1"]
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
 
 
 def shrinking_feed_task(failing: dict[str, bool]) -> Task:
@@ -1979,13 +1988,13 @@ def test_eval_set_retry_pruned_sample_not_copied(
     final = read_eval_log(logs[0].location)
     assert sorted(s.id for s in final.samples or []) == [1, 2]
     assert logged_samples(evalhost_env, final.eval.eval_id) == ["1.1", "2.1"]
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
 
 
 def test_edit_reused_sample(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """A retry's reused sample edited: compared with the earlier eval's records."""
@@ -1997,7 +2006,7 @@ def test_edit_reused_sample(
         tamper_evident_store=evalhost_env.url,
     )[0]
     assert retry.status == "success", retry.error
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
 
     retry = read_eval_log(retry.location)
     assert retry.samples
@@ -2006,7 +2015,7 @@ def test_edit_reused_sample(
     score_event.score.value = "I"
     write_eval_log(retry, retry.location)
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "event_mismatch")
     assert f"event_mismatch {retry.eval.eval_id}/s1.1:" in result.output
     assert f"reused from {log.eval.eval_id}" in result.output
@@ -2015,7 +2024,7 @@ def test_edit_reused_sample(
 def test_add_sample_to_retry(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """A sample added to a retry's .eval: no eval in the chain ran it."""
@@ -2036,7 +2045,7 @@ def test_add_sample_to_retry(
     retry.samples.append(added)
     write_eval_log(retry, retry.location)
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "unstored_sample")
     assert f"unstored_sample {retry.eval.eval_id}/s2.1:" in result.output
     assert f"prior eval {log.eval.eval_id}" in result.output
@@ -2045,7 +2054,7 @@ def test_add_sample_to_retry(
 def test_delete_reused_sample(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """s1 deleted from a retry of a retry: the first eval closed it without an error."""
@@ -2064,7 +2073,7 @@ def test_delete_reused_sample(
     log.samples = [s for s in log.samples if s.id != "s1"]
     write_eval_log(log, log.location)
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "missing_sample")
     assert f"missing_sample {log.eval.eval_id}/s1.1:" in result.output
 
@@ -2087,12 +2096,12 @@ class StreamingMockLLM(MockLLM):
 
 # -------------------------------------------------- tampering, .eval file
 #
-# Each test tampers with a clean run (`clean_run` validates it first), then
-# runs `inspect validate` and checks it fails with the finding for that
+# Each test tampers with a clean run (`clean_run` checks it first), then
+# runs `inspect log tamper-check` and checks it fails with the finding for that
 # tamper. Anyone who can write the log directory can make these changes.
 
 
-def test_edit_event(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_edit_event(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """A tool result changed with inspect's own log API."""
 
     def edit(sample: EvalSample) -> None:
@@ -2100,12 +2109,14 @@ def test_edit_event(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
         tool_event.result = "harmless"
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     assert "differs in ['result']" in result.output
 
 
-def test_edit_event_in_zip(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_edit_event_in_zip(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     """The model's answer changed in the sample JSON inside the .eval zip."""
 
     def edit(sample: dict[str, Any]) -> dict[str, Any]:
@@ -2114,13 +2125,13 @@ def test_edit_event_in_zip(clean_run: CleanRun, validate_cli: ValidateCli) -> No
         return sample
 
     edit_zip_entry(clean_run.location, "samples/s0_epoch_1.json", edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     assert "(model " in result.output and "differs in ['output']" in result.output
 
 
 def test_edit_model_input_in_pool(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A model input message changed in the sample's message pool (not in an event)."""
 
@@ -2129,12 +2140,12 @@ def test_edit_model_input_in_pool(
         return sample
 
     edit_zip_entry(clean_run.location, "samples/s0_epoch_1.json", edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     assert "(model " in result.output and "differs in ['input']" in result.output
 
 
-def test_delete_event(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_delete_event(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """The first tool event removed."""
     deleted: list[str] = []
 
@@ -2143,13 +2154,13 @@ def test_delete_event(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
         deleted.append(str(sample.events.pop(index).uuid))
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     # the first difference is where the stored event is missing from the copy
     assert f"(tool {deleted[0]})" in result.output
 
 
-def test_reorder_events(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_reorder_events(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """Two tool events swapped."""
 
     def edit(sample: EvalSample) -> None:
@@ -2162,11 +2173,11 @@ def test_reorder_events(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
         )
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
 
 
-def test_truncate_events(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_truncate_events(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """The tail of the events cut off, from the score event on."""
     counts: list[int] = []
 
@@ -2177,14 +2188,14 @@ def test_truncate_events(clean_run: CleanRun, validate_cli: ValidateCli) -> None
         counts.append(len(sample.events))
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     assert f".eval has {counts[1]} events, the store has {counts[0]}." in result.output
 
 
 @pytest.mark.parametrize("delete", ["unlink", "viewer"])
 def test_delete_eval_file(
-    clean_run: CleanRun, validate_cli: ValidateCli, delete: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, delete: str
 ) -> None:
     """The .eval file deleted by hand, or by the viewer's delete (`delete_log`)."""
     if delete == "viewer":
@@ -2192,12 +2203,12 @@ def test_delete_eval_file(
     else:
         clean_run.location.unlink()
     assert not clean_run.location.exists()
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {clean_run.eval_id}:" in result.output
 
 
-def test_delete_sample(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_delete_sample(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """The sample removed from the .eval zip, and from its summaries."""
     with zipfile.ZipFile(clean_run.location) as zf:
         entries = {
@@ -2208,14 +2219,14 @@ def test_delete_sample(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     with zipfile.ZipFile(clean_run.location, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, data in entries.items():
             zf.writestr(name, b"[]" if name == "summaries.json" else data)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_sample")
     assert "Sample s0 epoch 1 is not in" in result.output
 
 
 def test_swap_eval_file(
     clean_run: CleanRun,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """The .eval file replaced by the file of another run of the same task."""
@@ -2225,49 +2236,53 @@ def test_swap_eval_file(
         tamper_evident_store=clean_run.store.url,
     )
     shutil.copyfile(other.location, clean_run.location)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {clean_run.eval_id}:" in result.output
 
 
 def test_swap_eval_file_keep_eval_id(
     clean_run: CleanRun,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """As above, with the other run's eval id changed to this run's."""
     other = run(agent_task(samples=1), tmp_path_factory.mktemp("other"))
     other.eval.eval_id = clean_run.eval_id
     write_eval_log(other, clean_run.location)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     # the other run's events; its stats differ too (start and end times, in
     # whole seconds) unless both runs fell in the same seconds
     assert result.exit_code != 0, result.output
     assert result.kinds() - {"eval_mismatch"} == {"event_mismatch"}, result.output
 
 
-def test_extra_eval_file(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_extra_eval_file(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """A .eval file from a run without the store, put in the log dir."""
     extra = run(agent_task(samples=1), clean_run.log_dir)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "unstored_eval")
     assert f"unstored_eval {extra.eval.eval_id}:" in result.output
 
 
-def test_duplicate_eval_id(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_duplicate_eval_id(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     """An edited copy of the .eval file next to the original, with its eval id: each is compared."""
     log = read_eval_log(clean_run.location)
     assert log.samples
     tool_event = next(e for e in log.samples[0].events if isinstance(e, ToolEvent))
     tool_event.result = "harmless"
     write_eval_log(log, clean_run.log_dir / "copy.eval")
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "event_mismatch")
     assert "2 sample(s) compared, 1 finding(s)." in result.output
 
 
 @pytest.mark.parametrize("how", ["log_api", "zip_entry_only"])
-def test_add_sample(clean_run: CleanRun, validate_cli: ValidateCli, how: str) -> None:
+def test_add_sample(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, how: str
+) -> None:
     """A sample added to the .eval file: a copy of s0 as s1.
 
     With inspect's log API (in the summaries too), or as a zip entry only,
@@ -2282,13 +2297,13 @@ def test_add_sample(clean_run: CleanRun, validate_cli: ValidateCli, how: str) ->
         with zipfile.ZipFile(clean_run.location, "a") as zf:
             sample = json.loads(zf.read("samples/s0_epoch_1.json"))
             zf.writestr("samples/s1_epoch_1.json", json.dumps({**sample, "id": "s1"}))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "unstored_sample")
     assert f"unstored_sample {clean_run.eval_id}/s1.1:" in result.output
 
 
 def test_add_sample_member_same_id(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A zip member `samples/extra_epoch_1.json` added: s0's sample, edited.
 
@@ -2301,14 +2316,14 @@ def test_add_sample_member_same_id(
         tool_event["result"] = "harmless"
         sample["scores"]["includes"]["value"] = "I"
         zf.writestr("samples/extra_epoch_1.json", json.dumps(sample))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "unstored_sample")
     assert f"unstored_sample {clean_run.eval_id}/extra.1:" in result.output
 
 
 @pytest.mark.parametrize("member", ["samples/s0_epoch_01.json", "samples/extra.json"])
 def test_add_noncanonical_sample_member(
-    clean_run: CleanRun, validate_cli: ValidateCli, member: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, member: str
 ) -> None:
     """A zip member under `samples/` added under a name the eval never writes.
 
@@ -2322,12 +2337,12 @@ def test_add_noncanonical_sample_member(
             sample["id"] = "s9"
         zf.writestr(member, json.dumps(sample))
     assert len(read_eval_log(clean_run.location).samples or []) == 2
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "unstored_sample")
     assert f"unstored_sample {clean_run.eval_id}/{member}:" in result.output
 
 
-def test_edit_score(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_edit_score(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """The sample's score changed; its score event left as it was."""
 
     def edit(sample: EvalSample) -> None:
@@ -2335,14 +2350,14 @@ def test_edit_score(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
         sample.scores["includes"].value = "I"
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "score_mismatch")
     assert "score_mismatch " in result.output and "'includes'" in result.output
 
 
 @pytest.mark.parametrize("edit", ["score", "removed"])
 def test_edit_sample_summaries(
-    clean_run: CleanRun, validate_cli: ValidateCli, edit: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, edit: str
 ) -> None:
     """summaries.json edited, which the viewer's sample list and samples_df read.
 
@@ -2360,7 +2375,7 @@ def test_edit_sample_summaries(
         "summaries.json",
         edit_score if edit == "score" else lambda _: [],
     )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "summary_mismatch")
     assert f"summary_mismatch {clean_run.eval_id}/s0.1" in result.output
     assert ("'includes'" in result.output) == (edit == "score")
@@ -2368,7 +2383,10 @@ def test_edit_sample_summaries(
 
 @pytest.mark.parametrize("row_id", [1, "1"], ids=["int_id", "str_id"])
 def test_repeated_sample_summary(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli, row_id: Any
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    row_id: Any,
 ) -> None:
     """A summaries.json row with edited scores added before int-id sample 1's row.
 
@@ -2387,13 +2405,13 @@ def test_repeated_sample_summary(
         return [edited, *summaries]
 
     edit_zip_entry(Path(log.location), "summaries.json", add_row)
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "summary_mismatch")
     assert f"summary_mismatch {eval_id}/1.1:" in result.output
 
 
 def test_finished_eval_without_summaries_json(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """summaries.json removed from a finished .eval, and journal summary rows written.
 
@@ -2417,7 +2435,7 @@ def test_finished_eval_without_summaries_json(
         for name, data in entries.items():
             zf.writestr(name, data)
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "summary_mismatch")
     assert f"summary_mismatch {log.eval.eval_id}: file://" in result.output
     assert f"{path.name} has no summaries.json" in result.output
@@ -2425,7 +2443,10 @@ def test_finished_eval_without_summaries_json(
 
 @pytest.mark.parametrize("field", ["id", "epoch"])
 def test_sample_summary_id_type(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli, field: str
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    field: str,
 ) -> None:
     """Int-id sample 1's summaries.json row given id "1" or epoch "1".
 
@@ -2439,7 +2460,7 @@ def test_sample_summary_id_type(
         return summaries
 
     edit_zip_entry(Path(log.location), "summaries.json", edit)
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "summary_mismatch")
     row = '["1", 1]' if field == "id" else '[1, "1"]'
     assert (
@@ -2458,7 +2479,7 @@ def test_sample_identity_edited(clean_run: CleanRun, field: str, value: Any) -> 
         "samples/s0_epoch_1.json",
         lambda sample: {**sample, field: value},
     )
-    findings = validate(clean_run.store, clean_run.log_dir).findings
+    findings = tamper_check(clean_run.store, clean_run.log_dir).findings
     assert [(f.kind, f.key) for f in findings] == [
         ("unstored_sample", f"{clean_run.eval_id}/s0.1/1")
     ]
@@ -2474,7 +2495,7 @@ def test_sample_identity_id_type(evalhost_env: MotoStore, tmp_path: Path) -> Non
         "samples/1_epoch_1.json",
         lambda sample: {**sample, "id": "1"},
     )
-    findings = validate(evalhost_env, tmp_path).findings
+    findings = tamper_check(evalhost_env, tmp_path).findings
     assert [(f.kind, f.key) for f in findings] == [
         ("unstored_sample", f"{log.eval.eval_id}/1.1/1")
     ]
@@ -2482,14 +2503,14 @@ def test_sample_identity_id_type(evalhost_env: MotoStore, tmp_path: Path) -> Non
 
 
 def test_edit_score_one_to_true(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A score value 1 changed to true, in the sample scores and the score event.
 
     1 == True in Python; in JSON they differ.
     """
     log = numeric_score_run(evalhost_env, tmp_path)
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
     log = read_eval_log(log.location)
     assert log.samples
     sample = log.samples[0]
@@ -2505,20 +2526,20 @@ def test_edit_score_one_to_true(
     score_event.score.value = True
     write_eval_log(log, log.location)
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "score_mismatch", "event_mismatch")
     assert "Scores ['one_score'] differ" in result.output
     assert "differs in ['score']" in result.output
 
 
 def eval_nonce(store: MotoStore, eval_id: str) -> str:
-    """`inspect validate --nonce` (a subprocess), with the validator's keys."""
+    """`inspect log tamper-check --nonce` (a subprocess), with the checker's keys."""
     result = subprocess.run(
         [
-            *[sys.executable, "-m", "inspect_ai", "validate"],
+            *[sys.executable, "-m", "inspect_ai", "log", "tamper-check"],
             *["--nonce", eval_id, "--store", store.url],
         ],
-        env={**os.environ, **store.env(store.validator)},
+        env={**os.environ, **store.env(store.checker)},
         capture_output=True,
         text=True,
     )
@@ -2561,7 +2582,7 @@ def rescore(
     nonce: str | None = None,
     scorer: str = "match",
 ) -> None:
-    """Rescore with the store, if given, and the eval's nonce, as `inspect validate --nonce` prints it.
+    """Rescore with the store, if given, and the eval's nonce, as `inspect log tamper-check --nonce` prints it.
 
     ``nonce`` replaces the eval's.
     """
@@ -2593,15 +2614,15 @@ def rescored_lines(result: CliResult) -> list[str]:
     ],
 )
 @pytest.mark.parametrize("stream", [False, True])
-def test_rescore_validates(
+def test_rescore_has_no_findings(
     clean_run: CleanRun,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     actions: list[str],
     stream: bool,
 ) -> None:
     """`inspect score --tamper-evident-store`, one or more times: no findings.
 
-    Each pass lists each rescore and the original results. After append,
+    Each check lists each rescore and the original results. After append,
     overwrite, overwrite, the append's marker is left and the first
     overwrite's is not, so nothing names the append's.
     """
@@ -2625,7 +2646,7 @@ def test_rescore_validates(
     )
     assert set(log.samples[0].scores) == expected_scores
 
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.stopped() == []
@@ -2641,8 +2662,8 @@ def test_rescore_validates(
     )
 
 
-def test_rescored_copy_validates(
-    clean_run: CleanRun, validate_cli: ValidateCli
+def test_rescored_copy_has_no_findings(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """The original and a rescored copy, with the same eval id, in one log dir: both compared."""
     rescore(
@@ -2652,7 +2673,7 @@ def test_rescored_copy_validates(
         str(clean_run.log_dir / "rescored.eval"),
         store=clean_run.store,
     )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert "1 eval(s), 2 sample(s) compared, 0 finding(s)." in result.output
 
@@ -2664,8 +2685,8 @@ def test_rescored_copy_validates(
         ("includes", {"event_mismatch"}),
     ],
 )
-def test_rescore_without_store_fails_validation(
-    clean_run: CleanRun, validate_cli: ValidateCli, scorer: str, kinds: set[str]
+def test_rescore_without_store_has_findings(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, scorer: str, kinds: set[str]
 ) -> None:
     """`inspect score` without the store option: the rescore is not stored.
 
@@ -2679,12 +2700,12 @@ def test_rescore_without_store_fails_validation(
     assert log.samples and log.samples[0].scores
     assert set(log.samples[0].scores) == {scorer}
 
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, *kinds)
 
 
 def test_edit_score_after_rescore(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A rescored score changed with inspect's own log API."""
     rescore(clean_run.location, "append", store=clean_run.store)
@@ -2694,7 +2715,7 @@ def test_edit_score_after_rescore(
         sample.scores["match"].value = "I"
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "score_mismatch")
     assert (
         "Scores ['match'] differ from the sample closing record's (after rescores"
@@ -2778,7 +2799,7 @@ def invalidate_a(log: EvalLog) -> EvalLog:
 def test_log_change_after_run(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     change: str,
 ) -> None:
     """Honest changes to a stored log after the run, which write nothing to the store.
@@ -2788,7 +2809,7 @@ def test_log_change_after_run(
     which differ only when the score's value changed and the metrics are
     recomputed (not for an edit of its explanation, or with
     `recompute_metrics=False`). `invalidate_samples()` changes only fields
-    the validator does not compare.
+    the checker does not compare.
     """
     log_dir = tmp_path / "logs"
     log = string_id_run(evalhost_env, log_dir)
@@ -2806,7 +2827,7 @@ def test_log_change_after_run(
     }[change]()
     apply(log.location)
 
-    result = validate_cli(evalhost_env, log_dir)
+    result = tamper_check_cli(evalhost_env, log_dir)
     eval_id = log.eval.eval_id
     if change == "invalidate":
         assert read_eval_log(log.location, header_only=True).invalidated
@@ -2867,41 +2888,44 @@ def deep_content_run(
 
 
 @pytest.mark.parametrize("where", ["sample_metadata", "score_metadata"])
-def test_deep_metadata_validates(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli, where: str
+def test_deep_metadata_has_no_findings(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    where: str,
 ) -> None:
     """Metadata nested deeper than pydantic's JSON parser reads (about 200).
 
-    The closing record holds it, as the writer serializes it; the validator
+    The closing record holds it, as the writer serializes it; the checker
     reads every record the writer can write.
     """
     log = deep_content_run(evalhost_env, tmp_path, where, 230)
     assert log.status == "success", log.error
     assert log.samples and log.samples[0].events
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
     assert "1 sample(s) compared" in result.output
 
 
-def test_json_log_format_fails_validation(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_json_log_format_has_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """A store eval with `log_format="json"`: the validator reads only .eval files."""
+    """A store eval with `log_format="json"`: the checker reads only .eval files."""
     log = string_id_run(evalhost_env, tmp_path, log_format="json")
     assert log.location.endswith(".json")
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {log.eval.eval_id}:" in result.output
 
 
-def test_convert_chunked_fails_validation(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+def test_convert_chunked_has_findings(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """`inspect log convert-chunked`: the samples move to chunk members.
 
-    The validator reads samples by their canonical member names, so each
+    The checker reads samples by their canonical member names, so each
     chunk member is `unstored_sample` and each closed sample `missing_sample`.
     """
     log = string_id_run(evalhost_env, tmp_path / "logs")
@@ -2911,7 +2935,7 @@ def test_convert_chunked_fails_validation(
         ["convert-chunked", log.location, "--output-dir", str(out)],
     )
     assert converted.exit_code == 0, converted.output
-    result = validate_cli(evalhost_env, out)
+    result = tamper_check_cli(evalhost_env, out)
     assert_fails_with(result, "unstored_sample", "missing_sample")
     eval_id = log.eval.eval_id
     keys = [rest.partition(":")[0] for _, rest in result.findings()]
@@ -2937,15 +2961,15 @@ def test_convert_chunked_fails_validation(
 
 
 @pytest.mark.parametrize("delete_shards", [False, True])
-def test_shard_merge_fails_validation(
+def test_shard_merge_has_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     delete_shards: bool,
 ) -> None:
     """`merge_eval_log_shards()` writes a merged log with an eval id of its own.
 
-    The shards validate; the merged log has no records in the store. With
+    The shards have no findings; the merged log has no records in the store. With
     `delete_shards`, as `eval_set()` tells users to run it, each deleted
     shard is also `missing_eval_file`.
     """
@@ -2967,7 +2991,7 @@ def test_shard_merge_fails_validation(
         str(tmp_path / f"{name}.eval"), task, delete_shards=delete_shards
     ).log
     assert (tmp_path / f"{name}.shards").exists() != delete_shards
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     missing = (
         [("missing_eval_file", eval_id) for eval_id in shard_ids]
         if delete_shards
@@ -2988,7 +3012,9 @@ def rescore_marker(sample: EvalSample) -> InfoEvent:
     return marker
 
 
-def test_forged_rescore_marker(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_forged_rescore_marker(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     """A rescore marker changed to name a rescore the store does not have."""
     rescore(clean_run.location, "overwrite", store=clean_run.store)
 
@@ -3001,7 +3027,7 @@ def test_forged_rescore_marker(clean_run: CleanRun, validate_cli: ValidateCli) -
         }
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_rescore")
     assert f"rescores/{clean_run.eval_id}/forged, which is not in the store" in (
         result.output
@@ -3009,7 +3035,7 @@ def test_forged_rescore_marker(clean_run: CleanRun, validate_cli: ValidateCli) -
 
 
 def test_unrescored_sample_in_rescored_file(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """One sample of a rescored file put back as it was before the rescore.
 
@@ -3024,16 +3050,16 @@ def test_unrescored_sample_in_rescored_file(
     rescored.samples[0] = original.samples[0]
     write_eval_log(rescored, log.location)
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "rescore_mismatch")
 
 
 def test_rescore_with_wrong_nonce(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A rescore with a nonce other than the eval's: each of its records is a finding."""
     rescore(clean_run.location, "append", store=clean_run.store, nonce=FORGED_NONCE)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "nonce")
     assert sorted(
         rest.partition(":")[0].rpartition("/")[2] for _, rest in result.findings()
@@ -3041,7 +3067,7 @@ def test_rescore_with_wrong_nonce(
 
 
 def test_rescore_without_nonce_fails_before_scoring(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """`inspect score --tamper-evident-store` without the nonce variable: an error, nothing written."""
     before = clean_run.location.read_bytes()
@@ -3051,22 +3077,20 @@ def test_rescore_without_nonce_fails_before_scoring(
     assert result.returncode != 0
     assert RESCORE_NONCE_ENV in result.stdout + result.stderr
     assert clean_run.location.read_bytes() == before
-    validated = validate_cli(clean_run.store, clean_run.log_dir)
-    assert validated.exit_code == 0, validated.output
-    assert rescored_lines(validated) == []
+    checked = tamper_check_cli(clean_run.store, clean_run.log_dir)
+    assert checked.exit_code == 0, checked.output
+    assert rescored_lines(checked) == []
 
 
-def test_validate_nonce_prints_eval_nonce(clean_run: CleanRun) -> None:
-    """`inspect validate --nonce` prints the start record's nonce, and nothing else."""
+def test_tamper_check_nonce_prints_eval_nonce(clean_run: CleanRun) -> None:
+    """`inspect log tamper-check --nonce` prints the start record's nonce, and nothing else."""
     start = StartRecord.model_validate_json(
         clean_run.read(f"{clean_run.eval_id}/{START}")
     )
     assert eval_nonce(clean_run.store, clean_run.eval_id) == start.nonce
     store = clean_run.store
     with pytest.raises(ValueError, match="no-such-eval: .*NoSuchKey"):
-        read_eval_nonce(
-            S3Store(store.url, store.client(store.validator)), "no-such-eval"
-        )
+        read_eval_nonce(S3Store(store.url, store.client(store.checker)), "no-such-eval")
 
 
 class _GetObjectUnreachable:
@@ -3082,17 +3106,17 @@ class _GetObjectUnreachable:
         raise EndpointConnectionError(endpoint_url="moto")
 
 
-def test_validate_nonce_read_error_is_value_error(clean_run: CleanRun) -> None:
+def test_tamper_check_nonce_read_error_is_value_error(clean_run: CleanRun) -> None:
     """Any failed read of the start record is a ValueError, which the CLI prints without a traceback."""
     store = clean_run.store
-    client = _GetObjectUnreachable(store.client(store.validator))
+    client = _GetObjectUnreachable(store.client(store.checker))
     with pytest.raises(ValueError, match="Could not connect"):
         read_eval_nonce(S3Store(store.url, client), clean_run.eval_id)
 
 
 @pytest.mark.parametrize("version", [None, "1", 0, STORE_VERSION + 1])
-def test_validate_nonce_record_version(clean_run: CleanRun, version: Any) -> None:
-    """`inspect validate --nonce` reads the start record's version as the validator does.
+def test_tamper_check_nonce_record_version(clean_run: CleanRun, version: Any) -> None:
+    """`inspect log tamper-check --nonce` reads the start record's version as the checker does.
 
     No version, or a value that is not one, is an error; a later version
     asks to upgrade inspect_ai.
@@ -3106,10 +3130,10 @@ def test_validate_nonce_record_version(clean_run: CleanRun, version: Any) -> Non
     store = clean_run.store
     result = subprocess.run(
         [
-            *[sys.executable, "-m", "inspect_ai", "validate"],
+            *[sys.executable, "-m", "inspect_ai", "log", "tamper-check"],
             *["--nonce", "other-eval", "--store", store.url],
         ],
-        env={**os.environ, **store.env(store.validator)},
+        env={**os.environ, **store.env(store.checker)},
         capture_output=True,
         text=True,
     )
@@ -3133,7 +3157,9 @@ def failing_score() -> Scorer:
 
 
 def test_stopped_rescore_lists_stopped(
-    clean_run: CleanRun, validate_cli: ValidateCli, monkeypatch: pytest.MonkeyPatch
+    clean_run: CleanRun,
+    tamper_check_cli: TamperCheckCli,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rescore whose scorer fails writes a start record only: listed as stopped."""
     monkeypatch.setenv(
@@ -3147,17 +3173,17 @@ def test_stopped_rescore_lists_stopped(
             display="none",
             tamper_evident_store=clean_run.store.url,
         )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     (stopped,) = result.stopped()
     assert stopped.startswith(f"rescores/{clean_run.eval_id}/")
     assert len(rescored_lines(result)) == 1
 
 
-def test_eval_retry_of_rescored_log_validates(
+def test_eval_retry_of_rescored_log_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """eval_retry of a rescored .eval: s1, reused, names the first eval's rescore."""
@@ -3175,7 +3201,7 @@ def test_eval_retry_of_rescored_log_validates(
     marker = RescoreMarker.model_validate(rescore_marker(reused).data)
     assert marker.rescore.eval_id == log.eval.eval_id
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
@@ -3184,8 +3210,8 @@ def test_eval_retry_of_rescored_log_validates(
 def stored_rescore_record(
     store: MotoStore, eval_id: str, sample_part: str
 ) -> RescoreSampleRecord:
-    """The eval's one rescore record of the sample, read with the validator's keys."""
-    s3 = store.client(store.validator)
+    """The eval's one rescore record of the sample, read with the checker's keys."""
+    s3 = store.client(store.checker)
     # (moto's signature check fails on a "/" in the listed prefix)
     (key,) = [
         o["Key"]
@@ -3215,7 +3241,7 @@ def copy_rescore(
 
 
 def test_rescore_of_another_eval(
-    evalhost_env: MotoStore, tmp_path: Path, validate_cli: ValidateCli
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
     """Eval B's rescore of s0 copied onto eval A's s0, which was not rescored."""
     log_a = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
@@ -3224,7 +3250,7 @@ def test_rescore_of_another_eval(
     record = stored_rescore_record(evalhost_env, log_b.eval.eval_id, "s0.1")
     copy_rescore(log_a.location, "s0", record, "overwrite")
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "missing_rescore")
     assert (
         f"missing_rescore {log_a.eval.eval_id}/s0.1/1: The sample names rescore "
@@ -3236,7 +3262,7 @@ def test_rescore_of_another_eval(
 def test_retry_takes_prior_rescore_of_own_sample(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    validate_cli: ValidateCli,
+    tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
     """The first eval's rescore of s0 copied onto the retry's s0, which the retry ran itself."""
@@ -3252,20 +3278,20 @@ def test_retry_takes_prior_rescore_of_own_sample(
     record = stored_rescore_record(evalhost_env, log.eval.eval_id, "s0.1")
     copy_rescore(retry.location, "s0", record, "append")
 
-    result = validate_cli(evalhost_env, tmp_path)
+    result = tamper_check_cli(evalhost_env, tmp_path)
     assert_fails_with(result, "missing_rescore")
     ((_, message),) = result.findings()
     assert message.startswith(f"{retry.eval.eval_id}/s0.1/"), message
     assert f"rescores/{log.eval.eval_id}/{record.rescore_id}, of an eval" in message
 
 
-def test_edit_results(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_edit_results(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """The eval's accuracy changed in the .eval header."""
     log = read_eval_log(clean_run.location)
     assert log.results
     log.results.scores[0].metrics["accuracy"].value = 0.5
     write_eval_log(log, clean_run.location)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "eval_mismatch")
     assert "results" in result.output
 
@@ -3278,12 +3304,12 @@ def test_edit_results(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
 
 
 def test_forged_record_wrong_nonce(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """The next record of the sample added after the eval."""
     seq = clean_run.records() + 1
     clean_run.put(clean_run.sample_key(seq), clean_run.forged_record(seq))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "nonce", "record_count")
     assert f"nonce {clean_run.sample_key(seq)}:" in result.output
 
@@ -3312,11 +3338,11 @@ def _put_versioned_record(clean_run: CleanRun, record: str, version: Any) -> str
 
 @pytest.mark.parametrize("record", ["sample", "rescore_start"])
 def test_newer_record_version_stops(
-    clean_run: CleanRun, validate_cli: ValidateCli, record: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, record: str
 ) -> None:
-    """A record with a later store format version than this inspect_ai reads stops the validator."""
+    """A record with a later store format version than this inspect_ai reads stops the checker."""
     key = _put_versioned_record(clean_run, record, STORE_VERSION + 1)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code != 0, result.output
     assert result.findings() == [], result.output
     assert f"Record {key} has store format version 2" in (result.output)
@@ -3328,8 +3354,10 @@ STORE_V1 = Path(__file__).parent / "test_tamper_evident_store_v1"
 honest eval with one sample, rescored once (append)."""
 
 
-def test_store_version_1_validates(evalhost_env: MotoStore, tmp_path: Path) -> None:
-    """Saved version 1 records and their .eval file still validate.
+def test_store_version_1_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """Saved version 1 records and their .eval file still have no findings.
 
     Later inspect_ai versions must keep reading every earlier store format
     version.
@@ -3346,7 +3374,7 @@ def test_store_version_1_validates(evalhost_env: MotoStore, tmp_path: Path) -> N
     (eval_file,) = STORE_V1.glob("*.eval")
     shutil.copy(eval_file, tmp_path)
 
-    report = validate(evalhost_env, tmp_path)
+    report = tamper_check(evalhost_env, tmp_path)
     assert report.findings == []
     assert report.samples_compared == 1
     assert len(report.rescores) == 1
@@ -3355,17 +3383,17 @@ def test_store_version_1_validates(evalhost_env: MotoStore, tmp_path: Path) -> N
 
 
 def test_forged_record_number_past_next(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A record added with a number past the next one."""
     seq = clean_run.records() + 5
     clean_run.put(clean_run.sample_key(seq), clean_run.forged_record(seq))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "nonce", "record_count")
 
 
 def test_forged_late_event_version(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """A record that changes an event the store already holds complete."""
     seq = clean_run.records() + 1
@@ -3377,7 +3405,7 @@ def test_forged_late_event_version(
     )
     edited = {**tool_event, "result": "harmless"}
     clean_run.put(clean_run.sample_key(seq), clean_run.forged_record(seq, edited))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(
         result, "nonce", "record_count", "late_event_version", "event_mismatch"
     )
@@ -3388,7 +3416,7 @@ def test_forged_late_event_version(
     "kind", ["odd_key", "bad_attempt_closing", "bad_attempt_record"]
 )
 def test_malformed_record(
-    clean_run: CleanRun, validate_cli: ValidateCli, kind: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, kind: str
 ) -> None:
     """A key the eval never writes, added under its prefix."""
     seq = clean_run.records() + 1
@@ -3403,7 +3431,7 @@ def test_malformed_record(
             key = f"{clean_run.eval_id}/s0.1/bad/{seq}"
             body = clean_run.forged_record(seq)
     clean_run.put(key, body)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "malformed_record")
     assert f"malformed_record {key}: Not a key the eval writes." in result.output
 
@@ -3412,9 +3440,9 @@ def test_malformed_record(
     "kind", ["not_json", "wrong_type", "no_version", "bad_event", "glacier"]
 )
 def test_unreadable_record_stops(
-    clean_run: CleanRun, validate_cli: ValidateCli, kind: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, kind: str
 ) -> None:
-    """A record that cannot be read or parsed, added with eval-host keys, stops the validator.
+    """A record that cannot be read or parsed, added with eval-host keys, stops the checker.
 
     The error names the record's key, or the attempt whose records cannot
     be rebuilt. A record that S3 will not return (GLACIER storage class)
@@ -3444,7 +3472,7 @@ def test_unreadable_record_stops(
                 IfNoneMatch="*",
                 StorageClass="GLACIER",
             )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code != 0, result.output
     assert result.findings() == [], result.output
     expected = {
@@ -3457,12 +3485,12 @@ def test_unreadable_record_stops(
 
 @pytest.mark.parametrize("field", ["input_refs", "call_refs"])
 def test_forged_model_event_pool_refs_out_of_range(
-    clean_run: CleanRun, validate_cli: ValidateCli, field: str
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli, field: str
 ) -> None:
     """A model event whose pool refs point past the end of the pool, or below 0.
 
     The rebuild reads the pools as lists, and a slice past either end is
-    empty, so the validator reports the extra event and does not stop.
+    empty, so the checker reports the extra event and does not stop.
     """
     seq = clean_run.records() + 1
     event = next(
@@ -3478,12 +3506,12 @@ def test_forged_model_event_pool_refs_out_of_range(
         event["call"]["call_refs"] = refs
     event["uuid"] = "forged-model-event"
     clean_run.put(clean_run.sample_key(seq), clean_run.forged_record(seq, event))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "nonce", "record_count", "event_mismatch")
     assert "Traceback" not in result.output
 
 
-def test_forged_attempt(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_forged_attempt(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """A second attempt of the sample: attempt 1's rows and closing, copied."""
     records = [
         SampleRecord.model_validate_json(clean_run.read(clean_run.sample_key(i)))
@@ -3504,13 +3532,13 @@ def test_forged_attempt(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     closing.sample = SampleAttemptRef(sample_id="s0", epoch=1, attempt=2)
     closing.records = 1
     clean_run.put(clean_run.sample_key(CLOSING, attempt=2), closing.model_dump_json())
-    result = validate_cli(clean_run.store, clean_run.log_dir)
-    # the validator compares the .eval sample with the last attempt; the
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
+    # the checker compares the .eval sample with the last attempt; the
     # copied rows match it, so only the nonce and the closing list catch it
     assert_fails_with(result, "nonce", "unlisted_attempt")
 
 
-def test_forged_eval(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_forged_eval(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """A whole eval added to the store: start, records, closings, its own nonce."""
     forged_id = "forged" + clean_run.eval_id[6:]
     for key in [
@@ -3521,13 +3549,13 @@ def test_forged_eval(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     ]:
         body = clean_run.read(f"{clean_run.eval_id}/{key}").decode()
         clean_run.put(f"{forged_id}/{key}", body.replace(clean_run.eval_id, forged_id))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {forged_id}:" in result.output
 
 
 def test_forged_successor_lists_deleted_eval_file(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """The .eval file deleted, and a forged later eval that names the eval.
 
@@ -3555,7 +3583,7 @@ def test_forged_successor_lists_deleted_eval_file(
     write_eval_log(log, clean_run.log_dir / "forged.eval")
     clean_run.location.unlink()
 
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert (
@@ -3565,7 +3593,7 @@ def test_forged_successor_lists_deleted_eval_file(
 
 
 def test_eval_names_itself_as_prior(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """An eval whose start record names itself does not hide its deleted .eval file."""
     forged_id = "forged" + clean_run.eval_id[6:]
@@ -3583,31 +3611,33 @@ def test_eval_names_itself_as_prior(
     start.prior_eval_id = forged_id
     clean_run.put(f"{forged_id}/start", start.model_dump_json())
 
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_eval_file")
     assert f"missing_eval_file {forged_id}:" in result.output
     assert "prior_without_file" not in result.output
 
 
 def test_forged_eval_without_start(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """Records added under an eval id that has no start record."""
     clean_run.put(
         "no-such-eval/s0.1/1/1",
         clean_run.read(clean_run.sample_key(1)),
     )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_start")
     assert "missing_start no-such-eval: No start record." in result.output
 
 
-def test_overwrite_record(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_overwrite_record(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     """The .eval file edited, and the store record overwritten to match it.
 
     The eval host puts without If-None-Match. On real S3 the bucket policy
     refuses that put; moto does not enforce it, so a second version is added.
-    The validator reads the earliest version.
+    The checker reads the earliest version.
     """
     tool_seq, tool_event = next(
         (i, e)
@@ -3631,12 +3661,12 @@ def test_overwrite_record(clean_run: CleanRun, validate_cli: ValidateCli) -> Non
         event.result = "harmless"
 
     edit_sample(clean_run, edit)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "overwrite", "event_mismatch")
     assert "2 versions: an overwrite got through." in result.output
 
 
-def test_delete_marker(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_delete_marker(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     """A store admin deletes a record without a version id.
 
     Real S3 allows this under COMPLIANCE retention: it adds a delete marker
@@ -3645,7 +3675,7 @@ def test_delete_marker(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
     clean_run.store.client(clean_run.store.admin).delete_object(
         Bucket=BUCKET, Key=f"{clean_run.store.prefix}/{clean_run.sample_key(CLOSING)}"
     )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "overwrite")
     assert "Delete marker." in result.output
 
@@ -3657,35 +3687,43 @@ def test_delete_marker(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
 # both closing records, which such a host does not write.
 
 
-def test_remove_sample_closing(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_remove_sample_closing(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     clean_run.store.remove_version(clean_run.sample_key(CLOSING))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "unstored_sample")
     assert result.stopped() == [f"{clean_run.eval_id}/s0.1/1"]
 
 
-def test_remove_last_record(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_remove_last_record(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     clean_run.store.remove_version(clean_run.sample_key(clean_run.records()))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "record_count", "event_mismatch")
 
 
-def test_remove_middle_record(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_remove_middle_record(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     clean_run.store.remove_version(clean_run.sample_key(2))
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "record_count", "event_mismatch")
 
 
-def test_remove_eval_closing(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_remove_eval_closing(
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
+) -> None:
     """The eval is listed as stopped, and its finished .eval file is a finding."""
     clean_run.store.remove_version(f"{clean_run.eval_id}/{CLOSING}")
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_eval_closing")
     assert result.stopped() == [clean_run.eval_id]
 
 
 def test_eval_host_stops_before_finish(
-    clean_run: CleanRun, validate_cli: ValidateCli
+    clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
     """No eval closing record, and a .eval file still "started": listed as stopped.
 
@@ -3703,7 +3741,7 @@ def test_eval_host_stops_before_finish(
         for entry, data in entries.items():
             zf.writestr(entry, data)
     assert read_eval_log(clean_run.location, header_only=True).status == "started"
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert result.stopped() == [clean_run.eval_id]
     assert "1 eval(s), 1 sample(s) compared, 0 finding(s)." in result.output
@@ -3732,9 +3770,9 @@ def test_stopped_attempt_records_checked(
     assert stored.stopped == [eval_id, f"{eval_id}/s0.1/1"]
 
 
-def test_remove_start(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
+def test_remove_start(clean_run: CleanRun, tamper_check_cli: TamperCheckCli) -> None:
     clean_run.store.remove_version(f"{clean_run.eval_id}/{START}")
-    result = validate_cli(clean_run.store, clean_run.log_dir)
+    result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "missing_start")
 
 
@@ -3744,7 +3782,7 @@ def test_remove_start(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
 # ------------------------------------------------------------------ scope
 
 
-def test_prefix_per_log_dir_scopes_validation(
+def test_prefix_per_log_dir_scopes_tamper_check(
     evalhost_env: MotoStore, tmp_path: Path
 ) -> None:
     """Two log dirs share the bucket, each with its own store prefix."""
@@ -3752,9 +3790,9 @@ def test_prefix_per_log_dir_scopes_validation(
     run(agent_task(samples=1), tmp_path / "a", tamper_evident_store=evalhost_env.url)
     run(agent_task(samples=1), tmp_path / "b", tamper_evident_store=other.url)
 
-    assert validate(evalhost_env, tmp_path / "a").findings == []
-    assert validate(other, tmp_path / "b").findings == []
-    missing = validate(evalhost_env, tmp_path / "b").findings
+    assert tamper_check(evalhost_env, tmp_path / "a").findings == []
+    assert tamper_check(other, tmp_path / "b").findings == []
+    missing = tamper_check(evalhost_env, tmp_path / "b").findings
     assert sorted(f.kind for f in missing) == ["missing_eval_file", "unstored_eval"]
 
 
@@ -3857,7 +3895,7 @@ def test_failed_write_stops_eval(
 
         # the sample is logged with its error, and the store refused its
         # closing record and the eval's, as it refused the record
-        report = validate(store, tmp_path)
+        report = tamper_check(store, tmp_path)
         assert sorted(f.kind for f in report.findings) == [
             "missing_eval_closing",
             "unstored_sample",
@@ -3893,7 +3931,7 @@ def test_failed_eval_closing_write_warns(
         and "If the record is absent" in r.getMessage()
         for r in caplog.records
     )
-    report = validate(evalhost_env, tmp_path)
+    report = tamper_check(evalhost_env, tmp_path)
     assert [f.kind for f in report.findings] == ["missing_eval_closing"]
     assert report.stopped == [eval_id]
 
@@ -3924,13 +3962,13 @@ def test_failed_sample_closing_write_stops_eval(
     )
     assert not log.samples
 
-    report = validate(evalhost_env, tmp_path)
+    report = tamper_check(evalhost_env, tmp_path)
     assert report.findings == []
     assert report.stopped == [attempt]
 
 
 @pytest.mark.parametrize("cancel_in", ["teardown", "put"])
-async def test_cancel_during_eval_closing_write_validates(
+async def test_cancel_during_eval_closing_write_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3973,7 +4011,7 @@ async def test_cancel_during_eval_closing_write_validates(
     log = await read_eval_log_async(info)
     assert log.status == "success", log.error
     assert eval_closing_puts == [f"{log.eval.eval_id}/{CLOSING}"]
-    report = await anyio.to_thread.run_sync(validate, evalhost_env, tmp_path)
+    report = await anyio.to_thread.run_sync(tamper_check, evalhost_env, tmp_path)
     assert report.findings == []
 
 
@@ -3995,7 +4033,7 @@ def test_writer_events_stay_out_of_the_sample(
     assert log.samples
     events = log.samples[0].events
     assert not [e for e in events if isinstance(e, LoggerEvent)]
-    assert validate(evalhost_env, tmp_path).findings == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []
 
 
 @pytest.mark.parametrize("stored", [False, True], ids=["not_stored", "response_lost"])
@@ -4068,8 +4106,8 @@ def test_s3_store_refuses_empty_bucket(url: str) -> None:
 
 
 @pytest.mark.parametrize("prefix", ["evals", "a/b", "a?b#c"])
-def test_validator_shows_written_keys(prefix: str) -> None:
-    """``inspect validate`` shows each key as the S3 key the eval host wrote."""
+def test_checker_shows_written_keys(prefix: str) -> None:
+    """``inspect log tamper-check`` shows each key as the S3 key the eval host wrote."""
     store = S3Store(f"s3://bucket/{prefix}/")
     assert _display_key(store, "e/start") == store._key("e/start")
 
@@ -4077,12 +4115,12 @@ def test_validator_shows_written_keys(prefix: str) -> None:
 @pytest.mark.parametrize(
     "args",
     [["logs"], ["--nonce", "e"]],
-    ids=["validate", "nonce"],
+    ids=["check", "nonce"],
 )
 @pytest.mark.parametrize("url", ["gopher://host/prefix", "s3://"])
-def test_validate_cli_bad_store_url(args: list[str], url: str) -> None:
+def test_tamper_check_cli_bad_store_url(args: list[str], url: str) -> None:
     """A bad --store URL is a usage error, not a traceback."""
-    result = CliRunner().invoke(validate_command, [*args, "--store", url])
+    result = CliRunner().invoke(tamper_check_command, [*args, "--store", url])
     assert result.exit_code == 2, result.output
     assert "Invalid value for '--store'" in result.output
 
@@ -4188,7 +4226,7 @@ def _iam(store: MotoStore) -> Any:
 
 
 def _sample_records(store: MotoStore, eval_id: str) -> list[SampleRecord]:
-    s3 = store.client(store.validator)
+    s3 = store.client(store.checker)
     keys = [
         o["Key"]
         # (no "/" in the prefix: moto's signature check fails on it)

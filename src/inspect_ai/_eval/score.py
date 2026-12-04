@@ -148,7 +148,8 @@ def score(
        copy: Whether to deepcopy the log before scoring.
        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
            tamper-evident log, as `eval()` takes it. The rescore writes its
-           new scores and events there, so the rescored log validates.
+           new scores and events there, so tamper-check finds no
+           evidence of tampering in the rescored log.
            Requires the eval's nonce in the `INSPECT_TAMPER_EVIDENT_NONCE`
            environment variable. Experimental: not yet a stable API; may
            change without notice.
@@ -305,8 +306,9 @@ async def score_async(
          stream samples without loading the entire log into memory.
        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
          tamper-evident log, as `eval()` takes it. The rescore writes its new
-         scores and events there before each sample is yielded back, so the
-         rescored log validates. Requires the eval's nonce in the
+         scores and events there before each sample is yielded back, so
+         tamper-check finds no evidence of tampering in the rescored log.
+         Requires the eval's nonce in the
          `INSPECT_TAMPER_EVIDENT_NONCE` environment variable. Experimental:
          not yet a stable API; may change without notice.
 

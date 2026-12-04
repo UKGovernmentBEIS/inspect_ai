@@ -228,7 +228,7 @@ RESCORE_NONCE_ENV = "INSPECT_TAMPER_EVIDENT_NONCE"
 """The eval's nonce, which a rescore of a tamper-evident log writes in each record.
 
 From the environment only, never a CLI argument, so it is not in shell
-history or process listings. ``inspect validate --nonce`` reads it from the
+history or process listings. ``inspect log tamper-check --nonce`` reads it from the
 store.
 """
 
@@ -240,8 +240,8 @@ def rescore_nonce() -> str:
         raise PrerequisiteError(
             f"Rescoring with a tamper-evident store requires the eval's nonce in "
             f"the {RESCORE_NONCE_ENV} environment variable. Read it with "
-            "`inspect validate --nonce <eval-id> --store <store>`, using the "
-            "validator's credentials."
+            "`inspect log tamper-check --nonce <eval-id> --store <store>`, using the "
+            "checker's credentials."
         )
     return nonce
 

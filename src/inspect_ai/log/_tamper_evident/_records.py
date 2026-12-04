@@ -27,7 +27,7 @@ CLOSING = "closing"
 RESCORES = "rescores"
 RESCORE_MARKER_SOURCE = "tamper_evident_rescore"
 STORE_VERSION = 1
-"""The store format version each record holds. The validator reads every
+"""The store format version each record holds. The checker reads every
 version from 1 to this one (a store can hold records of several), and
 stops at a later one."""
 

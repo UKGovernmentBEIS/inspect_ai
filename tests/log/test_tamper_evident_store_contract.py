@@ -39,7 +39,7 @@ from inspect_ai.log._tamper_evident._store import (
     put_start_and_check,
     store_from_url,
 )
-from inspect_ai.log._tamper_evident._validate import validate_store
+from inspect_ai.log._tamper_evident._tamper_check import tamper_check_store
 from inspect_ai.scorer import includes
 
 HostProblem = Literal["can_read", "can_delete", "no_lock"]
@@ -55,8 +55,8 @@ class Backend(Protocol):
         """A store with the eval host's credentials (default: at ``url``)."""
         ...
 
-    def validator(self, url: str | None = None) -> TamperEvidentStore:
-        """A store with the validator's credentials (default: at ``url``)."""
+    def checker(self, url: str | None = None) -> TamperEvidentStore:
+        """A store with the checker's credentials (default: at ``url``)."""
         ...
 
     def host_env(self) -> dict[str, str]:
@@ -70,7 +70,7 @@ class Backend(Protocol):
     def wrong_settings(
         self, problem: SettingsProblem
     ) -> AbstractContextManager[tuple[TamperEvidentStore, str]]:
-        """A validator store whose settings must have one message, and a regex it matches."""
+        """A checker store whose settings must have one message, and a regex it matches."""
         ...
 
     def overwrite(self, key: str, body: bytes) -> None:
@@ -82,7 +82,7 @@ class Backend(Protocol):
         ...
 
     def paged(self) -> "Backend":
-        """A backend at an empty location whose validator lists one entry per page."""
+        """A backend at an empty location whose checker lists one entry per page."""
         ...
 
     def offline(self) -> AbstractContextManager[None]:
@@ -146,8 +146,8 @@ class S3Backend:
     def host(self, url: str | None = None) -> TamperEvidentStore:
         return S3Store(url or self.url, self.moto.client(self.moto.evalhost))
 
-    def validator(self, url: str | None = None) -> TamperEvidentStore:
-        client = self.moto.client(self.moto.validator)
+    def checker(self, url: str | None = None) -> TamperEvidentStore:
+        client = self.moto.client(self.moto.checker)
         return S3Store(url or self.url, _Paged(client) if self._paged else client)
 
     def host_env(self) -> dict[str, str]:
@@ -197,9 +197,9 @@ class S3Backend:
         match problem:
             case "no_lock":
                 url = f"s3://{NO_LOCK_BUCKET}/{uuid.uuid4().hex}"
-                yield self.validator(url), "Object Lock is not enabled"
+                yield self.checker(url), "Object Lock is not enabled"
             case "unreadable":
-                client = self.moto.client(self.moto.validator)
+                client = self.moto.client(self.moto.checker)
                 yield (
                     S3Store(
                         self.url,
@@ -274,12 +274,12 @@ def _live(versions: list[RecordVersion], key: str) -> list[RecordVersion]:
 async def test_write_then_read(backend: Backend) -> None:
     """A written record is listed with an arrival time, and reads back."""
     await put(backend.host(), "e/start", b"one")
-    validator = backend.validator()
-    (listed,) = validator.versions()
+    checker = backend.checker()
+    (listed,) = checker.versions()
     assert listed.key == "e/start" and not listed.deleted
     assert listed.arrival is not None
-    assert validator.read("e/start", listed.version) == b"one"
-    assert validator.read("e/start", None) == b"one"
+    assert checker.read("e/start", listed.version) == b"one"
+    assert checker.read("e/start", None) == b"one"
 
 
 async def test_write_existing_key_fails(backend: Backend) -> None:
@@ -289,7 +289,7 @@ async def test_write_existing_key_fails(backend: Backend) -> None:
         host.write("e/start", b"two")
     with pytest.raises(TamperEvidentStoreError):
         await put(host, "e/start", b"two")
-    assert backend.validator().read("e/start", None) == b"one"
+    assert backend.checker().read("e/start", None) == b"one"
 
 
 class _Failing(TamperEvidentStore):
@@ -341,13 +341,13 @@ async def test_check_setup_fails(backend: Backend, problem: HostProblem) -> None
 
 
 async def test_settings_pass(backend: Backend) -> None:
-    assert backend.validator().settings() == []
+    assert backend.checker().settings() == []
 
 
 @pytest.mark.parametrize("problem", ["no_lock", "unreadable"])
 def test_settings_report_problem(backend: Backend, problem: SettingsProblem) -> None:
-    with backend.wrong_settings(problem) as (validator, message):
-        (reported,) = validator.settings()
+    with backend.wrong_settings(problem) as (checker, message):
+        (reported,) = checker.settings()
         assert re.search(message, reported), reported
 
 
@@ -358,10 +358,10 @@ async def test_admin_overwrite_and_delete_are_listed(backend: Backend) -> None:
     await put(host, "e/closing", b"{}")
     backend.overwrite("e/start", b"second")
     backend.delete("e/closing")
-    validator = backend.validator()
-    listed = validator.versions()
+    checker = backend.checker()
+    listed = checker.versions()
     start = _live(listed, "e/start")
-    assert [validator.read("e/start", v.version) for v in start] == [
+    assert [checker.read("e/start", v.version) for v in start] == [
         b"first",
         b"second",
     ]
@@ -374,18 +374,18 @@ async def test_earliest_and_current_across_pages(backend: Backend) -> None:
     await put(paged.host(), "start", b"first")
     paged.overwrite("start", b"second")
     paged.overwrite("start", b"third")
-    validator = paged.validator()
-    start = _live(validator.versions(), "start")
+    checker = paged.checker()
+    start = _live(checker.versions(), "start")
     assert len(start) == 3
-    assert validator.read("start", start[0].version) == b"first"
-    assert validator.read("start", None) == b"third"
+    assert checker.read("start", start[0].version) == b"first"
+    assert checker.read("start", None) == b"third"
 
 
 async def test_sibling_prefix_not_listed(backend: Backend) -> None:
     """A store at ``.../evals`` does not list ``.../evalsx``."""
     await put(backend.host(), "e/start", b"{}")
     await put(backend.host(f"{backend.url}x"), "e/start", b"{}")
-    assert [v.key for v in backend.validator().versions()] == ["e/start"]
+    assert [v.key for v in backend.checker().versions()] == ["e/start"]
 
 
 def test_store_from_url_refuses_empty_and_unknown() -> None:
@@ -407,11 +407,11 @@ async def test_puts_at_once_all_land(backend: Backend) -> None:
     async with anyio.create_task_group() as tg:
         for i in range(20):
             tg.start_soon(put, host, f"e/s.1/1/{i}", b"{}")
-    keys = {v.key for v in backend.validator().versions()}
+    keys = {v.key for v in backend.checker().versions()}
     assert keys == {f"e/s.1/1/{i}" for i in range(20)}
 
 
-def test_eval_validates(
+def test_eval_has_no_findings(
     backend: Backend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for key, value in backend.host_env().items():
@@ -424,6 +424,6 @@ def test_eval_validates(
         tamper_evident_store=backend.url,
     )[0]
     assert log.status == "success", log.error
-    report = validate_store(backend.validator(), str(tmp_path))
+    report = tamper_check_store(backend.checker(), str(tmp_path))
     assert report.findings == []
     assert report.samples_compared == 1

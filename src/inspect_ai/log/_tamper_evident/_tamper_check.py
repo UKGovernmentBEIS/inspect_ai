@@ -1,13 +1,13 @@
-"""Checks the tamper-evident store, and compares .eval files with it.
+"""Looks for evidence of tampering: checks the tamper-evident store, and compares .eval files with it.
 
 Tamper-evident logs. Runs outside the eval, with
 read access to the store. Takes the store's location from its caller, never
 from a .eval file.
 
-A pass means the .eval fields the store holds (events, scores, which samples
-exist, the eval's status, stats and results) match it, and that each
+No findings means the .eval fields the store holds (events, scores, which
+samples exist, the eval's status, stats and results) match it, and that each
 sample summary has its sample's scores, not that the run was honest: records
-written after a compromise pass too. Other .eval fields (for example sample
+written after a compromise match too. Other .eval fields (for example sample
 messages and output, the summaries' other fields) are not checked.
 
 A rescored .eval file names its latest rescore in each sample's events. Its
@@ -98,7 +98,7 @@ FindingKind = Literal[
 
 
 class UnreadableRecordError(Exception):
-    """A record the validator cannot read or parse. Stops the validator."""
+    """A record the checker cannot read or parse. Stops the checker."""
 
 
 class NewerStoreVersionError(UnreadableRecordError):
@@ -122,7 +122,7 @@ class RescoreInfo(BaseModel):
     """The eval closing record's results (None without one)."""
 
 
-class ValidationReport(BaseModel):
+class TamperCheckReport(BaseModel):
     evals: list[str]
     findings: list[Finding]
     samples_compared: int
@@ -143,10 +143,6 @@ class ValidationReport(BaseModel):
     rescores: list[RescoreInfo] = []
     """Each rescore with a start record, oldest first. Listed, not findings:
     a rescore is a claim by whoever could add to the store."""
-
-    @property
-    def passed(self) -> bool:
-        return not self.findings
 
 
 _EvalRecord = StartRecord | SampleRecord | SampleClosingRecord | EvalClosingRecord
@@ -202,12 +198,12 @@ class _ToCompare(NamedTuple):
     final: _FinalAttempt
 
 
-def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
+def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckReport:
     """Check the tamper-evident store and the .eval files in ``log_dir``.
 
     Args:
-       store: The tamper-evident store, with the validator's read access (from
-          the validator's own configuration, never from a .eval file).
+       store: The tamper-evident store, with the checker's read access (from
+          the checker's own configuration, never from a .eval file).
        log_dir: Directory holding the .eval copies.
 
     Raises:
@@ -314,7 +310,7 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
     )
     findings.extend(f for r in rescores.values() for f in r.findings)
 
-    return ValidationReport(
+    return TamperCheckReport(
         evals=sorted(evals),
         findings=findings,
         samples_compared=sum(
@@ -361,7 +357,7 @@ def read_eval_nonce(store: TamperEvidentStore, eval_id: str) -> str:
 
     A rescore of the eval writes it in each record. A second version is an
     ``overwrite`` finding, and a rescore with its nonce gets ``nonce``
-    findings. Needs the validator's read access.
+    findings. Needs the checker's read access.
 
     Raises:
        ValueError: The store has no readable start record for the eval.
@@ -1061,7 +1057,7 @@ def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
         raise UnreadableRecordError(f"Cannot parse record {key}: {ex}") from ex
     raise NewerStoreVersionError(
         f"Record {key} has store format version {version}. This inspect_ai "
-        f"reads versions up to {STORE_VERSION}: upgrade inspect_ai to validate it."
+        f"reads versions up to {STORE_VERSION}: upgrade inspect_ai to check it."
     )
 
 

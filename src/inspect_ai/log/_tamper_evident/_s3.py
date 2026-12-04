@@ -135,7 +135,7 @@ class S3Store(TamperEvidentStore):
         """The Object Lock settings.
 
         The bucket policy is not read: an overwrite that got through is a
-        second version, which the validator reports from the listing.
+        second version, which the checker reports from the listing.
         """
         try:
             lock = self._client.get_object_lock_configuration(Bucket=self.bucket).get(

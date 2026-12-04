@@ -120,7 +120,7 @@ from .common import CommonOptions, common_options, process_common_options
     "--tamper-evident-store",
     type=str,
     default=None,
-    help="URL of the tamper-evident store (s3://bucket/prefix) of a tamper-evident log. The rescore writes its new scores and events there, so the rescored log validates. Requires the eval's nonce in the INSPECT_TAMPER_EVIDENT_NONCE environment variable (from `inspect validate --nonce`). Experimental.",
+    help="URL of the tamper-evident store (s3://bucket/prefix) of a tamper-evident log. The rescore writes its new scores and events there, so tamper-check finds no evidence of tampering in the rescored log. Requires the eval's nonce in the INSPECT_TAMPER_EVIDENT_NONCE environment variable (from `inspect log tamper-check --nonce`). Experimental.",
 )
 @common_options
 def score_command(

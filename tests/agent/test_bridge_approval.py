@@ -10006,7 +10006,7 @@ def test_host_tools_against_tamper_evident_store(
         _run_host_scaffold(
             "plain", "completions", tmp_path, tamper_evident_store=store.url
         )
-        report = store.validate(tmp_path)
+        report = store.tamper_check(tmp_path)
     assert report.samples_compared == 1
     assert [f.kind for f in report.findings] == (
         ["late_event_version"] * 2 if serial else []
@@ -10042,7 +10042,7 @@ def test_bridged_human_decision_against_tamper_evident_store(
             tamper_evident_store=store.url,
         )[0]
         assert log.status == "success", log.error
-        report = store.validate(tmp_path)
+        report = store.tamper_check(tmp_path)
     assert report.samples_compared == 1
     assert [f.kind for f in report.findings] == ["late_event_version"]
     assert "sentinel event" in report.findings[0].message
