@@ -4784,3 +4784,140 @@ async def test_anthropic_output_records_message_id_as_response_id() -> None:
     )
 
     assert output.response_id == "msg_response"
+
+
+# --- request decisions by model: defaults, betas, streaming, name reading ----
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-3-haiku-20240307", 4096),
+        ("claude-3-5-sonnet-20241022", 4096),
+        ("claude-3-7-sonnet-20250219", 32000),
+        ("claude-sonnet-4-6", 32000),
+        ("claude-fable-5", 32000),
+    ],
+)
+def test_anthropic_default_max_tokens(model_name: str, expected: int) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.max_tokens() == expected
+    assert api.max_tokens_for_config(GenerateConfig()) == expected
+
+
+def test_anthropic_unrecognised_name_gets_newest_output_ceiling() -> None:
+    api = AnthropicAPI(model_name="claude-saga-6", api_key="test-key")
+    config = GenerateConfig(reasoning_tokens=200_000)
+    assert api.max_tokens_for_config(config) == 128_000
+
+
+@pytest.mark.parametrize(
+    "model_name", ["claude-3-7-sonnet-20250219", "claude-sonnet-4-1-20250805"]
+)
+def test_anthropic_budget_only_models_send_reasoning_effort_as_budget(
+    model_name: str,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(reasoning_effort="high", max_tokens=64000)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {
+        "type": "enabled",
+        "budget_tokens": 16000,
+        "display": "summarized",
+    }
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (GenerateConfig(reasoning_effort="high", max_tokens=16000), True),
+        (GenerateConfig(reasoning_effort="high", max_tokens=8192), False),
+        (GenerateConfig(max_tokens=16000), False),
+    ],
+)
+def test_anthropic_output_128k_beta_needs_thinking_and_room(
+    config: GenerateConfig, expected: bool
+) -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    _params, _extra_body, _headers, betas = api.completion_config(config)
+    assert ("output-128k-2025-02-19" in betas) is expected
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (GenerateConfig(reasoning_effort="high", max_tokens=1000), True),
+        (GenerateConfig(max_tokens=1000), False),
+        (GenerateConfig(max_tokens=8192), True),
+    ],
+)
+def test_anthropic_auto_streaming(config: GenerateConfig, expected: bool) -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    assert api.auto_streaming(config) is expected
+
+
+class _RequestCaptured(Exception):
+    def __init__(self, request: dict[str, Any]) -> None:
+        self.request = request
+
+
+async def _generate_request(
+    api: AnthropicAPI, config: GenerateConfig, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """The request `generate()` builds, captured before it is sent."""
+
+    async def capture(request: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        raise _RequestCaptured(request)
+
+    monkeypatch.setattr(api, "_perform_request_and_continuations", capture)
+    with pytest.raises(_RequestCaptured) as captured:
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=config,
+        )
+    return captured.value.request
+
+
+@pytest.mark.parametrize(
+    "model_name,config,expected",
+    [
+        ("claude-sonnet-4-5", GenerateConfig(reasoning_tokens=2048), True),
+        ("claude-opus-4-8", GenerateConfig(reasoning_effort="high"), True),
+        # the beta is for Claude 4 and later
+        ("claude-3-7-sonnet-20250219", GenerateConfig(reasoning_tokens=2048), False),
+        ("claude-sonnet-4-5", GenerateConfig(), False),
+    ],
+)
+async def test_anthropic_interleaved_thinking_beta(
+    model_name: str,
+    config: GenerateConfig,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    request = await _generate_request(
+        api, config.merge(GenerateConfig(max_tokens=4096)), monkeypatch
+    )
+    betas = request["extra_headers"].get("anthropic-beta", "")
+    assert ("interleaved-thinking-2025-05-14" in betas) is expected
+
+
+def test_anthropic_reads_model_after_a_claude_like_prefix() -> None:
+    """A deployment prefix that looks like a Claude name does not hide the model."""
+    api = AnthropicAPI(model_name="claude-code-1.claude-opus-5", api_key="test-key")
+    config = GenerateConfig(reasoning_effort="none", effort="xhigh", max_tokens=64)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    # Opus 5: thinking can be disabled, at effort `high` or below
+    assert params["thinking"] == {"type": "disabled"}
+    assert params["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("model_name", ["claude-sonnet-5-20260101", "claude-opus-5-5m"])
+def test_anthropic_claude_5_suffix_is_not_a_point_release(model_name: str) -> None:
+    """A date or a context-window suffix leaves the base release: Sonnet 5, Opus 5."""
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(reasoning_effort="none", max_tokens=64)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {"type": "disabled"}

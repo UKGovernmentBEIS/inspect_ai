@@ -658,3 +658,107 @@ async def test_bedrock_response_schema_honoured_with_reasoning_effort():
             f"(structured output clobbered by reasoning output_config): "
             f"{output.completion!r} ({ex})"
         )
+
+
+# --- behavior this provider keeps that the native anthropic provider doesn't --
+
+
+def test_claude_45_reasoning_effort_alone_sends_no_thinking():
+    """`reasoning_effort` is not turned into a budget on Bedrock."""
+    api = _make_api(CLAUDE_45)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
+
+
+@pytest.mark.parametrize("model", [CLAUDE_47, "anthropic.claude-opus-5"])
+def test_reasoning_effort_none_sends_no_thinking(model: str):
+    api = _make_api(model)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
+
+
+def test_unrecognised_claude_name_is_budget_only():
+    api = _make_api("anthropic.claude-opus-6")
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
+
+
+def test_dotted_claude_4_version_is_not_read_as_a_newer_release():
+    api = _make_api("anthropic.claude-sonnet-4.5")
+    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
+        "thinking": {"type": "enabled", "budget_tokens": 4096}
+    }
+
+
+def test_claude_47_promoted_reasoning_tokens_keep_configured_effort():
+    api = _make_api(CLAUDE_47)
+    fields = api.reasoning_config(GenerateConfig(reasoning_tokens=4096, effort="max"))
+    assert fields == {
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "max"},
+    }
+
+
+async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
+    """The `inferenceConfig` of the Converse request `generate()` sends."""
+    from typing import Any
+    from unittest.mock import patch
+
+    from inspect_ai.model import ChatMessageUser
+
+    api = BedrockAPI(model_name=model_name, base_url=None)
+    captured: dict[str, Any] = {}
+
+    class _FakeClient:
+        async def converse(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "output": {
+                    "message": {"role": "assistant", "content": [{"text": "ok"}]}
+                },
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+
+    class _FakeClientContext:
+        async def __aenter__(self) -> Any:
+            return _FakeClient()
+
+        async def __aexit__(self, *exc: Any) -> bool:
+            return False
+
+    with patch.object(
+        api.session, "create_client", lambda *args, **kwargs: _FakeClientContext()
+    ):
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=config,
+        )
+    return captured["inferenceConfig"]
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "model,config,sampling_sent",
+    [
+        # 4.7 and later reject sampling params whether or not they think
+        (CLAUDE_47, GenerateConfig(), False),
+        ("anthropic.claude-opus-5", GenerateConfig(), False),
+        # earlier models reject them only while thinking
+        (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), False),
+        (CLAUDE_46, GenerateConfig(reasoning_effort="high"), False),
+        (CLAUDE_45, GenerateConfig(), True),
+        (CLAUDE_45, GenerateConfig(reasoning_effort="high"), True),
+        (NOVA_2_LITE, GenerateConfig(), True),
+    ],
+)
+async def test_claude_sampling_params_dropped_when_rejected(
+    model: str, config: GenerateConfig, sampling_sent: bool
+):
+    sampling = GenerateConfig(temperature=0.5, top_p=0.9, max_tokens=4096)
+    inference = await _inference_config(model, config.merge(sampling))
+    assert ("temperature" in inference) is sampling_sent
+    assert ("topP" in inference) is sampling_sent
