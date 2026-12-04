@@ -774,40 +774,60 @@ def test_google_bridge_round_trips_openai_reasoning_token(
     assert reasoning.redacted
 
 
-_GEMINI_SIGNATURE = base64.b64encode(b"\xfb\xff\xfe\xfa gemini signature").decode()
+_SKIP = "skip_thought_signature_validator"
+_CONTEXT = "context_engineering_is_the_way_to_go"
 
 
 @pytest.mark.parametrize(
     "placeholder",
     [
-        base64.b64encode(b"skip_thought_signature_validator").decode(),
-        base64.urlsafe_b64encode(b"skip_thought_signature_validator")
-        .decode()
-        .rstrip("="),
-        base64.b64encode(b"context_engineering_is_the_way_to_go").decode(),
-        "skip_thought_signature_validator",
-        "context_engineering_is_the_way_to_go",
+        _SKIP,
+        _CONTEXT,
+        # the same bytes in the standard base64 alphabet
+        base64.b64encode(base64.urlsafe_b64decode(_SKIP)).decode(),
+        # the name's ASCII encoded as base64
+        base64.b64encode(_SKIP.encode()).decode(),
+        base64.b64encode(_CONTEXT.encode()).decode(),
     ],
 )
 def test_google_bridge_replays_embedded_signature_over_placeholder(
     placeholder: str,
 ) -> None:
+    signature = base64.b64encode(b"\xfb\xff\xfe\xfa gemini signature").decode()
     output = ModelOutput.for_tool_call("mockllm/model", "read_file", {"path": "a"})
-    output.message.content = [
-        ContentReasoning(reasoning=_GEMINI_SIGNATURE, redacted=True)
-    ]
+    output.message.content = [ContentReasoning(reasoning=signature, redacted=True)]
     content = gemini_response_from_output(output, "model")["candidates"][0]["content"]
     [call_part] = [p for p in content["parts"] if "functionCall" in p]
     call_part["thoughtSignature"] = placeholder
 
     reasoning = _reasoning(_assistant_from_parts(content["parts"]))
 
-    assert reasoning.reasoning == _GEMINI_SIGNATURE
+    assert reasoning.reasoning == signature
     assert reasoning.redacted
 
 
-def test_google_bridge_keeps_placeholder_without_embedded_signature() -> None:
-    placeholder = base64.b64encode(b"skip_thought_signature_validator").decode()
+def test_google_bridge_replays_openai_reasoning_over_placeholder() -> None:
+    token = base64.urlsafe_b64encode(b"\x80\x00\xfb\xef\xbe\xff\xff\xff" * 3).decode()
+    output = ModelOutput.for_tool_call("mockllm/model", "read_file", {"path": "a"})
+    output.message.content = [
+        ContentReasoning(reasoning=token, signature="rs_1", redacted=True)
+    ]
+    content = gemini_response_from_output(output, "model")["candidates"][0]["content"]
+    [call_part] = [p for p in content["parts"] if "functionCall" in p]
+    call_part["thoughtSignature"] = _SKIP
+
+    reasoning = _reasoning(_assistant_from_parts(content["parts"]))
+
+    assert reasoning.reasoning == token
+    assert reasoning.signature == "rs_1"
+
+
+@pytest.mark.parametrize(
+    "placeholder", [_SKIP, base64.b64encode(_SKIP.encode()).decode()]
+)
+def test_google_bridge_keeps_placeholder_without_embedded_signature(
+    placeholder: str,
+) -> None:
     message = _assistant_from_parts(
         [
             {
@@ -818,8 +838,11 @@ def test_google_bridge_keeps_placeholder_without_embedded_signature() -> None:
     )
 
     reasoning = _reasoning(message)
-    assert reasoning.reasoning == placeholder
     assert reasoning.redacted
+    # the provider sends Gemini the same signature bytes the client did
+    assert base64.b64decode(reasoning.reasoning) == base64.urlsafe_b64decode(
+        placeholder
+    )
 
 
 def test_google_bridge_keeps_openrouter_reasoning_after_sdk_serialization() -> None:

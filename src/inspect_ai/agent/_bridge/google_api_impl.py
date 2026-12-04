@@ -841,21 +841,21 @@ def _canonical_thought_signature(signature: str | bytes) -> str:
 
 
 # Signatures Gemini accepts in place of a real one, skipping validation. Gemini
-# CLI puts one on a function call whose signature its history lost.
+# CLI puts one on a function call whose signature its history lost. Clients send
+# the name as the base64 text of the signature bytes; some encode the name's
+# ASCII instead.
 _PLACEHOLDER_THOUGHT_SIGNATURES = frozenset(
-    {b"skip_thought_signature_validator", b"context_engineering_is_the_way_to_go"}
+    signature
+    for name in (
+        "skip_thought_signature_validator",
+        "context_engineering_is_the_way_to_go",
+    )
+    for signature in (base64.urlsafe_b64decode(name), name.encode())
 )
 
 
 def _is_placeholder_thought_signature(signature: str | bytes) -> bool:
-    """Whether a thought signature is a placeholder rather than Gemini's own.
-
-    A placeholder is matched as bytes, base64 in either alphabet, or plain text.
-    """
-    if isinstance(signature, str) and signature.encode() in (
-        _PLACEHOLDER_THOUGHT_SIGNATURES
-    ):
-        return True
+    """Whether a thought signature is a placeholder rather than Gemini's own."""
     return _decode_base64(signature) in _PLACEHOLDER_THOUGHT_SIGNATURES
 
 
