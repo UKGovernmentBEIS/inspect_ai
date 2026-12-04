@@ -653,15 +653,31 @@ def test_capture_reads_back_every_committed_stream(fixture: Fixture) -> None:
     An AWS event stream is split by botocore's own parser, which also checks
     each frame's CRCs.
     """
+    _assert_reads_back(fixture)
+
+
+def _assert_reads_back(fixture: Fixture) -> None:
     content = b"".join(fixture.encode_events())
+    # unset optional fields are left out; `data` is kept, even when null
     stored = [
-        e.model_dump(exclude_none=True, exclude_defaults=False)
+        {**e.model_dump(exclude_none=True), "data": e.data}
         for e in fixture.response.events or []
     ]
     if WIRES[fixture.wire].aws_event_stream:
         assert _aws_events(content) == stored
     else:
         assert _events(_DECODERS[fixture.wire](), content) == stored
+
+
+def test_capture_reads_back_an_event_whose_data_is_null() -> None:
+    fixture = Fixture.model_validate(
+        _fixture(
+            case="ok",
+            mode="streamed",
+            response={"status": 200, "events": [{"data": None}, {"data": "[DONE]"}]},
+        )
+    )
+    _assert_reads_back(fixture)
 
 
 def test_event_stream_exception_frame_raises_its_error_in_botocore() -> None:
