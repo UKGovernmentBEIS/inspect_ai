@@ -718,3 +718,29 @@ async def test_bedrock_converted_status_error_is_a_rejection() -> None:
     assert output.stop_reason == "model_length"
     assert output._rejection is True
     assert output.usage is None
+
+
+@skip_if_trio
+async def test_bedrock_output_budget_over_context_is_model_length() -> None:
+    """Claude rejects input plus max_tokens over the window; that's model_length.
+
+    The anthropic provider maps the same message. Without it, an agent near a
+    full context errors instead of compacting or stopping.
+    """
+    from botocore.exceptions import ClientError
+
+    error = ClientError(
+        {
+            "Error": {
+                "Code": "ValidationException",
+                "Message": (
+                    "The model returned the following errors: input length and "
+                    "`max_tokens` exceed context limit: 175116 + 32000 > 200000"
+                ),
+            }
+        },
+        "Converse",
+    )
+    output = await _generate_with(_ConverseClient(error=error), False)
+
+    assert output.stop_reason == "model_length"

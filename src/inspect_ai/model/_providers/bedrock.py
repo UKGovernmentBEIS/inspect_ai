@@ -85,6 +85,7 @@ from ._claude import (
     Unset,
     accepted_effort,
     claude_capabilities,
+    default_max_tokens,
     is_thinking,
     parse_claude_model,
     resolve_thinking,
@@ -501,18 +502,23 @@ class BedrockAPI(ModelAPI):
     def connection_key(self) -> str:
         return self.model_name
 
-    def resolved_read_timeout(self) -> int:
+    def resolved_read_timeout(self, config: GenerateConfig) -> int:
         """Read timeout for the Bedrock client.
 
-        Converse sends nothing until generation finishes, and a full
-        131,072-token Ergo response (see `max_tokens`) took about 300s in
-        testing, well past botocore's 60s default. Resolved per request, like
-        `max_tokens`, so a family registered after construction gets both
-        defaults.
+        Converse sends nothing until generation finishes. A full 131,072-token
+        Ergo response (see `max_tokens`) took about 300s in testing. Claude
+        writes about 90 tokens per second, so more than about 4,096 output
+        tokens outlasts botocore's 60s default; AWS recommends 3,600s for
+        Claude. Resolved per request, like `max_tokens`, so it follows the
+        request's size and a family registered after construction.
         """
         if self.read_timeout is not None:
             return self.read_timeout
-        return 900 if self.is_ergo() else 60
+        if self.is_ergo():
+            return 900
+        if self.is_claude() and (config.max_tokens or 0) > 4096:
+            return 3600
+        return 60
 
     @override
     def max_tokens(self) -> int | None:
@@ -529,7 +535,7 @@ class BedrockAPI(ModelAPI):
         ):
             return 2048
 
-        if any(name in family for name in ("llama3", "llama-3", "claude3", "claude-3")):
+        if any(name in family for name in ("llama3", "llama-3")):
             return 4096
 
         elif "mistral-large" in family:
@@ -538,6 +544,18 @@ class BedrockAPI(ModelAPI):
         # Other models will just the default
         else:
             return DEFAULT_MAX_TOKENS
+
+    @override
+    def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
+        """Claude gets the anthropic provider's default, sized for its thinking.
+
+        The 2048 fallback cut off thinking and long tool calls. Sizes follow
+        the thinking this provider sends (see `claude_thinking`).
+        """
+        caps = self.claude_capabilities()
+        if caps is None:
+            return None
+        return default_max_tokens(caps, config, self.claude_thinking(caps, config))
 
     # Bedrock returns AWS-specific error codes; the throttling-family codes
     # are documented as the 429 equivalent and indicate true capacity
@@ -667,7 +685,7 @@ class BedrockAPI(ModelAPI):
         """What the model supports, if it is Claude.
 
         A Claude name that is no known release is treated as budget-only here
-        (the native anthropic provider assumes Opus 4.7 behavior).
+        (the native anthropic provider assumes adaptive thinking).
         """
         if not self.is_claude():
             return None
@@ -741,7 +759,7 @@ class BedrockAPI(ModelAPI):
                 service_name="bedrock-runtime",
                 endpoint_url=self.base_url,
                 config=header_recording_config(
-                    read_timeout=self.resolved_read_timeout(),
+                    read_timeout=self.resolved_read_timeout(config),
                     connect_timeout=self.connect_timeout,
                     retries=dict(mode="adaptive"),
                     user_agent_extra=self._http_hooks.user_agent_extra(request_id),
@@ -916,6 +934,8 @@ class BedrockAPI(ModelAPI):
                         if (
                             "too many input tokens" in error_message
                             or "is too long" in error_message
+                            # input plus max_tokens over Claude's window
+                            or "exceed context limit" in error_message
                         ):
                             return (
                                 progress.settle(

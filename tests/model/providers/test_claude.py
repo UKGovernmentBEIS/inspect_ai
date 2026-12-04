@@ -127,6 +127,30 @@ def test_claude_capabilities(
 
 
 @pytest.mark.parametrize(
+    "name,fallbacks",
+    [
+        ("claude-3-7-sonnet-20250219", False),
+        ("claude-opus-4-5", False),
+        ("claude-opus-4-8", False),
+        ("claude-sonnet-4-9", False),
+        ("claude-sonnet-5", False),
+        ("claude-sonnet-5-5", True),
+        ("claude-opus-5", True),
+        ("claude-opus-5-5", True),
+        ("claude-haiku-5", True),
+        ("claude-haiku-5-5", False),
+        ("claude-haiku-5-6", False),
+        ("claude-fable-5-2", True),
+        ("claude-saga-5", True),
+    ],
+)
+def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
+    caps = claude_capabilities(parse_claude_model(name))
+    assert caps is not None
+    assert caps.fallbacks is fallbacks
+
+
+@pytest.mark.parametrize(
     "name", ["claude-opus-6", "claude-mythos-preview", "claude-v2", "gpt-oss"]
 )
 def test_unplaced_names_have_no_capabilities(name: str) -> None:
@@ -254,7 +278,7 @@ def _bedrock(model_name: str) -> BedrockAPI:
             None,
             Adaptive("max"),
         ),
-        # an unplaced Claude name: as Opus 4.7 on the native provider, budget-only on Bedrock
+        # an unplaced Claude name: adaptive on the native provider, budget-only on Bedrock
         ("claude-opus-6", Config(reasoning_effort="high"), Adaptive("high"), Unset()),
         ("claude-opus-6", Config(reasoning_tokens=4096), None, Budget(4096)),
     ],

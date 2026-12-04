@@ -5,6 +5,7 @@ import pytest
 from test_helpers.utils import skip_if_no_anthropic
 
 from inspect_ai._util.content import ContentToolUse
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
@@ -227,7 +228,7 @@ class TestWebSearchFilteringGate:
     """Gating for web search dynamic filtering.
 
     Dynamic filtering is enabled for frontier models (Claude 4.6 and later)
-    but not on Vertex or Bedrock.
+    but not on Vertex. Bedrock has no native web search.
     """
 
     WEB_SEARCH_TOOL = ToolInfo(
@@ -269,12 +270,48 @@ class TestWebSearchFilteringGate:
             "web_search_20250305",
         ]
 
-    @pytest.mark.parametrize("service", ["vertex", "bedrock"])
-    def test_filtering_disabled_on_vertex_and_bedrock(self, service: str):
-        assert self._tool_types(self._api("claude-opus-4-8", service)) == [
+    def test_filtering_disabled_on_vertex(self):
+        assert self._tool_types(self._api("claude-opus-4-8", "vertex")) == [
             "web_fetch_20250910",
             "web_search_20250305",
         ]
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "claude-sonnet-4-6",
+            "us.anthropic.claude-opus-4-8",
+            "anthropic.claude-opus-4-6-v1",
+        ],
+    )
+    def test_bedrock_uses_external_provider(
+        self, model_name: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Bedrock rejects the web search and web fetch tools, so neither is sent."""
+        from inspect_ai.model._providers import anthropic as anthropic_mod
+
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            anthropic_mod, "warn_once", lambda _logger, msg: warnings.append(msg)
+        )
+        tool = ToolInfo(
+            name="web_search",
+            description="Search the web",
+            options={"anthropic": {}, "tavily": {}},
+        )
+
+        api = self._api(model_name, "bedrock")
+        assert api.web_search_tool_params(tool) is None
+        assert any("web search" in w and "Bedrock" in w for w in warnings)
+
+    @pytest.mark.parametrize(
+        "model_name", ["claude-opus-4-8", "global.anthropic.claude-opus-4-8"]
+    )
+    def test_bedrock_without_external_provider_raises(self, model_name: str):
+        """With no external provider, web_search has nothing to run on Bedrock."""
+        api = self._api(model_name, "bedrock")
+        with pytest.raises(PrerequisiteError, match="external provider"):
+            api.web_search_tool_params(self.WEB_SEARCH_TOOL)
 
     def test_no_params_without_anthropic_option(self):
         tool = ToolInfo(name="web_search", description="Search the web")
