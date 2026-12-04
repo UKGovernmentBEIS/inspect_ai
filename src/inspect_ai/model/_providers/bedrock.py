@@ -1101,6 +1101,20 @@ class BedrockAPI(ModelAPI):
                 fields["thinking"] = {"type": "adaptive"}
                 effort = adaptive
             case Budget(tokens=tokens):
+                # Converse returns a 400 that names `budget_tokens`, which a
+                # caller who set `reasoning_effort` never chose
+                if (
+                    config.reasoning_tokens is None
+                    and config.max_tokens is not None
+                    and tokens >= config.max_tokens
+                ):
+                    raise PrerequisiteError(
+                        f"reasoning_effort='{config.reasoning_effort}' asks "
+                        f"'{self.model_name}' for a thinking budget of {tokens} "
+                        f"tokens, which Bedrock requires to be less than "
+                        f"max_tokens ({config.max_tokens}). Raise max_tokens, "
+                        "lower reasoning_effort, or set reasoning_tokens."
+                    )
                 fields["thinking"] = {"type": "enabled", "budget_tokens": tokens}
             case Off() | Unset():
                 pass

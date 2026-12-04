@@ -18,6 +18,7 @@ from typing import Literal
 import pytest
 from test_helpers.utils import skip_if_trio
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._providers._claude import AdaptiveOnly, thinks_adaptively
 
 pytest.importorskip("aiobotocore")
@@ -749,6 +750,20 @@ def test_reasoning_tokens_win_over_reasoning_effort_before_claude_46():
     }
 
 
+def test_reasoning_effort_budget_must_fit_under_max_tokens():
+    """Converse rejects a budget that is not below `max_tokens`."""
+    api = _make_api(CLAUDE_45)
+    with pytest.raises(PrerequisiteError, match="reasoning_effort='high'"):
+        api.reasoning_config(GenerateConfig(reasoning_effort="high", max_tokens=16000))
+    assert api.reasoning_config(
+        GenerateConfig(reasoning_effort="high", max_tokens=16001)
+    ) == {"thinking": {"type": "enabled", "budget_tokens": 16000}}
+    # a budget the caller set is sent as given
+    assert api.reasoning_config(
+        GenerateConfig(reasoning_tokens=8000, max_tokens=4096)
+    ) == {"thinking": {"type": "enabled", "budget_tokens": 8000}}
+
+
 def test_reasoning_effort_none_sends_no_budget_before_claude_46():
     api = _make_api(CLAUDE_45)
     assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
@@ -840,7 +855,7 @@ async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
         # earlier models reject them only while thinking
         (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), False),
         (CLAUDE_46, GenerateConfig(reasoning_effort="high"), False),
-        (CLAUDE_45, GenerateConfig(reasoning_effort="high"), False),
+        (CLAUDE_45, GenerateConfig(reasoning_effort="minimal"), False),
         (CLAUDE_45, GenerateConfig(), True),
         (NOVA_2_LITE, GenerateConfig(), True),
     ],
