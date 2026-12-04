@@ -16,16 +16,9 @@ from inspect_ai._util.error import PrerequisiteError
     "never from a .eval file. Use one prefix per log directory: every eval "
     "under the prefix with no .eval file in LOG_DIR is reported.",
 )
-@click.option(
-    "--verbose",
-    is_flag=True,
-    default=False,
-    help="List every record with its arrival time.",
-)
 def validate_command(
     log_dir: str,
     store: str,
-    verbose: bool,
 ) -> None:
     """Check tamper-evident logs: compare the .eval files in LOG_DIR with the tamper-evident store.
 
@@ -48,9 +41,6 @@ def validate_command(
         report = validate_store(tamper_evident_store, log_dir)
     except UnreadableRecordError as ex:
         raise PrerequisiteError(str(ex)) from ex
-    if verbose:
-        for record in report.records:
-            click.echo(f"{record.arrival.isoformat()}  {record.key}")
     for key in report.stopped:
         click.echo(
             f"stopped {key}: No closing record: cut short, or its host stopped writing."

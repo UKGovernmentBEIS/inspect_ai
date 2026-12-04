@@ -6,7 +6,6 @@ is one subclass of ``TamperEvidentStore`` and one ``case`` in ``store_from_url``
 
 import abc
 from collections.abc import Callable
-from datetime import datetime
 from typing import NamedTuple
 from urllib.parse import quote, urlparse
 
@@ -30,8 +29,6 @@ class RecordVersion(NamedTuple):
     """Relative to the store URL, for example ``<eval-id>/start``."""
     version: str | None
     """Pins the listed value. None only where a key's value never changes."""
-    arrival: datetime
-    """Set by the store, not by the writer."""
     deleted: bool = False
     """Records a delete; has no body."""
 

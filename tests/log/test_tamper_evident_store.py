@@ -304,7 +304,7 @@ def test_plain_eval_validates(
     )[0]
     assert log.status == "success", log.error
 
-    result = validate_cli(evalhost_env, tmp_path, "--verbose")
+    result = validate_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert result.output.endswith(
@@ -318,11 +318,6 @@ def test_plain_eval_validates(
         "error.\n"
         "A pass does not show that the run was honest.\n"
     ), result.output
-    # --verbose lists the start record, the sample's records and both closings
-    assert log.samples
-    sample = sample_key_part(log.samples[0].id, 1)
-    for key in ["start", f"{sample}/1/1", f"{sample}/1/closing", "closing"]:
-        assert f"{evalhost_env.prefix}/{log.eval.eval_id}/{key}\n" in result.output
 
 
 def test_eval_without_store_writes_nothing(
@@ -2876,7 +2871,7 @@ def test_store_version_1_validates(evalhost_env: MotoStore, tmp_path: Path) -> N
     report = validate(evalhost_env, tmp_path)
     assert report.findings == []
     assert report.samples_compared == 1
-    assert len(report.records) == len(records) == 5
+    assert len(records) == 5
     assert all(json.loads(p.read_bytes())["version"] == 1 for p in records)
 
 

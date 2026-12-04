@@ -207,7 +207,7 @@ file still validates.
 `inspect validate LOG_DIR --store s3://bucket/prefix` (or
 `INSPECT_VALIDATE_STORE`) runs `validate_store`. It takes the store location
 from its own configuration, never from a `.eval` file. It exits non-zero on
-any finding. `--verbose` lists each record with its S3 arrival time.
+any finding.
 
 Store checks:
 
@@ -356,13 +356,10 @@ reported as a finding.
     finding.** `eval_set`'s `retry_cleanup` deletes the failed attempt's
     file (Eric's decision). The eval shows as `prior_without_file`, because
     eval-host keys can forge the later eval.
-14. **Arrival times are only printed.** No check uses them. For a record
-    uploaded in parts, S3 lists the time its upload started (AWS docs, not
-    testable on moto). Such a record still needs the nonce.
-15. **The validator does not check bucket versioning.** Object Lock turns
+14. **The validator does not check bucket versioning.** Object Lock turns
     versioning on, and real S3 refuses to suspend it on an Object Lock
     bucket.
-16. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
+15. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
     `write` and `check_setup` for the eval host, and `settings`, `versions`
     and `read` for the validator. A provider is one subclass and one `case`
@@ -796,7 +793,6 @@ host: put key with '%' in it                                 allowed            
   tests use sample ids that need no encoding, and a unit test covers the
   encoding. The same check fails on a paginated listing once a prefix holds
   more than 1,000 versions, so tests use a new prefix per run.
-- A multipart object's arrival time in moto is when the upload completed.
 
 The plan's assumption that AWS enforces compliance mode and the
 If-None-Match policy can only be checked on real AWS.

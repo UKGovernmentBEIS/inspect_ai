@@ -283,8 +283,6 @@ record_count VbcjdG.../s0.1/1: Closing record counts 15 records, store has [1, 2
 1 eval(s), 1 sample(s) compared, 2 finding(s).
 ```
 
-Use the `--verbose` option to list every record in the store along with the time that S3 received it. For a record uploaded in parts, S3 shows the time that its upload started.
-
 To see the original events of a sample, you can read its records from the tamper-evident store. Each sample attempt has the keys `<eval-id>/<sample-id>.<epoch>/<attempt>/<n>` (one record per write) and `<eval-id>/<sample-id>.<epoch>/<attempt>/closing`.
 
 Each record is a JSON object with a `version` field: the store format version of the Inspect that wrote it (currently 1). The validator reads records of every version from 1 to its own, so you can validate older records with a newer Inspect, also when one store holds records of several versions. If a record has a later version than your Inspect reads, the command stops with an error that names the record and its version: upgrade Inspect to validate it. Anyone who can add to the store can also stop the command this way.

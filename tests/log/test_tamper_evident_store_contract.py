@@ -272,12 +272,11 @@ def _live(versions: list[RecordVersion], key: str) -> list[RecordVersion]:
 
 
 async def test_write_then_read(backend: Backend) -> None:
-    """A written record is listed with an arrival time, and reads back."""
+    """A written record is listed, and reads back."""
     await put(backend.host(), "e/start", b"one")
     validator = backend.validator()
     (listed,) = validator.versions()
     assert listed.key == "e/start" and not listed.deleted
-    assert listed.arrival is not None
     assert validator.read("e/start", listed.version) == b"one"
     assert validator.read("e/start", None) == b"one"
 

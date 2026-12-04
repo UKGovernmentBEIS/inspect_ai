@@ -15,7 +15,6 @@ import json
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
 
@@ -93,15 +92,8 @@ class Finding(BaseModel):
     message: str
 
 
-class StoredRecordInfo(BaseModel):
-    key: str
-    arrival: datetime
-    """When the store recorded the record's arrival (the host cannot set it)."""
-
-
 class ValidationReport(BaseModel):
     evals: list[str]
-    records: list[StoredRecordInfo]
     findings: list[Finding]
     samples_compared: int
     stopped: list[str] = []
@@ -200,11 +192,7 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
     )
 
     def read(key: str) -> bytes:
-        """The key's earliest version.
-
-        Arrival times have whole seconds, so they cannot order versions
-        stored in the same second; the listing's order does.
-        """
+        """The key's earliest version, by the listing's order."""
         try:
             return store.read(key, by_key[key][0].version)
         except Exception as ex:
@@ -250,14 +238,6 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
 
     return ValidationReport(
         evals=sorted(evals),
-        records=sorted(
-            (
-                StoredRecordInfo(key=_display_key(store, v.key), arrival=v.arrival)
-                for versions in by_key.values()
-                for v in versions
-            ),
-            key=lambda r: (r.arrival, r.key),
-        ),
         findings=findings,
         samples_compared=sum(
             c.samples_compared for cs in compared.values() for c in cs
