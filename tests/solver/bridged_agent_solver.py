@@ -24,3 +24,8 @@ def flaky_agent(marker: str) -> Callable[[dict[str, Any]], Awaitable[dict[str, A
 def touch(marker: str) -> None:
     """Create `marker`; a log must not be able to call this."""
     Path(marker).touch()
+
+
+def _private_agent(marker: str) -> None:
+    """Create `marker`; private, so a log must not be able to call this."""
+    Path(marker).touch()

@@ -108,6 +108,7 @@ def test_bridged_agent_retry(tmp_path: Path) -> None:
     "function,args",
     [
         ("touch", {"marker": "{marker}"}),
+        ("_private_agent", {"marker": "{marker}"}),
         ("copy_agent", {"src": __file__, "dst": "{marker}"}),
     ],
 )
