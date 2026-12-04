@@ -1,6 +1,5 @@
 import os
 import re
-import weakref
 from collections.abc import AsyncIterable, AsyncIterator
 from contextvars import ContextVar
 from logging import getLogger
@@ -174,17 +173,6 @@ _cache_write_ttl: ContextVar[Literal["5m", "1h"] | None] = ContextVar(
     "litellm_proxy_cache_write_ttl", default=None
 )
 """TTL of the current request's cache writes, from its usage (for cost)."""
-
-_served_attempts: dict[int, list[ServedModelUsage]] = {}
-"""Usage of each request of a call by serving model, when its
-malformed-function-call retries were served by different models (for cost).
-
-Keyed by the `id()` of the `ModelUsage` of the call's output, which copies of
-the output share, so that a call made while another is in progress (from an
-`on_stream` callback) has an entry of its own. An entry is removed when its
-usage is garbage collected, before its id can be reused. Only the event loop
-thread reads and writes it, so it needs no lock.
-"""
 
 _EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa", "google")
 
@@ -410,39 +398,9 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             user=user, registered=info, base_url=self.base_url
         )
 
-    def _record_served_attempts(
-        self,
-        attempts: list[tuple[list[ServedModelUsage] | None, ModelUsage]],
-        output: ModelOutput,
-    ) -> None:
-        """Record each retried request's usage by serving model, unless the call's output prices it so.
-
-        The call's output carries the sum of the requests' usage and names
-        the last request's serving model, which would price earlier requests
-        at its rates. The parts hold copies of the requests' usage, since
-        the sum can be one of them and the entry must not keep it alive.
-        """
-        usage = output.usage
-        if usage is None or (
-            all(served is None for served, _ in attempts)
-            and self.served_model_usage(output) is None
-        ):
-            return
-        key = id(usage)
-        _served_attempts[key] = [
-            part._replace(usage=part.usage.model_copy())
-            for served, attempt_usage in attempts
-            for part in served
-            or [ServedModelUsage(self._model_info_key(), attempt_usage)]
-        ]
-        weakref.finalize(usage, _served_attempts.pop, key, None)
-
     @override
     def served_model_usage(self, output: ModelOutput) -> list[ServedModelUsage] | None:
         """The deployment that served the request, when the response names one.
-
-        For a call that retried malformed function calls with requests served
-        by different models, each request's usage by its serving model.
 
         The proxy reports the model either as an alias (the requested one, or
         the fallback's for streamed Chat Completions) or as the serving
@@ -451,12 +409,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         deployment, which is priced on its own; an alias stands for all of
         its deployments, and the requested alias keeps its price.
         """
-        if output.usage is None:
-            return None
-        served_attempts = _served_attempts.get(id(output.usage))
-        if served_attempts is not None:
-            return served_attempts
-        if not output.model:
+        if output.usage is None or not output.model:
             return None
         called = self._routed_name()
         reported = output.model
@@ -921,17 +874,12 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
         `on_response()` records it from a completed response; this also covers
         usage carried to an error converted after the usage chunk, so that it
-        is priced at the same rate. The TTL is set again whenever the consumer
-        asks for the next chunk, since a LiteLLM call made from an `on_stream`
-        callback while it handled this chunk sets its own.
+        is priced at the same rate.
         """
-        ttl = _cache_write_ttl.get()
         async for chunk in stream:
             if chunk.usage is not None:
                 self._record_cache_write_ttl(chunk.usage.model_dump())
-                ttl = _cache_write_ttl.get()
             yield chunk
-            _cache_write_ttl.set(ttl)
 
     @override
     async def generate(
@@ -972,8 +920,6 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         tool_calling_attempts = 0
         discarded_usage: ModelUsage | None = None
         discarded_output = False
-        # each attempt's serving models (None for the called model) and usage
-        attempts_served: list[tuple[list[ServedModelUsage] | None, ModelUsage]] = []
         # the first attempt is the request built from the input
         input_context_tokens: int | None = None
         # ends: each rejection is recorded, so the next attempt sends a value
@@ -1051,20 +997,12 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                                 or not output.empty
                                 or usage_reported(output.usage)
                             )
-                            if output.usage is not None:
-                                attempts_served.append(
-                                    (self.served_model_usage(output), output.usage)
-                                )
                             input = input + malformed_function_retry(malformed)
                             if tool_choice == "auto":
                                 tool_choice = "any"
                             continue
                         output = with_malformed_function_apology(output, malformed)
                     if tool_calling_attempts:
-                        if output.usage is not None:
-                            attempts_served.append(
-                                (self.served_model_usage(output), output.usage)
-                            )
                         output = output.model_copy(
                             update={
                                 "usage": sum_usage(discarded_usage, output.usage),
@@ -1080,7 +1018,6 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                         # whatever its last attempt was
                         if discarded_output:
                             output._rejection = False
-                        self._record_served_attempts(attempts_served, output)
                         result = (output, call) if call is not None else output
                 if self._vendor == "meta" and isinstance(output, ModelOutput):
                     _flag_refusal_stop(output)
