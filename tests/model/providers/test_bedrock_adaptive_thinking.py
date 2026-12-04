@@ -606,36 +606,46 @@ async def test_bedrock_sonnet_5_5_forced_tool_choice_tool_round_trip():
     assert completion
 
 
+# Ergo's reasoning comes back encrypted and replays as `redactedContent`, not
+# through the `<think>` emulation the Claude tests above exercise.
 @pytest.mark.anyio
 @skip_if_no_bedrock
 @skip_if_trio
-async def test_bedrock_ergo_tool_round_trip():
+async def test_bedrock_ergo_tool_round_trip() -> None:
     """Amazon Ergo with default settings across a tool call.
 
     Covers the request the provider sends Ergo by default (no output limit)
-    and the encrypted reasoning Bedrock returns: the second turn sends it
-    back, and Bedrock rejects the request if those bytes are altered.
+    and the encrypted reasoning Bedrock returns: the first turn must keep its
+    bytes, and the second turn sends them back, which Bedrock rejects if they
+    are altered. That the bytes are replayed at all is pinned offline by
+    test_binary_reasoning_replays_verbatim_through_the_provider.
     """
     from inspect_ai._util.content import ContentReasoning
+    from inspect_ai.model._providers.bedrock import redacted_content_bytes
 
     model = get_model("bedrock/global.amazon.ergo-1.0")
     tool = _weather_tool()
     user = ChatMessageUser(
-        content="What's the weather in Paris? Use the get_weather tool."
+        content=(
+            "What's the temperature in Paris in Fahrenheit? Use the get_weather tool."
+        )
     )
     first = await model.generate(input=[user], tools=[tool])
     assistant = first.message
     assert assistant.tool_calls, "model did not call the tool"
     reasoning = [c for c in assistant.content if isinstance(c, ContentReasoning)]
-    assert reasoning and all(r.redacted for r in reasoning)
+    assert reasoning, "Ergo returned no reasoning"
+    assert all(r.redacted and redacted_content_bytes(r) for r in reasoning)
 
-    call = assistant.tool_calls[0]
-    tool_result = ChatMessageTool(
-        content="Current temperature: 88°F",
-        tool_call_id=call.id,
-        function=call.function,
-    )
-    second = await model.generate(input=[user, assistant, tool_result], tools=[tool])
+    tool_results = [
+        ChatMessageTool(
+            content="Current temperature: 88°F",
+            tool_call_id=call.id,
+            function=call.function,
+        )
+        for call in assistant.tool_calls
+    ]
+    second = await model.generate(input=[user, assistant, *tool_results], tools=[tool])
     assert second.stop_reason == "stop"
     assert "88" in second.completion
 
