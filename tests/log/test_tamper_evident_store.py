@@ -2238,6 +2238,17 @@ def test_event_diff_capped() -> None:
     assert diff[-1] == f"... {2 + 1 + 200 + 2 - 40} more lines"
 
 
+def test_event_diff_line_width_capped() -> None:
+    """A changed long string shows its first 200 characters on each side."""
+    diff = _event_diff({"text": "a" * 10_000}, {"text": "b" * 10_000}).splitlines()
+    changed = [line for line in diff if line.startswith(('-  "', '+  "'))]
+    assert len(changed) == 2
+    for line in changed:
+        assert len(line) < 250
+        # 1 + len('  "text": "') + 10_000 + 1 characters, 200 kept
+        assert line.endswith("... (9813 more characters)")
+
+
 def test_edit_model_input_in_pool(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:

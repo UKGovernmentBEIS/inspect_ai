@@ -1071,7 +1071,8 @@ def _compare_events(
 def _event_diff(stored: dict[str, Any], logged: dict[str, Any]) -> str:
     """Unified diff of an event's JSON, from the store's version to the .eval file's.
 
-    At most ``_MAX_DIFF_LINES`` lines, then a line that counts the rest.
+    At most ``_MAX_DIFF_LINES`` lines, then a line that counts the rest,
+    and each line cut to ``_MAX_DIFF_LINE_CHARS`` characters.
     """
     lines = list(
         difflib.unified_diff(
@@ -1085,8 +1086,21 @@ def _event_diff(stored: dict[str, Any], logged: dict[str, Any]) -> str:
     )
     rest = len(lines) - _MAX_DIFF_LINES
     return "\n".join(
-        lines if rest <= 0 else [*lines[:_MAX_DIFF_LINES], f"... {rest} more lines"]
+        [
+            *(_cut_line(line) for line in lines[:_MAX_DIFF_LINES]),
+            *([f"... {rest} more lines"] if rest > 0 else []),
+        ]
+    )
+
+
+def _cut_line(line: str) -> str:
+    rest = len(line) - _MAX_DIFF_LINE_CHARS
+    return (
+        line
+        if rest <= 0
+        else f"{line[:_MAX_DIFF_LINE_CHARS]}... ({rest} more characters)"
     )
 
 
 _MAX_DIFF_LINES = 40
+_MAX_DIFF_LINE_CHARS = 200
