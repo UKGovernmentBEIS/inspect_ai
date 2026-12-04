@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .fixtures import CASE_MODES, FIXTURES_DIR, WIRES, Fixture, Mode, Response
 from .runner import PROMPT
@@ -52,55 +53,46 @@ def _decoded(content: bytes) -> str:
         raise ValueError(f"the response is not valid UTF-8: {ex}") from ex
 
 
-def _lines(content: bytes) -> list[str]:
-    """The lines of a stream, split on the line endings the SDK decoders use."""
-    _decoded(content)
-    return [line.decode("utf-8") for line in content.splitlines()]
+class _SSEDecoder(Protocol):
+    def iter_bytes(self, iterator: Iterator[bytes]) -> Iterator[Any]: ...
 
 
-def _events(lines: list[str]) -> list[dict[str, Any]]:
-    """The events of a stream, dispatched where the SDK decoders dispatch them.
+def _events(decoder: _SSEDecoder, content: bytes) -> list[dict[str, Any]]:
+    """The events of a stream, split by the wire's own SDK decoder.
 
-    An event ends at a blank line. A stream that ends inside an event, which
-    the SDKs drop, and an event with a name but no data are refused.
+    A stream that ends inside an event loses that event, as it does in the
+    SDK. An event whose data is a JSON string is refused: stored as a
+    string, it would be served without its quotes.
     """
+    _decoded(content)
     events: list[dict[str, Any]] = []
-    name: str | None = None
-    data: list[str] = []
-    for line in lines:
-        if line.startswith("event:"):
-            name = line[len("event:") :].strip()
-        elif line.startswith("data:"):
-            data.append(line[len("data:") :].removeprefix(" "))
-        elif line == "" and not data and name is not None:
-            raise ValueError(f"an event with no data: {name}")
-        elif line == "" and data:
-            text = "\n".join(data)
-            try:
-                value: Any = json.loads(text)
-            except ValueError:
-                value = text
-            if isinstance(value, str) and value != text:
-                # stored as a string, it would be served without its quotes
-                raise ValueError(f"an event whose data is a JSON string: {text}")
-            event: dict[str, Any] = {"data": value}
-            if name is not None:
-                event = {"event": name, **event}
-            events.append(event)
-            name, data = None, []
-    if data or name is not None:
-        raise ValueError("the stream ends inside an event, which the SDK drops")
+    for sse in decoder.iter_bytes(iter([content])):
+        try:
+            value: Any = json.loads(sse.data)
+        except ValueError:
+            value = sse.data
+        if isinstance(value, str) and value != sse.data:
+            raise ValueError(f"an event whose data is a JSON string: {sse.data}")
+        event: dict[str, Any] = {"data": value}
+        if sse.event is not None:
+            event = {"event": sse.event, **event}
+        events.append(event)
     return events
 
 
 def _response(
-    wire: str, status: int, headers: Any, content: bytes, streamed: bool
+    wire: str,
+    status: int,
+    headers: Any,
+    content: bytes,
+    decoder: _SSEDecoder | None = None,
 ) -> dict[str, Any]:
+    """The fixture response; `decoder` splits a stream into events."""
     allowed = WIRES[wire].allowed_headers
     kept = {k.lower(): v for k, v in headers.items() if k.lower() in allowed}
     payload = (
-        {"events": _events(_lines(content))}
-        if streamed
+        {"events": _events(decoder, content)}
+        if decoder is not None
         else _payload(_decoded(content))
     )
     return {"status": status, "headers": kept, **payload}
@@ -110,6 +102,7 @@ def capture_openai_chat(
     case: str, mode: Mode, model: str, base_url: str | None, context_tokens: int
 ) -> tuple[dict[str, Any], str]:
     import openai
+    from openai._streaming import SSEDecoder
 
     client = openai.OpenAI(base_url=base_url, max_retries=0)
     request: dict[str, Any] = {
@@ -131,7 +124,7 @@ def capture_openai_chat(
                     raw.status_code,
                     raw.headers,
                     raw.http_response.read(),
-                    True,
+                    SSEDecoder(),
                 )
         else:
             raw = client.chat.completions.with_raw_response.create(**request)
@@ -140,7 +133,6 @@ def capture_openai_chat(
                 raw.status_code,
                 raw.headers,
                 raw.http_response.content,
-                False,
             )
     except openai.APIStatusError as ex:
         response = _response(
@@ -148,7 +140,6 @@ def capture_openai_chat(
             ex.status_code,
             ex.response.headers,
             ex.response.content,
-            False,
         )
     return response, f"openai {openai.__version__}"
 
@@ -157,6 +148,7 @@ def capture_anthropic_messages(
     case: str, mode: Mode, model: str, base_url: str | None, context_tokens: int
 ) -> tuple[dict[str, Any], str]:
     import anthropic
+    from anthropic._streaming import SSEDecoder
 
     client = anthropic.Anthropic(base_url=base_url, max_retries=0)
     request: dict[str, Any] = {
@@ -174,7 +166,7 @@ def capture_anthropic_messages(
                     raw.status_code,
                     raw.headers,
                     raw.http_response.read(),
-                    True,
+                    SSEDecoder(),
                 )
         else:
             raw = client.messages.with_raw_response.create(**request)
@@ -183,7 +175,6 @@ def capture_anthropic_messages(
                 raw.status_code,
                 raw.headers,
                 raw.http_response.content,
-                False,
             )
     except anthropic.APIStatusError as ex:
         response = _response(
@@ -191,7 +182,6 @@ def capture_anthropic_messages(
             ex.status_code,
             ex.response.headers,
             ex.response.content,
-            False,
         )
     return response, f"anthropic {anthropic.__version__}"
 

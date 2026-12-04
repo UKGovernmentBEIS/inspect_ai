@@ -24,7 +24,7 @@ from . import capture as capture_module
 from . import player as player_module
 from . import runner as runner_module
 from .adapters import ADAPTERS
-from .capture import _events, _lines, capture
+from .capture import _events, capture
 from .fixtures import (
     WIRES,
     Fixture,
@@ -527,50 +527,31 @@ async def test_model_length_capture_refuses_another_error(
     assert existing.read_text() == "previous capture"
 
 
-def test_capture_refuses_json_string_event() -> None:
+@pytest.mark.parametrize("decoder", [OpenAISSEDecoder, AnthropicSSEDecoder])
+def test_capture_refuses_json_string_event(decoder: Any) -> None:
     with pytest.raises(ValueError, match="JSON string"):
-        _events(['data: "a string"', ""])
+        _events(decoder(), b'data: "a string"\n\n')
 
 
-def _sdk_events(decoder: Any, content: bytes) -> list[tuple[str | None, str]]:
-    return [(sse.event, sse.data) for sse in decoder().iter_bytes(iter([content]))]
+_DECODERS: dict[str, Callable[[], Any]] = {
+    "openai-chat": OpenAISSEDecoder,
+    "anthropic-messages": AnthropicSSEDecoder,
+}
 
 
 @pytest.mark.parametrize(
-    "content,refusal",
-    [
-        (b'data: {"a": 1}\n\n', None),
-        (b'data: {"a": 1}\r\n\r\n', None),
-        (b'event: ping\ndata: {"a": 1}\n\n', None),
-        (b'data: {"a": 1}', "ends inside an event"),
-        (b'data: {"a": 1}\n', "ends inside an event"),
-        (b'data: {"a": 1}\n\nevent: ping', "ends inside an event"),
-        (b'event: ping\n\ndata: {"a": 1}\n\n', "an event with no data"),
-    ],
+    "fixture",
+    [f for f in load_fixtures() if f.response.events is not None],
+    ids=lambda f: f"{f.wire}/{f.name}",
 )
-@pytest.mark.parametrize("decoder", [OpenAISSEDecoder, AnthropicSSEDecoder])
-def test_capture_dispatches_events_where_the_sdk_does(
-    decoder: Any, content: bytes, refusal: str | None
-) -> None:
-    """Capture stores the events the SDK decodes, or refuses the stream.
-
-    The refused streams are ones whose SDK events a fixture cannot hold: a
-    tail the SDK drops, and an event whose name the SDK sends with no data.
-    """
-    sdk = _sdk_events(decoder, content)
-    if refusal is None:
-        stored = [
-            (event.get("event"), json.dumps(event["data"]))
-            for event in _events(_lines(content))
-        ]
-        assert stored == [(name, json.dumps(json.loads(data))) for name, data in sdk]
-        return
-    with pytest.raises(ValueError, match=refusal):
-        _events(_lines(content))
-    if refusal == "ends inside an event":
-        assert len(sdk) == content.count(b"\n\n")
-    else:
-        assert sdk[0] == ("ping", "")
+def test_capture_reads_back_every_committed_stream(fixture: Fixture) -> None:
+    """Splitting a committed stream's served bytes gives back its events."""
+    content = b"".join(fixture.encode_events())
+    stored = [
+        {"data": e.data} if e.event is None else {"event": e.event, "data": e.data}
+        for e in fixture.response.events or []
+    ]
+    assert _events(_DECODERS[fixture.wire](), content) == stored
 
 
 @skip_if_trio
