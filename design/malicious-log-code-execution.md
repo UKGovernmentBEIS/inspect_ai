@@ -430,7 +430,8 @@ A retry imports the recorded task file and uses the model, base URL, model
 args, sandbox, approval, review, sentinel and ACP settings from the log, which
 is its purpose. From the recorded solver spec (`solver_from_spec()`) it
 creates only a registered `@solver` or `@agent` factory: by name, or, for a
-file-based spec (`file.py` or `file.py@name`), one the imported file defines.
+file-based spec (`file.py` or `file.py@name`), one whose name the imported
+file gives a `@solver` or `@agent` decorator.
 Eval applies the same rule, so it records no other spec, and a retry never
 calls any other function the log names with the log's arguments. The imported
 file's top-level code still runs. A retry's recovery passes `trust_log=True`
@@ -522,7 +523,8 @@ factory does with ordinary string options.
   prints none.
 - 2026-12-04: a retry trusts the log only for what it needs to reproduce the
   recorded eval. A file-based solver spec creates only a registered `@solver`
-  or `@agent` factory the file defines, never another function the log names;
+  or `@agent` factory the file names with that decorator, never another
+  function the log names;
   undecorated agent functions are no longer bridged.
 
 ## Alternatives considered
@@ -652,7 +654,7 @@ an eval set resumes from.
   `config_deserialize()` during parsing. A plugin that treats a string option
   as a path or model name is trusted installed code.
 - What remains in run operations is their purpose: the task file, the solver
-  file and the registered `@solver` or `@agent` factory it defines (retry),
+  file and the registered `@solver` or `@agent` factory it names (retry),
   the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
   task), the model and its base URL and args, the model roles, the sandbox,
   approval and review policies, the sentinel configuration (installed monitor
@@ -660,8 +662,10 @@ an eval set resumes from.
   binding. The printed records show some of these but are not a safeguard.
 
 Operations that read a log directory (log reading, `inspect view`,
-`inspect view bundle`) do not follow a symbolic link in the log directory to
-a file outside it.
+`inspect view bundle`) must not follow a symbolic link in the log directory to
+a file outside it. This is a requirement that is not yet implemented: the view
+server and `inspect view bundle` do not enforce it, so a log directory holding
+such a link is not safe to serve or bundle.
 
 The viewer's rendering of log content is a separate threat (content, not
 code) and is not covered here.
