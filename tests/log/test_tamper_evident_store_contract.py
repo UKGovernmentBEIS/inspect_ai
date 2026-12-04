@@ -91,12 +91,6 @@ class Backend(Protocol):
         """A backend at an empty location whose validator lists one entry per page."""
         ...
 
-    def refused_validator(
-        self, scope: Literal["record", "store"]
-    ) -> TamperEvidentStore:
-        """A validator store whose reads are refused for one record, or for the store."""
-        ...
-
     def offline(self) -> AbstractContextManager[None]:
         """Any connection to the provider's service fails."""
         ...
@@ -260,15 +254,6 @@ class S3Backend:
         )
         return S3Backend(self.moto, self._monkeypatch, url=f"s3://{bucket}", paged=True)
 
-    def refused_validator(
-        self, scope: Literal["record", "store"]
-    ) -> TamperEvidentStore:
-        if scope == "store":
-            bad = Keys(self.moto.validator.access_key_id, "wrong-secret")
-            return S3Store(self.url, self.moto.client(bad))
-        client = self.moto.client(self.moto.validator)
-        return S3Store(self.url, _Refused(client, "get_object", "InvalidObjectState"))
-
     @contextmanager
     def offline(self) -> Iterator[None]:
         def no_client() -> Any:
@@ -425,16 +410,6 @@ async def test_sibling_prefix_not_listed(backend: Backend) -> None:
     await put(backend.host(), "e/start", b"{}")
     await put(backend.host(f"{backend.url}x"), "e/start", b"{}")
     assert [v.key for v in backend.validator().versions()] == ["e/start"]
-
-
-async def test_read_errors(backend: Backend) -> None:
-    """A refusal of one record is ValueError; a refusal of the store is another error."""
-    await put(backend.host(), "e/start", b"{}")
-    with pytest.raises(ValueError):
-        backend.refused_validator("record").read("e/start", None)
-    with pytest.raises(Exception) as raised:
-        backend.refused_validator("store").read("e/start", None)
-    assert not isinstance(raised.value, ValueError)
 
 
 def test_store_from_url_refuses_empty_and_unknown() -> None:

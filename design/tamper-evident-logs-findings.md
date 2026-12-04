@@ -47,9 +47,9 @@ own `STORE_VERSION`, record by record, so one store can hold records of several 
 `STORE_VERSION` and keeps the reading of the earlier versions. A record with
 a later version stops the validator (`NewerStoreVersionError`; the CLI says
 to upgrade inspect_ai), since it cannot read it; eval-host keys can stop
-the validator this way, as with a record under another KMS key. A record with no `version`,
-or a value that is not an integer of 1 or more, is a `record_version`
-finding and is not read. `test_store_version_1_validates` validates saved
+the validator this way, as with any record it cannot read or parse (see
+[What the validator checks](#what-the-validator-checks)).
+`test_store_version_1_validates` validates saved
 version 1 records and their `.eval` file
 (`tests/log/test_tamper_evident_store_v1/`) on every run.
 
@@ -216,27 +216,21 @@ Store checks:
   the store prefix (`*` and `?` wildcards, as S3 matches them).
 - `overwrite`: a key with more than one version, or a delete marker. The
   validator reads the earliest version (S3 lists versions newest first).
-- `missing_start`, `nonce`, `malformed_record` (a key the eval never writes,
-  a record it cannot read or of the wrong type, or rows that stop the sample
-  rebuild), `unlisted_attempt` (an attempt the eval closing record does not
-  list), `record_version` (a record with no store format version, or a
-  value that is not one; it is not read), `record_count` (a closed
-  attempt's records not numbered 1 to its
-  count), and `late_event_version`.
-- A record that S3 refuses to return, for example one in an archive storage
-  class (`InvalidObjectState`), is a record the validator cannot read. A
-  refusal that is about the validator's credentials or the bucket
-  (`AccessDenied`, `NoSuchBucket`, an expired or invalid key) stops the
-  validator instead (`_STORE_READ_REFUSED`), as does a server error (HTTP
-  5xx after botocore's retries: an outage, not a record eval-host keys can
-  forge). S3 also returns `AccessDenied` for a record encrypted with a KMS
-  key the validator cannot use, so anyone who can put with another SSE-KMS
-  key (eval-host keys included) can stop the validator this way; it fails,
-  it does not pass. The docs' bucket policy has a statement
+- `missing_start`, `nonce`, `malformed_record` (a key the eval never
+  writes; it is not read), `unlisted_attempt` (an attempt the eval closing
+  record does not list), `record_count` (a closed attempt's records not
+  numbered 1 to its count), and `late_event_version`.
+- A record that the validator cannot read or parse (an S3 refusal or
+  server error, a body that is not JSON, a record of the wrong type or with
+  no valid `version`), or an attempt whose events cannot be rebuilt from
+  its records, stops the validator with an error that names the key or the
+  attempt (`UnreadableRecordError`). It fails; it does not pass. Eval-host
+  keys can cause this, for example with a record in an archive storage
+  class or under another KMS key, so the validator does not report the
+  other evals under the prefix. The docs' bucket policy has a statement
   (`DenyEncryptionHeaders`) that refuses a put naming SSE-S3, SSE-KMS or
-  DSSE-KMS encryption (`s3:x-amz-server-side-encryption`), so each record
-  gets the bucket's default encryption; it prevents this. A record put with
-  SSE-C reads back as a 4xx, a `malformed_record` finding.
+  DSSE-KMS encryption, so each record gets the bucket's default
+  encryption.
 
 `.eval` checks, for every `.eval` file in the log directory with the eval's
 id:
@@ -273,7 +267,7 @@ id:
 The validator parses each record with `json.loads` and then validates it:
 pydantic's JSON parser stops at about 200 nested containers, fewer than the
 writer serializes (about 250), so deep sample or score metadata in a closing
-record would otherwise be a `malformed_record`.
+record would otherwise stop the validator.
 
 The validator rebuilds a sample's events with the code that logs a sample
 whose events were evicted: it inserts the stored rows into a new sample

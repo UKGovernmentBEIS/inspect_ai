@@ -35,7 +35,7 @@ def validate_command(
     """
     from inspect_ai.log._tamper_evident import store_from_url
     from inspect_ai.log._tamper_evident._validate import (
-        NewerStoreVersionError,
+        UnreadableRecordError,
         validate_store,
     )
 
@@ -46,7 +46,7 @@ def validate_command(
 
     try:
         report = validate_store(tamper_evident_store, log_dir)
-    except NewerStoreVersionError as ex:
+    except UnreadableRecordError as ex:
         raise PrerequisiteError(str(ex)) from ex
     if verbose:
         for record in report.records:

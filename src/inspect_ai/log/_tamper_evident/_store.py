@@ -72,9 +72,7 @@ class TamperEvidentStore(abc.ABC):
     def read(self, key: str, version: str | None) -> bytes:
         """The value pinned by ``version``, or the current value when None.
 
-        Raises:
-           ValueError: This record only is unreadable (a malformed_record).
-              Any other error stops the validator.
+        Raise on any failure: the validator stops.
         """
 
 

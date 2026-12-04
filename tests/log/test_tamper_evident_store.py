@@ -24,7 +24,7 @@ from typing import Any, Literal, NamedTuple
 
 import anyio
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
 from click.testing import CliRunner
 from test_helpers.tamper_evident_agents import (
     agent_task,
@@ -85,9 +85,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import (
-    BufferAttachmentRow,
     BufferEventRow,
-    BufferPoolRow,
     BufferRows,
     SampleRowsAfter,
 )
@@ -117,7 +115,6 @@ from inspect_ai.log._tamper_evident._validate import (
     _event_version_problems,
     _read_eval,
     _rebuild_rows,
-    validate_store,
 )
 from inspect_ai.log._tamper_evident._writer import (
     EvalRecordWriter,
@@ -2843,27 +2840,6 @@ def _put_versioned_record(clean_run: CleanRun, version: Any) -> str:
     return key
 
 
-@pytest.mark.parametrize("version", [None, "1", True, 0])
-def test_record_version(
-    clean_run: CleanRun, validate_cli: ValidateCli, version: Any
-) -> None:
-    """A record with no store format version, or a value that is not one.
-
-    It is reported and not read as a version 1 record. The eval's records
-    hold version 1.
-    """
-    assert json.loads(clean_run.read(f"{clean_run.eval_id}/{START}"))["version"] == 1
-    key = _put_versioned_record(clean_run, version)
-    result = validate_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "record_version")
-    expected = (
-        "The record has no store format version"
-        if version is None
-        else f"{json.dumps(version)} is not a store format version"
-    )
-    assert f"record_version {key}: {expected}" in result.output
-
-
 def test_newer_record_version_stops(
     clean_run: CleanRun, validate_cli: ValidateCli
 ) -> None:
@@ -2937,217 +2913,74 @@ def test_forged_late_event_version(
 
 
 @pytest.mark.parametrize(
-    "kind",
-    [
-        "not_json",
-        "bad_event",
-        "odd_key",
-        "wrong_type",
-        "bad_attempt_closing",
-        "bad_attempt_record",
-        "too_deep",
-        "too_deep_event",
-    ],
+    "kind", ["odd_key", "bad_attempt_closing", "bad_attempt_record"]
 )
 def test_malformed_record(
     clean_run: CleanRun, validate_cli: ValidateCli, kind: str
 ) -> None:
-    """Something the eval never writes, added under its prefix.
-
-    Before the validator reported these, it stopped with a traceback, so it
-    could not check any eval under the prefix.
-    """
+    """A key the eval never writes, added under its prefix."""
     seq = clean_run.records() + 1
     match kind:
-        case "not_json":
-            key, body = clean_run.sample_key(seq), "not a record"
-        case "bad_event":
-            key = clean_run.sample_key(seq)
-            body = clean_run.forged_record(seq, {"uuid": "u", "event": "info"})
         case "odd_key":
             key = f"{clean_run.eval_id}/s0.1/x"
             body = clean_run.forged_record(seq)
         case "bad_attempt_closing":
             key = f"{clean_run.eval_id}/s0.1/bad/{CLOSING}"
             body = clean_run.read(clean_run.sample_key(CLOSING)).decode()
-        case "bad_attempt_record":
+        case _:
             key = f"{clean_run.eval_id}/s0.1/bad/{seq}"
             body = clean_run.forged_record(seq)
-        case "too_deep":
-            key = clean_run.sample_key(seq)
-            deep = "[" * 1_000_000 + "]" * 1_000_000
-            body = clean_run.forged_record(seq)[:-1] + f',"x":{deep}}}'
-        case "too_deep_event":
-            key = clean_run.sample_key(seq)
-            deep = "[" * 1_000_000 + "]" * 1_000_000
-            body = json.dumps(
-                {
-                    **json.loads(clean_run.forged_record(seq)),
-                    "rows": {"events": [{"event_id": "u", "data": deep}]},
-                }
-            )
-        case _:
-            key = clean_run.sample_key(CLOSING, attempt=2)
-            body = clean_run.read(f"{clean_run.eval_id}/{START}").decode()
     clean_run.put(key, body)
     result = validate_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "malformed_record")
-    assert f"malformed_record {key}:" in result.output
-    assert ": :" not in result.output
-
-
-def test_unreadable_record(clean_run: CleanRun, validate_cli: ValidateCli) -> None:
-    """A record S3 will not return (GLACIER storage class), added with eval-host keys.
-
-    Reported, and the eval's other records still checked.
-    """
-    key = clean_run.sample_key(clean_run.records() + 1)
-    clean_run.store.client(clean_run.store.evalhost).put_object(
-        Bucket=BUCKET,
-        Key=f"{clean_run.store.prefix}/{key}",
-        Body=clean_run.forged_record(clean_run.records() + 1),
-        IfNoneMatch="*",
-        StorageClass="GLACIER",
-    )
-    result = validate_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "malformed_record")
-    assert f"malformed_record {key}: Cannot read it: " in result.output
-    assert "InvalidObjectState" in result.output
-    assert "1 sample(s) compared" in result.output
-
-
-class _GetObjectRefused:
-    """The validator's client, with every ``get_object`` refused with ``code``."""
-
-    def __init__(self, client: Any, code: str) -> None:
-        self._client = client
-        self._code = code
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-    def get_object(self, **kwargs: Any) -> Any:
-        raise ClientError({"Error": {"Code": self._code}}, "GetObject")
-
-
-@pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", "ExpiredToken"])
-def test_store_read_refused_fails(clean_run: CleanRun, code: str) -> None:
-    """A refusal that means the validator cannot read the store stops it."""
-    store = clean_run.store
-    client = _GetObjectRefused(store.client(store.validator), code)
-    with pytest.raises(ClientError, match=code):
-        validate_store(S3Store(store.url, client), str(clean_run.log_dir))
-
-
-class _GetObjectServerError:
-    """The validator's client, with the read of one key failing with an HTTP ``status``."""
-
-    def __init__(self, client: Any, key: str, code: str, status: int) -> None:
-        self._client = client
-        self._key = key
-        self._code = code
-        self._status = status
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-    def get_object(self, **kwargs: Any) -> Any:
-        if kwargs["Key"] != self._key:
-            return self._client.get_object(**kwargs)
-        raise ClientError(
-            {
-                "Error": {"Code": self._code},
-                "ResponseMetadata": {
-                    "HTTPStatusCode": self._status,
-                    "RequestId": "",
-                    "HostId": "",
-                    "HTTPHeaders": {},
-                    "RetryAttempts": 4,
-                },
-            },
-            "GetObject",
-        )
+    assert f"malformed_record {key}: Not a key the eval writes." in result.output
 
 
 @pytest.mark.parametrize(
-    "code,status",
-    [
-        ("InternalError", 500),
-        ("SlowDown", 503),
-        ("ServiceUnavailable", 503),
-        ("BadGateway", 502),
-    ],
+    "kind", ["not_json", "wrong_type", "no_version", "bad_event", "glacier"]
 )
-def test_store_server_error_fails(clean_run: CleanRun, code: str, status: int) -> None:
-    """An S3 server error on one record read (after botocore's retries) stops the validator.
-
-    It is an outage, not a record eval-host keys could forge.
-    """
-    store = clean_run.store
-    key = f"{store.prefix}/{clean_run.sample_key(1)}"
-    client = _GetObjectServerError(store.client(store.validator), key, code, status)
-    with pytest.raises(ClientError, match=code):
-        validate_store(S3Store(store.url, client), str(clean_run.log_dir))
-
-
-@pytest.mark.parametrize(
-    "table,key",
-    [
-        ("message_pool", "new"),
-        ("call_pool", "new"),
-        ("message_pool", "stored"),
-        ("call_pool", "stored"),
-        ("attachments", "stored"),
-    ],
-)
-def test_malformed_buffer_row(
-    clean_run: CleanRun, validate_cli: ValidateCli, table: str, key: str
+def test_unreadable_record_stops(
+    clean_run: CleanRun, validate_cli: ValidateCli, kind: str
 ) -> None:
-    """A record with a pool row whose data is not JSON, or a row with a key already stored.
+    """A record that cannot be read or parsed, added with eval-host keys, stops the validator.
 
-    The record parses; the sample rebuild reads the rows. Another eval under
-    the prefix is still checked.
+    The error names the record's key, or the attempt whose records cannot
+    be rebuilt. A record that S3 will not return (GLACIER storage class)
+    cannot be read.
     """
-    records = [
-        SampleRecord.model_validate_json(clean_run.read(clean_run.sample_key(i)))
-        for i in range(1, clean_run.records() + 1)
-    ]
-    stored = _rebuild_rows(records)
-    row_key = (
-        "new-key"
-        if key == "new"
-        else stored.attachments[0].hash
-        if table == "attachments"
-        else getattr(stored, table)[0].key
-    )
-    pool_row = [BufferPoolRow(key=row_key, data="not json")]
-    rows = (
-        BufferRows(attachments=[BufferAttachmentRow(hash=row_key, content="x")])
-        if table == "attachments"
-        else BufferRows(message_pool=pool_row)
-        if table == "message_pool"
-        else BufferRows(call_pool=pool_row)
-    )
-    seq = len(records) + 1
-    forged = SampleRecord(
-        eval_id=clean_run.eval_id,
-        nonce=FORGED_NONCE,
-        sample=SampleAttemptRef(sample_id="s0", epoch=1, attempt=1),
-        seq=seq,
-        rows=rows,
-    )
-    clean_run.put(clean_run.sample_key(seq), forged.model_dump_json())
-    other = run(
-        agent_task(samples=1),
-        clean_run.log_dir,
-        tamper_evident_store=clean_run.store.url,
-    )
-    assert other.status == "success", other.error
-
+    seq = clean_run.records() + 1
+    key = clean_run.sample_key(seq)
+    match kind:
+        case "not_json":
+            clean_run.put(key, "not a record")
+        case "wrong_type":
+            key = clean_run.sample_key(CLOSING, attempt=2)
+            clean_run.put(key, clean_run.read(f"{clean_run.eval_id}/{START}"))
+        case "no_version":
+            data = json.loads(clean_run.forged_record(seq))
+            del data["version"]
+            clean_run.put(key, json.dumps(data))
+        case "bad_event":
+            clean_run.put(
+                key, clean_run.forged_record(seq, {"uuid": "u", "event": "info"})
+            )
+        case _:
+            clean_run.store.client(clean_run.store.evalhost).put_object(
+                Bucket=BUCKET,
+                Key=f"{clean_run.store.prefix}/{key}",
+                Body=clean_run.forged_record(seq),
+                IfNoneMatch="*",
+                StorageClass="GLACIER",
+            )
     result = validate_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "nonce", "record_count", "malformed_record")
-    assert f"malformed_record {clean_run.eval_id}/s0.1/1:" in result.output
-    assert "2 eval(s), 1 sample(s) compared" in result.output
+    assert result.exit_code != 0, result.output
+    assert result.findings() == [], result.output
+    expected = {
+        "glacier": f"Cannot read record {clean_run.store.prefix}/{key}: ",
+        "bad_event": "Cannot rebuild the events of "
+        f"{clean_run.eval_id}/s0.1/1 from its records: ",
+    }.get(kind, f"Cannot parse record {key}: ")
+    assert expected in result.output
 
 
 @pytest.mark.parametrize("field", ["input_refs", "call_refs"])
@@ -3425,45 +3258,6 @@ def test_stopped_attempt_records_checked(
     stored = _read_eval(eval_id, list(records), records.__getitem__)
     assert [f.kind for f in stored.findings] == ([change] if change else [])
     assert stored.stopped == [eval_id, f"{eval_id}/s0.1/1"]
-
-
-@pytest.mark.parametrize("table", ["message_pool", "call_pool", "attachments"])
-def test_stopped_attempt_malformed_buffer_row(
-    clean_run: CleanRun, validate_cli: ValidateCli, table: str
-) -> None:
-    """A stopped attempt's record, with the eval's nonce and a row the eval could not have written.
-
-    A pool row that is not JSON, or an attachment already stored. The sample
-    closing record and the .eval sample are gone, so nothing is compared,
-    but the attempt's rows are still rebuilt. The eval closing record lists
-    the sample, so its absence from the .eval file is ``missing_sample``.
-    """
-    records = [
-        SampleRecord.model_validate_json(clean_run.read(clean_run.sample_key(i)))
-        for i in range(1, clean_run.records() + 1)
-    ]
-    rows = (
-        BufferRows(attachments=[_rebuild_rows(records).attachments[0]])
-        if table == "attachments"
-        else BufferRows.model_validate(
-            {table: [BufferPoolRow(key="new-key", data="not json")]}
-        )
-    )
-    seq = len(records) + 1
-    clean_run.put(
-        clean_run.sample_key(seq),
-        records[0].model_copy(update={"seq": seq, "rows": rows}).model_dump_json(),
-    )
-    clean_run.store.remove_version(clean_run.sample_key(CLOSING))
-    log = read_eval_log(clean_run.location)
-    log.samples = []
-    write_eval_log(log, clean_run.location)
-
-    result = validate_cli(clean_run.store, clean_run.log_dir)
-    assert_fails_with(result, "malformed_record", "missing_sample")
-    assert f"malformed_record {clean_run.eval_id}/s0.1/1:" in result.output
-    assert f"missing_sample {clean_run.eval_id}/s0.1:" in result.output
-    assert result.stopped() == [f"{clean_run.eval_id}/s0.1/1"]
 
 
 def test_remove_start(clean_run: CleanRun, validate_cli: ValidateCli) -> None:

@@ -12,7 +12,6 @@ messages and output, the summaries' other fields) are not checked.
 """
 
 import json
-import sqlite3
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
@@ -20,13 +19,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.event import Event
-from inspect_ai.event._validate import validate_events
 from inspect_ai.log._condense import mark_attachments_resolved
 from inspect_ai.log._file import (
     list_eval_logs,
@@ -77,11 +75,14 @@ FindingKind = Literal[
     "score_mismatch",
     "eval_mismatch",
     "summary_mismatch",
-    "record_version",
 ]
 
 
-class NewerStoreVersionError(Exception):
+class UnreadableRecordError(Exception):
+    """A record the validator cannot read or parse. Stops the validator."""
+
+
+class NewerStoreVersionError(UnreadableRecordError):
     """A record has a store format version later than this inspect_ai reads."""
 
 
@@ -128,8 +129,8 @@ _EvalRecord = StartRecord | SampleRecord | SampleClosingRecord | EvalClosingReco
 
 class _FinalAttempt(NamedTuple):
     closing: SampleClosingRecord
-    events: list[Event] | None
-    """Rebuilt from the records (None if they cannot be: a malformed_record)."""
+    events: list[Event]
+    """Rebuilt from the records."""
 
 
 class _StoredEval(NamedTuple):
@@ -166,8 +167,10 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
        log_dir: Directory holding the .eval copies.
 
     Raises:
-       NewerStoreVersionError: A record has a later store format version
-          than this inspect_ai reads.
+       UnreadableRecordError: A record cannot be read or parsed, or a
+          sample's records cannot be rebuilt (``NewerStoreVersionError``: a
+          record has a later store format version than this inspect_ai
+          reads).
     """
     findings = [Finding(kind="settings", message=m) for m in store.settings()]
 
@@ -201,12 +204,13 @@ def validate_store(store: TamperEvidentStore, log_dir: str) -> ValidationReport:
 
         Arrival times have whole seconds, so they cannot order versions
         stored in the same second; the listing's order does.
-
-        Raises:
-           ValueError: The store refused this record only, which eval-host
-              keys can cause; a malformed_record.
         """
-        return store.read(key, by_key[key][0].version)
+        try:
+            return store.read(key, by_key[key][0].version)
+        except Exception as ex:
+            raise UnreadableRecordError(
+                f"Cannot read record {_display_key(store, key)}: {ex}"
+            ) from ex
 
     # group keys by eval id (the first part)
     evals: dict[str, list[str]] = defaultdict(list)
@@ -288,31 +292,26 @@ def _eval_files(log_dir: str) -> dict[str, list[str]]:
 def _read_eval(
     eval_id: str, keys: list[str], read: Callable[[str], bytes]
 ) -> _StoredEval:
+    """Read and check one eval's records.
+
+    Raises:
+       UnreadableRecordError: A record cannot be parsed, or an attempt's
+          records cannot be rebuilt.
+    """
     findings: list[Finding] = []
     stopped: list[str] = []
 
     def finding(kind: FindingKind, message: str, key: str | None = None) -> None:
         findings.append(Finding(kind=kind, eval_id=eval_id, key=key, message=message))
 
-    # records the eval could have written; anything else is reported, so
-    # that it cannot stop the validator
+    # records the eval could have written; any other key is reported
     stored: dict[str, _EvalRecord] = {}
     for key in keys:
         record_type = _record_type(key)
         if record_type is None:
             finding("malformed_record", "Not a key the eval writes.", key)
             continue
-        try:
-            record = _parse_record(record_type, key, read(key))
-            if isinstance(record, SampleRecord):
-                validate_events([_json_loads(row.data) for row in record.rows.events])
-        except _NoVersion as ex:
-            finding("record_version", str(ex), key)
-            continue
-        except ValueError as ex:
-            finding("malformed_record", f"Cannot read it: {_first_error(ex)}", key)
-            continue
-        stored[key] = record
+        stored[key] = _parse_record(record_type, key, read(key))
 
     start = stored.get(f"{eval_id}/{START}")
     if start is None:
@@ -353,17 +352,12 @@ def _read_eval(
             key=lambda r: r.seq,
         )
         seqs = [r.seq for r in sample_records]
-        # a row the eval could not have written (a pool row that is not JSON,
-        # a key stored twice) fails here, not when its record is read
-        events: list[Event] | None = None
         try:
             events = rebuild_events(sample_records)
-        except (ValueError, sqlite3.IntegrityError) as ex:
-            finding(
-                "malformed_record",
-                f"Cannot rebuild the sample's events: {_first_error(ex)}",
-                prefix,
-            )
+        except Exception as ex:
+            raise UnreadableRecordError(
+                f"Cannot rebuild the events of {prefix} from its records: {ex}"
+            ) from ex
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -594,9 +588,6 @@ def _compare_eval_file(
                 f"Scores {changed} differ from the sample closing record's{note}.",
                 key,
             )
-        # records that cannot be rebuilt have a malformed_record finding
-        if final.events is None:
-            continue
         compared += 1
         if difference := _compare_events(logged, final.events):
             finding("event_mismatch", f"{difference}{note}", key)
@@ -763,10 +754,6 @@ def _summary_scores(scores: dict[str, Score]) -> dict[str, Score]:
     )
 
 
-class _NoVersion(ValueError):
-    """A record with no store format version, or a value that is not one."""
-
-
 _R = TypeVar("_R", bound=BaseModel)
 
 
@@ -787,23 +774,22 @@ def _parse_record(record_type: type[_R], key: str, body: bytes) -> _R:
 
     Raises:
        NewerStoreVersionError: The record has a later version.
-       _NoVersion: The record has no version, or one that is not 1 or more.
-       ValueError: The record is not a ``record_type``.
+       UnreadableRecordError: The record is not a ``record_type`` of a
+          version from 1 to ``STORE_VERSION``.
     """
-    data = _json_loads(body)
-    if isinstance(data, dict):
-        if "version" not in data:
-            raise _NoVersion("The record has no store format version.")
-        version = data["version"]
+    try:
+        data = _json_loads(body)
+        version = data.get("version") if isinstance(data, dict) else None
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
-            raise _NoVersion(f"{json.dumps(version)} is not a store format version.")
-        if version > STORE_VERSION:
-            raise NewerStoreVersionError(
-                f"Record {key} has store format version {version}. This "
-                f"inspect_ai reads versions up to {STORE_VERSION}: upgrade "
-                "inspect_ai to validate it."
-            )
-    return record_type.model_validate(data)
+            raise ValueError(f"{json.dumps(version)} is not a store format version.")
+        if version <= STORE_VERSION:
+            return record_type.model_validate(data)
+    except Exception as ex:
+        raise UnreadableRecordError(f"Cannot parse record {key}: {ex}") from ex
+    raise NewerStoreVersionError(
+        f"Record {key} has store format version {version}. This inspect_ai "
+        f"reads versions up to {STORE_VERSION}: upgrade inspect_ai to validate it."
+    )
 
 
 def _record_type(key: str) -> type[_EvalRecord] | None:
@@ -819,14 +805,6 @@ def _record_type(key: str) -> type[_EvalRecord] | None:
             return SampleRecord
         case _:
             return None
-
-
-def _first_error(ex: Exception) -> str:
-    if isinstance(ex, ValidationError):
-        error = ex.errors()[0]
-        location = ".".join(map(str, error["loc"]))
-        return f"{location}: {error['msg']}" if location else error["msg"]
-    return str(ex)
 
 
 def _event_version_problems(

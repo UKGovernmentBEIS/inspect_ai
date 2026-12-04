@@ -25,20 +25,6 @@ Its backoff waits at most 71 s over 8 attempts (36 s on average). The plan
 leaves the limit open.
 """
 
-_STORE_READ_REFUSED = {
-    "AccessDenied",
-    "AllAccessDisabled",
-    "NoSuchBucket",
-    "InvalidAccessKeyId",
-    "SignatureDoesNotMatch",
-    "ExpiredToken",
-    "InvalidToken",
-}
-"""S3 error codes of a record read that stop the validator: its keys or the
-bucket, not the record. So does a server error (HTTP 5xx, after botocore's
-retries). Any other refusal is the record's malformed_record."""
-
-
 def s3_client() -> Any:
     """A boto3 S3 client (honours ``AWS_ENDPOINT_URL`` and the usual credentials).
 
@@ -241,17 +227,10 @@ class S3Store(TamperEvidentStore):
         return [*deleted, *(v for vs in by_key.values() for v in reversed(vs))]
 
     def read(self, key: str, version: str | None) -> bytes:
-        """Raises ValueError when S3 refuses this record only (for example its storage class)."""
         pinned = {"VersionId": version} if version is not None else {}
-        try:
-            body: bytes = self._client.get_object(
-                Bucket=self.bucket, Key=self._key(key), **pinned
-            )["Body"].read()
-        except ClientError as ex:
-            status = ex.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-            if error_code(ex) in _STORE_READ_REFUSED or status >= 500:
-                raise
-            raise ValueError(f"S3 refused the read: {error_code(ex)}.") from ex
+        body: bytes = self._client.get_object(
+            Bucket=self.bucket, Key=self._key(key), **pinned
+        )["Body"].read()
         return body
 
 
