@@ -39,7 +39,10 @@ it comes from, or a named result check (`retry_reported`, for a retry that
 works but is not reported). Only that failure makes the test an expected
 failure: any other failure, such as a baseline that fails, a wrong output
 or a player error, fails the test. When a fix makes the test pass, it fails
-until the gap entry is removed.
+until the gap entry is removed. A row records only some failures: row 6
+passes on any exception, so it takes no gap, and only rows 1 to 5 run the
+`retry_reported` check. The matrix check refuses a gap its row cannot
+record, and a second gap or missing entry for the same test or cell.
 
 ## Fixtures
 
@@ -88,8 +91,11 @@ current fixtures used 1,100,000 for `gpt-4.1` and 1,500,000 for
 `claude-sonnet-4-6`). The script writes nothing when the response is not
 what the case asks for: a 200 with text that ends normally for `ok`, a 200
 with text cut at the token limit for `max_tokens`, the wire's
-prompt-too-long rejection for `model_length`. A wire has one `ok` per mode,
-so delete the `ok` fixture a capture replaces.
+prompt-too-long rejection for `model_length`. It also writes nothing for a
+payload that is not valid UTF-8, a stream that ends inside an event, or an
+event with a name and no data, since the SDKs would read those differently
+from the stored fixture. A wire has one `ok` per mode, so delete the `ok`
+fixture a capture replaces.
 
 ### Incident fixtures
 

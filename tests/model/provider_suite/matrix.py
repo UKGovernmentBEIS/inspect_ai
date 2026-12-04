@@ -19,20 +19,7 @@ def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
     return [Missing(adapter, scenario, mode, TRACKING) for mode in modes]
 
 
-GAPS: list[Gap] = [
-    # An empty 200 stream fails with the SDK's AssertionError instead of
-    # being retried as NoStreamDataError.
-    Gap(
-        "anthropic",
-        "empty_stream",
-        "streamed",
-        "ok.recorded.streamed",
-        "inspect",
-        "https://github.com/UKGovernmentBEIS/inspect_ai/pull/6953",
-        raises=AssertionError,
-        origin="anthropic",
-    ),
-]
+GAPS: list[Gap] = []
 
 # These cells wait on an incident or a documented error shape.
 MISSING: list[Missing] = [

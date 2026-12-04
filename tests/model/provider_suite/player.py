@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -97,6 +98,9 @@ class Player:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
+        await _finish(self._shutdown())
+
+    async def _shutdown(self) -> None:
         assert self._server is not None
         self._server.close()
         for task in list(self._handlers):
@@ -128,12 +132,12 @@ class Player:
         except Exception as ex:
             self.errors.append(f"the player failed: {ex!r}")
         finally:
-            self._handlers.discard(task)
             writer.close()
             try:
-                await writer.wait_closed()
-            except ConnectionError:
-                pass
+                await _finish(_wait_closed(writer))
+            finally:
+                # tracked until its writer is closed, so exit can join it
+                self._handlers.discard(task)
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -179,6 +183,31 @@ class Player:
                 )
                 return
         await _write_delivery(writer, delivery)
+
+
+async def _finish(work: Coroutine[Any, Any, None]) -> None:
+    """Run `work` to the end even if the caller is cancelled meanwhile.
+
+    The player's own cleanup (closing a connection, shutting the server
+    down) finishes first; the caller's cancellation is raised after it.
+    """
+    task = asyncio.ensure_future(work)
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as ex:
+            cancelled = ex
+    if cancelled is not None:
+        raise cancelled
+    task.result()
+
+
+async def _wait_closed(writer: asyncio.StreamWriter) -> None:
+    try:
+        await writer.wait_closed()
+    except ConnectionError:
+        pass
 
 
 async def _write_delivery(writer: asyncio.StreamWriter, delivery: Delivery) -> None:

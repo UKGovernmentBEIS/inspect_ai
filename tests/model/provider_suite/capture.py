@@ -44,15 +44,36 @@ def _payload(text: str) -> dict[str, Any]:
     return {"body": body} if isinstance(body, dict) else {"text": text}
 
 
+def _decoded(content: bytes) -> str:
+    """The payload as text, decoded strictly as the SDKs decode it."""
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError as ex:
+        raise ValueError(f"the response is not valid UTF-8: {ex}") from ex
+
+
+def _lines(content: bytes) -> list[str]:
+    """The lines of a stream, split on the line endings the SDK decoders use."""
+    _decoded(content)
+    return [line.decode("utf-8") for line in content.splitlines()]
+
+
 def _events(lines: list[str]) -> list[dict[str, Any]]:
+    """The events of a stream, dispatched where the SDK decoders dispatch them.
+
+    An event ends at a blank line. A stream that ends inside an event, which
+    the SDKs drop, and an event with a name but no data are refused.
+    """
     events: list[dict[str, Any]] = []
     name: str | None = None
     data: list[str] = []
-    for line in [*lines, ""]:
+    for line in lines:
         if line.startswith("event:"):
             name = line[len("event:") :].strip()
         elif line.startswith("data:"):
             data.append(line[len("data:") :].removeprefix(" "))
+        elif line == "" and not data and name is not None:
+            raise ValueError(f"an event with no data: {name}")
         elif line == "" and data:
             text = "\n".join(data)
             try:
@@ -67,15 +88,21 @@ def _events(lines: list[str]) -> list[dict[str, Any]]:
                 event = {"event": name, **event}
             events.append(event)
             name, data = None, []
+    if data or name is not None:
+        raise ValueError("the stream ends inside an event, which the SDK drops")
     return events
 
 
 def _response(
-    wire: str, status: int, headers: Any, lines: list[str] | None, text: str
+    wire: str, status: int, headers: Any, content: bytes, streamed: bool
 ) -> dict[str, Any]:
     allowed = WIRES[wire].allowed_headers
     kept = {k.lower(): v for k, v in headers.items() if k.lower() in allowed}
-    payload = {"events": _events(lines)} if lines is not None else _payload(text)
+    payload = (
+        {"events": _events(_lines(content))}
+        if streamed
+        else _payload(_decoded(content))
+    )
     return {"status": status, "headers": kept, **payload}
 
 
@@ -99,9 +126,12 @@ def capture_openai_chat(
             with client.chat.completions.with_streaming_response.create(
                 **request
             ) as raw:
-                lines = list(raw.iter_lines())
                 response = _response(
-                    "openai-chat", raw.status_code, raw.headers, lines, ""
+                    "openai-chat",
+                    raw.status_code,
+                    raw.headers,
+                    raw.http_response.read(),
+                    True,
                 )
         else:
             raw = client.chat.completions.with_raw_response.create(**request)
@@ -109,12 +139,16 @@ def capture_openai_chat(
                 "openai-chat",
                 raw.status_code,
                 raw.headers,
-                None,
-                raw.http_response.text,
+                raw.http_response.content,
+                False,
             )
     except openai.APIStatusError as ex:
         response = _response(
-            "openai-chat", ex.status_code, ex.response.headers, None, ex.response.text
+            "openai-chat",
+            ex.status_code,
+            ex.response.headers,
+            ex.response.content,
+            False,
         )
     return response, f"openai {openai.__version__}"
 
@@ -135,9 +169,12 @@ def capture_anthropic_messages(
             with client.messages.with_streaming_response.create(
                 **request, stream=True
             ) as raw:
-                lines = list(raw.iter_lines())
                 response = _response(
-                    "anthropic-messages", raw.status_code, raw.headers, lines, ""
+                    "anthropic-messages",
+                    raw.status_code,
+                    raw.headers,
+                    raw.http_response.read(),
+                    True,
                 )
         else:
             raw = client.messages.with_raw_response.create(**request)
@@ -145,16 +182,16 @@ def capture_anthropic_messages(
                 "anthropic-messages",
                 raw.status_code,
                 raw.headers,
-                None,
-                raw.http_response.text,
+                raw.http_response.content,
+                False,
             )
     except anthropic.APIStatusError as ex:
         response = _response(
             "anthropic-messages",
             ex.status_code,
             ex.response.headers,
-            None,
-            ex.response.text,
+            ex.response.content,
+            False,
         )
     return response, f"anthropic {anthropic.__version__}"
 

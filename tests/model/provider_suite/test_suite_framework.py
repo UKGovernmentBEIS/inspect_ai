@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -13,6 +14,8 @@ from typing import Any
 import anyio
 import httpx
 import pytest
+from anthropic._streaming import SSEDecoder as AnthropicSSEDecoder
+from openai._streaming import SSEDecoder as OpenAISSEDecoder
 from test_helpers.utils import skip_if_trio
 
 from inspect_ai.model import ModelOutput, StreamEvent, StreamHandler, StreamTextEvent
@@ -21,7 +24,7 @@ from . import capture as capture_module
 from . import player as player_module
 from . import runner as runner_module
 from .adapters import ADAPTERS
-from .capture import _events, capture
+from .capture import _events, _lines, capture
 from .fixtures import (
     WIRES,
     Fixture,
@@ -181,7 +184,13 @@ def test_matrix_check_reports_each_problem() -> None:
     fixtures = load_fixtures()
     cells = plan(fixtures)
     # a cell whose scenario has no delivery variants, so "inspect" names no test
-    runnable = next(c for c in cells if c.tests and c.scenario.variants == (None,))
+    runnable = next(
+        c
+        for c in cells
+        if c.tests
+        and c.scenario.variants == (None,)
+        and "exception" in c.scenario.gap_kinds
+    )
     test = runnable.tests[0]
     empty = next(c for c in cells if not c.tests)
     problems = check_matrix(
@@ -224,6 +233,62 @@ def test_matrix_check_reports_each_problem() -> None:
     assert "unknown scenario 'no_such_scenario'" in text
     empty_key = f"{empty.adapter.name}/{empty.scenario.name}/{empty.mode}"
     assert f"{empty_key}: no runnable test and no entry" in text
+
+
+def _gap_on(test_id: str, **kind: Any) -> Gap:
+    test = _suite_test(test_id)
+    return Gap(
+        test.adapter.name,
+        test.scenario.name,
+        test.mode,
+        test.fixture.name,
+        test.variant,
+        "bug",
+        **kind,
+    )
+
+
+@pytest.mark.parametrize(
+    "test_id,kind,message",
+    [
+        (
+            "openai-bad_request-non_streamed-bad_request.service_tier.both",
+            {"raises": AssertionError, "origin": "openai"},
+            "bad_request cannot record a 'exception' gap",
+        ),
+        (
+            "openai-max_tokens-non_streamed-max_tokens.recorded.non_streamed",
+            {"check": "retry_reported"},
+            "max_tokens cannot record a 'retry_reported' gap",
+        ),
+    ],
+)
+def test_matrix_check_refuses_a_gap_its_row_cannot_record(
+    test_id: str, kind: dict[str, Any], message: str
+) -> None:
+    fixtures = load_fixtures()
+    problems = check_matrix(
+        plan(fixtures), fixtures, [_gap_on(test_id, **kind)], [], []
+    )
+    assert any(message in problem for problem in problems), problems
+
+
+def test_matrix_check_refuses_duplicate_entries() -> None:
+    fixtures = load_fixtures()
+    cells = plan(fixtures)
+    empty = next(c for c in cells if not c.tests)
+    key = (empty.adapter.name, empty.scenario.name, empty.mode)
+    gap = _gap_on(RATE_LIMIT, raises=AssertionError, origin="openai")
+    problems = check_matrix(
+        cells,
+        fixtures,
+        [gap, replace(gap, bug="another bug")],
+        [Missing(*key, "x"), Missing(*key, "y")],
+        [],
+    )
+    text = "\n".join(problems)
+    assert "the test has another gap entry" in text
+    assert "the cell has another missing entry" in text
 
 
 def test_every_adapter_wire_exists() -> None:
@@ -464,7 +529,97 @@ async def test_model_length_capture_refuses_another_error(
 
 def test_capture_refuses_json_string_event() -> None:
     with pytest.raises(ValueError, match="JSON string"):
-        _events(['data: "a string"'])
+        _events(['data: "a string"', ""])
+
+
+def _sdk_events(decoder: Any, content: bytes) -> list[tuple[str | None, str]]:
+    return [(sse.event, sse.data) for sse in decoder().iter_bytes(iter([content]))]
+
+
+@pytest.mark.parametrize(
+    "content,refusal",
+    [
+        (b'data: {"a": 1}\n\n', None),
+        (b'data: {"a": 1}\r\n\r\n', None),
+        (b'event: ping\ndata: {"a": 1}\n\n', None),
+        (b'data: {"a": 1}', "ends inside an event"),
+        (b'data: {"a": 1}\n', "ends inside an event"),
+        (b'data: {"a": 1}\n\nevent: ping', "ends inside an event"),
+        (b'event: ping\n\ndata: {"a": 1}\n\n', "an event with no data"),
+    ],
+)
+@pytest.mark.parametrize("decoder", [OpenAISSEDecoder, AnthropicSSEDecoder])
+def test_capture_dispatches_events_where_the_sdk_does(
+    decoder: Any, content: bytes, refusal: str | None
+) -> None:
+    """Capture stores the events the SDK decodes, or refuses the stream.
+
+    The refused streams are ones whose SDK events a fixture cannot hold: a
+    tail the SDK drops, and an event whose name the SDK sends with no data.
+    """
+    sdk = _sdk_events(decoder, content)
+    if refusal is None:
+        stored = [
+            (event.get("event"), json.dumps(event["data"]))
+            for event in _events(_lines(content))
+        ]
+        assert stored == [(name, json.dumps(json.loads(data))) for name, data in sdk]
+        return
+    with pytest.raises(ValueError, match=refusal):
+        _events(_lines(content))
+    if refusal == "ends inside an event":
+        assert len(sdk) == content.count(b"\n\n")
+    else:
+        assert sdk[0] == ("ping", "")
+
+
+@skip_if_trio
+@pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
+@pytest.mark.parametrize("wire", ["openai-chat", "anthropic-messages"])
+async def test_capture_refuses_a_response_that_is_not_utf8(
+    wire: str, mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    served = load_fixture(
+        Path(__file__).parent / f"fixtures/{wire}/ok.recorded.{mode}.json"
+    )
+    write_delivery = player_module._write_delivery
+
+    replaced: list[bytes] = []
+
+    async def invalid_utf8(writer: Any, delivery: Delivery) -> None:
+        # the text's first character, in the body, becomes a lone byte
+        assert delivery.fixture is not None
+        first = WIRES[wire].text(delivery.fixture)[0].encode()
+        assert len(first) == 1
+        target = b'"' + first
+        original = writer.write
+
+        def write(data: bytes) -> None:
+            if replaced or target not in data or data.startswith(b"HTTP/"):
+                original(data)
+                return
+            replaced.append(data)
+            original(data.replace(target, b'"\xff', 1))
+
+        writer.write = write
+        await write_delivery(writer, delivery)
+
+    monkeypatch.setattr(player_module, "_write_delivery", invalid_utf8)
+    existing = tmp_path / wire / f"ok.recorded.{mode}.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+    async with Player(WIRES[wire], [Delivery(served)]) as player:
+        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        with pytest.raises(ValueError, match="not valid UTF-8"):
+            await anyio.to_thread.run_sync(
+                lambda: capture(wire, "ok", mode, base_url=base_url, directory=tmp_path)
+            )
+    player.check()
+    assert replaced, "the served text was not altered"
+    assert existing.read_text() == "previous capture"
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -644,6 +799,81 @@ async def test_player_records_its_own_failure(monkeypatch: pytest.MonkeyPatch) -
                 await client.post(player.base_url + "/v1/chat/completions", json={})
     with pytest.raises(PlayerError, match="the player failed: RuntimeError"):
         player.check()
+
+
+class _HeldClose:
+    """Hold each player connection's close until `release` is set.
+
+    `closing` is set when a close starts, `exiting` when the player's exit
+    closes the server (releasing the connection with `release_on_exit`), and
+    `closed` records the writer and server close waits that finish.
+    """
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, release_on_exit: bool = False
+    ) -> None:
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.exiting = asyncio.Event()
+        self.closed: list[str] = []
+        writer_wait_closed = asyncio.StreamWriter.wait_closed
+        server_close = asyncio.Server.close
+        server_wait_closed = asyncio.Server.wait_closed
+
+        async def held(writer: asyncio.StreamWriter) -> None:
+            self.closing.set()
+            await self.release.wait()
+            await writer_wait_closed(writer)
+            self.closed.append("writer")
+
+        def close(server: asyncio.Server) -> None:
+            self.exiting.set()
+            if release_on_exit:
+                self.release.set()
+            server_close(server)
+
+        async def wait_closed(server: asyncio.Server) -> None:
+            await server_wait_closed(server)
+            self.closed.append("server")
+
+        monkeypatch.setattr(asyncio.StreamWriter, "wait_closed", held)
+        monkeypatch.setattr(asyncio.Server, "close", close)
+        monkeypatch.setattr(asyncio.Server, "wait_closed", wait_closed)
+
+    async def serve_one(self, player: Player) -> None:
+        async with httpx.AsyncClient() as client:
+            await client.post(player.base_url + "/v1/chat/completions", json={})
+        await self.closing.wait()
+
+
+@skip_if_trio
+async def test_player_exit_joins_a_connection_still_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = _HeldClose(monkeypatch, release_on_exit=True)
+    async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+        await held.serve_one(player)
+    assert held.closed == ["writer", "server"]
+    player.check()
+
+
+@skip_if_trio
+async def test_player_finishes_its_cleanup_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = _HeldClose(monkeypatch)
+
+    async def serve() -> None:
+        async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+            await held.serve_one(player)
+
+    task = asyncio.create_task(serve())
+    await held.exiting.wait()
+    task.cancel()
+    held.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert held.closed == ["writer", "server"]
 
 
 @skip_if_trio

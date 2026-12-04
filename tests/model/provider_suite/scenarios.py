@@ -18,6 +18,15 @@ Variant = Literal["inspect", "sdk"]
 """For the retryable rows: `inspect` turns the SDK's own retries off so the
 error reaches Inspect's classification; `sdk` leaves them as in production."""
 
+GapCheck = Literal["retry_reported"]
+"""Result checks a gap can name. `retry_reported`: rows 1 to 5 report exactly
+one retry, of the row's kind."""
+
+GapKind = Literal["exception", "retry_reported"]
+"""What a gap names: an exception, or one of the `GapCheck` result checks."""
+
+RECOVERS: frozenset[GapKind] = frozenset({"exception", "retry_reported"})
+
 
 @dataclass(frozen=True)
 class Scenario:
@@ -29,6 +38,8 @@ class Scenario:
 
     serves_ok: bool
     variants: tuple[Variant | None, ...] = (None,)
+    gap_kinds: frozenset[GapKind] = frozenset({"exception"})
+    """The failures the row's runner can record as a gap."""
 
 
 BOTH: tuple[Mode, ...] = ("streamed", "non_streamed")
@@ -36,25 +47,39 @@ BOTH: tuple[Mode, ...] = ("streamed", "non_streamed")
 SCENARIOS: dict[str, Scenario] = {
     scenario.name: scenario
     for scenario in [
-        Scenario(1, "rate_limit", BOTH, "rate_limit", True, ("inspect", "sdk")),
-        Scenario(2, "transient", BOTH, "transient", True, ("inspect", "sdk")),
         Scenario(
-            3, "mid_stream_error", ("streamed",), "mid_stream_error", True, ("inspect",)
+            1, "rate_limit", BOTH, "rate_limit", True, ("inspect", "sdk"), RECOVERS
         ),
-        Scenario(4, "connection_dropped", BOTH, None, True, ("inspect", "sdk")),
-        Scenario(5, "empty_stream", ("streamed",), None, True, ("inspect",)),
-        Scenario(6, "bad_request", ("non_streamed",), "bad_request", False),
+        Scenario(2, "transient", BOTH, "transient", True, ("inspect", "sdk"), RECOVERS),
+        Scenario(
+            3,
+            "mid_stream_error",
+            ("streamed",),
+            "mid_stream_error",
+            True,
+            ("inspect",),
+            RECOVERS,
+        ),
+        Scenario(
+            4, "connection_dropped", BOTH, None, True, ("inspect", "sdk"), RECOVERS
+        ),
+        Scenario(5, "empty_stream", ("streamed",), None, True, ("inspect",), RECOVERS),
+        # any exception passes the row, so no failure is left to record
+        Scenario(
+            6,
+            "bad_request",
+            ("non_streamed",),
+            "bad_request",
+            False,
+            (None,),
+            frozenset(),
+        ),
         Scenario(7, "content_filter", BOTH, "content_filter", False),
         Scenario(8, "model_length", ("non_streamed",), "model_length", False),
         Scenario(9, "max_tokens", BOTH, "max_tokens", False),
         Scenario(10, "concurrent", BOTH, "max_tokens", True),
     ]
 }
-
-
-GapCheck = Literal["retry_reported"]
-"""Result checks a gap can name. `retry_reported`: rows 1 to 5 report exactly
-one retry, of the row's kind."""
 
 
 @dataclass(frozen=True)
@@ -90,6 +115,10 @@ class Gap:
             raise ValueError(
                 "a gap names either an exception (raises and origin) or a check"
             )
+
+    @property
+    def kind(self) -> GapKind:
+        return self.check if self.check is not None else "exception"
 
 
 @dataclass(frozen=True)
@@ -213,13 +242,23 @@ def check_matrix(
         if not known(m.adapter, m.scenario, m.mode, m):
             continue
         key = (m.adapter, m.scenario, m.mode)
+        if key in missing_cells:
+            problems.append(f"{m}: the cell has another missing entry")
         if by_cell[key].tests:
             problems.append(f"{m}: the cell has a runnable test, so it is not missing")
         if key in excused:
             problems.append(f"{m}: the cell is also recorded as does not apply")
         missing_cells.add(key)
+    gap_tests: set[tuple[str, str, Mode, str, Variant | None]] = set()
     for gap in gaps:
         if not known(gap.adapter, gap.scenario, gap.mode, gap):
+            continue
+        test_key = (gap.adapter, gap.scenario, gap.mode, gap.fixture, gap.variant)
+        if test_key in gap_tests:
+            problems.append(f"{gap}: the test has another gap entry")
+        gap_tests.add(test_key)
+        if gap.kind not in SCENARIOS[gap.scenario].gap_kinds:
+            problems.append(f"{gap}: {gap.scenario} cannot record a {gap.kind!r} gap")
             continue
         if gap.fixture not in names:
             problems.append(f"{gap}: unknown fixture {gap.fixture!r}")
