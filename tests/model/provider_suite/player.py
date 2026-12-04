@@ -80,7 +80,7 @@ class Player:
         self.errors: list[str] = []
         self._server: asyncio.Server | None = None
         self._arrivals: list[asyncio.Event] = []
-        self._handlers: set[asyncio.Task[None]] = set()
+        self._connections: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
 
     @property
     def base_url(self) -> str:
@@ -89,7 +89,7 @@ class Player:
         return f"http://127.0.0.1:{port}"
 
     async def __aenter__(self) -> Player:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
         return self
 
     async def __aexit__(
@@ -101,11 +101,26 @@ class Player:
         await _finish(self._shutdown())
 
     async def _shutdown(self) -> None:
+        """Close the server and every connection it accepted, then join them.
+
+        A connection accepted just before the close has its `connection_made`
+        (which calls `_accept`) already queued. The loop runs callbacks in
+        order, so yielding once tracks it here rather than leaving it to be
+        served after exit (Python 3.12 and later would wait for it in
+        `wait_closed`). A handler cancelled before it started never ran its
+        own cleanup, so its writer is closed here.
+        """
         assert self._server is not None
         self._server.close()
-        for task in list(self._handlers):
+        await asyncio.sleep(0)
+        connections = dict(self._connections)
+        for task in connections:
             task.cancel()
-        await asyncio.gather(*self._handlers, return_exceptions=True)
+        await asyncio.gather(*connections, return_exceptions=True)
+        for task, writer in connections.items():
+            if self._connections.pop(task, None) is not None:
+                writer.close()
+                await _wait_closed(writer)
         await self._server.wait_closed()
 
     def check(self) -> None:
@@ -118,12 +133,18 @@ class Player:
             self._arrivals.append(asyncio.Event())
         return self._arrivals[count - 1]
 
+    def _accept(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Start a connection's handler, tracked from the moment it exists."""
+        task = asyncio.get_running_loop().create_task(self._handle(reader, writer))
+        self._connections[task] = writer
+
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         task = asyncio.current_task()
         assert task is not None
-        self._handlers.add(task)
         try:
             await self._serve(reader, writer)
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -137,7 +158,7 @@ class Player:
                 await _finish(_wait_closed(writer))
             finally:
                 # tracked until its writer is closed, so exit can join it
-                self._handlers.discard(task)
+                self._connections.pop(task, None)
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter

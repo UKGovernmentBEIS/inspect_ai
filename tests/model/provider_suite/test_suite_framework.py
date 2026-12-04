@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -855,6 +856,71 @@ async def test_player_finishes_its_cleanup_when_cancelled(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert held.closed == ["writer", "server"]
+
+
+@skip_if_trio
+async def test_player_exit_closes_a_connection_accepted_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection whose callback is still queued when exit starts is closed.
+
+    The connection's `connection_made` is held, then queued behind the
+    server's close, as when the loop accepts it just before the player
+    exits. The task owning the player is cancelled during exit.
+    """
+    loop = asyncio.get_running_loop()
+    connection_made = asyncio.StreamReaderProtocol.connection_made
+    server_close = asyncio.Server.close
+    held: list[tuple[asyncio.StreamReaderProtocol, asyncio.BaseTransport]] = []
+    arrived = asyncio.Event()
+    leave = asyncio.Event()
+    owner: asyncio.Task[None] | None = None
+
+    def held_made(
+        protocol: asyncio.StreamReaderProtocol, transport: asyncio.BaseTransport
+    ) -> None:
+        held.append((protocol, transport))
+        arrived.set()
+
+    def close(server: asyncio.Server) -> None:
+        server_close(server)
+        for protocol, transport in held:
+            loop.call_soon(connection_made, protocol, transport)
+        assert owner is not None
+        owner.cancel()
+
+    monkeypatch.setattr(asyncio.Server, "close", close)
+    monkeypatch.setattr(asyncio.StreamReaderProtocol, "connection_made", held_made)
+    client = socket.socket()
+    client.setblocking(False)
+
+    async def serve() -> None:
+        async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+            port = int(player.base_url.rsplit(":", 1)[1])
+            await loop.sock_connect(client, ("127.0.0.1", port))
+            await arrived.wait()
+            await leave.wait()
+
+    try:
+        owner = asyncio.create_task(serve())
+        await arrived.wait()
+        leave.set()
+        done, _ = await asyncio.wait({owner}, timeout=10)
+        if not done:
+            # free the stuck exit so the test can fail rather than hang
+            held[0][1].close()
+            await asyncio.wait({owner})
+            pytest.fail("the player's exit waited for the queued connection")
+        assert owner.cancelled()
+        assert held[0][1].is_closing()
+        assert await loop.sock_recv(client, 1) == b""
+        assert not [
+            task
+            for task in asyncio.all_tasks()
+            if getattr(task.get_coro(), "__qualname__", "") == "Player._handle"
+        ]
+    finally:
+        client.close()
 
 
 @skip_if_trio
