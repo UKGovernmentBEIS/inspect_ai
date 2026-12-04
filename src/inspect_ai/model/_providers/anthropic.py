@@ -353,6 +353,9 @@ class _RequestProgress:
     iterations: Any = None
     """The stream's last reported `usage.iterations`, which its snapshot drops."""
 
+    usage_model: str | None = None
+    """The model serving the stream when it last reported usage."""
+
 
 @dataclass
 class _ContinuationChain:
@@ -4870,6 +4873,34 @@ async def model_output_from_message(
     )
 
 
+def _message_handoffs(message: Message) -> tuple[list[dict[str, Any]], str]:
+    """A message's refusal-fallback handoffs, in content order, and the model serving it."""
+    # server-side refusal fallback: collect handoffs (in content order) so we
+    # can surface the serving model and a structured metadata entry. on a
+    # streaming mid-output decline `message.model` names the *requested* model,
+    # so the serving model is the final handoff's `to` model.
+    fallback_handoffs: list[dict[str, Any]] = [
+        {"from": from_model, "to": to_model}
+        for block in message.content
+        if getattr(block, "type", None) == "fallback"
+        for from_model, to_model in [_fallback_block_models(block)]
+    ]
+    serving_model = (
+        fallback_handoffs[-1]["to"] or message.model
+        if fallback_handoffs
+        else message.model
+    )
+    return fallback_handoffs, serving_model
+
+
+def _is_fallback_iterations(iterations: Any) -> bool:
+    """Whether `usage.iterations` holds a server-side fallback's per-attempt usage."""
+    return isinstance(iterations, list) and any(
+        isinstance(it, dict) and it.get("type") == "fallback_message"
+        for it in iterations
+    )
+
+
 class _MessageAccounting(NamedTuple):
     serving_model: str
     usage: ModelUsage
@@ -4887,21 +4918,7 @@ def _message_accounting(
         model: The requested model.
         reasoning_tokens: Reasoning tokens of the message's output.
     """
-    # server-side refusal fallback: collect handoffs (in content order) so we
-    # can surface the serving model and a structured metadata entry. on a
-    # streaming mid-output decline `message.model` names the *requested* model,
-    # so the serving model is the final handoff's `to` model.
-    fallback_handoffs = [
-        {"from": from_model, "to": to_model}
-        for block in message.content
-        if getattr(block, "type", None) == "fallback"
-        for from_model, to_model in [_fallback_block_models(block)]
-    ]
-    serving_model = (
-        fallback_handoffs[-1]["to"] or message.model
-        if fallback_handoffs
-        else message.model
-    )
+    fallback_handoffs, serving_model = _message_handoffs(message)
 
     usage = message.usage.model_dump()
     input_tokens_cache_write = usage.get("cache_creation_input_tokens", None)
@@ -4915,10 +4932,7 @@ def _message_accounting(
     # unbilled refused attempt must NOT be summed in — so detect fallback by
     # the `fallback_message` marker and use the top-level usage as-is.
     iterations = usage.get("iterations", None)
-    is_fallback_iterations = isinstance(iterations, list) and any(
-        isinstance(it, dict) and it.get("type") == "fallback_message"
-        for it in iterations
-    )
+    is_fallback_iterations = _is_fallback_iterations(iterations)
     input_context_tokens: int | None = None
     if (
         isinstance(iterations, list)
@@ -5016,6 +5030,11 @@ def _partial_output(
     message from one of the request's fallback models is taken as that
     fallback, so its usage is priced at the model that served it.
 
+    Until that final `message_delta` reports each attempt's usage, the usage
+    a stream holds is the count last reported, attributed to the model
+    serving the stream then (`progress.usage_model`), not to a fallback it
+    handed off to afterwards.
+
     Args:
         model: The requested model.
         progress: What the request delivered before it raised.
@@ -5042,6 +5061,24 @@ def _partial_output(
                 "handoffs": [],
                 "iterations": message.usage.model_dump().get("iterations"),
             },
+        )
+    if (
+        fallback is not None
+        and progress.usage_model is not None
+        and not _is_fallback_iterations(message.usage.model_dump().get("iterations"))
+    ):
+        fallback = fallback.model_copy(
+            update={
+                "metadata": (fallback.metadata or {})
+                | {
+                    "served_usage": [
+                        {
+                            "model": f"anthropic/{progress.usage_model}",
+                            "usage": accounting.usage.model_dump(),
+                        }
+                    ]
+                }
+            }
         )
     return ModelOutput(
         model=accounting.serving_model,
@@ -6058,6 +6095,8 @@ def _record_stream_progress(
     # the SDK keeps a snapshot from `message_start` on
     if event.type == "message_start" or progress.message is not None:
         progress.message = stream.current_message_snapshot
+        if event.type in ("message_start", "message_delta"):
+            progress.usage_model = _message_handoffs(progress.message)[1]
 
 
 def _patch_snapshot_iterations(message: Message, iterations: Any) -> None:

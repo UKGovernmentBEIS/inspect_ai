@@ -982,21 +982,41 @@ def _stream_api(bodies: list[str], requests: list[Any]) -> AnthropicAPI:
     )
 
 
-@pytest.mark.anyio
-async def test_sticky_stream_error_priced_at_fallback_model(
-    fallback_costs: None,
-) -> None:
-    """A sticky-routed stream that errors before `message_delta` is priced as a fallback.
+# the usage a stream that errors before `message_delta` reports: the counts
+# in `message_start`, of the model serving the stream then
+_STREAM_ERROR_COST = {
+    "requested": _REQUEST_COST["requested"],
+    # a decline mid-output hands off to the fallback after `message_start`
+    "fallback": _REQUEST_COST["requested"],
+    # sticky routing starts the stream on the fallback model
+    "sticky": _REQUEST_COST["fallback"],
+}
 
-    Only `message_start` names the fallback model; the `fallback_message`
-    iteration that marks a sticky turn would arrive in `message_delta`.
+
+def _stream_error_events(kind: str) -> str:
+    text = {"type": "text", "text": "partial"}
+    if kind == "requested":
+        return _stream_events(REQUESTED_MODEL, [text])
+    if kind == "fallback":
+        return _stream_events(REQUESTED_MODEL, [text, _fallback_block(), text])
+    return _stream_events(FALLBACK_MODEL, [text])
+
+
+@pytest.mark.parametrize("kind", ["fallback", "sticky"])
+@pytest.mark.anyio
+async def test_stream_error_priced_at_reporting_model(
+    fallback_costs: None, kind: str
+) -> None:
+    """A fallback stream that errors before `message_delta` is priced at the model that reported its usage.
+
+    A sticky-routed stream names the fallback model only in `message_start`;
+    the `fallback_message` iteration that marks a sticky turn would arrive in
+    `message_delta`. A decline mid-output reports its usage in
+    `message_start`, before it hands off to the fallback model.
     """
     init_sample_anthropic_assistant_internal()
     requests: list[Any] = []
-    api = _stream_api(
-        [_stream_events(FALLBACK_MODEL, [{"type": "text", "text": "partial"}])],
-        requests,
-    )
+    api = _stream_api([_stream_error_events(kind)], requests)
 
     output, _ = await api.generate(
         input=[ChatMessageUser(content="hello")],
@@ -1012,7 +1032,7 @@ async def test_sticky_stream_error_priced_at_fallback_model(
     assert output.fallback is not None
     assert output.fallback.model == REQUESTED_MODEL
     assert output.fallback.fallback_model == FALLBACK_MODEL
-    assert _recorded_cost(output) == pytest.approx(_REQUEST_COST["fallback"])
+    assert _recorded_cost(output) == pytest.approx(_STREAM_ERROR_COST[kind])
 
 
 @pytest.mark.parametrize(
@@ -1020,6 +1040,7 @@ async def test_sticky_stream_error_priced_at_fallback_model(
     [
         ("fallback_attempts", "requested"),
         ("requested", "fallback"),
+        ("fallback_attempts", "fallback"),
         ("requested", "sticky"),
         ("fallback_attempts", "sticky"),
     ],
@@ -1028,11 +1049,12 @@ async def test_sticky_stream_error_priced_at_fallback_model(
 async def test_chain_stream_error_priced_by_serving_model(
     fallback_costs: None, head: str, tail: str
 ) -> None:
-    """A continuation's stream error adds its usage, priced at the model that served it.
+    """A continuation's stream error adds its usage, priced at the model that reported it.
 
     The failed request joins the chain's per-request breakdown, whether an
-    earlier request or the failed one fell back, including a failed request
-    that sticky routing sent to the fallback model.
+    earlier request or the failed one fell back: a failed request that
+    handed off to the fallback after reporting usage, or that sticky routing
+    sent to the fallback model.
     """
     text = {"type": "text", "text": "partial"}
     bodies = [
@@ -1044,13 +1066,7 @@ async def test_chain_stream_error_priced_by_serving_model(
             iterations=_DECLINED_THEN_SERVED,
             stop_reason="pause_turn",
         ),
-        {
-            "requested": _stream_events(REQUESTED_MODEL, [text]),
-            "fallback": _stream_events(
-                REQUESTED_MODEL, [text, _fallback_block(), text]
-            ),
-            "sticky": _stream_events(FALLBACK_MODEL, [text]),
-        }[tail],
+        _stream_error_events(tail),
     ]
     requests: list[Any] = []
 
@@ -1072,5 +1088,5 @@ async def test_chain_stream_error_priced_by_serving_model(
     assert output.fallback is not None
     assert output.fallback.count == sum(kind != "requested" for kind in (head, tail))
     assert _recorded_cost(output) == pytest.approx(
-        _REQUEST_COST[head] + _REQUEST_COST["fallback" if tail == "sticky" else tail]
+        _REQUEST_COST[head] + _STREAM_ERROR_COST[tail]
     )
