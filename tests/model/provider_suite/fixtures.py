@@ -277,10 +277,29 @@ def _google_genai_text(response: Response) -> str:
 
     A body's text parts are joined as `ChatMessage.text` joins them; a
     stream's fragments are concatenated, as Inspect merges them into one part.
+    Inspect ends that part at a signature, thought or other part, so text
+    after one would start a second part: no capture has that, and it is
+    refused rather than predicted.
     """
     if response.body is not None:
         return "\n".join(_google_texts(response.body))
-    return "".join(text for chunk in _dicts(response) for text in _google_texts(chunk))
+    fragments: list[str] = []
+    ended = False
+    for chunk in _dicts(response):
+        candidates = chunk.get("candidates") or [{}]
+        for part in (candidates[0].get("content") or {}).get("parts") or []:
+            if part.get("text") and not part.get("thought"):
+                if ended:
+                    raise ValueError(
+                        "a Gemini stream with text after a signature, thought or "
+                        "other part is not supported: Inspect keeps it as a "
+                        "separate text part"
+                    )
+                fragments.append(part["text"])
+                ended = bool(part.get("thoughtSignature"))
+            elif fragments:
+                ended = True
+    return "".join(fragments)
 
 
 def _google_genai_stop_reason(response: Response) -> str | None:
@@ -327,7 +346,8 @@ def _bedrock_converse_text(response: Response) -> str:
         return "\n".join(b["text"] for b in blocks if "text" in b)
     texts: dict[int, str] = {}
     for data in _bedrock_events(response, "contentBlockDelta"):
-        if "text" in data["delta"]:
+        # Inspect drops empty deltas, so a block of only empty text is no block
+        if data["delta"].get("text"):
             texts[data["contentBlockIndex"]] = (
                 texts.get(data["contentBlockIndex"], "") + data["delta"]["text"]
             )
@@ -345,8 +365,17 @@ def _bedrock_converse_usage(response: Response) -> Usage | None:
     if response.body is not None:
         usage = response.body.get("usage")
     else:
-        metadata = _bedrock_events(response, "metadata")
-        usage = metadata[-1].get("usage") if metadata else None
+        reports = [
+            m["usage"]
+            for m in _bedrock_events(response, "metadata")
+            if m.get("usage") is not None
+        ]
+        if len(reports) > 1:
+            raise ValueError(
+                "a Bedrock stream with more than one usage report is not "
+                "supported: Inspect keeps the latest nonzero one"
+            )
+        usage = reports[0] if reports else None
     if not isinstance(usage, dict):
         return None
     # Converse reports cache reads and writes apart from inputTokens

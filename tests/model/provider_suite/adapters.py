@@ -193,6 +193,7 @@ ADAPTERS: dict[str, Adapter] = {
             },
             unset_env=(
                 "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE",
                 "AWS_SESSION_TOKEN",
                 "AWS_REGION",
                 "AWS_MAX_ATTEMPTS",

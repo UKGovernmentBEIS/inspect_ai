@@ -680,7 +680,9 @@ def test_capture_reads_back_an_event_whose_data_is_null() -> None:
     _assert_reads_back(fixture)
 
 
-def test_event_stream_exception_frame_raises_its_error_in_botocore() -> None:
+def test_event_stream_exception_frame_raises_its_error_in_botocore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An exception frame is raised by botocore as an error of the frame's type."""
     from botocore.eventstream import EventStream
     from botocore.exceptions import EventStreamError
@@ -692,6 +694,7 @@ def test_event_stream_exception_frame_raises_its_error_in_botocore() -> None:
         Path(__file__).parent
         / "fixtures/bedrock-converse/mid_stream_error.model_stream_error.streamed.json"
     )
+    prepare(ADAPTERS["bedrock"], monkeypatch)
     model = get_session().get_service_model("bedrock-runtime")
     output = model.operation_model("ConverseStream").output_shape
     assert output is not None
@@ -918,6 +921,89 @@ async def test_bedrock_text_joins_blocks_as_inspect_does(
     prepare(adapter, monkeypatch)
     actual = await baseline(adapter, "non_streamed", altered)
     assert actual.completion == expected
+
+
+def test_google_stream_refuses_text_after_a_signature() -> None:
+    """Inspect would keep the later text as a second part; no capture has one."""
+    recorded = Path(__file__).parent / "fixtures/google-genai"
+    raw = json.loads((recorded / "ok.recorded.streamed.json").read_text())
+    last = next(
+        e["data"]
+        for e in reversed(raw["response"]["events"])
+        if isinstance(e["data"], dict) and e["data"].get("candidates")
+    )
+    parts = last["candidates"][0]["content"]["parts"]
+    assert parts[-1].get("thoughtSignature") and not parts[-1]["text"]
+    parts.append({"text": "second"})
+    fixture = Fixture.model_validate(raw)
+    with pytest.raises(ValueError, match="text after a signature"):
+        WIRES["google-genai"].text(fixture)
+
+
+def _bedrock_stream() -> dict[str, Any]:
+    path = (
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/max_tokens.documented.streamed.json"
+    )
+    raw: dict[str, Any] = json.loads(path.read_text())
+    return raw
+
+
+@skip_if_trio
+async def test_bedrock_streamed_text_leaves_out_an_empty_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _bedrock_stream()
+    events = raw["response"]["events"]
+    for event in events:
+        if event["event"] == "contentBlockDelta":
+            event["data"]["contentBlockIndex"] = 1
+    start = next(i for i, e in enumerate(events) if e["event"] == "contentBlockDelta")
+    events.insert(
+        start,
+        {
+            "event": "contentBlockDelta",
+            "message_type": "event",
+            "data": {"delta": {"text": ""}, "contentBlockIndex": 0},
+        },
+    )
+    altered = load_fixture(_write(tmp_path, "max_tokens.documented.streamed", raw))
+    assert WIRES["bedrock-converse"].text(altered) == " Title: The"
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "streamed", altered)
+    assert actual.completion == " Title: The"
+
+
+def test_bedrock_stream_refuses_a_second_usage_report() -> None:
+    """Inspect keeps the latest nonzero report; no capture has two."""
+    raw = _bedrock_stream()
+    raw["response"]["events"].append(
+        {
+            "event": "metadata",
+            "message_type": "event",
+            "data": {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}},
+        }
+    )
+    fixture = Fixture.model_validate(raw)
+    with pytest.raises(ValueError, match="more than one usage report"):
+        WIRES["bedrock-converse"].usage(fixture)
+
+
+@skip_if_trio
+async def test_bedrock_preparation_ignores_an_ambient_default_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Botocore reads AWS_DEFAULT_PROFILE before AWS_PROFILE."""
+    monkeypatch.setenv("AWS_DEFAULT_PROFILE", "a-developer-profile")
+    fixture = load_fixture(
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/ok.documented.non_streamed.json"
+    )
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "non_streamed", fixture)
+    assert actual.completion == WIRES["bedrock-converse"].text(fixture)
 
 
 _DELETE = object()
@@ -1392,6 +1478,82 @@ async def test_model_length_capture_refuses_the_error_body_with_a_200(
             )
     player.check()
     assert existing.read_text() == "previous capture"
+
+
+_BEDROCK_TOO_LONG: dict[str, Any] = {
+    "wire": "bedrock-converse",
+    "case": "bad_request",
+    "mode": "both",
+    "source": {
+        "kind": "documented",
+        "date": "2026-12-04",
+        "url": "https://example.com",
+        "evidence": "test",
+    },
+    "response": {
+        "status": 400,
+        "headers": {
+            "content-type": "application/json",
+            "x-amzn-errortype": "ValidationException",
+        },
+        "body": {"message": "Input is too long for requested model."},
+    },
+}
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "wire,served,accepted",
+    [
+        ("google-genai", "google-genai/model_length.recorded.non_streamed.json", True),
+        ("google-genai", "google-genai/bad_request.invalid_argument.both.json", False),
+        ("bedrock-converse", _BEDROCK_TOO_LONG, True),
+        (
+            "bedrock-converse",
+            "bedrock-converse/bad_request.validation.both.json",
+            False,
+        ),
+    ],
+)
+async def test_model_length_capture_takes_only_a_context_length_rejection(
+    wire: str,
+    served: str | dict[str, Any],
+    accepted: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another validation error is refused and leaves the earlier capture."""
+    _capture_env(monkeypatch)
+    fixture = (
+        load_fixture(_write(tmp_path / "served", "too_long", served))
+        if isinstance(served, dict)
+        else load_fixture(Path(__file__).parent / "fixtures" / served)
+    )
+    existing = tmp_path / wire / "model_length.recorded.non_streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+
+    def model_length() -> Path:
+        return capture(
+            wire,
+            "model_length",
+            "non_streamed",
+            base_url=player.base_url,
+            context_tokens=10,
+            directory=tmp_path,
+        )
+
+    async with Player(WIRES[wire], [Delivery(fixture)]) as player:
+        if accepted:
+            assert await anyio.to_thread.run_sync(model_length) == existing
+        else:
+            with pytest.raises(RuntimeError, match="not a rejection"):
+                await anyio.to_thread.run_sync(model_length)
+    player.check()
+    if accepted:
+        assert load_fixture(existing).response == fixture.response
+    else:
+        assert existing.read_text() == "previous capture"
 
 
 @skip_if_trio
