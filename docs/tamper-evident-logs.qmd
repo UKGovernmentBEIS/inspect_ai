@@ -202,7 +202,7 @@ Before the first sample starts, the eval runs a series of checks against the sto
 
 If any check fails, the eval fails.
 
-The eval also requires `log_realtime` (which is on by default). If `log_realtime` is off, the eval refuses to start with an error, before any task runs.
+The eval also requires `log_samples` and `log_realtime` (both on by default). If either is off, the eval refuses to start with an error, before any task runs.
 
 ### Errors and Cancellation
 
