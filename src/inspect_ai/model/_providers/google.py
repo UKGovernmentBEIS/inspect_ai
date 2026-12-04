@@ -41,6 +41,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Image,
     Language,
     Outcome,
@@ -811,9 +812,17 @@ class GoogleGenAIAPI(ModelAPI):
         return "v1beta"
 
     def _http_options(self, config: GenerateConfig | None = None) -> HttpOptions:
+        """HTTP options for a client that sends requests.
+
+        `retry_options` with one attempt turns off google-genai's own retries:
+        without it, the SDK's aiohttp transport retries a failed connection
+        once, after a sleep, where Inspect's retry loop never sees it.
+        `should_retry()` handles the connection error instead.
+        """
         http_options = HttpOptions(
             base_url=self.base_url,
             api_version=self._effective_api_version(),
+            retry_options=HttpRetryOptions(attempts=1),
         )
 
         if config is not None and config.timeout is not None:
@@ -1335,8 +1344,8 @@ class GoogleGenAIAPI(ModelAPI):
             if ex.code == 503 and "RESOURCE_EXHAUSTED" in status.upper():
                 return RetryDecision.rate_limit(retry_after=retry_after)
             return RetryDecision.transient(retry_after=retry_after)
-        # genai's _async_request_once retries these exactly once inline;
-        # without this branch a second failure terminates the sample.
+        # connection errors on genai's aiohttp transport; its own retry of
+        # them is off (see _http_options), so they are retried here
         if isinstance(
             ex,
             (
