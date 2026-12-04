@@ -38,6 +38,7 @@ def _make_api(model_name: str) -> BedrockAPI:
 # Concrete Bedrock model ids.
 CLAUDE_47 = "anthropic.claude-opus-4-7-20260101-v1:0"
 CLAUDE_46 = "anthropic.claude-sonnet-4-6-20260101-v1:0"
+CLAUDE_46_LIVE = "us.anthropic.claude-sonnet-4-6"
 CLAUDE_45 = "anthropic.claude-sonnet-4-5-20250929-v1:0"
 CLAUDE_37 = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 CLAUDE_3_SONNET = "anthropic.claude-3-sonnet-20240229-v1:0"
@@ -68,7 +69,7 @@ def test_claude_46_reasoning_effort_emits_adaptive():
     }
 
 
-# --- budgeted thinking on pre-4.6 Claude ---------------------------------
+# --- budgeted thinking (reasoning_tokens) on Claude 4.6 and earlier -------
 
 
 def test_claude_45_reasoning_tokens_emits_budget_tokens():
@@ -82,7 +83,7 @@ def test_claude_45_reasoning_tokens_emits_budget_tokens():
 
 def test_claude_46_reasoning_tokens_emits_budget_tokens():
     """Pins the request test_bedrock_budget_thinking_tool_round_trip makes live."""
-    api = _make_api(CLAUDE_46)
+    api = _make_api(CLAUDE_46_LIVE)
     config = GenerateConfig(reasoning_tokens=1024)
     fields = api.reasoning_config(config)
     assert fields == {
@@ -590,7 +591,7 @@ async def test_bedrock_budget_thinking_tool_round_trip():
     Sonnet 4.6 is the newest Claude that still accepts budget_tokens.
     """
     completion = await _tool_round_trip(
-        "bedrock/us.anthropic.claude-sonnet-4-6",
+        f"bedrock/{CLAUDE_46_LIVE}",
         GenerateConfig(reasoning_tokens=1024, max_tokens=4096),
     )
     assert completion
