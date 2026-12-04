@@ -606,6 +606,40 @@ async def test_bedrock_sonnet_5_5_forced_tool_choice_tool_round_trip():
     assert completion
 
 
+@pytest.mark.anyio
+@skip_if_no_bedrock
+@skip_if_trio
+async def test_bedrock_ergo_tool_round_trip():
+    """Amazon Ergo with default settings across a tool call.
+
+    Covers the request the provider sends Ergo by default (no output limit)
+    and the encrypted reasoning Bedrock returns: the second turn sends it
+    back, and Bedrock rejects the request if those bytes are altered.
+    """
+    from inspect_ai._util.content import ContentReasoning
+
+    model = get_model("bedrock/global.amazon.ergo-1.0")
+    tool = _weather_tool()
+    user = ChatMessageUser(
+        content="What's the weather in Paris? Use the get_weather tool."
+    )
+    first = await model.generate(input=[user], tools=[tool])
+    assistant = first.message
+    assert assistant.tool_calls, "model did not call the tool"
+    reasoning = [c for c in assistant.content if isinstance(c, ContentReasoning)]
+    assert reasoning and all(r.redacted for r in reasoning)
+
+    call = assistant.tool_calls[0]
+    tool_result = ChatMessageTool(
+        content="Current temperature: 88°F",
+        tool_call_id=call.id,
+        function=call.function,
+    )
+    second = await model.generate(input=[user, assistant, tool_result], tools=[tool])
+    assert second.stop_reason == "stop"
+    assert "88" in second.completion
+
+
 # --- structured output + reasoning: live confirmation -----------------------
 
 from pydantic import ValidationError  # noqa: E402
