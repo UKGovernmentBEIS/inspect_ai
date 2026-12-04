@@ -40,9 +40,9 @@ banner() {
   _clear
   printf '\n%s%s  %s%s\n' "$BOLD" "$BLUE" "$1" "$RESET"
   printf '%s  %s stages%s\n\n' "$DIM" "$TOTAL_STAGES" "$RESET"
-  printf '%s  You drive the browser; this wizard tells you exactly what to do and\n' "$DIM"
-  printf '  captures the values you copy back. Stop any time with Ctrl-C and re-run\n'
-  printf '  later — it remembers values already saved.%s\n' "$RESET"
+  printf '%s  This wizard dispatches the CI build and publish runs and waits on them.\n' "$DIM"
+  printf '  A required reviewer approves the publish in GitHub. Stop any time with\n'
+  printf '  Ctrl-C and re-run later: it reuses a finished build and waits on a running one.%s\n' "$RESET"
   pause "Ready to start?"
 }
 
@@ -247,6 +247,22 @@ VARIANTS="amd64 arm64 amd64-musl arm64-musl"
 BUILD_WORKFLOW="sandbox-tools-build.yml"
 PUBLISH_WORKFLOW="sandbox-tools-publish.yml"
 
+# watch_run RUN_ID — wait for a run and exit with its status. --auto runs feed
+# agent logs, so they poll every 30 s and print only the final status, not the
+# live view gh redraws every 3 s.
+watch_run() {
+  if [[ "$AUTO" == 0 ]]; then
+    gh run watch "$1" --repo "$UPSTREAM_REPO" --exit-status
+    return
+  fi
+  local status=0
+  note "Waiting for run $1 (checks every 30 s)..."
+  gh run watch "$1" --repo "$UPSTREAM_REPO" --exit-status --interval 30 >/dev/null || status=$?
+  gh run view "$1" --repo "$UPSTREAM_REPO" --json conclusion,url \
+    --jq '"Run finished: \(.conclusion) \(.url)"' || true
+  return "$status"
+}
+
 # The build inputs slow-tool-tests-release compares (kept identical to the
 # BUILD_INPUTS list in build.yml, asserted by a test). SHA256SUMS is excluded,
 # so the stage-4 digest-pin commit leaves them unchanged.
@@ -336,10 +352,16 @@ fi
 read -r PR_NUMBER REVIEW_DECISION PR_HEAD < <(gh pr list --repo "$UPSTREAM_REPO" \
   --head "$BRANCH" --state open --json number,reviewDecision,headRefOid \
   --jq '"\(.[0].number // "") \(.[0].reviewDecision // "") \(.[0].headRefOid // "")"') || true
+if [[ -z "$PR_NUMBER" ]]; then
+  warn "No open PR in $UPSTREAM_REPO has the head branch '$BRANCH'."
+  warn "Name the local branch exactly as the PR's head branch: the wizard finds"
+  warn "the PR by that name and pushes the digest commit with 'git push'."
+  exit 1
+fi
 if [[ "$REVIEW_DECISION" == "APPROVED" ]]; then
   say "✓ PR #$PR_NUMBER is approved."
 else
-  warn "PR is not approved (review decision: ${REVIEW_DECISION:-unknown — no open PR found for this branch})."
+  warn "PR #$PR_NUMBER is not approved (review decision: ${REVIEW_DECISION:-none})."
   warn "Get the PR approved, then re-run. (Dry runs too: they dispatch the build on"
   warn "main, which shouldn't run unreviewed code.)"
   exit 1
@@ -468,7 +490,7 @@ else
       exit 1
     fi
   fi
-  if ! gh run watch "$RUN_ID" --repo "$UPSTREAM_REPO" --exit-status; then
+  if ! watch_run "$RUN_ID"; then
     warn "CI build failed — see run $RUN_ID. Fix the PR, or for a flake just re-run"
     warn "this wizard: it dispatches a new build. GitHub's re-run buttons don't help."
     exit 1
@@ -538,7 +560,7 @@ else
   fi
   ALREADY_PUBLISHED=0
   # upload_to_s3.py's dry-run line; tests/test_sandbox_tools_release.py asserts it.
-  if grep -q "^Dry run: all four artifacts are already published" <<<"$PRECHECK"; then
+  if grep -q "^--dry-run: uploaded nothing. All four artifacts are already published" <<<"$PRECHECK"; then
     ALREADY_PUBLISHED=1
   fi
 
@@ -576,7 +598,7 @@ else
     warn "which must show the built commit as the approved release PR's head (or, for"
     warn "a reused build, an earlier commit with the same build inputs)."
     warn "The summary omits PRs from forks; then compare with the head shown above."
-    if ! gh run watch "$PUBLISH_RUN" --repo "$UPSTREAM_REPO" --exit-status; then
+    if ! watch_run "$PUBLISH_RUN"; then
       warn "Publish run failed, see $RUN_URL. If it hit the immutability guard (v$V"
       warn "already published with different bytes), never force over it. If a build"
       warn "input changed, bump the version and publish fresh. If the bytes are from"
@@ -605,6 +627,7 @@ say "digests, so it stays red until $SUMS_FILE lands on the PR branch."
 if [[ "$DRY_RUN" == 1 ]]; then
   note "Dry run — $SUMS_FILE was rewritten locally for inspection, but nothing"
   note "was uploaded, so it must not be committed yet. Skipping."
+  note "Restore it with: git checkout -- $SUMS_FILE"
 else
   CHANGED=$(git status --porcelain -- "$SUMS_FILE")
   if [[ -z "$CHANGED" ]]; then
