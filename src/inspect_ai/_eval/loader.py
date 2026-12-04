@@ -6,6 +6,7 @@ import os
 from dataclasses import replace
 from logging import getLogger
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Tuple, cast
 
 from shortuuid import uuid
@@ -774,17 +775,12 @@ def solver_from_spec(spec: SolverSpec) -> Solver:
                     solver_name = agent_decorators[0][0]
                 elif len(solver_decorators) == 0 and len(agent_decorators) == 0:
                     # see if we can find an agent based solver
-                    functions = [
-                        function
-                        for function in inspect.getmembers(
+                    agent_functions = [
+                        (name, fn)
+                        for name, fn in inspect.getmembers(
                             solver_module, inspect.isfunction
                         )
-                        if function[1].__module__ == solver_module.__name__
-                    ]
-                    agent_functions = [
-                        function
-                        for function in functions
-                        if "agent" in function[0] and not function[0].startswith("_")
+                        if _is_bridged_agent_function(fn, solver_module, name)
                     ]
                     if len(agent_functions) == 1:
                         # agent based solver
@@ -828,16 +824,34 @@ def solver_from_spec(spec: SolverSpec) -> Solver:
             # create bridge based solvers by calling the function and wrapping it in bridge()
             else:
                 agent_fn = getattr(solver_module, solver_name, None)
-                if inspect.isfunction(agent_fn):
+                if _is_bridged_agent_function(agent_fn, solver_module, solver_name):
                     return bridge(agent_fn(**spec.args_passed))
                 elif agent_fn is not None:
                     raise PrerequisiteError(
-                        f"The object {solver_name} in file {pretty_solver_file} is not a Python function."
+                        f"{solver_name} in file {pretty_solver_file} is not a @solver, @agent or bridged agent function (a public function defined in the file with 'agent' in its name)."
                     )
                 else:
                     raise PrerequisiteError(
                         f"The function {solver_name} was not found in file {pretty_solver_file}."
                     )
+
+
+def _is_bridged_agent_function(
+    obj: Any, module: ModuleType, name: str
+) -> TypeGuard[Callable[..., Any]]:
+    """Whether `obj` is a function `solver_from_spec()` may bridge as an agent.
+
+    The same rule decides which function `--solver file.py` discovers and
+    which `file.py@name` may name, so a spec an eval records for a bridged
+    agent is one a retry of its log can rebuild, while a log cannot name any
+    other function to be called with its recorded arguments.
+    """
+    return (
+        inspect.isfunction(obj)
+        and obj.__module__ == module.__name__
+        and "agent" in name
+        and not name.startswith("_")
+    )
 
 
 def scorer_from_registry(name: str, /, **kwargs: Any) -> Scorer:

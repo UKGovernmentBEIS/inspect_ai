@@ -426,9 +426,16 @@ builds the log's model roles (see [Not this design](#not-this-design)).
 
 ### `eval-retry`
 
-A retry imports the recorded task file and solver file and uses the model,
-base URL, model args, sandbox, approval, review, sentinel and ACP settings
-from the log, which is its purpose. Its recovery passes `trust_log=True`
+A retry imports the recorded task file and uses the model, base URL, model
+args, sandbox, approval, review, sentinel and ACP settings from the log, which
+is its purpose. From the recorded solver spec (`solver_from_spec()`) it
+creates only what an eval records: a registered `@solver` or `@agent`
+factory, by name or from the `file.py@name` file it imports, or a bridged
+agent function. A bridged agent function is a public function defined in that
+file with `agent` in its name, the same rule `--solver file.py` uses to
+discover one, so an eval refuses to record any other function and a retry
+never calls one with the log's arguments. The imported file's top-level code
+still runs. A retry's recovery passes `trust_log=True`
 ([above](#callers-inside-inspect)). It prints no record: the retry's new log
 stores the task file, solver, model and base URL, sandbox, sentinel and ACP
 settings it used (decision: Ransom, 2026-10-27).
@@ -512,6 +519,9 @@ factory does with ordinary string options.
   reached makes recovery warn and write without results.
 - 2026-10-27: the printed record is limited to `inspect score`; `eval-retry`
   prints none.
+- 2026-12-04: a retry trusts the log only for what it needs to reproduce the
+  recorded eval. A solver spec creates a registered `@solver` or `@agent`
+  factory or a bridged agent function, never another function the log names.
 
 ## Alternatives considered
 
@@ -593,6 +603,11 @@ see, by caller (the user docs linked in the Overview cover the fixes):
   names](#score-keys-are-registry-names)). A path-shaped name that is not
   registered under that literal name is no longer imported; it is handled as
   any unregistered name.
+- `--solver file.py@name` (and `eval(solver=SolverSpec(...))`) naming a
+  function that is not `@solver`, `@agent` or a bridged agent function (a
+  private function, one without `agent` in its name, or one imported from
+  another module): a `PrerequisiteError` at eval and at retry. Decorate the
+  function or rename it.
 
 A score-edit endpoint in the viewer
 ([viewer log editing](viewer_log_editing.md), Phase 3) must call
@@ -634,11 +649,16 @@ an eval set resumes from.
   `config_deserialize()` during parsing. A plugin that treats a string option
   as a path or model name is trusted installed code.
 - What remains in run operations is their purpose: the task file, the solver
-  file (retry), the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
+  file and the solver factory or bridged agent function it defines (retry),
+  the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
   task), the model and its base URL and args, the model roles, the sandbox,
   approval and review policies, the sentinel configuration (installed monitor
   and protocol factories built with the log's parameters), and the ACP
   binding. The printed records show some of these but are not a safeguard.
+
+Operations that read a log directory (log reading, `inspect view`,
+`inspect view bundle`) do not follow a symbolic link in the log directory to
+a file outside it.
 
 The viewer's rendering of log content is a separate threat (content, not
 code) and is not covered here.
