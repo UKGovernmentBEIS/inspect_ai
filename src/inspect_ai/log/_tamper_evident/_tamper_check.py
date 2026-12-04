@@ -124,8 +124,7 @@ class TamperCheckReport(BaseModel):
     stopped: list[str] = []
     """Evals and sample attempts with no closing record: cut short, or their
     host stopped writing. Listed, not findings. Their records are still
-    checked. A sample in a .eval file still needs a closed attempt, and a
-    finished .eval file its eval closing record."""
+    checked. A sample in a .eval file still needs a closed attempt."""
     not_logged: list[str] = []
     """Closed samples not in the .eval file of a stopped eval (one with no
     eval closing record and a .eval file still "started"): the eval stopped
@@ -133,7 +132,8 @@ class TamperCheckReport(BaseModel):
     inconclusive: list[str] = []
     """Samples (``<eval-id>/<sample-id>.<epoch>``) the check cannot settle:
     stopped before completion (no closed attempt in their eval), or
-    ``not_logged``. Not findings."""
+    ``not_logged``, unless a later retry of the eval closed the sample. Not
+    findings."""
     prior_without_file: dict[str, list[str]] = {}
     """Evals with no .eval file, with the later evals that name each one as
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
@@ -312,7 +312,14 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
     )
     findings.extend(f for r in rescores.values() for f in r.findings)
 
-    not_logged = [key for cs in compared.values() for c in cs for key in c.not_logged]
+    unsettled = {
+        *(
+            (eval_id, sample_part)
+            for eval_id, e in stored.items()
+            for sample_part in e.stopped_samples
+        ),
+        *(s for cs in compared.values() for c in cs for s in c.not_logged_samples),
+    }
     return TamperCheckReport(
         evals=sorted(evals),
         findings=findings,
@@ -327,16 +334,13 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
                 if r.start is not None and r.closing is None
             ),
         ],
-        not_logged=not_logged,
+        not_logged=[
+            key for cs in compared.values() for c in cs for key in c.not_logged
+        ],
         inconclusive=sorted(
-            {
-                *(
-                    f"{eval_id}/{sample_part}"
-                    for eval_id, e in stored.items()
-                    for sample_part in e.stopped_samples
-                ),
-                *(key.rpartition("/")[0] for key in not_logged),
-            }
+            f"{eval_id}/{sample_part}"
+            for eval_id, sample_part in unsettled
+            if not _closed_by_retry(stored, eval_id, sample_part)
         ),
         prior_without_file={
             eval_id: c.named_by
@@ -515,6 +519,8 @@ class _Compared(NamedTuple):
     """The later evals that name the eval as prior, if it has no .eval file."""
     not_logged: list[str] = []
     """Closed samples not in the .eval file of a stopped eval."""
+    not_logged_samples: list[tuple[str, str]] = []
+    """The same samples, as ``(eval id, <sample-id>.<epoch>)``."""
 
 
 def _compare_eval_file(
@@ -566,10 +572,12 @@ def _compare_eval_file(
     # an eval stopped before it finished its .eval file (or its host
     # stopped writing) may not have logged every sample it closed
     not_logged: list[str] = []
+    not_logged_samples: list[tuple[str, str]] = []
 
-    def missing_sample(message: str, key: str) -> None:
+    def missing_sample(message: str, key: str, sample_part: str) -> None:
         if stored.closing is None and status == "started":
             not_logged.append(key)
+            not_logged_samples.append((eval_id, sample_part))
         else:
             finding("missing_sample", message, key)
 
@@ -655,6 +663,7 @@ def _compare_eval_file(
                 f"Sample {ref.sample_id} epoch {ref.epoch} is not in {eval_file}"
                 f"{note}.",
                 key,
+                sample_key_part(ref.sample_id, ref.epoch),
             )
             continue
         # the member is found by its name; a full read returns the id and
@@ -712,7 +721,23 @@ def _compare_eval_file(
             f"The samples of {eval_file} name different latest rescores: "
             f"{latest_names}.",
         )
-    return _Compared(findings, compared, not_logged=not_logged)
+    return _Compared(
+        findings,
+        compared,
+        not_logged=not_logged,
+        not_logged_samples=not_logged_samples,
+    )
+
+
+def _closed_by_retry(
+    evals: Mapping[str, _StoredEval], eval_id: str, sample_part: str
+) -> bool:
+    """Whether a later eval whose prior-eval chain includes ``eval_id`` closed the sample."""
+    return any(
+        sample_part in e.final_attempts
+        and eval_id in _prior_evals(evals, e.prior_eval_id)
+        for e in evals.values()
+    )
 
 
 def _rescore_name(eval_id: str, rescore_id: str) -> str:
@@ -1044,8 +1069,11 @@ def _compare_events(
 
 
 def _event_diff(stored: dict[str, Any], logged: dict[str, Any]) -> str:
-    """Unified diff of an event's JSON, from the store's version to the .eval file's."""
-    return "\n".join(
+    """Unified diff of an event's JSON, from the store's version to the .eval file's.
+
+    At most ``_MAX_DIFF_LINES`` lines, then a line that counts the rest.
+    """
+    lines = list(
         difflib.unified_diff(
             json.dumps(stored, indent=2, sort_keys=True).splitlines(),
             json.dumps(logged, indent=2, sort_keys=True).splitlines(),
@@ -1055,3 +1083,10 @@ def _event_diff(stored: dict[str, Any], logged: dict[str, Any]) -> str:
             lineterm="",
         )
     )
+    rest = len(lines) - _MAX_DIFF_LINES
+    return "\n".join(
+        lines if rest <= 0 else [*lines[:_MAX_DIFF_LINES], f"... {rest} more lines"]
+    )
+
+
+_MAX_DIFF_LINES = 40

@@ -305,24 +305,28 @@ member name, so a member added under a new name is reported, whether or
 not the name is one the eval writes.
 
 These lines are listed before the count and do not change the exit code:
-`stopped`, `not_logged`, `prior_without_file`, `rescored`
-and `original_results`.
+`stopped`, `not_logged`, `inconclusive`, `prior_without_file`,
+`rescored` and `original_results`. The last line gives one of three
+results: no evidence of tampering; no evidence of tampering, but N samples
+inconclusive; or evidence of tampering detected (exit 1).
 
 ## Guarantees
 
 Every record under the prefix is checked, whether or not its attempt or
 eval closed. Every sample in a `.eval` file must match a closed attempt of
 its own eval or, if it has none, of the nearest earlier eval along the
-prior-eval chain that closed it, after each rescore it names, and have one
-sample summary, with its scores. Every closed
+prior-eval chain that closed it, after each rescore it names. The
+comparison covers the sample's events only. Every closed
 sample, and every sample in the eval closing record's `logged` list, must be
 in the `.eval` file, unless the eval stopped before it finished the file.
 When the eval has a closing record, every sample in the `.eval` file must be
-in its `logged` list. A finished `.eval` file must match its eval closing
-record. Its results must match its latest rescore's closing record, or the
-eval closing record when it is not rescored. An
+in its `logged` list. The checker does not compare the sample summaries,
+the sample `scores` field, or the eval's status, stats and results with the
+closing records. An
 attempt, eval or rescore with no closing record is listed as `stopped`, not
-reported as a finding.
+reported as a finding. A sample with a stopped attempt and no closed
+attempt in its eval, or a `not_logged` sample, is listed as `inconclusive`,
+unless a later eval whose prior-eval chain includes its eval closed it.
 
 ## Design decisions
 

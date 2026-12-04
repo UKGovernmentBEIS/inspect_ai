@@ -124,6 +124,7 @@ from inspect_ai.log._tamper_evident._tamper_check import (
     FindingKind,
     TamperCheckReport,
     _display_key,
+    _event_diff,
     _event_version_problems,
     _read_eval,
     _rebuild_rows,
@@ -726,6 +727,101 @@ def test_eval_retry_has_no_findings(
     assert result.exit_code == 0, result.output
     assert result.findings() == []
     assert "3 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
+
+
+def test_retry_stops_reused_sample_not_logged(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    failures: Path,
+) -> None:
+    """A retry stops before it logs s1, which it reused: inconclusive as `<retry>/s1.1`.
+
+    The retry's eval closing record is removed and its .eval file is left
+    "started", with s1's summary and without s1's member.
+    """
+    log = retried_task_run(evalhost_env, tmp_path, failures, s0_failures=1)
+    retry = eval_retry(
+        log,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert retry.status == "success", retry.error
+    retry_id = retry.eval.eval_id
+    evalhost_env.remove_version(f"{retry_id}/{CLOSING}")
+    path = Path(retry.location)
+    with zipfile.ZipFile(path) as zf:
+        entries = {
+            info.filename: zf.read(info)
+            for info in zf.infolist()
+            if info.filename not in ("header.json", "samples/s1_epoch_1.json")
+        }
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+
+    result = tamper_check_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
+    assert result.not_logged() == [f"{retry_id}/s1.1"], result.output
+    assert result.listed("inconclusive") == [f"{retry_id}/s1.1"], result.output
+    assert "No evidence of tampering, but 1 sample inconclusive." in result.output
+
+
+def test_eval_set_retry_settles_stopped_sample(
+    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
+) -> None:
+    """s1 writes a record and the host dies: s1 is inconclusive until eval_set's retry closes it."""
+    task_file = tmp_path / "crash_task.py"
+    task_file.write_text(
+        CRASH_TASK.replace(
+            """        if state.sample_id == "s1":
+            if (HERE / "crash").exists():
+                os._exit(17)""",
+            """        if state.sample_id == "s1":
+            if (HERE / "crash").exists():
+                await generate(state)
+                os._exit(17)""",
+        )
+    )
+    (tmp_path / "crash").touch()
+    log_dir = tmp_path / "logs"
+    exited = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from inspect_ai import eval_set; "
+            "eval_set(sys.argv[1], model='mockllm/model', log_dir=sys.argv[2], "
+            "display='none', max_samples=1, tamper_evident_store=sys.argv[3])",
+            str(task_file),
+            str(log_dir),
+            evalhost_env.url,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert exited.returncode == 17, exited.stderr
+    (crashed_id,) = tamper_check(evalhost_env, log_dir).evals
+    assert tamper_check(evalhost_env, log_dir).inconclusive == [f"{crashed_id}/s1.1"]
+
+    (tmp_path / "crash").unlink()
+    succeeded, _ = eval_set(
+        str(task_file),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        display="none",
+        max_samples=1,
+        tamper_evident_store=evalhost_env.url,
+    )
+    assert succeeded
+    result = tamper_check_cli(evalhost_env, log_dir)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
+    assert f"{crashed_id}/s1.1/1" in result.stopped(), result.output
+    assert result.listed("inconclusive") == [], result.output
+    assert "\nNo evidence of tampering.\n" in result.output
 
 
 @solver
@@ -2131,6 +2227,15 @@ def test_edit_event_in_zip(
     # a diff of the event follows, from the store's version to the .eval's
     assert "\n    --- store\n    +++ .eval\n    @@ " in result.output
     assert '\n    +          "content": "a different answer",\n' in result.output
+
+
+def test_event_diff_capped() -> None:
+    """A long event diff keeps its first 40 lines and counts the rest."""
+    stored = {f"k{i:03}": "old" for i in range(100)}
+    diff = _event_diff(stored, {k: "new" for k in stored}).splitlines()
+    assert len(diff) == 41
+    assert diff[:2] == ["--- store", "+++ .eval"]
+    assert diff[-1] == f"... {2 + 1 + 200 + 2 - 40} more lines"
 
 
 def test_edit_model_input_in_pool(
