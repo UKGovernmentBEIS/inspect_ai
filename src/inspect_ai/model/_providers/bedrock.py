@@ -535,7 +535,7 @@ class BedrockAPI(ModelAPI):
         ):
             return 2048
 
-        if any(name in family for name in ("llama3", "llama-3", "claude3", "claude-3")):
+        if any(name in family for name in ("llama3", "llama-3")):
             return 4096
 
         elif "mistral-large" in family:
@@ -934,6 +934,8 @@ class BedrockAPI(ModelAPI):
                         if (
                             "too many input tokens" in error_message
                             or "is too long" in error_message
+                            # input plus max_tokens over Claude's window
+                            or "exceed context limit" in error_message
                         ):
                             return (
                                 progress.settle(

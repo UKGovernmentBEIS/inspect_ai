@@ -343,6 +343,7 @@ async def test_nova_generate_request(
         ("us.amazon.ergo-1.0", {}, None, None, 900),
         ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
         ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
+        ("us.anthropic.claude-sonnet-4-6", {}, None, 32_000, 3600),
         # opaque profile ids identified as Ergo after the model is created
         ("custom-ergo-profile", {}, None, None, 900),
         ("custom-ergo-canonical", {}, None, None, 900),
@@ -358,10 +359,11 @@ async def test_ergo_default_max_tokens_and_read_timeout(
     expected_max_tokens: int | None,
     expected_read_timeout: int,
 ) -> None:
-    """Ergo sends no output limit, so Bedrock applies the model's maximum.
+    """The defaults each model's request reaches the client with.
 
-    Explicit max_tokens and read_timeout override them; other models keep
-    the provider-wide defaults.
+    Ergo sends no output limit, so Bedrock applies the model's maximum; Claude
+    gets the anthropic provider's default. Explicit max_tokens and
+    read_timeout override them; other models keep the provider-wide defaults.
     """
     from inspect_ai.model import get_model
 
