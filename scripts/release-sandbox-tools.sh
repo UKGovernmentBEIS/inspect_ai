@@ -260,6 +260,9 @@ watch_run() {
   gh run watch "$1" --repo "$UPSTREAM_REPO" --exit-status --interval 30 >/dev/null || status=$?
   gh run view "$1" --repo "$UPSTREAM_REPO" --json conclusion,url \
     --jq '"Run finished: \(.conclusion) \(.url)"' || true
+  if [[ "$status" -ne 0 ]]; then
+    gh run view "$1" --repo "$UPSTREAM_REPO" || true
+  fi
   return "$status"
 }
 

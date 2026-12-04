@@ -621,7 +621,7 @@ def test_auto_watch_run_is_quiet_and_keeps_exit_status(
     tmp_path: Path, exit_status: int
 ) -> None:
     calls = tmp_path / "calls"
-    # `gh run watch` floods stdout; `gh run view` prints the final status.
+    # `gh run watch` floods stdout; `gh run view` prints the status or jobs.
     env = _fake_gh(
         tmp_path,
         f'printf "%s\\n" "$*" >> {shlex.quote(str(calls))}\n'
@@ -629,7 +629,7 @@ def test_auto_watch_run_is_quiet_and_keeps_exit_status(
         '  for i in $(seq 500); do echo "refresh $i"; done\n'
         f"  exit {exit_status}\n"
         "fi\n"
-        "echo FINAL-STATUS",
+        'if [[ "$*" == *--json* ]]; then echo FINAL-STATUS; else echo JOBS-SUMMARY; fi',
     )
     script = (
         "set -euo pipefail\n"
@@ -644,6 +644,8 @@ def test_auto_watch_run_is_quiet_and_keeps_exit_status(
     assert result.returncode == exit_status
     assert "refresh" not in result.stdout
     assert "FINAL-STATUS" in result.stdout
+    # A failed run also shows its jobs, so the log names the job that failed.
+    assert ("JOBS-SUMMARY" in result.stdout) == (exit_status != 0)
     watch = calls.read_text().splitlines()[0].split()
     assert watch[:3] == ["run", "watch", "7"]
     assert "--exit-status" in watch
