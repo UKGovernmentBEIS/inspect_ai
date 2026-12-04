@@ -123,6 +123,33 @@ ThinkingSupport: TypeAlias = NoThinking | OptInThinking | AdaptiveOnly
 
 
 @dataclass(frozen=True)
+class ComputerUse:
+    """How a release takes Anthropic's native computer use."""
+
+    tool: Literal["computer_20250124", "computer_20251124"] | None
+    """The version of the `computer` tool the model accepts.
+
+    None if the model gets no native computer use.
+    """
+
+    toolset: Literal["accepted", "default", "only"] | None = None
+    """What the model does with the computer toolset where a platform offers it.
+
+    `accepted`: takes it on request and the `computer` tool otherwise.
+    `default`: takes it unless the `computer` tool is asked for. `only`:
+    rejects the `computer` tool there. None if the model doesn't support the
+    toolset.
+    """
+
+    toolset_on_foundry: bool = False
+    """Whether Foundry offers the toolset for the model.
+
+    The Claude API and Vertex offer it for every model that supports it, and
+    Bedrock for none.
+    """
+
+
+@dataclass(frozen=True)
 class ClaudeCapabilities:
     """What a Claude release supports."""
 
@@ -130,6 +157,8 @@ class ClaudeCapabilities:
 
     max_output_tokens: int
     """Ceiling for the default `max_tokens`."""
+
+    computer: ComputerUse
 
     top_efforts: frozenset[Literal["xhigh", "max"]] = frozenset()
     """Which of the `xhigh` and `max` efforts the model accepts.
@@ -151,45 +180,93 @@ class ClaudeCapabilities:
     """
 
 
+_COMPUTER_2025_01 = ComputerUse("computer_20250124")
+_COMPUTER_2025_11 = ComputerUse("computer_20251124")
+_TOOLSET_ACCEPTED = replace(_COMPUTER_2025_11, toolset="accepted")
+_TOOLSET_DEFAULT = replace(_COMPUTER_2025_11, toolset="default")
+_TOOLSET_ONLY = replace(_COMPUTER_2025_11, toolset="only")
+
 # the ceiling is above these models' real output limits (4k and 8k) and is
 # reached only through the 64k floor for `xhigh`/`max` effort
 _CLAUDE_3_0 = ClaudeCapabilities(
-    NoThinking(), max_output_tokens=64_000, max_tokens=4096
+    NoThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01, max_tokens=4096
 )
+# native computer use is not enabled for 3.5
+_CLAUDE_3_5 = replace(_CLAUDE_3_0, computer=ComputerUse(tool=None))
 # 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
 _CLAUDE_3_7 = ClaudeCapabilities(
-    OptInThinking(), max_output_tokens=128_000, interleaved_thinking=False
+    OptInThinking(),
+    max_output_tokens=128_000,
+    computer=_COMPUTER_2025_01,
+    interleaved_thinking=False,
 )
-CLAUDE_4 = ClaudeCapabilities(OptInThinking(), max_output_tokens=64_000)
+CLAUDE_4 = ClaudeCapabilities(
+    OptInThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01
+)
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
+# Opus 4.5 was the first to take the `computer_20251124` tool
+_OPUS_4_5 = replace(CLAUDE_4, computer=_COMPUTER_2025_11)
 # 4.6 added adaptive thinking and the `max` effort, and still accepts a budget
 _CLAUDE_4_6 = replace(
-    CLAUDE_4, thinking=OptInThinking(adaptive=True), top_efforts=frozenset({"max"})
+    CLAUDE_4,
+    thinking=OptInThinking(adaptive=True),
+    top_efforts=frozenset({"max"}),
+    computer=_COMPUTER_2025_11,
 )
 _OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
 # 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
-    CLAUDE_4,
+    _CLAUDE_4_6,
     thinking=AdaptiveOnly(off=Off("disabled")),
     top_efforts=frozenset({"xhigh", "max"}),
 )
 _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
+# 4.8 added the computer toolset
+_CLAUDE_4_8 = replace(_CLAUDE_4_7, computer=_TOOLSET_ACCEPTED)
+_OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
-_CLAUDE_5 = replace(_OPUS_4_7, thinking=AdaptiveOnly(off=None), fallbacks=True)
-_SONNET_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled")), fallbacks=False)
+# The toolset is GA for Fable and Mythos, so they use it where it is offered.
+_CLAUDE_5 = replace(
+    _OPUS_4_8,
+    thinking=AdaptiveOnly(off=None),
+    fallbacks=True,
+    computer=_TOOLSET_DEFAULT,
+)
+_SONNET_5 = replace(
+    _CLAUDE_5,
+    thinking=AdaptiveOnly(Off("disabled")),
+    fallbacks=False,
+    computer=_TOOLSET_ACCEPTED,
+)
 # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
 # effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
-_OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
+_OPUS_5 = replace(
+    _CLAUDE_5,
+    thinking=AdaptiveOnly(Off("disabled", "high")),
+    computer=_TOOLSET_ACCEPTED,
+)
+# the 5.5 releases reject `computer_20251124` on the Claude API and Vertex
+_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY)
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
-_SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
-_HAIKU_5_5 = replace(_OPUS_5, fallbacks=False)
+_SONNET_5_5 = replace(
+    _CLAUDE_5,
+    thinking=AdaptiveOnly(Off("between_tools", "high")),
+    computer=_TOOLSET_ONLY,
+)
+_HAIKU_5_5 = replace(_OPUS_5, fallbacks=False, computer=_TOOLSET_ONLY)
+# Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
+# offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
+# 5.1 handling until that is verified live.
+_FABLE_5_2 = replace(
+    _CLAUDE_5, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
+)
 
-UNPLACED_CLAUDE_4 = _OPUS_4_7
+UNPLACED_CLAUDE_4 = _OPUS_4_8
 """What the native provider assumes of a Claude 4 name whose version it can't read.
 
 A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
@@ -198,6 +275,7 @@ A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     AdaptiveOnly(off=Off("disabled")),
     max_output_tokens=128_000,
+    computer=_TOOLSET_ACCEPTED,
     top_efforts=frozenset({"xhigh", "max"}),
     fallbacks=True,
 )
@@ -205,8 +283,9 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
 
 It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
-`disabled`, the top efforts and fallbacks. A new model therefore works before
-this table lists it, and the API rejects what the model doesn't support.
+`disabled`, the top efforts, fallbacks and the computer toolset. A new model
+therefore works before this table lists it, and the API rejects what the
+model doesn't support.
 """
 
 
@@ -218,24 +297,32 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
     capabilities of the last one listed for it.
     """
     match model:
-        case ClaudeModel(line=None, major=3, minor=0 | 5):
+        case ClaudeModel(line=None, major=3, minor=0):
             return _CLAUDE_3_0
+        case ClaudeModel(line=None, major=3, minor=5):
+            return _CLAUDE_3_5
         case ClaudeModel(line=None, major=3, minor=7):
             return _CLAUDE_3_7
         case ClaudeModel(line="opus", major=4, minor=0 | 1):
             return _OPUS_4
+        case ClaudeModel(line="opus", major=4, minor=5):
+            return _OPUS_4_5
         case ClaudeModel(major=4, minor=0 | 1 | 5):
             return CLAUDE_4
         case ClaudeModel(line="opus", major=4, minor=6):
             return _OPUS_4_6
         case ClaudeModel(major=4, minor=6):
             return _CLAUDE_4_6
-        case ClaudeModel(line="opus", major=4):
+        case ClaudeModel(line="opus", major=4, minor=7):
             return _OPUS_4_7
-        case ClaudeModel(major=4):
+        case ClaudeModel(major=4, minor=7):
             return _CLAUDE_4_7
+        case ClaudeModel(line="opus", major=4):
+            return _OPUS_4_8
+        case ClaudeModel(major=4):
+            return _CLAUDE_4_8
         case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
-            return _CLAUDE_5
+            return _OPUS_5_5
         case ClaudeModel(line="opus", major=5):
             return _OPUS_5
         case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 5:
@@ -244,6 +331,8 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _SONNET_5
         case ClaudeModel(line="haiku", major=5, minor=minor) if (minor or 0) >= 5:
             return _HAIKU_5_5
+        case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
+            return _FABLE_5_2
         case ClaudeModel(major=5):
             return _CLAUDE_5
         case _:

@@ -2468,11 +2468,11 @@ def test_anthropic_is_claude_fable_5_1_or_later(
         ("claude-fable-5-20261109", False),
     ],
 )
-def test_anthropic_is_claude_fable_5_2_or_later(
+def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
     model_name: str, expected: bool
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_fable_5_2_or_later() is expected
+    assert api.claude_capabilities().computer.toolset_on_foundry is expected
 
 
 @pytest.mark.parametrize(
@@ -2503,8 +2503,7 @@ def test_anthropic_is_claude_opus_5_5_or_later(model_name: str, expected: bool) 
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.is_claude_opus_5_5_or_later() is expected
     if expected:
-        # 5.5 is still an Opus 5 / Claude 5 model for the shared gates
-        assert api.is_claude_opus_5() is True
+        # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
         assert api.is_claude_fable_5_1_or_later() is False
 
@@ -2539,8 +2538,7 @@ def test_anthropic_is_claude_sonnet_5_5_or_later(
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.is_claude_sonnet_5_5_or_later() is expected
     if expected:
-        # 5.5 is still a Sonnet 5 / Claude 5 model for the shared gates
-        assert api.is_claude_sonnet_5() is True
+        # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
         assert api.is_claude_opus_5_5_or_later() is False
 
