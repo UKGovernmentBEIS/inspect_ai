@@ -668,6 +668,26 @@ You can also authenticate with a named AWS profile instead of static access keys
 
 If you are using Anthropic models on Bedrock, you can alternatively use the [Anthropic provider](#anthropic-on-aws-bedrock) as your means of access. If you are using OpenAI models on Bedrock, access them via the `openai` provider with the `bedrock` qualifier — see [OpenAI on AWS Bedrock](#openai-on-aws-bedrock).
 
+### Amazon Ergo {#amazon-ergo-on-bedrock}
+
+[Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) is served only through cross-Region inference profiles, so use `global.amazon.ergo-1.0` or `us.amazon.ergo-1.0`:
+
+``` bash
+inspect eval arc.py --model bedrock/global.amazon.ergo-1.0
+```
+
+Ergo always reasons. Over the Converse API, Bedrock returns its reasoning encrypted, so the log shows it as redacted; Inspect still sends it back on later turns.
+
+The `bedrock` provider sends no output limit for Ergo, so Bedrock applies the model's 131,072-token maximum; set `--max-tokens` to cap output and cost. Without streaming, Converse returns nothing until the response is complete, and a full 131,072-token response takes about five minutes, so the read timeout for Ergo defaults to 900 seconds (`-M read_timeout=<seconds>` to change it).
+
+Converse has no reasoning effort setting for Ergo, so the `bedrock` provider ignores `reasoning_effort` and logs a warning. If you need to pass `reasoning_effort`, use Bedrock's OpenAI-compatible Chat Completions endpoint through the [`openai-api`](#openai-api) provider with a [Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html). It accepts `low`, `medium`, `high`, `xhigh` and `max`, and rejects `none`. This endpoint returns no reasoning text, only reasoning token counts.
+
+``` bash
+export ERGO_API_KEY=your-bedrock-api-key
+export ERGO_BASE_URL=https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1
+inspect eval arc.py --model openai-api/ergo/global.amazon.ergo-1.0 --reasoning-effort high
+```
+
 ### Streaming {#streaming-bedrock}
 
 The `bedrock` provider supports a `streaming` model arg (`-M`) that controls whether the [ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html) API is used. The default ("auto") uses streaming when the caller passes an `on_stream` callback to `generate()` (declining requests that use a `response_schema`). Pass `true` to always stream (or `false` to never stream):
