@@ -1131,7 +1131,8 @@ async def test_chain_stream_error_priced_by_serving_model(
     """A continuation's stream error adds its usage, priced at the model that reported it.
 
     The failed request joins the chain's per-request breakdown, whether or
-    not a request of the chain fell back.
+    not a request of the chain fell back, and the chain's fallback joins the
+    handoffs and iterations of each request that fell back, in request order.
     """
     text = {"type": "text", "text": "partial"}
     bodies = [
@@ -1163,15 +1164,33 @@ async def test_chain_stream_error_priced_by_serving_model(
     assert not output._rejection
     assert output.usage is not None
     assert output.usage.input_tokens == 412 * 2
-    fell_back = (head != "requested") + (tail in _STREAM_ERROR_FALLBACK)
-    if fell_back:
+    handoff = {"from": REQUESTED_MODEL, "to": FALLBACK_MODEL}
+    handoffs: list[dict[str, Any]] = []
+    iterations: list[dict[str, Any]] = []
+    if head != "requested":
+        handoffs.append(handoff)
+        iterations += _DECLINED_THEN_SERVED
+    if tail in _STREAM_ERROR_FALLBACK:
+        handoffs.append(handoff)
+        iterations += _STREAM_ERROR_ITERATIONS.get(tail, [])
+    if handoffs:
         assert output.fallback is not None
-        assert output.fallback.count == fell_back
+        assert output.fallback.count == len(handoffs)
+        assert output.fallback.metadata is not None
+        assert output.fallback.metadata["handoffs"] == handoffs
+        assert output.fallback.metadata["iterations"] == iterations
     else:
         assert output.fallback is None
-    assert _recorded_cost(output) == pytest.approx(
-        _REQUEST_COST[head] + _STREAM_ERROR_COST[tail]
-    )
+
+    # the converted output is logged; a logged output is priced the same way
+    restored = ModelOutput.model_validate_json(output.model_dump_json())
+    assert restored.usage == output.usage
+    assert restored.fallback == output.fallback
+    assert restored.metadata == output.metadata
+    assert api.served_model_usage(restored) == api.served_model_usage(output)
+    expected_cost = _REQUEST_COST[head] + _STREAM_ERROR_COST[tail]
+    assert _recorded_cost(output) == pytest.approx(expected_cost)
+    assert _recorded_cost(restored) == pytest.approx(expected_cost)
 
 
 def test_unreported_usage_not_priced() -> None:
