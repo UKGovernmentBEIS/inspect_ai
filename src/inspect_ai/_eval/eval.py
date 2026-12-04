@@ -973,6 +973,11 @@ async def _eval_async_inner(
                 "ERROR: --log-shared is not compatible with the json log format."
             )
 
+        if tamper_evident_store is not None and log_realtime is False:
+            raise PrerequisiteError(
+                "Writing to a tamper-evident store requires log_realtime (the sample buffer)."
+            )
+
         # resolve solver
         if is_agent(solver):
             solver = as_solver(solver)

@@ -770,10 +770,6 @@ class TaskLogger:
         store = self._tamper_evident_store
         if store is None:
             return
-        if self._buffer_db is None:
-            raise TamperEvidentStoreError(
-                "Writing to a tamper-evident store requires log_realtime (the sample buffer)."
-            )
         # a store of its own for each eval (a task retry reuses this logger),
         # so each eval's client resolves credentials afresh
         self.tamper_evident = await EvalRecordWriter.start(

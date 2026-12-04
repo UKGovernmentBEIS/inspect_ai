@@ -61,6 +61,7 @@ from inspect_ai._eval.score import (
     _get_updated_scores,
 )
 from inspect_ai._eval.task.log import TaskLogger
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
 from inspect_ai.agent import react
@@ -350,6 +351,46 @@ def test_eval_without_store_writes_nothing(
     """Without tamper_evident_store, an eval writes nothing to the store."""
     log = run(agent_task(samples=1), tmp_path)
     assert log.status == "success", log.error
+    listing = evalhost_env.client(evalhost_env.admin).list_object_versions(
+        Bucket=BUCKET, Prefix=evalhost_env.prefix
+    )
+    assert "Versions" not in listing and "DeleteMarkers" not in listing
+
+
+@pytest.mark.parametrize(
+    "run_eval",
+    [
+        lambda task, **kwargs: eval(task, task_retry_attempts=2, **kwargs),
+        lambda task, **kwargs: eval_set(task, retry_attempts=2, **kwargs),
+    ],
+    ids=["eval", "eval_set"],
+)
+def test_store_without_log_realtime_refused(
+    evalhost_env: MotoStore, tmp_path: Path, run_eval: Callable[..., object]
+) -> None:
+    """The store without log_realtime is refused before any task starts, not retried."""
+    runs: list[str] = []
+
+    @solver
+    def count_runs() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            runs.append(str(state.sample_id))
+            return state
+
+        return solve
+
+    log_dir = tmp_path / "logs"
+    with pytest.raises(PrerequisiteError, match="requires log_realtime"):
+        run_eval(
+            Task(dataset=[Sample(input="x", target="x")], solver=count_runs()),
+            model="mockllm/model",
+            log_dir=str(log_dir),
+            display="none",
+            log_realtime=False,
+            tamper_evident_store=evalhost_env.url,
+        )
+    assert runs == []
+    assert list(log_dir.glob("*.eval")) == []
     listing = evalhost_env.client(evalhost_env.admin).list_object_versions(
         Bucket=BUCKET, Prefix=evalhost_env.prefix
     )
