@@ -382,9 +382,6 @@ class _ContinuationChain:
     produced: bool = False
     """Whether a request returned a message, or delivered output or reported usage before an error."""
 
-    model: str | None = None
-    """The model that served the last request that reported usage."""
-
     def add(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         """Add a request's output, and its usage attributed by serving model."""
         self._include(output, served)
@@ -412,7 +409,6 @@ class _ContinuationChain:
             self.produced = True
 
     def _include(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
-        self.model = output.model
         self.usage = sum_usage(self.usage, output.usage)
         if self.requests == 0:
             self.input_context_tokens = (
@@ -427,16 +423,25 @@ class _ContinuationChain:
     def report_error(self, output: ModelOutput) -> None:
         """Give an output converted from an error the chain's totals.
 
-        The output names the model that served the chain's last request that
-        reported usage, as a successful chain's output does, so its usage is
-        priced at that model's rates (see `AnthropicAPI.served_model_usage`).
-        It is a rejection (`ModelOutput._rejection`) when no request of the
-        chain produced anything (see `produced`).
+        Its usage is priced per request at the model that served it: when no
+        request fell back, `metadata["served_usage"]` holds the chain's
+        breakdown, as a fallback's metadata does (see
+        `AnthropicAPI.served_model_usage`). It is a rejection
+        (`ModelOutput._rejection`) when no request of the chain produced
+        anything (see `produced`).
         """
         output._rejection = not self.produced
-        if self.model is not None:
-            output.model = self.model
         self.report(output)
+        if output.fallback is None and self.served:
+            output.metadata = (output.metadata or {}) | {
+                "served_usage": self._served_usage()
+            }
+
+    def _served_usage(self) -> list[dict[str, Any]]:
+        return [
+            {"model": part.model, "usage": part.usage.model_dump()}
+            for part in self.served
+        ]
 
     def report(self, output: ModelOutput) -> None:
         """Give the output returned for the generate call the chain's totals.
@@ -466,12 +471,7 @@ class _ContinuationChain:
                 ]
                 for key in ("handoffs", "iterations")
             }
-            | {
-                "served_usage": [
-                    {"model": part.model, "usage": part.usage.model_dump()}
-                    for part in self.served
-                ]
-            },
+            | {"served_usage": self._served_usage()},
         )
 
 
@@ -922,6 +922,19 @@ class AnthropicAPI(ModelAPI):
         fallback = output.fallback
         if output.usage is None:
             return None
+        # a pause_turn chain in which some request fell back (see
+        # `_ContinuationChain.report`), or an error converted to an output
+        # (see `_ContinuationChain.report_error`)
+        served_usage = (
+            (fallback if fallback is not None else output).metadata or {}
+        ).get("served_usage")
+        if isinstance(served_usage, list):
+            return [
+                ServedModelUsage(
+                    part["model"], ModelUsage.model_validate(part["usage"])
+                )
+                for part in served_usage
+            ]
         if fallback is None:
             # a Foundry model name is a deployment name, which need not name
             # the model the deployment serves
@@ -932,16 +945,6 @@ class AnthropicAPI(ModelAPI):
             ):
                 return [ServedModelUsage(f"anthropic/{output.model}", output.usage)]
             return None
-        # a pause_turn chain in which some request fell back (see
-        # `_ContinuationChain.report`)
-        served_usage = (fallback.metadata or {}).get("served_usage")
-        if isinstance(served_usage, list):
-            return [
-                ServedModelUsage(
-                    part["model"], ModelUsage.model_validate(part["usage"])
-                )
-                for part in served_usage
-            ]
         iterations = (fallback.metadata or {}).get("iterations")
         if isinstance(iterations, list) and any(
             isinstance(it, dict) and it.get("type") == "fallback_message"
@@ -957,6 +960,29 @@ class AnthropicAPI(ModelAPI):
         return self.served_model_usage(output) or [
             ServedModelUsage(f"anthropic/{self.service_model_name()}", output.usage)
         ]
+
+    def _failed_request_served_usage(
+        self, output: ModelOutput, progress: _RequestProgress
+    ) -> list[ServedModelUsage]:
+        """Usage a request reported before it raised, attributed to the model that served it.
+
+        Once the final `message_delta` reports each attempt's usage
+        (`fallback_message` iterations), each attempt is priced at its own
+        model, as for a request that succeeded. Before that, a stream's usage
+        is the count it last reported, attributed to the model the stream
+        named then (`progress.usage_model`): the declining model before a
+        handoff, the model sticky routing sent the turn to, or the model an
+        Azure deployment serves. Tokens a fallback produced after that report
+        are not counted. A usage report after a handoff that has no
+        per-attempt iterations is attributed entirely to the fallback model.
+        """
+        if (
+            output.usage is None
+            or progress.usage_model is None
+            or _is_fallback_iterations(progress.iterations)
+        ):
+            return self._request_served_usage(output)
+        return [ServedModelUsage(f"anthropic/{progress.usage_model}", output.usage)]
 
     @override
     def cache_write_ttl(self) -> str | None:
@@ -1458,13 +1484,11 @@ class AnthropicAPI(ModelAPI):
                 span_recorder=span_recorder,
             )
         except Exception:
-            partial = _partial_output(
-                self.service_model_name(),
-                progress,
-                _requested_fallback_models(request),
-            )
+            partial = _partial_output(self.service_model_name(), progress)
             chain.add_failed(
-                partial, self._request_served_usage(partial), progress.output
+                partial,
+                self._failed_request_served_usage(partial, progress),
+                progress.output,
             )
             raise
         chain.add(head_model_output, self._request_served_usage(head_model_output))
@@ -5015,30 +5039,17 @@ def _message_accounting(
     )
 
 
-def _partial_output(
-    model: str, progress: _RequestProgress, fallback_models: list[str]
-) -> ModelOutput:
+def _partial_output(model: str, progress: _RequestProgress) -> ModelOutput:
     """The usage and fallback a request reported before it raised, as an output.
 
     Usage is what a successful request would report from the message as far
     as it arrived (none when no message arrived). Reasoning tokens are only
-    the count the API reported.
-
-    A turn that sticky routing sent straight to a fallback model names that
-    model in `message_start`, but only the final `message_delta` reports the
-    `fallback_message` iteration that marks it as a fallback. Before it, a
-    message from one of the request's fallback models is taken as that
-    fallback, so its usage is priced at the model that served it.
-
-    Until that final `message_delta` reports each attempt's usage, the usage
-    a stream holds is the count last reported, attributed to the model
-    serving the stream then (`progress.usage_model`), not to a fallback it
-    handed off to afterwards.
+    the count the API reported. See
+    `AnthropicAPI._failed_request_served_usage` for the model it is priced at.
 
     Args:
         model: The requested model.
         progress: What the request delivered before it raised.
-        fallback_models: The fallback models the request named.
     """
     message = progress.message
     if message is None:
@@ -5048,54 +5059,12 @@ def _partial_output(
     accounting = _message_accounting(
         message, model, details.thinking_tokens if details is not None else 0
     )
-    fallback = accounting.fallback
-    if (
-        fallback is None
-        and accounting.serving_model != model
-        and accounting.serving_model in fallback_models
-    ):
-        fallback = ModelFallback(
-            model=model,
-            fallback_model=accounting.serving_model,
-            metadata={
-                "handoffs": [],
-                "iterations": message.usage.model_dump().get("iterations"),
-            },
-        )
-    if (
-        fallback is not None
-        and progress.usage_model is not None
-        and not _is_fallback_iterations(message.usage.model_dump().get("iterations"))
-    ):
-        fallback = fallback.model_copy(
-            update={
-                "metadata": (fallback.metadata or {})
-                | {
-                    "served_usage": [
-                        {
-                            "model": f"anthropic/{progress.usage_model}",
-                            "usage": accounting.usage.model_dump(),
-                        }
-                    ]
-                }
-            }
-        )
     return ModelOutput(
         model=accounting.serving_model,
         usage=accounting.usage,
         input_context_tokens=accounting.input_context_tokens,
-        fallback=fallback,
+        fallback=accounting.fallback,
     )
-
-
-def _requested_fallback_models(request: dict[str, Any]) -> list[str]:
-    """The fallback models a request names (see `AnthropicAPI.completion_config`)."""
-    fallbacks = (request.get(EXTRA_BODY) or {}).get("fallbacks") or []
-    return [
-        fallback["model"]
-        for fallback in fallbacks
-        if isinstance(fallback, dict) and isinstance(fallback.get("model"), str)
-    ]
 
 
 content_block_adapter = TypeAdapter[

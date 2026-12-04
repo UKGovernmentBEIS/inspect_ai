@@ -1709,6 +1709,61 @@ async def test_anthropic_stream_error_carries_usage_and_label(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("delivered", "rejection"),
+    [
+        # message_start reported no usage
+        (1, True),
+        # a content block was announced
+        (2, False),
+        # a content block streamed text
+        (3, False),
+    ],
+)
+async def test_anthropic_zero_usage_stream_error_label(
+    delivered: int, rejection: bool
+) -> None:
+    """A stream error with zero usage is a rejection only when no output arrived."""
+    import httpx2
+
+    message_start = {
+        **_STREAMED_OK_EVENTS[0],
+        "message": {
+            **_STREAMED_OK_EVENTS[0]["message"],
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    }
+    sse = _sse_stream(
+        [message_start, *_STREAMED_OK_EVENTS[1:delivered]]
+        + [_stream_error_event("content_filter")]
+    )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output.usage is not None
+    assert output.usage.total_tokens == 0
+    assert output._rejection == rejection
+
+
+@pytest.mark.anyio
 async def test_anthropic_stream_error_sums_reported_iterations() -> None:
     """A stream error after compaction iterations carries their summed usage."""
     import httpx2
@@ -1749,11 +1804,11 @@ async def test_anthropic_stream_error_sums_reported_iterations() -> None:
 
 
 @pytest.mark.anyio
-async def test_anthropic_azure_stream_error_names_serving_model() -> None:
+async def test_anthropic_azure_stream_error_priced_at_serving_model() -> None:
     """A converted Azure stream error is priced at the model the deployment serves.
 
-    A Foundry model name is a deployment name, so the converted output names
-    the model the response reported, as a successful output does.
+    A Foundry model name is a deployment name, so the usage is priced at the
+    model the stream named.
     """
     import httpx2
 
@@ -1782,10 +1837,80 @@ async def test_anthropic_azure_stream_error_names_serving_model() -> None:
 
     assert isinstance(output, ModelOutput)
     assert output.stop_reason == "content_filter"
-    assert output.model == "claude-sonnet-4-6"
     assert output.usage is not None
     assert api.served_model_usage(output) == [
         ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage)
+    ]
+
+
+@pytest.mark.anyio
+async def test_anthropic_azure_chain_error_keeps_earlier_model() -> None:
+    """A failed continuation with zero usage keeps the earlier usage at its own model.
+
+    The underlying model of an Azure deployment can change between requests:
+    each request's usage is priced at the model that served it.
+    """
+    import httpx2
+
+    from inspect_ai.model._model_output import ModelUsage, ServedModelUsage
+
+    pause = [
+        *_STREAMED_OK_EVENTS[:4],
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "pause_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    ]
+    zero_usage_start = {
+        **_STREAMED_OK_EVENTS[0],
+        "message": {
+            **_STREAMED_OK_EVENTS[0]["message"],
+            "model": "claude-opus-4-8",
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    }
+    bodies = [
+        _sse_stream(pause),
+        _sse_stream([zero_usage_start, _stream_error_event("content_filter")]),
+    ]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    api = AnthropicAPI(
+        model_name="azure/my-claude",
+        base_url="https://fake.services.ai.azure.com/anthropic",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert len(requests) == 2
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert not output._rejection
+    assert output.usage is not None
+    assert (output.usage.input_tokens, output.usage.output_tokens) == (5, 2)
+    assert api.served_model_usage(output) == [
+        ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage),
+        ServedModelUsage(
+            "anthropic/claude-opus-4-8",
+            ModelUsage(input_tokens=0, output_tokens=0, total_tokens=0),
+        ),
     ]
 
 
