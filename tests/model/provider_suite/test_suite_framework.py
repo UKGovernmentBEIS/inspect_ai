@@ -15,7 +15,7 @@ import httpx
 import pytest
 from test_helpers.utils import skip_if_trio
 
-from inspect_ai.model import ModelOutput
+from inspect_ai.model import ModelOutput, StreamEvent, StreamHandler, StreamTextEvent
 
 from . import capture as capture_module
 from . import player as player_module
@@ -773,6 +773,48 @@ async def test_concurrent_streams_overlap(
     share(monkeypatch)
     with pytest.raises(AssertionError, match="concurrent outputs"):
         await run(_suite_test(test_id), monkeypatch)
+
+
+@skip_if_trio
+async def test_concurrent_fails_when_a_stream_arrives_after_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A barrier timeout fails row 10 even though the other stream arrives later.
+
+    The second call's first text delta is held until the first call's barrier
+    wait has timed out, so the streams are never decoded at the same time.
+    """
+    monkeypatch.setattr(runner_module, "HOLD_TIMEOUT", 0.2)
+    handlers = runner_module.StreamBarrier.handlers
+    timed_out = anyio.Event()
+
+    def late_second(barrier: runner_module.StreamBarrier) -> list[StreamHandler]:
+        first, second = handlers(barrier)
+        reached: set[int] = set()
+
+        def wrap(index: int, inner: StreamHandler) -> StreamHandler:
+            async def on_stream(event: StreamEvent) -> None:
+                if not isinstance(event, StreamTextEvent) or index in reached:
+                    await inner(event)
+                    return
+                reached.add(index)
+                if index == 1:
+                    await timed_out.wait()
+                    await inner(event)
+                    return
+                try:
+                    await inner(event)
+                finally:
+                    timed_out.set()
+
+            return on_stream
+
+        return [wrap(0, first), wrap(1, second)]
+
+    monkeypatch.setattr(runner_module.StreamBarrier, "handlers", late_second)
+    test = _suite_test("openai-concurrent-streamed-max_tokens.recorded.streamed")
+    with pytest.raises(AssertionError, match="1 of 2 streams reached a text delta"):
+        await run(test, monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["streamed", None])

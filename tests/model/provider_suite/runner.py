@@ -310,12 +310,24 @@ class StreamBarrier:
     Row 10 uses it so the concurrent responses are decoded at the same time:
     each call has started reading its stream, and none has finished, when
     the barrier opens, however the bytes arrive.
+
+    Generation catches and logs a stream handler's exceptions, so a handler
+    that waits too long records the failure instead, and `check()` reports
+    it after the calls return.
     """
 
     def __init__(self, calls: int) -> None:
         self.calls = calls
         self.arrived = 0
+        self.failures: list[str] = []
         self._open = anyio.Event()
+
+    def check(self) -> None:
+        """Assert every call reached the barrier and none waited too long."""
+        assert not self.failures, "; ".join(self.failures)
+        assert self.arrived == self.calls, (
+            f"{self.arrived} of {self.calls} streams sent text"
+        )
 
     def handlers(self) -> list[StreamHandler]:
         return [self._handler() for _ in range(self.calls)]
@@ -334,7 +346,7 @@ class StreamBarrier:
             with anyio.move_on_after(HOLD_TIMEOUT):
                 await self._open.wait()
             if not self._open.is_set():
-                raise AssertionError(
+                self.failures.append(
                     f"{self.arrived} of {self.calls} streams reached a text "
                     f"delta within {HOLD_TIMEOUT}s"
                 )
@@ -357,7 +369,7 @@ async def _concurrent(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
         on_stream=barrier.handlers() if barrier else None,
     )
     if barrier is not None:
-        assert barrier.arrived == 2, f"{barrier.arrived} of 2 streams sent text"
+        barrier.check()
     actual = sorted((outcome(o) for o in outputs), key=repr)
     expected = sorted([expected_ok, expected_max], key=repr)
     assert actual == expected, f"concurrent outputs {actual}, expected {expected}"
