@@ -181,7 +181,7 @@ _OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
 _SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
 _HAIKU_5_5 = _OPUS_5
 
-NEWEST_CLAUDE = _OPUS_4_7
+UNRECOGNIZED_CLAUDE = _OPUS_4_7
 """What the native provider assumes of a name that is no known release."""
 
 

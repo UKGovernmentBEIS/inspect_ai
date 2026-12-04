@@ -254,7 +254,7 @@ def _bedrock(model_name: str) -> BedrockAPI:
             None,
             Adaptive("max"),
         ),
-        # an unplaced Claude name: newest on the native provider, budget-only on Bedrock
+        # an unplaced Claude name: as Opus 4.7 on the native provider, budget-only on Bedrock
         ("claude-opus-6", Config(reasoning_effort="high"), Adaptive("high"), Unset()),
         ("claude-opus-6", Config(reasoning_tokens=4096), None, Budget(4096)),
     ],

@@ -231,7 +231,7 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
-    NEWEST_CLAUDE,
+    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
@@ -1631,12 +1631,12 @@ class AnthropicAPI(ModelAPI):
     def claude_capabilities(self) -> ClaudeCapabilities:
         """What the configured model supports.
 
-        A name that is no known release is assumed to be the newest, so new
-        models work without a package update.
+        A name that is no known release is assumed to behave like Opus 4.7,
+        so new models work without a package update.
         """
         return (
             claude_capabilities(parse_claude_model(self.model_family()))
-            or NEWEST_CLAUDE
+            or UNRECOGNIZED_CLAUDE
         )
 
     def thinking(self, config: GenerateConfig) -> Thinking:

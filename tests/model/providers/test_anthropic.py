@@ -4805,7 +4805,7 @@ def test_anthropic_default_max_tokens(model_name: str, expected: int) -> None:
     assert api.max_tokens_for_config(GenerateConfig()) == expected
 
 
-def test_anthropic_unrecognised_name_gets_newest_output_ceiling() -> None:
+def test_anthropic_unrecognized_name_gets_128k_output_ceiling() -> None:
     api = AnthropicAPI(model_name="claude-saga-6", api_key="test-key")
     config = GenerateConfig(reasoning_tokens=200_000)
     assert api.max_tokens_for_config(config) == 128_000

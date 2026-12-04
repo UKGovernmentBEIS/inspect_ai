@@ -675,7 +675,7 @@ def test_reasoning_effort_none_sends_no_thinking(model: str):
     assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
 
 
-def test_unrecognised_claude_name_is_budget_only():
+def test_unrecognized_claude_name_is_budget_only():
     api = _make_api("anthropic.claude-opus-6")
     assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {}
     assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
