@@ -192,6 +192,20 @@ def _after_restore(sample: EvalSample) -> list[Event]:
     return sample.events[last_end + 1 :]
 
 
+def _resume_event_data(sample: EvalSample) -> object:
+    """The data of the sample's one resume event after its last restore."""
+    [data] = [
+        e.data
+        # the log stores the long source path as an attachment
+        for e in _after_restore(resolve_sample_attachments(sample))
+        if isinstance(e, InfoEvent)
+        and e.source == "checkpoint"
+        and isinstance(e.data, dict)
+        and e.data.get("event") == "resume"
+    ]
+    return data
+
+
 def _first_call_assistant_turns(sample: EvalSample) -> int:
     model_event = next(e for e in _after_restore(sample) if isinstance(e, ModelEvent))
     return sum(m.role == "assistant" for m in model_event.input)
@@ -482,6 +496,41 @@ def test_restored_sample_ending_on_a_spent_limit_is_not_an_error(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("origin", ["source", "retry"])
+def test_restore_over_a_limit_still_writes_the_resume_event(
+    first_log: EvalLog, tmp_path: Path, origin: str
+) -> None:
+    """The restored tokens exceed a 1-token limit, which ends the sample at the restore."""
+    assert first_log.location is not None
+    if origin == "source":
+        log = eval(
+            counting(),
+            token_limit=1,
+            log_dir=str(tmp_path),
+            checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=3),
+        )[0]
+    else:
+        # a crash-resume under a lowered limit
+        lowered = first_log.model_copy(deep=True)
+        lowered.eval.config.token_limit = 1
+        log = eval_retry(lowered, log_dir=str(tmp_path))[0]
+
+    sample = _only_sample(log)
+    assert sample.error is None, sample.error
+    assert sample.limit is not None and sample.limit.type == "token"
+    source = CheckpointSourceRecord(
+        log=first_log.location, sample_id=1, epoch=1, checkpoint_id=3
+    )
+    assert _resume_event_data(sample) == {
+        "event": "resume",
+        "attempt": "resume",
+        "report": None,
+        "origin": origin,
+        "source": source.model_dump(mode="json") if origin == "source" else None,
+    }
+
+
+@pytest.mark.slow
 def test_retry_without_the_source_still_requires_entering_checkpointer(
     first_log: EvalLog, tmp_path: Path
 ) -> None:
@@ -586,19 +635,10 @@ def test_resume_event_says_where_the_state_came_from(
     )[0]
 
     assert log.status == "success", log.error
-    [data] = [
-        e.data
-        # the log stores the long source path as an attachment
-        for e in _after_restore(resolve_sample_attachments(_only_sample(log)))
-        if isinstance(e, InfoEvent)
-        and e.source == "checkpoint"
-        and isinstance(e.data, dict)
-        and e.data.get("event") == "resume"
-    ]
     source = CheckpointSourceRecord(
         log=first_log.location, sample_id=1, epoch=1, checkpoint_id=2
     )
-    assert data == {
+    assert _resume_event_data(_only_sample(log)) == {
         "event": "resume",
         "attempt": "resume",
         "report": None,

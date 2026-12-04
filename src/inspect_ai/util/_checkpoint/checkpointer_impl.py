@@ -51,6 +51,7 @@ from inspect_ai.util._checkpoint.sample_runtime import (
     dump_sample_runtime,
     restore_sample_runtime,
 )
+from inspect_ai.util._limit import LimitExceededError
 from inspect_ai.util._restic import (
     ResticBackupSummary,
     run_backup,
@@ -153,18 +154,23 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         self._was_entered = True
         if result.host.assistant_internal is not None:
             init_sample_assistant_internal(result.host.assistant_internal)
+        # raised only after the resume event marks the restore
+        spent: LimitExceededError | None = None
         if result.host.sample_runtime is not None:
-            restore_sample_runtime(
-                result.host.sample_runtime,
-                check=self._resume_checkpoint is not None
-                and self._resume_checkpoint.attempt == "resume",
-            )
+            try:
+                restore_sample_runtime(
+                    result.host.sample_runtime,
+                    check=self._resume_checkpoint is not None
+                    and self._resume_checkpoint.attempt == "resume",
+                )
+            except LimitExceededError as ex:
+                spent = ex
         elif self._resume_checkpoint is not None:
             # a checkpoint from before it recorded the sample's runtime
             restore_sentinel_stats(None, recorded=False)
         restored: ResumeReport | None = None
         if self._resume_checkpoint is not None:
-            if self._config.on_resume is not None:
+            if self._config.on_resume is not None and spent is None:
                 state = sample_state()
                 if state is None:
                     raise RuntimeError("on_resume requires active sample state")
@@ -192,6 +198,8 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
                     },
                 )
             )
+        if spent is not None:
+            raise spent
         self._cached = _EnteredCheckpointer(
             config=self._config,
             hydration=result,
