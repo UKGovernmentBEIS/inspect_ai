@@ -258,7 +258,8 @@ _OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
 # Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
-# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8.
+# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
+# assumed for a Claude 5 line this table doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
     _OPUS_4_8,
@@ -296,6 +297,8 @@ _HAIKU_5_5 = replace(_OPUS_5, fallback=None, computer=_TOOLSET_ONLY)
 _FABLE_5_2 = replace(
     _CLAUDE_5, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
 )
+
+_CLAUDE_5_UNLISTED = replace(_CLAUDE_5, fallback=Fallback())
 
 UNPLACED_CLAUDE_4 = _OPUS_4_8
 """What the native provider assumes of a Claude 4 name whose version it can't read.
@@ -364,8 +367,10 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _HAIKU_5_5
         case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
             return _FABLE_5_2
-        case ClaudeModel(major=5):
+        case ClaudeModel(line="fable" | "mythos", major=5):
             return _CLAUDE_5
+        case ClaudeModel(major=5):
+            return _CLAUDE_5_UNLISTED
         case _:
             return None
 
