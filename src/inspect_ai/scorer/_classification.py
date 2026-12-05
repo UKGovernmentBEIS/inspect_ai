@@ -1,9 +1,10 @@
 import re
 import string
+import unicodedata
 from collections import Counter
 from typing import Callable, List
 
-from inspect_ai._util.text import is_finite_number, strip_punctuation
+from inspect_ai._util.text import is_finite_number
 from inspect_ai.solver._task_state import TaskState
 
 from ._common import no_response
@@ -138,14 +139,32 @@ def _remove_articles(text: str) -> str:
 def _remove_punc(text: str) -> str:
     if is_finite_number(text):
         return text
-    # boundary punctuation around a number (e.g. "(3.14)" or "3.14.") hides it
-    # from the finite-number check above — strip the boundary and re-check
-    stripped = strip_punctuation(text)
+    # boundary punctuation around a number (e.g. "(3.14)", "3.14." or "“3.14”") hides
+    # it from the finite-number check above — strip the boundary and re-check
+    stripped = _strip_boundary(text)
     if is_finite_number(stripped):
         # a minus directly before the number is its sign, not punctuation
         leading = text[: text.index(stripped)]
+        # a point directly before the digits is a decimal point: "“.5”" is 0.5, not 5
+        if leading.endswith(".") and is_finite_number("." + stripped):
+            stripped, leading = "." + stripped, leading[:-1]
         return f"-{stripped}" if leading.endswith("-") else stripped
-    return "".join(ch for ch in text if ch not in string.punctuation)
+    return "".join(ch for ch in text if not _is_punctuation(ch))
+
+
+def _strip_boundary(text: str) -> str:
+    start, end = 0, len(text)
+    while start < end and (text[start].isspace() or _is_punctuation(text[start])):
+        start += 1
+    while end > start and (text[end - 1].isspace() or _is_punctuation(text[end - 1])):
+        end -= 1
+    return text[start:end]
+
+
+def _is_punctuation(ch: str) -> bool:
+    # string.punctuation is ASCII only; curly quotes, en/em dashes and other
+    # Unicode punctuation (category P*) must normalize away the same way.
+    return ch in string.punctuation or unicodedata.category(ch).startswith("P")
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -159,17 +178,26 @@ def _normalize_number(text: str) -> str:
         return text
 
 
+# dashes that are also written as a minus sign ("–5" from autocorrect, "−5", "－5") read
+# as "-", so the minus-sign rule below decides whether they are a sign or a separator
+_MINUS_LIKE = str.maketrans(
+    dict.fromkeys("\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d", "-")
+)
+
+
 def _tokenize(text: str) -> List[str]:
-    # split on whitespace and hyphens, except a minus sign that opens a number
+    # split on whitespace and dashes (any Unicode dash, such as an em dash),
+    # except a minus sign that opens a number
     # ("-5", "(-5)", "((-5))"); a minus after a word and any run of opening
     # brackets ("f(-1)", "f([-1])") still splits, as before. Any whitespace
     # character separates tokens, so stop words after a newline or tab are
     # removed like the ones after a space.
     tokens = []
     start = 0
-    for match in re.finditer(r"\s|-", text):
-        index = match.start()
-        if text[index] == "-" and _is_minus_sign(text, index):
+    for index, ch in enumerate(text):
+        if not (ch.isspace() or unicodedata.category(ch) == "Pd"):
+            continue
+        if ch == "-" and _is_minus_sign(text, index):
             continue
         tokens.append(text[start:index])
         start = index + 1
@@ -181,7 +209,11 @@ def _is_minus_sign(text: str, index: int) -> bool:
     if not re.match(r"-\.?\d", text[index:]):
         return False
     before = index
-    while before > 0 and text[before - 1] in "([{":
+    # opening brackets and quotes may sit before the sign: "(-5)", "“-5”", "»-5«"
+    while before > 0 and (
+        text[before - 1] in "([{\"'"
+        or unicodedata.category(text[before - 1]) in ("Ps", "Pi", "Pf")
+    ):
         before -= 1
     return before == 0 or text[before - 1].isspace()
 
@@ -189,7 +221,7 @@ def _is_minus_sign(text: str, index: int) -> bool:
 def _normalize(text: str, stop_words: list[str] | None = None) -> str:
     """Normalize text to remove extraneous characters and words."""
     tokens = []
-    tokenized_answer = _tokenize(text)
+    tokenized_answer = _tokenize(text.translate(_MINUS_LIKE))
 
     # Process stop words, if present
     if stop_words is not None:
