@@ -170,6 +170,14 @@ class ComputerUse:
 
 
 @dataclass(frozen=True)
+class Fallback:
+    """The release accepts the `fallbacks` param."""
+
+    target: str | None = None
+    """A model the release permits as a fallback target, if one is known."""
+
+
+@dataclass(frozen=True)
 class ThinkingBinding:
     """The provider opts the release into dropping thinking blocks that no longer match.
 
@@ -211,8 +219,8 @@ class ClaudeCapabilities:
     interleaved_thinking: bool = True
     """Whether a thinking request opts into the interleaved thinking beta."""
 
-    fallbacks: bool = False
-    """Whether the Claude API accepts the `fallbacks` param for the model.
+    fallback: Fallback | None = None
+    """Set if the Claude API accepts the `fallbacks` param for the model.
 
     Only a model that publishes `allowed_fallback_models` does. The others
     return a 400 for it.
@@ -275,17 +283,21 @@ _OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding())
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
+# Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
+# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
+# assumed for Mythos, which is unverified, or for a Claude 5 line this table
+# doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
     _OPUS_4_8,
     thinking=AdaptiveOnly(off=None),
-    fallbacks=True,
+    fallback=Fallback("claude-opus-4-8"),
     computer=_TOOLSET_DEFAULT,
 )
 _SONNET_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("disabled")),
-    fallbacks=False,
+    fallback=None,
     computer=_TOOLSET_ACCEPTED,
 )
 # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
@@ -303,12 +315,13 @@ _OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
 _SONNET_5_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("between_tools", "high")),
+    fallback=Fallback("claude-sonnet-5"),
     computer=_TOOLSET_ONLY,
     # the one model Bedrock has been verified to offer the beta for
     binding=ThinkingBinding(on_bedrock=True),
 )
 _HAIKU_5_5 = replace(
-    _OPUS_5, fallbacks=False, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
+    _OPUS_5, fallback=None, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
 )
 # Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
 # opted in with them.
@@ -319,8 +332,11 @@ _FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding())
 _FABLE_5_2 = replace(
     _FABLE_5_1, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
 )
+# Mythos and a Claude 5 line this table doesn't list get no fallback target
+_CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
+_MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
 # a Claude 5 line this table doesn't list is assumed to bind thinking blocks
-_CLAUDE_5_UNLISTED = _FABLE_5_1
+_CLAUDE_5_UNLISTED = _MYTHOS_5_1
 
 UNPLACED_CLAUDE_4 = _OPUS_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
@@ -333,7 +349,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     max_output_tokens=128_000,
     computer=_TOOLSET_ACCEPTED,
     top_efforts=frozenset({"xhigh", "max"}),
-    fallbacks=True,
+    fallback=Fallback(),
     binding=ThinkingBinding(),
 )
 """What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
@@ -401,12 +417,14 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _HAIKU_5_5
         case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
             return _FABLE_5_2
-        case ClaudeModel(line="fable" | "mythos", major=5, minor=minor) if (
-            minor or 0
-        ) >= 1:
+        case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 1:
             return _FABLE_5_1
-        case ClaudeModel(line="fable" | "mythos" | "haiku", major=5):
+        case ClaudeModel(line="fable", major=5):
             return _CLAUDE_5
+        case ClaudeModel(line="mythos", major=5, minor=minor) if (minor or 0) >= 1:
+            return _MYTHOS_5_1
+        case ClaudeModel(line="mythos" | "haiku", major=5):
+            return _CLAUDE_5_NO_TARGET
         case ClaudeModel(major=5):
             return _CLAUDE_5_UNLISTED
         case _:
