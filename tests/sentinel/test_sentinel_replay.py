@@ -6861,6 +6861,26 @@ def react_with_a_summary_compaction() -> tuple[Solver, Any]:
     return solver, outputs(*turns, *[done("summary")] * 3, *turns, done())
 
 
+def test_a_failed_compaction_does_not_start_a_segment() -> None:
+    # a failed compaction (`metadata["error"]`) left the conversation as it
+    # was, so the steps after it are in the same segment
+    from inspect_ai.event import CompactionEvent
+
+    solver, model = react_with_a_summary_compaction()
+    log = run_logged(solver, model)
+    events = list(logged_sample(log).events)
+    first = next(i for i, e in enumerate(events) if isinstance(e, CompactionEvent))
+    real = events[first]
+    assert isinstance(real, CompactionEvent)
+    failed = real.model_copy(
+        update={"uuid": "failed", "tokens_after": None, "metadata": {"error": "x"}}
+    )
+    recorded = replay_events(log, events)
+    with_failed = replay_events(log, [*events[:first], failed, *events[first:]])
+    assert [s.segment for s in with_failed] == [s.segment for s in recorded]
+    assert max(s.segment[1] for s in recorded) > 0
+
+
 def test_a_log_from_before_recorded_origins_replays_with_the_timeline_s_turns() -> None:
     old = read_eval_log(str(OLD_LOG), resolve_attachments="full")
     assert old.eval.packages["inspect_ai"] == "0.3.285"

@@ -1,19 +1,39 @@
 """Tests for the CompactionNative strategy."""
 
+import json
+from typing import Any, Sequence, cast
+
+import anyio
+import httpx2
 import pytest
 from test_helpers.utils import skip_if_no_anthropic, skip_if_no_openai
 
+from inspect_ai import Task, eval
+from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope
 from inspect_ai._util.content import ContentData, ContentText
+from inspect_ai.dataset import Sample
+from inspect_ai.event import CompactionEvent, Event, ModelEvent
+from inspect_ai.log._recover._reconstruct import MessageAccumulator
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageUser,
     GenerateConfig,
+    Model,
+    ModelOutput,
     ModelUsage,
 )
+from inspect_ai.model._compaction._compaction import compaction
+from inspect_ai.model._compaction.auto import CompactionAuto
+from inspect_ai.model._compaction.edit import CompactionEdit
 from inspect_ai.model._compaction.native import CompactionNative
-from inspect_ai.model._model import get_model
+from inspect_ai.model._model import (
+    CompactionNotApplied,
+    CompactionResponseUnusable,
+    get_model,
+)
 from inspect_ai.model._providers.anthropic import (
     CONTEXT_MANAGEMENT,
     EDITS,
@@ -23,6 +43,7 @@ from inspect_ai.model._providers.anthropic import (
     _compaction_from_message,
 )
 from inspect_ai.model._providers.mockllm import MockLLM
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import ToolInfo
 from inspect_ai.util import Limit, cost_limit, token_limit
 from inspect_ai.util._limit import (
@@ -206,6 +227,540 @@ async def test_compact_refused_once_a_limit_is_reached(
     assert exc_info.value.source is limit
 
 
+# --- ModelEvent recording for native compaction ---
+
+
+class _CompactRetryError(Exception):
+    pass
+
+
+def _compacted(n: int) -> list[ChatMessage]:
+    """A provider's compacted context: its artifact plus a prompt it adds itself."""
+    return [
+        ChatMessageAssistant(
+            content=[ContentData(data={"compaction": n})], source="generate"
+        ),
+        ChatMessageUser(content="Please continue working."),
+    ]
+
+
+def _patch_compact(
+    monkeypatch: pytest.MonkeyPatch,
+    usages: list[ModelUsage | None],
+    fail: list[Exception] | None = None,
+) -> list[int]:
+    """Patch `MockLLM.compact` to raise `fail` in turn, then return `usages` in turn."""
+    calls: list[int] = []
+    failures = list(fail or [])
+    successes = list(usages)
+
+    async def compact(
+        self: MockLLM,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        config: GenerateConfig,
+        instructions: str | None = None,
+    ) -> tuple[list[ChatMessage], ModelUsage | None]:
+        calls.append(len(calls))
+        if failures:
+            raise failures.pop(0)
+        return _compacted(len(calls)), successes.pop(0)
+
+    async def short_sleep(seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(MockLLM, "compact", compact)
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: isinstance(ex, _CompactRetryError)
+    )
+    monkeypatch.setattr("inspect_ai.model._retry._sleep", short_sleep)
+    return calls
+
+
+def _model_events(events: Sequence[Event]) -> list[ModelEvent]:
+    return [e for e in events if isinstance(e, ModelEvent)]
+
+
+def test_native_compaction_records_a_model_event_per_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each compaction logs one ModelEvent; model events sum to the sample's usage."""
+    _patch_compact(
+        monkeypatch,
+        [
+            ModelUsage(input_tokens=100, output_tokens=10, total_tokens=110),
+            ModelUsage(input_tokens=200, output_tokens=20, total_tokens=220),
+        ],
+    )
+
+    @solver
+    def generate_and_compact() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            model = get_model(role="compactor")
+            for _ in range(2):
+                await model.generate(state.messages)
+                await model.compact(state.messages, [])
+            await model.generate(state.messages)
+            return state
+
+        return solve
+
+    log = eval(
+        Task(dataset=[Sample(input="hi")], solver=generate_and_compact()),
+        model="mockllm/model",
+        model_roles={"compactor": "mockllm/model"},
+    )[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+
+    events = _model_events(sample.events)
+    compactions = [e for e in events if e.origin == "compaction"]
+    generations = [e for e in events if e.origin != "compaction"]
+    assert len(compactions) == 2
+    assert len(generations) == 3
+
+    # each event records its own call's usage, in order
+    assert [e.output.usage for e in compactions] == [
+        ModelUsage(input_tokens=100, output_tokens=10, total_tokens=110),
+        ModelUsage(input_tokens=200, output_tokens=20, total_tokens=220),
+    ]
+    for event in compactions:
+        assert event.pending is None
+        assert event.error is None
+        assert event.role == "compactor"
+        assert event.completed is not None
+        assert event.working_time is not None
+        assert event.output.time is not None
+        # what the provider returned is not an assistant turn
+        assert event.output.empty
+
+    # usage is counted once: the model events account for all of it
+    def event_tokens(e: ModelEvent) -> int:
+        return e.output.usage.total_tokens if e.output.usage else 0
+
+    total = sum(event_tokens(e) for e in events)
+    assert sample.model_usage["mockllm/model"].total_tokens == total
+    assert sample.role_usage["compactor"].total_tokens == total
+
+
+async def test_native_compaction_retry_records_each_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retried compaction logs a failed and a completed event, and counts usage once."""
+    calls = _patch_compact(
+        monkeypatch,
+        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
+        fail=[_CompactRetryError("rate limited")],
+    )
+    init_transcript(Transcript())
+    with token_limit(1000) as limit:
+        model = get_model("mockllm/model")
+        _, usage = await model.compact(_sample_messages(), [])
+
+    assert len(calls) == 2
+    assert usage == ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)
+    assert limit.usage == 10
+
+    failed, succeeded = _model_events(transcript().events)
+    assert failed.origin == succeeded.origin == "compaction"
+    assert failed.pending is None
+    assert failed.error is not None and "rate limited" in failed.error
+    assert failed.output.usage is None
+    assert failed.output.empty
+    assert succeeded.error is None
+    assert succeeded.output.usage == usage
+
+
+async def test_native_compaction_failure_records_error_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A compaction that fails without a retry logs its event with the error."""
+    _patch_compact(monkeypatch, [], fail=[RuntimeError("provider failed")])
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    with pytest.raises(RuntimeError, match="provider failed"):
+        await model.compact(_sample_messages(), [])
+
+    (event,) = _model_events(transcript().events)
+    assert event.origin == "compaction"
+    assert event.pending is None
+    assert event.error is not None and "provider failed" in event.error
+
+
+async def test_cancelled_native_compaction_completes_its_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A compaction cancelled mid-call leaves no pending event behind."""
+    started = anyio.Event()
+
+    async def compact(
+        self: MockLLM,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        config: GenerateConfig,
+        instructions: str | None = None,
+    ) -> tuple[list[ChatMessage], ModelUsage | None]:
+        started.set()
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(MockLLM, "compact", compact)
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+
+    async with anyio.create_task_group() as tg:
+
+        async def run() -> None:
+            await model.compact(_sample_messages(), [])
+
+        tg.start_soon(run)
+        await started.wait()
+        tg.cancel_scope.cancel()
+
+    (event,) = _model_events(transcript().events)
+    assert event.pending is None
+    assert event.error is not None and "cancelled" in event.error
+
+
+async def test_unsupported_native_compaction_records_no_event() -> None:
+    """A provider without native compaction makes no request, so logs no event."""
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    with pytest.raises(NotImplementedError):
+        await model.compact(_sample_messages(), [])
+    assert _model_events(transcript().events) == []
+
+
+async def test_auto_fallback_logs_only_the_summary_generate() -> None:
+    """CompactionAuto's native attempt on an unsupported provider logs no event."""
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    await CompactionAuto().compact(model, _sample_messages(), [])
+
+    (event,) = _model_events(transcript().events)
+    assert event.origin == "compaction"
+    assert event.error is None
+
+
+# --- CompactionEvent links to its ModelEvents ---
+
+
+def _compaction_events(events: Sequence[Event]) -> list[CompactionEvent]:
+    return [e for e in events if isinstance(e, CompactionEvent)]
+
+
+def _by_id(events: Sequence[Event], ids: object) -> list[ModelEvent]:
+    """The ModelEvents `ids` (a CompactionEvent's `model_events`) resolve to."""
+    assert isinstance(ids, list)
+    found = {e.uuid: e for e in _model_events(events)}
+    return [found[id] for id in ids]
+
+
+@pytest.mark.parametrize("retried", [False, True])
+async def test_compaction_event_links_its_model_events(
+    monkeypatch: pytest.MonkeyPatch, retried: bool
+) -> None:
+    """The CompactionEvent lists every attempt's ModelEvent, failed ones included."""
+    usage = ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)
+    _patch_compact(
+        monkeypatch,
+        [usage],
+        fail=[_CompactRetryError("rate limited")] if retried else [],
+    )
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    handler = compaction(CompactionNative(threshold=1_000_000), prefix=[], model=model)
+    await handler.compact_input(_sample_messages(), force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    linked = _by_id(events, event.metadata["model_events"])
+    assert linked == _model_events(events)
+    assert [e.error is not None for e in linked] == (
+        [True, False] if retried else [False]
+    )
+    assert linked[-1].output.usage == usage
+    assert "error" not in event.metadata
+
+
+async def test_auto_fallback_compaction_event_links_native_and_summary_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fallback links the failed native attempt and the summary's generate."""
+    _patch_compact(monkeypatch, [], fail=[NotImplementedError("no native here")])
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    handler = compaction(CompactionAuto(threshold=1_000_000), prefix=[], model=model)
+    await handler.compact_input(_sample_messages(), force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    assert "no native here" in event.metadata["fallback_reason"]
+    native, summary = _by_id(events, event.metadata["model_events"])
+    assert native.error is not None and "no native here" in native.error
+    assert native.output.empty
+    assert summary.error is None
+    assert not summary.output.empty
+    assert native.origin == summary.origin == "compaction"
+
+
+async def test_auto_falls_back_on_an_unusable_native_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A billed response with no compaction falls back, its usage counted once.
+
+    The error is a `ValueError` (as from OpenAI), not a `NotImplementedError`.
+    """
+    usage = ModelUsage(input_tokens=8, output_tokens=2, total_tokens=10)
+    _patch_compact(
+        monkeypatch,
+        [],
+        fail=[CompactionResponseUnusable("no compaction item", usage)],
+    )
+    init_transcript(Transcript())
+    model = get_model("mockllm/model", memoize=False)
+    handler = compaction(CompactionAuto(threshold=1_000_000), prefix=[], model=model)
+    with token_limit(1_000_000) as limit:
+        await handler.compact_input(_sample_messages(), force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    assert "error" not in event.metadata
+    assert "no compaction item" in event.metadata["fallback_reason"]
+    native, summary = _by_id(events, event.metadata["model_events"])
+    assert native.error is not None and native.output.usage == usage
+    assert summary.error is None
+    summary_tokens = summary.output.usage.total_tokens if summary.output.usage else 0
+    assert limit.usage == usage.total_tokens + summary_tokens
+
+
+async def test_failed_compaction_logs_a_compaction_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A compaction that fails outright is logged, then the error propagates."""
+    _patch_compact(monkeypatch, [], fail=[RuntimeError("provider failed")])
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    handler = compaction(CompactionNative(threshold=1_000_000), prefix=[], model=model)
+    messages = _sample_messages()
+    with pytest.raises(RuntimeError, match="provider failed"):
+        await handler.compact_input(messages, force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    assert "provider failed" in event.metadata["error"]
+    assert event.metadata["strategy"] == "CompactionNative"
+    assert event.metadata["trigger"] == "forced"
+    assert "messages_after" not in event.metadata
+    assert event.tokens_before is not None and event.tokens_after is None
+    (failed,) = _by_id(events, event.metadata["model_events"])
+    assert failed.error is not None and "provider failed" in failed.error
+
+    # the handler's input is unchanged: the next call passes it through
+    compacted, _ = await handler.compact_input(messages)
+    assert [m.id for m in compacted] == [m.id for m in messages]
+
+
+async def test_failure_after_the_strategy_leaves_the_handler_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure counting the compacted input logs a failed compaction and changes nothing.
+
+    The native call succeeded, but the handler's input, processed messages and
+    token baseline stay as they were, so the next call behaves as before.
+    """
+    _patch_compact(
+        monkeypatch, [ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)]
+    )
+    init_transcript(Transcript())
+    model = get_model("mockllm/model", memoize=False)
+    counted: list[list[str | None]] = []
+
+    async def count_tokens(
+        input: str | list[ChatMessage], config: GenerateConfig | None = None
+    ) -> int:
+        ids: list[str | None] = (
+            [m.id for m in input] if isinstance(input, list) else [None]
+        )
+        counted.append(ids)
+        compacted = isinstance(input, list) and any(
+            isinstance(m.content, list) and isinstance(m.content[0], ContentData)
+            for m in input
+        )
+        # the strategy's own count of its output succeeds; the handler's
+        # count of its final input fails
+        if compacted and sum(ids == c for c in counted) == 2:
+            raise RuntimeError("token-count backend unavailable")
+        return 10
+
+    monkeypatch.setattr(model, "count_tokens", count_tokens)
+    handler = compaction(CompactionNative(threshold=1000), prefix=[], model=model)
+
+    # establish the handler's input and a token baseline
+    messages = _sample_messages()
+    first, _ = await handler.compact_input(messages)
+    await handler.record_output(
+        first,
+        ModelOutput(
+            model="mockllm/model",
+            usage=ModelUsage(input_tokens=50, output_tokens=1, total_tokens=51),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="token-count backend unavailable"):
+        await handler.compact_input(messages, force=True)
+
+    events = transcript().events
+    (failed,) = _compaction_events(events)
+    assert failed.metadata is not None
+    assert "token-count backend unavailable" in failed.metadata["error"]
+    assert failed.tokens_after is None
+    (native,) = _by_id(events, failed.metadata["model_events"])
+    assert native.error is None and native.output.usage is not None
+
+    # the next call sees the handler as it was: its input plus the new
+    # message, with only the new message counted against the baseline
+    added = ChatMessageUser(content="And then?")
+    counted.clear()
+    after, _ = await handler.compact_input([*messages, added])
+    assert [m.id for m in after] == [m.id for m in [*first, added]]
+    assert counted == [[added.id]]
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["compacted", "not-applied"])
+async def test_compaction_in_a_final_scope_keeps_the_scope_origin(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    """Inside a scorer's final scope the event's origin stays "scorer".
+
+    The link finds it, and log recovery still takes the generation before it
+    as the conversation and the output.
+    """
+    usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+    _patch_compact(
+        monkeypatch,
+        [usage],
+        fail=[CompactionNotApplied("nothing compacted", usage)] if fails else None,
+    )
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    generated = await model.generate(_sample_messages())
+    handler = compaction(CompactionNative(threshold=1_000_000), prefix=[], model=model)
+    with sentinel_scope("scorer", final=True):
+        if fails:
+            with pytest.raises(NotImplementedError, match="nothing compacted"):
+                await handler.compact_input(_sample_messages(), force=True)
+        else:
+            await handler.compact_input(_sample_messages(), force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    assert ("error" in event.metadata) is fails
+    (linked,) = _by_id(events, event.metadata["model_events"])
+    assert linked.origin == "scorer"
+    assert linked.output.empty and linked.output.usage == usage
+
+    accumulator = MessageAccumulator()
+    accumulator.process_events(list(events))
+    messages, output = accumulator.result()
+    assert output.completion == generated.completion
+    assert messages[-1].text == generated.completion
+
+
+@pytest.mark.parametrize(
+    "outcome,origin",
+    [
+        ("compacted", "compaction"),
+        ("retried", "compaction"),
+        ("not-applied", "compaction"),
+        ("compacted", "scorer"),
+    ],
+)
+async def test_live_acp_shows_no_assistant_message_for_compaction(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, origin: ModelOrigin
+) -> None:
+    """The live ACP stream sends nothing for a compaction request.
+
+    Events go through the mapper as the transcript emits them, pending then
+    complete, as the live router does. The event has no message from its
+    first emission, so no pending assistant message opens for it.
+    """
+    from inspect_ai.agent._acp.event_mapping import ReplayTranscriptor
+    from inspect_ai.agent._acp.tui.state import MessageGroup, SessionState
+
+    usage = ModelUsage(input_tokens=8, output_tokens=2, total_tokens=10)
+    failures: dict[str, list[Exception] | None] = {
+        "compacted": None,
+        "retried": [_CompactRetryError("overloaded")],
+        "not-applied": [CompactionNotApplied("nothing compacted", usage)],
+    }
+    fail = failures[outcome]
+    _patch_compact(monkeypatch, [usage], fail=fail)
+    init_transcript(Transcript())
+    mapper = ReplayTranscriptor("session")
+    state = SessionState()
+    phases: list[tuple[str, bool]] = []
+
+    def receive(event: Event) -> None:
+        if isinstance(event, ModelEvent) and event.uuid is not None:
+            phases.append((event.uuid, event.pending is True))
+        for notification in mapper.process(event):
+            state.consume(notification)
+
+    def assistant_groups() -> list[MessageGroup]:
+        return [
+            item
+            for item in state.items
+            if isinstance(item, MessageGroup) and item.role == "assistant"
+        ]
+
+    unsubscribe = transcript()._subscribe(receive)
+    try:
+        model = get_model("mockllm/model")
+        await model.generate(_sample_messages())
+        groups = assistant_groups()
+        assert len(groups) == 1
+        with sentinel_scope(origin, final=True):
+            if outcome == "not-applied":
+                with pytest.raises(NotImplementedError):
+                    await model.compact(_sample_messages(), [])
+            else:
+                await model.compact(_sample_messages(), [])
+    finally:
+        unsubscribe()
+
+    requests = [
+        e
+        for e in transcript().events
+        if isinstance(e, ModelEvent) and e.origin == origin
+    ]
+    assert len(requests) == (2 if outcome == "retried" else 1)
+    # each request reached the mapper while pending and again when complete
+    for request in requests:
+        assert (request.uuid, True) in phases
+        assert (request.uuid, False) in phases
+    assert assistant_groups() == groups
+    assert not groups[0].pending
+
+
+async def test_compaction_without_model_calls_links_none() -> None:
+    """Edit compaction makes no model call, so its event has no `model_events`."""
+    init_transcript(Transcript())
+    model = get_model("mockllm/model")
+    handler = compaction(CompactionEdit(threshold=1_000_000), prefix=[], model=model)
+    await handler.compact_input(_sample_messages(), force=True)
+
+    (event,) = _compaction_events(transcript().events)
+    assert event.metadata is not None
+    assert "model_events" not in event.metadata
+
+
 # --- Anthropic-specific tests ---
 
 
@@ -221,6 +776,120 @@ async def test_anthropic_unsupported_model_raises_not_implemented() -> None:
     # Direct call to the provider's compact method should raise NotImplementedError
     with pytest.raises(NotImplementedError):
         await model.api.compact(messages, [], model.config)
+
+
+def _anthropic_model(
+    content: list[dict[str, Any]], requests: list[dict[str, Any]]
+) -> Model:
+    """An Anthropic model whose every response holds `content` (100 in, 10 out)."""
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/count_tokens"):
+            return httpx2.Response(200, json={"input_tokens": 100}, request=request)
+        requests.append(json.loads(request.content))
+        body = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": content,
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    return get_model(
+        "anthropic/claude-sonnet-4-6",
+        api_key="test",
+        base_url="http://test",
+        config=GenerateConfig(max_tokens=64),
+        streaming=False,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        memoize=False,
+    )
+
+
+async def test_anthropic_compaction_event_records_request_and_response() -> None:
+    """The compaction's ModelEvent holds the raw request and response."""
+    requests: list[dict[str, Any]] = []
+    model = _anthropic_model([{"type": "compaction", "content": "Summary."}], requests)
+    init_transcript(Transcript())
+    async with model:
+        compacted, usage = await model.compact(
+            [ChatMessageUser(content="Hello")], [], instructions="be brief"
+        )
+
+    assert _compaction_from_message(cast(ChatMessageAssistant, compacted[0]))
+    (event,) = _model_events(transcript().events)
+    assert event.origin == "compaction"
+    assert event.output.empty
+    assert event.output.usage == usage
+    assert usage is not None and usage.input_tokens == 100
+    assert event.call is not None and event.call.response is not None
+    request = cast(dict[str, Any], event.call.request)
+    response = cast(dict[str, Any], event.call.response)
+    context_management = request["extra_body"]["context_management"]
+    (edit,) = context_management["edits"]
+    assert edit["type"] == "compact_20260112"
+    assert edit["instructions"] == "be brief"
+    assert response["content"][0]["type"] == "compaction"
+    assert requests[0]["context_management"] == context_management
+
+
+@pytest.mark.parametrize(
+    "content,error",
+    [
+        ([{"type": "text", "text": "Ordinary response"}], "did not trigger"),
+        ([{"type": "compaction", "content": None}], "failed to compact"),
+    ],
+)
+async def test_anthropic_compaction_not_applied_records_its_usage(
+    content: list[dict[str, Any]], error: str
+) -> None:
+    """A billed response holding no usable compaction counts its usage once."""
+    model = _anthropic_model(content, [])
+    init_transcript(Transcript())
+    async with model:
+        with token_limit(1000) as limit:
+            with pytest.raises(NotImplementedError, match=error):
+                await model.compact([ChatMessageUser(content="Hello")], [])
+
+    (event,) = _model_events(transcript().events)
+    assert event.error is not None and error in event.error
+    assert event.output.empty
+    usage = event.output.usage
+    assert usage is not None
+    assert (usage.input_tokens, usage.output_tokens) == (100, 10)
+    assert event.call is not None and event.call.response is not None
+    response = cast(dict[str, Any], event.call.response)
+    assert response["usage"]["input_tokens"] == 100
+    assert limit.usage == usage.total_tokens
+
+
+async def test_anthropic_auto_fallback_counts_both_calls_once() -> None:
+    """The native call that did not trigger and the summary both count, once each."""
+    model = _anthropic_model([{"type": "text", "text": "Summary of work."}], [])
+    init_transcript(Transcript())
+    async with model:
+        with token_limit(10_000) as limit:
+            handler = compaction(
+                CompactionAuto(threshold=1_000_000), prefix=[], model=model
+            )
+            await handler.compact_input(_sample_messages(), force=True)
+
+    events = transcript().events
+    (event,) = _compaction_events(events)
+    assert event.metadata is not None
+    native, summary = _by_id(events, event.metadata["model_events"])
+    assert native.error is not None and "did not trigger" in native.error
+    assert summary.error is None
+
+    def tokens(e: ModelEvent) -> int:
+        assert e.output.usage is not None
+        return e.output.usage.total_tokens
+
+    assert limit.usage == tokens(native) + tokens(summary)
 
 
 # --- _compaction_from_message tests ---

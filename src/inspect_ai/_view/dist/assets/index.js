@@ -46594,6 +46594,18 @@ var stringOr = (value, fallback) => typeof value === "string" ? value : fallback
 		samples
 	};
 };
+// ../../packages/inspect-common/src/utils/compaction.ts
+/**
+* The error message of a compaction that failed, or undefined if it completed.
+*
+* Inspect logs a compaction that raised as a CompactionEvent with
+* `metadata.error`; the conversation was left as it was, so the event is not
+* a boundary in it.
+*/ var compactionError = (event) => {
+	const error = event.metadata?.error;
+	if (error === void 0 || error === null) return void 0;
+	return typeof error === "string" ? error : JSON.stringify(error);
+};
 // ../../packages/inspect-common/src/utils/effectiveConfig.ts
 var EVAL_CONFIG_KEYS = {
 	acp_server: true,
@@ -46838,6 +46850,16 @@ function isModelEvent(event) {
 /**
 * One "requested → served (×N)" line per fallback rollup entry.
 */ var modelFallbackLines = (fallbacks) => (fallbacks ?? []).map((f) => `${f.model} → ${f.fallback_model}${f.count > 1 ? ` (×${f.count})` : ""}`);
+// ../../packages/inspect-common/src/utils/modelTurn.ts
+/**
+* Whether a model call returned no message outside the agent's turns.
+*
+* Native compaction logs its provider requests as model events with no
+* message and a non-agent origin: "compaction", or an enclosing scope's
+* origin such as "scorer". They are not turns of the conversation. An agent
+* turn with no message (e.g. a sentinel's refusal) and logs that predate
+* `origin` still count as turns. Mirrors inspect_ai's log recovery.
+*/ var modelCallAddsNoTurn = (event) => event.output.choices.length === 0 && event.origin != null && event.origin !== "agent";
 // ../../packages/inspect-common/src/utils/modelRoles.ts
 var kModelNameSeparator = ", ";
 /**
@@ -57162,9 +57184,15 @@ var newRow$1 = (handle) => ({
 	* Call `listener` after each commit that wrote log rows, from this tab or
 	* another one on the same origin. Returns the unsubscribe.
 	*/ onLogRowsChanged(listener) {
-		const logsParts = `idb://${DB_NAME}/${this.db.logs.name}/`;
+		return this.onTableChanged(this.db.logs.name, listener);
+	}
+	/** As `onLogRowsChanged`, for commits that wrote sample summaries. */ onSampleSummariesChanged(listener) {
+		return this.onTableChanged(this.db.sample_summaries.name, listener);
+	}
+	onTableChanged(table, listener) {
+		const tableParts = `idb://${DB_NAME}/${table}/`;
 		const onMutated = (parts) => {
-			if ("all" in parts || Object.keys(parts).some((part) => part.startsWith(logsParts))) listener();
+			if ("all" in parts || Object.keys(parts).some((part) => part.startsWith(tableParts))) listener();
 		};
 		Dexie.on("storagemutated", onMutated);
 		return () => Dexie.on("storagemutated").unsubscribe(onMutated);
@@ -57275,14 +57303,15 @@ var newRow$1 = (handle) => ({
 			await this.mergeRows(Object.fromEntries(entries.map(([file, { patch }]) => [file, patch])));
 			const files = entries.map(([filePath]) => filePath);
 			await db.sample_summaries.where("file_path").anyOf(files).delete();
-			await db.sample_summaries.bulkPut(entries.flatMap(([filePath, { summaries }]) => summaries.map(({ summary, derived }) => ({
+			const records = entries.flatMap(([filePath, { summaries }]) => summaries.map(({ summary, derived }) => ({
 				file_path: filePath,
 				id: summary.id,
 				epoch: summary.epoch,
 				summary,
 				derived,
 				cached_at: now
-			}))));
+			})));
+			if (records.length > 0) await db.sample_summaries.bulkPut(records);
 		});
 	}
 	async readSampleSummaries(scope) {
@@ -57417,6 +57446,7 @@ var databaseLogsListingKey = (universe, accessorsKey, filter, orderBy, paginatio
 	orderBy ?? null,
 	pagination ?? null
 ];
+/** Every samples listing, for any log dir. */ var samplesListingKeyRoot = ["log_data", "samples"];
 /** The universe slot of a {@link databaseLogsListingKey} — for same-universe
 *  checks (placeholders) without hard-coding the key shape at call sites. */ var listingKeyUniverse = (queryKey) => queryKey[databaseLogsListingKeyRoot.length];
 /**
@@ -57451,16 +57481,21 @@ var databaseLogsListingKey = (universe, accessorsKey, filter, orderBy, paginatio
 		settled: () => running ?? Promise.resolve()
 	};
 };
-/** Refetch the mounted log-list queries and wait for them. */ var refetchLogListings = async () => {
-	await queryClient.cancelQueries({ queryKey: databaseLogsListingKeyRoot });
-	await queryClient.invalidateQueries({ queryKey: databaseLogsListingKeyRoot });
+/** Refetch the mounted queries under `keyRoot` and wait for them. */ var refetchListings = async (keyRoot) => {
+	await queryClient.cancelQueries({ queryKey: keyRoot });
+	await queryClient.invalidateQueries({ queryKey: keyRoot });
 };
-var logListings = serialRefetcher(refetchLogListings, {
+var listingRefetcher = (keyRoot) => serialRefetcher(() => refetchListings(keyRoot), {
 	leadMs: 100,
 	floorMs: 500
 });
+var logListings = listingRefetcher(databaseLogsListingKeyRoot);
+var sampleListings = listingRefetcher(samplesListingKeyRoot);
 /** The rows the log list reads have changed. */ var logRowsChanged = () => {
 	logListings.changed();
+};
+/** The rows the sample lists read have changed. */ var sampleRowsChanged = () => {
+	sampleListings.changed();
 };
 /** The database is readable: retry the mounted log lists whose read failed. */ var logRowsReadable = () => {
 	if (queryClient.getQueryCache().findAll({
@@ -57481,7 +57516,7 @@ var opening = null;
 	opening ??= OpenDatabase.open().then((db) => {
 		current$1 = db;
 		opening = null;
-		db.onLogRowsChanged(logRowsChanged);
+		db.onLogRowsChanged(logRowsChanged), db.onSampleSummariesChanged(sampleRowsChanged);
 		return db;
 	}, (error) => {
 		opening = null;
@@ -57550,11 +57585,7 @@ var opening = null;
 };
 // src/log_data/samplesListing.ts
 var EMPTY_ROWS = [];
-/** The whole key family for a dir — the invalidation target. */ var samplesListingDirKey = (logDir) => [
-	"log_data",
-	"samples",
-	logDir
-];
+/** The whole key family for a dir. */ var samplesListingDirKey = (logDir) => [...samplesListingKeyRoot, logDir];
 var samplesListingKey = (params) => [
 	...samplesListingDirKey(params.logDir),
 	params.scope,
@@ -57672,10 +57703,6 @@ var readSamplesListing = async (params) => {
 		exact: true
 	});
 	queryClient.setQueryData(key, rows);
-};
-/** Mark every samples listing under the dir stale and refetch the observed
-*  ones (Dexie-backed, so a refetch is a local read). */ var invalidateSamplesListings = (logDir) => {
-	queryClient.invalidateQueries({ queryKey: samplesListingDirKey(logDir) });
 };
 /** Drop every samples listing entry under the dir (clear-all path). */ var removeSamplesListings = (logDir) => {
 	queryClient.removeQueries({ queryKey: samplesListingDirKey(logDir) });
@@ -57886,19 +57913,14 @@ var writePreviews = async (db, logDir, previews) => {
 * own store. Cache updates land synchronously; samples rows land BEFORE the
 * row merge (the status flip is what drops a running log's pending-buffer
 * rows, so a render between the two updates must already have the settled
-* rows). Persistence is one transaction per call. The samples sweep is
-* persistence-gated: samples listings read from the database, and in db-less
-* sessions invalidating would clobber the pushes — the only landing spot —
-* with an empty read. Resolves to the payloads that could not be
-* ingested (those logs stay at their current depth).
+* rows). Persistence is one transaction per call; its commit is what
+* refreshes the other samples listings. Resolves to the payloads that could
+* not be ingested (those logs stay at their current depth).
 */ var writeDetails = async (db, logDir, details) => {
 	const { prepared, failures } = prepareBatch(details);
 	await Promise.all(prepared.map(([name, file]) => pushFileSamples(logDir, name, toSamplesListingRows(name, file.header, file.summaries))));
 	mergePatches(logDir, Object.fromEntries(prepared.map(([name, file]) => [name, file.patch])));
-	if (db) {
-		await db.writeLogDetails(Object.fromEntries(prepared));
-		invalidateSamplesListings(logDir);
-	}
+	if (db) await db.writeLogDetails(Object.fromEntries(prepared));
 	return failures;
 };
 /**
@@ -57917,20 +57939,19 @@ var writePreviews = async (db, logDir, previews) => {
 	putLogs(logDir, next);
 	for (const row of next) if (nameSet.has(row.name)) pushLog(logDir, row);
 	if (db) await db.resetDepth(names);
-	invalidateSamplesListings(logDir);
+	sampleRowsChanged();
 };
 var clearFile = async (db, logDir, name) => {
 	evictFile(logDir, name);
 	if (db) await db.clearCacheForFile(name);
-	invalidateSamplesListings(logDir);
 };
 var clearAll = async (db, logDir) => {
 	clearCache(logDir);
 	if (db) await db.clearAllData();
 };
-var invalidateOnRowSeed = (logDir) => {
+var invalidateOnRowSeed = () => {
 	logRowsChanged();
-	invalidateSamplesListings(logDir);
+	sampleRowsChanged();
 };
 /**
 * The seam as a fetch-engine sink: the write surface bound to a directory and
@@ -57939,11 +57960,11 @@ var invalidateOnRowSeed = (logDir) => {
 */ var createLogsContentSink = (db, logDir) => ({
 	replaceRows: (rows) => {
 		setRows(logDir, rows);
-		invalidateOnRowSeed(logDir);
+		invalidateOnRowSeed();
 	},
 	mergeRows: (patches) => {
 		mergeRows(logDir, patches);
-		invalidateOnRowSeed(logDir);
+		invalidateOnRowSeed();
 	},
 	setListing: (handles) => setListing(logDir, handles),
 	mergePreviews: (previews) => mergePreviews(logDir, previews),
@@ -75980,7 +76001,10 @@ var reviewDecisionLabels = {
 		case "error": return "Error";
 		case "logger": return event.message.level;
 		case "info": return "Info" + (event.source ? ": " + event.source : "");
-		case "compaction": return "Compaction" + (event.source && event.source !== "inspect" ? event.source : "");
+		case "compaction": {
+			const source = event.source && event.source !== "inspect" ? event.source : "";
+			return (compactionError(event) !== void 0 ? "Compaction failed" : "Compaction") + source;
+		}
 		case "step":
 			if (event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA") return "Sandbox Events";
 			if (event.name === "init") return "Init";
@@ -77084,6 +77108,7 @@ var CompactionEventView = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(22);
 	const { eventNode, className } = t0;
 	const event = eventNode.event;
+	const error = compactionError(event);
 	let data;
 	if ($[0] !== event.tokens_after || $[1] !== event.tokens_before) {
 		data = {};
@@ -77112,7 +77137,7 @@ var CompactionEventView = (t0) => {
 	data = t2;
 	const source = event.source && event.source !== "inspect" ? ": " + event.source : "";
 	const t3 = eventNode.id;
-	const t4 = "Compaction" + source;
+	const t4 = (error !== void 0 ? "Compaction failed" : "Compaction") + source;
 	let t5;
 	if ($[8] !== event.working_start || $[9] !== t4) {
 		t5 = formatTitle(t4, void 0, event.working_start);
@@ -86064,6 +86089,14 @@ function buildParentRow(node) {
 	};
 }
 /**
+* Whether an item is a compaction that ended a region of the conversation.
+*
+* A failed compaction left the conversation as it was, so it stays inside
+* its region.
+*/ function isCompactionBoundary(item) {
+	return item.type === "event" && item.event.event === "compaction" && compactionError(item.event) === void 0;
+}
+/**
 * Partitions a content array into regions separated by compaction events.
 *
 * Returns an array of content slices. If no compaction events exist, returns
@@ -86071,7 +86104,7 @@ function buildParentRow(node) {
 */ function computeCompactionRegions(content) {
 	const regions = [];
 	let current = [];
-	for (const item of content) if (item.type === "event" && item.event.event === "compaction") {
+	for (const item of content) if (isCompactionBoundary(item)) {
 		regions.push(current);
 		current = [];
 	} else current.push(item);
@@ -87132,13 +87165,24 @@ var setDepth = (nodes, depth) => {
 /**
 * Node ids are the event uuid. Logs that predate uuids fall back to
 * `fallbackIds` (keyed by event identity; see `eventFallbackIds`) so an id
-* survives filtering, and only then to the tree path.
+* survives filtering, and only then to the tree path. Wrappers the pipeline
+* generates are then named after their first child.
 */ function treeifyEvents(events, depth, fallbackIds) {
 	const useSpans = hasSpans(events);
 	events = injectScorersSpan(events);
 	const nodes = useSpans ? treeifyWithSpans(events, depth, fallbackIds) : treeifyWithSteps(events, depth, fallbackIds);
-	return useSpans ? transformTree(nodes) : nodes;
+	return nameGeneratedNodes(useSpans ? transformTree(nodes) : nodes);
 }
+var kTreePositionIdPrefix = "event_node_";
+var nameGeneratedNodes = (nodes) => {
+	for (const node of nodes) {
+		nameGeneratedNodes(node.children);
+		const firstChild = node.children[0];
+		if (firstChild && node.id.startsWith(kTreePositionIdPrefix) && isGeneratedWrapper(node.event)) node.id = `group:${firstChild.id}`;
+	}
+	return nodes;
+};
+var isGeneratedWrapper = (event) => event.event === "step" && (event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "sample_init");
 /**
 * Position-based ids for events without a uuid. Keyed by event identity, with
 * a (type, timestamp) signature as a second key for the pipeline steps that
@@ -87215,7 +87259,7 @@ var createNodeFactory = (depth, fallbackIds) => {
 		childCounts.set(parentKey, nextIndex + 1);
 		const parentPath = parent ? pathByNode.get(parent) : void 0;
 		const path = parentPath !== void 0 ? `${parentPath}.${nextIndex}` : `${nextIndex}`;
-		const node = new EventNode(event.uuid || fallbackIds?.get(event) || `event_node_${path}`, event, parent ? parent.depth + 1 : depth);
+		const node = new EventNode(event.uuid || fallbackIds?.get(event) || `${kTreePositionIdPrefix}${path}`, event, parent ? parent.depth + 1 : depth);
 		pathByNode.set(node, path);
 		if (parent) parent.children.push(node);
 		else rootNodes.push(node);
@@ -87508,11 +87552,11 @@ var makeTurns = (eventNodes) => {
 		"communication",
 		"swarm"
 	]);
-	for (const node of eventNodes) if (node.event.event === "model") {
+	for (const node of eventNodes) if (node.event.event === "model" && !modelCallAddsNoTurn(node.event)) {
 		makeTurn(true);
 		modelNode = node;
 	} else if (node.event.event === "tool") toolNodes.push(node);
-	else if (modelNode !== null && kTurnPassthroughEvents.has(node.event.event)) toolNodes.push(node);
+	else if (modelNode !== null && (kTurnPassthroughEvents.has(node.event.event) || node.event.event === "model")) toolNodes.push(node);
 	else {
 		makeTurn(true);
 		results.push(node);
@@ -87685,10 +87729,13 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 	if (event.event === "span_begin" && event.type === "agent") return event.name || "agent";
 	if (event.event === "subtask") return event.name || "subtask";
 }
+/** Whether the node is a model call that opens a turn. A call that adds no
+*  turn (a native compaction request) stays in the turn before it. */ var opensTurn = (node) => node.event.event === "model" && !modelCallAddsNoTurn(node.event);
 /**
-* Resolve an event to the nearest preceding model IN THE SAME AGENT LANE —
-* a plain document-order back-scan would land a main-lane tool that follows
-* a subagent span on the subagent's last turn instead of its own.
+* Resolve an event to the nearest preceding turn's model IN THE SAME AGENT
+* LANE — a plain document-order back-scan would land a main-lane tool that
+* follows a subagent span on the subagent's last turn instead of its own. A
+* model call that adds no turn (a native compaction request) is no anchor.
 */ function resolveEventTurnAnchor(flattenedNodes, eventId) {
 	const stack = [];
 	const lastAnchorByLane = /* @__PURE__ */ new Map();
@@ -87701,7 +87748,7 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 		}
 		if (sentinelDepth !== void 0 && node.depth <= sentinelDepth) sentinelDepth = void 0;
 		const laneId = top ? top.laneId : null;
-		if (node.event.event === "model" && sentinelDepth === void 0) lastAnchorByLane.set(laneId, node.id);
+		if (sentinelDepth === void 0 && opensTurn(node)) lastAnchorByLane.set(laneId, node.id);
 		if (node.id === eventId) return lastAnchorByLane.get(laneId);
 		if (agentBoundaryName(node) !== void 0) stack.push({
 			depth: node.depth,
@@ -87728,12 +87775,13 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 	const last = slice.at(-1);
 	if (!target || !last) return [];
 	const end = flat.indexOf(last) + 1;
-	const trailing = target.event.event === "model" && !flat.slice(end).some((n) => n.event.event === "model") ? flat.slice(end).filter((n) => kSampleTerminalEvents.has(n.event.event)) : [];
+	const trailing = target.event.event === "model" && !flat.slice(end).some(opensTurn) ? flat.slice(end).filter((n) => kSampleTerminalEvents.has(n.event.event)) : [];
 	return [...slice, ...trailing].filter((n) => !kFocusExcludedEvents.has(n.event.event) || !!keep?.(n));
 }
 /**
 * Flat-list slice for a focused event: a model's whole turn (up to the next
-* model at same-or-shallower depth), otherwise the event and its descendants.
+* turn's model at same-or-shallower depth), otherwise the event and its
+* descendants.
 */ function turnSlice(flat, eventId) {
 	const start = flat.findIndex((n) => n.id === eventId);
 	const target = start === -1 ? void 0 : flat[start];
@@ -87746,7 +87794,7 @@ var kFocusExcludedEvents = /* @__PURE__ */ new Set([
 		if (!node) break;
 		if (node.depth < depth) break;
 		if (isModel) {
-			if (node.depth === depth && node.event.event === "model") break;
+			if (node.depth === depth && opensTurn(node)) break;
 		} else if (node.depth <= depth) break;
 		end++;
 	}
@@ -90366,6 +90414,7 @@ function _temp$69(lane_1) {
 * An event is an error if:
 * - It's a ToolEvent with a non-null `.error`
 * - It's a ModelEvent with a non-null `.error`
+* - It's a CompactionEvent for a compaction that failed (`metadata.error`)
 *
 * Noneable fields are stripped during serialization (`exclude_none=True`), so
 * `null`/missing both manifest as `undefined` at runtime — hence the `!= null`
@@ -90379,6 +90428,7 @@ function _temp$69(lane_1) {
 */ function isErrorEvent(event) {
 	if (event.event === "tool") return event.error != null;
 	if (event.event === "model") return event.error != null;
+	if (event.event === "compaction") return compactionError(event) !== void 0;
 	return false;
 }
 /**
@@ -90397,6 +90447,7 @@ function _temp$69(lane_1) {
 		const msg = (typeof event.error === "string" ? event.error : null) ?? "Unknown error";
 		return `Error (${event.model}): ${msg}`;
 	}
+	if (event.event === "compaction") return `Compaction failed: ${compactionError(event) || "Unknown error"}`;
 	return "Error";
 }
 /**
@@ -90437,6 +90488,7 @@ function _temp$69(lane_1) {
 }
 /**
 * Adds a marker for a timeline event if it's an error or compaction event.
+* A failed compaction is an error, not a compaction marker.
 */ function addEventMarker(eventNode, markers) {
 	const event = eventNode.event;
 	const uuid = event.uuid;
@@ -91458,7 +91510,7 @@ function useTranscriptTimeline(options) {
 			if (row_1.spans.length === 1 && firstSpan && isSingleSpan(firstSpan)) {
 				const agent = firstSpan.agent;
 				let compactionCount = 0;
-				for (const item of agent.content) if (item.type === "event" && item.event.event === "compaction") compactionCount++;
+				for (const item of agent.content) if (isCompactionBoundary(item)) compactionCount++;
 				if (compactionCount > 0) counts.set(row_1.key, compactionCount + 1);
 			}
 		}
@@ -95445,6 +95497,7 @@ var labelForNode = (node) => {
 			if (node.event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA") return "sandbox events";
 			return node.event.name;
 		case "checkpoint": return `checkpoint ${node.event.checkpoint_id}`;
+		case "compaction": return compactionError(node.event) !== void 0 ? "compaction failed" : "compaction";
 		default: return node.event.event;
 	}
 };
@@ -115730,10 +115783,12 @@ var inertData = (inputs) => ({
 					toolCalls
 				};
 				row.spans.push(span);
-				const turn = newTurn(row.id, t, end);
-				turnOfModel.set(event, turn);
-				turn.model = span;
-				turn.modelWork = span.working;
+				const turn = modelCallAddsNoTurn(event) ? void 0 : newTurn(row.id, t, end);
+				if (turn) {
+					turnOfModel.set(event, turn);
+					turn.model = span;
+					turn.modelWork = span.working;
+				}
 				if ((event.retries ?? 0) > 0) retryWindows.push({
 					start: t,
 					end,
@@ -115749,10 +115804,10 @@ var inertData = (inputs) => ({
 						uuid
 					};
 					tokenPoints.push(point);
-					turnOfPoint.set(point, turn);
+					if (turn) turnOfPoint.set(point, turn);
 				}
-				const context = inputSideTokens(event);
-				if (context !== void 0 && context > 0) {
+				const context = turn ? inputSideTokens(event) : void 0;
+				if (turn && context !== void 0 && context > 0) {
 					const point = {
 						time: t,
 						end,
@@ -115968,6 +116023,26 @@ var inertData = (inputs) => ({
 				});
 				break;
 			case "compaction": {
+				const error = compactionError(event);
+				if (error !== void 0) {
+					markers.push({
+						time: t,
+						category: "error",
+						key,
+						uuid,
+						label: `Compaction failed · ${truncate(error, 80)}`
+					});
+					rows.push({
+						time: t,
+						category: "error",
+						key,
+						uuid,
+						lead: "Compaction failed",
+						detail: truncate(error),
+						by: "system"
+					});
+					break;
+				}
 				const rowId = conversationForEvent(event.span_id).id;
 				const lastContext = lastContextByRow.get(rowId) ?? 0;
 				const before = tokenCount(event.tokens_before) ?? (lastContext > 0 ? lastContext : void 0);
