@@ -593,6 +593,8 @@ class BedrockAPI(ModelAPI):
     def should_retry(self, ex: Exception) -> bool | RetryDecision:
         from botocore.exceptions import ClientError
 
+        from .util.botocore_retry import BOTOCORE_TRANSPORT_ERRORS
+
         if isinstance(ex, ClientError):
             error_code = bedrock_error_code(ex)
             if error_code in self._BEDROCK_THROTTLE_CODES:
@@ -600,6 +602,8 @@ class BedrockAPI(ModelAPI):
                 return RetryDecision.rate_limit()
             if error_code in self._BEDROCK_TRANSIENT_CODES:
                 return RetryDecision.transient()
+        elif isinstance(ex, BOTOCORE_TRANSPORT_ERRORS):
+            return RetryDecision.transient()
         return RetryDecision.no()
 
     @override
