@@ -342,8 +342,6 @@ Re-running the Release workflow is safe at any point.
   they are at the tag, so it cannot publish a tag whose publish steps are
   broken (such as 0.3.279); use the recovery dispatch of `release.yml`. Dispatch `npm-publish.yml` on the tag
   with dry-run unchecked.
-- **Local:** `python scripts/pypi-release.py release X.Y.Z` (PyPI only; its
-  tag push no longer triggers npm, so dispatch `npm-publish.yml` on the tag).
 
 None of these deploy the docs; the next release's deploy includes their
 changes.
