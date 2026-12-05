@@ -86,7 +86,8 @@ _NO_EFFORT_SETTING = NoEffort(
     "bedrock model '{model}': the bedrock provider has no 'reasoning_effort' "
     "setting for this model's family, so it is ignored and the model's "
     "default applies. If the model id doesn't name its family (an inference "
-    "profile ARN, for example), register it with set_model_info()."
+    "profile ARN, for example), register its family with "
+    "set_model_info('{model}', ModelInfo(family=...))."
 )
 
 UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
