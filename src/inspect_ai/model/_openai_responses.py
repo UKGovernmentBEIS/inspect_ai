@@ -2462,13 +2462,13 @@ def is_computer_call_output(
 def is_assistant_message_param(
     param: ResponseInputItemParam,
 ) -> bool:
-    # simple format w/o 'type' used by some scaffolds (e.g. Pydantic AI)
-    if is_simple_assistant_message(param):
+    # simple format w/o 'type' used by some scaffolds (e.g. Pydantic AI),
+    # and output messages with optional 'type' omitted (e.g. Vercel AI SDK)
+    if is_simple_assistant_message(param) or is_response_output_message(param):
         return True
 
     return "type" in param and (
-        is_response_output_message(param)
-        or is_response_computer_tool_call(param)
+        is_response_computer_tool_call(param)
         or is_response_web_search_call(param)
         or is_response_code_interpreter_call(param)
         or is_response_function_tool_call(param)
@@ -2484,23 +2484,27 @@ def is_simple_assistant_message(
     param: ResponseInputItemParam,
 ) -> TypeGuard[EasyInputMessageParam | Message]:
     # EasyInputMessageParam has optional type: "message", so we check "type" not in param
-    # to distinguish simple assistant messages (e.g. from Pydantic-AI) from full message params
+    # to distinguish simple assistant messages (e.g. from Pydantic-AI) from full message
+    # params and assistant output messages whose optional type was omitted
     return (
-        param.get("role") == "assistant" and "content" in param and "type" not in param
+        param.get("role") == "assistant"
+        and "content" in param
+        and "type" not in param
+        and not is_response_output_message(param)
     )
 
 
 def is_response_output_message(
     param: ResponseInputItemParam,
 ) -> TypeGuard[ResponseOutputMessageParam]:
+    content = param.get("content", None)
     return (
-        "type" in param
-        and param["type"] == "message"
-        and param["role"] == "assistant"
-        and isinstance(param.get("content", None), list)
+        param.get("type", "message") == "message"
+        and param.get("role") == "assistant"
+        and isinstance(content, list)
         and any(
-            c.get("type", "") in ["output_text", "refusal"]
-            for c in cast(list[dict[str, Any]], param["content"])
+            isinstance(c, dict) and c.get("type", "") in ["output_text", "refusal"]
+            for c in content
         )
     )
 
