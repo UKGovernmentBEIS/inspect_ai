@@ -838,6 +838,64 @@ def test_distribute_citations_preserves_citation_metadata():
     assert citation.internal == {"custom_field": "custom_value"}
 
 
+def test_distribute_citations_non_ascii_latin():
+    """UTF-8 byte offsets from Gemini convert cleanly to char offsets for Latin text."""
+    text = "Café prices in Zürich rose 5%. The Eiffel Tower is 330 m tall."
+    cited = "The Eiffel Tower is 330 m tall."
+    start = text.encode("utf-8").index(cited.encode("utf-8"))
+    end = start + len(cited.encode("utf-8"))
+
+    content: list[Content] = [ContentText(text=text)]
+    citations: list[Citation] = [
+        UrlCitation(
+            url="https://example.com/eiffel",
+            title="Eiffel",
+            cited_text=(start, end),
+        )
+    ]
+
+    result = distribute_citations_to_text_parts(content, citations)
+    assert isinstance(result[0], ContentText)
+    assert result[0].citations is not None
+    assert len(result[0].citations) == 1
+    assert isinstance(result[0].citations[0], UrlCitation)
+    s, e = result[0].citations[0].cited_text
+    assert result[0].text[s:e] == cited
+
+
+def test_distribute_citations_cjk_multiple_sentences():
+    """Multi-byte CJK sentences keep all citations instead of dropping later ones."""
+    sentences = ["北京今天天气很好。", "上海明天可能会下雨。", "广州周末气温明显回升。"]
+    text = "".join(sentences)
+    text_bytes = text.encode("utf-8")
+
+    citations: list[Citation] = []
+    byte_pos = 0
+    for idx, sentence in enumerate(sentences):
+        sent_len = len(sentence.encode("utf-8"))
+        citations.append(
+            UrlCitation(
+                url=f"https://example.com/{idx}",
+                title=f"Source {idx}",
+                cited_text=(byte_pos, byte_pos + sent_len),
+            )
+        )
+        byte_pos += sent_len
+    assert byte_pos == len(text_bytes)
+
+    content: list[Content] = [ContentText(text=text)]
+    result = distribute_citations_to_text_parts(content, citations)
+    assert isinstance(result[0], ContentText)
+    assert result[0].citations is not None
+    assert len(result[0].citations) == 3
+    extracted = [
+        result[0].text[c.cited_text[0] : c.cited_text[1]]
+        for c in result[0].citations
+        if isinstance(c, UrlCitation) and isinstance(c.cited_text, tuple)
+    ]
+    assert extracted == sentences
+
+
 def test_thought_signature_on_tool_call():
     """Test that thought_signature is correctly applied to tool calls, not intermediate text."""
     # Create a mock client
@@ -2552,6 +2610,35 @@ async def test_continuation_citations_after_reasoning() -> None:
 
     assert _citations(output) == [
         ("Alpha", [("https://a", (0, 5))]),
+        ("Bravo", [("https://b", (0, 5))]),
+    ]
+
+
+@pytest.mark.anyio
+async def test_continuation_citations_non_ascii_first_leg() -> None:
+    """Later legs shift by UTF-8 byte length when an earlier leg has non-ASCII text."""
+    output, _, _ = await _generate_with_legs(
+        [
+            _grounded_leg(
+                [Part(text="Café")],
+                "https://a",
+                0,
+                len("Café".encode("utf-8")),
+                FinishReason.CONTINUATION,
+                b"t1",
+            ),
+            _grounded_leg(
+                [Part(text="Bravo")],
+                "https://b",
+                0,
+                5,
+                FinishReason.STOP,
+            ),
+        ]
+    )
+
+    assert _citations(output) == [
+        ("Café", [("https://a", (0, 4))]),
         ("Bravo", [("https://b", (0, 5))]),
     ]
 
