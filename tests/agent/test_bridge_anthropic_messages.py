@@ -553,3 +553,57 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+async def test_search_result_block_in_user_and_tool_result() -> None:
+    from anthropic.types import MessageParam, SearchResultBlockParam
+
+    from inspect_ai._util.content import ContentText
+
+    search_block: SearchResultBlockParam = {
+        "type": "search_result",
+        "source": "https://example.com/a",
+        "title": "Example A",
+        "content": [
+            {"type": "text", "text": "First result."},
+            {"type": "text", "text": "Second result."},
+        ],
+    }
+
+    # Direct conversion
+    converted = content_block_to_contents(search_block)
+    assert converted == [
+        ContentText(
+            text="[Example A](https://example.com/a)\nFirst result.\nSecond result."
+        )
+    ]
+
+    # User message with search_result
+    user_messages: list[MessageParam] = [{"role": "user", "content": [search_block]}]
+    [user_msg] = await messages_from_anthropic_input(user_messages, tools=[])
+    assert isinstance(user_msg, ChatMessageUser)
+    assert user_msg.content == converted
+
+    # Tool result containing search_result
+    tool_messages: list[MessageParam] = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "search", "input": {}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [search_block],
+                }
+            ],
+        },
+    ]
+    [_, _, tool_msg] = await messages_from_anthropic_input(tool_messages, tools=[])
+    assert isinstance(tool_msg, ChatMessageTool)
+    assert tool_msg.content == converted

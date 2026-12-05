@@ -644,11 +644,7 @@ async def messages_from_anthropic_input(
                                 type="unknown", message=shown_text(content)
                             )
                         messages.append(tool_message)
-                    elif (
-                        c["type"] == "text"
-                        or c["type"] == "image"
-                        or c["type"] == "document"
-                    ):
+                    elif c["type"] in ("text", "image", "document", "search_result"):
                         pending_user_content.append(c)
                     else:
                         raise RuntimeError(f"Unexpected input parameter: {c}")
@@ -736,6 +732,10 @@ def content_block_to_contents(
                 return content_block_to_contents(list(c)[0])
         else:
             raise RuntimeError(f"Unsupported document source type: {source['type']}")
+    elif block["type"] == "search_result":
+        header = f"[{block['title']}]({block['source']})"
+        body = "\n".join(item["text"] for item in block["content"])
+        return [ContentText(text=f"{header}\n{body}" if body else header)]
     else:
         raise RuntimeError(f"Unsupported content block type: {block['type']}")
 
