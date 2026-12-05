@@ -1206,8 +1206,8 @@ def _score_answer_worker(
     from sympy.core.cache import clear_cache  # type: ignore[import-untyped]
 
     try:
-        candidates = _answer_candidates(completion)
         try:
+            candidates = _answer_candidates(completion)
             # Parse the answer under each target's own symbol policy (at most
             # one parse per distinct policy) so the pair shares assumptions.
             answers = {
