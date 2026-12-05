@@ -45,7 +45,7 @@ from google.genai.types import (
 )
 from google.genai.types import ToolCall as GeminiToolCall
 from openai.types.chat import ChatCompletionAssistantMessageParam
-from test_helpers.utils import skip_if_no_google
+from test_helpers.utils import skip_if_no_google, skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util._async import tg_collect
@@ -4042,6 +4042,95 @@ def test_should_retry_unrelated_error_not_retried():
 
     assert isinstance(decision, RetryDecision)
     assert not decision.retry
+
+
+@skip_if_trio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streamed", "streamed"])
+async def test_dropped_connection_is_retried_by_inspect(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A connection closed before any response is retried by Inspect and reported.
+
+    google-genai's aiohttp transport (asyncio only) would otherwise retry it
+    itself, after a sleep, with no retry reported.
+    """
+    import inspect_ai.model._model as model_module
+    from inspect_ai.model import get_model
+
+    response = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "hello"}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 6,
+        },
+    }
+    if streaming:
+        body = b"data: " + json.dumps(response).encode() + b"\r\n\r\n"
+        content_type = "text/event-stream"
+    else:
+        body = json.dumps(response).encode()
+        content_type = "application/json"
+    paths: list[str] = []
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1")
+            length = 0
+            for line in head.split("\r\n")[1:]:
+                name, _, value = line.partition(":")
+                if name.strip().lower() == "content-length":
+                    length = int(value)
+            await reader.readexactly(length)
+            paths.append(head.split(" ", 2)[1].split("?")[0])
+            # the first request's connection is closed with no response
+            if len(paths) > 1:
+                writer.write(
+                    (
+                        f"HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n"
+                        f"content-length: {len(body)}\r\nconnection: close\r\n\r\n"
+                    ).encode()
+                    + body
+                )
+                await writer.drain()
+        finally:
+            writer.close()
+
+    retries: list[str] = []
+
+    def record_retry(kind: str = "transient", *args: Any, **kwargs: Any) -> None:
+        retries.append(kind)
+
+    monkeypatch.setattr(model_module, "report_http_retry", record_retry)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    async with server:
+        port = server.sockets[0].getsockname()[1]
+        model = get_model(
+            "google/gemini-2.5-flash",
+            base_url=f"http://127.0.0.1:{port}",
+            api_key="test-key",
+            config=GenerateConfig(max_retries=2, timeout=30),
+            memoize=False,
+            streaming=streaming,
+        )
+        output = await model.generate("Say hello.")
+
+    method = "streamGenerateContent" if streaming else "generateContent"
+    assert paths == [f"/v1beta/models/gemini-2.5-flash:{method}"] * 2
+    assert retries == ["transient"]
+    assert output.completion == "hello"
 
 
 def test_usage_metadata_folds_thoughts_into_output_tokens():
