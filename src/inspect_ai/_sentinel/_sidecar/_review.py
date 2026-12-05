@@ -676,9 +676,10 @@ async def connection_freed(received: ReceivedCall) -> AsyncIterator[None]:
     the checks on them are calls to the sidecar's endpoint for evals, which
     need no slot.
 
-    The slot is taken again once the person's part ends, before Inspect next
-    looks up, fetches, resends or retries the call, also after an error, which
-    may be retried. The wait for it is the sample's waiting time, and the
+    The slot is taken again when the context ends, also after an error, which
+    may be retried. The lookup holds the context open across lookups that find
+    the question still open, which need no slot, and ends it once the sidecar
+    says anything else, before Inspect fetches, resends or retries the call. The wait for it is the sample's waiting time, and the
     call's `timeout` doesn't count it. A cancellation leaves the slot given up,
     so it never waits for another call to give one back. A slot the call
     doesn't hold, as once its connection context has ended, is left alone.

@@ -1995,6 +1995,48 @@ def test_a_sample_ended_while_a_person_decides_doesnt_wait_for_a_connection(
     assert _LOOKED_UP == []
 
 
+def test_a_review_that_fails_while_a_person_decides_holds_the_connection_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The question list is lost on every try, so the lookup finds the call
+    # still awaiting review on each pass, and the review fails once Inspect
+    # stops asking. The call gives up its connection slot for the whole wait,
+    # takes it again once, as the lookup fails, and holds it when the error
+    # leaves the lookup, so a retry would be sent holding it.
+    monkeypatch.setattr(lookup_module, "LOOKUP_RETRY_PAUSE", 0.01)
+    Person("approve").install(monkeypatch)
+    taken_again: list[bool] = []
+    held_after: list[bool] = []
+    take_slot_again = review_module._take_slot_again
+
+    async def counted(received: ReceivedCall, slot: ConnectionSlot) -> None:
+        await take_slot_again(received, slot)
+        taken_again.append(slot.held)
+
+    request_result = lookup_module._request_result
+
+    async def watched(received: ReceivedCall, replied: bool) -> Any:
+        try:
+            return await request_result(received, replied)
+        except Exception:
+            assert received.connection is not None
+            held_after.append(received.connection.held)
+            raise
+
+    monkeypatch.setattr(review_module, "_take_slot_again", counted)
+    monkeypatch.setattr(lookup_module, "_request_result", watched)
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO], questions_lost=100)
+
+    log = _run(stand_in, solver=generate(), fail_on_error=False, time_limit=60)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None and sample.limit is None
+    assert "couldn't be asked for the questions" in sample.error.message
+    assert taken_again == [True]
+    assert held_after == [True]
+
+
 @skip_if_trio
 async def test_a_review_cancelled_by_asyncio_doesnt_wait_for_the_connection() -> None:
     # asyncio's `Task.cancel()` cancels once, so a cancelled review that took

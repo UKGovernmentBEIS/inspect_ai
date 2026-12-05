@@ -1,5 +1,6 @@
 """Asking a sidecar what it decided of an agent call, after every call that went through it, reply or error alike."""
 
+import contextlib
 import sys
 import time
 from datetime import datetime, timezone
@@ -407,7 +408,14 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
     repeats_lost_lookup = handles_reviews or received.reviewed_request_id is not None
     lost_lookups = 0
     answer = Answer({}, 0)
-    with suspend_limits():
+    # The call's connection slot, given up while a person decides. It stays
+    # given up across lookups that find the question still open, which need
+    # no slot, and is taken again once the sidecar says anything else, or the
+    # lookup ends, unless it was cancelled.
+    freed = False
+    async with contextlib.AsyncExitStack() as stack:
+        stack.enter_context(suspend_limits())
+        slot = await stack.enter_async_context(contextlib.AsyncExitStack())
         while True:
             left = timeout_left(received) if provider_has_request else None
             if left is not None and left <= 0:
@@ -465,6 +473,9 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
             check_reviews(received, result)
             _record_totals_so_far(received, answer)
             state = result.get("state")
+            if freed and not (handles_reviews and state == "awaiting_review"):
+                await slot.aclose()
+                freed = False
             if state == "decided":
                 listed = result.get("reviews")
                 if handles_reviews and isinstance(listed, list) and listed:
@@ -502,8 +513,10 @@ async def _request_result(received: ReceivedCall, replied: bool) -> Looked:
                 # wait.
                 provider_has_request = False
                 mark_paused(received)
-                async with connection_freed(received):
-                    await ask_person(received)
+                if not freed:
+                    await slot.enter_async_context(connection_freed(received))
+                    freed = True
+                await ask_person(received)
                 continue
             if (
                 replied
