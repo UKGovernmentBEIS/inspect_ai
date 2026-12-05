@@ -170,6 +170,25 @@ class ComputerUse:
 
 
 @dataclass(frozen=True)
+class ThinkingBinding:
+    """The provider opts the release into dropping thinking blocks that no longer match.
+
+    The newest releases bind each thinking block to the request prefix that
+    produced it and return a 400 when an edited history replays one. The
+    binding-controls beta drops such a block instead. A release that doesn't
+    bind accepts the opt-in (verified live on Claude 4.6 through Fable 5 and
+    on Mythos 5, 5.1 and preview).
+    """
+
+    on_bedrock: bool = False
+    """Whether Bedrock offers the beta for the model.
+
+    The Claude API offers it for every model. Vertex and Foundry offer it for
+    none that has been verified.
+    """
+
+
+@dataclass(frozen=True)
 class ClaudeCapabilities:
     """What a Claude release supports."""
 
@@ -198,6 +217,9 @@ class ClaudeCapabilities:
     Only a model that publishes `allowed_fallback_models` does. The others
     return a 400 for it.
     """
+
+    binding: ThinkingBinding | None = None
+    """Set if the provider opts the release into thinking-block binding controls."""
 
 
 _COMPUTER_2025_01 = ComputerUse("computer_20250124")
@@ -245,6 +267,10 @@ _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
 # 4.8 added the computer toolset
 _CLAUDE_4_8 = replace(_CLAUDE_4_7, computer=_TOOLSET_ACCEPTED)
 _OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
+# a 4.x minor this table doesn't list is assumed to bind thinking blocks, as
+# the newest releases do
+_CLAUDE_4_UNLISTED = replace(_CLAUDE_4_8, binding=ThinkingBinding())
+_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding())
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
@@ -269,27 +295,37 @@ _OPUS_5 = replace(
     thinking=AdaptiveOnly(Off("disabled", "high")),
     computer=_TOOLSET_ACCEPTED,
 )
-# the 5.5 releases reject `computer_20251124` on the Claude API and Vertex
-_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY)
+# the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
+# and bind thinking blocks
+_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY, binding=ThinkingBinding())
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
 _SONNET_5_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("between_tools", "high")),
     computer=_TOOLSET_ONLY,
+    # the one model Bedrock has been verified to offer the beta for
+    binding=ThinkingBinding(on_bedrock=True),
 )
-_HAIKU_5_5 = replace(_OPUS_5, fallbacks=False, computer=_TOOLSET_ONLY)
+_HAIKU_5_5 = replace(
+    _OPUS_5, fallbacks=False, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
+)
+# Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
+# opted in with them.
+_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding())
 # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
 _FABLE_5_2 = replace(
-    _CLAUDE_5, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
+    _FABLE_5_1, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
 )
+# a Claude 5 line this table doesn't list is assumed to bind thinking blocks
+_CLAUDE_5_UNLISTED = _FABLE_5_1
 
-UNPLACED_CLAUDE_4 = _OPUS_4_8
+UNPLACED_CLAUDE_4 = _OPUS_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
 
-A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
+A dotted `claude-sonnet-4.5` is one. It is treated as an unlisted 4.x minor.
 """
 
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
@@ -298,6 +334,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     computer=_TOOLSET_ACCEPTED,
     top_efforts=frozenset({"xhigh", "max"}),
     fallbacks=True,
+    binding=ThinkingBinding(),
 )
 """What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
 
@@ -305,7 +342,14 @@ It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
 `disabled`, the top efforts, fallbacks and the computer toolset. A new model
 therefore works before this table lists it, and the API rejects what the
-model doesn't support.
+model doesn't support. It is also assumed to bind thinking blocks.
+"""
+
+NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
+"""What the native provider assumes of a name with no `claude-<letter>` in it.
+
+A compatible endpoint serving another model is one. It gets no binding
+opt-in, because the opt-in sends a `thinking` setting.
 """
 
 
@@ -337,10 +381,14 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _OPUS_4_7
         case ClaudeModel(major=4, minor=7):
             return _CLAUDE_4_7
-        case ClaudeModel(line="opus", major=4):
+        case ClaudeModel(line="opus", major=4, minor=8):
             return _OPUS_4_8
-        case ClaudeModel(major=4):
+        case ClaudeModel(major=4, minor=8):
             return _CLAUDE_4_8
+        case ClaudeModel(line="opus", major=4):
+            return _OPUS_4_UNLISTED
+        case ClaudeModel(major=4):
+            return _CLAUDE_4_UNLISTED
         case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
             return _OPUS_5_5
         case ClaudeModel(line="opus", major=5):
@@ -353,8 +401,14 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _HAIKU_5_5
         case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
             return _FABLE_5_2
-        case ClaudeModel(major=5):
+        case ClaudeModel(line="fable" | "mythos", major=5, minor=minor) if (
+            minor or 0
+        ) >= 1:
+            return _FABLE_5_1
+        case ClaudeModel(line="fable" | "mythos" | "haiku", major=5):
             return _CLAUDE_5
+        case ClaudeModel(major=5):
+            return _CLAUDE_5_UNLISTED
         case _:
             return None
 

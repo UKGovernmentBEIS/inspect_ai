@@ -233,6 +233,7 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
+    NOT_CLAUDE,
     UNPLACED_CLAUDE_4,
     UNRECOGNIZED_CLAUDE,
     Adaptive,
@@ -256,10 +257,6 @@ from .util import (
     environment_prerequisite_error,
     forced_tool_choice_degraded_metadata,
     is_claude_4_0_model,
-    is_claude_fable_5_1_model,
-    is_claude_haiku_5_5_model,
-    is_claude_opus_5_5_model,
-    is_claude_sonnet_5_5_model,
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
@@ -445,7 +442,6 @@ class _ResolvedCacheTtl(NamedTuple):
 _CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _CLAUDE_NAME = re.compile(r"claude-[a-zA-Z]")
-_KNOWN_CLAUDE_5 = re.compile(r"claude-(?:fable|mythos|opus|sonnet|haiku)-5")
 _CACHE_MISS_WARNING = (
     "anthropic cache diagnostics: cache miss detected (reason: {reason})."
 )
@@ -1633,12 +1629,16 @@ class AnthropicAPI(ModelAPI):
 
         A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
         models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`.
+        can't be read gets `UNPLACED_CLAUDE_4`, and a name with no
+        `claude-<letter>` in it gets `NOT_CLAUDE`.
         """
-        caps = claude_capabilities(parse_claude_model(self.model_family()))
+        family = self.model_family()
+        caps = claude_capabilities(parse_claude_model(family))
         if caps is not None:
             return caps
-        return UNPLACED_CLAUDE_4 if self.is_claude_4() else UNRECOGNIZED_CLAUDE
+        if self.is_claude_4():
+            return UNPLACED_CLAUDE_4
+        return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(family) else NOT_CLAUDE
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1671,52 +1671,31 @@ class AnthropicAPI(ModelAPI):
     def apply_thinking_block_binding(
         self, request: dict[str, Any], betas: list[str]
     ) -> None:
-        """Opt into dropping prefix-mismatched thinking blocks on bound-thinking models.
+        """Opt into dropping thinking blocks whose prefix no longer matches.
 
-        Fable 5.1+, Mythos 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 bind thinking blocks to
-        the request prefix that produced them; solvers legitimately edit history, and without
-        drop_block such an edit fails the replay with a 400. Applied to every
-        request for these models — not only those replaying thinking blocks —
-        so the beta header stays uniform across a task's requests (the batcher
-        submits a single header set per batch). Mythos 5.1 and
-        claude-mythos-preview don't run the binding check but are opted in
-        with the rest of their name patterns. Claude names Inspect doesn't
-        recognise (a new codename, or a version newer than any known release)
-        are assumed to bind as well: models that don't bind accept the opt-in
-        (verified live on Claude 4.6 through Fable 5 and on Mythos 5, 5.1,
-        and preview). Applied on the
-        first-party API and,
-        for Sonnet 5.5 (verified live), on Bedrock: the binding-controls beta
-        arrives per model on bedrock/vertex and is not offered on foundry, so
-        other model/platform pairs stay opted out until verified, and a
-        history edit there can still 400. The API accepts `block_binding`
-        only with adaptive thinking, so Sonnet 5.5's `between_tools` and Haiku
-        5.5's `disabled` (`reasoning_effort="none"`) requests carry the beta
-        header but no binding config, and a history edit before a replayed
-        thinking block can still 400 there. A caller-supplied
-        `extra_body.thinking` shallow-merges over the request body and
-        replaces this binding config.
+        Applied for a release the capability table opts in (see
+        `ClaudeCapabilities.binding`), on a platform that offers the beta.
+        Solvers legitimately edit history, and on a model that binds thinking
+        blocks such an edit fails the replay with a 400 unless `drop_block` is
+        set. Applied to every request for these models, not only those
+        replaying thinking blocks, so the beta header stays uniform across a
+        task's requests (the batcher submits a single header set per batch).
+
+        The API accepts `block_binding` only with adaptive thinking, so a
+        `between_tools` or `disabled` request carries the beta header but no
+        binding config, and a history edit before a replayed thinking block
+        can still 400 there. It can also still 400 on a platform that doesn't
+        offer the beta. A caller-supplied `extra_body.thinking` shallow-merges
+        over the request body and replaces this binding config.
         """
-        family = self.model_family()
-        binds_thinking = (
-            self.is_claude_fable_5_1_or_later()
-            or self.is_claude_opus_5_5_or_later()
-            or self.is_claude_sonnet_5_5_or_later()
-            or self.is_claude_haiku_5_5_or_later()
-            or (
-                # is_claude_latest() also matches non-Claude names (e.g. a
-                # compatible endpoint), which must not have thinking forced on
-                _CLAUDE_NAME.search(family) is not None
-                and (
-                    self.is_claude_latest()
-                    or (self.is_claude_5() and _KNOWN_CLAUDE_5.search(family) is None)
-                )
-            )
-        )
-        binding_offered = not (
-            self.is_bedrock() or self.is_vertex() or self.is_azure()
-        ) or (self.is_bedrock() and self.is_claude_sonnet_5_5_or_later())
-        if binds_thinking and binding_offered:
+        binding = self.claude_capabilities().binding
+        if binding is None:
+            return
+        if self.is_bedrock():
+            binding_offered = binding.on_bedrock
+        else:
+            binding_offered = not (self.is_vertex() or self.is_azure())
+        if binding_offered:
             betas.append(_THINKING_BINDING_BETA)
             # adaptive thinking is the server default for these models (assumed
             # for unrecognised names), so sending it explicitly is accepted
@@ -1781,21 +1760,6 @@ class AnthropicAPI(ModelAPI):
 
     def is_claude_5(self) -> bool:
         return _is_claude_5(self.model_family())
-
-    def is_claude_fable_5_1_or_later(self) -> bool:
-        return is_claude_fable_5_1_model(self.model_family())
-
-    def is_claude_opus_5_5_or_later(self) -> bool:
-        """Opus 5.5 or a later Opus 5 point release."""
-        return is_claude_opus_5_5_model(self.model_family())
-
-    def is_claude_sonnet_5_5_or_later(self) -> bool:
-        """Sonnet 5.5 or a later Sonnet 5 point release."""
-        return is_claude_sonnet_5_5_model(self.model_family())
-
-    def is_claude_haiku_5_5_or_later(self) -> bool:
-        """Haiku 5.5 or a later Haiku 5 point release."""
-        return is_claude_haiku_5_5_model(self.model_family())
 
     def computer_use_toolset(self) -> bool:
         """Whether the computer tool is declared as Anthropic's computer toolset.
