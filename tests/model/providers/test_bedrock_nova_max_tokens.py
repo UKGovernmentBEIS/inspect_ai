@@ -17,6 +17,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai.model import ChatMessageUser, ModelInfo, set_model_info
 from inspect_ai.model._model_info import clear_model_info_cache
+from inspect_ai.model._providers._bedrock_family import NovaReasoningConfig
 
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
@@ -45,7 +46,7 @@ def _nova_high_effort_reasoning(api: BedrockAPI, config: GenerateConfig) -> bool
     """Mirror the gate used in BedrockAPI.generate() for testability."""
     reasoning_cfg = api.reasoning_config(config)
     return (
-        api.is_nova()
+        isinstance(api.family().effort, NovaReasoningConfig)
         and reasoning_cfg.get("reasoningConfig", {}).get("maxReasoningEffort") == "high"
     )
 
@@ -157,6 +158,76 @@ def test_ergo_reasoning_effort_ignored_with_warning(
 
     assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == {}
     assert len(warnings) == (1 if warned else 0)
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "us.openai.gpt-5.6-sol",
+        "us.meta.llama3-3-70b-instruct-v1:0",
+        "mistral.mistral-large-2407-v1:0",
+    ],
+)
+@pytest.mark.parametrize(
+    "effort,warned",
+    [("high", True), ("none", True), (None, False)],
+)
+def test_unrecognized_family_reasoning_effort_ignored_with_warning(
+    model_name: str,
+    effort: Literal["none", "high"] | None,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A family the provider has no effort mapping for says so (#5302)."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_nova_api(model_name)
+
+    assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == {}
+    assert len(warnings) == (1 if warned else 0)
+    assert all(model_name in w and "reasoning_effort" in w for w in warnings)
+
+
+def test_gpt_oss_reasoning_effort_none_does_not_warn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recognized family that sends nothing for `none` is not an ignored setting."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_nova_api("openai.gpt-oss-120b-1:0")
+
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
+    assert warnings == []
+
+
+def test_registered_family_gets_its_effort_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model id that doesn't name its family uses the one registered for it."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    api = _make_nova_api(arn)
+    config = GenerateConfig(reasoning_effort="high")
+
+    assert api.reasoning_config(config) == {}
+    assert len(warnings) == 1 and "set_model_info" in warnings[0]
+
+    set_model_info(arn, ModelInfo(family="openai.gpt-oss-120b-1:0"))
+    try:
+        assert api.reasoning_config(config) == {"reasoning_effort": "high"}
+        assert len(warnings) == 1
+    finally:
+        clear_model_info_cache()
 
 
 def test_unsupported_nova_reasoning_effort_none_does_not_warn(
@@ -560,3 +631,81 @@ def test_claude_read_timeout(
     api = BedrockAPI(model_name=model_name, base_url=None, **model_args)
     config = GenerateConfig(max_tokens=max_tokens)
     assert api.resolved_read_timeout(config) == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("meta.llama3-1-405b-instruct-v1:0", 4096),
+        ("us.meta.llama3-2-90b-instruct-v1:0", 4096),
+        # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
+        ("meta.llama3-70b-instruct-v1:0", 2048),
+        ("meta.llama3-8b-instruct-v1:0", 2048),
+        ("mistral.mistral-large-2407-v1:0", 8192),
+        ("mistral.mistral-7b-instruct-v0:2", 2048),
+        ("us.deepseek.r1-v1:0", 2048),
+    ],
+)
+def test_default_max_tokens_by_family(model_name: str, expected: int) -> None:
+    assert _make_nova_api(model_name).max_tokens() == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        # Claude gets earlier reasoning back as text
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            {"text": "<think>\nthinking it over\n</think>"},
+        ),
+        (
+            "amazon.nova-2-lite-v1:0",
+            {"reasoningContent": {"reasoningText": {"text": "thinking it over"}}},
+        ),
+    ],
+)
+@skip_if_trio
+async def test_reasoning_replay_by_family(
+    monkeypatch: pytest.MonkeyPatch, model_name: str, expected: dict[str, Any]
+) -> None:
+    from inspect_ai._util.content import ContentReasoning, ContentText
+    from inspect_ai.model import ChatMessageAssistant
+
+    captured: dict[str, Any] = {}
+
+    class Client:
+        async def converse(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "output": {
+                    "message": {"role": "assistant", "content": [{"text": "ok"}]}
+                },
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+
+        async def __aenter__(self) -> "Client":
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    api = BedrockAPI(model_name=model_name, base_url=None, streaming=False)
+    monkeypatch.setattr(api.session, "create_client", lambda **kwargs: Client())
+    await api.generate(
+        input=[
+            ChatMessageUser(content="hello"),
+            ChatMessageAssistant(
+                content=[
+                    ContentReasoning(reasoning="thinking it over"),
+                    ContentText(text="hi"),
+                ]
+            ),
+            ChatMessageUser(content="and again"),
+        ],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=2048, cache_prompt=False),
+    )
+    assert captured["messages"][1]["content"][0] == expected
