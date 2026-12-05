@@ -86,6 +86,12 @@ class SnapshotContext:
     strategy enforces it host-side against bytes actually read — never
     against a sandbox-reported size alone — and raises when exceeded."""
 
+    from_source: bool = False
+    """Whether this resume starts from a checkpoint copied from another
+    eval's sample (a checkpoint source). The storage area then also holds
+    the data of the source's later checkpoints, which ``discard_orphans``
+    must delete along with their snapshots."""
+
 
 @dataclass(frozen=True)
 class CommittedSnapshot:
@@ -209,8 +215,11 @@ class SandboxSnapshotStrategy(Protocol):
         planted that no checkpoint file acknowledges. Must raise if the
         latest committed record's snapshot is absent from the adopted
         storage area (the state ``restore`` is about to materialize).
-        For a remote destination the core mirrors whatever the pull
-        brought in and this call removed.
+        With ``ctx.from_source``, also delete every byte of stored data
+        that only the dropped snapshots reference, before ``restore``
+        sends anything into the sandbox. For a remote destination the
+        core mirrors whatever the pull brought in and this call removed,
+        and with ``ctx.from_source`` first ships what it added.
         """
         ...
 

@@ -16,10 +16,19 @@ class _NoopCheckpointer(contextlib.AbstractAsyncContextManager[Checkpointer]):
 
     def __init__(self) -> None:
         self._entered = False
+        self._was_entered = False
 
     @property
     def attempt(self) -> Literal["initial", "resume", "resume_for_scoring"]:
         return "initial"
+
+    @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        return None
+
+    @property
+    def was_entered(self) -> bool:
+        return self._was_entered
 
     @property
     def restored(self) -> ResumeReport | None:
@@ -27,6 +36,7 @@ class _NoopCheckpointer(contextlib.AbstractAsyncContextManager[Checkpointer]):
 
     async def __aenter__(self) -> Checkpointer:
         self._entered = True
+        self._was_entered = True
         return self
 
     async def __aexit__(self, *exc: object) -> None:

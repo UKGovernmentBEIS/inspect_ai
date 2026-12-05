@@ -10,6 +10,8 @@ checkpoints dir under the eval checkpoints dir. The dir holds:
   ``host/`` (host restic repo), and
   ``sandboxes/<name>/`` (per-sandbox restic repos).
 - ``context/`` — restic backup source (host context JSON files).
+- ``source.json`` — the source record, only in a dir seeded from a
+  checkpoint source (see ``_resume_copy.copy_source_payload``).
 
 The optional ``_<retry>`` suffix on the dir name is omitted until
 ``ActiveSample`` exposes the attempt index — see the TODO at the
@@ -37,7 +39,7 @@ from inspect_ai._util.file import local_path
 
 from .._async_fs import async_mkdir
 from ._paths import sample_dir_segment
-from .schemas import Checkpoint, ResticConfig
+from .schemas import Checkpoint, CheckpointSourceRecord, ResticConfig
 from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
 
 logger = getLogger(__name__)
@@ -46,6 +48,9 @@ _M = TypeVar("_M", bound=BaseModel)
 
 
 _CHECKPOINT_FILE_RE = re.compile(r"ckpt-([0-9]+)\.json")
+
+SOURCE_RECORD_FILE = "source.json"
+"""The source record's name, at the top level of a sample checkpoints dir."""
 
 
 def checkpoint_file_id(name: str) -> int | None:
@@ -169,6 +174,56 @@ async def scan_latest_committed_checkpoint(
     return None
 
 
+async def resolve_source_checkpoint_id(
+    sample_checkpoints_dir: str, checkpoint_id: int | None
+) -> int:
+    """The named checkpoint, which must parse; with none named, the latest committed one.
+
+    Raises:
+        ValueError: The named checkpoint is missing or does not parse, or,
+            with none named, the dir holds no committed checkpoint.
+    """
+    if checkpoint_id is None:
+        latest = await scan_latest_committed_id(sample_checkpoints_dir)
+        if latest is None:
+            raise ValueError(
+                f"checkpoint source: no committed checkpoint in {sample_checkpoints_dir}"
+            )
+        return latest
+    try:
+        checkpoint = await _read_checkpoint_file(sample_checkpoints_dir, checkpoint_id)
+    except FileNotFoundError:
+        raise ValueError(
+            f"checkpoint source: checkpoint {checkpoint_id} not found in "
+            f"{sample_checkpoints_dir}"
+        ) from None
+    if checkpoint is None:
+        raise ValueError(
+            f"checkpoint source: checkpoint {checkpoint_id} in "
+            f"{sample_checkpoints_dir} does not parse"
+        )
+    return checkpoint_id
+
+
+async def read_source_record(
+    sample_checkpoints_dir: str,
+) -> CheckpointSourceRecord | None:
+    """The record of the source a sample dir was seeded from; ``None`` if it was not."""
+    try:
+        return await _load_model_json(
+            f"{sample_checkpoints_dir}/{SOURCE_RECORD_FILE}", CheckpointSourceRecord
+        )
+    except FileNotFoundError:
+        return None
+
+
+async def write_source_record(
+    sample_checkpoints_dir: str, record: CheckpointSourceRecord
+) -> None:
+    """Write the sample dir's source record (``source.json``)."""
+    await _write_model_json(f"{sample_checkpoints_dir}/{SOURCE_RECORD_FILE}", record)
+
+
 async def scan_committed_checkpoints(sample_checkpoints_dir: str) -> list[Checkpoint]:
     """Return every checkpoint whose file parses cleanly, in ascending id order.
 
@@ -223,6 +278,10 @@ async def delete_sample_checkpoints_dir(
     interrupted delete leaves at most an older checkpoint behind. The
     host-local staging dir a remote destination stages through is
     cleared too, so fresh provisioning starts from nothing on both sides.
+
+    A source record is kept: a sourced sample must never run fresh, and
+    the record left behind is copied into every later retry, which finds
+    the sample sourced from it.
     """
     await clear_sample_staging_dir(log_location, sample_id, epoch)
     target = sample_checkpoints_dir(eval_dir, sample_id, epoch)
@@ -236,7 +295,16 @@ async def delete_sample_checkpoints_dir(
                 reverse=True,
             ):
                 checkpoint_file.unlink(missing_ok=True)
-            shutil.rmtree(root)
+            if not (root / SOURCE_RECORD_FILE).exists():
+                shutil.rmtree(root)
+                return
+            for child in root.iterdir():
+                if child.name == SOURCE_RECORD_FILE:
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
 
         try:
             await anyio.to_thread.run_sync(rmtree_checkpoints_first)
@@ -252,6 +320,7 @@ async def delete_sample_checkpoints_dir(
         files = []
     bucket, key = s3_bucket_and_key(target)
     prefix_len = len(f"s3://{bucket}/{key}".rstrip("/")) + 1
+    files = [uri for uri in files if uri[prefix_len:] != SOURCE_RECORD_FILE]
     # top-level checkpoint files first (the anchored name pattern rejects
     # any nested path), newest first
     files.sort(

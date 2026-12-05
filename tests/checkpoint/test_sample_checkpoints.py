@@ -11,21 +11,26 @@ from unittest.mock import patch
 
 import pytest
 
-from inspect_ai._util.asyncfiles import get_async_filesystem
+from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
+from inspect_ai.util._checkpoint._async_fs import async_mkdir
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    SOURCE_RECORD_FILE,
     _read_restic_config,
     checkpoint_file_id,
     delete_sample_checkpoints_dir,
     ensure_restic_config,
     ensure_sample_checkpoints_dir,
+    read_source_record,
     sample_checkpoints_dir,
     scan_committed_checkpoints,
     scan_latest_committed_checkpoint,
     write_checkpoint_file,
+    write_source_record,
 )
 from inspect_ai.util._checkpoint._layout.schemas import (
     Checkpoint,
+    CheckpointSourceRecord,
     ResticConfig,
     SnapshotDetails,
 )
@@ -480,6 +485,41 @@ async def test_delete_sample_checkpoints_dir(tmp_path: Path) -> None:
     await delete_sample_checkpoints_dir(  # idempotent
         eval_dir, "s", 0, log_location=log_location
     )
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_delete_sample_checkpoints_dir_keeps_the_source_record(
+    request: pytest.FixtureRequest, tmp_path: Path, remote: bool
+) -> None:
+    """A sourced sample's dir keeps only its record, so later retries see it sourced."""
+    if remote:
+        request.getfixturevalue("mock_s3")
+        eval_dir = f"s3://test-bucket/{tmp_path.name}.checkpoints"
+    else:
+        eval_dir = str(tmp_path / "a.checkpoints")
+    sample_dir = sample_checkpoints_dir(eval_dir, "s", 1)
+    record = CheckpointSourceRecord(
+        log="src.eval", sample_id="s", epoch=1, checkpoint_id=1
+    )
+
+    async with AsyncFilesystem() as fs:
+        await async_mkdir(f"{sample_dir}/restic/host")
+        await fs.write_file(f"{sample_dir}/restic/host/config", b"cfg")
+        await write_checkpoint_file(
+            sample_checkpoints_dir=sample_dir,
+            checkpoint=_checkpoint(
+                checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
+            ),
+        )
+        await write_source_record(sample_dir, record)
+
+        await delete_sample_checkpoints_dir(
+            eval_dir, "s", 1, log_location=str(tmp_path / "a.eval")
+        )
+
+        left = [uri async for uri in fs.iter_files(sample_dir, recursive=True)]
+        assert [uri.rsplit("/", 1)[-1] for uri in left] == [SOURCE_RECORD_FILE]
+        assert await read_source_record(sample_dir) == record
 
 
 async def test_scan_torn_only_checkpoint_file_is_uncommitted(
