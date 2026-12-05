@@ -4146,6 +4146,9 @@ def create_eval_sample(
         epoch=state.epoch,
         input=sample.input,
         choices=sample.choices,
+        choice_state=deepcopy(list(state.choices))
+        if sample.choices or state.choices
+        else None,
         target=sample.target,
         description=sample.description,
         metadata=state.metadata or {},
