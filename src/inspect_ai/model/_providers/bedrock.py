@@ -1146,7 +1146,8 @@ class BedrockAPI(ModelAPI):
                 "'reasoning_effort' setting for this model's family, so it is "
                 "ignored and the model's default applies. If the model id "
                 "doesn't name its family (an inference profile ARN, for "
-                "example), register it with set_model_info().",
+                "example), register its family with "
+                f"set_model_info('{self.model_name}', ModelInfo(family=...)).",
             )
 
         return {}

@@ -219,7 +219,7 @@ def test_registered_family_gets_its_effort_mapping(
     config = GenerateConfig(reasoning_effort="high")
 
     assert api.reasoning_config(config) == {}
-    assert len(warnings) == 1 and "set_model_info" in warnings[0]
+    assert len(warnings) == 1 and f"set_model_info('{arn}'" in warnings[0]
 
     set_model_info(arn, ModelInfo(family="openai.gpt-oss-120b-1:0"))
     try:
