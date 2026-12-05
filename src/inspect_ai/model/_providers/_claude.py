@@ -170,6 +170,14 @@ class ComputerUse:
 
 
 @dataclass(frozen=True)
+class Fallback:
+    """The release accepts the `fallbacks` param."""
+
+    target: str | None = None
+    """A model the release permits as a fallback target, if one is known."""
+
+
+@dataclass(frozen=True)
 class ClaudeCapabilities:
     """What a Claude release supports."""
 
@@ -192,8 +200,8 @@ class ClaudeCapabilities:
     interleaved_thinking: bool = True
     """Whether a thinking request opts into the interleaved thinking beta."""
 
-    fallbacks: bool = False
-    """Whether the Claude API accepts the `fallbacks` param for the model.
+    fallback: Fallback | None = None
+    """Set if the Claude API accepts the `fallbacks` param for the model.
 
     Only a model that publishes `allowed_fallback_models` does. The others
     return a 400 for it.
@@ -249,17 +257,19 @@ _OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
+# Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
+# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
     _OPUS_4_8,
     thinking=AdaptiveOnly(off=None),
-    fallbacks=True,
+    fallback=Fallback("claude-opus-4-8"),
     computer=_TOOLSET_DEFAULT,
 )
 _SONNET_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("disabled")),
-    fallbacks=False,
+    fallback=None,
     computer=_TOOLSET_ACCEPTED,
 )
 # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
@@ -276,9 +286,10 @@ _OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY)
 _SONNET_5_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("between_tools", "high")),
+    fallback=Fallback("claude-sonnet-5"),
     computer=_TOOLSET_ONLY,
 )
-_HAIKU_5_5 = replace(_OPUS_5, fallbacks=False, computer=_TOOLSET_ONLY)
+_HAIKU_5_5 = replace(_OPUS_5, fallback=None, computer=_TOOLSET_ONLY)
 # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
@@ -297,7 +308,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     max_output_tokens=128_000,
     computer=_TOOLSET_ACCEPTED,
     top_efforts=frozenset({"xhigh", "max"}),
-    fallbacks=True,
+    fallback=Fallback(),
 )
 """What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
 
