@@ -501,7 +501,7 @@ pause
 stage "Upload to S3"
 say "The $PUBLISH_WORKFLOW workflow's check job re-checks the build run and its"
 say "attestations; its publish job then uploads all four artifacts to"
-say "s3://inspect-sandbox-tools/ (public-read) after a required reviewer approves"
+say "s3://inspect-sandbox-tools/ (publicly readable) after a required reviewer approves"
 say "the sandbox-tools-release deployment. This machine holds no S3 credentials."
 
 # $1 build run id, $2 version, $3 jq conclusion filter. Matches the publish
