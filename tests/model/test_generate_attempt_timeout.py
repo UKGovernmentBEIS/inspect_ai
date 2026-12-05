@@ -1,6 +1,7 @@
 import anyio
 import pytest
 import tenacity
+from test_helpers.live_models import ANTHROPIC_MODEL
 from test_helpers.utils import skip_if_no_anthropic
 
 from inspect_ai._util.registry import _registry
@@ -21,7 +22,7 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 @skip_if_no_anthropic
 async def test_generate_attempt_timeout() -> None:
-    m = get_model("anthropic/claude-sonnet-5-5")
+    m = get_model(ANTHROPIC_MODEL)
 
     with pytest.raises(tenacity.RetryError):
         await m.generate(
