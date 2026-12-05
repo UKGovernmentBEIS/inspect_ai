@@ -325,7 +325,7 @@ _CLAUDE_5_UNLISTED = _FABLE_5_1
 UNPLACED_CLAUDE_4 = _OPUS_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
 
-A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
+A dotted `claude-sonnet-4.5` is one. It is treated as an unlisted 4.x minor.
 """
 
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
@@ -346,7 +346,7 @@ model doesn't support. It is also assumed to bind thinking blocks.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
-"""What the native provider assumes of a name with no `claude-` in it.
+"""What the native provider assumes of a name with no `claude-<letter>` in it.
 
 A compatible endpoint serving another model is one. It gets no binding
 opt-in, because the opt-in sends a `thinking` setting.

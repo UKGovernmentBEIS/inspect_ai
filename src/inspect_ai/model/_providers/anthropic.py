@@ -1629,8 +1629,8 @@ class AnthropicAPI(ModelAPI):
 
         A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
         models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`, and a name with no `claude-`
-        in it gets `NOT_CLAUDE`.
+        can't be read gets `UNPLACED_CLAUDE_4`, and a name with no
+        `claude-<letter>` in it gets `NOT_CLAUDE`.
         """
         family = self.model_family()
         caps = claude_capabilities(parse_claude_model(family))
