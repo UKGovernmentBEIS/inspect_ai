@@ -334,3 +334,9 @@
     Pairwise ranking scorer (`supposing/pairwise_rank`): places each sample's output among its reference answers by comparing them two at a time against a rubric with an LLM judge, and reports the output's place with a range. The judge can be the model bound to the `grader` role.
   author: "[Supposing](https://github.com/simulplatform-ai)"
   categories: ["Analysis"]
+
+- name: "[STEM Trajectory](https://github.com/apex-mochen/stem-data-lab/tree/5882fce/inspect_extension)"
+  description: |
+    Tool-call scorer with result coverage, error and repetition rates, and source message indices for transcript review.
+  author: "[apex-mochen](https://github.com/apex-mochen)"
+  categories: ["Analysis"]
