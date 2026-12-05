@@ -101,6 +101,22 @@ def _citations_from_support(
     )
 
 
+def _utf8_byte_offset_to_char_offset(text_bytes: bytes, byte_offset: int) -> int:
+    """Convert a UTF-8 byte offset within `text_bytes` to a Unicode character offset.
+
+    If `byte_offset` falls inside a multi-byte UTF-8 character, it is rounded down
+    to the start of that character.
+    """
+    offset = max(0, min(byte_offset, len(text_bytes)))
+    while (
+        offset > 0 and (text_bytes[offset] & 0xC0) == 0x80
+        if offset < len(text_bytes)
+        else False
+    ):
+        offset -= 1
+    return len(text_bytes[:offset].decode("utf-8"))
+
+
 def distribute_citations_to_text_parts(
     content: list[Content],
     global_citations: list[Citation],
@@ -135,13 +151,20 @@ def distribute_citations_to_text_parts(
 
     # Build offset mapping: track start/end positions of each ContentText in global text
     text_part_offsets: list[tuple[int, int, int]] = []  # (start, end, content_index)
+    text_chunks: list[str] = []
     global_offset = 0
 
     for i, part in enumerate(content):
         if isinstance(part, ContentText):
             text_length = len(part.text)
             text_part_offsets.append((global_offset, global_offset + text_length, i))
+            text_chunks.append(part.text)
             global_offset += text_length
+
+    global_text = "".join(text_chunks)
+    global_bytes = global_text.encode("utf-8")
+    total_bytes = len(global_bytes)
+    is_ascii = total_bytes == len(global_text)
 
     # Distribute citations to appropriate ContentText parts
     for citation in global_citations:
@@ -154,16 +177,26 @@ def distribute_citations_to_text_parts(
             continue
 
         cite_start, cite_end = citation.cited_text
+        if is_ascii:
+            char_start, char_end = cite_start, cite_end
+        else:
+            if cite_start < 0 or cite_start >= total_bytes:
+                continue
+            char_start = _utf8_byte_offset_to_char_offset(global_bytes, cite_start)
+            if cite_end <= total_bytes:
+                char_end = _utf8_byte_offset_to_char_offset(global_bytes, cite_end)
+            else:
+                char_end = len(global_text) + (cite_end - total_bytes)
 
         # Find which ContentText part contains this citation
         for part_start, part_end, content_idx in text_part_offsets:
             # Citation starts within or at the boundary of this part
-            if part_start <= cite_start < part_end:
+            if part_start <= char_start < part_end:
                 # Adjust citation indexes to be relative to this part
                 adjusted_citation = UrlCitation(
                     url=citation.url,
                     title=citation.title,
-                    cited_text=(cite_start - part_start, cite_end - part_start),
+                    cited_text=(char_start - part_start, char_end - part_start),
                     internal=citation.internal,
                 )
 
