@@ -160,7 +160,7 @@ async def sandbox_agent_bridge(
             tool in a request would otherwise reach the web through the model
             provider, bypassing the sandbox's own network policy. Pass `True` to
             map to the internal provider of the target model (supported for
-            OpenAI, Anthropic, Gemini, Grok, and Perplexity), or a configuration
+            OpenAI, Anthropic, Gemini, Grok, Perplexity, and OpenRouter), or a configuration
             to use an external provider like Tavily or Exa for models that don't
             support internal search.
         code_execution: Configuration for mapping model internal code_execution

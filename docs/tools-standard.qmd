@@ -12,7 +12,7 @@ tbl-colwidths: [40,60]
 
 The `web_search()` tool provides models the ability to enhance their context window by performing a search. Web searches are executed using a provider. Providers are split into two categories:
 
--   Internal providers: `"openai"`, `"anthropic"`, `"gemini"`, `"grok"`, `"mistral"`, and `"perplexity"` - these use the model's built-in search capability and do not require separate API keys. These work only for their respective model provider (e.g. the "openai" search provider works only for `openai/*` models).
+-   Internal providers: `"openai"`, `"anthropic"`, `"gemini"`, `"grok"`, `"mistral"`, `"perplexity"`, and `"openrouter"` - these use the model's built-in search capability and do not require separate API keys. These work only for their respective model provider (e.g. the "openai" search provider works only for `openai/*` models).
 
 -   External providers: `"tavily"`, `"exa"`, and `"google"`. These are external services that work with any model and require separate accounts and API keys. Note that "google" is different from "gemini" - "google" refers to Google's Programmable Search Engine service, while "gemini" refers to Google's built-in search capability for Gemini models.
 
@@ -111,6 +111,24 @@ For all the options, see Perplexity's [Web Search](https://docs.perplexity.ai/do
 The model decides whether to search. To make it search, set `tool_choice` to `"any"` or `ToolFunction("web_search")`.
 
 Note that when using the "perplexity" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Perplexity models.
+
+### OpenRouter Options
+
+The `web_search()` tool can use OpenRouter's web search server tool when running on `openrouter/*` models. This provider does not require any API keys beyond what's needed for the model itself. The `openrouter` provider options are the parameters of the server tool, such as `engine` and `max_results`. For example:
+
+``` python
+web_search({"openrouter": {"max_results": 5}})
+```
+
+For more details, see [Web Search](https://openrouter.ai/docs/guides/features/server-tools/web-search).
+
+OpenRouter uses the model provider's built-in search when the endpoint serving the request has one, and otherwise its own search engine (Exa by default), which it bills per request. Gemini models use Exa unless `engine` is `"native"`. Endpoints with built-in search list `openrouter:web_search` in their `native_tools` (see `https://openrouter.ai/api/v1/models/<model>/endpoints`). To use only those endpoints, name their providers in the `provider` model arg (by slug, e.g. `-M provider='{"only": ["openai"]}'`). A model with no such endpoint always searches with OpenRouter's engine.
+
+Requests with OpenRouter web search use OpenRouter's Responses API, which returns the searches the model made. Inspect's Anthropic cache breakpoints, and generation options the Responses API does not support (such as `seed`, `stop_seqs`, `frequency_penalty`, `presence_penalty` and `logit_bias`), are not sent with these requests. The model decides whether to search. To make it search when web search is its only tool, set `tool_choice` to `"any"` (`ToolFunction("web_search")` is not supported).
+
+Inspect's cost, and so `cost_limit`, does not include search fees. OpenRouter's search usage and its reported cost (which does) are recorded in the output metadata as `server_tool_use_details` and `openrouter_cost`.
+
+Note that when using the "openrouter" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-OpenRouter models.
 
 ### Tavily Options
 
