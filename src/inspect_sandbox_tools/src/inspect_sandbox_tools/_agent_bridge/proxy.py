@@ -2198,12 +2198,16 @@ async def model_proxy_server(
 
                     # 3. message_delta event with cumulative usage
                     usage = message.get("usage", {})
+                    delta: dict[str, Any] = {
+                        "stop_reason": message.get("stop_reason"),
+                        "stop_sequence": message.get("stop_sequence"),
+                    }
+                    stop_details = message.get("stop_details")
+                    if stop_details is not None:
+                        delta["stop_details"] = stop_details
                     message_delta_data: dict[str, Any] = {
                         "type": "message_delta",
-                        "delta": {
-                            "stop_reason": message.get("stop_reason"),
-                            "stop_sequence": message.get("stop_sequence"),
-                        },
+                        "delta": delta,
                         "usage": {
                             "output_tokens": usage.get("output_tokens", 0),
                         },

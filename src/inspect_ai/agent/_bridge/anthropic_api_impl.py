@@ -15,6 +15,7 @@ from anthropic.types import (
     Message,
     MessageParam,
     OutputTokensDetails,
+    RefusalStopDetails,
     SearchResultBlockParam,
     TextBlockParam,
     ToolReferenceBlockParam,
@@ -24,6 +25,7 @@ from anthropic.types import StopReason as AnthropicStopReason
 from anthropic.types.beta import (
     BetaMessage,
     BetaOutputTokensDetails,
+    BetaRefusalStopDetails,
     BetaRequestMCPServerToolConfigurationParam,
     BetaRequestMCPServerURLDefinitionParam,
     BetaUsage,
@@ -49,7 +51,7 @@ from inspect_ai.model._internal import (
 )
 from inspect_ai.model._message_ids import shown_text
 from inspect_ai.model._model import Model, ModelName
-from inspect_ai.model._model_output import ModelUsage, StopReason
+from inspect_ai.model._model_output import ModelUsage, StopDetails, StopReason
 from inspect_ai.model._providers._anthropic_citations import to_inspect_citation
 from inspect_ai.model._providers.anthropic import (
     _WEB_SEARCH_TOOL_TYPES,
@@ -225,6 +227,11 @@ async def inspect_anthropic_api_request_impl(
         model=output.model,
         role="assistant",
         stop_reason=anthropic_stop_reason(output.stop_reason),
+        stop_details=anthropic_stop_details(
+            output.stop_reason,
+            output.choices[0].stop_details if not output.empty else None,
+            beta=beta,
+        ),
         type="message",
         usage=anthropic_usage(output.usage or ModelUsage(), beta=beta),
     )
@@ -763,6 +770,28 @@ def anthropic_stop_reason(stop_reason: StopReason) -> AnthropicStopReason:
             return "refusal"
         case "unknown":
             return "end_turn"
+
+
+def anthropic_stop_details(
+    stop_reason: StopReason,
+    stop_details: StopDetails | None,
+    beta: bool = False,
+) -> RefusalStopDetails | BetaRefusalStopDetails | None:
+    """Convert inspect-level stop details to the Anthropic refusal stop-details type."""
+    if stop_reason != "content_filter" or stop_details is None:
+        return None
+    category = stop_details.category or (
+        stop_details.categories[0].category if stop_details.categories else None
+    )
+    explanation = stop_details.explanation
+    if category is None and explanation is None and stop_details.type != "refusal":
+        return None
+    details_class = BetaRefusalStopDetails if beta else RefusalStopDetails
+    return details_class.model_construct(
+        type="refusal",
+        category=cast(Any, category),
+        explanation=explanation,
+    )
 
 
 def anthropic_usage(usage: ModelUsage, beta: bool = False) -> Usage | BetaUsage:
