@@ -539,3 +539,24 @@ async def test_assistant_internal_indentation_round_trip() -> None:
         [{"role": "assistant", "content": serialized}]
     )
     assert restored.content == original.content
+
+
+def test_openai_assistant_content_list_has_no_leading_newline() -> None:
+    single = ChatMessageAssistant(content=[ContentText(text="hello")])
+    assert openai_assistant_content(single) == ("hello", {})
+
+    multi = ChatMessageAssistant(
+        content=[ContentText(text="hello"), ContentText(text="world")]
+    )
+    assert openai_assistant_content(multi) == ("hello\nworld", {})
+
+    with_extra_body_reasoning = ChatMessageAssistant(
+        content=[
+            ContentReasoning(reasoning="plan", internal="reasoning"),
+            ContentText(text="hello"),
+        ]
+    )
+    assert openai_assistant_content(with_extra_body_reasoning) == (
+        "hello",
+        {"reasoning": "plan"},
+    )

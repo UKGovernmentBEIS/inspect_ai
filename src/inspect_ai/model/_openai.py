@@ -680,7 +680,7 @@ def openai_assistant_content(
                     content = f"{content}\n{c_reasoning}\n"
 
             elif c.type == "text":
-                content = f"{content}\n{c.text}"
+                content = f"{content}\n{c.text}" if content else c.text
                 if c.internal is not None:
                     content = f"{content}\n<{content_internal_tag(c.internal)}>\n"
 
