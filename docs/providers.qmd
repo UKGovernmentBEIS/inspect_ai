@@ -419,6 +419,33 @@ If you have authorised the CLI then no additional auth is needed for the model A
 
 You can optionally specify a custom `GOOGLE_VERTEX_BASE_URL` to override the default base URL for Vertex.
 
+### Interactions API {#google-interactions-api}
+
+You can route Gemini Developer API (`google/<model>`) and Vertex AI (`google/vertex/<model>`) requests through Google's [Interactions API](https://ai.google.dev/gemini-api/docs/interactions) with `-M interactions_api=true`:
+
+``` bash
+# Gemini Developer API
+inspect eval task.py --model google/gemini-4-hydrogen -M interactions_api=true
+
+# Vertex AI (requires Application Default Credentials and a supported location such as global, us, or eu)
+inspect eval task.py --model google/vertex/gemini-4-hydrogen \
+   -M interactions_api=true -M project=project-12345 -M location=global
+```
+
+Vertex Express Mode API keys are not supported by Vertex AI's Interactions endpoint; authenticate with ADC (`gcloud auth application-default login` or attached service-account credentials).
+
+The following custom model args (`-M`) configure Interactions behavior:
+
+| Option | Description |
+|-----------------------|---------------------------------------------------|
+| `interactions_api` | `true` forces Interactions, `false` forces GenerateContent, and unset (`null`) uses GenerateContent unless an Interactions-only feature (such as a remote MCP server, `interactions_store=true`, `background=true`, or `service_tier`) is active. |
+| `interactions_store` | Store interactions server-side (`true` or `false`, defaults to `false`). When `true`, multi-turn conversations pass `previous_interaction_id` when prior message history and model scope are unchanged, and fall back to full replay if history is edited or compacted. |
+| `background` | Run the interaction asynchronously (`true` or `false`, requires `interactions_store` not `false`) and poll `interactions.get` until completion, cancelling on abort. |
+| `service_tier` | Optional serving tier forwarded directly to the request body (for example `standard`, `flex`, `priority`, or `deferred` on Vertex AI). |
+| `streaming` | Enable or disable SSE streaming (`true`, `false`, or `auto`). |
+
+When `safety_settings` is not specified, Interactions requests disable the four shared harm categories (`dangerous_content`, `harassment`, `hate_speech`, and `sexually_explicit`) with threshold `off`. Any caller-specified `safety_settings` or `extra_body` overrides are forwarded verbatim without backend rewriting. Non-image media inputs (PDF, audio, and video) are sent inline up to the API's 20 MB request limit unless passed as remote `https://`, `gs://`, or `files/` URIs, and server-side tools (`web_search`, `code_execution`, remote MCP servers, `url_context`, `file_search`, and `google_maps`) round-trip automatically.
+
 ### Safety Settings {#safety-settings}
 
 Google models make available [safety settings](https://ai.google.dev/gemini-api/docs/safety-settings) that you can adjust to determine what sorts of requests will be handled (or refused) by the model. The five categories of safety settings are as follows:
