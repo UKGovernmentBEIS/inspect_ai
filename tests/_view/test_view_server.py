@@ -2171,6 +2171,187 @@ def test_fastapi_only_dir_access_policy() -> None:
     assert not asyncio.run(policy.can_read(None, "unsupported://dir/file.eval"))  # type: ignore[arg-type]
 
 
+def _only_dir_policy_allows(policy: Any, file: Path) -> list[bool]:
+    return [
+        asyncio.run(check(None, file.as_uri()))
+        for check in (policy.can_read, policy.can_delete, policy.can_write)
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_fastapi_only_dir_access_policy_rejects_symlinks_out_of_dir(
+    tmp_path: Path,
+) -> None:
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    (logs / "sub").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret")
+    (logs / "sub" / "run.eval").write_text("")
+    (logs / "alias").symlink_to(outside, target_is_directory=True)
+    (logs / "link.eval").symlink_to(outside / "secret.txt")
+    (logs / "inside").symlink_to(logs / "sub", target_is_directory=True)
+    policy = fastapi_server.OnlyDirAccessPolicy(str(logs))
+
+    # through a symlinked directory, or a symlinked file, that leaves the dir
+    assert not any(_only_dir_policy_allows(policy, logs / "alias" / "secret.txt"))
+    assert not any(_only_dir_policy_allows(policy, logs / "alias" / "new.eval"))
+    assert not any(_only_dir_policy_allows(policy, logs / "link.eval"))
+    assert not asyncio.run(policy.can_list(None, (logs / "alias").as_uri()))  # type: ignore[arg-type]
+
+    # real files, files not yet written, and symlinks that stay inside the dir
+    assert all(_only_dir_policy_allows(policy, logs / "sub" / "run.eval"))
+    assert all(_only_dir_policy_allows(policy, logs / "sub" / "new.eval"))
+    assert all(_only_dir_policy_allows(policy, logs / "inside" / "run.eval"))
+    assert asyncio.run(policy.can_list(None, str(logs)))  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_fastapi_only_dir_access_policy_allows_symlinked_log_dir(
+    tmp_path: Path,
+) -> None:
+    # the log dir itself may be a symlink; what matters is where files resolve
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "run.eval").write_text("")
+    link = tmp_path / "logs"
+    link.symlink_to(real, target_is_directory=True)
+    policy = fastapi_server.OnlyDirAccessPolicy(str(link))
+
+    assert all(_only_dir_policy_allows(policy, link / "run.eval"))
+    assert not any(_only_dir_policy_allows(policy, tmp_path / "other" / "run.eval"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_viewer_does_not_follow_symlinks_out_of_log_dir(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    logs.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_bytes(b"outside-secret")
+    (logs / "alias").symlink_to(outside, target_is_directory=True)
+    linked = urllib.parse.quote((logs / "alias" / "secret.txt").as_uri(), safe="")
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        download = client.get(f"/api/log-download/{linked}")
+        delete = client.delete(
+            f"/api/log-delete/{linked}", headers={"X-Inspect-View-Request": "true"}
+        )
+
+    assert download.status_code == 403
+    assert delete.status_code == 403
+    assert secret.read_bytes() == b"outside-secret"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_fastapi_only_dir_access_policy_rejects_wrapped_local_paths(
+    tmp_path: Path,
+) -> None:
+    # a caching wrapper around a local path has the same canonical URI as the
+    # plain path, and must not skip symlink resolution
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    logs.mkdir()
+    outside.mkdir()
+    (outside / "run.eval").write_text("")
+    (logs / "run.eval").write_text("")
+    (logs / "alias").symlink_to(outside, target_is_directory=True)
+    policy = fastapi_server.OnlyDirAccessPolicy(str(logs))
+
+    for wrapper in ("simplecache", "filecache", "blockcache"):
+        for prefix in (f"{wrapper}::file://", f"{wrapper}::"):
+            file = f"{prefix}{logs}/alias/run.eval"
+            for check in (
+                policy.can_read,
+                policy.can_delete,
+                policy.can_write,
+                policy.can_list,
+            ):
+                assert not asyncio.run(check(None, file)), file  # type: ignore[arg-type]
+
+    assert asyncio.run(policy.can_read(None, f"file://{logs}/run.eval"))  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_viewer_does_not_read_wrapped_symlink_out_of_log_dir(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    logs.mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_bytes(b"outside-secret")
+    (logs / "alias").symlink_to(outside, target_is_directory=True)
+    wrapped = urllib.parse.quote(
+        f"simplecache::file://{logs}/alias/secret.txt", safe=""
+    )
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        size = client.get(f"/api/log-size/{wrapped}")
+        headers = client.get(f"/api/log-headers?file={wrapped}")
+
+    assert size.status_code == 403
+    assert headers.status_code == 403
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_viewer_does_not_read_symlinked_flow_or_eval_set(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    (logs / "sub").mkdir(parents=True)
+    (logs / "real").mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside-secret")
+    (logs / "flow.yaml").symlink_to(outside / "secret.txt")
+    (logs / "eval-set.json").symlink_to(outside / "secret.txt")
+    (logs / "sub" / "flow.yaml").symlink_to(outside / "secret.txt")
+    (logs / "real" / "flow.yaml").write_text("name: real")
+    # a symlink that stays inside the log dir keeps working
+    (logs / "sub" / "inner").mkdir()
+    (logs / "sub" / "inner" / "flow.yaml").symlink_to(logs / "real" / "flow.yaml")
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        flow = client.get("/api/flow")
+        sub_flow = client.get("/api/flow", params={"dir": "sub"})
+        eval_set = client.get("/api/eval-set")
+        real_flow = client.get("/api/flow", params={"dir": "real"})
+        inner_flow = client.get("/api/flow", params={"dir": "sub/inner"})
+        no_eval_set = client.get("/api/eval-set", params={"dir": "real"})
+
+    assert flow.status_code == 403
+    assert sub_flow.status_code == 403
+    assert eval_set.status_code == 403
+    assert "outside-secret" not in flow.text + sub_flow.text + eval_set.text
+    assert real_flow.status_code == 200
+    assert real_flow.text == "name: real"
+    assert inner_flow.status_code == 200
+    assert inner_flow.text == "name: real"
+    assert no_eval_set.status_code == 200
+
+
 def test_normalize_uri_preserves_windows_drive() -> None:
     windows_uri = "file://C:/Users/example/logs/run.eval"
     assert normalize_uri(windows_uri) == windows_uri
