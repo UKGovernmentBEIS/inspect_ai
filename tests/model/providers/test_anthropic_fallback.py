@@ -485,6 +485,34 @@ def test_refusal_hint_emitted(hint_warnings: list[str]) -> None:
     assert "cyber" in hint_warnings[0]
 
 
+@pytest.mark.parametrize(
+    "model_name,target",
+    [
+        ("claude-fable-5", "claude-opus-4-8"),
+        ("claude-opus-5", "claude-opus-4-8"),
+        ("claude-opus-5-5", "claude-opus-4-8"),
+        # Sonnet 5.5 rejects `claude-opus-4-8` as a target
+        ("claude-sonnet-5-5", "claude-sonnet-5"),
+        # no target is known for Mythos or a release this provider doesn't list
+        ("claude-mythos-5-1", None),
+        ("claude-saga-5", None),
+        ("claude-saga-6", None),
+    ],
+)
+def test_refusal_hint_names_a_target_the_model_permits(
+    model_name: str, target: str | None, hint_warnings: list[str]
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    _warn_refusal_without_fallback(
+        api, GenerateConfig(), _refusal_output(_refusal_details(), model=model_name)
+    )
+    assert len(hint_warnings) == 1
+    if target is None:
+        assert "--fallback-models" not in hint_warnings[0]
+    else:
+        assert f"(e.g. --fallback-models {target})" in hint_warnings[0]
+
+
 def test_refusal_hint_suppressed_when_fallback_configured(
     hint_warnings: list[str],
 ) -> None:

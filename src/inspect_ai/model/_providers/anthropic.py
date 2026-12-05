@@ -1604,7 +1604,7 @@ class AnthropicAPI(ModelAPI):
                     "fallback_models is not supported with the Anthropic "
                     "Batches API and will be ignored.",
                 )
-            elif not caps.fallbacks:
+            elif caps.fallback is None:
                 warn_once(
                     logger,
                     f"fallback_models is not supported by the model "
@@ -5472,7 +5472,8 @@ def _warn_refusal_without_fallback(
         return
     if normalized_batch_config(config.batch):
         return
-    if not api.claude_capabilities().fallbacks:
+    fallback = api.claude_capabilities().fallback
+    if fallback is None:
         return
     # classifier refusal (stop_details.type == "refusal") distinguishes
     # rescuable safety-classifier declines from other content_filter stops
@@ -5483,13 +5484,13 @@ def _warn_refusal_without_fallback(
     if details is None or details.type != "refusal":
         return
     category = f" (category: {details.category})" if details.category else ""
+    example = f" (e.g. --fallback-models {fallback.target})" if fallback.target else ""
     warn_once(
         logger,
         f"{output.model} declined this request with a safety classifier "
         f"refusal{category}. Such requests can usually be served by a "
-        "fallback model — set the fallback_models generate config "
-        "(e.g. --fallback-models claude-opus-4-8) to retry refused "
-        "requests automatically. Learn more at "
+        f"fallback model — set the fallback_models generate config{example} "
+        "to retry refused requests automatically. Learn more at "
         "https://inspect.aisi.org.uk/fallbacks.html.",
     )
 

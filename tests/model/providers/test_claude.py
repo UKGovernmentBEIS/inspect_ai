@@ -155,7 +155,7 @@ def test_claude_capabilities(
 def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
     caps = claude_capabilities(parse_claude_model(name))
     assert caps is not None
-    assert caps.fallbacks is fallbacks
+    assert (caps.fallback is not None) is fallbacks
 
 
 @pytest.mark.parametrize(
