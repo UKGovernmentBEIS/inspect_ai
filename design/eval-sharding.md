@@ -436,7 +436,7 @@ remote storage. `_publish.py` holds the guards:
   A held lock raises `WriteConflictError`. A lock left by a crashed merge is
   reported, never overridden: the user checks the named process has stopped
   and deletes it. A merged log that is a symbolic link is refused, since the
-  lock would sit beside the link while publication replaced its target.
+  lock would sit beside the link and publication would replace the link.
   Publication is an atomic replace. The lock does not exclude a viewer edit
   of the merged log during a merge.
 - **S3.** No lock. The merged log is published with `IfMatch` on the ETag

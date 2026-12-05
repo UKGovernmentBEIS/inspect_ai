@@ -8,6 +8,7 @@ from typing import Literal
 from unittest import mock
 
 import pytest
+from test_helpers.utils import symlink_or_skip
 
 from inspect_ai._util.atomic_write import atomic_write, atomic_write_bytes
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log, write_eval_log
@@ -241,6 +242,35 @@ class TestAtomicWriteFileMode:
         assert stat.S_IMODE(target.stat().st_mode) == 0o664
         assert target.read_bytes() == b"new"
 
+    def test_existing_mode_applies_before_anything_is_written(
+        self, tmp_path: Path
+    ) -> None:
+        """The temp file is never readable more widely than the target."""
+        target = tmp_path / "private.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o600)
+        umask = os.umask(0o022)
+        try:
+            with atomic_write(str(target)) as f:
+                (temp,) = tmp_path.glob(".inspect_tmp_*")
+                assert stat.S_IMODE(temp.stat().st_mode) == 0o600
+                f.write(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+    def test_error_reading_the_existing_mode_is_raised(self, tmp_path: Path) -> None:
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+
+        with mock.patch("os.lstat", side_effect=OSError(5, "Input/output error")):
+            with pytest.raises(OSError, match="Input/output error"):
+                atomic_write_bytes(str(target), b"new")
+
+        assert target.read_bytes() == b"old"
+        assert not list(tmp_path.glob(".inspect_tmp_*"))
+
     def test_new_file_uses_umask_default(self, tmp_path: Path) -> None:
         """New files use 0o666 & ~umask (matches open(..., 'wb'))."""
         target = tmp_path / "new.dat"
@@ -262,10 +292,11 @@ class TestAtomicWriteFileMode:
         umask = os.umask(0o022)
         try:
             # created with the mode, not loosened then tightened
-            with mock.patch("os.chmod") as chmod:
+            with mock.patch("os.chmod") as chmod, mock.patch("os.fchmod") as fchmod:
                 atomic_write_bytes(str(new), b"x", mode=0o600)
                 atomic_write_bytes(str(existing), b"y", mode=0o600)
             chmod.assert_not_called()
+            fchmod.assert_not_called()
         finally:
             os.umask(umask)
 
@@ -310,29 +341,188 @@ class TestAtomicWriteInterruption:
         assert len(temp_files) == 0, "Ctrl-C should not leak a temp file"
 
 
-class TestAtomicWriteSymlinks:
-    """Writing through a symlinked target updates the referent."""
+def _link_outside(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> tuple[Path, Path]:
+    """Link `name` in a log directory to a file outside it.
 
-    @pytest.mark.skipif(
-        not hasattr(os, "symlink") or sys.platform == "win32",
-        reason="symlink creation is unreliable/privileged on Windows",
+    Skips where the platform does not let this user create links.
+    """
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_bytes(b"original")
+    link = log_dir / name
+    link.unlink(missing_ok=True)
+    symlink_or_skip(link, referent)
+    return link, referent
+
+
+def _assert_replaced_not_followed(
+    link: Path, referent: Path, referent_exists: bool
+) -> None:
+    assert not link.is_symlink() and link.is_file()
+    if referent_exists:
+        assert referent.read_bytes() == b"original"
+    assert [path.name for path in referent.parent.iterdir()] == (
+        ["referent"] if referent_exists else []
     )
-    def test_write_through_symlink_updates_referent(self, tmp_path: Path) -> None:
-        # A symlinked log path should behave like open(path, "wb") did:
-        # follow the link and update the real file, not replace the link
-        # with a regular file.
-        real = tmp_path / "real.log"
-        real.write_bytes(b"old")
-        link = tmp_path / "link.log"
-        link.symlink_to(real)
+    assert not list(link.parent.glob(".inspect_tmp_*"))
+
+
+class TestAtomicWriteSymlinks:
+    """A link at the target is replaced by the file, never written through."""
+
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    def test_link_at_the_target_is_replaced(
+        self, tmp_path: Path, referent_exists: bool
+    ) -> None:
+        link, referent = _link_outside(tmp_path, "link.log", referent_exists)
 
         atomic_write_bytes(str(link), b"new")
 
-        assert link.is_symlink(), "the symlink itself must be preserved"
-        assert real.read_bytes() == b"new", "the referent must be updated"
         assert link.read_bytes() == b"new"
-        # temp file lands next to the real target and is cleaned up
-        assert not list(tmp_path.glob(".inspect_tmp_*"))
+        _assert_replaced_not_followed(link, referent, referent_exists)
+
+    def test_link_at_a_parent_directory_is_followed(self, tmp_path: Path) -> None:
+        real = tmp_path / "real"
+        real.mkdir()
+        log_dir = tmp_path / "logs"
+        symlink_or_skip(log_dir, real, directory=True)
+
+        atomic_write_bytes(str(log_dir / "log.dat"), b"new")
+
+        assert log_dir.is_symlink()
+        assert (real / "log.dat").read_bytes() == b"new"
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows cannot replace a directory link"
+    )
+    @pytest.mark.parametrize("referent", ["directory", "loop"])
+    def test_link_to_a_directory_or_itself_is_replaced(
+        self, tmp_path: Path, referent: str
+    ) -> None:
+        directory = tmp_path / "directory"
+        directory.mkdir()
+        link = tmp_path / "link.log"
+        link.symlink_to(directory if referent == "directory" else link)
+
+        atomic_write_bytes(str(link), b"new")
+
+        assert not link.is_symlink() and link.read_bytes() == b"new"
+        assert list(directory.iterdir()) == []
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_not_inherited_through_a_link(self, tmp_path: Path) -> None:
+        link, referent = _link_outside(tmp_path, "link.log", referent_exists=True)
+        plain = tmp_path / "plain"
+        umask = os.umask(0o077)
+        try:
+            os.chmod(referent, 0o666)
+            atomic_write_bytes(str(link), b"new")
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(link.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+        assert stat.S_IMODE(referent.stat().st_mode) == 0o666
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_not_inherited_from_another_users_file(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "theirs.log"
+        target.write_bytes(b"old")
+        plain = tmp_path / "plain"
+        umask = os.umask(0o077)
+        try:
+            os.chmod(target, 0o666)
+            with mock.patch("os.geteuid", return_value=os.geteuid() + 1):
+                atomic_write_bytes(str(target), b"new")
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_not_inherited_from_a_hard_link(self, tmp_path: Path) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.write_bytes(b"old")
+        target = tmp_path / "linked.log"
+        os.link(elsewhere, target)
+        plain = tmp_path / "plain"
+        umask = os.umask(0o077)
+        try:
+            os.chmod(elsewhere, 0o666)
+            atomic_write_bytes(str(target), b"new")
+            plain.write_bytes(b"new")
+        finally:
+            os.umask(umask)
+
+        assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(plain.stat().st_mode)
+        assert elsewhere.read_bytes() == b"old"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    @pytest.mark.parametrize("entry", ["another user's file", "hard link"])
+    def test_mode_of_a_file_that_is_not_ours_alone_narrows_only(
+        self, tmp_path: Path, entry: str
+    ) -> None:
+        target = tmp_path / "private.log"
+        target.write_bytes(b"old")
+        euid = os.geteuid()
+        if entry == "hard link":
+            os.link(target, tmp_path / "backup.log")
+        else:
+            euid += 1
+        umask = os.umask(0o022)
+        try:
+            os.chmod(target, 0o600)
+            with mock.patch("os.geteuid", return_value=euid):
+                atomic_write_bytes(str(target), b"new")
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+            # wider than the default for a new file: not passed on
+            os.chmod(target, 0o666)
+            if entry == "hard link":
+                os.link(target, tmp_path / "backup2.log")
+            with mock.patch("os.geteuid", return_value=euid):
+                atomic_write_bytes(str(target), b"newer")
+            assert stat.S_IMODE(target.stat().st_mode) == 0o644
+        finally:
+            os.umask(umask)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits")
+    def test_mode_is_set_on_the_open_file_not_by_name(self, tmp_path: Path) -> None:
+        # a mode with an execute bit is never the default for a new file
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o750)
+
+        with mock.patch("os.chmod") as chmod:
+            atomic_write_bytes(str(target), b"new")
+
+        chmod.assert_not_called()
+        assert stat.S_IMODE(target.stat().st_mode) == 0o750
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="simulates Windows on POSIX")
+    def test_no_mode_is_inherited_where_files_have_no_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Windows: no `os.geteuid`, and no `os.fchmod` before Python 3.13
+        target = tmp_path / "existing.dat"
+        target.write_bytes(b"old")
+        os.chmod(target, 0o750)
+        monkeypatch.delattr(os, "geteuid")
+        monkeypatch.delattr(os, "fchmod")
+
+        atomic_write_bytes(str(target), b"new")
+
+        assert target.read_bytes() == b"new"
+        assert stat.S_IMODE(target.stat().st_mode) & 0o111 == 0
 
 
 @pytest.fixture
@@ -374,6 +564,58 @@ class TestRecorderIntegration:
             exclude={"location"}
         )
         assert not list(tmp_path.glob(".inspect_tmp_*"))
+
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    @pytest.mark.parametrize("format", ["eval", "json"])
+    def test_log_write_replaces_a_link_at_the_log_path(
+        self,
+        sample_log: EvalLog,
+        tmp_path: Path,
+        format: Literal["eval", "json"],
+        referent_exists: bool,
+    ) -> None:
+        link, referent = _link_outside(tmp_path, f"log.{format}", referent_exists)
+
+        write_eval_log(sample_log, str(link), format=format)
+
+        _assert_replaced_not_followed(link, referent, referent_exists)
+        written = read_eval_log(str(link), format=format)
+        assert written.eval.task == sample_log.eval.task
+
+    @pytest.mark.parametrize("format", ["eval", "json"])
+    def test_log_is_written_through_a_linked_log_dir(
+        self, sample_log: EvalLog, tmp_path: Path, format: Literal["eval", "json"]
+    ) -> None:
+        real = tmp_path / "real"
+        real.mkdir()
+        log_dir = tmp_path / "logs"
+        symlink_or_skip(log_dir, real, directory=True)
+
+        write_eval_log(sample_log, str(log_dir / f"log.{format}"), format=format)
+
+        assert log_dir.is_symlink()
+        assert [path.name for path in real.iterdir()] == [f"log.{format}"]
+
+    @pytest.mark.parametrize("referent_exists", [True, False])
+    async def test_flush_replaces_a_link_made_since_the_last_flush(
+        self, tmp_path: Path, referent_exists: bool
+    ) -> None:
+        from inspect_ai.log._recorders.eval import ZipLogFile
+
+        log_file = tmp_path / "logs" / "log.eval"
+        log_file.parent.mkdir()
+        log = ZipLogFile(str(log_file))
+        await log.init(None, 0, [])
+        await log.flush(fsync=False)
+        assert log_file.is_file()
+
+        link, referent = _link_outside(tmp_path, "log.eval", referent_exists)
+        await log.flush(fsync=False)
+        _assert_replaced_not_followed(link, referent, referent_exists)
+
+        link, referent = _link_outside(tmp_path, "log.eval", referent_exists)
+        await log.flush(fsync=True)
+        _assert_replaced_not_followed(link, referent, referent_exists)
 
 
 class TestFlushDurability:

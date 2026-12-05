@@ -18,6 +18,7 @@ from ._file import (
     log_files_from_ls,
     without_excluded_dirs,
     without_merged_shards,
+    write_log_dir_file,
     write_log_listing,
 )
 
@@ -422,7 +423,10 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
-            output_fs.put_file(src, dest)
+            if output_fs.is_local():
+                write_log_dir_file(dest, Path(src).read_bytes())
+            else:
+                output_fs.put_file(src, dest)
 
 
 def embed_log_dir(

@@ -292,8 +292,8 @@ This mirrors the streaming pattern already used by `ZipLogFile` during eval exec
 `eval_set()` (`src/inspect_ai/_eval/evalset.py`) orchestrates multiple task/model combinations with built-in retry, progress tracking, and resumability. It's the recommended way to run complex evaluations.
 
 **State tracking:**
-- `.eval-set-id` file — UUID identifying the eval set
-- `eval-set.json` manifest — list of all tasks with their identifiers
+- `eval-set.json` manifest — the eval set ID and the list of all tasks with their identifiers
+- `.eval-set-id` file — a copy of the eval set ID for other tools; Inspect does not read it
 - Individual `.eval` log files per task — each with `eval_set_id` in `EvalSpec`
 
 **Retry mechanism** (`evalset.py:503-520`):

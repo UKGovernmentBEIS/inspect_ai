@@ -18,8 +18,9 @@ from pydantic import BaseModel, JsonValue
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.atomic_write import atomic_write
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, file, filesystem
+from inspect_ai._util.file import exists, file, filesystem, local_path
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.event._event import Event
@@ -200,8 +201,14 @@ async def _convert_log_file(
                     )
 
             temp.seek(0)
-            with file(output_file, "wb") as output:
-                shutil.copyfileobj(temp, output)
+            if filesystem(output_file).is_local():
+                # renamed into place, so a link at the name is not followed;
+                # no fsync, as before
+                with atomic_write(local_path(output_file), fsync=False) as output:
+                    shutil.copyfileobj(temp, output)
+            else:
+                with file(output_file, "wb") as output:
+                    shutil.copyfileobj(temp, output)
 
 
 class ChunkedSample(NamedTuple):

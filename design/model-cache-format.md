@@ -291,7 +291,8 @@ cache root, the file names in it, and symlinks.
   `test_cache_clear_list_and_prune_stay_in_cache_dir`,
   `test_cache_refusals_create_nothing`,
   `test_cache_prune_skips_unresolvable_paths`). The writer runs after the
-  same check; a symlink inside the cache is written through.
+  same check; a symlink at an entry's name inside the cache is replaced by
+  the entry, not written through.
 - Legacy detection reads two bytes and compares them. The header read is
   bounded.
 - A well-formed entry is served as model output. The cache directory is
