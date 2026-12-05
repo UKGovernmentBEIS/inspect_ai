@@ -489,12 +489,12 @@ def test_refusal_hint_emitted(hint_warnings: list[str]) -> None:
     "model_name,target",
     [
         ("claude-fable-5", "claude-opus-4-8"),
-        ("claude-mythos-5-1", "claude-opus-4-8"),
         ("claude-opus-5", "claude-opus-4-8"),
         ("claude-opus-5-5", "claude-opus-4-8"),
         # Sonnet 5.5 rejects `claude-opus-4-8` as a target
         ("claude-sonnet-5-5", "claude-sonnet-5"),
-        # no target is known for a release this provider doesn't list
+        # no target is known for Mythos or a release this provider doesn't list
+        ("claude-mythos-5-1", None),
         ("claude-saga-5", None),
         ("claude-saga-6", None),
     ],

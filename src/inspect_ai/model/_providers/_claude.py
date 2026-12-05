@@ -259,7 +259,8 @@ _OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
 # Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
 # 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
-# assumed for a Claude 5 line this table doesn't list.
+# assumed for Mythos, which is unverified, or for a Claude 5 line this table
+# doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
     _OPUS_4_8,
@@ -367,7 +368,7 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _HAIKU_5_5
         case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
             return _FABLE_5_2
-        case ClaudeModel(line="fable" | "mythos", major=5):
+        case ClaudeModel(line="fable", major=5):
             return _CLAUDE_5
         case ClaudeModel(major=5):
             return _CLAUDE_5_UNLISTED
