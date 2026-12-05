@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import re
+import sys
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, nullcontext
 from copy import deepcopy
@@ -49,6 +50,7 @@ from test_helpers.service_dispatch import (
     dispatching_service,
     serve_beside_failure_monitor,
 )
+from test_helpers.tamper_evident_moto import moto_tamper_evident_store
 from test_helpers.utils import (
     skip_if_no_anthropic,
     skip_if_no_google,
@@ -140,6 +142,7 @@ from inspect_ai.log import EvalLog, read_eval_log, resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._log import EvalSample
 from inspect_ai.log._samples import _sample_active
+from inspect_ai.log._tamper_evident import TamperEvidentStoreError
 from inspect_ai.log._transcript import Transcript, _transcript, transcript
 from inspect_ai.model._call_tools import parse_tool_call
 from inspect_ai.model._chat_message import (
@@ -9922,6 +9925,7 @@ def _run_host_scaffold(
     dialect: HostDialect,
     tmp_path: Path,
     outputs: list[ModelOutput] | None = None,
+    tamper_evident_store: str | None = None,
 ) -> EvalSample:
     log = eval(
         Task(
@@ -9930,6 +9934,7 @@ def _run_host_scaffold(
         ),
         model=get_model("mockllm/model", custom_outputs=outputs or _host_outputs()),
         log_dir=str(tmp_path),
+        tamper_evident_store=tamper_evident_store,
     )[0]
     assert log.status == "success", log.error
     read = read_eval_log(log.location)
@@ -9937,6 +9942,110 @@ def _run_host_scaffold(
     sample = resolve_sample_attachments(read.samples[0], "full")
     assert_message_ids(sample)
     return sample
+
+
+async def test_host_tool_stores_before_it_runs() -> None:
+    """A bridged host tool gets the tamper-evident store's tool boundary before it runs."""
+    order: list[str] = []
+
+    def run_tool(**_: Any) -> str:
+        order.append("tool")
+        return "contents"
+
+    tool = AsyncMock(side_effect=run_tool)
+    boundary = AsyncMock(side_effect=lambda: order.append("boundary"))
+    bridge = sandbox_bridge_with_tool(tool, None, require_proposal=False)
+
+    with patch("inspect_ai.agent._bridge.sandbox.host_tool.store_boundary", boundary):
+        await call_host_tool(bridge)("host", "read_file", {"path": "x"})
+
+    assert order == ["boundary", "tool"]
+
+
+async def test_host_tool_store_failure_fails_the_sample() -> None:
+    """A failed store write before a bridged host tool fails the sample, and the tool does not run."""
+    tool = AsyncMock(return_value="contents")
+    error = TamperEvidentStoreError("The store refused the write.")
+    bridge = sandbox_bridge_with_tool(tool, None, require_proposal=False)
+
+    with (
+        patch(
+            "inspect_ai.agent._bridge.sandbox.host_tool.store_boundary",
+            AsyncMock(side_effect=error),
+        ),
+        pytest.raises(TamperEvidentStoreError),
+    ):
+        await call_host_tool(bridge)("host", "read_file", {"path": "x"})
+
+    tool.assert_not_awaited()
+    assert bridge._failure is error
+
+
+async def _one_at_a_time(funcs: list[Callable[[], Awaitable[Any]]]) -> list[Any]:
+    return [await func() for func in funcs]
+
+
+@pytest.mark.parametrize("serial", [False, True], ids=["parallel", "serial"])
+def test_host_tools_against_tamper_evident_store(
+    serial: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bridged host tools with the tamper-evident store on.
+
+    The bridge sets `message_id` on a finished host tool event when the
+    scaffold's next request arrives. Parallel calls finish before that
+    request's boundary, so the update is in the same record as the
+    completion. Called one at a time, the second call's boundary stores the
+    first call complete, and the later update is flagged as a late version
+    (an open question in the plan).
+    """
+    if serial:
+        monkeypatch.setattr(sys.modules[__name__], "tg_collect", _one_at_a_time)
+    with moto_tamper_evident_store() as store:
+        for key, value in store.env(store.evalhost).items():
+            monkeypatch.setenv(key, value)
+        _run_host_scaffold(
+            "plain", "completions", tmp_path, tamper_evident_store=store.url
+        )
+        report = store.tamper_check(tmp_path)
+    assert report.samples_compared == 1
+    assert [f.kind for f in report.findings] == (
+        ["late_event_version"] * 2 if serial else []
+    )
+
+
+@pytest.mark.usefixtures("fake_sentinel")
+def test_bridged_human_decision_against_tamper_evident_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `human()` decision at a bridged host tool's `tool_call` stage, with the tamper-evident store on.
+
+    The host tool's boundary stores the decision's `SentinelEvent`, which has
+    no pending state. The scaffold's next request then sets its
+    `covered_message` (`_record_covered`), so the update comes in a later
+    record and gives `late_event_version` on an honest run (documented in
+    design/tamper-evident-logs-findings.md).
+    """
+    from sentinel.test_sentinel_human import Panel, h_ask
+
+    Panel("approve", "fine").install(monkeypatch)
+    with moto_tamper_evident_store() as store:
+        for key, value in store.env(store.evalhost).items():
+            monkeypatch.setenv(key, value)
+        log = eval(
+            Task(
+                dataset=[Sample(input="Read both files twice.")],
+                solver=host_scaffold("plain"),
+                sentinel=[h_ask("tool_call", ["approve", "reject"], times=1)],
+            ),
+            model=get_model("mockllm/model", custom_outputs=_host_outputs()),
+            log_dir=str(tmp_path),
+            tamper_evident_store=store.url,
+        )[0]
+        assert log.status == "success", log.error
+        report = store.tamper_check(tmp_path)
+    assert report.samples_compared == 1
+    assert [f.kind for f in report.findings] == ["late_event_version"]
+    assert "sentinel event" in report.findings[0].message
 
 
 @pytest.mark.parametrize("mode", ["plain", "filter", "approval"])

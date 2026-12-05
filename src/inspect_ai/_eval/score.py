@@ -72,6 +72,9 @@ from inspect_ai.log._headline import headline_metric_ref, resolve_headline_metri
 from inspect_ai.log._log import EvalMetricDefinition, EvalSample, EvalScorer
 from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
+from inspect_ai.log._tamper_evident import RescoreRecordWriter, store_from_url
+from inspect_ai.log._tamper_evident._records import latest_marker
+from inspect_ai.log._tamper_evident._writer import rescore_nonce
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
 from inspect_ai.model._model import Model, ModelRoles, get_model
@@ -116,6 +119,7 @@ def score(
     action: ScoreAction | None = None,
     display: DisplayType | None = None,
     copy: bool = True,
+    tamper_evident_store: str | None = None,
 ) -> EvalLog:
     """Score an evaluation log.
 
@@ -142,6 +146,13 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+           tamper-evident log, as `eval()` takes it. The rescore writes its
+           new scores and events there, so tamper-check finds no
+           evidence of tampering in the rescored log.
+           Requires the eval's nonce in the `INSPECT_TAMPER_EVIDENT_NONCE`
+           environment variable. Experimental: not yet a stable API; may
+           change without notice.
 
     Returns:
        Log with scores yielded by scorer.
@@ -166,6 +177,7 @@ def score(
                 model_roles=model_roles,
                 action=action,
                 copy=copy,
+                tamper_evident_store=tamper_evident_store,
             )
         )
     else:
@@ -176,6 +188,7 @@ def score(
                 model_roles=model_roles,
                 action=action,
                 copy=copy,
+                tamper_evident_store=tamper_evident_store,
             ),
             log,
             scorers,
@@ -256,6 +269,7 @@ async def score_async(
     display: DisplayType | None = None,
     copy: bool = True,
     samples: Callable[[int], AsyncContextManager[EvalSample]] | None = None,
+    tamper_evident_store: str | None = None,
     *,
     _log_scorers: bool = False,
 ) -> EvalLog:
@@ -290,12 +304,20 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+         tamper-evident log, as `eval()` takes it. The rescore writes its new
+         scores and events there before each sample is yielded back, so
+         tamper-check finds no evidence of tampering in the rescored log.
+         Requires the eval's nonce in the
+         `INSPECT_TAMPER_EVIDENT_NONCE` environment variable. Experimental:
+         not yet a stable API; may change without notice.
 
     Returns:
        Log with scores yielded by scorer.
     """
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
+    nonce = rescore_nonce() if tamper_evident_store is not None else None
 
     # Resolve scorers and their score names once, before any sample is scored.
     # When appending, the header is validated and the names it records count as
@@ -397,6 +419,17 @@ async def score_async(
     if not display_type_initialized():
         init_display_type(display or "plain")
 
+    tamper_evident = (
+        await RescoreRecordWriter.start(
+            store_from_url(tamper_evident_store),
+            log.eval.eval_id,
+            nonce,
+            action,
+        )
+        if tamper_evident_store is not None and nonce is not None
+        else None
+    )
+
     # collect metrics from EvalLog (they may overlap w/ the scorer metrics,
     # that will be taken care of in eval_results). For append, the new scorer
     # uses its own metrics -- the original eval's metrics are already baked
@@ -444,6 +477,7 @@ async def score_async(
                     active_model,
                     active_roles,
                     action,
+                    tamper_evident,
                     score_names=score_names,
                 )
 
@@ -537,6 +571,9 @@ async def score_async(
             headline_metric_ref(resolved_headline) if resolved_headline else None
         )
 
+    if tamper_evident is not None:
+        await tamper_evident.close(log.results)
+
     return log
 
 
@@ -624,6 +661,7 @@ async def _run_score_task(
     model: Model,
     model_roles: dict[str, Model | list[Model]],
     action: ScoreAction,
+    tamper_evident: RescoreRecordWriter | None = None,
     score_names: list[str] | None = None,
 ) -> Tuple[dict[str, SampleScore], list[str]]:
     state, target, resolved_sample = task_state_from_sample(
@@ -671,7 +709,10 @@ async def _run_score_task(
                 )
             )
 
+    latest = latest_marker(sample.events)
     async with span(name=SCORERS_SPAN_NAME):
+        if tamper_evident is not None:
+            transcript()._event(tamper_evident.marker(latest))
         if not_scored is not None:
             # said in the scorers' span, where the scores would be, which an
             # overwrite replaces and an append adds to; the warning is recorded
@@ -721,7 +762,8 @@ async def _run_score_task(
     # calls (scoring keeps error calls), which the scoring transcript condensed
     # into its own attachments; bring both to the state of the sample they join
     scoring_transcript = transcript()
-    new_events = list(scoring_transcript.events[len(resolved_sample.events) :])
+    scored_events = list(scoring_transcript.events[len(resolved_sample.events) :])
+    new_events = scored_events
     if attachment_state(sample) == "full":
         new_events = resolve_event_calls(new_events, scoring_transcript.attachments)
     else:
@@ -735,6 +777,15 @@ async def _run_score_task(
             if hash in call_refs
         )
         sample.attachments = attachments
+
+    if tamper_evident is not None:
+        await tamper_evident.write_sample(
+            sample.id,
+            sample.epoch,
+            latest.rescore if latest else None,
+            results,
+            resolve_event_calls(scored_events, scoring_transcript.attachments),
+        )
 
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)

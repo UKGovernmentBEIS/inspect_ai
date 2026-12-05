@@ -1,0 +1,461 @@
+---
+title: Tamper-Evident Logs
+llms-description: Storing a copy of each sample's events in a tamper-evident store (an S3 bucket) while an eval runs, then checking .eval files against it with inspect log tamper-check.
+---
+
+::: {.callout-important appearance="simple"}
+Tamper-evident logs are experimental. The option, the store layout and the output of `inspect log tamper-check` are not yet a stable API and can change without notice.
+:::
+
+## Overview
+
+An eval log (a `.eval` file) can be changed after it is written, either by someone with write access to the log directory or by the eval process itself if it is compromised while it runs. Tamper-evident logs let you detect such changes.
+
+While an eval runs, each sample writes its events to a *tamper-evident store*: an S3 bucket in a separate AWS account, where the eval host can add objects but cannot change or delete them. A sample writes to the store at the following points:
+
+-   Before each model call sends its request.
+-   Before each set of tool calls starts.
+-   At the end of the sample, after scoring.
+
+At each of these points the sample waits until S3 confirms the write. Model and tool calls after the sample is logged (for example in a scanner or an `on_sample_end` hook) write nothing to the store. Later, you can use the `inspect log tamper-check` command to compare the `.eval` files with the tamper-evident store and report each difference.
+
+The store protects two things: each sample's events, and the set of samples in the `.eval` files. It does not protect anything else in the log, for example the metrics, the eval header, the sample summaries, metadata or tags. If the checker finds no evidence of tampering, a score or a metric can still be changed (see [What Is Not Protected](#what-is-not-protected)).
+
+Below we'll cover what tamper-evident logs do and don't protect, how to set up the tamper-evident store, and how to run evals and check their logs for evidence of tampering.
+
+## What Is Protected
+
+Tamper-evident logs protect against the following:
+
+-   **Edits to a finished log.** If someone changes a sample's events (its score events included), deletes or adds a sample, or replaces the `.eval` file with the file of another eval, `inspect log tamper-check` will report it. Putting back a copy of the same file from before a rescore is not reported (see [What Is Not Protected](#what-is-not-protected)). The original events remain in the tamper-evident store.
+
+-   **Edits by a compromised eval process.** Events that the store confirmed before the compromise can't be changed. If the process changes them in its local copy, the `.eval` file will no longer match the store.
+
+-   **Lost samples.** Each sample attempt writes a closing record at its end. If a sample has a closing record but isn't in the `.eval` file, the checker reports `missing_sample`. The eval closing record lists each sample in the `.eval` file when the eval finished. Each one must still be in it, and the file must have no other sample (`unstored_sample`), including a sample member that the eval would never write (Inspect reads every `samples/*.json` member of the file, but the eval writes only `samples/<id>_epoch_<epoch>.json`). For a retry, the list includes the samples that it copied from the earlier eval's log. The exception is an eval that stopped before it finished its `.eval` file (see [What Is Not Protected](#what-is-not-protected) below).
+
+## What Is Not Protected
+
+There are also a number of things that tamper-evident logs do not protect against:
+
+-   **Anything the process writes after it is compromised.** A compromised process can write false events to the store, using the correct secret for its eval. Events that the sample recorded after its last confirmed write (but before the compromise) are also not protected.
+
+-   **A whole fake eval.** A compromised eval host can write the records of an eval that never ran. The checker reports it only if no `.eval` file has its eval id.
+
+-   **An attempt or eval that stops writing.** A compromised process can stop writing before a closing record. The checker lists the attempt or eval as `stopped`, but does not compare a stopped attempt's events with the `.eval` file. A sample with no closed attempt makes the result inconclusive (see [Checking Logs for Tampering](#checking-logs-for-tampering)).
+
+-   **A sample that a retry stopped running.** A retry's `.eval` file can keep the earlier eval's copy of a sample that the retry stopped writing. The checker compares that copy with the records of the nearest earlier eval that closed the sample, so the retry's own stored events for the sample are not compared (its attempt is listed as `stopped`).
+
+-   **Samples deleted from the `.eval` file of an eval that stopped.** If an eval stopped before it finished its `.eval` file, a sample deleted from that file shows up as a `not_logged` line rather than a finding. A sample that such a retry copied from the earlier eval's log does not show up at all, because only the eval closing record lists those samples.
+
+-   **Rescores by a holder of the eval's nonce.** Anyone who has the eval's nonce and can add to the store can write a rescore with any scores. A nonce that you hand out works for every later rescore of that eval, and a process that was compromised during the run already knows it. The checker lists each rescore, but does not vouch for it.
+
+-   **A rescored file put back to its copy from before the rescore.** If someone replaces a rescored `.eval` file with its copy from before the rescore (or from before a later rescore), the copy still matches the original run's records, and the checker finds nothing. The rescore shows only as a `rescored` line.
+
+-   **A reused sample from before a rescore.** If a retry was not rescored, a sample that it reused from an earlier eval can be replaced with that eval's copy from before or after one of the eval's rescores, and the checker finds nothing.
+
+-   **A deleted `.eval` file of an eval that a later eval names.** This shows up as a `prior_without_file` line rather than a finding. Note that eval-host keys can forge such a later eval.
+
+-   **Everything except the events and the set of samples.** The checker checks each sample's events and which samples the `.eval` file has. It does not check other fields. For example, someone can change a sample's `scores` field (but not its score events), the sample summaries, the eval's status, stats, results and metrics, the eval spec and plan, metadata, tags, the score reductions, invalidation, `log_updates`, or the eval's error, and the checker finds nothing.
+
+-   **Logs in the `.json` format.** The checker reads only `.eval` files. It ignores a `.json` log in the log directory, so it finds nothing in a `.json` copy of a log with edited scores.
+
+::: {.callout-important appearance="simple"}
+No findings shows that the `.eval` file matches what was stored. It does not show that the run was honest.
+:::
+
+See [Tamper-check edge cases](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/tamper-evident-logs-findings.md#tamper-check-edge-cases) in the design notes for the details of these cases.
+
+## Store Setup
+
+To set up the tamper-evident store you'll use two AWS accounts:
+
+-   The bucket's account, which holds the bucket and the checker's role.
+-   The eval hosts' account, which holds the eval hosts and their role.
+
+People who can sign in to an eval host must not be able to change the bucket's settings. AWS allows a request from another account only when both the bucket policy and the caller's own IAM policy allow it (see [cross-account policy evaluation](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_evaluation-logic-cross-account.html)). This means that the eval hosts' role needs an `Allow` in both the bucket policy and its own IAM policy.
+
+Here are the steps required to create the store:
+
+1.  In the bucket's account, create the bucket with Object Lock in COMPLIANCE mode (this also turns on versioning). Set the retention period to the length of time that you must keep the records. Until the period ends, nobody can delete a stored version or make the retention shorter.
+
+    ``` bash
+    aws s3api create-bucket --bucket my-tamper-evident-store --region us-east-1 \
+      --object-lock-enabled-for-bucket
+    aws s3api put-object-lock-configuration --bucket my-tamper-evident-store \
+      --object-lock-configuration '{"ObjectLockEnabled": "Enabled",
+        "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 365}}}'
+    ```
+
+    For a region other than `us-east-1`, you'll also need to pass `--create-bucket-configuration LocationConstraint=<region>`.
+
+    Keep the default Object Ownership setting (`BucketOwnerEnforced`). With this setting, the bucket's account owns each record that the eval hosts add (see [Object Ownership](https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html)).
+
+2.  In the eval hosts' account, create the `eval-host` role with an IAM policy that can only add objects and read the Object Lock settings. The eval gets these credentials using the usual AWS credential chain (for example `AWS_PROFILE` or the instance role).
+
+    ``` json
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": "s3:PutObject",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*"
+        },
+        {
+          "Effect": "Allow",
+          "Action": "s3:GetBucketObjectLockConfiguration",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store"
+        }
+      ]
+    }
+    ```
+
+3.  Add a bucket policy. Its first statement refuses a put without `If-None-Match` (without this statement, a put can add a second version of an object). The second refuses a put that names SSE-S3, SSE-KMS or DSSE-KMS encryption (the `s3:x-amz-server-side-encryption` header), so each record uses the bucket's default encryption, which the checker can read (without this statement, someone who can add to the store can add a record encrypted with another KMS key, which stops the checker; see [Checking Logs for Tampering](#checking-logs-for-tampering)). Inspect does not name an encryption when it writes a record. The other two statements let the eval hosts' role add objects and read the Object Lock settings. Replace `111122223333` with the ID of the eval hosts' account, and `eval-host` with the name of their role.
+
+    ``` json
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Sid": "RequireIfNoneMatch",
+          "Effect": "Deny",
+          "Principal": "*",
+          "Action": "s3:PutObject",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*",
+          "Condition": {"Null": {"s3:if-none-match": "true"}}
+        },
+        {
+          "Sid": "DenyEncryptionHeaders",
+          "Effect": "Deny",
+          "Principal": "*",
+          "Action": "s3:PutObject",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*",
+          "Condition": {"Null": {"s3:x-amz-server-side-encryption": "false"}}
+        },
+        {
+          "Sid": "EvalHostPut",
+          "Effect": "Allow",
+          "Principal": {"AWS": "arn:aws:iam::111122223333:role/eval-host"},
+          "Action": "s3:PutObject",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*"
+        },
+        {
+          "Sid": "EvalHostReadObjectLock",
+          "Effect": "Allow",
+          "Principal": {"AWS": "arn:aws:iam::111122223333:role/eval-host"},
+          "Action": "s3:GetBucketObjectLockConfiguration",
+          "Resource": "arn:aws:s3:::my-tamper-evident-store"
+        }
+      ]
+    }
+    ```
+
+    Don't allow the eval hosts' role anything else. The [start check](#start-check) fails if the role can read or delete a record.
+
+4.  In the bucket's account, create a read-only role for the checker. Within the bucket's account, the role's own IAM policy is enough:
+
+    ``` json
+    {
+      "Version": "2012-10-17",
+      "Statement": [
+        {
+          "Effect": "Allow",
+          "Action": [
+            "s3:ListBucketVersions",
+            "s3:GetBucketObjectLockConfiguration"
+          ],
+          "Resource": "arn:aws:s3:::my-tamper-evident-store"
+        },
+        {
+          "Effect": "Allow",
+          "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+          "Resource": "arn:aws:s3:::my-tamper-evident-store/*"
+        }
+      ]
+    }
+    ```
+
+### Store Layout
+
+The store location is a bucket and an optional prefix (`s3://<bucket>/<prefix>`). Under the prefix, each eval has a folder named by its eval id, and each sample attempt has a folder named by its sample id, epoch and attempt number. Rescores go under `rescores/`:
+
+``` default
+<bucket>/<prefix>/
+├── <eval-id>/
+│   ├── start                      # written before the first sample starts
+│   ├── <sample-id>.<epoch>/
+│   │   └── <attempt>/
+│   │       ├── 1                  # one record per write: 1, 2, 3, ...
+│   │       ├── 2
+│   │       └── closing            # written at the end of the attempt
+│   └── closing                    # written after the .eval file is finished
+└── rescores/
+    └── <eval-id>/
+        └── <rescore-id>/
+            ├── start
+            ├── <sample-id>.<epoch>    # one record per rescored sample
+            └── closing
+```
+
+The sample id is URL-encoded in the key. A sample that `retry_on_error` runs again gets a new attempt folder. For example, here are the keys under the prefix after a run with three samples:
+
+``` default
+DDFJFT9DJ3jySnhqgPWDVy/closing
+DDFJFT9DJ3jySnhqgPWDVy/s0.1/1/1
+DDFJFT9DJ3jySnhqgPWDVy/s0.1/1/2
+DDFJFT9DJ3jySnhqgPWDVy/s0.1/1/closing
+DDFJFT9DJ3jySnhqgPWDVy/s1.1/1/1
+DDFJFT9DJ3jySnhqgPWDVy/s1.1/1/2
+DDFJFT9DJ3jySnhqgPWDVy/s1.1/1/closing
+DDFJFT9DJ3jySnhqgPWDVy/s2.1/1/1
+DDFJFT9DJ3jySnhqgPWDVy/s2.1/1/2
+DDFJFT9DJ3jySnhqgPWDVy/s2.1/1/closing
+DDFJFT9DJ3jySnhqgPWDVy/start
+```
+
+See [Rescoring](#rescoring) for the rescore records.
+
+::: {.callout-note appearance="simple"}
+Use one prefix in the bucket for each log directory. The checker reports every eval under its prefix that has no `.eval` file in the log directory, so evals from other log directories must not share the prefix.
+:::
+
+## Running Evals
+
+To enable tamper-evident logs, pass the location of the tamper-evident store when you run an eval. For example:
+
+``` bash
+inspect eval ctf.py --model openai/gpt-6-luna \
+  --tamper-evident-store s3://my-tamper-evident-store/team-a
+```
+
+Or from Python:
+
+``` python
+eval("ctf.py", model="openai/gpt-6-luna",
+     tamper_evident_store="s3://my-tamper-evident-store/team-a")
+```
+
+The `eval_set()` function and `inspect eval-set` command take the same option, and use it for each retry that they run. If you don't provide the option, the eval writes nothing to the tamper-evident store.
+
+### Start Check
+
+Before the first sample starts, the eval runs a series of checks against the store:
+
+1.  It writes its first record.
+2.  It writes the record again (S3 must refuse).
+3.  It tries to read and delete the record (S3 must refuse).
+4.  It reads the Object Lock settings (they must be COMPLIANCE).
+
+If any check fails, the eval fails.
+
+The eval also requires `log_samples` and `log_realtime` (both on by default). If either is off, the eval refuses to start with an error, before any task runs.
+
+### Errors and Cancellation
+
+If a write fails with a network error, throttling or a server error, the S3 client tries it up to 8 times. The waits between tries add up to at most about 70 seconds. Each try can also take up to the client's connect and read timeouts (60 seconds each by default). If every try reaches both timeouts, a failing write takes about 17 minutes. The client tries fewer times when many writes fail at once. If the write still fails (or fails for another reason), the eval fails regardless of what `fail_on_error` says. This includes a write that S3 refuses because the object already exists.
+
+The one exception is the eval closing record, which the eval writes after its `.eval` file is finished. If that write cannot be confirmed, the eval keeps its status (for example `success`), and Inspect logs a warning that names the eval id and the error. If the record is absent from the store, the checker lists the eval as `stopped`. (The record can still exist, for example when the put reached S3 but its response was lost.)
+
+When an eval is cancelled or stops on an error, each other sample that has already been scored still writes its closing record and is logged. Before its closing record, the sample waits up to 5 seconds for its `on_sample_event` hooks, then runs the hooks of any events still queued. A cancel during this wait stops the sample before its closing record (the checker lists it as `stopped`). As without the store, if the sample's attempt had already ended in a cancel (for example, because another sample's error stopped the eval), its queued event hooks run shielded from the cancel, and its terminal hooks and scanners keep their existing shields for unsuccessful outcomes, so the cancel waits for them. A sample that is cancelled or reaches its time limit during a write will finish that write first. Note that if S3 fails, the eval waits while the S3 client retries each of these writes.
+
+### Retries
+
+The log does not record the store location, so you'll need to provide it again when you retry an eval with `eval_retry()` or `inspect eval-retry`. For example:
+
+``` bash
+inspect eval-retry logs/2026-11-22T10-00-00_ctf_abc.eval \
+  --tamper-evident-store s3://my-tamper-evident-store/team-a
+```
+
+`eval_set()` and `task_retry_attempts` retry a failed eval within the same run, and use the store location that the run was given. However, when you run `eval_set()` again to retry the evals of an earlier run, you need to provide the store location again.
+
+A sample that a retry reuses from the earlier eval is not written again. Rather, the retry's start record names the earlier eval, its eval closing record lists the sample with the others in its `.eval` file, and the checker compares the sample with the records of the eval that ran it (the earlier eval, or an eval before it when the earlier eval was also a retry).
+
+When using `retry_on_error`, the failed attempt keeps its records in the store and has no closing record. The checker lists it as `stopped` and does not report it as a finding.
+
+By default, `eval_set()` deletes the `.eval` file of a failed attempt after its retry (the `retry_cleanup` option). The checker lists the failed attempt's eval as `prior_without_file` rather than as a finding. It still uses that eval's records to check the samples that the retry reused.
+
+### Rescoring
+
+A rescore writes its records with the eval's secret (the nonce), which only the eval and the store have. To rescore a tamper-evident log:
+
+1.  With the checker's read-only credentials, read the eval's nonce from its start record:
+
+    ``` bash
+    inspect log tamper-check --nonce <eval-id> --store s3://my-tamper-evident-store/team-a
+    ```
+
+    The command prints only the nonce. Anyone with the nonce and add rights to the store can rescore the eval, so give it only to the host that runs the rescore.
+
+2.  On that host, put the nonce in the `INSPECT_TAMPER_EVIDENT_NONCE` environment variable, and pass the store location to `inspect score` (or to `score()`). The eval hosts' credentials are enough to add the records. For example:
+
+    ``` bash
+    export INSPECT_TAMPER_EVIDENT_NONCE=<nonce from step 1>
+    inspect score logs/2026-11-22T10-00-00_ctf_abc.eval --scorer match \
+      --action append --tamper-evident-store s3://my-tamper-evident-store/team-a
+    ```
+
+    Or from Python:
+
+    ``` python
+    os.environ["INSPECT_TAMPER_EVIDENT_NONCE"] = "<nonce from step 1>"
+    score(log, match(), action="append",
+          tamper_evident_store="s3://my-tamper-evident-store/team-a")
+    ```
+
+    `inspect score` takes the nonce only from the environment variable, never from an option, and fails before it scores if the variable is not set.
+
+The rescore writes a start record, one record for each sample with its new scores and the events that its scorers added, and a closing record with the new results. It also adds an info event that names the rescore to each sample's new scorer events, so the rescored `.eval` file says which rescores were applied. Both `--action append` and `--action overwrite` work, as does `--stream`, and you can rescore a rescored log again.
+
+If a store write or a scorer fails, `inspect score` (or `score()`) stops with the error and does not change the input `.eval` file. `inspect log tamper-check` lists that rescore as `stopped`, which is not a finding (a rescore that could not write its start record is not listed). If `inspect score --stream` was writing to a new file, delete that file if it exists: the checker reports findings on it.
+
+The checker rebuilds the expected samples from the original run's records and then applies each rescore that the samples name, in order, in the same way that `inspect score` does. A sample can name only rescores of its own eval, or, for a sample that a retry reused, rescores of the earlier evals that the sample came through. The samples of a rescored file must all name the same latest rescore. If you write the rescored log to a new file, the checker checks both the original and the rescored file.
+
+If you rescore without the store location, the rescore is not stored, and the checker reports `event_mismatch` for each sample of the rescored file.
+
+A retry of a rescored log reuses its samples along with their rescores, and the checker checks them in the same way. A sample that the retry runs again cannot name a rescore of the earlier eval.
+
+## Checking Logs for Tampering
+
+Use the `inspect log tamper-check` command to check a log directory against the tamper-evident store. Run it with the read-only credentials of the checker, and always take the store location from your own configuration, never from a `.eval` file. For example:
+
+``` bash
+inspect log tamper-check logs --store s3://my-tamper-evident-store/team-a
+```
+
+You can also set the store location using the `INSPECT_TAMPER_CHECK_STORE` environment variable. Be sure to run the checker on a host that the eval hosts cannot control. The checker reads only the `.eval` files in the log directory, not `.json` logs.
+
+If the command cannot read or parse a record, or cannot rebuild a sample's events from its records, it stops with an error that names the record (or the sample attempt) and reports no findings. S3 refusing the read causes this (for example `AccessDenied`, `NoSuchBucket`, a record in an archive storage class, or a record encrypted with a KMS key that the checker cannot use), as does a server error (HTTP 5xx) after the S3 client's retries, and a record that Inspect did not write. A forged event row that a later version of the same event replaced can instead stop the command with a traceback; it still exits with 1. Anyone who can add to the store, including someone with the eval hosts' keys, can stop the command this way. If S3 was unavailable, run the command again; otherwise, treat the named record as forged.
+
+### Results
+
+The command prints one of three results on its last lines:
+
+-   **No evidence of tampering.** The command found no finding, and no sample in the store stopped before completion. It exits with 0. A sample attempt that stopped before its first write has no records. If its eval has a closing record, the closing record lists the attempt, and the checker lists the attempt as `stopped` and the sample as inconclusive. If its eval has no closing record, the checker cannot see the attempt.
+-   **No evidence of tampering, but N samples inconclusive.** The command found no finding, but N samples in the store stopped before completion, or are listed as `not_logged`. A sample stays inconclusive unless a later retry of its eval closed it. The command lists each one on an `inconclusive` line. It exits with 0.
+-   **Evidence of tampering detected.** The command found at least one finding. It exits with 1.
+
+Here is the output for a clean run with three samples:
+
+``` default
+1 eval(s), 3 sample(s) compared, 0 finding(s).
+No evidence of tampering.
+Checked against the tamper-evident store: each sample's events, and which samples the .eval files have.
+Not checked: everything else, including .json logs, the eval header (status, stats, results and metrics), each sample's scores, messages, output, error, metadata and tags outside its events, and the sample summaries.
+No evidence of tampering does not show that the run was honest.
+```
+
+Here the eval host was killed while sample `s1` ran. The store has no closing record for the eval or for the sample:
+
+``` default
+stopped K3KZYhJTCTCvtzBWCGJa8t: No closing record: cut short, or its host stopped writing.
+stopped K3KZYhJTCTCvtzBWCGJa8t/s1.1/1: No closing record: cut short, or its host stopped writing.
+inconclusive K3KZYhJTCTCvtzBWCGJa8t/s1.1: Stopped before completion, or not in the .eval file of a stopped eval.
+1 eval(s), 2 sample(s) compared, 0 finding(s).
+No evidence of tampering, but 1 sample inconclusive.
+Checked against the tamper-evident store: each sample's events, and which samples the .eval files have.
+Not checked: everything else, including .json logs, the eval header (status, stats, results and metrics), each sample's scores, messages, output, error, metadata and tags outside its events, and the sample summaries.
+No evidence of tampering does not show that the run was honest.
+```
+
+Lines that start with `stopped`, `not_logged`, `inconclusive`, `prior_without_file`, `rescored` or `original_results` may appear before the count. These lines are not findings, and they do not change the exit code. For a rescored log, the checker lists each rescore with the time that S3 received its start record (for a record uploaded in parts, the time that its upload started) and its action, followed by the original results of the eval:
+
+``` default
+rescored X8V4zZ... by LumFze... at 2026-11-25T15:41:22+00:00 (append)
+rescored X8V4zZ... by Q2bnxT... at 2026-11-25T15:44:09+00:00 (overwrite)
+original_results X8V4zZ...: includes accuracy=1.0, includes stderr=0.0
+```
+
+See the [Output Reference](#output-reference) below for what each line means.
+
+### Findings
+
+When the command finds evidence of tampering, it prints one line for each finding, consisting of the kind of finding, the eval id or record key, and a message. When an `event_mismatch` names an event that differs, a diff of that event follows, from the version in the store (`---`) to the version in the `.eval` file (`+++`). The diff shows at most 40 lines. An `event_mismatch` for events added or removed at the end of the sample has no diff. The store side of the diff can show content that was later redacted from the log. For example, here the model's answer was changed in the `.eval` file:
+
+``` default
+event_mismatch hbK7GvQg8JMCtbnVnGeqEQ/s0.1/1: Event 5 (model oCJH33Vjxz85G2qrgWV6ou) differs in ['output'].
+    --- store
+    +++ .eval
+    @@ -88,5 +88,5 @@
+             "logprobs": null,
+             "message": {
+    -          "content": "Default output from mockllm/model",
+    +          "content": "a different answer",
+               "id": "ECBjWX3j8f6XtnUDhxPfVg",
+               "metadata": null,
+
+1 eval(s), 3 sample(s) compared, 1 finding(s).
+Evidence of tampering detected.
+
+```
+
+In this next example, someone used the eval host's keys to add a record to the store after the eval. They don't know the eval's secret (the nonce), as it is in the store's records, which the eval host's keys cannot read. Note that the list of record numbers is shortened here:
+
+``` default
+nonce VbcjdG.../s0.1/1/16: Nonce differs from the start record's.
+record_count VbcjdG.../s0.1/1: Closing record counts 15 records, store has [1, 2, ..., 16].
+
+1 eval(s), 1 sample(s) compared, 2 finding(s).
+Evidence of tampering detected.
+```
+
+To see the original events of a sample, you can read its records from the tamper-evident store. See [Store Layout](#store-layout) for the keys.
+
+Each record is a JSON object with a `version` field: the store format version of the Inspect that wrote it (currently 1). The checker reads records of every version from 1 to its own, so you can check older records with a newer Inspect, also when one store or one rescore chain holds records of several versions. If a record has a later version than your Inspect reads, the command stops with an error that names the record and its version: upgrade Inspect to check it. Anyone who can add to the store can also stop the command this way.
+
+### Output Reference
+
+The following lines are listed in the output but are not findings, and do not change the exit code:
+
+| Line | What it means | What to do |
+|------------------------|------------------------------------|------------------------------------|
+| `stopped` | The store has no closing record for this eval, sample attempt or rescore (`rescores/<eval-id>/<rescore-id>`). A cancel, an error in another sample, a crash, a retry, or the attempt's own failed write to the store (the eval's error names it) cuts a run short. A compromised host can also stop writing. The checker still checks each record that the eval or attempt wrote. It does not compare a stopped attempt's events with the `.eval` file. A sample with a stopped attempt and no closed attempt in its eval counts as inconclusive. | Make sure that you know why the run stopped. If you do not, treat what the eval or attempt did as not checked. |
+| `not_logged` | The sample attempt wrote its closing record, but the sample is not in the `.eval` file. Shown only for an eval with no closing record whose `.eval` file has the status `started`. The sample counts as inconclusive. | If the eval host crashed or was killed, this is expected: Inspect writes samples to the `.eval` file in groups. Otherwise, someone may have deleted the sample from the file. |
+| `inconclusive` | A sample in the store that stopped before completion (it has a `stopped` attempt and no closed attempt in its eval), or a `not_logged` sample. A sample that a later retry of the eval closed is not listed. | Make sure that you know why the run stopped. If you do not, treat the sample as not checked. |
+| `prior_without_file` | No `.eval` file has this eval id, and a later eval names this eval as its prior eval. `eval_set()` deletes such files after a retry (`retry_cleanup`). | Make sure that you ran the later eval as a retry of this eval. Eval-host keys can forge the later eval, so a deleted `.eval` file can also show this way. |
+| `rescored` | The store has a rescore of this eval, with the time that S3 received its start record (or started its upload, for a record uploaded in parts) and its action (`append` or `overwrite`). | Make sure that you know who ran each rescore. Anyone with the eval's nonce and add rights to the store can write one. |
+| `original_results` | The results in the eval's closing record, before any rescore. | Compare them with the rescored results. |
+
+The following lines are findings. Each finding makes the command exit with 1:
+
+| Finding | What it means | What to do |
+|------------------------|------------------------------------|------------------------------------|
+| `settings` | The bucket does not have Object Lock in COMPLIANCE mode, or the checker cannot read the Object Lock settings. The checker does not read the bucket policy: an overwrite that got through shows as `overwrite`. | Fix the bucket with the steps in [Store Setup](#store-setup). While a setting was wrong, someone could change or delete records. |
+| `overwrite` | A record has more than one version, or a delete marker. The checker uses the earliest version. | Find out who could write or delete in the bucket. |
+| `missing_start` | The store has records under this eval id, but no start record. The checker checks nothing else for this eval, and does not compare its `.eval` file. | Treat the records as forged. The eval writes its start record before any other record. |
+| `nonce` | A record's nonce differs from the eval's start record's. This includes the records of a rescore. The eval host's keys cannot read the nonce from the store. | Treat the record as forged. |
+| `record_count` | The sample records of an attempt with a closing record are not numbered 1, 2, 3 and so on up to the count in the closing record. | Treat the extra records, or the closing record, as forged. |
+| `late_event_version` | A record has a new version of an event that an earlier record stored complete. | An agent that calls [bridged tools](agent-bridge.qmd#bridged-tools) one at a time causes this in an honest run. So does a `human()` decision on a bridged host tool call at the sentinel's `tool_call` stage. Otherwise, treat the new version as a change to an event that the store confirmed. |
+| `malformed_record` | A key that the eval never writes. The record is not read. | Treat the record as forged. |
+| `unlisted_attempt` | The store has records of a sample attempt that the eval closing record does not list. | Treat the attempt as written by someone other than the eval. |
+| `unstored_eval` | A `.eval` file in the log directory has an eval id with no records under the store prefix. | Make sure that the store prefix is correct and that the eval ran with `tamper_evident_store`. A merged shard log (`merge_eval_log_shards()` or `inspect log merge-shards`) has an eval id of its own and causes this. Otherwise, treat the file as not checked. |
+| `missing_eval_file` | The store has an eval with an eval closing record or a closed sample attempt, but no `.eval` file in the log directory has its eval id. | Make sure that the log directory and the store prefix match. An eval run with `log_format="json"` causes this, because the checker reads only `.eval` files. So does a shard merge with `delete_shards` (`inspect log merge-shards --delete-shards`), for each deleted shard. Otherwise, someone deleted or moved the `.eval` file (the viewer's delete included). |
+| `unstored_sample` | A sample in the `.eval` file has no attempt with a closing record in the store, for this eval or for the earlier evals that a retry reused samples from, or the eval closing record does not list it as in the `.eval` file. Also a sample member of the `.eval` file under a name that the eval never writes (it writes `samples/<id>_epoch_<epoch>.json`); a full read of the log returns that member, and it is not compared. Also a sample member whose own id or epoch differs from the sample it is stored as (compared as JSON, so `1` and `"1"` differ). | A failed write to the store during a sample causes this in an honest run. The sample then has an error in the `.eval` file. So does a retry that copies a sample into its `.eval` file, fails to write the sample's summary, and still finishes, a recovered log of a crashed eval, for the samples that were running when the eval crashed, and `inspect log convert-chunked`, for each chunk member (with `missing_sample`). Otherwise, someone added the sample. |
+| `missing_sample` | A sample with a closing record in the store, or a sample that the eval closing record lists, is not in the `.eval` file. | `inspect log convert-chunked` causes this for each sample (with `unstored_sample` for each chunk member). Otherwise, someone deleted the sample. |
+| `event_mismatch` | A sample's events differ from the events rebuilt from the store (after the rescores that the sample names, if any: the message says `after rescores`). The message names the first event that differs, and a diff of that event follows it. When the only difference is events added or removed at the end, the message gives the two event counts and has no diff. | `inspect score` without the store location (even when the scores stay the same), `inspect log exclude`, `inspect log zero` and `edit_score()` (which add a score edit event), and a warning logged from a worker thread during the sample, cause this in an honest run. So does a run with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`) that moves events out of memory, when tool call arguments are nested about 235 to 245 levels deep: the events rebuilt from the store replace the most deeply nested content of the model event's `call` with `<max nesting depth exceeded>`, and the `.eval` file keeps it. So does a failed write to the store while a retry runs a sample again that the earlier eval completed with an error (the message says `reused from`): check the eval's errors for a failed write before treating it as a change. Otherwise, someone changed the events. |
+| `missing_rescore` | A sample names a rescore that is not in the store, that has no record of the sample, or that rescores another eval (one that the sample's copy did not come through). The sample is not compared. | Treat the sample as changed. |
+| `rescore_mismatch` | The samples of a `.eval` file name different latest rescores of the eval. A rescore rescores every sample. | Someone replaced a sample with a copy from before or after a rescore. |
+
+## Limitations
+
+Tamper-evident logs currently have the following known limits:
+
+-   **What a `stopped` line means.** Both an honest cancel or crash and a compromised host that stops writing leave a `stopped` line. The checker does not decide which one occurred, and the same applies to `not_logged`.
+
+-   **Honest runs with a missing closing record.** A failed write to the store during a sample results in `unstored_sample` for a run that was not changed. If a retry is running a sample again that the earlier eval completed with an error, the result is an `event_mismatch` instead, because the checker compares the retry's copy with the earlier eval's records. If the failed write is one of the sample's last writes (its last events or its closing record), the sample is not in the `.eval` file, the eval stops with status `error`, and the checker lists the attempt as `stopped` with no finding. Similarly, after a failed write of the eval closing record (after the `.eval` file is finished), the checker lists the eval as `stopped`.
+
+-   **A recovered log of a crashed eval.** `eval_retry`, an `eval_set()` retry and `inspect log recover` recover a crashed eval's log into `<name>-recovered.eval`, from its sample buffer and with the crashed eval's id. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the checker lists the crashed eval as `stopped` and reports `unstored_sample` for each of those samples. The file stays when `inspect log recover` writes it, when an `eval_retry` fails, when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set()` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does `eval_set()` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then gives no finding.
+
+-   **A retry that cannot write a copied sample's summary.** If a retry copies a sample into its `.eval` file, fails to write the sample's summary, and still finishes, its eval closing record does not list the sample, and the checker reports `unstored_sample` for a run that was not changed.
+
+-   **Other changes after the run.** A tool that changes a sample's events or the set of samples after the run causes findings, just as a hand edit does. For example, `inspect log exclude`, `inspect log zero` and `edit_score()` give `event_mismatch` for each sample they change (they add a score edit event). `inspect log convert-chunked` gives `unstored_sample` for each chunk member and `missing_sample` for each sample. A merged shard log gives `unstored_eval`, and a merge with `--delete-shards` also gives `missing_eval_file` for each deleted shard. Merged shard logs and samples removed during the run are not yet handled.
+
+-   **Deeply nested content.** If a sample's content is nested deeper than about 250 levels (in tool call arguments, `store().set()` values or metadata), Inspect logs the sample with its content removed, and the checker reports `event_mismatch` for it. If sample or score metadata is nested about 251 levels or deeper, the eval stops with an error, because the sample's closing record cannot be written to the store.
+
+-   **Checkpoint resume.** The checker does not check a resumed sample's restored state against the earlier eval's records.
+
+-   **Cost of a check.** The checker reads every record of every eval under the prefix, using one S3 request for each record.
+
+-   **Events that skip the sample buffer.** A warning logged from a worker thread during a sample can cause an event to skip the local sample buffer, in which case it never reaches the store. An event that the sample buffer cannot insert (for example, because the disk is full) also never reaches the store. The checker will then report an `event_mismatch` for a run that was not changed.
+
+-   **Stopping can wait for a failing write.** With the store on, a cancelled or stopped eval waits for each store write already started, including the S3 client's retries of a failing write. If S3 fails, one write can take up to about 17 minutes (see [Errors and Cancellation](#errors-and-cancellation)).
