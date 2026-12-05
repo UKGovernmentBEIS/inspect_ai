@@ -2563,7 +2563,7 @@ def _write_bridge_model_service_request(method: str, **params: Any) -> str:
 
 def _read_bridge_model_service_response(
     request_id: str, method: str
-) -> tuple[bool, Any]:
+) -> "tuple[bool, Any]":
     from json import JSONDecodeError, load
 
     responses_dir = _bridge_model_service_service_dir("responses")

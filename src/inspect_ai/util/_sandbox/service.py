@@ -900,7 +900,7 @@ class SandboxService:
                 dump(request_data, f)
             return request_id
 
-        def _read_{self._name}_response(request_id: str, method: str) -> tuple[bool, Any]:
+        def _read_{self._name}_response(request_id: str, method: str) -> "tuple[bool, Any]":
             from json import JSONDecodeError, load
 
             responses_dir = _{self._name}_service_dir("{RESPONSES_DIR}")
