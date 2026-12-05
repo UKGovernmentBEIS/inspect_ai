@@ -718,15 +718,40 @@ class AnthropicAPI(ModelAPI):
         # during credential refresh would also fail other samples. Bedrock,
         # Vertex and ANTHROPIC_AUTH_TOKEN credentials don't come from the key
         # hooks, so those keep the default rebuild.
-        if (
-            not isinstance(self.client, AsyncAnthropic)
-            or self.client.auth_token
-            or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-        ):
+        client = self._client_refreshed_in_place()
+        if client is None:
             await super().refresh_credentials()
             return
         super().initialize()
-        self.client.api_key = self.api_key
+        client.api_key = self.api_key
+
+    def _client_refreshed_in_place(self) -> AsyncAnthropic | None:
+        """The client whose key `refresh_credentials()` updates in place, or None when it rebuilds the client."""
+        if (
+            isinstance(self.client, AsyncAnthropic)
+            and not self.client.auth_token
+            and not os.environ.get("ANTHROPIC_AUTH_TOKEN")
+        ):
+            return self.client
+        return None
+
+    async def _refresh_after_batch_auth_failure(self, ex: Exception) -> bool:
+        """Refresh credentials after a batch API call fails authentication.
+
+        False, so the error stands, for other errors, when no API key override
+        hook could supply a new key, or when the refresh would rebuild the
+        client, which would close the one the batcher holds.
+        """
+        from inspect_ai.hooks._hooks import has_api_key_override
+
+        if not (
+            self.is_auth_failure(ex)
+            and has_api_key_override()
+            and self._client_refreshed_in_place() is not None
+        ):
+            return False
+        await self.refresh_credentials()
+        return True
 
     @override
     async def aclose(self) -> None:
@@ -1378,6 +1403,7 @@ class AnthropicAPI(ModelAPI):
                         self.should_retry,
                         qualified_model_name=self.qualified_model_name,
                     ),
+                    refresh_credentials=self._refresh_after_batch_auth_failure,
                 )
             head_message = await self._batcher.generate_for_request(request)
         elif streaming:

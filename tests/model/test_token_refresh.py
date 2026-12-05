@@ -19,6 +19,7 @@ from test_helpers.utils import skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util._async import tg_collect
+from inspect_ai._util.background import set_background_task_group
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry, registry_lookup
 from inspect_ai.dataset import Sample
@@ -1387,3 +1388,163 @@ async def test_grok_batch_refresh_during_multi_call_operation(
         assert len(clients) == 2
         assert clients[0].closed
         assert not clients[1].closed
+
+
+class _AnthropicBatchServer:
+    """Anthropic Message Batches API that expires the current key at one step."""
+
+    BASE_URL = "https://proxy.example/anthropic"
+    BATCH_PATH = "/v1/messages/batches/msgbatch_1"
+
+    def __init__(self, expire_at: str, renewed_token: str = "new-token") -> None:
+        self.expire_at = expire_at
+        self.renewed_token = renewed_token
+        self.token = "old-token"
+        self.keys_by_step: dict[str, list[str]] = {}
+        self.rejected_keys: list[str] = []
+        self._expired: set[str] = set()
+        self._custom_ids: list[str] = []
+
+    def respond(self, request: httpx2.Request) -> httpx2.Response:
+        step = self._step(request)
+        key = request.headers["authorization"].removeprefix("Bearer ")
+        self.keys_by_step.setdefault(step, []).append(key)
+        if step == self.expire_at and not self._expired:
+            self._expired.add(key)
+            self.token = self.renewed_token
+        if key in self._expired:
+            self.rejected_keys.append(key)
+            return httpx2.Response(401, json={"error": {"message": "expired"}})
+        if step == "create":
+            body = json.loads(request.content)
+            self._custom_ids.extend(r["custom_id"] for r in body["requests"])
+            return httpx2.Response(200, json=self._batch_info())
+        if step == "check":
+            return httpx2.Response(200, json=self._batch_info())
+        line = {
+            "custom_id": self._custom_ids[0],
+            "result": {"type": "succeeded", "message": _ANTHROPIC_MESSAGE},
+        }
+        return httpx2.Response(200, content=json.dumps(line) + "\n")
+
+    def _step(self, request: httpx2.Request) -> str:
+        if request.method == "POST":
+            return "create"
+        if request.url.path.endswith("/results"):
+            return "results"
+        return "check"
+
+    def _batch_info(self) -> dict[str, Any]:
+        return {
+            "id": "msgbatch_1",
+            "type": "message_batch",
+            "processing_status": "ended",
+            "request_counts": {
+                "processing": 0,
+                "succeeded": 1,
+                "errored": 0,
+                "canceled": 0,
+                "expired": 0,
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-02T00:00:00Z",
+            "ended_at": "2026-01-01T00:00:01Z",
+            "archived_at": None,
+            "cancel_initiated_at": None,
+            "results_url": f"{self.BASE_URL}{self.BATCH_PATH}/results",
+        }
+
+
+async def _anthropic_batch_generate(
+    monkeypatch: pytest.MonkeyPatch,
+    server: _AnthropicBatchServer,
+    has_hook: bool,
+    auth_token: str | None = None,
+) -> None:
+    """Generate once in batch mode, with the key from the server's current token.
+
+    With `auth_token`, the client authenticates with `ANTHROPIC_AUTH_TOKEN`.
+    """
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key", lambda name, value: server.token
+    )
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.has_api_key_override", lambda: has_hook
+    )
+    if auth_token is None:
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", auth_token)
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(server.respond))
+    api = AnthropicAPI(
+        "claude-sonnet-4-6",
+        api_key=server.token,
+        base_url=server.BASE_URL,
+        http_client=http_client,
+        max_retries=0,
+    )
+    config = GenerateConfig(
+        batch=BatchConfig(size=1, send_delay=0.01, tick=0.001), max_retries=0
+    )
+    try:
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                set_background_task_group(tg)
+                try:
+                    await api.generate(
+                        [ChatMessageUser(content="hi")], [], "none", config
+                    )
+                finally:
+                    set_background_task_group(None)
+    finally:
+        await api.aclose()
+
+
+@pytest.mark.parametrize("expire_at", ["create", "check", "results"])
+async def test_anthropic_batch_refreshes_expired_key(
+    monkeypatch: pytest.MonkeyPatch, expire_at: str
+) -> None:
+    """A batch call that fails authentication refreshes the key and is tried again."""
+    server = _AnthropicBatchServer(expire_at)
+
+    await _anthropic_batch_generate(monkeypatch, server, has_hook=True)
+
+    assert server.keys_by_step[expire_at][:2] == ["old-token", "new-token"]
+
+
+async def test_anthropic_batch_auth_failure_without_hook_fails_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no key hook to renew the key, a batch call's 401 fails the request."""
+    server = _AnthropicBatchServer("results")
+
+    with pytest.RaisesGroup(anthropic.AuthenticationError):
+        await _anthropic_batch_generate(monkeypatch, server, has_hook=False)
+
+    assert server.keys_by_step["results"] == ["old-token"]
+
+
+async def test_anthropic_batch_refresh_to_rejected_key_fails_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh that returns a key the server still rejects fails the request after one more call."""
+    server = _AnthropicBatchServer("results", renewed_token="old-token")
+
+    with pytest.RaisesGroup(anthropic.AuthenticationError):
+        await _anthropic_batch_generate(monkeypatch, server, has_hook=True)
+
+    assert server.rejected_keys == ["old-token", "old-token"]
+
+
+async def test_anthropic_batch_auth_token_client_is_not_refreshed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refresh for ANTHROPIC_AUTH_TOKEN rebuilds the client, so a batch call's 401 fails the request."""
+    server = _AnthropicBatchServer("results")
+
+    with pytest.RaisesGroup(anthropic.AuthenticationError):
+        await _anthropic_batch_generate(
+            monkeypatch, server, has_hook=True, auth_token="auth-token"
+        )
+
+    assert server.keys_by_step["results"] == ["auth-token"]

@@ -5,6 +5,7 @@ import sys
 import time
 import uuid
 from abc import abstractmethod
+from collections.abc import Awaitable
 from typing import Any, Callable, Generic, TypeVar
 
 import anyio
@@ -27,6 +28,7 @@ DEFAULT_SEND_DELAY = DEFAULT_BATCH_TICK
 DEFAULT_MAX_BATCHES = 50
 DEFAULT_MAX_CONSECUTIVE_CHECK_FAILURES = 1000
 
+T = TypeVar("T")
 ResponseT = TypeVar("ResponseT")
 CompletedBatchInfoT = TypeVar("CompletedBatchInfoT")
 """
@@ -105,7 +107,21 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
         retry_config: ModelRetryConfig,
         max_batch_request_count: int,
         max_batch_size_mb: int,
+        refresh_credentials: Callable[[Exception], Awaitable[bool]] | None = None,
     ) -> None:
+        """Batcher base class.
+
+        Args:
+            config: Batch configuration.
+            retry_config: Retry configuration for the batch API calls.
+            max_batch_request_count: Most requests the provider takes in a batch.
+            max_batch_size_mb: Largest batch the provider takes, in MB.
+            refresh_credentials: Called with the error of a failed batch API call
+                (create, check or results). Returns True when it refreshed
+                credentials after an authentication failure, and the call is
+                tried once more. The provider's batch client must stay usable
+                across a refresh.
+        """
         self._max_batch_request_count = min(
             max_batch_request_count, config.max_size or sys.maxsize
         )
@@ -119,6 +135,7 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
             or DEFAULT_MAX_CONSECUTIVE_CHECK_FAILURES
         )
         self._retry_config = retry_config
+        self._refresh_credentials = refresh_credentials
         self._intake_queue: list[BatchRequest[ResponseT]] = []
         self._next_batches: dict[BatchHeadersKey, PendingBatch[ResponseT]] = {}
         self._last_sent_at: float | None = None
@@ -306,7 +323,9 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
     async def _wrapped_create_batch(self, batch: list[BatchRequest[ResponseT]]) -> str:
         @retry(**_with_retry_logging(self._retry_config, "_create_batch"))
         async def _create() -> str:
-            return await self._create_batch(batch)
+            return await self._call_refreshing_credentials(
+                lambda: self._create_batch(batch)
+            )
 
         try:
             result = await _create()
@@ -324,7 +343,9 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
         self, batch: Batch[ResponseT]
     ) -> BatchCheckResult[CompletedBatchInfoT] | None:
         try:
-            result = await self._check_batch(batch)
+            result = await self._call_refreshing_credentials(
+                lambda: self._check_batch(batch)
+            )
             batch.consecutive_check_failure_count = 0
             return result
         except Exception as e:
@@ -354,13 +375,33 @@ class Batcher(Generic[ResponseT, CompletedBatchInfoT]):
             )
         )
         async def _handle() -> dict[str, ResponseT | Exception]:
-            return await self._handle_batch_result(batch, completion_info)
+            return await self._call_refreshing_credentials(
+                lambda: self._handle_batch_result(batch, completion_info)
+            )
 
         try:
             log_batch(f"Batch {batch.id} completed")
             await self._resolve_inflight_batch(batch, await _handle())
         except Exception as e:
             await self._fail_and_cleanup_inflight_batch("obtaining results", batch, e)
+
+    async def _call_refreshing_credentials(self, call: Callable[[], Awaitable[T]]) -> T:
+        """Run a batch API call, trying it once more after a credential refresh.
+
+        Model requests refresh credentials in `Model`'s retry loop. Batch API
+        calls run on the batch worker, outside that loop, so without this an
+        expired credential fails every batch in flight, and a failed batch
+        creation ends the eval.
+        """
+        try:
+            return await call()
+        except Exception as ex:
+            if self._refresh_credentials is None or not await self._refresh_credentials(
+                ex
+            ):
+                raise
+            log_batch(f"Refreshed credentials after batch API error: {ex}")
+        return await call()
 
     async def _resolve_inflight_batch(
         self, batch: Batch[ResponseT], results: dict[str, ResponseT | Exception]
