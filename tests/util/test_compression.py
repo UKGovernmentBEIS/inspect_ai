@@ -1,11 +1,12 @@
 import os
+import sys
 import zlib
 
 import pytest
-import zstandard
 
-from inspect_ai._util.compression import PieceDecompressor
+from inspect_ai._util.compression import PieceDecompressor, decompress_bytes
 from inspect_ai._util.zip_common import ZipCompressionMethod
+from inspect_ai._util.zstd import ZstdError, zstd
 
 
 def _compress(data: bytes, method: ZipCompressionMethod) -> bytes:
@@ -15,7 +16,6 @@ def _compress(data: bytes, method: ZipCompressionMethod) -> bytes:
     if method == ZipCompressionMethod.ZSTD:
         # two frames, as the zip writer splits large members
         half = len(data) // 2
-        zstd = zstandard.ZstdCompressor()
         return zstd.compress(data[:half]) + zstd.compress(data[half:])
     return data
 
@@ -103,16 +103,19 @@ def test_piece_decompressor_refuses_an_incomplete_zstd_frame(
     frame: str, complete: bool
 ) -> None:
     data = os.urandom(100 * 1024).hex().encode()
-    zstd = zstandard.ZstdCompressor(write_checksum=True)
+
+    def compress(data: bytes) -> bytes:
+        return zstd.compress(data, options={zstd.CompressionParameter.checksum_flag: 1})
+
     compressed = {
         "raw blocks": _zstd_frame_of_raw_blocks(data, last_block=True),
         "raw blocks without the last-block flag": _zstd_frame_of_raw_blocks(
             data, last_block=False
         ),
-        "compressed with a checksum": zstd.compress(data),
-        "compressed without its checksum": zstd.compress(data)[:-4],
-        "two frames, the second truncated": zstd.compress(data[:1000])
-        + zstd.compress(data[1000:])[:-100],
+        "compressed with a checksum": compress(data),
+        "compressed without its checksum": compress(data)[:-4],
+        "two frames, the second truncated": compress(data[:1000])
+        + compress(data[1000:])[:-100],
     }[frame]
     pieces: list[bytes] = []
     decompressor = PieceDecompressor(ZipCompressionMethod.ZSTD, pieces.append)
@@ -123,5 +126,40 @@ def test_piece_decompressor_refuses_an_incomplete_zstd_frame(
         decompressor.finish()
         assert b"".join(pieces) == data
     else:
-        with pytest.raises(zstandard.ZstdError, match="incomplete or truncated"):
+        with pytest.raises(ZstdError, match="incomplete or truncated"):
             decompressor.finish()
+
+
+def test_decompress_bytes_reads_an_empty_zstd_member() -> None:
+    """The zip writer stores an empty zstd member as zero bytes, with no frame."""
+    assert decompress_bytes(b"", ZipCompressionMethod.ZSTD) == b""
+
+
+def test_decompress_bytes_reads_every_zstd_frame() -> None:
+    data = os.urandom(10_000)
+    assert (
+        decompress_bytes(
+            _compress(data, ZipCompressionMethod.ZSTD), ZipCompressionMethod.ZSTD
+        )
+        == data
+    )
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="stdlib zstd is 3.14+")
+def test_python_built_without_zstd_gets_a_clear_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    import inspect_ai._util.zstd as zstd_module
+
+    # as if CPython had been built without its _zstd extension
+    compression = importlib.import_module("compression")
+    monkeypatch.setitem(sys.modules, "compression.zstd", None)
+    monkeypatch.delattr(compression, "zstd")
+    try:
+        with pytest.raises(ImportError, match="built without"):
+            importlib.reload(zstd_module)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(zstd_module)
