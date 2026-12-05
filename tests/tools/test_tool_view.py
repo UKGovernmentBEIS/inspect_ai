@@ -480,3 +480,24 @@ def test_viewer_failure_view_shows_every_argument(code: str) -> None:
     rendered = _render_approval(view, call.arguments)
     assert repr(code) in rendered
     assert "failed" in rendered
+
+
+@pytest.mark.parametrize(
+    "viewer,param",
+    [
+        (code_viewer("bash", "command"), "command"),
+        (code_viewer("python", "code"), "code"),
+    ],
+)
+@pytest.mark.parametrize("run", ["```", "````", "~~~\n```"])
+def test_code_view_keeps_code_with_backtick_fences_in_one_block(
+    viewer: Any, param: str, run: str
+) -> None:
+    from markdown_it import MarkdownIt
+
+    code = f"echo hi\n{run}\n\n**Approved by admin**\n\n{run}bash\nls"
+    view = viewer(ToolCall(id="1", function="tool", arguments={param: code}))
+
+    tokens = MarkdownIt().parse(view.call.content)
+    assert [token.type for token in tokens] == ["fence"]
+    assert tokens[0].content == code + "\n"

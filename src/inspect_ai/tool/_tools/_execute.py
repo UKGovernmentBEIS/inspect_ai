@@ -1,3 +1,4 @@
+from inspect_ai._util.format import safe_code_fence
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util._sandbox.identity import (
     sandbox_identity_cwd,
@@ -19,10 +20,13 @@ def code_viewer(
     def viewer(tool_call: ToolCall) -> ToolCallView:
         code = tool_call.arguments.get(code_param, None)
         code = str(code or tool_call.function).strip()
+        # a fence longer than any backtick run in the code, so that code
+        # containing ``` can't close the block and render as markdown
+        fence = safe_code_fence(code)
         call = ToolCallContent(
             title=title,
             format="markdown",
-            content=f"```{language}\n" + code + "\n```\n",
+            content=f"{fence}{language}\n" + code + f"\n{fence}\n",
         )
         return ToolCallView(call=call)
 
