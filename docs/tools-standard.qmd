@@ -234,7 +234,7 @@ def intercode_ctf():
         dataset=read_dataset(),
         solver=[
             system_message("system.txt"),
-            use_tools([bash_session(timeout=180)]),
+            use_tools([bash_session(timeout=300)]),
             generate(),
         ],
         scorer=includes(),
@@ -242,7 +242,7 @@ def intercode_ctf():
     )
 ```
 
-Note that we provide a `timeout` for bash session commands (this is a best practice to guard against extremely long running commands).
+Note that we provide a `timeout` for bash session commands (this is a best practice to guard against extremely long running commands). The `bash_session()` timeout must be at least `wait_for_output` plus a transport allowance, currently 180 seconds (210 seconds with the default `wait_for_output` of 30); a lower value raises a `ValueError`.
 
 ## Text Editor {#sec-text-editor}
 
@@ -269,7 +269,7 @@ def intercode_ctf():
         solver=[
             system_message("system.txt"),
             use_tools([
-                bash_session(timeout=180),
+                bash_session(timeout=300),
                 text_editor(timeout=180)
             ]),
             generate(),
@@ -787,7 +787,7 @@ def intercode_ctf():
         solver=[
             system_message("system.txt"),
             use_tools([
-                bash_session(timeout=180),
+                bash_session(timeout=300),
                 text_editor(timeout=180),
                 think()
             ]),
@@ -814,7 +814,7 @@ from inspect_ai.tool import bash_session, text_editor, think
 def swe_bench():
 
     tools = [
-        bash_session(timeout=180),
+        bash_session(timeout=300),
         text_editor(timeout=180),  
         think(dedent("""
             Use the think tool to think about something. It will not obtain
@@ -876,7 +876,7 @@ def swe_bench():
             system_message("system.txt"),
             think_system_message,
             use_tools([
-                bash_session(timeout=180),
+                bash_session(timeout=300),
                 text_editor(timeout=180),  
                 think(),
             ]),
