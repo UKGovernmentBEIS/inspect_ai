@@ -373,8 +373,8 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
     """What a release supports, or None if this table doesn't place it.
 
     The first matching case wins. A 4.x minor that isn't listed is treated as
-    the newest 4.x, and a later point release of a Claude 5 line keeps the
-    capabilities of the last one listed for it.
+    the newest 4.x that also binds thinking blocks, and a later point release
+    of a Claude 5 line keeps the capabilities of the last one listed for it.
     """
     match model:
         case ClaudeModel(line=None, major=3, minor=0):
