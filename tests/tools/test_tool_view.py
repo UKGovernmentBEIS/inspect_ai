@@ -515,7 +515,8 @@ def _acp_approval_markdown(view: ToolCallView, call: ToolCall) -> str:
     request = _build_request(
         session_id="s1", call=call, view=view, choices=["approve", "reject"]
     )
-    return str(request.tool_call.content[0].content.text)  # type: ignore[index]
+    blocks: list[Any] = request.tool_call.content or []
+    return str(blocks[0].content.text)
 
 
 @pytest.mark.parametrize("surface", [_approval_panel_markdown, _acp_approval_markdown])
