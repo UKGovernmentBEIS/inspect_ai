@@ -734,9 +734,7 @@ def content_block_to_contents(
                 return [ContentText(text=c)]
             else:
                 return [
-                    content
-                    for item in c
-                    for content in content_block_to_contents(item)
+                    content for item in c for content in content_block_to_contents(item)
                 ]
         else:
             raise RuntimeError(f"Unsupported document source type: {source['type']}")
