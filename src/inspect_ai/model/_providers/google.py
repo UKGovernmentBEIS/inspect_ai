@@ -3259,7 +3259,7 @@ def _merge_continuation_legs(
                 }
             )
         shifted_legs.append(leg)
-        text_length += len(_output_text(leg))
+        text_length += len(_output_text(leg).encode("utf-8"))
 
     merged = merge_continuation_responses(shifted_legs)
     if not merged.candidates:
