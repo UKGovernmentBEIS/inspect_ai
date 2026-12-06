@@ -335,6 +335,12 @@
   author: "[Supposing](https://github.com/simulplatform-ai)"
   categories: ["Analysis"]
 
+- name: "[YORIAI](https://github.com/ogasurfproject-jpg/yoriai/blob/main/integrations/README.md#inspect-ai)"
+  description: |
+    How many independent judgements does a grader panel hold? Reads an Inspect log (`yoriai measure LOG.json --from inspect`), takes each grader of a `model_graded_qa` panel and each other scorer as a voter, and reports effective voters (1 when all always agree, N only when their vote vectors are orthogonal) against a baseline that keeps each question's mix of answers. Agreement is not correctness: with gold it also reports each grader's accuracy, the majority's, and how often all graders were wrong together.
+  author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
+  categories: ["Analysis"]
+
 - name: "[benchmark-disclosure](https://github.com/Krishnachaitanyakc/benchmark-disclosure#quick-start)"
   description: |
     Checks which items of Epoch AI's Benchmark Reviews rubric a set of Inspect logs can answer. `benchmark-disclosure report` reads `.eval` and `.json` logs plus an optional manifest of benchmark facts and marks each item found, incomplete or not found, with the log location of the evidence. An opt-in hook (`BENCHMARK_DISCLOSURE=1`) writes a report next to each local log. It reports evidence, not a verdict.

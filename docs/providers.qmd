@@ -1533,25 +1533,27 @@ eval(
 
 ## TransformerLens {#transformer-lens}
 
-The [TransformerLens](https://github.com/neelnanda-io/TransformerLens) provider allows you to use `HookedTransformer` models with Inspect.
+The [TransformerLens](https://github.com/neelnanda-io/TransformerLens) provider allows you to use `TransformerBridge` models with Inspect.
 
-To use the TransformerLens provider, install the `transformer_lens` package:
+To use the TransformerLens provider, install the `transformer_lens` package (version 4.0 or later):
 
 ``` bash
-pip install transformer_lens
+pip install "transformer_lens>=4.0"
 ```
 
 ### Usage with Pre-loaded Models
 
-Unlike other providers, TransformerLens requires you to first load a `HookedTransformer` model instance and then pass it to Inspect. This is because TransformerLens models expose special hooks for accessing and manipulating internal activations that need to be set up before use in the inspect framework.
+Unlike other providers, TransformerLens requires you to first load a `TransformerBridge` model instance and then pass it to Inspect. This is because TransformerLens models expose special hooks for accessing and manipulating internal activations that need to be set up before use in the inspect framework.
 
-You will need to specify the `tl_model` and `tl_generate_args` in the model arguments. The `tl_model` is the `HookedTransformer` instance and the `tl_generate_args` is a dictionary of transformer-lens generation arguments. You can specify the model name as anything, it will not affect the model you are using.
+You will need to specify the `tl_model` and `tl_generate_args` in the model arguments. The `tl_model` is the `TransformerBridge` instance and the `tl_generate_args` is a dictionary of transformer-lens generation arguments. You can specify the model name as anything, it will not affect the model you are using.
 
 Here's an example:
 
 ``` python
-# Create a HookedTransformer model and set up all the hooks
-tl_model = HookedTransformer(...)
+from transformer_lens import TransformerBridge
+
+# Create a TransformerBridge model and set up all the hooks
+tl_model = TransformerBridge.boot_transformers("gpt2")
 ...
 
 # Create model args with the TransformerLens model and generation parameters

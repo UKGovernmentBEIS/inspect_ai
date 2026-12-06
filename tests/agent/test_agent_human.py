@@ -29,6 +29,7 @@ from inspect_ai.agent._human import install as human_install
 from inspect_ai.agent._human.agent import human_cli
 from inspect_ai.agent._human.commands import submit
 from inspect_ai.agent._human.commands.command import HumanAgentCommand
+from inspect_ai.agent._human.commands.score import ScoreCommand
 from inspect_ai.agent._human.commands.submit import QuitCommand, SubmitCommand
 from inspect_ai.agent._human.install import (
     _BASHRC_APPEND_SCRIPT,
@@ -45,6 +46,7 @@ from inspect_ai.agent._human.install import (
 from inspect_ai.agent._human.service import run_human_agent_service
 from inspect_ai.agent._human.state import HumanAgentState
 from inspect_ai.dataset import Sample
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import sandbox
 from inspect_ai.util._sandbox._framework_directory import (
@@ -164,6 +166,33 @@ async def test_session_log_read_failures_preserve_user_and_submission(
     assert all(call.kwargs == {"user": "agent"} for call in read_mock.await_args_list)
     assert len(caplog.records) == 1
     assert str(failure) in caplog.text
+
+
+def test_score_command_when_no_scorer_returns_a_score() -> None:
+    @scorer(metrics=[accuracy()])
+    def abstain() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score | None:
+            return None
+
+        return score
+
+    @solver
+    def run_score_command() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            human_state = HumanAgentState(instructions="test")
+            command = ScoreCommand(AgentState(messages=state.messages))
+            message = await command.service(human_state)("my answer")
+            assert message == "No scorer returned a score for this answer."
+            assert human_state.scorings == []
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="x")], solver=run_score_command(), scorer=abstain()
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.status == "success", log.error
 
 
 # ---------------------------------------------------------------------------

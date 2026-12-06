@@ -5,13 +5,13 @@ When an evaluation task fails due to an error or is otherwise interrupted (e.g. 
 For these cases, Inspect includes an `eval-retry` command and `eval_retry()` function that you can use to resume tasks interrupted by errors (including [preserving samples](eval-logs.qmd#sec-sample-preservation) already completed within the original task). For example, if you had a failing task with log file `logs/2024-05-29T12-38-43_math_Gprr29Mv.json`, you could retry it from the shell with:
 
 ``` bash
-$ inspect eval-retry logs/2024-05-29T12-38-43_math_43_math_Gprr29Mv.json
+$ inspect eval-retry logs/2024-05-29T12-38-43_math_Gprr29Mv.json
 ```
 
 Or from Python with:
 
 ``` python
-eval_retry("logs/2024-05-29T12-38-43_math_43_math_Gprr29Mv.json")
+eval_retry("logs/2024-05-29T12-38-43_math_Gprr29Mv.json")
 ```
 
 A retry runs code named by the log: its task file, scorers and solver, or for an `hf/` task the Hugging Face repo it names, whose `eval.yaml` chooses the dataset and the solver and scorer arguments. It also uses the model endpoint, sandbox and other settings recorded in the log. Only retry logs you trust.

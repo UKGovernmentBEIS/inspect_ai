@@ -223,13 +223,9 @@ actually ran.
 
 Report the run in a `### Slow tests` section after `### Validation`. Use one
 short bullet per run: test class/provider, version when relevant, exact
-command, and passed, failed, and skipped counts. End with a "Not run" bullet
-naming each relevant class or provider you could not run and why (for
-example, no API key, Docker daemon, model access, or local server).
+command, and passed, failed, and skipped counts.
 
-A test that skipped did not run. Say so rather than counting it. If you ran
-nothing, say that, so a maintainer with the keys or Docker runs the tests
-before merge.
+A test that skipped did not run. Say so rather than counting it.
 
 Link detailed logs instead of narrating individual requests, models, or test
 assertions. In `### Validation`, give only the conclusion from these runs;
@@ -288,7 +284,10 @@ live provider run. For non-gated local runs CI cannot show, give the command,
 environment, and passed, failed, and skipped counts. Routine green CI is
 visible on the PR; omit it from the description. Report CI failures and local
 failures that differ from CI, with a brief cause and baseline comparison.
-State what remains untested and why. Keep exact gated commands and counts in
+Before opening any PR, run the tests that cover your change, including any
+opt-in suites (slow, API-key, Docker) that cover it. The PR description must
+state that you ran them, name them, and give their results. A PR without that
+statement is not ready for review. Keep exact gated commands and counts in
 `### Slow tests`; give only their conclusion in `### Validation`. Use a table
 only when its entries are short; put long commands in bullets or linked notes.
 Report results for the current PR head; when the branch changes, refresh

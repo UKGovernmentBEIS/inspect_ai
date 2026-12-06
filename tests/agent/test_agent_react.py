@@ -436,6 +436,39 @@ def test_react_agent_retries() -> None:
     assert model_events == 3
 
 
+@scorer(metrics=[accuracy()])
+def abstain() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None
+
+    return score
+
+
+def test_react_agent_attempts_when_no_scorer_returns_a_score() -> None:
+    task = Task(
+        dataset=addition_dataset(),
+        solver=react(tools=[addition()], attempts=3),
+        scorer=abstain(),
+    )
+    log = eval(task, mockllm_model_with_submissions(["5", "4", "2"]))[0]
+    assert log.status == "success"
+    assert log.samples
+    model_events = [e for e in log.samples[0].events if e.event == "model"]
+    assert len(model_events) == 1
+
+
+def test_react_agent_attempts_use_first_returned_score() -> None:
+    task = Task(
+        dataset=addition_dataset(),
+        solver=react(tools=[addition()], attempts=3),
+        scorer=[abstain(), includes()],
+    )
+    log = eval(task, mockllm_model_with_submissions(["5", "4", "2"]))[0]
+    assert log.samples
+    model_events = [e for e in log.samples[0].events if e.event == "model"]
+    assert len(model_events) == 3
+
+
 def test_react_agent_retries_with_custom_incorrect_message():
     async def async_custom_incorrect_message(state: AgentState, scores: list[Score]):
         return f"Your response to the input was incorrect: {scores[0].explanation}"
