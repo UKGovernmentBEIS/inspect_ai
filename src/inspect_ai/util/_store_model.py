@@ -1,5 +1,14 @@
 from types import UnionType
-from typing import Any, Literal, Type, TypeVar, Union, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Type,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+)
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -202,17 +211,19 @@ def _scalar_has_type(value: Any, field_type: Any) -> bool:
     if field_type is Any:
         return True
     origin = get_origin(field_type)
+    if origin is Annotated:
+        return _scalar_has_type(value, get_args(field_type)[0])
     if origin is Literal:
         return value in get_args(field_type)
-    candidates = get_args(field_type) if origin in (Union, UnionType) else (field_type,)
-    return any(
-        candidate is Any
-        or (
-            isinstance(candidate, type)
-            and get_origin(candidate) is None
-            and isinstance(value, candidate)
-        )
-        for candidate in candidates
+    if origin in (Union, UnionType):
+        return any(_scalar_has_type(value, arg) for arg in get_args(field_type))
+    supertype = getattr(field_type, "__supertype__", None)  # NewType
+    if supertype is not None:
+        return _scalar_has_type(value, supertype)
+    return (
+        isinstance(field_type, type)
+        and origin is None
+        and isinstance(value, field_type)
     )
 
 

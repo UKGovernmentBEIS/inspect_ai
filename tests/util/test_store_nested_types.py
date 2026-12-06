@@ -3,12 +3,24 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union, cast
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Literal,
+    NewType,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
 
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from inspect_ai.util import Store, StoreModel
+from inspect_ai.util._store_model import _scalar_has_type
 
 
 # Test models and types
@@ -339,6 +351,11 @@ class Phase(Enum):
     ACT = 2
 
 
+class Mode(str, Enum):
+    FAST = "fast"
+    SLOW = "slow"
+
+
 def test_scalar_json_values_coerced_to_field_type() -> None:
     """Scalars in JSON form (as read back from a log) are coerced to the field type."""
 
@@ -347,9 +364,15 @@ def test_scalar_json_values_coerced_to_field_type() -> None:
         started: datetime | None = None
         count: int = 0
         label: str = ""
+        mode: Mode = Mode.FAST
+        maybe_phase: Phase | None = None
+        ratio: float = 0.0
 
     store = Store()
     store.set("JsonScalarStore:phase", 2)
+    store.set("JsonScalarStore:mode", "slow")
+    store.set("JsonScalarStore:maybe_phase", 1)
+    store.set("JsonScalarStore:ratio", 2)
     store.set("JsonScalarStore:started", "2026-01-02T03:04:05Z")
     store.set("JsonScalarStore:count", 3)
     store.set("JsonScalarStore:label", "x")
@@ -359,10 +382,26 @@ def test_scalar_json_values_coerced_to_field_type() -> None:
     assert model.started == datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     assert model.count == 3
     assert model.label == "x"
+    assert model.mode is Mode.SLOW
+    assert model.maybe_phase is Phase.PLAN
+    assert model.ratio == 2.0 and isinstance(model.ratio, float)
 
     # a lax-valid assignment reads back as the field type
     setattr(model, "count", "5")
     assert model.count == 5
+
+
+def test_typed_scalars_skip_coercion() -> None:
+    """Scalars that already have the field type are returned without coercion."""
+    UserId = NewType("UserId", int)
+    assert _scalar_has_type(1, UserId)
+    assert _scalar_has_type(1, UserId | None)
+    assert _scalar_has_type(1, Annotated[int, "meta"] | None)
+    assert _scalar_has_type("x", Literal["x", "y"] | None)
+    assert not _scalar_has_type("z", Literal["x", "y"] | None)
+    assert not _scalar_has_type(1, Phase)
+    assert not _scalar_has_type(1, list[int])
+    assert _scalar_has_type(1, list[int] | int)
 
 
 def test_coercion_caching():
