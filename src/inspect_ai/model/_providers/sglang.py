@@ -24,6 +24,7 @@ from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
 from .openai_compatible import OpenAICompatibleAPI
+from .util.context_window import ContextWindowTarget, ServerContextWindowDiscovery
 
 # Environment variable names
 # SGLANG_BASE_URL = "SGLANG_BASE_URL"
@@ -82,6 +83,7 @@ class SGLangAPI(OpenAICompatibleAPI):
         # sentinel sidecar is looked for only behind one of those, never
         # behind a server this process starts
         self._named_base_url = base_url or os.environ.get("SGLANG_BASE_URL")
+        self._context_window = ServerContextWindowDiscovery()
 
         self.server_found = True
         try:
@@ -233,6 +235,34 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         self.close()
 
+    @property
+    def _context_window_registered(self) -> bool:
+        return self._context_window.registered
+
+    async def _register_context_window(self) -> None:
+        """Register the server's ``max_model_len`` (from ``/v1/models``) as the context window."""
+        await self._context_window.register(
+            target=lambda: ContextWindowTarget(
+                self.http_client, self.base_url, self.api_key
+            ),
+            model_id=self.service_model_name(),
+            model_info_name=self.input_tokens_name(),
+            provider_label="SGLang",
+            log=logger,
+        )
+
+    @override
+    async def refresh_credentials(self) -> None:
+        """Refresh credentials and allow context-window discovery to run again.
+
+        The reset runs even if the refresh fails or is cancelled, since other
+        samples share the updated credentials.
+        """
+        try:
+            await super().refresh_credentials()
+        finally:
+            self._context_window.reset()
+
     def close(self) -> None:
         """
         Terminate the server if we started it.
@@ -243,6 +273,8 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         # Deregister the atexit handler since we've manually cleaned up
         atexit.unregister(self._cleanup_server)
+        # a restarted server may be serving a different max_model_len
+        self._context_window.reset()
 
     async def generate(
         self,
@@ -251,6 +283,8 @@ class SGLangAPI(OpenAICompatibleAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        await self._register_context_window()
+
         # check if last message is an assistant message, in this case we want to
         # continue the final message instead of generating a new one
         if input[-1].role == "assistant":

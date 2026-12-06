@@ -177,11 +177,11 @@ def _vllm_api(model_name: str, client: _FakeClient) -> VLLMAPI:
 def isolated_model_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep set_model_info() writes out of the process-wide registry."""
     import inspect_ai.model._model_info as _model_info
-    import inspect_ai.model._providers.vllm as _vllm
+    import inspect_ai.model._providers.util.context_window as _context_window
 
     monkeypatch.setattr(_model_info, "_custom_models", dict(_model_info._custom_models))
     monkeypatch.setattr(_model_info, "_result_cache", {})
-    monkeypatch.setattr(_vllm, "_registered_context_windows", {})
+    monkeypatch.setattr(_context_window, "_registered_context_windows", {})
 
 
 @pytest.mark.anyio
