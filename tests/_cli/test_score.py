@@ -378,9 +378,13 @@ def messages(
     )
 
 
+@pytest.mark.parametrize("taken", [False, True])
 @pytest.mark.parametrize("in_subdir", [False, True])
 def test_score_suggested_output_file_stays_beside_the_log(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, in_subdir: bool
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_subdir: bool,
+    taken: bool,
 ) -> None:
     """Choosing "create" suggests a file next to the log, not at the root.
 
@@ -392,6 +396,9 @@ def test_score_suggested_output_file_stays_beside_the_log(
     log_dir.mkdir()
     log_file = (log_dir / "run.eval") if in_subdir else pathlib.Path("run.eval")
     log_file.write_text("")
+    if taken:
+        # the "-scored-{count}" fallback must also keep the bare name prefix-free
+        (log_file.parent / "run-scored.eval").write_text("")
 
     suggested: list[str] = []
 
@@ -406,7 +413,8 @@ def test_score_suggested_output_file_stays_beside_the_log(
     output = score_cli._resolve_output_file(
         log_file.as_posix(), output_file=None, overwrite=False
     )
-    expected = (log_dir / "run-scored.eval") if in_subdir else "run-scored.eval"
+    name = "run-scored-1.eval" if taken else "run-scored.eval"
+    expected = (log_dir / name) if in_subdir else pathlib.Path(name)
     assert suggested == [pathlib.Path(expected).as_posix()]
     assert output == pathlib.Path(expected).as_posix()
 

@@ -361,10 +361,7 @@ def _resolve_output_file(
     if file_action in ["overwrite", "o"]:
         return output_file
 
-    # parse the file path, which could be a local file path
-    # or an S3 url.
-    # a bare file name has no directory part, so the prefix stays empty rather
-    # than becoming the filesystem root
+    # local path or S3 url; a bare file name keeps an empty prefix, not the root
     dir_name, sep, file_name = output_file.rpartition(output_fs.sep)
     dir_prefix = f"{dir_name}{sep}"
     file_stem = file_name.split(".")[0]
