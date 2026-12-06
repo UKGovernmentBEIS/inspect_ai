@@ -15,7 +15,7 @@ from typing_extensions import Self
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 
-from .compression import decompress_bytes
+from .compression import DecompressedSizeError, decompress_bytes
 from .compression_transcoding import CompressedToUncompressedStream
 from .zip_common import ZipCompressionMethod, ZipEntry
 
@@ -501,7 +501,9 @@ class AsyncZipReader:
             verify=entry if self._verify_crc else None,
         )
 
-    async def read_member_fully(self, member: str | ZipEntry) -> bytes:
+    async def read_member_fully(
+        self, member: str | ZipEntry, max_size: int | None = None
+    ) -> bytes:
         """Read a member's decompressed content fully into memory.
 
         Reads the local file header and compressed data in a single request,
@@ -510,15 +512,24 @@ class AsyncZipReader:
 
         Args:
             member: Name or ZipEntry of the member file within the archive
+            max_size: Maximum decompressed size in bytes. The size the archive
+                declares is checked before anything is read, and decompression
+                stops once the output passes the limit (the declared size is
+                not trusted).
 
         Returns:
             Decompressed member content as bytes
+
+        Raises:
+            DecompressedSizeError: The member is larger than `max_size`.
         """
         entry = (
             member
             if isinstance(member, ZipEntry)
             else await self.get_member_entry(member)
         )
+        if max_size is not None and entry.uncompressed_size > max_size:
+            raise DecompressedSizeError(max_size)
 
         # Estimate variable header size from central directory filename
         # plus generous padding for the extra field
@@ -549,7 +560,7 @@ class AsyncZipReader:
                 abs_data_start + entry.compressed_size,
             )
 
-        data = decompress_bytes(compressed_data, entry.compression_method)
+        data = decompress_bytes(compressed_data, entry.compression_method, max_size)
         if self._verify_crc:
             _check_crc(self._filename, entry, zlib.crc32(data))
         return data

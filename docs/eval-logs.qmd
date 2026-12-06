@@ -305,6 +305,8 @@ Eval log files can get quite large (multiple GB) so it is often useful to read o
 log_header = read_eval_log(log_file, header_only=True)
 ```
 
+The header is read into memory in full, so Inspect refuses to read a log whose header is larger than 256 MiB once decompressed (real headers are typically a few KiB to a few MiB). This guards against a small, crafted log file that expands to exhaust memory when it is opened or listed. If you have a legitimate log with a larger header, raise the limit with the `INSPECT_EVAL_LOG_MAX_HEADER_SIZE` environment variable (specified in bytes).
+
 The log header is a standard `EvalLog` object without the `samples` fields. The `reductions` field is included for `eval` log files and not for `json` log files.
 
 ### Summaries
