@@ -553,3 +553,66 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+@pytest.mark.anyio
+async def test_custom_content_document_converts_all_blocks() -> None:
+    from inspect_ai._util.content import ContentImage, ContentText
+
+    messages = await messages_from_anthropic_input(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "content",
+                            "content": [
+                                {"type": "text", "text": "c1"},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "url",
+                                        "url": "https://example.com/chart.png",
+                                    },
+                                },
+                                {"type": "text", "text": "c2"},
+                                {"type": "text", "text": "c3"},
+                            ],
+                        },
+                    },
+                    {"type": "text", "text": "q"},
+                ],
+            }
+        ],
+        tools=[],
+    )
+    assert isinstance(messages[0], ChatMessageUser)
+    assert messages[0].content == [
+        ContentText(text="c1"),
+        ContentImage(image="https://example.com/chart.png"),
+        ContentText(text="c2"),
+        ContentText(text="c3"),
+        ContentText(text="q"),
+    ]
+
+
+def test_custom_content_document_empty_and_string() -> None:
+    from inspect_ai._util.content import ContentText
+
+    assert (
+        content_block_to_contents(
+            cast(
+                Any,
+                {"type": "document", "source": {"type": "content", "content": []}},
+            )
+        )
+        == []
+    )
+    assert content_block_to_contents(
+        cast(
+            Any,
+            {"type": "document", "source": {"type": "content", "content": "plain"}},
+        )
+    ) == [ContentText(text="plain")]
