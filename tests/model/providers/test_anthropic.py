@@ -32,8 +32,18 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._internal import content_internal_tag
-from inspect_ai.model._providers._claude import Adaptive, AdaptiveOnly, Budget
+from inspect_ai.model._providers._claude import (
+    Adaptive,
+    AdaptiveOnly,
+    Budget,
+    parse_claude_model,
+)
 from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
+from inspect_ai.model._providers.util import (
+    is_claude_fable_5_1_model,
+    is_claude_opus_5_5_model,
+    is_claude_sonnet_5_5_model,
+)
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
 
 
@@ -2438,11 +2448,9 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
         ("claude-fable-5-20260609", False),
     ],
 )
-def test_anthropic_is_claude_fable_5_1_or_later(
-    model_name: str, expected: bool
-) -> None:
+def test_is_claude_fable_5_1_model(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_fable_5_1_or_later() is expected
+    assert is_claude_fable_5_1_model(api.model_family()) is expected
 
 
 @pytest.mark.parametrize(
@@ -2500,13 +2508,13 @@ def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
         ("claude-opus-5-20260922", False),
     ],
 )
-def test_anthropic_is_claude_opus_5_5_or_later(model_name: str, expected: bool) -> None:
+def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_opus_5_5_or_later() is expected
+    assert is_claude_opus_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
-        assert api.is_claude_fable_5_1_or_later() is False
+        assert is_claude_fable_5_1_model(api.model_family()) is False
 
 
 @pytest.mark.parametrize(
@@ -2533,15 +2541,13 @@ def test_anthropic_is_claude_opus_5_5_or_later(model_name: str, expected: bool) 
         ("claude-sonnet-5-20260629", False),
     ],
 )
-def test_anthropic_is_claude_sonnet_5_5_or_later(
-    model_name: str, expected: bool
-) -> None:
+def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_sonnet_5_5_or_later() is expected
+    assert is_claude_sonnet_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
-        assert api.is_claude_opus_5_5_or_later() is False
+        assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
 @pytest.mark.parametrize(
@@ -2566,16 +2572,17 @@ def test_anthropic_is_claude_sonnet_5_5_or_later(
         ("claude-haiku-5-20261007", False),
     ],
 )
-def test_anthropic_is_claude_haiku_5_5_or_later(
-    model_name: str, expected: bool
-) -> None:
+def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_haiku_5_5_or_later() is expected
+    model = parse_claude_model(api.model_family())
+    assert model is not None
+    is_haiku_5_5 = (model.line, model.major) == ("haiku", 5) and (model.minor or 0) >= 5
+    assert is_haiku_5_5 is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
-        assert api.is_claude_sonnet_5_5_or_later() is False
-        assert api.is_claude_opus_5_5_or_later() is False
+        assert is_claude_sonnet_5_5_model(api.model_family()) is False
+        assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
 @pytest.mark.parametrize(
@@ -2693,6 +2700,9 @@ def test_anthropic_fable_5_1_binding_applies_without_thinking_blocks() -> None:
         "claude-saga",
         "claude-opus-6",
         "claude-opus-4-9",
+        "claude-sonnet-4-9",
+        # a Claude 4 name whose version can't be read
+        "claude-opus-4.8",
     ],
 )
 def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) -> None:
@@ -2715,7 +2725,9 @@ def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) ->
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-opus-5-1",
+        "claude-haiku-5",
         "claude-opus-4-8",
+        "claude-sonnet-4-8",
         "claude-sonnet-4",
         "claude-opus-4",
         "claude-2.1",
