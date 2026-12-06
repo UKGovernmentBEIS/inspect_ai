@@ -1,6 +1,7 @@
 import os
 
 import pytest
+from test_helpers.live_models import ANTHROPIC_MODEL, OPENAI_MODEL
 from test_helpers.utils import (
     skip_if_no_anthropic,
     skip_if_no_deepseek,
@@ -36,7 +37,7 @@ async def test_groq_api_key():
 @pytest.mark.anyio
 @skip_if_no_openai
 async def test_openai_api_key():
-    await check_explicit_api_key("openai/gpt-4o-mini", "OPENAI_API_KEY")
+    await check_explicit_api_key(OPENAI_MODEL, "OPENAI_API_KEY")
 
 
 @skip_if_no_grok
@@ -47,7 +48,7 @@ async def test_grok_api_key():
 @pytest.mark.anyio
 @skip_if_no_anthropic
 async def test_anthropic_api_key():
-    await check_explicit_api_key("anthropic/claude-sonnet-4-6", "ANTHROPIC_API_KEY")
+    await check_explicit_api_key(ANTHROPIC_MODEL, "ANTHROPIC_API_KEY")
 
 
 @pytest.mark.anyio

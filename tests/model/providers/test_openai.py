@@ -8,6 +8,7 @@ import httpx2
 import openai
 import pytest
 from openai import DefaultAsyncHttpxClient
+from test_helpers.live_models import OPENAI_MODEL
 from test_helpers.output_cache import check_output_cache_round_trip
 from test_helpers.utils import skip_if_no_openai, skip_if_no_openai_model
 
@@ -206,7 +207,7 @@ async def test_openai_api() -> None:
 async def test_openai_output_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    await check_output_cache_round_trip("openai/gpt-4o-mini", monkeypatch, tmp_path)
+    await check_output_cache_round_trip(OPENAI_MODEL, monkeypatch, tmp_path)
 
 
 @skip_if_no_openai
