@@ -307,9 +307,12 @@ def _write_sample_streaming(
                 summary, sample_init, attachments
             )
             # Like condense_sample: resolve the buffer's refs, keep text
-            # inline, and pool images as attachments
+            # inline, pool images as attachments, and keep the buffer's
+            # stored literal reference text as an attachment
             messages_fn = existing_attachments_content_fn(
-                attachments, set(), messages_attachment_fn(attachments)
+                attachments.get,
+                set(),
+                messages_attachment_fn(attachments, escape_refs=True),
             )
             walked_input = walk_input(
                 dataset_sample.input, messages_fn, messages_context
@@ -348,6 +351,9 @@ def _write_sample_streaming(
             write_json_field(stream, "role_usage", summary.role_usage, comma=True)
             write_json_field(
                 stream, "model_fallbacks", summary.model_fallbacks, comma=True
+            )
+            write_json_field(
+                stream, "sentinel_stats", summary.sentinel_stats, comma=True
             )
             write_json_field(stream, "turn_count", summary.turn_count, comma=True)
             write_json_field(stream, "token_limit", summary.token_limit, comma=True)

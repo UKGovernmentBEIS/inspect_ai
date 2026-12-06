@@ -245,6 +245,12 @@
   author: "[boxd](https://boxd.sh/?ref=inspect_ai)"
   categories: ["Sandboxes"]
 
+- name: "[kosa8 Sandbox](https://github.com/kosa8ai/inspect-kosa8)"
+  description: |
+    Runs each sample in its own kosa8 Cloud microVM, deleted when the sample ends. Sandboxes can sleep and wake with their memory and files kept.
+  author: "[kosa8](https://kosa8.com/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
@@ -295,4 +301,42 @@
   description: |
     Converts Inspect eval logs into validated OSCAL assessment-results, mapping scores to NIST AI RMF subcategories, with each log's SHA-256 as evidence. Evidence for GRC teams, not a compliance verdict.
   author: "[John B Joseph](https://github.com/Johnbjoseph-cybersec)"
+  categories: ["Analysis"]
+
+- name: "[anchorset](https://github.com/ogous/anchorset/blob/main/docs/INSPECT.md)"
+  description: |
+    Regression tests for your LLM evals, and checks on the judge that grades them. Re-grades the model_graded_qa
+    answers in an Inspect log with an old and a new judge and shows which labels moved.
+  author: "[Ogous Chan Ali](https://github.com/ogous)"
+  categories: ["Analysis"]
+
+- name: "[ARCI verdict](https://github.com/ajaysurya1221/agent-reliability-ci/blob/main/docs/recipes/verdict.md)"
+  description: |
+    Regression verdict from two eval logs — reads a baseline and a candidate Inspect JSON log (epochs as rounds) and returns PASS, BLOCK or INCONCLUSIVE from a rule file fixed before the runs, with an exact sequential test. The error bound is stated only under its conditions; a rule written after the logs exist is labelled descriptive.
+  author: "[Ajay Surya Senthilrajan](https://github.com/ajaysurya1221)"
+  categories: ["Analysis"]
+
+- name: "[tattlescan](https://github.com/Vidushi2709/tattletale/tree/main/tattlescan)"
+  description: |
+    Scanners for Inspect Scout that flag when an agent tells the user one thing and its tool calls do another: false success,
+    no consent, wrong details, unmentioned actions and wrong amounts. Built for τ²-bench airline transcripts.
+  author: "[Vidushi Anand](https://github.com/Vidushi2709)"
+  categories: ["Analysis"]
+
+- name: "[baseline-increment](https://github.com/Lakshmi-Chakradhar-Vijayarao/baseline-increment#from-your-evaluation-harness)"
+  description: |
+    Does a detector, judge or confidence score add information beyond cheap baselines (length, task, model, difficulty)? Reads Inspect logs (`baseline-increment from-inspect`), takes the label from one scorer and the detector from another, and runs a refit conditional-randomisation test whose false-flag rate is published from a simulation suite.
+  author: "[Lakshmi Chakradhar Vijayarao](https://github.com/Lakshmi-Chakradhar-Vijayarao)"
+  categories: ["Analysis"]
+
+- name: "[Supposing](https://app.supposing.app/docs/guides/inspect/)"
+  description: |
+    Pairwise ranking scorer (`supposing/pairwise_rank`): places each sample's output among its reference answers by comparing them two at a time against a rubric with an LLM judge, and reports the output's place with a range. The judge can be the model bound to the `grader` role.
+  author: "[Supposing](https://github.com/simulplatform-ai)"
+  categories: ["Analysis"]
+
+- name: "[YORIAI](https://github.com/ogasurfproject-jpg/yoriai/blob/main/integrations/README.md#inspect-ai)"
+  description: |
+    How many independent judgements does a grader panel hold? Reads an Inspect log (`yoriai measure LOG.json --from inspect`), takes each grader of a `model_graded_qa` panel and each other scorer as a voter, and reports effective voters (1 when all always agree, N only when their vote vectors are orthogonal) against a baseline that keeps each question's mix of answers. Agreement is not correctness: with gold it also reports each grader's accuracy, the majority's, and how often all graders were wrong together.
+  author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
   categories: ["Analysis"]

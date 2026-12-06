@@ -1,0 +1,32 @@
+{
+  "wire": "openai-chat",
+  "case": "model_length",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-03",
+    "model": "gpt-4.1",
+    "sdk_version": "openai 3.62.2"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "x-ratelimit-limit-requests": "4000",
+      "x-ratelimit-limit-tokens": "10000000",
+      "x-ratelimit-remaining-requests": "3999",
+      "x-ratelimit-remaining-tokens": "8349998",
+      "x-ratelimit-reset-requests": "15ms",
+      "x-ratelimit-reset-tokens": "9.9s",
+      "x-request-id": "req_d0363581e9e24a4b896c66968bdce05f"
+    },
+    "body": {
+      "error": {
+        "message": "This model's maximum context length is 1047576 tokens. However, your messages resulted in 1100008 tokens. Please reduce the length of the messages.",
+        "type": "invalid_request_error",
+        "param": "messages",
+        "code": "context_length_exceeded"
+      }
+    }
+  }
+}
