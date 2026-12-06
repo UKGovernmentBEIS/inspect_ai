@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import math as stdlib_math
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -210,6 +211,13 @@ def _replace_unicode(text: str) -> str:
         "\u202f": " ",
         "\u2212": "-",
         "\u2013": "-",
+        "\u2010": "-",
+        "\u2011": "-",
+        "\ufe63": "-",
+        "\uff0d": "-",
+        "\u066a": "%",
+        "\uff05": "%",
+        "\ufe6a": "%",
         "\u03c0": r"\pi",
         "\u00b0": r"^\circ",
         "\u221e": r"\infty",
@@ -221,7 +229,114 @@ def _replace_unicode(text: str) -> str:
     }
     for source, replacement in replacements.items():
         text = text.replace(source, replacement)
-    return text
+    return _ascii_decimal_digits(text)
+
+
+# Non-ASCII decimal and grouping separators with an unambiguous ASCII form.
+_DIGIT_SEPARATORS = str.maketrans(
+    {
+        "\uff0e": ".",  # full-width full stop
+        "\ufe52": ".",  # small full stop
+        "\u066b": ".",  # Arabic decimal separator
+        "\uff0c": ",",  # full-width comma
+        "\ufe50": ",",  # small comma
+        "\u066c": ",",  # Arabic thousands separator
+    }
+)
+# A leading decimal separator is kept, as in ASCII ".5", so "．５" reads as 0.5.
+_LEADING_DECIMAL_SEPARATORS = "\uff0e\ufe52\u066b"
+_ASCII_NUMBER = re.compile(r"\.?[0-9]+(?:[.,][0-9]+)*", re.ASCII)
+_TATWEEL = "\u0640"
+
+
+# Characters that always end a run of digits: line breaks, plus math symbols and
+# brackets (Unicode categories Sm, Ps, Pe), e.g. "＝", "＋", "（".
+_LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_BOUNDARY_CATEGORIES = ("Sm", "Ps", "Pe")
+# List and sentence punctuation that ends a run of digits when followed by
+# whitespace, e.g. "(１, ２)" or "５。 １２". Directly between digits it joins them.
+# Full-width and small full stops are decimal separators, so they always join.
+_TRAILING_PUNCTUATION = ".,\uff0c\ufe50\u3001\u3002\uff01\uff1f\uff1a\uff1b"
+
+
+def _ascii_decimal_digits(text: str) -> str:
+    """Map numbers in non-ASCII decimal digits (e.g. full-width, Arabic-Indic) to ASCII.
+
+    Only characters with a Unicode decimal value are mapped, so superscripts and
+    other numeric symbols (e.g. "²", "½") are left unchanged. Digits are mapped a
+    run at a time, where a run is digits joined by inline whitespace, "." / ",",
+    or non-ASCII characters other than letters, math symbols and brackets
+    (other punctuation, marks, tatweel). A run is mapped only if it reads as a
+    single number, with known non-ASCII decimal and grouping separators mapped to
+    "." and ",". A run may start with a non-ASCII decimal separator, so "．５"
+    becomes ".5" like ASCII. Otherwise a run is left unchanged, so "１２．５" becomes
+    "12.5" while "١٢・٥" or "１\u3000２３４" cannot leave a trailing fragment like "5".
+    """
+    if text.isascii():
+        return text
+    digit_ahead = _digit_ahead(text)
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        leading_separator = (
+            text[i] in _LEADING_DECIMAL_SEPARATORS and digit_ahead[i + 1]
+        )
+        if not (text[i].isdecimal() or leading_separator):
+            out.append(text[i])
+            i += 1
+            continue
+        end = i
+        last_digit = i
+        while end < len(text) and _joins_digits(text, end):
+            if text[end].isdecimal():
+                last_digit = end
+            end += 1
+        out.append(_ascii_number(text[i : last_digit + 1]))
+        i = last_digit + 1
+    return "".join(out)
+
+
+def _digit_ahead(text: str) -> list[bool]:
+    # digit_ahead[i] is True if a digit is at i, or follows it after joining
+    # characters other than whitespace (marks, tatweel, format characters), as in
+    # "٫ـ٥". A leading decimal separator starts a run only if a digit is ahead.
+    # Computed in one backward pass so long separator runs stay linear.
+    ahead = [False] * (len(text) + 1)
+    for i in range(len(text) - 1, -1, -1):
+        char = text[i]
+        ahead[i] = char.isdecimal() or (
+            ahead[i + 1] and not char.isspace() and _joins_digits(text, i)
+        )
+    return ahead
+
+
+def _joins_digits(text: str, index: int) -> bool:
+    char = text[index]
+    if char.isdecimal():
+        return True
+    if char in _LINE_BREAKS:
+        return False
+    if char in _TRAILING_PUNCTUATION:
+        following = text[index + 1 : index + 2]
+        return following != "" and not following.isspace()
+    if char.isspace():
+        return True
+    if char.isascii():
+        return False
+    category = unicodedata.category(char)
+    if category in _BOUNDARY_CATEGORIES:
+        return False
+    return char == _TATWEEL or not category.startswith("L")
+
+
+def _ascii_number(stretch: str) -> str:
+    if stretch.isascii():
+        return stretch
+    converted = "".join(
+        str(unicodedata.decimal(char)) if char.isdecimal() else char
+        for char in stretch.translate(_DIGIT_SEPARATORS)
+    )
+    return converted if _ASCII_NUMBER.fullmatch(converted) else stretch
 
 
 def _balanced_content(text: str, opening: int) -> tuple[str, int] | None:
