@@ -3,8 +3,9 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from random import Random
-from typing import Any, Type, Union, cast, overload
+from typing import Annotated, Any, Type, Union, cast, overload
 
+from pydantic import Field
 from pydantic_core import to_jsonable_python
 from shortuuid import uuid
 
@@ -49,7 +50,7 @@ class Choice:
     value: str
     """The original value of the choice from the `Sample`."""
 
-    correct: bool | None
+    correct: Annotated[bool | None, Field(default=None)]
     """Did the model think this choice satisfies the question? `None`
     indicates this has not been set yet"""
 
