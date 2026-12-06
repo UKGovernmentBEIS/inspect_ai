@@ -886,7 +886,8 @@ class _VLLMDiscoveryServer:
         )
         monkeypatch.setattr(_model_info, "_result_cache", {})
         monkeypatch.setattr(
-            "inspect_ai.model._providers.vllm._registered_context_windows", {}
+            "inspect_ai.model._providers.util.context_window._registered_context_windows",
+            {},
         )
         monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
         monkeypatch.delenv("VLLM_BASE_URL", raising=False)
