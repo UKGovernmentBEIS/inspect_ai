@@ -256,7 +256,7 @@ Or via the `eval()` / `GenerateConfig` API:
 eval("arc.py", model="anthropic/claude-fable-5", fallback_models=["claude-opus-4-8"])
 ```
 
-This is a feature of the first-party Anthropic API only — it is not supported on Bedrock, Vertex, or Azure, nor with [batch mode](models-batch.qmd) or Claude Haiku 5.5 (which has no permitted fallback targets), and is ignored (with a warning) in those cases.
+This is a feature of the first-party Anthropic API only — it is not supported on Bedrock, Vertex, or Azure, nor with [batch mode](models-batch.qmd), nor on Claude models before Claude 5, Claude Sonnet 5 or Claude Haiku 5.5, and is ignored (with a warning) in those cases.
 
 See the [Fallbacks](fallbacks.qmd) article for complete documentation, including what gets recorded in logs, dataframes, and the viewer when fallbacks occur.
 
@@ -667,6 +667,8 @@ You should be also sure that you have the appropriate AWS credentials before acc
 You can also authenticate with a named AWS profile instead of static access keys: set `AWS_PROFILE` to the profile name — aiobotocore picks it up from the environment via the standard AWS credential chain.
 
 If you are using Anthropic models on Bedrock, you can alternatively use the [Anthropic provider](#anthropic-on-aws-bedrock) as your means of access. If you are using OpenAI models on Bedrock, access them via the `openai` provider with the `bedrock` qualifier — see [OpenAI on AWS Bedrock](#openai-on-aws-bedrock).
+
+For Claude, the `bedrock` provider uses the same default `max_tokens` as the `anthropic` provider: 32,000 (4,096 for Claude 3 and 3.5) plus room for thinking, capped per model. Bedrock [deducts `max_tokens` from your token quota](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html) when each request starts and returns what goes unused, so set `--max-tokens` lower if short answers hit your tokens-per-minute quota. Without streaming, Converse returns nothing until the response is complete, so Claude requests for more than 4,096 output tokens get a 3,600-second read timeout, as AWS recommends (`-M read_timeout=<seconds>` to change it).
 
 ### Amazon Ergo {#amazon-ergo-on-bedrock}
 
@@ -1531,25 +1533,27 @@ eval(
 
 ## TransformerLens {#transformer-lens}
 
-The [TransformerLens](https://github.com/neelnanda-io/TransformerLens) provider allows you to use `HookedTransformer` models with Inspect.
+The [TransformerLens](https://github.com/neelnanda-io/TransformerLens) provider allows you to use `TransformerBridge` models with Inspect.
 
-To use the TransformerLens provider, install the `transformer_lens` package:
+To use the TransformerLens provider, install the `transformer_lens` package (version 4.0 or later):
 
 ``` bash
-pip install transformer_lens
+pip install "transformer_lens>=4.0"
 ```
 
 ### Usage with Pre-loaded Models
 
-Unlike other providers, TransformerLens requires you to first load a `HookedTransformer` model instance and then pass it to Inspect. This is because TransformerLens models expose special hooks for accessing and manipulating internal activations that need to be set up before use in the inspect framework.
+Unlike other providers, TransformerLens requires you to first load a `TransformerBridge` model instance and then pass it to Inspect. This is because TransformerLens models expose special hooks for accessing and manipulating internal activations that need to be set up before use in the inspect framework.
 
-You will need to specify the `tl_model` and `tl_generate_args` in the model arguments. The `tl_model` is the `HookedTransformer` instance and the `tl_generate_args` is a dictionary of transformer-lens generation arguments. You can specify the model name as anything, it will not affect the model you are using.
+You will need to specify the `tl_model` and `tl_generate_args` in the model arguments. The `tl_model` is the `TransformerBridge` instance and the `tl_generate_args` is a dictionary of transformer-lens generation arguments. You can specify the model name as anything, it will not affect the model you are using.
 
 Here's an example:
 
 ``` python
-# Create a HookedTransformer model and set up all the hooks
-tl_model = HookedTransformer(...)
+from transformer_lens import TransformerBridge
+
+# Create a TransformerBridge model and set up all the hooks
+tl_model = TransformerBridge.boot_transformers("gpt2")
 ...
 
 # Create model args with the TransformerLens model and generation parameters

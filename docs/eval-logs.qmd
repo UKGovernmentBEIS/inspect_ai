@@ -212,7 +212,7 @@ The `EvalLog` object returned from `eval()` provides programmatic interface to t
 | Field | Type | Description |
 |-------------------|--------------------|---------------------------------|
 | `version` | `int` | File format version (currently 2). |
-| `status` | `str` | Status of evaluation (`"started"`, `"success"`, or `"error"`). |
+| `status` | `str` | Status of evaluation (`"started"`, `"success"`, `"cancelled"`, or `"error"`). |
 | `eval` | `EvalSpec` | Top level eval details including task, model, creation time, etc. |
 | `plan` | `EvalPlan` | List of solvers and model generation config used for the eval. |
 | `results` | `EvalResults` | Aggregate results computed by scorer metrics. |
@@ -315,7 +315,7 @@ It may also be useful to read only the summary level information about samples (
 summaries = read_eval_log_sample_summaries(log_file)
 ```
 
-The `summaries` are a list of `EvalSampleSummary` objects, one for each sample. Some sample data is "thinned" in the interest of keeping the summaries small: images are removed from `input`, `metadata` is restricted to scalar values (with strings truncated to 1k), and scores include only their `value`.
+The `summaries` are a list of `EvalSampleSummary` objects, one for each sample. Some sample data is "thinned" in the interest of keeping the summaries small: images are removed from `input`, `metadata` keeps scalar values (with strings truncated to 1k) and other values only if their JSON is 1k or less (larger values are replaced with a placeholder), and scores keep their `value`, `answer`, `explanation`, `reason`, and `metadata` (thinned in the same way).
 
 Reading only sample summaries will take orders of magnitude less time than reading all of the samples one-by-one, so if you only need access to summary level data, always prefer this function to reading the entire log file.
 
@@ -800,7 +800,7 @@ $ inspect log list --json --status cancelled
 
 ### Reading Logs
 
-The `inspect log list` command will return set of URIs to log files which will use a variety of protocols (e.g. `file://`, `s3://`, `gcs://`, etc.). You might be tempted to try to read these URIs directly, however you should always do so using the `inspect log dump` command for two reasons:
+The `inspect log list` command will return a set of log file locations: paths for local logs (relative to the current directory, or absolute with `--absolute`) and URIs for remote logs (e.g. `s3://`, `gcs://`, etc.). You might be tempted to try to read these files directly, however you should always do so using the `inspect log dump` command for two reasons:
 
 1.  As described above in [Log Format](#sec-log-format), log files may be stored in binary or text. the `inspect log dump` command will print any log file as plain text JSON no matter its underlying format.
 2.  Log files can be located on remote storage systems (e.g. Amazon S3) that users have configured read/write credentials for within their Inspect environment, and you'll want to be sure to take advantage of these credentials.
@@ -826,7 +826,7 @@ Or for an entire directory:
 $ inspect log convert logs --to eval --output-dir logs-eval
 ```
 
-Logs that are already in the target format are simply copied to the output directory. By default, log files in the target directory will not be overwritten, however you can add the `--overwrite` flag to force an overwrite.
+Logs that are already in the target format are still read and rewritten rather than copied, which updates logs from older versions of Inspect to the current format (see [Storage Optimization](#storage-optimization)). By default, log files in the target directory will not be overwritten, however you can add the `--overwrite` flag to force an overwrite.
 
 Note that the output directory is always required to enforce the practice of not doing conversions that result in side-by-side log files that are identical save for their format.
 

@@ -5,7 +5,7 @@ from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
 from inspect_ai.model._model_output import ModelUsage
-from inspect_ai.scorer import Score, Target, accuracy, includes, scorer
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, includes, scorer
 from inspect_ai.solver import Solver, TaskState, basic_agent, solver, system_message
 from inspect_ai.solver._solver import Generate
 from inspect_ai.tool import Tool, tool
@@ -154,6 +154,29 @@ def test_basic_agent_retries():
         1 for event in log.samples[0].transcript.events if event.event == "model"
     )
     assert model_events == 3
+
+
+@scorer(metrics=[accuracy()])
+def abstain() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None
+
+    return score
+
+
+@pytest.mark.parametrize("abstain_only", [True, False])
+def test_basic_agent_attempts_when_first_scorer_abstains(abstain_only: bool) -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target=["2", "2.0", "Two"])],
+        solver=basic_agent(tools=[addition()], max_attempts=3, message_limit=30),
+        scorer=abstain() if abstain_only else [abstain(), includes()],
+    )
+    log = eval(task, mockllm_model(["5", "4", "2"]))[0]
+    assert log.status == "success"
+    assert log.samples
+    model_events = [e for e in log.samples[0].events if e.event == "model"]
+    # with no score the first submission is final; otherwise includes() drives retries
+    assert len(model_events) == (1 if abstain_only else 3)
 
 
 def test_basic_agent_retries_with_custom_incorrect_message():

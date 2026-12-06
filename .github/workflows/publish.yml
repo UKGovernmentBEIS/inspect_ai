@@ -51,7 +51,7 @@ jobs:
           # full history and tags for setuptools_scm and the main-ancestry
           # check; blob:none skips historical file contents. The submodule
           # is not built, but setuptools_scm records its file list in the
-          # sdist, as it does for a local release.
+          # sdist.
           fetch-depth: 0
           filter: "blob:none"
           submodules: true
