@@ -11,7 +11,12 @@ from test_helpers.tool_call_utils import (
     get_tool_calls,
     get_tool_response,
 )
-from test_helpers.utils import flaky_retry
+from test_helpers.utils import (
+    flaky_retry,
+    live_sandbox,
+    skip_if_no_live_sandbox,
+    skip_if_no_openai,
+)
 
 from inspect_ai import Task, eval, eval_async
 from inspect_ai._util import logger as inspect_logger
@@ -384,6 +389,40 @@ def test_bash_session_root():
     assert "start root end" in response.content, (
         f"Unexpected output from whoami: {response.content}"
     )
+
+
+@pytest.mark.slow
+@skip_if_no_openai
+@skip_if_no_live_sandbox
+def test_live_model_uses_bash_session_and_text_editor() -> None:
+    task = Task(
+        dataset=[
+            Sample(
+                input="Use the text_editor tool to create the file /tmp/note.txt "
+                "containing the text 'sandbox tools'. Then use the bash_session "
+                "tool to run `cat /tmp/note.txt` and tell me what it printed."
+            )
+        ],
+        solver=[use_tools([bash_session(), text_editor()]), generate()],
+        sandbox="docker",
+        message_limit=20,
+    )
+    log = eval(task, model="openai/gpt-4o", sandbox=live_sandbox())[0]
+
+    assert log.status == "success", log.error
+    assert log.samples
+    messages = log.samples[0].messages
+    created = [
+        get_tool_response(messages, tool_call)
+        for tool_call in get_tool_calls(messages, "text_editor")
+        if tool_call.arguments.get("command") == "create"
+    ]
+    assert any(r and r.error is None for r in created), messages
+    printed = [
+        get_tool_response(messages, tool_call)
+        for tool_call in get_tool_calls(messages, "bash_session")
+    ]
+    assert any(r and "sandbox tools" in r.text for r in printed), messages
 
 
 @pytest.mark.slow
