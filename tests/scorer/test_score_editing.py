@@ -25,6 +25,7 @@ from inspect_ai.scorer import (
     Score,
     Target,
     accuracy,
+    aggregate,
     exact,
     grouped,
     includes,
@@ -32,8 +33,9 @@ from inspect_ai.scorer import (
     mean,
     scorer,
     stderr,
+    value_to_float,
 )
-from inspect_ai.scorer._metric import ScoreEdit, score_is_excluded
+from inspect_ai.scorer._metric import ScoreEdit, as_metric_spec, score_is_excluded
 from inspect_ai.scorer._scorer import Scorer
 from inspect_ai.solver import Generate, TaskState, solver
 from inspect_ai.solver._solver import Solver
@@ -1646,3 +1648,70 @@ async def test_exclude_samples_refusals_leave_log_unchanged():
     missing_reducer = log.model_copy(deep=True)
     missing_reducer.eval.config.epochs_reducer = ["no_such_reducer"]
     refused(missing_reducer, "no_such_reducer.*import")
+
+
+@scorer(metrics=[accuracy(to_float=value_to_float(correct="pass", incorrect="fail"))])
+def pass_fail_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value=state.metadata["value"], explanation="original")
+
+    return score
+
+
+@scorer(metrics=[aggregate("verdict", mean(), to_float=value_to_float(correct="pass"))])
+def pass_fail_key_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value={"verdict": state.metadata["value"]})
+
+    return score
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trust_log", [False, True])
+@pytest.mark.parametrize("scorer_fn", [pass_fail_scorer, pass_fail_key_scorer])
+async def test_value_to_float_metric_option_survives_recompute(
+    scorer_fn: Any, trust_log: bool, tmp_path: Path
+):
+    values = {"a": "pass", "b": "fail", "c": "pass", "d": "pass"}
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [
+                        Sample(id=i, input="", metadata={"value": v})
+                        for i, v in values.items()
+                    ]
+                ),
+                scorer=scorer_fn(),
+                epochs=Epochs(1, []),  # no reducer converting the values first
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def metric_value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert metric_value(log) == 0.75
+    recompute_metrics(log, trust_log=trust_log)
+    assert metric_value(log) == 0.75
+    assert log.eval.scorers
+    edit_score(log, "a", log.eval.scorers[0].name, ScoreEdit(explanation="checked"))
+    assert metric_value(log) == 0.75
+    exclude_samples(log, ["b"], _provenance())
+    assert metric_value(log) == 1.0
+
+
+def test_value_to_float_metric_option_recorded_with_arguments():
+    spec = as_metric_spec(accuracy(to_float=value_to_float(correct="pass")))
+    assert spec.args["to_float"] == {
+        "type": "value_to_float",
+        "params": {
+            "correct": "pass",
+            "incorrect": "I",
+            "partial": "P",
+            "noanswer": "N",
+        },
+    }

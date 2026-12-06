@@ -32,6 +32,7 @@ from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.metadata import MT, metadata_as
 from inspect_ai._util.registry import (
+    VALUE_TO_FLOAT_TYPE,
     RegistryInfo,
     create_registry_object,
     is_registry_object,
@@ -472,6 +473,16 @@ def value_to_float(
         logger.warning(f"Unable to convert value to float: {value}")
         return 0.0
 
+    # recorded in logs as its arguments (not its name) so it can be rebuilt
+    # by `registry_arg()`
+    params = dict(
+        correct=correct, incorrect=incorrect, partial=partial, noanswer=noanswer
+    )
+    setattr(
+        to_float,
+        "_repr_params_",
+        lambda: {"type": VALUE_TO_FLOAT_TYPE, "params": params},
+    )
     return to_float
 
 

@@ -736,6 +736,10 @@ def registry_version() -> int:
     return _registry_version
 
 
+VALUE_TO_FLOAT_TYPE = "value_to_float"
+"""`type` of the dict that records a `value_to_float()` converter in a log."""
+
+
 class RegistryDict(TypedDict):
     type: RegistryType
     name: str
@@ -804,7 +808,14 @@ def registry_arg(
             raises `DisallowedRegistryArg`. Applies at every depth.
     """
     if isinstance(arg, dict):
-        if is_registry_dict(arg):
+        if arg.get("type") == VALUE_TO_FLOAT_TYPE and isinstance(
+            arg.get("params"), dict
+        ):
+            # built from plain values only, so allowed in untrusted logs
+            from inspect_ai.scorer._metric import value_to_float
+
+            return value_to_float(**arg["params"])
+        elif is_registry_dict(arg):
             if allowed_types is not None and arg["type"] not in allowed_types:
                 raise DisallowedRegistryArg(f"a {arg['type']} ('{arg['name']}')")
             with _disallowed_arg_path("params"):
