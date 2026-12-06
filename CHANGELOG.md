@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.296](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.295...0.3.296) (2026-12-06)
+
+
+### Breaking Changes
+
+* **transformer_lens:** the `transformer_lens` provider now requires `transformer_lens>=4.0` and a `TransformerBridge` as `tl_model`. Upgrade with `pip install --upgrade "transformer_lens>=4.0"` and replace `HookedTransformer.from_pretrained(name)` with `TransformerBridge.boot_transformers(name)` (call `enable_compatibility_mode()` on it if you need HookedTransformer-equivalent numerics).
+
+### Features
+
+* **scorer:** add min epoch reducer to match max ([#7011](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7011)) ([e2dc4b5](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e2dc4b54d43e7bbd8dc0f83a03d655c80d90ed52))
+
+
+### Bug Fixes
+
+* answer("line") no longer stalls on a run of whitespace after ANSWER: ([#6961](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6961)) ([a3f295c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a3f295c5949fc985cc99f6851ebf3de6869599f5))
+* **anthropic:** fallback_models no longer fails requests on Claude models that don't support it ([#6977](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6977)) ([0580e0c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0580e0c07c27ba4db7184e62a81c1d3c5faaf4fa))
+* **anthropic:** the refusal hint suggests a fallback model the requested model permits ([#7001](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7001)) ([53e2ed5](https://github.com/UKGovernmentBEIS/inspect_ai/commit/53e2ed570b77fc548aad667375f11e24eb6218c6))
+* **anthropic:** web_search no longer fails with a 400 on Bedrock ([#6978](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6978)) ([558d40d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/558d40d77dcbb0d2f884e8e45943101982d79a39))
+* **bedrock:** Claude no longer stops at 2,048 output tokens ([#6946](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6946)) ([9a2ae81](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9a2ae81b7b617cd567fc0937d6bec721267fed10))
+* **bedrock:** reasoning_effort now enables thinking on Claude 3.7 to 4.5 ([#6988](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6988)) ([2ee1c7f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2ee1c7fa2297cb3b26bad7a1ee4b81a09e04356a))
+* **bedrock:** warn when reasoning_effort is ignored for an unrecognized model family ([#6997](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6997)) ([fb3d8a1](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fb3d8a13a6d4ed41d61bca299ec2e9ba2e3491df))
+* exec_remote kill and output races ([#6347](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6347)) ([e6f963d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e6f963d25770fe525566a0b5a692386ae80c6760))
+* fail_on_error=0 no longer marks an eval with no sample errors as failed ([#7018](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7018)) ([f43761f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f43761f5f239acf4585df32d8e22d42fc881d5a3))
+* human approval panel no longer moves focus to Approve when another request arrives ([#7019](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7019)) ([316c8e2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/316c8e22a2ee7279d335657b7e9e7d5559e6a8a4))
+* inspect score on a bare log file name no longer suggests saving the scored log at the filesystem root ([#7025](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7025)) ([2bff83f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2bff83f683ecbfa46ddebd43dd90d249e3b347d9))
+* react and basic_agent attempts no longer fail with IndexError when the scorer returns None ([#7020](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7020)) ([8315bbf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8315bbf1e3d946f8ed21c0b2d0f58e840ac6543f))
+* samples waiting on a sentinel sidecar's question to a person no longer block other samples' model calls ([#6994](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6994)) ([07c4084](https://github.com/UKGovernmentBEIS/inspect_ai/commit/07c4084469d1bdb264a70fc34911b5c1bb755150))
+* **transformer_lens:** ImportError with TransformerLens 4.0 (now requires 4.0+) ([#7040](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7040)) ([34eb543](https://github.com/UKGovernmentBEIS/inspect_ai/commit/34eb543f3003ee5ffbd6340fb465ac6bed6967dd))
+
 ## [0.3.295](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.294...0.3.295) (2026-12-04)
 
 
