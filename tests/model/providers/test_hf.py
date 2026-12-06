@@ -890,6 +890,22 @@ class _FakeLogprobs:
             [2, 4],
             id="stop-string",
         ),
+        pytest.param(
+            # pad is EOS (the tokenizer's pad is set to its EOS): a stop-string
+            # sample that was then padded counts its first pad as EOS
+            SimpleNamespace(eos_token_id=[2], pad_token_id=2),
+            [[5, 9, 2, 2], [5, 5, 5, 2]],
+            [3, 4],
+            id="stop-string-pad-is-eos",
+        ),
+        pytest.param(
+            # a pad id generated mid-text is counted; only the trailing run is
+            # padding
+            SimpleNamespace(eos_token_id=[2], pad_token_id=3),
+            [[5, 3, 5, 2], [3, 5, 3, 3]],
+            [4, 2],
+            id="pad-generated-mid-text",
+        ),
     ],
 )
 def test_hf_generate_batch_trims_padding(

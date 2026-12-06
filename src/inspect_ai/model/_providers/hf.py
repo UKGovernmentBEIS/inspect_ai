@@ -973,20 +973,30 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
 def _output_length(tokens: list[int], end_tokens: EndTokens | None) -> int:
     """Number of tokens a sample generated, excluding batch padding.
 
-    Counts up to and including the first EOS id, or up to (not including) the
-    first pad id, which follows a sequence that ended on a stop string. When
-    the pad id is also an EOS id the two cases look the same, so a sample that
-    ended on a stop string counts one token too many. A generated token equal
-    to the pad id (when it is not an EOS id) also ends the count.
+    `generate` pads a finished sequence with a trailing run of pad ids, so the
+    count ends at the first EOS id (inclusive) or where that trailing run
+    starts, whichever is first. A pad id generated mid-text is counted. When
+    the pad id is also an EOS id, a sample that ended on a stop string and was
+    then padded can't be told apart from one that ended on EOS, so it counts
+    one token too many.
     """
     if end_tokens is None:
         return len(tokens)
+    length = len(tokens)
     for i, token in enumerate(tokens):
         if token in end_tokens.eos_token_ids:
-            return i + 1
-        if token == end_tokens.pad_token_id:
-            return i
-    return len(tokens)
+            length = i + 1
+            break
+    pad = end_tokens.pad_token_id
+    if pad is not None:
+        unpadded = len(tokens)
+        while unpadded > 0 and tokens[unpadded - 1] == pad:
+            unpadded -= 1
+        if pad in end_tokens.eos_token_ids and unpadded < len(tokens):
+            # the first token of the run is the sequence's own EOS
+            unpadded += 1
+        length = min(length, unpadded)
+    return length
 
 
 def extract_logprobs(
