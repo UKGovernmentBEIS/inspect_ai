@@ -129,7 +129,7 @@ class LocalSandboxEnvironment(SandboxEnvironment):
             # result (exit 127, as from a shell), per the exec() contract
             if not final_cwd.is_dir():
                 raise
-            return ExecResult(
+            return ExecResult[str](
                 success=False,
                 returncode=127,
                 stdout="",
