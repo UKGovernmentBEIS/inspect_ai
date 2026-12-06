@@ -4316,6 +4316,8 @@ def test_eval_log_images_false_from_env(
         ("off", False),
         ("FALSE", False),
         (" false ", False),
+        ("", True),
+        ("   ", False),
     ],
 )
 def test_eval_log_images_env_boolean_vocabulary(
