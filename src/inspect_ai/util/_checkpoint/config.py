@@ -109,6 +109,23 @@ class SandboxSnapshotConfig:
     (:class:`ResticSnapshots`)."""
 
 
+@dataclass(frozen=True)
+class CheckpointSource:
+    """A checkpoint of a sample in another eval's log to start a sample from."""
+
+    log: str
+    """Location of the eval log to start from."""
+
+    sample_id: int | str
+    """Id of the sample in that log."""
+
+    epoch: int = 1
+    """Epoch of the sample in that log."""
+
+    checkpoint_id: int | None = None
+    """Checkpoint to start from. ``None`` = the latest committed checkpoint."""
+
+
 @dataclass
 class CheckpointSampleConfig:
     """Checkpoint configuration fields that may be set at the sample layer.
@@ -190,6 +207,11 @@ class CheckpointConfig(CheckpointSampleConfig):
     Eval-wide — settable only at the task or eval layer, since
     it bounds the host disk written on a sandbox's behalf."""
 
+    source: CheckpointSource | None = None
+    """Start samples from a checkpoint of a sample in another eval's
+    log. ``None`` = inherit / start from scratch. Settable only at the
+    task or eval layer (eval wins over task)."""
+
 
 class CheckpointDisabled(CheckpointConfig):
     """Sentinel ``CheckpointConfig`` meaning checkpointing is vetoed.
@@ -212,6 +234,20 @@ def checkpoint_vetoed(
     other. The sample layer cannot veto (it has no ``False`` form).
     """
     return isinstance(task, CheckpointDisabled) or isinstance(eval_, CheckpointDisabled)
+
+
+def checkpoint_source_from_config(
+    task: CheckpointConfig | None, eval_: CheckpointConfig | None
+) -> CheckpointSource | None:
+    """Resolve the configured checkpoint source (eval layer wins over task).
+
+    Ignores a veto (``checkpoint=False``), so callers can report a source
+    that disabled checkpointing leaves unusable.
+    """
+    for layer in (eval_, task):
+        if layer is not None and layer.source is not None:
+            return layer.source
+    return None
 
 
 @dataclass

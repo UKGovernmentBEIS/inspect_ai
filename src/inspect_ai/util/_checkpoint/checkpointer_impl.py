@@ -51,6 +51,7 @@ from inspect_ai.util._checkpoint.sample_runtime import (
     dump_sample_runtime,
     restore_sample_runtime,
 )
+from inspect_ai.util._limit import LimitExceededError
 from inspect_ai.util._restic import (
     ResticBackupSummary,
     run_backup,
@@ -131,6 +132,12 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # open. Gates ``current()`` so a borrowed session isn't handed out
         # (and fired through) after the scope — and its span machinery — closes.
         self._entered = False
+        # Unlike ``_entered``, never reset: the task runner asks after the fact.
+        self._was_entered = False
+
+    @property
+    def was_entered(self) -> bool:
+        return self._was_entered
 
     async def __aenter__(self) -> Checkpointer:
         if self._cached is not None:
@@ -143,38 +150,62 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             epoch=self._epoch,
             resume_checkpoint=self._resume_checkpoint,
         )
+        # restored: a limit the restored usage already exceeds raises below
+        self._was_entered = True
         if result.host.assistant_internal is not None:
             init_sample_assistant_internal(result.host.assistant_internal)
+        # raised only after the resume event marks the restore
+        spent: LimitExceededError | None = None
         if result.host.sample_runtime is not None:
-            restore_sample_runtime(
-                result.host.sample_runtime,
-                check=self._resume_checkpoint is not None
-                and self._resume_checkpoint.attempt == "resume",
-            )
+            try:
+                restore_sample_runtime(
+                    result.host.sample_runtime,
+                    check=self._resume_checkpoint is not None
+                    and self._resume_checkpoint.attempt == "resume",
+                )
+            except LimitExceededError as ex:
+                spent = ex
         elif self._resume_checkpoint is not None:
             # a checkpoint from before it recorded the sample's runtime
             restore_sentinel_stats(None, recorded=False)
         restored: ResumeReport | None = None
         if self._resume_checkpoint is not None:
-            if self._config.on_resume is not None:
+            if self._config.on_resume is not None and spent is None:
                 state = sample_state()
                 if state is None:
                     raise RuntimeError("on_resume requires active sample state")
                 restored = resolve_resume_report(
                     await self._config.on_resume(state, self._resume_checkpoint.attempt)
                 )
-            transcript()._event(
-                InfoEvent(
-                    source="checkpoint",
-                    data={
-                        "event": "resume",
-                        "attempt": self._resume_checkpoint.attempt,
-                        "report": restored.model_dump(mode="json")
-                        if restored
-                        else None,
-                    },
-                )
+            # where the restored state came from: this sample's own
+            # checkpoint, or (with its record) a checkpoint source
+            source = (
+                self._resume_checkpoint.source
+                if self._resume_checkpoint.origin == "source"
+                else None
             )
+            try:
+                transcript()._event(
+                    InfoEvent(
+                        source="checkpoint",
+                        data={
+                            "event": "resume",
+                            "attempt": self._resume_checkpoint.attempt,
+                            "report": restored.model_dump(mode="json")
+                            if restored
+                            else None,
+                            "origin": self._resume_checkpoint.origin,
+                            "source": source.model_dump(mode="json")
+                            if source
+                            else None,
+                        },
+                    )
+                )
+            finally:
+                # the limit error wins even if the write failed; only a
+                # resume checks limits, so `spent` is never left unraised
+                if spent is not None:
+                    raise spent
         self._cached = _EnteredCheckpointer(
             config=self._config,
             hydration=result,
@@ -326,6 +357,12 @@ class _EnteredCheckpointer:
         if self._resume_checkpoint is None:
             return "initial"
         return self._resume_checkpoint.attempt
+
+    @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        if self._resume_checkpoint is None:
+            return None
+        return self._resume_checkpoint.origin
 
     @property
     def restored(self) -> ResumeReport | None:
