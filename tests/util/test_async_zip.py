@@ -1,7 +1,6 @@
 import json
 import os
 import struct
-import sys
 import zipfile
 import zlib
 from collections.abc import AsyncIterator
@@ -11,15 +10,13 @@ import ijson  # type: ignore
 import pytest
 from test_helpers.utils import skip_if_trio
 
+# Registers ZIP_ZSTANDARD with zipfile on Python < 3.14
+import inspect_ai._util.zipfile  # noqa: F401
 from inspect_ai._util.async_bytes_reader import adapt_to_reader
 from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory, ZipCrcError
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.compression_transcoding import _DeflateCompressStream
 from inspect_ai._util.zip_common import ZipCompressionMethod, ZipEntry
-
-# Import zipfile-zstd for Python < 3.14 (monkey-patches zipfile to support zstd)
-if sys.version_info < (3, 14):
-    import zipfile_zstd  # type: ignore[import-untyped]  # noqa: F401
 
 
 @pytest.fixture
@@ -187,7 +184,7 @@ def zstd_zip_file(tmp_path: Path) -> Path:
     """Create a test ZIP file compressed with zstd (method 93)."""
     zip_path = tmp_path / "zstd_test.zip"
 
-    # zipfile-zstd adds ZIP_ZSTANDARD (93) to zipfile
+    # inspect_ai._util.zipfile adds ZIP_ZSTANDARD (93) to zipfile on Python < 3.14
     # Use getattr to satisfy both mypy and runtime
     zstd_compression: int = getattr(zipfile, "ZIP_ZSTANDARD", 93)
     with zipfile.ZipFile(zip_path, "w", compression=zstd_compression) as zf:
@@ -217,6 +214,20 @@ async def test_read_zstd_compressed_member(zstd_zip_file: Path) -> None:
         data = b"".join(chunks)
         parsed = json.loads(data.decode("utf-8"))
         assert parsed["message"] == "hello zstd"
+
+
+async def test_read_member_fully_empty_zstd_member(tmp_path: Path) -> None:
+    """An empty zstd member has no frame at all and reads back as empty."""
+    zip_path = tmp_path / "empty_zstd.zip"
+    with zipfile.ZipFile(
+        zip_path, "w", compression=getattr(zipfile, "ZIP_ZSTANDARD", 93)
+    ) as zf:
+        zf.writestr("empty.json", b"")
+        assert zf.getinfo("empty.json").compress_size == 0
+
+    async with AsyncFilesystem() as fs:
+        reader = AsyncZipReader(fs, str(zip_path))
+        assert await reader.read_member_fully("empty.json") == b""
 
 
 async def test_read_member_fully_deflated(test_zip_file: Path) -> None:

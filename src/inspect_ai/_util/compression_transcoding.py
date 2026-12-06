@@ -3,11 +3,11 @@ from contextlib import AbstractAsyncContextManager
 from types import TracebackType
 from typing import Literal
 
-import zstandard
 from anyio.abc import ByteReceiveStream
 
 from .compression import DeflateCompressor, DeflateDecompressor, ZstdDecompressor
 from .zip_common import ZipCompressionMethod
+from .zstd import ZstdError, zstd
 
 
 class CompressedToUncompressedStream(AsyncIterator[bytes]):
@@ -194,8 +194,7 @@ class _ZstdDecompressIterator(AsyncIterator[bytes]):
 
     def __init__(self, source: AsyncIterator[bytes]):
         self._source = source
-        self._dctx = zstandard.ZstdDecompressor()
-        self._obj: zstandard.ZstdDecompressionObj = self._dctx.decompressobj()
+        self._obj = zstd.ZstdDecompressor()
         self._pending: bytes = b""
         self._exhausted = False
 
@@ -215,7 +214,7 @@ class _ZstdDecompressIterator(AsyncIterator[bytes]):
                 except StopAsyncIteration:
                     try:
                         final = self._obj.decompress(b"")
-                    except zstandard.ZstdError:
+                    except ZstdError:
                         final = b""
                     self._exhausted = True
                     if final:
@@ -224,6 +223,6 @@ class _ZstdDecompressIterator(AsyncIterator[bytes]):
             decompressed = self._obj.decompress(data)
             if self._obj.eof:
                 self._pending = self._obj.unused_data
-                self._obj = self._dctx.decompressobj()
+                self._obj = zstd.ZstdDecompressor()
             if decompressed:
                 return decompressed
