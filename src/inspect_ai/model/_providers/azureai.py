@@ -387,7 +387,16 @@ class AzureAIAPI(ModelAPI):
 
         except AzureError as ex:
             model_call.set_error({"error": {"message": str(ex.message)}})
-            return self.handle_azure_error(ex), model_call
+            converted = self.handle_azure_error(ex)
+            if (
+                isinstance(converted, ModelOutput)
+                and isinstance(ex, HttpResponseError)
+                and ex.status_code is not None
+            ):
+                # an error status arrives before any output or usage; an error
+                # without one (IncompleteReadError) broke off a response body
+                converted._rejection = True
+            return converted, model_call
         except AzureAIStreamError as ex:
             model_call.set_error({"error": {"message": str(ex)}})
             raise

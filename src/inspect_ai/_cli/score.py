@@ -24,6 +24,7 @@ from inspect_ai._eval.loader import metric_from_spec, print_record
 from inspect_ai._eval.score import (
     ScoreAction,
     log_model_record,
+    named_scorers_from_log_header,
     resolve_scorers,
     score_async,
 )
@@ -223,6 +224,14 @@ async def score(
     metrics = resolve_metrics(metric)
 
     action = resolve_action(eval_log, action)
+    # Recorded score names are kept only when overwriting: appending scorers under
+    # names already in the log would collide, so append generates names as before.
+    # An explicit --scorer is not rebuilt from the header and has no recorded name.
+    named_scorers = (
+        named_scorers_from_log_header(eval_log, scorers)
+        if action == "overwrite" and not scorer
+        else scorers
+    )
     output_file = _resolve_output_file(
         log_file, output_file=output_file, overwrite=overwrite
     )
@@ -261,7 +270,7 @@ async def score(
 
     eval_log = await score_async(
         log=eval_log,
-        scorers=scorers,
+        scorers=named_scorers,
         metrics=metrics,
         model=override_model,
         model_roles=model_roles,
@@ -352,21 +361,18 @@ def _resolve_output_file(
     if file_action in ["overwrite", "o"]:
         return output_file
 
-    # parse the file path, which could be a local file path
-    # or an S3 url.
-    dir_name = output_fs.sep.join(output_file.split(output_fs.sep)[:-1])
-    file_name = output_file.split(output_fs.sep)[-1]
+    # local path or S3 url; a bare file name keeps an empty prefix, not the root
+    dir_name, sep, file_name = output_file.rpartition(output_fs.sep)
+    dir_prefix = f"{dir_name}{sep}"
     file_stem = file_name.split(".")[0]
     file_ext = ".".join(file_name.split(".")[1:])
 
     # suggest a new file name
-    new_output_file = f"{dir_name}{output_fs.sep}{file_stem}-scored.{file_ext}"
+    new_output_file = f"{dir_prefix}{file_stem}-scored.{file_ext}"
     count = 0
     while output_fs.exists(new_output_file):
         count = count + 1
-        new_output_file = (
-            f"{dir_name}{output_fs.sep}{file_stem}-scored-{count}.{file_ext}"
-        )
+        new_output_file = f"{dir_prefix}{file_stem}-scored-{count}.{file_ext}"
 
     # confirm the file name
     user_file = Prompt.ask("Output file name?", default=new_output_file)

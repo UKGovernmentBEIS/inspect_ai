@@ -89,3 +89,23 @@ def test_samples_df_parallel_reconciles_string_columns(tmp_path: Path) -> None:
     assert sorted(parallel["big"].dropna()) == ["1", str(2**63 + 1)]
     assert sorted(serial["metadata_mixed"].dropna()) == ["0.5", "C"]
     pa.Table.from_pandas(parallel)
+
+
+def test_samples_df_parallel_keeps_numbers_whose_types_differ(tmp_path: Path) -> None:
+    # an int a float can't hold, beside a log with none of the column's values
+    values: list[JsonValue] = [9007199254740993, None, 0.5]
+    logs = [
+        eval(
+            Task(dataset=[Sample(input="Hi.", metadata={"value": value})]),
+            model="mockllm/model",
+            log_dir=str(tmp_path / str(n)),
+            display="none",
+        )[0].location
+        for n, value in enumerate(values)
+    ]
+
+    df = samples_df(
+        logs, columns=[SampleColumn("value", path="metadata.value")], parallel=2
+    )
+
+    assert [None if pd.isna(v) else v for v in df["value"]] == values

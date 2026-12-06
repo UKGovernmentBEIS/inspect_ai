@@ -28,7 +28,12 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
-from inspect_ai.model._internal import parse_content_with_internal
+from inspect_ai.model._internal import (
+    CONTENT_INTERNAL_TAG,
+    content_internal_tag,
+    parse_content_with_internal,
+    parse_content_with_internal_blocks,
+)
 from inspect_ai.model._openai import openai_completion_params
 from inspect_ai.model._openai_responses import openai_responses_inputs
 from inspect_ai.tool import ToolFunction, computer, tool
@@ -241,7 +246,7 @@ def test_openai_completion_params_extra_body_not_mutated() -> None:
 
 
 @skip_if_no_openai
-async def test_openai_o_series_developer_messages() -> None:
+async def test_openai_reasoning_developer_messages() -> None:
     async def check_developer_messages(model_name: str):
         model = get_model(
             model_name,
@@ -254,11 +259,11 @@ async def test_openai_o_series_developer_messages() -> None:
             ]
         )
 
-    await check_developer_messages("openai/o3")
+    await check_developer_messages("openai/gpt-6-luna")
 
 
 @skip_if_no_openai
-async def test_openai_o_series_reasoning_effort() -> None:
+async def test_openai_reasoning_effort() -> None:
     async def check_reasoning_effort(model_name: str, effort: str = "medium"):
         model = get_model(
             model_name,
@@ -268,12 +273,13 @@ async def test_openai_o_series_reasoning_effort() -> None:
         response = await model.generate(input=[message])
         assert len(response.completion) >= 1
 
-    await check_reasoning_effort("openai/o3")
-    await check_reasoning_effort("openai/gpt-5-mini", "minimal")
+    await check_reasoning_effort("openai/gpt-6-luna")
+    # gpt-6-luna has no "minimal" effort; "none" is its lowest
+    await check_reasoning_effort("openai/gpt-6-luna", "none")
 
 
 @skip_if_no_openai
-async def test_openai_o_series_max_tokens() -> None:
+async def test_openai_reasoning_max_tokens() -> None:
     async def check_max_tokens(model_name: str):
         model = get_model(
             model_name,
@@ -283,14 +289,14 @@ async def test_openai_o_series_max_tokens() -> None:
         response = await model.generate(input=[message])
         assert len(response.completion) >= 1
 
-    await check_max_tokens("openai/o3")
+    await check_max_tokens("openai/gpt-6-luna")
 
 
 @skip_if_no_openai
 def test_openai_flex_requests():
     log = eval(
         Task(),
-        model="openai/gpt-5-mini",
+        model="openai/gpt-6-luna",
         model_args=dict(service_tier="flex", client_timeout=1200),
     )[0]
     assert log.status == "success"
@@ -345,6 +351,89 @@ def test_parse_content_with_internal_valid(s, exp_content, exp_internal):
     assert internal == exp_internal
 
 
+def test_parse_content_with_internal_blocks_preserves_every_payload() -> None:
+    content = "\n".join(
+        [
+            "first",
+            content_internal_tag({"a": 1}),
+            "second",
+            content_internal_tag({"b": 2}),
+            "trailing text",
+        ]
+    )
+
+    blocks = parse_content_with_internal_blocks(content, CONTENT_INTERNAL_TAG)
+
+    assert [(block.text, block.internal) for block in blocks] == [
+        ("first", {"a": 1}),
+        ("second", {"b": 2}),
+        ("trailing text", None),
+    ]
+    with pytest.raises(ValueError, match="multiple.*content-internal"):
+        parse_content_with_internal(content, CONTENT_INTERNAL_TAG)
+
+
+def test_parse_content_with_internal_blocks_preserves_plain_trailing_block() -> None:
+    content = "\n".join(
+        [
+            "first",
+            content_internal_tag({"a": 1}),
+            "second",
+        ]
+    )
+
+    blocks = parse_content_with_internal_blocks(content, CONTENT_INTERNAL_TAG)
+
+    assert [(block.text, block.internal) for block in blocks] == [
+        ("first", {"a": 1}),
+        ("second", None),
+    ]
+    assert parse_content_with_internal(content, CONTENT_INTERNAL_TAG) == (
+        "first\n\nsecond",
+        {"a": 1},
+    )
+
+
+def test_parse_content_with_internal_blocks_preserves_payload_without_text() -> None:
+    blocks = parse_content_with_internal_blocks(
+        content_internal_tag({"a": 1}), CONTENT_INTERNAL_TAG
+    )
+
+    assert blocks == [("", {"a": 1})]
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", "\n", "\n\n", "text", "\ntext\n", "\n\ntext\n\n", "  indented\n  text  "],
+)
+def test_parse_content_with_internal_blocks_without_marker_is_unchanged(
+    content: str,
+) -> None:
+    assert parse_content_with_internal_blocks(content, CONTENT_INTERNAL_TAG) == [
+        (content, None)
+    ]
+
+
+def test_parse_content_with_internal_blocks_keeps_invalid_later_payload() -> None:
+    invalid_json = base64.b64encode(b"invalid json").decode("utf-8")
+    content = "\n".join(
+        [
+            "first",
+            content_internal_tag({"valid": True}),
+            "second",
+            f"<{CONTENT_INTERNAL_TAG}>{invalid_json}</{CONTENT_INTERNAL_TAG}>",
+        ]
+    )
+
+    assert parse_content_with_internal_blocks(content, CONTENT_INTERNAL_TAG) == [
+        ("first", {"valid": True}),
+        (
+            f"second\n<{CONTENT_INTERNAL_TAG}>{invalid_json}</{CONTENT_INTERNAL_TAG}>",
+            None,
+        ),
+    ]
+
+
 invalid_utf8_bytes = b"\xff\xfe\xfd"
 invalid_utf8_b64 = base64.b64encode(invalid_utf8_bytes).decode("utf-8")
 
@@ -362,11 +451,13 @@ invalid_utf8_b64 = base64.b64encode(invalid_utf8_bytes).decode("utf-8")
 )
 def test_parse_content_with_internal_undecodable_is_literal(s):
     assert parse_content_with_internal(s, "internal") == (s, None)
+    assert parse_content_with_internal_blocks(s, "internal") == [(s, None)]
 
 
 def test_parse_content_with_internal_deeply_nested_body_is_literal():
     s = f"<internal>{base64.b64encode(b'[' * 200_000).decode('utf-8')}</internal>"
     assert parse_content_with_internal(s, "internal") == (s, None)
+    assert parse_content_with_internal_blocks(s, "internal") == [(s, None)]
 
 
 @pytest.mark.parametrize("depth", [101, 250, 300])
@@ -378,6 +469,29 @@ def test_parse_content_with_internal_body_that_cannot_be_content_is_literal(dept
         f"see <internal>{deep}</internal>",
         {"a": 1},
     )
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "<internal>example</internal>",
+        "Use the <internal> marker.",
+        f"<internal>{base64.b64encode(b'[' * 200_000).decode()}</internal>",
+        f"<internal>{base64.b64encode(('[' * 101 + ']' * 101).encode()).decode()}</internal>",
+    ],
+    ids=["quoted", "opening-only", "malformed-deep", "too-deep"],
+)
+def test_parse_content_with_internal_blocks_keeps_literal_between_payloads(
+    literal: str,
+) -> None:
+    content = (
+        f"first<internal>{encode_internal({'a': 1})}</internal>"
+        f"{literal}\nsecond<internal>{encode_internal({'b': 2})}</internal>"
+    )
+    assert parse_content_with_internal_blocks(content, "internal") == [
+        ("first", {"a": 1}),
+        (f"{literal}\nsecond", {"b": 2}),
+    ]
 
 
 def test_parse_content_with_internal_body_at_the_depth_limit_is_internal():
@@ -971,6 +1085,17 @@ async def _gpt_6_none_effort_with_temperature(model_name: str) -> None:
     assert (output.usage.reasoning_tokens or 0) == 0
 
 
+async def _gpt_6_low_effort_with_temperature(model_name: str) -> None:
+    # for models that always reason, temperature is dropped (with a warning)
+    # even with an explicit effort
+    model = get_model(
+        f"openai/{model_name}",
+        config=GenerateConfig(temperature=0.5, reasoning_effort="low"),
+    )
+    output = await model.generate([ChatMessageUser(content="Say hello.")])
+    assert output.completion
+
+
 async def _gpt_6_max_effort(model_name: str) -> None:
     model = get_model(
         f"openai/{model_name}", config=GenerateConfig(reasoning_effort="max")
@@ -1030,13 +1155,7 @@ async def test_openai_gpt_6_1_sol_generate() -> None:
 @skip_if_no_openai
 @skip_if_no_openai_model("gpt-6.1-sol")
 async def test_openai_gpt_6_1_sol_low_effort_with_temperature() -> None:
-    # temperature is dropped (with a warning) even with an explicit effort
-    model = get_model(
-        "openai/gpt-6.1-sol",
-        config=GenerateConfig(temperature=0.5, reasoning_effort="low"),
-    )
-    output = await model.generate([ChatMessageUser(content="Say hello.")])
-    assert output.completion
+    await _gpt_6_low_effort_with_temperature("gpt-6.1-sol")
 
 
 @skip_if_no_openai
@@ -1066,6 +1185,93 @@ async def test_openai_gpt_6_1_terra_none_effort_with_temperature() -> None:
 @skip_if_no_openai_model("gpt-6.1-terra")
 async def test_openai_gpt_6_1_terra_max_reasoning_effort() -> None:
     await _gpt_6_max_effort("gpt-6.1-terra")
+
+
+# -- GPT-6.2 Astra / Sol (live) --
+#
+# Both always reason like GPT-6 Astra and GPT-6.1 Sol: `none` is rejected and
+# sampling params are dropped regardless of effort.
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-astra")
+async def test_openai_gpt_6_2_astra_generate() -> None:
+    await _gpt_6_generate("gpt-6.2-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-astra")
+async def test_openai_gpt_6_2_astra_low_effort_with_temperature() -> None:
+    await _gpt_6_low_effort_with_temperature("gpt-6.2-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-astra")
+async def test_openai_gpt_6_2_astra_max_reasoning_effort() -> None:
+    await _gpt_6_max_effort("gpt-6.2-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-sol")
+async def test_openai_gpt_6_2_sol_generate() -> None:
+    await _gpt_6_generate("gpt-6.2-sol")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-sol")
+async def test_openai_gpt_6_2_sol_low_effort_with_temperature() -> None:
+    await _gpt_6_low_effort_with_temperature("gpt-6.2-sol")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-sol")
+async def test_openai_gpt_6_2_sol_max_reasoning_effort() -> None:
+    await _gpt_6_max_effort("gpt-6.2-sol")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-astra")
+async def test_openai_gpt_6_2_astra_reasoning_removed_warns() -> None:
+    await _gpt_6_2_reasoning_removed_warns("gpt-6.2-astra")
+
+
+@skip_if_no_openai
+@skip_if_no_openai_model("gpt-6.2-sol")
+async def test_openai_gpt_6_2_sol_reasoning_removed_warns() -> None:
+    await _gpt_6_2_reasoning_removed_warns("gpt-6.2-sol")
+
+
+async def _gpt_6_2_reasoning_removed_warns(model_name: str) -> None:
+    """Editing a message before replayed reasoning makes the API remove it, and we warn.
+
+    Turn 1 produces a reasoning item; turn 2 replays it after an edited user
+    message, which GPT-6.2 reports as a prefix_mismatch removal.
+    """
+    from unittest.mock import patch
+
+    model = get_model(
+        f"openai/{model_name}", config=GenerateConfig(reasoning_effort="medium")
+    )
+    prompt = "Find all real solutions of 3*x^3 - 5*x = 1 to 3 decimal places."
+    first = await model.generate(input=[ChatMessageUser(content=prompt)])
+    content = first.choices[0].message.content
+    assert isinstance(content, list)
+    assert any(c.type == "reasoning" for c in content), "turn 1 produced no reasoning"
+
+    with patch("inspect_ai.model._providers.openai_responses.warn_once") as mock_warn:
+        second = await model.generate(
+            input=[
+                ChatMessageUser(content=prompt + " Show your working."),
+                first.choices[0].message,
+                ChatMessageUser(content="Now add 9 to the largest solution."),
+            ]
+        )
+    assert len(second.completion) >= 1
+    messages = [call.args[1] for call in mock_warn.call_args_list]
+    assert any(
+        "removed replayed reasoning" in m and "(reason: prefix_mismatch)" in m
+        for m in messages
+    )
 
 
 # -- skip_if_no_openai_model gate (no network) --

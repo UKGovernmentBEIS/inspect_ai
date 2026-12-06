@@ -1,3 +1,4 @@
+from functools import partial
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import anyio
@@ -58,6 +59,9 @@ def model_retry_config(
     report_retry_wait: bool = True,
     qualified_model_name: str | None = None,
     attempts: ModelAttempts | None = None,
+    record_attempt_wait: Callable[[float, float], None] = partial(
+        add_sample_wait, completed=False
+    ),
 ) -> ModelRetryConfig:
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
@@ -185,10 +189,24 @@ def model_retry_config(
         if (
             effective_timeout is not None
             and retry_state.seconds_since_start is not None
-            and retry_state.seconds_since_start >= effective_timeout
+            and retry_state.seconds_since_start - _time_apart_from_the_call()
+            >= effective_timeout
         ):
             return True
         return False
+
+    def _time_apart_from_the_call() -> float:
+        # The time a person took to answer a sentinel sidecar's question
+        # about the call, and the time its requests took to register the
+        # sample with the sidecar. It is not the model call's own time, so
+        # it doesn't count toward the timeout. It is zero outside an agent
+        # call through a sidecar. Only `Model._generate`'s loop, which sets
+        # `sample_waits`, runs inside such a call.
+        if not sample_waits:
+            return 0.0
+        from inspect_ai._sentinel._sidecar._received import time_apart_from_the_call
+
+        return time_apart_from_the_call()
 
     config: ModelRetryConfig = {
         "wait": wait,
@@ -209,7 +227,7 @@ def model_retry_config(
         # every retried attempt, including the last one of a call that runs
         # out of retries
         def after_retryable_attempt(rs: RetryCallState) -> None:
-            add_sample_wait(attempt_start, sample_clock(), completed=False)
+            record_attempt_wait(attempt_start, sample_clock())
             if attempts is not None:
                 attempts.retried()
 

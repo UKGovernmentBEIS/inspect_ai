@@ -8,8 +8,9 @@ def _should_eval_fail(
     if fail_on_error is False:
         # if fail_on_error is False, we never fail
         return False
-    elif fail_on_error is None or fail_on_error is True:
-        # if fail_on_error is None or True, we fail if there is any error
+    elif fail_on_error is None or fail_on_error is True or fail_on_error == 0:
+        # if fail_on_error is None, True or 0 (no errors tolerated, as the CLI
+        # treats it), we fail if there is any error
         return sample_error_count > 0
     else:
         if fail_on_error < 1:

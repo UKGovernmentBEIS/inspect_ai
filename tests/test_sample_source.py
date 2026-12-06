@@ -6,7 +6,9 @@ The source seeds the task with `initial_samples()`, observes each result via
 samples are live: they start as soon as there is free capacity.
 """
 
+import gc
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any, Literal, overload
 from zipfile import ZIP_STORED, ZipFile
@@ -17,14 +19,23 @@ from pydantic import BaseModel
 from typing_extensions import override
 
 from inspect_ai import (
+    SampleAbandonedError,
     SampleSource,
     Task,
+    TaskEndedError,
+    TaskHandle,
     enqueue_sample,
+    enqueue_task,
     eval,
+    eval_async,
     eval_retry,
     eval_set,
+    samples_from_handle,
     task,
+    task_with,
 )
+from inspect_ai._eval.task.enqueue import get_run_queue
+from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
@@ -1287,13 +1298,16 @@ class _IdsSource(SampleSource):
         return None
 
 
-def test_sample_source_sample_id_filters_produced_samples() -> None:
+@pytest.mark.parametrize("sample_id", [[1, 3], "[13]"])
+def test_sample_source_sample_id_filters_produced_samples(
+    sample_id: list[int] | str,
+) -> None:
     # --sample-id filters samples the source produces, not just the seed
     logs = eval(
         Task(dataset=_IdsSource(), solver=[generate()]),
         model="mockllm/model",
         display="none",
-        sample_id=[1, 3],
+        sample_id=sample_id,
     )
     log = logs[0]
     assert log.status == "success"
@@ -1394,7 +1408,19 @@ class _EventsSandbox(SandboxEnvironment):
     async def task_init(
         cls, task_name: str, config: SandboxEnvironmentConfigType | None
     ) -> None:
-        _sandbox_events.append(f"task_init:{_config_name(config)}")
+        name = _config_name(config)
+        _sandbox_events.append(f"task_init:{name}")
+        if name.startswith("bad"):
+            raise RuntimeError(f"task_init failed for {name}")
+
+    @override
+    @classmethod
+    async def task_init_environment(
+        cls, config: SandboxEnvironmentConfigType | None, metadata: dict[str, str]
+    ) -> dict[str, str]:
+        if "bad_env" in metadata:
+            raise RuntimeError("task_init_environment failed")
+        return {}
 
     @override
     @classmethod
@@ -1564,6 +1590,215 @@ def test_sample_source_sandbox_same_config_not_reinited() -> None:
     assert _sandbox_events.count("task_init:A") == 1
     assert _sandbox_events.count("sample_init:A") == 2
     assert _sandbox_events.count("task_cleanup:A") == 1
+
+
+class _AddedSandboxSource(SampleSource):
+    """Seeds one sample, then adds each batch once nothing is in flight."""
+
+    def __init__(self, batches: list[list[Sample]]) -> None:
+        self._batches = batches
+
+    def initial_samples(self) -> list[Sample]:
+        return [Sample(id="seed", input="seed", target="ok")]
+
+    async def next_samples(self) -> list[Sample] | None:
+        return self._batches.pop(0) if self._batches else None
+
+
+def test_sample_source_failed_sandbox_setup_fails_only_its_samples() -> None:
+    # an added sample whose configuration fails setup (task_init, or resolving
+    # its configuration) errors alone: the task and its other samples carry
+    # on, and the failed configuration is not set up again in the run, not
+    # for a later batch nor for a sample's error retry
+    _sandbox_events.clear()
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    good = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="B"))
+    source = _AddedSandboxSource(
+        [
+            [
+                Sample(id="bad1", input="bad1", target="ok", sandbox=bad),
+                Sample(id="good", input="good", target="ok", sandbox=good),
+            ],
+            [
+                Sample(id="bad2", input="bad2", target="ok", sandbox=bad),
+                Sample(
+                    id="bad_env", input="bad_env", target="ok", metadata={"bad_env": 1}
+                ),
+            ],
+        ]
+    )
+
+    logs = eval(
+        Task(
+            dataset=source,
+            solver=[generate()],
+            sandbox=SandboxEnvironmentSpec("source_events", _SandboxConfig(name="A")),
+            fail_on_error=False,
+        ),
+        model="mockllm/model",
+        retry_on_error=1,
+        display="none",
+    )
+
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    errors = {
+        sample.id: sample.error.message if sample.error else None
+        for sample in logs[0].samples
+    }
+    assert errors["seed"] is None and errors["good"] is None
+    for id in ["bad1", "bad2"]:
+        message = errors[id]
+        assert message is not None
+        assert "Sandbox setup failed" in message
+        assert "task_init failed for bad" in message
+    assert errors["bad_env"] is not None
+    assert "Sandbox setup failed" in errors["bad_env"]
+    assert "task_init_environment failed" in errors["bad_env"]
+    retried = {sample.id: len(sample.error_retries or []) for sample in logs[0].samples}
+    assert retried["bad1"] == 1 and retried["bad2"] == 1
+    assert _sandbox_events.count("task_init:bad") == 1
+    assert "sample_init:bad" not in _sandbox_events
+    assert "task_cleanup:bad" not in _sandbox_events
+    assert _sandbox_events.count("sample_init:B") == 1
+
+
+def test_sample_source_failed_sandbox_setup_keeps_only_its_sample() -> None:
+    # the kept setup error holds its own sample (requeueable), not its batch:
+    # a sibling from the same batch is freed once it completes
+    _sandbox_events.clear()
+    refs: dict[str, weakref.ref[Sample]] = {}
+    alive: dict[str, bool] = {}
+
+    class _Src(SampleSource):
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def initial_samples(self) -> list[Sample]:
+            return [Sample(id="seed", input="seed", target="ok")]
+
+        async def next_samples(self) -> list[Sample] | None:
+            self._calls += 1
+            if self._calls == 1:
+                batch = [
+                    Sample(
+                        id="bad_env",
+                        input="bad_env",
+                        target="ok",
+                        metadata={"bad_env": 1},
+                    ),
+                    Sample(id="good", input="good", target="ok"),
+                ]
+                refs.update({str(sample.id): weakref.ref(sample) for sample in batch})
+                return batch
+            if self._calls == 2:
+                # the feeder holds the last batch it was given until the next
+                return [Sample(id="next", input="next", target="ok")]
+            gc.collect()
+            alive.update({id: ref() is not None for id, ref in refs.items()})
+            return None
+
+    logs = eval(
+        Task(
+            dataset=_Src(),
+            solver=[generate()],
+            sandbox=SandboxEnvironmentSpec("source_events", _SandboxConfig(name="A")),
+            fail_on_error=False,
+        ),
+        model="mockllm/model",
+        display="none",
+    )
+
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    [errored] = [sample for sample in logs[0].samples if sample.id == "bad_env"]
+    assert errored.error is not None
+    assert alive == {"bad_env": True, "good": False}
+
+
+async def test_sample_source_failed_sandbox_setup_spares_a_running_sibling() -> None:
+    # an added sample fails setup while a sibling is running: the sibling
+    # finishes, and a sample added afterwards runs in the same task
+    _sandbox_events.clear()
+    sibling_started = anyio.Event()
+    released = anyio.Event()
+    order: list[str] = []
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+
+    @solver
+    def router() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if state.input_text == "sibling":
+                sibling_started.set()
+                with anyio.fail_after(10):
+                    await released.wait()
+                order.append("sibling-end")
+            elif state.input_text == "injector":
+                await sibling_started.wait()
+                enqueue_sample(Sample(id="bad", input="bad", target="ok", sandbox=bad))
+            elif state.input_text == "after":
+                order.append("after")
+            return state
+
+        return solve
+
+    class _Src(SampleSource):
+        def initial_samples(self) -> list[Sample]:
+            return [
+                Sample(id="sibling", input="sibling", target="ok"),
+                Sample(id="injector", input="injector", target="ok"),
+            ]
+
+        async def next_samples(self) -> list[Sample] | None:
+            return None
+
+        async def sample_complete(self, sample: EvalSample) -> list[Sample] | None:
+            if sample.id != "bad":
+                return None
+            order.append("bad-errored" if sample.error else "bad-ok")
+            released.set()
+            return [Sample(id="after", input="after", target="ok")]
+
+    with anyio.fail_after(30):
+        logs = await eval_async(
+            Task(dataset=_Src(), solver=[router()], fail_on_error=False),
+            model="mockllm/model",
+        )
+
+    [log] = logs
+    assert log.status == "success"
+    assert log.samples is not None
+    errors = {sample.id: sample.error for sample in log.samples}
+    assert errors.keys() == {"sibling", "injector", "bad", "after"}
+    assert errors["bad"] is not None
+    assert "task_init failed for bad" in errors["bad"].message
+    assert errors["sibling"] is None and errors["after"] is None
+    assert order[0] == "bad-errored"
+    assert sorted(order[1:]) == ["after", "sibling-end"]
+
+
+def test_sample_source_failed_sandbox_setup_counts_under_fail_on_error() -> None:
+    # the failed setup is an ordinary sample error: under the default
+    # fail_on_error it fails the task as any sample error does
+    _sandbox_events.clear()
+    bad = SandboxEnvironmentSpec("source_events", _SandboxConfig(name="bad"))
+    source = _AddedSandboxSource(
+        [[Sample(id="bad1", input="bad1", target="ok", sandbox=bad)]]
+    )
+
+    logs = eval(
+        Task(dataset=source, solver=[generate()]),
+        model="mockllm/model",
+        display="none",
+    )
+
+    assert logs[0].status == "error"
+    assert logs[0].error is not None
+    assert "Sandbox setup failed" in logs[0].error.message
+    assert "task_init failed for bad" in logs[0].error.message
+    assert logs[0].samples is not None
+    [errored] = [sample for sample in logs[0].samples if sample.id == "bad1"]
+    assert errored.error is not None
 
 
 class _EarlyStoppingStub:
@@ -2513,8 +2748,8 @@ def test_sample_source_retry_filters_prior_payloads_before_publication(
     async def check_start(logger: TaskLogger, plan: EvalPlan) -> None:
         await start(logger, plan)
         assert logger.prior_seeded
-        check_snapshot(logger.location)
-        snapshots.append(logger.location)
+        check_snapshot(_initialized_location(logger))
+        snapshots.append(_initialized_location(logger))
 
     monkeypatch.setattr(TaskLogger, "log_start", check_start)
     ok, logs = eval_set(
@@ -2633,8 +2868,8 @@ def test_sample_source_retry_applies_limit_and_epochs_before_publication(
     async def check_start(logger: TaskLogger, plan: EvalPlan) -> None:
         await start(logger, plan)
         assert logger.prior_seeded
-        check_snapshot(logger.location)
-        snapshots.append(logger.location)
+        check_snapshot(_initialized_location(logger))
+        snapshots.append(_initialized_location(logger))
 
     monkeypatch.setattr(TaskLogger, "log_start", check_start)
     ok, logs = eval_set(
@@ -3049,3 +3284,521 @@ def test_sample_source_task_retry_feed_raise_leaves_reuse_counted() -> None:
 
     # ...but the reused run was already counted completed, not cancelled
     assert observed and observed[0] == (1, 0, 0)
+
+
+def _initialized_location(logger: TaskLogger) -> str:
+    """The location of a logger whose log has been initialised."""
+    assert logger.location is not None
+    return logger.location
+
+
+# --- tasks fed through a handle (design/task-handles.md) --------------------
+
+
+@solver
+def _fed_solver() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if state.metadata.get("raise"):
+            raise ValueError("rollout failed")
+        return state
+
+    return solve
+
+
+def _fed_task(**kwargs: Any) -> Task:
+    kwargs.setdefault("fail_on_error", False)
+    return Task(
+        dataset=samples_from_handle(), solver=[_fed_solver()], name="fed", **kwargs
+    )
+
+
+@solver
+def _run_body(body: Any) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        await body(state)
+        return state
+
+    return solve
+
+
+def _creator(body: Any, name: str = "creator", **kwargs: Any) -> Task:
+    return Task(
+        dataset=[Sample(input="x")], solver=[_run_body(body)], name=name, **kwargs
+    )
+
+
+def _logs_named(logs: list[EvalLog], name: str) -> list[EvalLog]:
+    return [log for log in logs if log.eval.task == name]
+
+
+def test_fed_task_dataset_name_is_reserved() -> None:
+    from inspect_ai.dataset import MemoryDataset
+
+    assert _fed_task().dataset.name == "samples_from_handle"
+    reserved = MemoryDataset([Sample(input="x")], name="samples_from_handle")
+    with pytest.raises(ValueError, match="reserved"):
+        Task(dataset=reserved)
+    with pytest.raises(ValueError, match="reserved"):
+        task_with(Task(dataset=[Sample(input="x")]), dataset=reserved)
+
+
+def test_fed_task_sample_ids_and_delivery() -> None:
+    handles: list[TaskHandle] = []
+    sent: list[Sample] = []
+    returned: list[list[str]] = []
+
+    async def body(state: TaskState) -> None:
+        [first, second] = [enqueue_task(_fed_task())[0] for _ in range(2)]
+        handles.extend([first, second])
+        # sent before the task starts, and several at once, equal in value
+        samples = [Sample(input="same") for _ in range(3)]
+        sent.extend(samples)
+        runs: list[EvalSample] = []
+
+        async def send(sample: Sample) -> None:
+            runs.append(await first.enqueue_sample(sample))
+
+        async with anyio.create_task_group() as tg:
+            for sample in samples:
+                tg.start_soon(send, sample)
+        returned.append(sorted(str(run.id) for run in runs))
+        # one sent while next_samples() blocks starts at once
+        run = await first.enqueue_sample(Sample(input="later"))
+        returned.append([str(run.id)])
+        returned.append([str((await second.enqueue_sample(Sample(input="b"))).id)])
+        # the channel holds no request once each call has returned
+        queue = get_run_queue()
+        assert queue is not None
+        for handle in (first, second):
+            record = queue.find(handle.task_id)
+            assert record is not None and record.channel is not None
+            assert record.channel.requests == {}
+
+    logs = eval(_creator(body), model="mockllm/model", display="none")
+    fed = {log.eval.task_id: log for log in _logs_named(logs, "fed")}
+    first_token = handles[0].task_id[:8]
+    second_token = handles[1].task_id[:8]
+    assert first_token != second_token
+    assert returned == [
+        [f"send-{first_token}-000{n}" for n in (1, 2, 3)],
+        [f"send-{first_token}-0004"],
+        [f"send-{second_token}-0001"],
+    ]
+    # the caller's samples keep no id
+    assert all(sample.id is None for sample in sent)
+    first_log = fed[handles[0].task_id]
+    assert first_log.samples is not None
+    assert sorted(str(s.id) for s in first_log.samples) == [
+        f"send-{first_token}-000{n}" for n in (1, 2, 3, 4)
+    ]
+
+
+def test_fed_tasks_of_a_retried_creator_share_no_sample_id() -> None:
+    attempts: list[str] = []
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(_fed_task())
+        run = await handle.enqueue_sample(Sample(input="x"))
+        attempts.append(str(run.id))
+        if len(attempts) == 1:
+            raise ValueError("creator fails once")
+
+    logs = eval(
+        _creator(body),
+        model="mockllm/model",
+        display="none",
+        task_retry_attempts=1,
+    )
+    assert len(attempts) == 2 and attempts[0] != attempts[1]
+    assert len(_logs_named(logs, "fed")) == 2
+
+
+@pytest.mark.parametrize(
+    "run_args",
+    [{"sample_id": 3}, {"limit": 2}, {"epochs": 3}],
+    ids=["sample_id", "limit", "epochs"],
+)
+def test_run_selection_does_not_apply_to_a_fed_task(run_args: dict[str, Any]) -> None:
+    returned: list[int] = []
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(_fed_task())
+        for _ in range(4):
+            await handle.enqueue_sample(Sample(input="x"))
+            returned.append(1)
+        handle.close()
+
+    creator = Task(
+        dataset=[Sample(input=str(n), id=n) for n in range(1, 5)],
+        solver=[_run_body(body)],
+        name="creator",
+    )
+    logs = eval(creator, model="mockllm/model", display="none", **run_args)
+    [creator_log] = _logs_named(logs, "creator")
+    creator_runs = len(creator_log.samples or [])
+    expected_runs = {"sample_id": 1, "limit": 2, "epochs": 12}[next(iter(run_args))]
+    assert creator_runs == expected_runs
+    fed_logs = _logs_named(logs, "fed")
+    assert len(fed_logs) == creator_runs
+    assert len(returned) == 4 * creator_runs
+    for fed in fed_logs:
+        assert fed.samples is not None and len(fed.samples) == 4
+        assert fed.eval.config.limit is None
+        assert fed.eval.config.sample_id is None
+        assert fed.eval.config.epochs == 1
+
+
+@pytest.mark.parametrize("reducer", ["at_least_2", "pass_at_2", "pass_k_2"])
+def test_run_epoch_reducer_does_not_apply_to_a_fed_task(reducer: str) -> None:
+    from inspect_ai import Epochs
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(_fed_task())
+        await handle.enqueue_sample(Sample(input="x"))
+        handle.close()
+
+    logs = eval(
+        _creator(body),
+        model="mockllm/model",
+        display="none",
+        epochs=Epochs(3, reducer),
+    )
+    for fed in _logs_named(logs, "fed"):
+        assert fed.status == "success"
+        assert fed.eval.config.epochs == 1
+        assert fed.eval.config.epochs_reducer in (None, [])
+    [creator_log] = _logs_named(logs, "creator")
+    assert creator_log.eval.config.epochs == 3
+    assert creator_log.eval.config.epochs_reducer == [reducer]
+
+
+def test_fed_task_settings_resolve_before_the_runs() -> None:
+    from inspect_ai.approval import ApprovalPolicy, auto_approver
+
+    async def body(state: TaskState) -> None:
+        own = enqueue_task(
+            _fed_task(
+                time_limit=60,
+                turn_limit=100,
+                fail_on_error=False,
+                max_samples=3,
+                approval=[ApprovalPolicy(auto_approver("reject"), "*")],
+            )
+        )[0]
+        none = enqueue_task(
+            Task(dataset=samples_from_handle(), solver=[_fed_solver()], name="fed_none")
+        )[0]
+        enqueue_task(
+            Task(dataset=[Sample(input="o")], turn_limit=100, epochs=1, name="ordinary")
+        )
+        for handle in (own, none):
+            await handle.enqueue_sample(Sample(input="x"))
+            handle.close()
+
+    logs = eval(
+        _creator(body),
+        model="mockllm/model",
+        display="none",
+        time_limit=10,
+        message_limit=5,
+        turn_limit=5,
+        fail_on_error=True,
+        max_samples=2,
+        epochs=3,
+        approval=[ApprovalPolicy(auto_approver("approve"), "*")],
+    )
+    # the creator runs three epochs, each adding the three tasks
+    assert len(_logs_named(logs, "fed")) == 3
+    own = _logs_named(logs, "fed")[0]
+    none = _logs_named(logs, "fed_none")[0]
+    ordinary = _logs_named(logs, "ordinary")[0]
+    assert own.eval.config.time_limit == 60
+    assert own.eval.config.turn_limit == 100
+    assert own.eval.config.fail_on_error is False
+    assert own.eval.config.message_limit == 5
+    assert own.eval.config.max_samples == 3
+    assert none.eval.config.time_limit == 10
+    assert none.eval.config.turn_limit == 5
+    assert none.eval.config.fail_on_error is True
+    assert none.eval.config.message_limit == 5
+    assert none.eval.config.max_samples == 2
+    # the run's approval policy applies to a fed task that sets its own
+    assert own.eval.config.approval is not None
+    assert own.eval.config.approval.approvers[0].params.get("decision") == "approve"
+    # an ordinary added task takes the run's values, as before
+    assert ordinary.eval.config.turn_limit == 5
+    assert ordinary.eval.config.epochs == 3
+
+
+def test_fed_task_without_max_samples_takes_the_model_default() -> None:
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(_fed_task())
+        await handle.enqueue_sample(Sample(input="x"))
+        handle.close()
+
+    logs = eval(_creator(body), model="mockllm/model", display="none")
+    [fed] = _logs_named(logs, "fed")
+    assert fed.eval.config.max_samples is None
+
+
+def test_free_enqueue_sample_is_refused_in_a_fed_task() -> None:
+    refused: list[BaseException] = []
+
+    @solver
+    def adds_own() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            try:
+                enqueue_sample(Sample(input="extra"))
+            except RuntimeError as ex:
+                refused.append(ex)
+            return state
+
+        return solve
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(
+            Task(dataset=samples_from_handle(), solver=[adds_own()], name="fed")
+        )
+        await handle.enqueue_sample(Sample(input="x"))
+        handle.close()
+
+    @solver
+    def ordinary_adds() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if state.input == "seed":
+                enqueue_sample(Sample(input="added"))
+            return state
+
+        return solve
+
+    ordinary = Task(
+        dataset=SampleSource.from_samples([Sample(input="seed")]),
+        solver=[ordinary_adds()],
+        name="ordinary",
+    )
+    logs = eval([_creator(body), ordinary], model="mockllm/model", display="none")
+    assert len(refused) == 1
+    [fed] = _logs_named(logs, "fed")
+    assert fed.samples is not None and len(fed.samples) == 1
+    [ordinary_log] = _logs_named(logs, "ordinary")
+    assert _sample_inputs(ordinary_log) == ["added", "seed"]
+
+
+def test_first_errored_rollout_ends_a_fed_task_with_default_fail_on_error() -> None:
+    outcomes: list[Any] = []
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(
+            Task(dataset=samples_from_handle(), solver=[_fed_solver()], name="fed")
+        )
+        run = await handle.enqueue_sample(Sample(input="x", metadata={"raise": True}))
+        outcomes.append(run.error is not None)
+        with pytest.raises(TaskEndedError) as raised:
+            await handle.enqueue_sample(Sample(input="y"))
+        outcomes.append(raised.value.log)
+
+    logs = eval(_creator(body), model="mockllm/model", display="none")
+    [fed] = _logs_named(logs, "fed")
+    assert fed.status == "error"
+    assert outcomes[0] is True
+    assert outcomes[1] is not None and outcomes[1].eval.eval_id == fed.eval.eval_id
+
+
+@pytest.mark.parametrize("action", ["drain", "score", "error"])
+def test_graceful_cancel_of_an_idle_fed_task_ends_it(
+    action: Literal["drain", "score", "error"],
+) -> None:
+    from inspect_ai._control.cancel import cancel_task, drain_task
+
+    outcomes: list[str] = []
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(_fed_task())
+        await handle.enqueue_sample(Sample(input="x"))
+        # the task idles in next_samples(); a graceful cancel ends it
+        if action == "drain":
+            drain_task(handle.task_id)
+        else:
+            cancel_task(handle.task_id, action=action)
+        log = await handle.result()
+        outcomes.append(log.status if log is not None else "none")
+        with pytest.raises(TaskEndedError):
+            await handle.enqueue_sample(Sample(input="y"))
+
+    logs = eval(_creator(body), model="mockllm/model", display="none")
+    assert _logs_named(logs, "creator")[0].status == "success"
+    assert outcomes == ["success"]
+
+
+def test_creator_attempt_end_closes_its_channels() -> None:
+    async def body(state: TaskState) -> None:
+        [used] = enqueue_task(_fed_task())
+        enqueue_task(Task(dataset=samples_from_handle(), name="unused"))
+        await used.enqueue_sample(Sample(input="x"))
+        # neither handle is closed: the creator's attempt end closes both
+
+    logs = eval(_creator(body), model="mockllm/model", display="none")
+    assert sorted(log.eval.task for log in logs) == ["creator", "fed"]
+    assert all(log.status == "success" for log in logs)
+
+
+def test_fed_task_failure_does_not_fail_an_eval_set(tmp_path: Path) -> None:
+    async def body(state: TaskState) -> None:
+        [failing] = enqueue_task(
+            Task(dataset=samples_from_handle(), solver=[_fed_solver()], name="fed")
+        )
+        await failing.enqueue_sample(Sample(input="x", metadata={"raise": True}))
+        with pytest.raises(TaskEndedError):
+            await failing.enqueue_sample(Sample(input="y"))
+        # a fresh rollout task replaces the failed one
+        [fresh] = enqueue_task(_fed_task())
+        await fresh.enqueue_sample(Sample(input="z"))
+        # and one cancelled before it starts, and one cancelled running
+        [unstarted] = enqueue_task(_fed_task())
+        unstarted.cancel()
+        [running] = enqueue_task(_fed_task())
+        await running.enqueue_sample(Sample(input="w"))
+        running.cancel()
+
+    success, logs = eval_set(
+        _creator(body), log_dir=str(tmp_path), model="mockllm/model"
+    )
+    assert success
+    fed_logs = _logs_named(logs, "fed")
+    assert sorted(log.status for log in fed_logs) == ["error", "error", "success"]
+    on_disk = [info.name for info in list_eval_logs(str(tmp_path))]
+    assert len(on_disk) == 4
+
+    # a creator that fails makes the result failure
+    async def failing_body(state: TaskState) -> None:
+        [handle] = enqueue_task(_fed_task())
+        await handle.enqueue_sample(Sample(input="x"))
+        raise ValueError("search failed")
+
+    success, _ = eval_set(
+        _creator(failing_body, name="failing"),
+        log_dir=str(tmp_path / "failing"),
+        model="mockllm/model",
+        retry_attempts=0,
+    )
+    assert not success
+
+
+def test_eval_retry_refuses_a_fed_tasks_log(tmp_path: Path) -> None:
+    factory_calls: list[int] = []
+
+    @task
+    def registered_rollout() -> Task:
+        factory_calls.append(1)
+        return Task(dataset=SampleSource.from_samples([]), name="registered_rollout")
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(
+            task_with(registered_rollout(), dataset=samples_from_handle())
+        )
+        await handle.enqueue_sample(Sample(input="x"))
+
+    logs = eval(
+        _creator(body), model="mockllm/model", display="none", log_dir=str(tmp_path)
+    )
+    [fed] = _logs_named(logs, "registered_rollout")
+    assert fed.status == "success"
+    assert fed.eval.dataset.name == "samples_from_handle"
+    calls = len(factory_calls)
+    before = {info.name for info in list_eval_logs(str(tmp_path))}
+    with pytest.raises(PrerequisiteError, match="took its samples through"):
+        eval_retry(fed, log_dir=str(tmp_path))
+    assert len(factory_calls) == calls
+    assert {info.name for info in list_eval_logs(str(tmp_path))} == before
+
+
+@pytest.mark.parametrize("action", ["sample_cancel", "drain", "score", "error"])
+async def test_sample_abandoned_before_running_settles_its_sender(
+    tmp_path: Path, action: str
+) -> None:
+    from inspect_ai._control.cancel import cancel_sample, cancel_task, drain_task
+    from inspect_ai._control.eval_state import latest_eval_for_task
+
+    running = anyio.Event()
+    release = anyio.Event()
+    outcomes: dict[str, EvalSample | SampleAbandonedError] = {}
+    ids: list[str] = []
+    still_held: list[bool] = []
+
+    @solver
+    def hold() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            running.set()
+            await release.wait()
+            return state
+
+        return solve
+
+    async def body(state: TaskState) -> None:
+        [handle] = enqueue_task(
+            Task(
+                dataset=samples_from_handle(),
+                solver=[hold()],
+                max_samples=1,
+                fail_on_error=False,
+                name="fed",
+            )
+        )
+        queue = get_run_queue()
+        assert queue is not None
+        record = queue.find(handle.task_id)
+        assert record is not None and record.channel is not None
+        channel = record.channel
+
+        async def send(label: str) -> None:
+            try:
+                outcomes[label] = await handle.enqueue_sample(Sample(input=label))
+            except SampleAbandonedError as ex:
+                outcomes[label] = ex
+                # settled by the abandonment itself, while the task runs on
+                still_held.append(str(ex.sample.id) in channel.requests)
+                still_held.append(record.phase == "ended")
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(send, "a")
+            await running.wait()
+            # b waits for the only sample slot
+            tg.start_soon(send, "b")
+            await anyio.wait_all_tasks_blocked()
+            ids.extend(channel.requests)
+            eval_state = latest_eval_for_task(handle.task_id)
+            assert eval_state is not None
+            if action == "sample_cancel":
+                cancelled = await cancel_sample(
+                    eval_state.eval_id, ids[1], 1, action="cancel"
+                )
+                assert cancelled is not None and cancelled["ok"]
+            else:
+                stamped = (
+                    drain_task(handle.task_id)
+                    if action == "drain"
+                    else cancel_task(
+                        handle.task_id,
+                        action="score" if action == "score" else "error",
+                    )
+                )
+                assert stamped is not None and stamped["ok"]
+            release.set()
+        await handle.result()
+
+    with anyio.fail_after(30):
+        logs = await eval_async(
+            _creator(body), model="mockllm/model", log_dir=str(tmp_path)
+        )
+    assert all(log.status == "success" for log in logs)
+    abandoned = outcomes["b"]
+    assert isinstance(abandoned, SampleAbandonedError)
+    assert abandoned.sample.id == ids[1] and ids[1].startswith("send-")
+    assert still_held == [False, False]
+    # a follows the directive's own rule
+    ran = outcomes["a"]
+    assert isinstance(ran, EvalSample) and ran.id == ids[0]
+    if action in ("sample_cancel", "drain"):
+        assert ran.error is None
+    elif action == "error":
+        assert ran.error is not None
