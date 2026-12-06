@@ -1,6 +1,13 @@
+import sys
+from collections.abc import Callable, Iterator
+from importlib.metadata import version
+from types import ModuleType
+from typing import Any
+
 import pytest
 from test_helpers.utils import skip_if_no_transformer_lens
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
@@ -8,15 +15,130 @@ from inspect_ai.model import (
 )
 
 
+class FakeTransformerBridge:
+    def generate(self, input: str, **kwargs: object) -> str:
+        return f"{input}world"
+
+
+class FakeTransformerLens4(ModuleType):
+    """Mirrors transformer_lens >= 4.0, where HookedTransformer is removed."""
+
+    def __getattr__(self, name: str) -> object:
+        if name == "HookedTransformer":
+            raise ImportError("'HookedTransformer' was removed in TransformerLens 4.0.")
+        raise AttributeError(name)
+
+
+PROVIDER_MODULE = "inspect_ai.model._providers.transformer_lens"
+_MISSING: Any = object()
+
+
+@pytest.fixture
+def fake_transformer_lens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[..., None]]:
+    """Install a fake `transformer_lens` and isolate the provider module import.
+
+    The provider module binds `TransformerBridge` at import time, so a copy
+    imported against the fake must not outlive the test. Any previously
+    imported provider module (and package attribute) is restored on teardown.
+    """
+    import inspect_ai.model._providers as providers_pkg
+
+    prev_module = sys.modules.pop(PROVIDER_MODULE, _MISSING)
+    prev_attr = providers_pkg.__dict__.pop("transformer_lens", _MISSING)
+
+    def install(installed_version: str, *, include_bridge: bool = True) -> None:
+        fake = FakeTransformerLens4("transformer_lens")
+        if include_bridge:
+            setattr(fake, "TransformerBridge", FakeTransformerBridge)
+        monkeypatch.setitem(sys.modules, "transformer_lens", fake)
+
+        # the version check reads package metadata, not sys.modules
+        def fake_version(package: str) -> str:
+            if package == "transformer_lens":
+                return installed_version
+            return version(package)
+
+        monkeypatch.setattr("inspect_ai._util.version.version", fake_version)
+        monkeypatch.setattr("inspect_ai._util.error.version", fake_version)
+
+    try:
+        yield install
+    finally:
+        sys.modules.pop(PROVIDER_MODULE, None)
+        providers_pkg.__dict__.pop("transformer_lens", None)
+        if prev_module is not _MISSING:
+            sys.modules[PROVIDER_MODULE] = prev_module
+        if prev_attr is not _MISSING:
+            setattr(providers_pkg, "transformer_lens", prev_attr)
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_transformer_bridge(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    """transformer_lens 4.x has no HookedTransformer; the provider takes a TransformerBridge."""
+    fake_transformer_lens("4.0.0")
+
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=FakeTransformerBridge(),
+        tl_generate_args={"max_new_tokens": 5},
+    )
+    response = await model.generate(input=[ChatMessageUser(content="Hello")])
+    assert response.completion == "world"
+
+    with pytest.raises(
+        AssertionError, match="tl_model must be a transformer_lens.TransformerBridge"
+    ):
+        get_model(
+            "transformer_lens/test-model",
+            memoize=False,
+            tl_model="not-a-transformer-bridge",
+            tl_generate_args={"max_new_tokens": 5},
+        )
+
+
+def test_transformer_lens_requires_version_4(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    # no TransformerBridge: the version check must run before the provider import
+    fake_transformer_lens("3.0.0", include_bridge=False)
+
+    with pytest.raises(PrerequisiteError) as raised:
+        get_model(
+            "transformer_lens/test-model",
+            memoize=False,
+            tl_model=FakeTransformerBridge(),
+            tl_generate_args={"max_new_tokens": 5},
+        )
+    message = str(raised.value.message)
+    assert "requires at least version 4.0.0 of package transformer_lens" in message
+    assert "you have version 3.0.0 installed" in message
+
+
+def test_fake_transformer_lens_does_not_leak() -> None:
+    """Runs after the fake-based tests; the provider module must not stay bound to the fake."""
+    import inspect_ai.model._providers as providers_pkg
+
+    for module in (
+        sys.modules.get(PROVIDER_MODULE),
+        providers_pkg.__dict__.get("transformer_lens"),
+    ):
+        assert getattr(module, "TransformerBridge", None) is not FakeTransformerBridge
+
+
 @pytest.mark.anyio
 @skip_if_no_transformer_lens
 async def test_transformer_lens_api() -> None:
     """Test basic TransformerLens provider functionality."""
     # Import here to avoid import errors if transformer_lens is not installed
-    from transformer_lens import HookedTransformer  # type: ignore
+    from transformer_lens import TransformerBridge  # type: ignore
 
-    # Create a small HookedTransformer model for testing
-    tl_model = HookedTransformer.from_pretrained(
+    # Create a small TransformerBridge model for testing
+    tl_model = TransformerBridge.boot_transformers(
         "gpt2",  # Using small GPT-2 for testing
         device="cpu",  # Use CPU for testing to avoid GPU requirements
     )
@@ -67,9 +189,9 @@ async def test_transformer_lens_missing_tl_model() -> None:
 @skip_if_no_transformer_lens
 async def test_transformer_lens_missing_tl_generate_args() -> None:
     """Test that TransformerLens provider raises error when tl_generate_args is missing."""
-    from transformer_lens import HookedTransformer
+    from transformer_lens import TransformerBridge
 
-    tl_model = HookedTransformer.from_pretrained("gpt2", device="cpu")
+    tl_model = TransformerBridge.boot_transformers("gpt2", device="cpu")
     model_args = {
         "tl_model": tl_model,
     }
@@ -83,16 +205,16 @@ async def test_transformer_lens_missing_tl_generate_args() -> None:
 @pytest.mark.anyio
 @skip_if_no_transformer_lens
 async def test_transformer_lens_invalid_tl_model_type() -> None:
-    """Test that TransformerLens provider raises error when tl_model is not a HookedTransformer."""
+    """Test that TransformerLens provider raises error when tl_model is not a TransformerBridge."""
     model_args = {
-        "tl_model": "not-a-hooked-transformer",
+        "tl_model": "not-a-transformer-bridge",
         "tl_generate_args": {
             "max_new_tokens": 10,
         },
     }
 
     with pytest.raises(
-        AssertionError, match="tl_model must be a transformer_lens.HookedTransformer"
+        AssertionError, match="tl_model must be a transformer_lens.TransformerBridge"
     ):
         get_model("transformer_lens/test-model", **model_args)  # type: ignore
 
@@ -101,9 +223,9 @@ async def test_transformer_lens_invalid_tl_model_type() -> None:
 @skip_if_no_transformer_lens
 async def test_transformer_lens_multiple_messages() -> None:
     """Test TransformerLens provider with multiple chat messages."""
-    from transformer_lens import HookedTransformer
+    from transformer_lens import TransformerBridge
 
-    tl_model = HookedTransformer.from_pretrained("gpt2", device="cpu")
+    tl_model = TransformerBridge.boot_transformers("gpt2", device="cpu")
     model_args = {
         "tl_model": tl_model,
         "tl_generate_args": {
@@ -133,15 +255,15 @@ async def test_transformer_lens_multiple_messages() -> None:
 async def test_transformer_lens_with_eval_model_args_parameter() -> None:
     """Test TransformerLens provider using eval() with model_args parameter instead of keyword expansion."""
     # Import here to avoid import errors if transformer_lens is not installed
-    from transformer_lens import HookedTransformer
+    from transformer_lens import TransformerBridge
 
     from inspect_ai import Task, eval_async
     from inspect_ai.dataset import Sample
     from inspect_ai.scorer import includes
     from inspect_ai.solver import generate
 
-    # Create a small HookedTransformer model for testing
-    tl_model = HookedTransformer.from_pretrained(
+    # Create a small TransformerBridge model for testing
+    tl_model = TransformerBridge.boot_transformers(
         "gpt2",  # Using small GPT-2 for testing
         device="cpu",  # Use CPU for testing to avoid GPU requirements
     )
