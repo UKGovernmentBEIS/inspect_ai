@@ -1,14 +1,18 @@
 import sys
 from collections.abc import Callable, Iterator
 from importlib.metadata import version
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from test_helpers.utils import skip_if_no_transformer_lens
 
+from inspect_ai._util.content import ContentText
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageSystem,
     ChatMessageUser,
     GenerateConfig,
     get_model,
@@ -117,6 +121,105 @@ def test_transformer_lens_requires_version_4(
     message = str(raised.value.message)
     assert "requires at least version 4.0.0 of package transformer_lens" in message
     assert "you have version 3.0.0 installed" in message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("chat_template", "prepend_bos", "is_encoder_decoder"),
+    [
+        ("model chat template", False, False),
+        ("model chat template", True, False),
+        ("model chat template", False, True),
+        (None, False, False),
+        ("", False, False),
+    ],
+)
+async def test_transformer_lens_chat_template(
+    chat_template: str | None,
+    prepend_bos: bool,
+    is_encoder_decoder: bool,
+    fake_transformer_lens: Callable[..., None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_transformer_lens("4.0.0")
+    tokenizer = Mock(chat_template=chat_template)
+    rendered_prompt = "<bos><system>Be brief.<user>Hello<assistant>"
+    tokenizer.apply_chat_template.return_value = rendered_prompt
+    input_tokens = Mock(shape=(1, 8))
+    tokenizer.return_value = {"input_ids": input_tokens}
+    output_tokens = MagicMock()
+    to_tokens = Mock(return_value=input_tokens)
+    tokenizer.decode.return_value = "Hi"
+    generate = Mock(
+        side_effect=lambda input, **kwargs: (
+            input + "Hi" if isinstance(input, str) else output_tokens
+        )
+    )
+    bridge = FakeTransformerBridge()
+    monkeypatch.setattr(bridge, "tokenizer", tokenizer, raising=False)
+    monkeypatch.setattr(bridge, "to_tokens", to_tokens, raising=False)
+    monkeypatch.setattr(bridge, "generate", generate)
+    monkeypatch.setattr(
+        bridge,
+        "original_model",
+        SimpleNamespace(config=SimpleNamespace(is_encoder_decoder=is_encoder_decoder)),
+        raising=False,
+    )
+    generate_args: dict[str, Any] = {"max_new_tokens": 1}
+    if prepend_bos:
+        generate_args["prepend_bos"] = True
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=bridge,
+        tl_generate_args=generate_args,
+    )
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content="Be brief."),
+        ChatMessageUser(content=[ContentText(text="Hello")]),
+    ]
+
+    response = await model.generate(input=messages)
+
+    if chat_template:
+        tokenizer.apply_chat_template.assert_called_once_with(
+            [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hello"},
+            ],
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+        if prepend_bos:
+            tokenizer.assert_not_called()
+            to_tokens.assert_called_once_with(
+                rendered_prompt, prepend_bos=True, padding_side=None, truncate=False
+            )
+        else:
+            to_tokens.assert_not_called()
+            tokenizer.assert_called_once_with(
+                rendered_prompt, add_special_tokens=False, return_tensors="pt"
+            )
+        generate.assert_called_once_with(
+            input=input_tokens,
+            prepend_bos=prepend_bos,
+            max_new_tokens=1,
+            return_type="tokens",
+        )
+        output_tokens.__getitem__.assert_called_once_with(
+            (0, slice(0 if is_encoder_decoder else 8, None))
+        )
+        tokenizer.decode.assert_called_once_with(
+            output_tokens.__getitem__.return_value, skip_special_tokens=True
+        )
+    else:
+        tokenizer.apply_chat_template.assert_not_called()
+        tokenizer.assert_not_called()
+        to_tokens.assert_not_called()
+        generate.assert_called_once_with(
+            input="system: Be brief.\nuser: Hello\n", max_new_tokens=1
+        )
+    assert response.completion == "Hi"
 
 
 def test_fake_transformer_lens_does_not_leak() -> None:
