@@ -18,15 +18,23 @@ def code_viewer(
     title = title or language
 
     def viewer(tool_call: ToolCall) -> ToolCallView:
+        # The code is shown by a `{{param}}` placeholder that the surfaces fill
+        # from the call's arguments. Filling is a single pass, so `{{param}}`
+        # text in the code itself is shown as written and cannot pull an
+        # argument in beside its backticks. The fence is longer than any
+        # backtick run in the code, so the code cannot close the block and
+        # render the rest as markdown.
         code = tool_call.arguments.get(code_param, None)
-        code = str(code or tool_call.function).strip()
-        # a fence longer than any backtick run in the code, so that code
-        # containing ``` can't close the block and render as markdown
-        fence = safe_code_fence(code)
+        if code:
+            fence = safe_code_fence(str(code))
+            shown = "{{" + code_param + "}}"
+        else:
+            shown = tool_call.function
+            fence = safe_code_fence(shown)
         call = ToolCallContent(
             title=title,
             format="markdown",
-            content=f"{fence}{language}\n" + code + f"\n{fence}\n",
+            content=f"{fence}{language}\n{shown}\n{fence}\n",
         )
         return ToolCallView(call=call)
 
