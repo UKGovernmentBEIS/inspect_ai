@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from typing import Any, TypeAlias, cast
 
 import httpx2
@@ -49,12 +50,14 @@ class AnthropicBatcher(Batcher[Message, CompletedBatchInfo]):
         client: AsyncAnthropic | AsyncAnthropicBedrock | AsyncAnthropicVertex,
         config: BatchConfig,
         retry_config: ModelRetryConfig,
+        refresh_credentials: Callable[[Exception], Awaitable[bool]] | None = None,
     ):
         super().__init__(
             config,
             retry_config,
             max_batch_request_count=100000,
             max_batch_size_mb=256,
+            refresh_credentials=refresh_credentials,
         )
         self._client = client
 
