@@ -59,13 +59,16 @@ from inspect_ai._util._async import (
 from inspect_ai._util.asyncfiles import with_async_fs
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import (
+    ALL_LOG_FORMATS,
     DEFAULT_EPOCHS,
     DEFAULT_LOG_FORMAT,
     DEFAULT_LOG_SHARED,
+    EVAL_LOG_FORMAT,
     JSON_LOG_FORMAT,
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import absolute_file_path, filesystem
+from inspect_ai._util.flag_values import bool_flag_value
 from inspect_ai._util.log_context import set_run_shape
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
@@ -948,7 +951,8 @@ async def _eval_async_inner(
         # resolve recorder (confirm writeable)
         log_dir = log_dir if log_dir else os.environ.get("INSPECT_LOG_DIR", "./logs")
         log_dir = absolute_file_path(log_dir)
-        recorder = create_recorder_for_format(log_format or DEFAULT_LOG_FORMAT, log_dir)
+        log_format = _resolve_log_format(log_format)
+        recorder = create_recorder_for_format(log_format, log_dir)
         if not recorder.is_writeable():
             raise PrerequisiteError(
                 f"ERROR: You do not have write permission for the log_dir '{log_dir}'"
@@ -985,6 +989,9 @@ async def _eval_async_inner(
             epochs = Epochs(epochs)
         if epochs is not None and epochs.epochs < 1:
             raise ValueError("epochs must be a positive integer.")
+
+        # resolve log_images from env var if not explicitly set
+        log_images = _resolve_log_images(log_images)
 
         # resolve log_model_api from env var if not explicitly set
         if log_model_api is None:
@@ -1949,9 +1956,12 @@ async def eval_retry_async(
             if log_realtime is not None
             else eval_log.eval.config.log_realtime
         )
+        # resolve log_images from env var if not explicitly set
+        log_images = _resolve_log_images(log_images)
         log_images = (
             log_images if log_images is not None else eval_log.eval.config.log_images
         )
+
         # resolve log_model_api from env var if not explicitly set
         if log_model_api is None:
             log_model_api_env = os.environ.get("INSPECT_EVAL_LOG_MODEL_API")
@@ -2097,6 +2107,42 @@ async def eval_retry_async(
                 pass
 
     return EvalLogs(eval_logs)
+
+
+def _resolve_log_format(
+    log_format: Literal["eval", "json"] | None,
+) -> Literal["eval", "json"]:
+    """Resolve `log_format` from argument, environment, or default."""
+    if log_format is not None:
+        return log_format
+    for variable in ("INSPECT_LOG_FORMAT", "INSPECT_EVAL_LOG_FORMAT"):
+        raw = os.environ.get(variable)
+        if not raw:
+            continue
+        lowered = raw.lower()
+        if lowered == EVAL_LOG_FORMAT:
+            return "eval"
+        if lowered == JSON_LOG_FORMAT:
+            return "json"
+        raise PrerequisiteError(
+            f"ERROR: {variable}={raw!r} is not one of {', '.join(ALL_LOG_FORMATS)}."
+        )
+    return DEFAULT_LOG_FORMAT
+
+
+def _resolve_log_images(log_images: bool | None) -> bool | None:
+    """Resolve `log_images` from argument or `INSPECT_EVAL_LOG_IMAGES`."""
+    if log_images is not None:
+        return log_images
+    raw = os.environ.get("INSPECT_EVAL_LOG_IMAGES")
+    if not raw:
+        return None
+    try:
+        return bool_flag_value(raw)
+    except ValueError as ex:
+        raise PrerequisiteError(
+            f"ERROR: INSPECT_EVAL_LOG_IMAGES={raw!r} is {ex}."
+        ) from None
 
 
 def eval_init(

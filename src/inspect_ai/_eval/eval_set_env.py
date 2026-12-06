@@ -77,7 +77,13 @@ from inspect_ai._util.constants import (
     DEFAULT_RETRY_ON_ERROR,
 )
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.flag_values import int_bool_or_str_value, int_or_bool_value
+from inspect_ai._util.flag_values import (
+    BOOL_FALSE_VALUES,
+    BOOL_TRUE_VALUES,
+    bool_flag_value,
+    int_bool_or_str_value,
+    int_or_bool_value,
+)
 from inspect_ai._util.generate_config_args import config_from_locals
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.util._checkpoint.parse_cli import parse_checkpoint
@@ -94,21 +100,16 @@ from .eval_set_overrides import (
 # click's own boolean vocabulary for an `is_flag` option resolved from the
 # environment (`click.types.BoolParamType`), reproduced rather than imported so
 # that `_eval` does not depend on `_cli`. The test asserts the two agree.
-_TRUE = {"1", "true", "t", "yes", "y", "on"}
-_FALSE = {"0", "false", "f", "no", "n", "off", ""}
+_TRUE = BOOL_TRUE_VALUES
+_FALSE = BOOL_FALSE_VALUES
 
 
 def _flag(text: str, variable: str) -> bool:
     """A flag's value, as click reads one from the environment."""
-    lowered = text.strip().lower()
-    if lowered in _TRUE:
-        return True
-    if lowered in _FALSE:
-        return False
-    raise PrerequisiteError(
-        f"ERROR: {variable}={text!r} is not a valid boolean "
-        f"(one of {', '.join(sorted(_TRUE | _FALSE - {''}))})."
-    )
+    try:
+        return bool_flag_value(text)
+    except ValueError as ex:
+        raise PrerequisiteError(f"ERROR: {variable}={text!r} is {ex}.") from None
 
 
 def _int_or_bool(true_value: int) -> Callable[[str, str], int]:

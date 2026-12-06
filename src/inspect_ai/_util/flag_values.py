@@ -19,6 +19,32 @@ this option given at all* — which every caller already knows by other means: a
 command line by asking click, an environment by finding the variable set.
 """
 
+# Click's own boolean vocabulary for an `is_flag` option resolved from the
+# environment (`click.types.BoolParamType`).
+BOOL_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "t", "yes", "y", "on"})
+BOOL_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "f", "no", "n", "off", ""})
+
+
+def bool_flag_value(value: str) -> bool:
+    """Parse a boolean flag string using Click's boolean vocabulary.
+
+    Args:
+        value: Text value to parse.
+
+    Returns:
+        Parsed boolean value.
+
+    Raises:
+        ValueError: The text is not a recognized boolean value.
+    """
+    lowered = value.strip().lower()
+    if lowered in BOOL_TRUE_VALUES:
+        return True
+    if lowered in BOOL_FALSE_VALUES:
+        return False
+    recognized = ", ".join(sorted((BOOL_TRUE_VALUES | BOOL_FALSE_VALUES) - {""}))
+    raise ValueError(f"not a valid boolean (one of {recognized})")
+
 
 def int_or_bool_value(
     value: str | None,
