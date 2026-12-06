@@ -4121,3 +4121,459 @@ async def test_cancel_between_epochs_writes_log(
     assert log.status == "cancelled"
     assert log.results is None
     assert log.reductions is None
+
+
+_TINY_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def _image_sample_task() -> Task:
+    from inspect_ai.model import ChatMessageUser, ContentImage
+
+    return Task(
+        dataset=[
+            Sample(
+                id="img-1",
+                input=[
+                    ChatMessageUser(content=[ContentImage(image=_TINY_PNG_DATA_URI)])
+                ],
+            )
+        ]
+    )
+
+
+def _assert_eval_log_image_retained(saved: Any, retained: bool) -> None:
+    from inspect_ai._util.constants import BASE_64_DATA_REMOVED
+
+    assert saved.samples is not None and len(saved.samples) == 1
+    serialized = saved.samples[0].model_dump_json()
+    if retained:
+        assert BASE_64_DATA_REMOVED not in serialized
+        assert "iVBORw0KGgo" in serialized
+    else:
+        assert BASE_64_DATA_REMOVED in serialized
+        assert "iVBORw0KGgo" not in serialized
+
+
+def _assert_saved_image_retained(log_location: str, retained: bool) -> None:
+    from inspect_ai.log import read_eval_log
+
+    _assert_eval_log_image_retained(read_eval_log(log_location), retained=retained)
+
+
+def test_eval_log_format_from_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai.log import read_eval_log
+
+    monkeypatch.delenv("INSPECT_EVAL_LOG_FORMAT", raising=False)
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "json")
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "lower"),
+    )
+    assert log.location.endswith(".json")
+    assert read_eval_log(log.location).status == "success"
+
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "JSON")
+    [upper_log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "upper"),
+    )
+    assert upper_log.location.endswith(".json")
+
+
+def test_eval_log_format_eval_env_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("INSPECT_LOG_FORMAT", raising=False)
+    monkeypatch.setenv("INSPECT_EVAL_LOG_FORMAT", "json")
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "unset"),
+    )
+    assert log.location.endswith(".json")
+
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "")
+    [empty_log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "empty"),
+    )
+    assert empty_log.location.endswith(".json")
+
+
+def test_eval_log_format_global_env_takes_priority(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "eval")
+    monkeypatch.setenv("INSPECT_EVAL_LOG_FORMAT", "json")
+
+    [eval_log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "eval_wins"),
+    )
+    assert eval_log.location.endswith(".eval")
+
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "json")
+    monkeypatch.setenv("INSPECT_EVAL_LOG_FORMAT", "eval")
+
+    [json_log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "json_wins"),
+    )
+    assert json_log.location.endswith(".json")
+
+
+def test_eval_log_format_explicit_overrides_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "json")
+    monkeypatch.setenv("INSPECT_EVAL_LOG_FORMAT", "json")
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format="eval",
+    )
+    assert log.location.endswith(".eval")
+
+
+def test_eval_log_format_defaults_to_eval_without_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("INSPECT_LOG_FORMAT", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_LOG_FORMAT", raising=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+    assert log.location.endswith(".eval")
+
+
+@pytest.mark.parametrize("variable", ["INSPECT_LOG_FORMAT", "INSPECT_EVAL_LOG_FORMAT"])
+@pytest.mark.parametrize("bad_value", ["xml", " eval", "   "])
+def test_eval_log_format_invalid_env_raises(
+    variable: str,
+    bad_value: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("INSPECT_LOG_FORMAT", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_LOG_FORMAT", raising=False)
+    monkeypatch.setenv(variable, bad_value)
+
+    with pytest.raises(PrerequisiteError, match=variable):
+        eval(
+            Task(dataset=[Sample(input="hi")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+
+
+def test_eval_log_images_false_from_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", "false")
+
+    [log] = eval(
+        _image_sample_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+    assert log.eval.config.log_images is False
+    _assert_saved_image_retained(log.location, retained=False)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+        ("t", True),
+        ("y", True),
+        ("on", True),
+        ("TRUE", True),
+        (" true ", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("f", False),
+        ("n", False),
+        ("off", False),
+        ("FALSE", False),
+        (" false ", False),
+    ],
+)
+def test_eval_log_images_env_boolean_vocabulary(
+    raw_value: str,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", raw_value)
+
+    [log] = eval(
+        _image_sample_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+    assert log.eval.config.log_images is expected
+    _assert_saved_image_retained(log.location, retained=expected)
+
+
+def test_eval_log_images_invalid_env_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", "maybe")
+
+    with pytest.raises(PrerequisiteError, match="INSPECT_EVAL_LOG_IMAGES"):
+        eval(
+            Task(dataset=[Sample(input="hi")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+
+
+@pytest.mark.parametrize(
+    ("env_value", "explicit_value"),
+    [
+        ("true", False),
+        ("false", True),
+    ],
+)
+def test_eval_log_images_explicit_overrides_env(
+    env_value: str,
+    explicit_value: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", env_value)
+
+    [log] = eval(
+        _image_sample_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_images=explicit_value,
+    )
+    assert log.eval.config.log_images is explicit_value
+    _assert_saved_image_retained(log.location, retained=explicit_value)
+
+
+def test_eval_log_images_defaults_to_enabled_without_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("INSPECT_EVAL_LOG_IMAGES", raising=False)
+
+    [log] = eval(
+        _image_sample_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+    assert log.eval.config.log_images is True
+    _assert_saved_image_retained(log.location, retained=True)
+
+
+async def test_eval_async_uses_env_log_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai.log import read_eval_log_async
+
+    monkeypatch.setenv("INSPECT_LOG_FORMAT", "json")
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", "false")
+
+    [log] = await eval_async(
+        _image_sample_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        ctl_server=False,
+    )
+    assert log.location.endswith(".json")
+    assert log.eval.config.log_images is False
+    saved = await read_eval_log_async(log.location)
+    _assert_eval_log_image_retained(saved, retained=False)
+
+
+def test_eval_uses_log_format_and_log_images_from_dotenv(tmp_path: Path) -> None:
+    import subprocess
+
+    (tmp_path / ".env").write_text(
+        "INSPECT_LOG_FORMAT=json\nINSPECT_EVAL_LOG_IMAGES=false\n"
+    )
+    script = tmp_path / "run.py"
+    script.write_text(
+        "from inspect_ai import Task, eval\n"
+        "from inspect_ai._util.constants import BASE_64_DATA_REMOVED\n"
+        "from inspect_ai.dataset import Sample\n"
+        "from inspect_ai.log import read_eval_log\n"
+        "from inspect_ai.model import ChatMessageUser, ContentImage\n"
+        f"uri = {_TINY_PNG_DATA_URI!r}\n"
+        "task = Task(dataset=[Sample(id='img', input=[ChatMessageUser(content=[ContentImage(image=uri)])])])\n"
+        "[log] = eval(task, model='mockllm/model', log_dir='logs', display='none')\n"
+        "saved = read_eval_log(log.location)\n"
+        "assert log.location.endswith('.json'), log.location\n"
+        "assert saved.eval.config.log_images is False, saved.eval.config.log_images\n"
+        "assert saved.samples and BASE_64_DATA_REMOVED in saved.samples[0].model_dump_json()\n"
+        "print('DOTENV_OK')\n"
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "INSPECT_LOG_FORMAT",
+            "INSPECT_EVAL_LOG_FORMAT",
+            "INSPECT_EVAL_LOG_IMAGES",
+        )
+    }
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "DOTENV_OK" in result.stdout
+
+
+def _write_retry_image_task(tmp_path: Path) -> str:
+    marker = tmp_path / "failed"
+    task_file = tmp_path / "retry_image_task.py"
+    task_file.write_text(
+        "from pathlib import Path\n"
+        "from inspect_ai import Task, task\n"
+        "from inspect_ai.dataset import Sample\n"
+        "from inspect_ai.model import ChatMessageUser, ContentImage\n"
+        "from inspect_ai.solver import Generate, Solver, TaskState, solver\n"
+        f"URI = {_TINY_PNG_DATA_URI!r}\n"
+        f"MARKER = Path({str(marker)!r})\n"
+        "@solver\n"
+        "def fail_first_attempt() -> Solver:\n"
+        "    async def solve(state: TaskState, generate: Generate) -> TaskState:\n"
+        "        if not MARKER.exists():\n"
+        "            MARKER.touch()\n"
+        "            raise RuntimeError('first attempt fails')\n"
+        "        return state\n"
+        "    return solve\n"
+        "@task\n"
+        "def retry_image_task() -> Task:\n"
+        "    return Task(\n"
+        "        dataset=[Sample(id='img-1', input=[ChatMessageUser(content=[ContentImage(image=URI)])])],\n"
+        "        solver=fail_first_attempt(),\n"
+        "    )\n"
+    )
+    return f"{task_file}@retry_image_task"
+
+
+async def test_eval_retry_async_env_overrides_saved_log_images_true(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai import eval_retry_async
+    from inspect_ai.log import read_eval_log_async
+
+    monkeypatch.delenv("INSPECT_EVAL_LOG_IMAGES", raising=False)
+    task_spec = _write_retry_image_task(tmp_path)
+    log_dir = str(tmp_path / "logs")
+
+    [initial] = await eval_async(
+        task_spec,
+        model="mockllm/model",
+        log_dir=log_dir,
+        ctl_server=False,
+    )
+    assert initial.status == "error"
+    saved_initial = await read_eval_log_async(initial.location)
+    assert saved_initial.eval.config.log_images is True
+
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", "false")
+    [retried] = await eval_retry_async(
+        initial.location,
+        log_dir=log_dir,
+        ctl_server=False,
+    )
+    assert retried.status == "success"
+    assert retried.eval.config.log_images is False
+    saved_retried = await read_eval_log_async(retried.location)
+    assert saved_retried.eval.config.log_images is False
+    _assert_eval_log_image_retained(saved_retried, retained=False)
+
+
+async def test_eval_retry_async_explicit_log_images_true_overrides_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai import eval_retry_async
+    from inspect_ai.log import read_eval_log_async
+
+    monkeypatch.delenv("INSPECT_EVAL_LOG_IMAGES", raising=False)
+    task_spec = _write_retry_image_task(tmp_path)
+    log_dir = str(tmp_path / "logs")
+
+    [initial] = await eval_async(
+        task_spec,
+        model="mockllm/model",
+        log_dir=log_dir,
+        ctl_server=False,
+    )
+    assert initial.status == "error"
+
+    monkeypatch.setenv("INSPECT_EVAL_LOG_IMAGES", "false")
+    [retried] = await eval_retry_async(
+        initial.location,
+        log_dir=log_dir,
+        log_images=True,
+        ctl_server=False,
+    )
+    assert retried.status == "success"
+    assert retried.eval.config.log_images is True
+    saved_retried = await read_eval_log_async(retried.location)
+    assert saved_retried.eval.config.log_images is True
+    _assert_eval_log_image_retained(saved_retried, retained=True)
+
+
+@pytest.mark.parametrize("saved_log_images", [True, False])
+async def test_eval_retry_async_preserves_saved_log_images_without_env(
+    saved_log_images: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai import eval_retry_async
+    from inspect_ai.log import read_eval_log_async
+
+    monkeypatch.delenv("INSPECT_EVAL_LOG_IMAGES", raising=False)
+    task_spec = _write_retry_image_task(tmp_path)
+    log_dir = str(tmp_path / "logs")
+
+    [initial] = await eval_async(
+        task_spec,
+        model="mockllm/model",
+        log_dir=log_dir,
+        log_images=saved_log_images,
+        ctl_server=False,
+    )
+    assert initial.status == "error"
+    saved_initial = await read_eval_log_async(initial.location)
+    assert saved_initial.eval.config.log_images is saved_log_images
+
+    [retried] = await eval_retry_async(
+        initial.location,
+        log_dir=log_dir,
+        ctl_server=False,
+    )
+    assert retried.status == "success"
+    assert retried.eval.config.log_images is saved_log_images
+    saved_retried = await read_eval_log_async(retried.location)
+    assert saved_retried.eval.config.log_images is saved_log_images
+    _assert_eval_log_image_retained(saved_retried, retained=saved_log_images)
