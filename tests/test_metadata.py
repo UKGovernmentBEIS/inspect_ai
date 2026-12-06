@@ -20,7 +20,7 @@ def test_eval_metadata():
 def test_task_and_eval_metadata():
     TEST_METADATA_2 = {"bar": "foo"}
     log = eval(Task(metadata=TEST_METADATA_2), metadata=TEST_METADATA)[0]
-    assert log.eval.metadata == TEST_METADATA | TEST_METADATA_2
+    assert log.eval.metadata == TEST_METADATA_2 | TEST_METADATA
 
 
 def test_eval_metadata_overrides_task_metadata_key():
