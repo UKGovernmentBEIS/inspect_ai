@@ -733,7 +733,11 @@ def content_block_to_contents(
             if isinstance(c, str):
                 return [ContentText(text=c)]
             else:
-                return content_block_to_contents(list(c)[0])
+                return [
+                    content
+                    for item in c
+                    for content in content_block_to_contents(item)
+                ]
         else:
             raise RuntimeError(f"Unsupported document source type: {source['type']}")
     else:
