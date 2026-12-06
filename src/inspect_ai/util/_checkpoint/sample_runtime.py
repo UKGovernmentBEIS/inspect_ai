@@ -25,6 +25,7 @@ def dump_sample_runtime() -> dict[str, Any]:
     is the working time of every attempt so far and ``working_waiting`` the
     rest of ``sample_elapsed``.
     """
+    from inspect_ai._sentinel._stats import dump_sentinel_stats
     from inspect_ai._util.working import sample_timing
     from inspect_ai.model._model import (
         sample_model_fallbacks_context_var,
@@ -93,6 +94,7 @@ def dump_sample_runtime() -> dict[str, Any]:
                 sample_model_fallbacks_context_var.get().items()
             )
         ],
+        "sentinel_stats": dump_sentinel_stats(),
     }
 
 
@@ -123,6 +125,7 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
 
     import anyio
 
+    from inspect_ai._sentinel._stats import restore_sentinel_stats
     from inspect_ai._util.working import sample_timing
     from inspect_ai.model._model import (
         sample_model_fallbacks_context_var,
@@ -217,6 +220,10 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
                     fallbacks[(str(item["model"]), str(item["fallback_model"]))] = int(
                         item["count"]
                     )
+
+    restore_sentinel_stats(
+        payload.get("sentinel_stats"), recorded="sentinel_stats" in payload
+    )
 
     if check:
         check_token_limit()

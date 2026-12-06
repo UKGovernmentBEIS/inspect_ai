@@ -22,7 +22,7 @@ from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._sample_limit import SampleLimitEvent
 from inspect_ai.event._store import StoreEvent
-from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
+from inspect_ai.log._condense import ATTACHMENT_PROTOCOL, CONTENT_PROTOCOL
 from inspect_ai.log._file import read_eval_log_async, write_eval_log_async
 from inspect_ai.log._log import (
     EvalConfig,
@@ -683,18 +683,29 @@ async def _cleanup_filestores_scenario() -> None:
         )
         await write_eval_log_async(log, path)
 
+    # Backslashes are ordinary filename characters on POSIX.
+    running_name = r"team\trial" if os.name == "posix" else "running"
+    directory_suffix = "\\" if os.name == "posix" else ""
     async with AsyncFilesystem():
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory(suffix=directory_suffix) as temp_dir:
             await write_log(os.path.join(temp_dir, "finished.eval"), "success")
-            SampleBufferFilestore(os.path.join(temp_dir, "finished.eval"), create=True)
-            await write_log(os.path.join(temp_dir, "running.eval"), "started")
-            SampleBufferFilestore(os.path.join(temp_dir, "running.eval"), create=True)
+            SampleBufferFilestore(
+                os.path.join(temp_dir, "finished.eval")
+            ).write_manifest(Manifest())
+            running_log = os.path.join(temp_dir, f"{running_name}.eval")
+            await write_log(running_log, "started")
+            SampleBufferFilestore(running_log).write_manifest(Manifest())
 
             await cleanup_sample_buffer_filestores(temp_dir)
 
             # finished eval's buffer removed, running eval's buffer kept
             assert not os.path.exists(os.path.join(temp_dir, ".buffer", "finished"))
-            assert os.path.exists(os.path.join(temp_dir, ".buffer", "running"))
+            assert (
+                Path(temp_dir) / ".buffer" / running_name / "manifest.json"
+            ).is_file()
+            assert SampleBufferFilestore.running_tasks(temp_dir) == [
+                f"{running_name}.eval"
+            ]
 
 
 async def test_cleanup_sample_buffer_filestores() -> None:
@@ -1134,7 +1145,7 @@ async def test_streaming_recovery_falls_back_on_unavailable_metadata_sidecar(
             metadata_hash = manifest.samples[0].metadata_hash
             assert metadata_hash is not None
             metadata_path = Path(
-                filestore._sample_metadata_file("sample1", 1, metadata_hash)
+                filestore._sample_sidecar_file("metadata", "sample1", 1, metadata_hash)
             )
             if sidecar_failure == "missing":
                 metadata_path.unlink()
@@ -1429,7 +1440,17 @@ async def test_streaming_recovery_sample_id_with_unsafe_chars() -> None:
             assert not os.path.exists(os.path.join(temp_dir, "etc", "passwd"))
 
 
-async def test_streaming_recovery_merges_segment_attachment_pool() -> None:
+@pytest.mark.parametrize(
+    ("protocol", "hash_"),
+    [
+        (ATTACHMENT_PROTOCOL, "deadbeefcafe0000deadbeefcafe0000"),
+        (ATTACHMENT_PROTOCOL, "album/café"),
+        (CONTENT_PROTOCOL, "album/photo"),
+    ],
+)
+async def test_streaming_recovery_merges_segment_attachment_pool(
+    protocol: str, hash_: str
+) -> None:
     """Segment attachment pool must be merged into recovered ZIP.
 
     The live buffer writer condenses events into `attachment://<hash>` refs
@@ -1445,13 +1466,12 @@ async def test_streaming_recovery_merges_segment_attachment_pool() -> None:
 
             # Large content (would be condensed at write time by the live writer)
             payload = "x" * 5_000
-            hash_ = "deadbeefcafe0000deadbeefcafe0000"
 
-            # Build a model event with a pre-condensed `attachment://<hash>` ref
-            # (mimicking what the live buffer writer stores after _condense_event)
+            # Buffer events can contain current or legacy attachment references.
+            reference = f"{protocol}{hash_}"
             event = ModelEvent(
                 model="mockllm/model",
-                input=[ChatMessageUser(content=f"{ATTACHMENT_PROTOCOL}{hash_}")],
+                input=[ChatMessageUser(content=reference)],
                 tools=[],
                 tool_choice="auto",
                 config=GenerateConfig(),
@@ -1510,6 +1530,8 @@ async def test_streaming_recovery_merges_segment_attachment_pool() -> None:
                 f"Expected attachment {hash_} to be merged from segment pool, "
                 f"got keys={list(raw['attachments'].keys())}"
             )
+            expected_content = payload if protocol == ATTACHMENT_PROTOCOL else reference
+            assert raw["messages"][0]["content"] == expected_content
 
             # End-to-end resolution must work
             read_log = await read_eval_log_async(
@@ -1521,7 +1543,7 @@ async def test_streaming_recovery_merges_segment_attachment_pool() -> None:
                 e for e in read_sample.events if isinstance(e, ModelEvent)
             )
             # After resolve, the ref should have expanded to payload
-            assert payload in first_model_event.input[0].text
+            assert first_model_event.input[0].text == payload
 
 
 def _write_sample_init_event_dict(

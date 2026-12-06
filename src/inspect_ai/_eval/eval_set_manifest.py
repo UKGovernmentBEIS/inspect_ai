@@ -28,6 +28,7 @@ from inspect_ai._eval.task.resolved import ResolvedTask, resolved_task_names
 from inspect_ai._eval.task.run import plan_agent_name, resolve_plan
 from inspect_ai._eval.task.task import resolve_epochs, resolve_task_epochs
 from inspect_ai._eval.task.util import resolve_task_sample_ids, sample_id_filter
+from inspect_ai._util.registry import redact_model_dicts
 from inspect_ai.dataset import Dataset
 from inspect_ai.model._model import ModelName
 from inspect_ai.model._model_config import model_args_for_log
@@ -152,6 +153,9 @@ class EvalSetCapture(BaseModel):
 def task_args_hash(task_args: dict[str, Any]) -> str:
     """Stable hash of task args (the hash used within `task_identifier`).
 
+    A model passed as an argument is hashed as logs record it now, so the args
+    of a log written before credentials were redacted hash as its task's do.
+
     Args:
         task_args: Task arguments as passed (no defaults applied).
 
@@ -159,7 +163,11 @@ def task_args_hash(task_args: dict[str, Any]) -> str:
         Hex digest uniquely identifying the args.
     """
     return hashlib.sha256(
-        to_json(task_args, exclude_none=True, fallback=lambda _x: None)
+        to_json(
+            redact_model_dicts(task_args),
+            exclude_none=True,
+            fallback=lambda _x: None,
+        )
     ).hexdigest()
 
 

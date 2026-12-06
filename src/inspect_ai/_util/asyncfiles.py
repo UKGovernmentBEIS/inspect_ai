@@ -651,6 +651,17 @@ async def _s3_compose_async(
     return composed_etag
 
 
+def _write_and_release(f: BinaryIO, chunks: list[bytes]) -> None:
+    """Write the one chunk in `chunks` to `f`, removing it from the list.
+
+    AnyIO's asyncio worker thread drops its call's arguments only after it
+    reports the result, and on a busy machine it may not run again until the
+    event loop has fetched the next range. Emptying the list frees the chunk
+    before that.
+    """
+    f.write(chunks.pop())
+
+
 async def _s3_download_file_async(
     client: Any,
     bucket: str,
@@ -692,7 +703,7 @@ async def _s3_download_file_async(
             body.close()
 
         f.seek(start)
-        await anyio.to_thread.run_sync(f.write, data)
+        await anyio.to_thread.run_sync(_write_and_release, f, [data])
 
     async def download_parts() -> None:
         with open(local, "r+b") as f:
@@ -1243,8 +1254,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                     response = await (await self.s3_client_async()).get_object(
                         Bucket=bucket, Key=key, Range=f"bytes=-{suffix_length}"
                     )
-                    content_range: str = response["ContentRange"]
-                    total_size = int(content_range.split("/")[-1])
+                    total_size = _s3_suffix_total_size(response)
                     etag_raw = response.get("ETag")
                     etag = cast(str, etag_raw).strip('"') if etag_raw else None
                     body = response["Body"]
@@ -1961,6 +1971,37 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                 files.append(info.model_copy(update={"name": f"{prefix_path}/{name}"}))
         return DirListing(files=files, dirs=dirs)
 
+    async def list_s3_keys(self, base: str) -> list[str]:
+        """Every object under the S3 prefix ``base/``, as ``s3://`` URLs.
+
+        One recursive ``list_objects_v2`` sweep. Unlike ``iter_files``, it
+        keeps directory markers (keys ending in ``/``, including ``base/``
+        itself). Only keys under ``base`` followed by ``/`` are listed, so
+        ``base-x/`` is not.
+
+        Raises:
+            ValueError: `base` is not an ``s3://`` URL.
+        """
+        if not is_s3_filename(base):
+            raise ValueError(f"Not an S3 URL: {base}")
+        bucket, prefix = s3_bucket_and_key(base)
+        prefix = prefix.rstrip("/") + "/" if prefix else ""
+        if current_async_backend() == "asyncio":
+            client = await self.s3_client_async()
+            paginator = client.get_paginator("list_objects_v2")
+            pages = [
+                page async for page in paginator.paginate(Bucket=bucket, Prefix=prefix)
+            ]
+        else:
+            pages = await anyio.to_thread.run_sync(
+                _s3_list_all_pages, self.s3_client(), bucket, prefix
+            )
+        return [
+            f"s3://{bucket}/{obj['Key']}"
+            for page in pages
+            for obj in page.get("Contents", [])
+        ]
+
     @override
     async def __aenter__(self) -> "AsyncFilesystem":
         existing = _current_async_fs.get()
@@ -2278,12 +2319,23 @@ def s3_read_file_into(
         body.close()
 
 
+def _s3_suffix_total_size(response: dict[str, Any]) -> int:
+    """Object size from the response to a suffix range (``bytes=-N``) read.
+
+    S3 answers a suffix range on a zero-byte object with a 200 without
+    ``Content-Range``; the size is then the body length.
+    """
+    content_range: str | None = response.get("ContentRange")
+    if content_range is None:
+        return int(response["ContentLength"])
+    return int(content_range.split("/")[-1])
+
+
 def s3_read_file_suffix(
     s3: Any, bucket: str, key: str, suffix_length: int
 ) -> SuffixResult:
     response = s3.get_object(Bucket=bucket, Key=key, Range=f"bytes=-{suffix_length}")
-    content_range: str = response["ContentRange"]
-    total_size = int(content_range.split("/")[-1])
+    total_size = _s3_suffix_total_size(response)
     etag_raw = response.get("ETag")
     etag = cast(str, etag_raw).strip('"') if etag_raw else None
     data = cast(bytes, response["Body"].read())
@@ -2450,6 +2502,11 @@ def s3_iter_files(
 def _s3_list_pages(s3: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
     paginator = s3.get_paginator("list_objects_v2")
     return list(paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter="/"))
+
+
+def _s3_list_all_pages(s3: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
+    paginator = s3.get_paginator("list_objects_v2")
+    return list(paginator.paginate(Bucket=bucket, Prefix=prefix))
 
 
 def _scandir_listing(directory: str, prefix_path: str, as_uri: bool) -> DirListing:

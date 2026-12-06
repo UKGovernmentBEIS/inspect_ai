@@ -19,16 +19,17 @@ unchanged behavior briefly. Put implementation details, test names, and
 unrelated project sequencing elsewhere. -->
 
 ### Validation
-<!-- Lead with evidence CI cannot provide: a before/after reproduction, another
-SDK or platform, or live tests. Give commands and results for non-gated local
-runs. Omit routine green CI, which is visible on the PR; report failures,
-discrepancies, and gaps. If you fill in
-"Slow tests," use one bullet per run with command, environment, and counts,
-plus a "Not run" bullet; give only the conclusion here. Do not repeat job
-lists or test-case inventories. -->
+<!-- State that you ran the tests that cover your change, including any opt-in
+suites (slow, API-key, Docker) that cover it, name them, and give their
+results. Lead with evidence CI cannot provide: a before/after reproduction,
+another SDK or platform, or live tests. Give commands and results for
+non-gated local runs. Omit routine green CI, which is visible on the PR; report
+failures and discrepancies. If you fill in "Slow tests," use one bullet per run
+with command, environment, and counts; give only the conclusion here. Do not
+repeat job lists or test-case inventories. -->
 
 ### Slow tests
-<!-- Required for changes to model providers, sandbox or tool code, agents, or async plumbing. See "Gated tests" in AGENTS.md. Give one bullet per run with the test class or provider, version when relevant, command, and passed, failed, and skipped counts, then a "Not run" bullet with the reason for anything relevant you did not run. Delete this section for other changes. -->
+<!-- Required for changes to model providers, sandbox or tool code, agents, or async plumbing. See "Gated tests" in AGENTS.md. Give one bullet per run with the test class or provider, version when relevant, command, and passed, failed, and skipped counts. Delete this section for other changes. -->
 
 ### Agent review
 <!-- If an agent worked on this PR, give the authoring tool, reviewer model/tool,

@@ -348,7 +348,13 @@ class MistralAPI(ModelAPI):
                         as_error_response(ex.body), http_hooks.end_request(request_id)
                     )
                     if ex.status_code == 400:
-                        return self.handle_bad_request(ex), model_call
+                        converted = self.handle_bad_request(ex)
+                        if isinstance(converted, ModelOutput):
+                            # the SDK raises SDKError for an error status, before
+                            # any output or usage (stream errors are
+                            # MistralStreamError, which is never converted)
+                            converted._rejection = True
+                        return converted, model_call
                     else:
                         raise ex
                 except MistralStreamError as ex:

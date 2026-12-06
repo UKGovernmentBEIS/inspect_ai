@@ -19,6 +19,7 @@ from inspect_ai.util._json import json_schema_dump
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    UnmeteredCallError,
     _Node,
     check_turn_limit,
     sample_limits,
@@ -39,6 +40,12 @@ logger = getLogger(__name__)
 
 MODEL_SERVICE = "bridge_model_service"
 
+_BRIDGE_SAMPLE_FAILURES: tuple[type[Exception], ...] = (
+    *SAMPLE_FAILURES,
+    UnmeteredCallError,
+)
+"""The errors a bridged generation raises to fail its sample: a sentinel sidecar's (`SAMPLE_FAILURES`) and a refused call to an unpriced model under a cost limit."""
+
 
 class GenerateMethod(Protocol):
     async def __call__(
@@ -56,7 +63,8 @@ def _forward_provider_errors(
     Any exception from the wrapped generate is returned (not raised) under
     `PROVIDER_ERROR_KEY` so the sandbox service RPC delivers it via the `result`
     channel. This lets the model proxy emit a provider-dialect error response
-    and stay up, instead of the RPC `error` channel triggering a fatal exit.
+    with the provider's status, which an error on the RPC `error` channel does
+    not carry.
 
     A termination is re-raised: a `TerminateSampleError` (from an approver's
     `terminate` decision, too many consecutive rejections, or a request or
@@ -72,8 +80,10 @@ def _forward_provider_errors(
     So are the errors a call through a sentinel sidecar raises to fail its
     sample (`SAMPLE_FAILURES`): a sample the sidecar refused, a call it couldn't
     judge, including one of a sample it lost, which a sample retry registers
-    again, and a registration that failed. Their types are kept, so the sample
-    runner retries or refuses the sample as it does a native agent's.
+    again, and a registration that failed. So is an `UnmeteredCallError`, a
+    call to a model with no cost data refused under a cost limit. Their types
+    are kept, so the sample runner retries or refuses the sample as it does a
+    native agent's.
 
     A `LimitExceededError` (message, token, cost or turn limit), bare or in an
     exception group such as a filter's task group, is returned as an error
@@ -123,9 +133,9 @@ def _forward_provider_errors(
             if find_control_flow(ex) is not None:
                 # the service dispatcher ends the sample with it
                 raise
-            # a failure the sidecar raised fails the sample whatever else the
-            # generation raised beside it, a limit included: the sample was
-            # never judged, so it is neither scored nor retried
+            # a failure the sidecar raised, or an unpriced model's refusal,
+            # fails the sample whatever else the generation raised beside it,
+            # a limit included
             failed = _first_sample_failure(ex)
             if failed is not None:
                 bridge.request_fail(failed)
@@ -261,11 +271,11 @@ def _first_control(ex: Exception) -> LimitExceededError | ModelRefusalError | No
 
 
 def _first_sample_failure(ex: Exception) -> Exception | None:
-    """The first of `SAMPLE_FAILURES` among `ex` and its group members, depth first in order, as a filter that generates in a task group raises it wrapped."""
-    if isinstance(ex, SAMPLE_FAILURES):
+    """The first of `_BRIDGE_SAMPLE_FAILURES` among `ex` and its group members, depth first in order, as a filter that generates in a task group raises it wrapped."""
+    if isinstance(ex, _BRIDGE_SAMPLE_FAILURES):
         return ex
     if isinstance(ex, ExceptionGroup):
-        failures = ex.subgroup(SAMPLE_FAILURES)
+        failures = ex.subgroup(_BRIDGE_SAMPLE_FAILURES)
         if failures is not None:
             first: Exception = failures
             while isinstance(first, ExceptionGroup):
