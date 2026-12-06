@@ -324,8 +324,8 @@ def eval(
             to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`). This option does not fetch media: an image given as a URL is logged as the URL.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -610,7 +610,7 @@ async def eval_async(
         max_sandboxes: Maximum number of sandboxes (per-provider) to run in parallel.
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images, even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file (retained unless `False`). This option does not fetch media: an image given as a URL is logged as the URL.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1384,7 +1384,8 @@ def eval_retry(
         log_dir: Output path for logging results
             (defaults to file log in ./logs directory).
         log_format: Format for writing log files (defaults
-            to "eval", the native high-performance format).
+            to the format of the log being retried, or "eval", the native
+            high-performance format, if that can't be determined from its file extension).
         max_samples: Maximum number of samples to run in parallel within each task
             (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel
@@ -1418,8 +1419,8 @@ def eval_retry(
             so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-            even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+            (retained unless `False`). This option does not fetch media: an image given as a URL is logged as the URL.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.
@@ -1641,7 +1642,7 @@ async def eval_retry_async(
           "info", "warning", "error", "critical", or "notset" (defaults to "warning")
         log_level_transcript: Level for logging to the log file (defaults to "info")
         log_dir: Output path for logging results (defaults to file log in ./logs directory).
-        log_format: Format for writing log files (defaults to "eval", the native high-performance format).
+        log_format: Format for writing log files (defaults to the format of the log being retried, or "eval", the native high-performance format, if that can't be determined from its file extension).
         max_samples: Maximum number of samples to run in parallel within each task
            (default is max_connections)
         max_tasks: Maximum number of tasks to run in parallel (default is 1).
@@ -1670,8 +1671,8 @@ async def eval_retry_async(
            so they can be debugged (defaults to False).
         log_samples: Log detailed samples and scores (defaults to True)
         log_realtime: Log events in realtime (enables live viewing of samples in inspect view). Defaults to True.
-        log_images: Log base64 encoded version of images,
-           even if specified as a filename or URL (defaults to False)
+        log_images: Retain inline image and other media bytes in the log file
+           (retained unless `False`). This option does not fetch media: an image given as a URL is logged as the URL.
         log_model_api: Log raw model api requests and responses. True logs all calls, False logs only errors, None (default) logs the first few calls per model plus errors.
         log_refusals: Log warnings for model refusals.
         log_buffer: Number of samples to buffer before writing log file.

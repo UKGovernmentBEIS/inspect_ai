@@ -22,7 +22,7 @@ class AnswerPattern(str, Enum):
     """Extracts a single letter (used with multiple choice)."""
 
     WORD = ANSWER_PATTERN_WORD
-    """Extracts one or more word characters (used for yes/no output)."""
+    """Extracts one non-whitespace token (e.g. `yes`, `3.14`, `N/A`) that ends its line, optionally followed by one of `.,;:!?` (used for yes/no output)."""
 
     LINE = ANSWER_PATTERN_LINE
     """Extracts the rest of the line after ANSWER: (used for more complex output).
@@ -45,8 +45,12 @@ def answer(pattern: Literal["letter", "word", "line"]) -> Scorer:
     Args:
       pattern: Type of answer
         to extract. "letter" is used with multiple choice and
-        extracts a single letter; "word" will extract the next
-        word (often used for yes/no answers); "line" will take
+        extracts a single letter; "word" extracts a single word
+        (often used for yes/no answers) that must be the last
+        thing on its line, optionally followed by one of
+        `.,;:!?` -- if more text follows on that line, nothing
+        is extracted and the sample is scored incorrect
+        (`invalid_response_format`); "line" will take
         the rest of the line (used for more more complex answers
         that may have embedded spaces). Note that when using
         "line" your prompt should instruct the model to answer
