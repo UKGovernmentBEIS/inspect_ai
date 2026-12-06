@@ -7,10 +7,12 @@ import posixpath
 import shlex
 import tarfile
 import time
+import uuid
 from logging import getLogger
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, Union, overload
 
+import anyio
 from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
@@ -18,7 +20,7 @@ from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.util._subprocess import ExecResult, subprocess
 
-from .._privileged import pinned_command, pinned_shell_command
+from .._privileged import SYSTEM_PATH, pinned_command, pinned_shell_command
 from ..compose import COMPOSE_FILES, DOCKERFILE, ComposeConfig
 from ..environment import (
     HostMapping,
@@ -67,6 +69,28 @@ from .prereqs import validate_prereqs
 from .util import ComposeProject, compose_project_prefix, task_project_name
 
 logger = getLogger(__name__)
+
+_INSPECT_EXEC_ID_ENV = "_INSPECT_EXEC_ID"
+_EXEC_CLEANUP_TIMEOUT = 10
+_EXEC_CLEANUP_SCRIPT = r"""needle=$1
+find_pids() {
+  for f in /proc/[0-9]*/environ; do
+    [ -r "$f" ] || continue
+    p=${f#/proc/}; p=${p%/environ}
+    [ "$p" = "1" ] || [ "$p" = "$$" ] && continue
+    if tr '\0' '\n' < "$f" 2>/dev/null | grep -Fqx -- "$needle"; then
+      printf '%s\n' "$p"
+    fi
+  done
+}
+pids=$(find_pids)
+if [ -n "$pids" ]; then
+  kill -TERM $pids 2>/dev/null || true
+  sleep 1
+  pids=$(find_pids)
+  [ -n "$pids" ] && kill -KILL $pids 2>/dev/null || true
+fi
+"""
 
 # Room for the tar headers, padding and end-of-archive blocks around a file at
 # the read size limit.
@@ -346,6 +370,11 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                 args.append("--env")
                 args.append(f"{key}={value}")
 
+        # Tag this exec with a unique marker so cancelled calls can terminate
+        # orphaned processes left behind inside the container (moby/moby#9098).
+        exec_id = uuid.uuid4().hex
+        args.extend(["--env", f"{_INSPECT_EXEC_ID_ENV}={exec_id}"])
+
         # wrap with in-container `timeout` so the actual process tree
         # is killed when the timeout fires (docker exec detaches on
         # signal rather than forwarding it, so a host-level timeout
@@ -385,6 +414,10 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             # the daemon or the container stopped answering. whether the
             # command is still running is unknown.
             raise SandboxTimeoutError(str(ex), reason="no_response") from ex
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await self._cleanup_exec_processes(exec_id, user=user)
+            raise
 
         # In-container timeouts return exit codes without triggering host retries.
         # Timeout exit codes vary by implementation:
@@ -445,6 +478,37 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             raise failure
 
         return exec_result
+
+    async def _cleanup_exec_processes(self, exec_id: str, *, user: str | None) -> None:
+        """Best-effort cleanup of container processes left by a cancelled exec."""
+        cleanup_args = [
+            "-T",
+            "--workdir",
+            "/",
+            "--env",
+            f"PATH={SYSTEM_PATH}",
+        ]
+        if user:
+            cleanup_args.extend(["--user", user])
+
+        cleanup_cmd = pinned_shell_command(
+            _EXEC_CLEANUP_SCRIPT, f"{_INSPECT_EXEC_ID_ENV}={exec_id}"
+        )
+        try:
+            with anyio.move_on_after(_EXEC_CLEANUP_TIMEOUT):
+                await compose_exec(
+                    cleanup_args + [self._service] + cleanup_cmd,
+                    project=self._project,
+                    timeout=_EXEC_CLEANUP_TIMEOUT,
+                    timeout_retry=False,
+                    concurrency=False,
+                )
+        except Exception as ex:
+            logger.debug(
+                "Best-effort Docker exec process cleanup failed for %s: %s",
+                exec_id,
+                ex,
+            )
 
     async def _log_unavailable_diagnostics(self) -> None:
         """Log post-mortem evidence for this environment's dead container.
