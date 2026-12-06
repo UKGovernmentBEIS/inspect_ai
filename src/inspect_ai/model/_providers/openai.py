@@ -12,16 +12,16 @@ from openai import (
     DefaultAsyncHttpxClient,
     NotGiven,
     RateLimitError,
-    omit,
 )
 from openai._types import NOT_GIVEN
 from openai.types.chat import ChatCompletion
-from openai.types.responses import Response
+from openai.types.responses import Response, ResponseCompactionItem
 from openai.types.shared_params.reasoning import Reasoning
 from typing_extensions import override
 
 from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
+from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
 from inspect_ai.model._providers.openai_completions import (
     generate_completions,
@@ -33,8 +33,8 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 
 from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
-from .._model import ModelAPI, RetryDecision
-from .._model_call import ModelCall
+from .._model import CompactionResponseUnusable, ModelAPI, RetryDecision
+from .._model_call import ModelCall, as_error_response
 from .._model_output import ModelOutput, ModelUsage, ServedModelUsage
 from .._openai import (
     always_reasons_model,
@@ -43,6 +43,7 @@ from .._openai import (
     is_latest_model,
     is_o_series_model,
     openai_classify_retry,
+    openai_media_filter,
     openai_should_retry,
     reasons_by_default_model,
     supports_native_max_reasoning_effort,
@@ -870,6 +871,8 @@ class OpenAIAPI(ModelAPI):
         Raises:
             NotImplementedError: If the model is not using the Responses API or
                 the native compaction endpoint is unavailable.
+            CompactionResponseUnusable: If the response has no compaction item
+                (a `ValueError`).
         """
         if not self.responses_api:
             raise NotImplementedError(
@@ -882,27 +885,47 @@ class OpenAIAPI(ModelAPI):
         )
 
         # Call compact endpoint (note: compact() doesn't accept reasoning params)
-        try:
-            response = await self.client.responses.compact(
+        with self._http_hooks.request() as request_id:
+            request: dict[str, Any] = dict(
                 model=self.api_model_name(),
                 input=input_params,
-                instructions=instructions if instructions is not None else omit,
+                extra_headers={HttpxHooks.REQUEST_ID_HEADER: request_id},
             )
-        except APIStatusError as ex:
-            # 404 means the endpoint has no route. 405 can mean the real
-            # GET /responses/{response_id} route matched "compact" when the
-            # POST /responses/compact route is unavailable.
-            if ex.status_code not in (404, 405):
-                raise
-            raise NotImplementedError(
-                f"Native compaction endpoint not available for {self.service_model_name()}"
-            ) from None
+            if instructions is not None:
+                request["instructions"] = instructions
+            model_call = set_active_model_event_call(request, openai_media_filter)
+            try:
+                response = await self.client.responses.compact(**request)
+            except APIStatusError as ex:
+                model_call.set_error(
+                    as_error_response(ex.body),
+                    self._http_hooks.end_request(request_id),
+                )
+                # 404 means the endpoint has no route. 405 can mean the real
+                # GET /responses/{response_id} route matched "compact" when the
+                # POST /responses/compact route is unavailable.
+                if ex.status_code not in (404, 405):
+                    raise
+                raise NotImplementedError(
+                    f"Native compaction endpoint not available for {self.service_model_name()}"
+                ) from None
+            model_call.set_response(
+                response.model_dump(warnings=False),
+                self._http_hooks.end_request(request_id),
+            )
+
+        usage = model_usage_from_compact_response(response)
+        if not any(
+            isinstance(item, ResponseCompactionItem) for item in response.output
+        ):
+            raise CompactionResponseUnusable(
+                "No ResponseCompactionItem found in CompactedResponse output", usage
+            )
 
         # Extract compaction item and create ChatMessage with ContentData
         compacted_messages = chat_messages_from_compact_response(
             response, model=self.service_model_name()
         )
-        usage = model_usage_from_compact_response(response)
 
         return compacted_messages, usage
 
