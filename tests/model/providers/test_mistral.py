@@ -388,7 +388,8 @@ async def test_mistral_chat_forwards_reasoning_effort() -> None:
 
 
 @skip_if_no_mistral_package
-async def test_mistral_chat_forwards_sampling_config() -> None:
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_mistral_chat_forwards_sampling_config(streaming: bool) -> None:
     """Stop sequences, penalties and num_choices must reach the chat request."""
     from unittest import mock
     from unittest.mock import AsyncMock
@@ -399,6 +400,7 @@ async def test_mistral_chat_forwards_sampling_config() -> None:
         model_name="mistral/mistral-small-latest",
         api_key="test-key",
         conversation_api=False,
+        streaming=streaming,
     )
 
     async def request_params(config: GenerateConfig) -> dict[str, object]:
@@ -409,7 +411,10 @@ async def test_mistral_chat_forwards_sampling_config() -> None:
             raise RuntimeError("stop after capture")
 
         client = _mock_mistral_client()
-        client.chat.complete_async = AsyncMock(side_effect=_capture)
+        if streaming:
+            client.chat.stream_async = AsyncMock(side_effect=_capture)
+        else:
+            client.chat.complete_async = AsyncMock(side_effect=_capture)
 
         with mock.patch(
             "inspect_ai.model._providers.mistral.Mistral", return_value=client
