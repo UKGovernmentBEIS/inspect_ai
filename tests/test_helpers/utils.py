@@ -227,6 +227,10 @@ def skip_if_no_accelerate(func):
     return skip_if_no_package("accelerate")(func)
 
 
+def skip_if_no_torch(func):
+    return skip_if_no_package("torch")(func)
+
+
 def skip_if_no_transformer_lens(func):
     return skip_if_no_package("transformer_lens")(func)
 
@@ -532,6 +536,16 @@ def skip_if_async_backend(backend):
     return decorator
 
 
+def collide_murmur3(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every Murmur3 hash the same, so an identity resting on one collides."""
+    import mmh3
+
+    monkeypatch.setattr(mmh3, "hash_bytes", lambda *args, **kwargs: bytes(16))
+    monkeypatch.setattr(mmh3, "hash64", lambda *args, **kwargs: (0, 0))
+    monkeypatch.setattr(mmh3, "hash128", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(mmh3, "hash", lambda *args, **kwargs: 0)
+
+
 def skip_if_trio(func):
     return skip_if_async_backend("trio")(func)
 
@@ -746,3 +760,20 @@ async def fail_in_a_group_with_handled_context(outer_cause: bool) -> None:
         outer.__cause__ = ValueError("outer cause")
         with unwrap_exception_group():
             raise outer
+
+
+@contextlib.contextmanager
+def preserve_process_display_type() -> Generator[None, None, None]:
+    """Restore the process display type that an in-process CLI run sets.
+
+    The CLI records its --display (``--json`` forces "none") as the default
+    for later eval calls in the process, so a CLI run in one test would
+    otherwise decide the display of a bare eval in a later one.
+    """
+    from inspect_ai.util import _display
+
+    saved = _display._process_display_type
+    try:
+        yield
+    finally:
+        _display._process_display_type = saved

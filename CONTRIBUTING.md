@@ -17,8 +17,10 @@ There are two paths:
   PRs that aren't linked to an accepted issue are closed automatically, with
   a comment explaining the available paths; if a linked issue is later
   accepted, reopen the PR and it will pass.
-  **Exception:** trivial documentation fixes (typos, broken links — docs
-  files only, under 25 changed lines) are always welcome directly.
+  **Exception:** trivial documentation fixes (typos, broken links — pages
+  under `docs/` or the top-level README only, under 25 changed lines) and
+  additions to the extensions listing are always welcome directly. The gate checks a PR again whenever it is pushed to or
+  edited.
 
 Whatever your path, a non-draft PR inactive for 60 days is closed with an
 invitation to reopen. And whatever your path, check for an existing open PR
@@ -133,7 +135,7 @@ Run these as `uv run make check` and `uv run make test`, or activate the environ
 
 If any tests are failing, fix the code and run both commands again to verify. Once all the tests are passing, push your branch to GitHub.
 
-`make test` skips the gated tests: slow Docker tests, most live model-provider tests, flaky tests, and trio variants. PR CI runs only some of the slow tests and none of the live provider tests. If you change model providers, sandbox or tool code, agents, or async plumbing, run the gated tests that cover your change locally. Report the commands and results in the "Slow tests" section of the PR description. Name any relevant tests you could not run, and say why. This applies to human contributors and AI agents alike. See [Gated tests](AGENTS.md#gated-tests-slow-api-flaky-trio) in AGENTS.md for common commands and the [slow-tests skill](.agents/skills/slow-tests/SKILL.md) for the full list of flags, directories, and requirements.
+`make test` skips the gated tests: slow Docker tests, most live model-provider tests, flaky tests, and trio variants. PR CI runs only some of the slow tests and none of the live provider tests. If you change model providers, sandbox or tool code, agents, or async plumbing, run the gated tests that cover your change locally. Report the commands and results in the "Slow tests" section of the PR description. Every PR must state that you ran the tests that cover your change, including any opt-in suites (slow, API-key, Docker) that cover it, name them, and give their results. A PR without that statement is not ready for review. This applies to human contributors and AI agents alike. See [Gated tests](AGENTS.md#gated-tests-slow-api-flaky-trio) in AGENTS.md for common commands and the [slow-tests skill](.agents/skills/slow-tests/SKILL.md) for the full list of flags, directories, and requirements.
 
 ## Creating a pull request
 
@@ -187,7 +189,9 @@ Fill in the PR template and, when addressing an accepted issue, reference it
 configuration, integrations, or saved logs and data, including behavior
 changes that do not alter an API signature. Say who is affected and what they
 need to change; if there is no impact, briefly explain why. In "Validation,"
-report what you ran, its outcome, and any checks you could not run. Run
+state that you ran the tests that cover your change, including any opt-in
+suites (slow, API-key, Docker) that cover it, name them, and give their
+results. Run
 `make check` and `make test` before pushing.
 
 **Review expectations:** we aim to review every PR, given time. A PR that goes

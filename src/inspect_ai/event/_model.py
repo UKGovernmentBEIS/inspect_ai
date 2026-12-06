@@ -6,7 +6,7 @@ from pydantic import Field, PrivateAttr, field_serializer
 
 from inspect_ai._util.dateutil import UtcDatetime, datetime_to_iso_format_safe
 from inspect_ai.model._chat_message import ChatMessage
-from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._generate_config import GenerateConfigForLog
 from inspect_ai.model._model_call import ModelCall, ModelRequestId
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.tool._tool_choice import ToolChoice
@@ -114,11 +114,16 @@ class ModelEvent(BaseEvent):
     tool_choice: ToolChoice
     """Directive to the model which tools to prefer."""
 
-    config: GenerateConfig
+    config: GenerateConfigForLog
     """Generate config used for call to model."""
 
     output: ModelOutput
     """Output from model."""
+
+    agent_tool_call_ids: list[str] | None = Field(default=None)
+    """For a call made through an agent bridge, the id the agent received for each tool call in `output.message`, in order, when the bridge gave any of them a new id (as when the model reused one id for several calls). The agent's later messages, and the results of its calls, carry these ids. For a turn tool approval rejected, the agent never received the calls: the ids appear only in the rejection the model is sent next.
+
+    `None` when every call kept the model's id, for direct calls, and in logs written before it was recorded. `None` does not prove the agent received the model's ids: a response a bridge's request or response filter returned as a copy, changed or not, records none even when the bridge gave its calls new ids."""
 
     retries: int | None = Field(default=None)
     """Retries for the model API request."""

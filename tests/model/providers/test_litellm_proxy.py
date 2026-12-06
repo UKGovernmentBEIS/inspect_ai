@@ -461,6 +461,16 @@ def test_model_info_fetch_skipped(model_info_stub: ModelInfoStub) -> None:
     assert _stub_provider(model_info_stub, model_info=False)._deployments is None
     placeholder = _stub_provider(model_info_stub, api_key=MODEL_INFO_LOOKUP_API_KEY)
     assert placeholder._deployments is None
+    # headers read back from an eval log, which records them redacted
+    from_log = _stub_provider(
+        model_info_stub, default_headers={"x-gateway-token": "<redacted>"}
+    )
+    assert from_log._deployments is None
+    from_log = _stub_provider(
+        model_info_stub,
+        base_url=model_info_stub.url.replace("//", "//<redacted>@", 1),
+    )
+    assert from_log._deployments is None
     assert model_info_stub.requests == []
 
 
@@ -2839,13 +2849,16 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini-3.6-flash", "minimal", "minimal", None),
         ("gemini-3.7-flash", "minimal", "low", None),
         ("gemini-3.7-flash", "none", "none", None),
-        # LiteLLM rejects xhigh, which only Hydrogen accepts natively
+        # LiteLLM rejects xhigh, which only Hydrogen and Neon accept natively
         ("gemini/gemini-4-hydrogen", "xhigh", "high", None),
         ("gemini/gemini-4-hydrogen", "max", "high", None),
+        ("gemini/gemini-4-neon", "xhigh", "high", None),
+        ("gemini/gemini-4-neon", "max", "high", None),
         # thinking-only models keep thinking
         ("gemini-3-pro-preview", "none", None, None),
         ("gemini-2.5-pro", "none", None, None),
         ("gemini/gemini-4-hydrogen", "none", None, None),
+        ("gemini/gemini-4-neon", "none", None, None),
         # codenames are the current frontier
         ("gemini/nimbus-preview", "xhigh", "high", None),
         ("gemini/nimbus-preview", "minimal", "low", None),

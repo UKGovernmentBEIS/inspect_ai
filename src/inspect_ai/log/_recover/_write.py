@@ -5,12 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging import getLogger
-from typing import Iterator
+from typing import Iterator, Literal
 
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import EvalError
 from inspect_ai.log._condense import condense_sample
+from inspect_ai.log._edit import LogUpdate
 from inspect_ai.log._log import (
     EvalLog,
     EvalResults,
@@ -24,6 +25,7 @@ from inspect_ai.log._log import (
 from inspect_ai.log._metric import LogMetrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
 from inspect_ai.log._recorders.eval import EvalRecorder, _sample_filename
+from inspect_ai.log._sentinel_stats import SentinelEvalStats, add_sample_sentinel_stats
 from inspect_ai.model._model_output import ModelUsage
 
 from ._read import CrashedEvalLog, read_flushed_sample
@@ -99,6 +101,11 @@ async def write_recovered_eval_log(
     incomplete_action: IncompleteAction = "retry",
     stats: RecoveryStats | None = None,
     metrics: LogMetrics | None,
+    status: Literal["error", "cancelled"] = "error",
+    error_message: str | None = None,
+    completed_at: datetime | None = None,
+    log_update: LogUpdate | None = None,
+    has_buffer: bool = True,
 ) -> EvalLog:
     """Write a recovered .eval file with true streaming.
 
@@ -132,6 +139,12 @@ async def write_recovered_eval_log(
         metrics: Reducers and metrics resolved from the crashed log's header
             (`resolve_log_metrics()`), or `None` to write the log without
             results.
+        status: Status of the log when it is not finalized as "success".
+        error_message: Message of the `EvalError` of a log with status
+            "error" (default: "Eval recovered from crash").
+        completed_at: `stats.completed_at` of the log (default: now).
+        log_update: Appended to the crashed log's `log_updates`.
+        has_buffer: Whether a sample buffer was found for the log.
 
     Returns:
         The written EvalLog (header only, samples on disk).
@@ -280,6 +293,7 @@ async def write_recovered_eval_log(
                 # the remainder is exactly the samples that completed cleanly
                 completed_samples=sample_count - failed_count,
                 headline_metric=header.eval.headline_metric,
+                scorer_names=metrics.score_names,
             )
         except Exception as ex:
             logger.warning(f"Unable to recompute metrics for recovered log: {ex}")
@@ -333,21 +347,27 @@ async def write_recovered_eval_log(
             logger.warning(
                 "Recovered log not finalized: every expected sample is final "
                 "but metrics could not be recomputed, so the log keeps status "
-                "'error' and a retry will re-run the samples resolved during "
+                f"'{status}' and a retry will re-run the samples resolved during "
                 "recovery."
             )
 
-    status: EvalStatus
+    final_status: EvalStatus
+    error: EvalError | None = None
     if finalized:
-        status = "success"
-        error = None
+        final_status = "success"
     else:
-        status = "error"
-        error = EvalError(
-            message="Eval recovered from crash",
-            traceback="Eval process crashed; log recovered from sample buffer database.\n",
-            traceback_ansi="Eval process crashed; log recovered from sample buffer database.\n",
-        )
+        final_status = status
+        if status == "error":
+            # Only the default error describes the recovery, and its text names
+            # the buffer, so it is left out when there was none.
+            traceback = ""
+            if error_message is None:
+                error_message = "Eval recovered from crash"
+                if has_buffer:
+                    traceback = "Eval process crashed; log recovered from sample buffer database.\n"
+            error = EvalError(
+                message=error_message, traceback=traceback, traceback_ansi=traceback
+            )
 
     if stats is not None:
         stats.sample_count = sample_count
@@ -355,13 +375,16 @@ async def write_recovered_eval_log(
         stats.in_progress_count = in_progress_count
         stats.not_finalized_reason = not_finalized_reason
 
+    log_updates = crashed.log_updates + ([log_update] if log_update else [])
     return await recorder.log_finish(
         crashed.eval,
-        status,
-        stats_acc.stats(),
+        final_status,
+        stats_acc.stats(completed_at),
         results,
         reductions,
         error=error,
+        invalidated=crashed.invalidated,
+        log_updates=log_updates or None,
         config_updates=crashed.config_updates or None,
     )
 
@@ -380,12 +403,15 @@ class _StatsAccumulator:
         self._started_at: str | None = crashed.eval.created
         self._model_usage: dict[str, ModelUsage] = {}
         self._role_usage: dict[str, ModelUsage] = {}
+        self._sentinel_stats: dict[str, SentinelEvalStats] = {}
 
     def add_sample(self, sample: EvalSample) -> None:
         self._add_stats(sample.started_at, sample.model_usage, sample.role_usage)
+        add_sample_sentinel_stats(self._sentinel_stats, sample.sentinel_stats)
 
     def add_summary(self, summary: EvalSampleSummary) -> None:
         self._add_stats(summary.started_at, summary.model_usage, summary.role_usage)
+        add_sample_sentinel_stats(self._sentinel_stats, summary.sentinel_stats)
 
     def _add_stats(
         self,
@@ -405,10 +431,11 @@ class _StatsAccumulator:
                 self._role_usage[role] = ModelUsage()
             self._role_usage[role] += usage
 
-    def stats(self) -> EvalStats:
+    def stats(self, completed_at: datetime | None = None) -> EvalStats:
         return EvalStats(
             started_at=self._started_at or "",
-            completed_at=datetime.now(timezone.utc).isoformat(),
+            completed_at=(completed_at or datetime.now(timezone.utc)).isoformat(),
             model_usage=self._model_usage,
             role_usage=self._role_usage,
+            sentinel_stats=self._sentinel_stats or None,
         )
