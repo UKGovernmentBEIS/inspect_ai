@@ -146,6 +146,11 @@ EvalScores: list[Column] = [
 ]
 """Eval scores (one score/metric per-columns)."""
 
+EvalSentinelStats: list[Column] = [
+    EvalColumn("sentinel_stats", path="stats.sentinel_stats"),
+]
+"""Eval sentinel stats (added up over the samples whose stats are complete)."""
+
 EvalColumns: list[Column] = (
     EvalInfo
     + EvalTask

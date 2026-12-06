@@ -1,5 +1,6 @@
 """Tests for model_info lookup functionality."""
 
+import contextlib
 import re
 from datetime import date
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 import pytest
 
 from inspect_ai.model import (
+    Model,
     ModelAPI,
     ModelInfo,
     get_model,
@@ -120,6 +122,26 @@ class TestGetModelInfo:
         assert info.knowledge_cutoff_date == knowledge_cutoff
         assert info.release_date == release_date
 
+    @pytest.mark.parametrize(
+        "model_name,display_name,knowledge_cutoff",
+        [
+            ("gpt-6.2-astra", "GPT-6.2 Astra", date(2026, 5, 18)),
+            ("gpt-6.2-sol", "GPT-6.2 Sol", date(2026, 6, 1)),
+        ],
+    )
+    def test_gpt_6_2_model_info(self, model_name, display_name, knowledge_cutoff):
+        info = get_model_info(f"openai/{model_name}")
+        assert info is not None
+        assert info.model == display_name
+        assert info.context_length == 1050000
+        assert info.output_tokens == 128000
+        assert info.input_tokens == 922000
+        assert info.reasoning is True
+        # OpenAI doesn't document a default effort for GPT-6.2
+        assert info.reasoning_effort_default is None
+        assert info.knowledge_cutoff_date == knowledge_cutoff
+        assert info.release_date == date(2026, 11, 17)
+
     def test_known_kimi_model(self):
         """Test lookup of a known Moonshot AI Kimi model."""
         info = get_model_info("moonshotai/kimi-k3")
@@ -206,6 +228,37 @@ class TestGetModelInfo:
         assert info is not None
         assert info.organization == "DeepSeek"
         assert info.context_length == 1048576
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "amazon/ergo-1.0",
+            "bedrock/global.amazon.ergo-1.0",
+            "bedrock/us.amazon.ergo-1.0",
+            "openrouter/amazon/ergo-1.0",
+            "openai-api/ergo/global.amazon.ergo-1.0",
+            "openai-api/ergo/us.amazon.ergo-1.0",
+        ],
+    )
+    def test_known_amazon_ergo_model(
+        self, model_name: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test lookup of Amazon Ergo 1.0 by name and through each provider."""
+        if model_name.startswith("bedrock/"):
+            pytest.importorskip("aiobotocore")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+        monkeypatch.setenv("ERGO_API_KEY", "test-key")
+        monkeypatch.setenv("ERGO_BASE_URL", "https://example.com/v1")
+        info = get_model_info(
+            model_name if model_name == "amazon/ergo-1.0" else get_model(model_name)
+        )
+        assert info is not None
+        assert info.organization == "Amazon"
+        assert info.model == "Ergo 1.0"
+        assert info.release_date == date(2026, 12, 1)
+        assert info.context_length == 1048576
+        assert info.output_tokens == 131072
+        assert info.reasoning is True
 
     def test_unknown_model_returns_none(self):
         """Test that unknown models return None."""
@@ -755,6 +808,22 @@ class TestGetModelInputTokens:
         assert str(info.knowledge_cutoff_date) == "2026-06-01"
         assert info.reasoning_effort_default == "high"
 
+    def test_claude_mythos_5_2(self):
+        """Test that Claude Mythos 5.2 resolves to its own registration."""
+        model = get_model("anthropic/claude-mythos-5-2")
+        tokens = get_model_input_tokens(model)
+        assert tokens == 1_000_000
+        info = get_model_info("anthropic/claude-mythos-5-2")
+        assert info is not None
+        # not a fuzzy match onto Mythos 5 (snapshot 20260609, cutoff 2026-01-01)
+        assert info.model == "Claude Mythos 5.2"
+        assert info.snapshot == "20261109"
+        assert str(info.knowledge_cutoff_date) == "2026-06-01"
+        assert info.reasoning_effort_default == "high"
+        bedrock_info = get_model_info("anthropic/bedrock/anthropic.claude-mythos-5-2")
+        assert bedrock_info is not None
+        assert bedrock_info.model == "Claude Mythos 5.2"
+
     def test_claude_mythos_preview(self):
         """Test that Claude Mythos Preview reports 1MM input tokens."""
         model = get_model("anthropic/claude-mythos-preview")
@@ -818,6 +887,19 @@ class TestGetModelInputTokens:
         assert info is not None
         assert info.model == "Gemini 4 Hydrogen"
         assert str(info.release_date) == "2026-11-12"
+        assert str(info.knowledge_cutoff_date) == "2026-03-01"
+        assert info.output_tokens == 65_536
+        assert info.reasoning is True
+        assert info.reasoning_effort_default == "high"
+
+    def test_gemini_4_neon(self) -> None:
+        """Gemini 4 Neon resolves to its own entry (1M context, 64K output)."""
+        model = get_model("google/gemini-4-neon", api_key="test-key")
+        assert get_model_input_tokens(model) == 1_048_576
+        info = get_model_info("google/gemini-4-neon")
+        assert info is not None
+        assert info.model == "Gemini 4 Neon"
+        assert str(info.release_date) == "2026-11-18"
         assert str(info.knowledge_cutoff_date) == "2026-03-01"
         assert info.output_tokens == 65_536
         assert info.reasoning is True
@@ -1339,6 +1421,87 @@ class TestServedModelPricing:
         usage = self._record([("openai/gpt-4o-2024-08-06", self._usage(3, 4))])
         assert usage.total_cost == pytest.approx(0.007)
         assert warnings == []
+
+    def _router(self, monkeypatch: Any, served: str, calls: list[str]) -> Model:
+        """A router whose calls (7 tokens) `served` serves, driven through `generate()`."""
+        from inspect_ai.model._model_output import ModelOutput, ModelUsage
+
+        model = get_model("servedtest/router", memoize=False)
+
+        async def generate(*args: Any, **kwargs: Any) -> ModelOutput:
+            calls.append(served)
+            output = ModelOutput.from_content(model="served", content="hi")
+            output.usage = ModelUsage(**self._usage(3, 4))
+            output.metadata = {"served": [(served, self._usage(3, 4))]}
+            return output
+
+        monkeypatch.setattr(model.api, "generate", generate)
+        return model
+
+    async def test_cost_limit_refuses_a_router_without_its_own_price(
+        self, monkeypatch: Any
+    ) -> None:
+        from inspect_ai.util._limit import UnmeteredCallError, cost_limit
+
+        set_model_info("served/other", ModelInfo(cost=self._cost(100.0)))
+        calls: list[str] = []
+        router = self._router(monkeypatch, "served/other", calls)
+
+        with cost_limit(1.0):
+            with pytest.raises(UnmeteredCallError, match="'servedtest/router'"):
+                await router.generate("hi")
+        assert calls == []
+
+        # its own price admits it, and its calls are priced from the model
+        # that served them
+        set_model_info("servedtest/router", ModelInfo(cost=self._cost(1000.0)))
+        with cost_limit(1.0) as limit:
+            output = await router.generate("hi")
+        assert calls == ["served/other"]
+        # 7 tokens at $100/M
+        assert limit.usage == pytest.approx(0.0007)
+        assert output.usage is not None
+        assert output.usage.total_cost == pytest.approx(0.0007)
+
+    async def test_router_with_its_own_price_prices_an_unpriced_serving_model(
+        self, monkeypatch: Any
+    ) -> None:
+        from inspect_ai.util._limit import cost_limit
+
+        set_model_info("servedtest/router", ModelInfo(cost=self._cost(1000.0)))
+        calls: list[str] = []
+        router = self._router(monkeypatch, "served/unpriced", calls)
+
+        with cost_limit(1.0) as limit:
+            await router.generate("hi")
+        # 7 tokens at the router's $1000/M
+        assert limit.usage == pytest.approx(0.007)
+
+    @pytest.mark.parametrize("scope", ["none", "meter", "suspended"])
+    async def test_unpriced_router_dispatched_outside_a_cost_limit(
+        self, monkeypatch: Any, scope: str
+    ) -> None:
+        from inspect_ai.util._limit import cost_limit, suspend_cost_limit
+
+        set_model_info("served/other", ModelInfo(cost=self._cost(100.0)))
+        calls: list[str] = []
+        router = self._router(monkeypatch, "served/other", calls)
+
+        # a meter (no budget) is not a cost limit
+        meter = cost_limit(None)
+        with meter if scope != "none" else contextlib.nullcontext():
+            if scope == "suspended":
+                with cost_limit(1.0), suspend_cost_limit():
+                    output = await router.generate("hi")
+            else:
+                output = await router.generate("hi")
+
+        assert calls == ["served/other"]
+        # priced from its serving model, as today: 7 tokens at $100/M
+        assert output.usage is not None
+        assert output.usage.total_cost == pytest.approx(0.0007)
+        # the meter records that cost, and nothing while cost is suspended
+        assert meter.usage == pytest.approx(0.0007 if scope == "meter" else 0.0)
 
     def test_cost_limit_sees_served_model_cost(self):
         from inspect_ai.util._limit import LimitExceededError, cost_limit

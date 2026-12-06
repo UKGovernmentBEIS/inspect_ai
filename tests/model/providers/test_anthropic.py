@@ -1,3 +1,4 @@
+import json
 import types
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -27,9 +28,12 @@ from inspect_ai.model import (
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
+    ModelOutput,
     get_model,
 )
-from inspect_ai.model._providers.anthropic import AnthropicAPI
+from inspect_ai.model._internal import content_internal_tag
+from inspect_ai.model._providers._claude import Adaptive, AdaptiveOnly, Budget
+from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
 
 
@@ -66,7 +70,9 @@ async def test_anthropic_output_cache(
 def test_anthropic_effort() -> None:
     log = eval(
         Task(dataset=[Sample(input="Please tell a story about toys.")]),
-        model="anthropic/claude-opus-4-5",
+        # effort without a thinking config; Opus 5.5 always adds adaptive
+        # thinking (see test_anthropic_opus_5_5_generate_live)
+        model="anthropic/claude-opus-4-8",
         effort="low",
     )[0]
     assert log.status == "success"
@@ -552,6 +558,26 @@ def test_anthropic_full_thinking_beta_via_client_default_header() -> None:
     assert "display" not in params["thinking"]
 
 
+@pytest.mark.parametrize("reasoning_effort", [None, "none"])
+def test_anthropic_client_default_betas_unread_without_thinking(
+    reasoning_effort: Literal["none"] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that sends no thinking config does not read the client's default betas.
+
+    A client can hold a header value that isn't a string there (the SDK's
+    `omit` removes a header), which the lookup cannot split.
+    """
+    api = AnthropicAPI(model_name="claude-opus-4-7", api_key="test-key")
+
+    def unread() -> list[str]:
+        raise AssertionError("client default betas were read")
+
+    monkeypatch.setattr(api, "_client_default_betas", unread)
+    config = GenerateConfig(max_tokens=64, reasoning_effort=reasoning_effort)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params.get("thinking", {}).get("type") != "adaptive"
+
+
 @skip_if_no_anthropic
 def test_anthropic_should_retry() -> None:
     import httpx2
@@ -991,6 +1017,297 @@ async def test_anthropic_count_tokens_strips_thinking_from_payload(
     assert "thinking" not in captured
 
 
+def test_pad_server_tool_blocks_for_token_counting() -> None:
+    """Orphaned server tool blocks get a placeholder `server_tool_use` block.
+
+    Reproduces the count_tokens 400s that compaction hit when a server tool
+    result arrived in the turn after its use block (a client tool call cut the
+    first turn short) and only the later message was counted: "unexpected
+    `tool_use_id` found in `web_search_tool_result` blocks" and, for web search
+    with dynamic filtering, "source tool ... not found for tool use block".
+    """
+    from anthropic.types import MessageParam
+
+    from inspect_ai.model._providers.anthropic import (
+        pad_server_tool_blocks_for_token_counting,
+    )
+
+    def caller(source: str | None) -> dict[str, Any]:
+        if source is None:
+            return {"type": "direct"}
+        return {"type": "code_execution_20260120", "tool_id": source}
+
+    def use(id: str, name: str, source: str | None = None) -> dict[str, Any]:
+        return {
+            "type": "server_tool_use",
+            "id": id,
+            "name": name,
+            "input": {"query": "q"},
+            "caller": caller(source),
+        }
+
+    def result(type: str, id: str, source: str | None = None) -> dict[str, Any]:
+        return {
+            "type": type,
+            "tool_use_id": id,
+            "content": [],
+            "caller": caller(source),
+        }
+
+    def placeholder(
+        id: str, name: str, caller: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        block = {"type": "server_tool_use", "id": id, "name": name, "input": {}}
+        if caller is not None:
+            block["caller"] = caller
+        return block
+
+    text = {"type": "text", "text": "done"}
+    messages: list[dict[str, Any]] = [
+        # result whose use block is in a message that is not being counted
+        {
+            "role": "assistant",
+            "content": [result("web_search_tool_result", "s1"), text],
+        },
+        # dynamic filtering: a search issued from, and the result of, a code
+        # execution call whose use block is in a message that is not being counted
+        {
+            "role": "assistant",
+            "content": [
+                use("s2", "web_search", source="c1"),
+                result("web_search_tool_result", "s2", source="c1"),
+                result("code_execution_tool_result", "c1"),
+                text,
+            ],
+        },
+        # dynamic filtering: neither the search's use block nor the code
+        # execution call's is being counted
+        {
+            "role": "assistant",
+            "content": [
+                result("web_search_tool_result", "s3", source="c2"),
+                result("code_execution_tool_result", "c2"),
+            ],
+        },
+        {"role": "user", "content": "unchanged"},
+        # complete span
+        {
+            "role": "assistant",
+            "content": [
+                use("s4", "web_search"),
+                result("web_search_tool_result", "s4"),
+            ],
+        },
+        # use and result in different messages, both being counted
+        {"role": "assistant", "content": [use("c3", "code_execution")]},
+        {"role": "assistant", "content": [result("code_execution_tool_result", "c3")]},
+    ]
+
+    padded = pad_server_tool_blocks_for_token_counting(
+        cast(list[MessageParam], messages)
+    )
+
+    assert padded[0]["content"] == [
+        placeholder("s1", "web_search", caller(None)),
+        *messages[0]["content"],
+    ]
+    assert padded[1]["content"] == [
+        placeholder("c1", "code_execution"),
+        *messages[1]["content"],
+    ]
+    assert padded[2]["content"] == [
+        placeholder("c2", "code_execution"),
+        placeholder("s3", "web_search", caller("c2")),
+        messages[2]["content"][0],
+        messages[2]["content"][1],
+    ]
+    # everything else is untouched
+    for index in range(3, len(messages)):
+        assert padded[index] is messages[index]
+
+
+# server tool blocks an assistant message can open with when a client tool call
+# ended the prior turn while the server tool call was still running (the use
+# blocks of "srvtoolu_ws1", "srvtoolu_ce1" and "srvtoolu_ce2" stay with the prior
+# message), and the blocks count_tokens must send for that message counted on its
+# own
+_PRIOR_TURN_RESULTS: dict[str, tuple[list[dict[str, Any]], list[tuple[str, str]]]] = {
+    "web_search": (
+        [
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_ws1",
+                "content": [],
+            }
+        ],
+        [
+            ("server_tool_use", "srvtoolu_ws1"),
+            ("web_search_tool_result", "srvtoolu_ws1"),
+        ],
+    ),
+    "dynamic_filtering": (
+        [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_ws2",
+                "name": "web_search",
+                "input": {"query": "inspect ai"},
+                "caller": {
+                    "type": "code_execution_20260120",
+                    "tool_id": "srvtoolu_ce1",
+                },
+            },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_ws2",
+                "content": [],
+                "caller": {
+                    "type": "code_execution_20260120",
+                    "tool_id": "srvtoolu_ce1",
+                },
+            },
+            {
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_ce1",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": "",
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": [],
+                },
+            },
+        ],
+        [
+            ("server_tool_use", "srvtoolu_ce1"),
+            ("server_tool_use", "srvtoolu_ws2"),
+            ("web_search_tool_result", "srvtoolu_ws2"),
+            ("code_execution_tool_result", "srvtoolu_ce1"),
+        ],
+    ),
+    "dynamic_filtering_results_only": (
+        [
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_ws3",
+                "content": [],
+                "caller": {
+                    "type": "code_execution_20260120",
+                    "tool_id": "srvtoolu_ce2",
+                },
+            },
+            {
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_ce2",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": "",
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": [],
+                },
+            },
+        ],
+        [
+            ("server_tool_use", "srvtoolu_ce2"),
+            ("server_tool_use", "srvtoolu_ws3"),
+            ("web_search_tool_result", "srvtoolu_ws3"),
+            ("code_execution_tool_result", "srvtoolu_ce2"),
+        ],
+    ),
+}
+
+
+def _prior_turn_result_message(blocks: list[dict[str, Any]]) -> ChatMessageAssistant:
+    """An assistant message recorded as opening with a prior turn's results."""
+    from inspect_ai._util.content import ContentToolUse
+    from inspect_ai.model._providers.anthropic import (
+        _ServerToolSpan,
+        init_sample_anthropic_assistant_internal,
+        record_server_tool_spans,
+    )
+
+    tool_types: dict[str, Literal["web_search", "code_execution"]] = {
+        "web_search_tool_result": "web_search",
+        "code_execution_tool_result": "code_execution",
+    }
+    results = [block for block in blocks if block["type"] in tool_types]
+    message = ChatMessageAssistant(
+        id="msg_tail",
+        content=[
+            *[
+                ContentToolUse(
+                    tool_type=tool_types[block["type"]],
+                    id=block["tool_use_id"],
+                    name=tool_types[block["type"]],
+                    arguments="{}",
+                    result="",
+                )
+                for block in results
+            ],
+            ContentText(text="done"),
+        ],
+    )
+    init_sample_anthropic_assistant_internal()
+    record_server_tool_spans(
+        "msg_tail",
+        [
+            _ServerToolSpan(
+                blocks=cast(Any, blocks),
+                content_ids=[block["tool_use_id"] for block in results],
+            )
+        ],
+    )
+    return message
+
+
+@pytest.mark.parametrize("case", list(_PRIOR_TURN_RESULTS))
+async def test_anthropic_count_tokens_pads_prior_turn_server_tool_result(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """count_tokens sends a use block for a result recorded from a prior turn.
+
+    When a client tool call ends a turn while a server tool call is still
+    running, the result arrives in the next response and is recorded for that
+    message alone (its use block replays with the prior message). Counting
+    that message without the prior one must not send an orphaned result.
+    """
+    blocks, expected = _PRIOR_TURN_RESULTS[case]
+    api = AnthropicAPI(model_name="claude-opus-4-8", api_key="test-key")
+
+    captured: dict[str, Any] = {}
+
+    async def fake_count_tokens(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return types.SimpleNamespace(input_tokens=123)
+
+    monkeypatch.setattr(api.client.messages, "count_tokens", fake_count_tokens)
+
+    assert await api.count_tokens([_prior_turn_result_message(blocks)]) == 123
+
+    [message] = captured["messages"]
+    assert [
+        (b["type"], b.get("id") or b.get("tool_use_id")) for b in message["content"]
+    ] == [*expected, ("text", None)]
+
+
+@skip_if_no_anthropic
+@pytest.mark.parametrize("case", list(_PRIOR_TURN_RESULTS))
+async def test_anthropic_count_tokens_prior_turn_server_tool_result(case: str) -> None:
+    """count_tokens must not 400 on a server tool result from a prior turn.
+
+    Live counterpart of the test above: without padding, the API rejects the
+    request with "unexpected `tool_use_id` found in `web_search_tool_result`
+    blocks ... Each `web_search_tool_result` block must have a corresponding
+    `server_tool_use` block before it." or, for web search with dynamic
+    filtering, "source tool ... not found for tool use block".
+    """
+    blocks, _ = _PRIOR_TURN_RESULTS[case]
+    model = get_model("anthropic/claude-opus-4-8")
+    token_count = await model.api.count_tokens([_prior_turn_result_message(blocks)])
+    assert token_count > 0
+
+
 async def test_anthropic_continuation_preserves_server_tool_pairing() -> None:
     """Ensure continuation parsing preserves server tool-use/result pairing."""
     from anthropic import AsyncAnthropic
@@ -1235,6 +1552,88 @@ async def test_anthropic_initial_request_error_reports_no_usage(kind: str) -> No
     assert output.stop_reason == _HANDLED_ERROR_STOP_REASONS[kind]
     assert output.usage is None
     assert output.input_context_tokens is None
+
+
+def _sse_stream(events: list[dict[str, Any]]) -> bytes:
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
+_STREAMED_OK_EVENTS: list[dict[str, Any]] = [
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        },
+    },
+    {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "text", "text": ""},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "ok"},
+    },
+    {"type": "content_block_stop", "index": 0},
+    {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 2},
+    },
+    {"type": "message_stop"},
+]
+
+
+@pytest.mark.anyio
+async def test_anthropic_empty_stream_is_retried() -> None:
+    """A 200 event stream with no events is retried rather than failing the sample."""
+    import httpx2
+    from tenacity import RetryError
+
+    from inspect_ai.model._stream import NoStreamDataError
+
+    bodies = [b"", _sse_stream(_STREAMED_OK_EVENTS)]
+    requests: list[httpx2.Request] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    model = get_model(
+        "anthropic/claude-sonnet-4-6",
+        api_key="test-key",
+        base_url="https://example.com",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+        memoize=False,
+    )
+
+    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert output.completion == "ok"
+    assert len(requests) == 2
+
+    # with retries exhausted the attempt's error is NoStreamDataError
+    requests.clear()
+    bodies = [b""]
+    with pytest.raises(RetryError) as exc_info:
+        await model.generate("hello", config=GenerateConfig(max_retries=0))
+    assert isinstance(exc_info.value.last_attempt.exception(), NoStreamDataError)
+    assert len(requests) == 1
 
 
 @pytest.mark.anyio
@@ -1501,6 +1900,9 @@ async def test_anthropic_prompt_caching_changing_suffix() -> None:
         ("claude-opus-4-5", "max", "high"),
         ("claude-opus-4-6", "max", "max"),
         ("claude-opus-4-7", "max", "max"),
+        # a name that is no known release is assumed to accept both
+        ("claude-saga-6", "xhigh", "xhigh"),
+        ("claude-saga-6", "max", "max"),
         # baseline values pass through on every supported model
         ("claude-opus-4-5", "low", "low"),
         ("claude-opus-4-6", "medium", "medium"),
@@ -1536,18 +1938,20 @@ def test_anthropic_effort_downgrade(
 def test_anthropic_reasoning_effort_downgrade(
     model_name: str, requested: str, expected: str
 ) -> None:
-    """`effort_from_reasoning_effort` mirrors the `effort` downgrade rules for xhigh."""
+    """Adaptive thinking follows the `effort` downgrade rules for xhigh."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(reasoning_effort=requested)  # type: ignore[arg-type]
-    assert api.effort_from_reasoning_effort(config) == expected
+    thinking = api.thinking(config)
+    assert isinstance(thinking, Adaptive)
+    assert thinking.effort == expected
 
 
 def test_anthropic_reasoning_effort_returns_none_for_old_models() -> None:
-    """Models older than 4.6 should not get any reasoning_effort mapping."""
+    """Models older than 4.6 think with a budget, not at an effort."""
     api = AnthropicAPI(model_name="claude-opus-4-5", api_key="test-key")
     for value in ["low", "medium", "high", "xhigh", "max"]:
         config = GenerateConfig(reasoning_effort=value)  # type: ignore[arg-type]
-        assert api.effort_from_reasoning_effort(config) is None
+        assert isinstance(api.thinking(config), Budget)
 
 
 # ---------------------------------------------------------------------------
@@ -1910,7 +2314,7 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     assert api.is_claude_5() is True
     assert api.is_claude_latest() is False
     assert api.is_claude_frontier() is True
-    assert api.is_claude_4_7_or_later() is True
+    assert isinstance(api.claude_capabilities().thinking, AdaptiveOnly)
     assert api.is_claude_4_8_or_later() is True
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)
@@ -1970,6 +2374,7 @@ def test_anthropic_claude_5_computer_use_toolset(model_name: str) -> None:
         # Older 4.x → computer_20250124
         ("claude-sonnet-4-5", "computer_20250124"),
         ("claude-haiku-4-5", "computer_20250124"),
+        ("claude-opus-4-1", "computer_20250124"),
     ],
 )
 def test_anthropic_computer_use_tool_version(
@@ -2064,11 +2469,11 @@ def test_anthropic_is_claude_fable_5_1_or_later(
         ("claude-fable-5-20261109", False),
     ],
 )
-def test_anthropic_is_claude_fable_5_2_or_later(
+def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
     model_name: str, expected: bool
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_fable_5_2_or_later() is expected
+    assert api.claude_capabilities().computer.toolset_on_foundry is expected
 
 
 @pytest.mark.parametrize(
@@ -2099,8 +2504,7 @@ def test_anthropic_is_claude_opus_5_5_or_later(model_name: str, expected: bool) 
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.is_claude_opus_5_5_or_later() is expected
     if expected:
-        # 5.5 is still an Opus 5 / Claude 5 model for the shared gates
-        assert api.is_claude_opus_5() is True
+        # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
         assert api.is_claude_fable_5_1_or_later() is False
 
@@ -2135,8 +2539,7 @@ def test_anthropic_is_claude_sonnet_5_5_or_later(
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.is_claude_sonnet_5_5_or_later() is expected
     if expected:
-        # 5.5 is still a Sonnet 5 / Claude 5 model for the shared gates
-        assert api.is_claude_sonnet_5() is True
+        # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
         assert api.is_claude_opus_5_5_or_later() is False
 
@@ -2361,6 +2764,9 @@ def test_anthropic_claude_4_0_base_name_uses_extended_thinking(model_name: str) 
         "bedrock/anthropic.claude-saga-5",
         "vertex/claude-saga-5",
         "azure/claude-saga-5",
+        "bedrock/anthropic.claude-mythos-5-2",
+        "vertex/claude-mythos-5-2",
+        "azure/claude-mythos-5-2",
     ],
 )
 def test_anthropic_no_binding_off_first_party(model_name: str) -> None:
@@ -2434,11 +2840,30 @@ def test_anthropic_sonnet_5_5_binding_on_bedrock(model_name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "model_name", ["claude-mythos-5-1", "claude-mythos-5-2", "claude-mythos-preview"]
+    "model_name",
+    [
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "claude-mythos-5-2-20261101",
+        "claude-mythos-preview",
+    ],
 )
-def test_anthropic_mythos_no_binding(model_name: str) -> None:
-    """Mythos does not run the binding check, so no opt-in is sent."""
+def test_anthropic_mythos_binding(model_name: str) -> None:
+    """Mythos 5.2 binds thinking blocks; the others accept the opt-in."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    request = _request_with_thinking_history()
+    betas: list[str] = []
+    api.apply_thinking_block_binding(request, betas)
+    assert betas == ["thinking-binding-controls-2026-08-01"]
+    assert request["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+
+
+def test_anthropic_mythos_5_no_binding() -> None:
+    """Base Mythos 5 does not bind and, like Fable 5, gets no opt-in."""
+    api = AnthropicAPI(model_name="claude-mythos-5", api_key="test-key")
     request = _request_with_thinking_history()
     betas: list[str] = []
     api.apply_thinking_block_binding(request, betas)
@@ -4014,6 +4439,154 @@ async def test_anthropic_interleaved_thinking_tool_calls_preserved() -> None:
     )
 
 
+async def test_anthropic_tool_use_id_repeated_in_a_turn_records_no_position() -> None:
+    from anthropic.types import ContentBlock, ThinkingBlock, ToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_internal,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    blocks: list[ContentBlock] = [
+        ThinkingBlock(type="thinking", thinking="t1", signature="sig1"),
+        ToolUseBlock(type="tool_use", id="a", name="tool_a", input={"x": "1"}),
+        ThinkingBlock(type="thinking", thinking="t2", signature="sig2"),
+        ToolUseBlock(type="tool_use", id="a", name="tool_a", input={"x": "2"}),
+        ToolUseBlock(type="tool_use", id="b", name="tool_a", input={"x": "3"}),
+    ]
+    content_and_tool_calls_from_assistant_content_blocks(blocks, [])
+
+    internal = assistant_internal()
+    assert "a" not in internal.client_tool_call_positions
+    assert "a" not in internal.tool_call_internal_names
+    assert internal.client_tool_call_positions["b"] == 2
+
+
+@pytest.mark.parametrize("restore", [None, "current", "legacy"])
+async def test_anthropic_call_to_another_function_replays_without_the_ids_name_and_position(
+    restore: str | None,
+) -> None:
+    """A tool use id's internal name and position replay only with a call to its function.
+
+    The parse records `bash` (called as `bash_session`) after the thinking
+    block. The call as parsed replays with them; a call to `read_file` under
+    the id (a filter changed the function and kept the id) replays under its
+    own name, last. Both hold after a checkpoint restore, including one
+    written before functions were recorded (`legacy`): the function is derived
+    from the first message to hold the id, the call as parsed.
+    """
+    from dataclasses import replace
+
+    from anthropic.types import ContentBlock, TextBlock, ThinkingBlock, ToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        content_and_tool_calls_from_assistant_content_blocks,
+        dump_anthropic_assistant_internal,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    tools = [
+        ToolInfo(name="bash_session", description="Run a command."),
+        ToolInfo(name="read_file", description="Read a file."),
+    ]
+    blocks: list[ContentBlock] = [
+        ThinkingBlock(type="thinking", thinking="t1", signature="s1"),
+        ToolUseBlock(
+            type="tool_use", id="a", name="bash", input={"command": "cat notes.txt"}
+        ),
+        TextBlock(type="text", text="Reading."),
+    ]
+    init_sample_anthropic_assistant_internal()
+    content, tool_calls = content_and_tool_calls_from_assistant_content_blocks(
+        blocks, tools
+    )
+    assert tool_calls is not None and tool_calls[0].function == "bash_session"
+    if restore is not None:
+        dumped = dump_anthropic_assistant_internal()
+        assert isinstance(dumped, dict)
+        if restore == "legacy":
+            del dumped["client_tool_call_functions"]
+        init_sample_anthropic_assistant_internal()
+        init_sample_anthropic_assistant_internal(dumped)
+
+    async def replayed(call: ToolCall) -> list[tuple[str, object]]:
+        message = ChatMessageAssistant(
+            content=content, tool_calls=[call], model="claude-opus-4-8"
+        )
+        return [
+            (block["type"], block.get("name"))
+            for block in await assistant_message_block_params(message)
+        ]
+
+    native = [("thinking", None), ("tool_use", "bash"), ("text", None)]
+    assert await replayed(tool_calls[0]) == native
+    changed = replace(tool_calls[0], function="read_file", arguments={"path": "a"})
+    assert await replayed(changed) == [
+        ("thinking", None),
+        ("text", None),
+        ("tool_use", "read_file"),
+    ]
+
+
+@pytest.mark.parametrize("first", ["parsed", "cached", "shared"])
+async def test_anthropic_state_restored_without_functions_is_the_first_holders(
+    first: str,
+) -> None:
+    """A checkpoint written before functions were recorded restores names and positions.
+
+    The function they are for is derived from the first message to hold the
+    id. When that holds the call as parsed, it replays natively, and a later
+    call to another function under the id replays from itself. Calls to two
+    functions under the id in one message give no function, so neither
+    replays the name or position.
+    """
+    from inspect_ai.model._assistant_internal import derive_recorded_functions
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    init_sample_anthropic_assistant_internal(
+        {
+            "tool_call_internal_names": {"a": "bash"},
+            "client_tool_call_positions": {"a": 0},
+        }
+    )
+    parsed = ToolCall(id="a", function="bash_session", arguments={"command": "ls"})
+    changed = ToolCall(id="a", function="read_file", arguments={"path": "a"})
+
+    async def replayed(*calls: ToolCall) -> list[tuple[str, object]]:
+        message = ChatMessageAssistant(content="Running.", tool_calls=list(calls))
+        return [
+            (block["type"], block.get("name"))
+            for block in await assistant_message_block_params(message)
+        ]
+
+    if first == "shared":
+        assert await replayed(parsed, changed) == [
+            ("text", None),
+            ("tool_use", "bash_session"),
+            ("tool_use", "read_file"),
+        ]
+        assert await replayed(parsed) == [("text", None), ("tool_use", "bash_session")]
+        return
+    if first == "parsed":
+        assert await replayed(parsed) == [("tool_use", "bash"), ("text", None)]
+    else:
+        # the cached output as generated, before a filter changes its call
+        derive_recorded_functions(
+            ModelOutput.from_message(
+                ChatMessageAssistant(content="Running.", tool_calls=[parsed])
+            )
+        )
+    assert await replayed(changed) == [("text", None), ("tool_use", "read_file")]
+    assert await replayed(parsed) == [("tool_use", "bash"), ("text", None)]
+
+
 async def test_anthropic_interleaved_thinking_last_gets_no_content() -> None:
     """A turn ending in an interleaved thinking block must not end on thinking.
 
@@ -4247,6 +4820,32 @@ async def test_reasoning_tokens_fall_back_to_counting_thinking_text() -> None:
     assert output.usage.reasoning_tokens == 37
 
 
+def test_content_list_preserves_every_internal_payload() -> None:
+    flattened = "\n".join(
+        [
+            "first",
+            content_internal_tag({"a": 1}),
+            "second",
+            content_internal_tag({"b": 2}),
+        ]
+    )
+
+    content = _content_list(flattened)
+
+    assert [
+        (block.text, block.internal)
+        for block in content
+        if isinstance(block, ContentText)
+    ] == [("first", {"a": 1}), ("second", {"b": 2})]
+
+
+@pytest.mark.parametrize("text", ["just text", ""])
+def test_content_list_without_internal_is_a_single_block(text: str) -> None:
+    content = _content_list(text)
+
+    assert content == [ContentText(text=text)]
+
+
 @pytest.mark.anyio
 async def test_anthropic_output_records_message_id_as_response_id() -> None:
     from anthropic.types import Message, Usage
@@ -4270,3 +4869,140 @@ async def test_anthropic_output_records_message_id_as_response_id() -> None:
     )
 
     assert output.response_id == "msg_response"
+
+
+# --- request decisions by model: defaults, betas, streaming, name reading ----
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-3-haiku-20240307", 4096),
+        ("claude-3-5-sonnet-20241022", 4096),
+        ("claude-3-7-sonnet-20250219", 32000),
+        ("claude-sonnet-4-6", 32000),
+        ("claude-fable-5", 32000),
+    ],
+)
+def test_anthropic_default_max_tokens(model_name: str, expected: int) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.max_tokens() == expected
+    assert api.max_tokens_for_config(GenerateConfig()) == expected
+
+
+def test_anthropic_unrecognized_name_gets_128k_output_ceiling() -> None:
+    api = AnthropicAPI(model_name="claude-saga-6", api_key="test-key")
+    config = GenerateConfig(reasoning_tokens=200_000)
+    assert api.max_tokens_for_config(config) == 128_000
+
+
+@pytest.mark.parametrize(
+    "model_name", ["claude-3-7-sonnet-20250219", "claude-sonnet-4-1-20250805"]
+)
+def test_anthropic_budget_only_models_send_reasoning_effort_as_budget(
+    model_name: str,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(reasoning_effort="high", max_tokens=64000)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {
+        "type": "enabled",
+        "budget_tokens": 16000,
+        "display": "summarized",
+    }
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (GenerateConfig(reasoning_effort="high", max_tokens=16000), True),
+        (GenerateConfig(reasoning_effort="high", max_tokens=8192), False),
+        (GenerateConfig(max_tokens=16000), False),
+    ],
+)
+def test_anthropic_output_128k_beta_needs_thinking_and_room(
+    config: GenerateConfig, expected: bool
+) -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    _params, _extra_body, _headers, betas = api.completion_config(config)
+    assert ("output-128k-2025-02-19" in betas) is expected
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (GenerateConfig(reasoning_effort="high", max_tokens=1000), True),
+        (GenerateConfig(max_tokens=1000), False),
+        (GenerateConfig(max_tokens=8192), True),
+    ],
+)
+def test_anthropic_auto_streaming(config: GenerateConfig, expected: bool) -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    assert api.auto_streaming(config) is expected
+
+
+class _RequestCaptured(Exception):
+    def __init__(self, request: dict[str, Any]) -> None:
+        self.request = request
+
+
+async def _generate_request(
+    api: AnthropicAPI, config: GenerateConfig, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """The request `generate()` builds, captured before it is sent."""
+
+    async def capture(request: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        raise _RequestCaptured(request)
+
+    monkeypatch.setattr(api, "_perform_request_and_continuations", capture)
+    with pytest.raises(_RequestCaptured) as captured:
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=config,
+        )
+    return captured.value.request
+
+
+@pytest.mark.parametrize(
+    "model_name,config,expected",
+    [
+        ("claude-sonnet-4-5", GenerateConfig(reasoning_tokens=2048), True),
+        ("claude-opus-4-8", GenerateConfig(reasoning_effort="high"), True),
+        # the beta is for Claude 4 and later
+        ("claude-3-7-sonnet-20250219", GenerateConfig(reasoning_tokens=2048), False),
+        ("claude-sonnet-4-5", GenerateConfig(), False),
+    ],
+)
+async def test_anthropic_interleaved_thinking_beta(
+    model_name: str,
+    config: GenerateConfig,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    request = await _generate_request(
+        api, config.merge(GenerateConfig(max_tokens=4096)), monkeypatch
+    )
+    betas = request["extra_headers"].get("anthropic-beta", "")
+    assert ("interleaved-thinking-2025-05-14" in betas) is expected
+
+
+def test_anthropic_reads_model_after_a_claude_like_prefix() -> None:
+    """A deployment prefix that looks like a Claude name does not hide the model."""
+    api = AnthropicAPI(model_name="claude-code-1.claude-opus-5", api_key="test-key")
+    config = GenerateConfig(reasoning_effort="none", effort="xhigh", max_tokens=64)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    # Opus 5: thinking can be disabled, at effort `high` or below
+    assert params["thinking"] == {"type": "disabled"}
+    assert params["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("model_name", ["claude-sonnet-5-20260101", "claude-opus-5-5m"])
+def test_anthropic_claude_5_suffix_is_not_a_point_release(model_name: str) -> None:
+    """A date or a context-window suffix leaves the base release: Sonnet 5, Opus 5."""
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(reasoning_effort="none", max_tokens=64)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {"type": "disabled"}

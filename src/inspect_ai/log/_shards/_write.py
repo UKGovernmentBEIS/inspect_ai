@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 
 import anyio
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from inspect_ai._util.async_zip import AsyncZipReader, _check_crc
 from inspect_ai._util.compression import PieceDecompressor
@@ -54,11 +54,9 @@ class _SampleInputs(NamedTuple):
 
     id: int | str
     scores: dict[str, Score]
-    initial_metadata: dict[str, Any] | None
-    """The dataset metadata its `SampleInitEvent` records, before any solver
-    changed it; None without that event."""
-    initialized: bool
-    """Whether the sample has a `SampleInitEvent`."""
+    metadata: dict[str, Any]
+    """The sample's metadata as the log stores it (after any solver changed
+    it), which a fresh run gives its scorers' metrics."""
     scoring_ran: bool
     """Whether a declared scorer ran on the sample (it has a `scorer` span),
     which a run with `score=False` never does."""
@@ -126,6 +124,46 @@ def check_task_matches(task: "Task", header: EvalLog, source: str) -> None:
                 f"ran in its {field} ({given!r}, not {ran!r}). Pass the task the "
                 "shards ran."
             )
+
+
+def check_score_names(task: "Task", header: EvalLog, source: str) -> None:
+    """Refuse to compute results for scores renamed after their run.
+
+    The merge computes each score's metrics from the task's scorer of that
+    name. A log rescored by `score()` with a dict of scorers records other
+    score names, so a name can belong to another scorer than the one that
+    produced the score. Only a pass that writes checks this: a merged log
+    rescored under other names stays as it is while its shards are unchanged.
+
+    Raises:
+        ShardSetError: `header` records an invalid score name, or score names
+            that a run of the task doesn't give its scorers.
+    """
+    from inspect_ai._eval.score import _header_score_names
+
+    try:
+        recorded = _header_score_names(header.eval.scorers or [])
+    except ValueError as ex:
+        raise ShardSetError(f"{source} cannot be merged: {ex}") from ex
+    score_names = _task_score_names(task)
+    if recorded != score_names:
+        raise ShardSetError(
+            f"{source} records the score names {recorded!r}, not the "
+            f"{score_names!r} a run of the task gives its scorers: its scores "
+            "were renamed with score() after it ran. The merge computes metrics "
+            "under the task's score names. Merge shards as their runs wrote "
+            "them, and rescore the merged log afterwards."
+        )
+
+
+def _task_score_names(task: "Task") -> list[str]:
+    """The score name a run of `task` gives each of its scorers, in order."""
+    from inspect_ai.scorer._scorer import unique_scorer_name
+
+    score_names: list[str] = []
+    for scorer in task.scorer or []:
+        score_names.append(unique_scorer_name(scorer, score_names))
+    return score_names
 
 
 def _metric_names(metrics: Any) -> Any:
@@ -201,23 +239,21 @@ class SampleMember(NamedTuple):
     """The log holding it, as errors name it."""
 
 
-_KEPT_FIELDS = frozenset({"id", "epoch", "scores", "error", "invalidation"})
+_KEPT_FIELDS = frozenset({"id", "epoch", "metadata", "scores", "error", "invalidation"})
 """The sample fields the merge keeps; it reads the rest only from `events`.
 Other fields, including any a later version of Inspect adds, are skipped."""
 _DEPRECATED_FIELDS = frozenset({"score", "transcript"})
 """Fields that `EvalSample` migrates to `scores` and `events`, written only
 by versions of Inspect from before shards."""
 
-# ijson prefixes of an event, its kind and type, and its sample's metadata
+# ijson prefixes of an event and its kind and type
 _EVENT = "events.item"
 _EVENT_FIELDS = {"events.item.event": "event", "events.item.type": "type"}
-_INIT_METADATA = "events.item.sample.metadata"
-_INIT_METADATA_CHILD = f"{_INIT_METADATA}."
-_READ_OBJECTS = frozenset({"", _EVENT, "events.item.sample"})
-"""Prefixes of the objects whose keys the parse reads by prefix: the sample,
-each event and each event's sample. ijson joins keys with ".", so a key
-holding "." in one of them could pose as an event field. Inspect writes none
-there, and the merge refuses them."""
+_READ_OBJECTS = frozenset({"", _EVENT})
+"""Prefixes of the objects whose keys the parse reads by prefix: the sample
+and each event. ijson joins keys with ".", so a key holding "." in one of
+them could pose as an event field. Inspect writes none there, and the merge
+refuses them."""
 
 
 class _ScoringFields(BaseModel):
@@ -228,7 +264,7 @@ class _ScoringFields(BaseModel):
     scores: dict[str, Score] | None = None
     error: EvalError | None = None
     invalidation: ProvenanceData | None = None
-    initial_metadata: dict[str, Any] | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class _ParsedSample(NamedTuple):
@@ -238,19 +274,17 @@ class _ParsedSample(NamedTuple):
     """The deprecated top-level fields present."""
     dotted: list[str]
     """Keys holding "." in the objects of `_READ_OBJECTS`."""
-    initialized: bool
-    initial_metadata: Any
     scoring_ran: bool
 
 
 class _SampleParse:
     """An include-only parse of a sample member, fed its bytes in chunks.
 
-    Builds only the kept top-level fields, with the builder behind
-    `read_eval_log(exclude_fields=...)`. Of the events, which it never
-    builds, it keeps the first `sample_init` event's `sample.metadata` and
-    whether a `scorer` span began. Peak memory follows the largest single
-    JSON value it tokenises (a long string), not the size of the member.
+    Builds only the kept top-level fields (including the sample's
+    metadata), with the builder behind `read_eval_log(exclude_fields=...)`.
+    Of the events, which it never builds, it keeps whether a `scorer` span
+    began. Peak memory follows the largest single JSON value it tokenises (a
+    long string), not the size of the member.
     """
 
     def __init__(self) -> None:
@@ -259,9 +293,6 @@ class _SampleParse:
         self._deprecated: list[str] = []
         self._dotted: list[str] = []
         self._event: dict[str, Any] = {}
-        self._metadata: ExcludingObjectBuilder | None = None
-        self._initialized = False
-        self._initial_metadata: Any = None
         self._scoring_ran = False
 
     def feed(self, chunk: bytes) -> None:
@@ -273,8 +304,6 @@ class _SampleParse:
             fields=self._fields.data,
             deprecated=self._deprecated,
             dotted=self._dotted,
-            initialized=self._initialized,
-            initial_metadata=self._initial_metadata,
             scoring_ran=self._scoring_ran,
         )
 
@@ -293,28 +322,17 @@ class _SampleParse:
         if prefix == _EVENT:
             if event == "start_map":
                 self._event = {}
-                self._metadata = None
             elif event == "end_map":
                 self._end_event()
         elif prefix in _EVENT_FIELDS:
             self._event[_EVENT_FIELDS[prefix]] = value
-        elif prefix == _INIT_METADATA or prefix.startswith(_INIT_METADATA_CHILD):
-            if self._metadata is None:
-                # a builder that excludes nothing builds the value under its key
-                self._metadata = ExcludingObjectBuilder(set())
-                self._metadata.event("start_map", None)
-                self._metadata.event("map_key", "metadata")
-            self._metadata.event(event, value)
 
     def _end_event(self) -> None:
-        kind = self._event.get("event")
-        if kind == "sample_init" and not self._initialized:
-            self._initialized = True
-            if self._metadata is not None:
-                self._initial_metadata = self._metadata.data.get("metadata")
-        elif kind == "span_begin" and self._event.get("type") == "scorer":
+        if (
+            self._event.get("event") == "span_begin"
+            and self._event.get("type") == "scorer"
+        ):
             self._scoring_ran = True
-        self._metadata = None
 
 
 def _parse_whole(data: bytes) -> _ParsedSample:
@@ -330,25 +348,14 @@ def _parse_whole(data: bytes) -> _ParsedSample:
             fields={},
             deprecated=[],
             dotted=[],
-            initialized=False,
-            initial_metadata=None,
             scoring_ran=False,
         )
     events = [e for e in sample.get("events") or [] if isinstance(e, dict)]
-    init = next((e for e in events if e.get("event") == "sample_init"), None)
-    init_sample = init.get("sample") if init is not None else None
     read_objects = [sample, *events]
-    read_objects.extend(
-        e["sample"] for e in events if isinstance(e.get("sample"), dict)
-    )
     return _ParsedSample(
         fields={k: v for k, v in sample.items() if k in _KEPT_FIELDS},
         deprecated=[k for k in sample if k in _DEPRECATED_FIELDS],
         dotted=[k for obj in read_objects for k in obj if "." in k],
-        initialized=init is not None,
-        initial_metadata=(
-            init_sample.get("metadata") if isinstance(init_sample, dict) else None
-        ),
         scoring_ran=any(
             e.get("event") == "span_begin" and e.get("type") == "scorer" for e in events
         ),
@@ -504,11 +511,10 @@ def _sample_inputs(key: SampleRecordKey, parsed: _ParsedSample) -> _SampleInputs
     if parsed.dotted:
         raise ShardSetError(
             f"Sample member {name} has the keys {parsed.dotted}, which Inspect "
-            "does not write in a sample, its events or their samples."
+            "does not write in a sample or its events."
         )
     sample = _ScoringFields.model_validate(
-        {**parsed.fields, "initial_metadata": parsed.initial_metadata},
-        context=get_deserializing_context(),
+        parsed.fields, context=get_deserializing_context()
     )
     if str(sample.id) != key.sample_id or sample.epoch != key.epoch:
         raise ShardSetError(
@@ -517,8 +523,7 @@ def _sample_inputs(key: SampleRecordKey, parsed: _ParsedSample) -> _SampleInputs
     return _SampleInputs(
         id=sample.id,
         scores=dict(sample.scores or {}),
-        initial_metadata=sample.initial_metadata,
-        initialized=parsed.initialized,
+        metadata=sample.metadata,
         scoring_ran=parsed.scoring_ran,
         error=sample.error is not None,
         invalidated=sample.invalidation is not None,
@@ -544,8 +549,8 @@ def _results(
 
     Through `eval_results`, with the task's scorers, metrics and epoch
     reducer, as a native run computes them. Each score is passed to the
-    metrics as a fresh run passes it: with the sample's dataset metadata
-    (from its `SampleInitEvent`) and the declared scorer's name.
+    metrics as a fresh run passes it: with the sample's metadata as the log
+    stores it (after any solver changed it) and the declared scorer's name.
 
     A score with no declared scorer (set by a solver) is refused: a fresh run
     and a retry give its metrics different inputs (decision: Ransom,
@@ -557,16 +562,12 @@ def _results(
     ran without scoring are refused, since the shards did not run alike.
 
     Raises:
-        ShardSetError: A sample has a score with no declared scorer, or has
-            scores but no `SampleInitEvent`, or some samples were scored and
-            others ran without scoring.
+        ShardSetError: A sample has a score with no declared scorer, or some
+            samples were scored and others ran without scoring.
     """
     from inspect_ai._eval.task.results import eval_results
-    from inspect_ai.scorer._scorer import unique_scorer_name
 
-    scorer_names: list[str] = []
-    for scorer in task.scorer or []:
-        scorer_names.append(unique_scorer_name(scorer, scorer_names))
+    scorer_names = _task_score_names(task)
     declared = {
         name: registry_unqualified_name(scorer)
         for name, scorer in zip(scorer_names, task.scorer or [])
@@ -602,19 +603,12 @@ def _results(
                 "their metrics different inputs. Score with a scorer declared on "
                 "the task (Task(scorer=...)) and re-run the shards."
             )
-        if not sample.initialized:
-            raise ShardSetError(
-                f"Sample {str(sample.id)!r} has no sample_init event, which records "
-                "the dataset metadata a fresh run gives its scorers' metrics (a "
-                "sample whose record could not be serialized is logged without "
-                "its events). Re-run the shard holding the sample."
-            )
         scores.append(
             {
                 name: SampleScore(
                     score=score,
                     sample_id=sample.id,
-                    sample_metadata=sample.initial_metadata,
+                    sample_metadata=sample.metadata,
                     scorer=declared[name],
                 )
                 for name, score in sample.scores.items()
