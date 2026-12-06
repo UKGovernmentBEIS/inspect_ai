@@ -3745,3 +3745,105 @@ async def test_proxy_leaves_client_header_policy_to_host(
         headers = params["headers"]
         for name, value in _CLIENT_HEADERS.items():
             assert headers[name.lower()] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "explanation",
+    [None, "Cannot assist with this request."],
+    ids=["category_only", "category_and_explanation"],
+)
+async def test_anthropic_refusal_preserves_stop_details_non_streaming_and_streaming(
+    explanation: str | None,
+) -> None:
+    """Anthropic refusal stop_details survive both JSON and SSE streaming responses."""
+    stop_details: dict[str, Any] = {
+        "type": "refusal",
+        "category": "cyber",
+        "explanation": explanation,
+    }
+
+    async def mock_service(method: str, **params: Any) -> dict[str, Any]:
+        assert method == "generate_anthropic"
+        return {
+            "id": "msg_refusal",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "claude-opus-5",
+            "stop_reason": "refusal",
+            "stop_sequence": None,
+            "stop_details": stop_details,
+            "usage": {"input_tokens": 10, "output_tokens": 0},
+        }
+
+    async with _proxy_with_service(mock_service) as base_url:
+        client = AsyncAnthropic(base_url=base_url, api_key="test")
+
+        # Non-streaming
+        response = await client.messages.create(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=64,
+        )
+        assert response.stop_reason == "refusal"
+        assert response.stop_details is not None
+        assert response.stop_details.type == "refusal"
+        assert response.stop_details.category == "cyber"
+        assert response.stop_details.explanation == explanation
+
+        # Streaming
+        delta_events = []
+        async with client.messages.stream(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=64,
+        ) as stream:
+            async for event in stream:
+                if getattr(event, "type", None) == "message_delta":
+                    delta_events.append(event)
+            final_message = await stream.get_final_message()
+
+        assert len(delta_events) == 1
+        assert delta_events[0].delta.stop_reason == "refusal"
+        assert delta_events[0].delta.stop_details is not None
+        assert delta_events[0].delta.stop_details.type == "refusal"
+        assert delta_events[0].delta.stop_details.category == "cyber"
+        assert delta_events[0].delta.stop_details.explanation == explanation
+
+        assert final_message.stop_reason == "refusal"
+        assert final_message.stop_details is not None
+        assert final_message.stop_details.type == "refusal"
+        assert final_message.stop_details.category == "cyber"
+        assert final_message.stop_details.explanation == explanation
+
+
+@pytest.mark.asyncio
+async def test_anthropic_streaming_non_refusal_has_no_stop_details() -> None:
+    """Normal non-refusal streamed responses keep stop_details unset."""
+
+    async def mock_service(method: str, **params: Any) -> dict[str, Any]:
+        assert method == "generate_anthropic"
+        return {
+            "id": "msg_ok",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hello"}],
+            "model": "claude-opus-5",
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "stop_details": None,
+            "usage": {"input_tokens": 5, "output_tokens": 2},
+        }
+
+    async with _proxy_with_service(mock_service) as base_url:
+        client = AsyncAnthropic(base_url=base_url, api_key="test")
+        async with client.messages.stream(
+            model="claude-opus-5",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=64,
+        ) as stream:
+            final_message = await stream.get_final_message()
+
+        assert final_message.stop_reason == "end_turn"
+        assert final_message.stop_details is None
