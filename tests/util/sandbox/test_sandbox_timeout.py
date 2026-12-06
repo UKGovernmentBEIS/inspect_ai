@@ -1,17 +1,23 @@
 from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
-from typing import Union
+from typing import Any, Union
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
 from test_helpers.utils import skip_if_no_docker
 
 from inspect_ai.util import ExecResult, SandboxTimeoutError, SandboxTimeoutReason
 from inspect_ai.util._sandbox import SandboxTimeoutError as InternalTimeoutError
 from inspect_ai.util._sandbox import SandboxTimeoutReason as InternalTimeoutReason
+from inspect_ai.util._sandbox._privileged import SYSTEM_PATH
 from inspect_ai.util._sandbox.docker import compose as compose_module
 from inspect_ai.util._sandbox.docker import docker as docker_module
-from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
+from inspect_ai.util._sandbox.docker.docker import (
+    _EXEC_CLEANUP_TIMEOUT,
+    _INSPECT_EXEC_ID_ENV,
+    DockerSandboxEnvironment,
+)
 from inspect_ai.util._sandbox.docker.util import ComposeProject
 from inspect_ai.util._sandbox.environment import SandboxEnvironment
 from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
@@ -342,3 +348,147 @@ async def test_docker_real_command_deadline_cleans_up_process(
         timeout=30,
     )
     assert result.success
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("user", [None, "agent"])
+async def test_docker_exec_cancel_runs_shielded_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    user: str | None,
+) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    started = anyio.Event()
+
+    async def fake_compose_exec(command: list[str], **kwargs: Any) -> ExecResult[str]:
+        calls.append((command, kwargs))
+        if len(calls) == 1:
+            started.set()
+            await anyio.sleep_forever()
+        return ExecResult(success=True, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(docker_module, "compose_exec", fake_compose_exec)
+
+    project = ComposeProject(
+        name="test", config=None, sample_id=None, epoch=None, env=None
+    )
+    env = DockerSandboxEnvironment("default", project, "/work")
+
+    async def run_and_cancel() -> None:
+        with anyio.CancelScope() as scope:
+            async with anyio.create_task_group() as tg:
+
+                async def cancel_when_started() -> None:
+                    await started.wait()
+                    scope.cancel()
+
+                tg.start_soon(cancel_when_started)
+                await env.exec(["sleep", "300"], user=user)
+
+    await run_and_cancel()
+
+    assert len(calls) == 2
+    primary_cmd, _ = calls[0]
+    cleanup_cmd, cleanup_kwargs = calls[1]
+
+    # Extract the exec id tag injected into the primary exec call
+    env_pairs = [
+        primary_cmd[i + 1]
+        for i, arg in enumerate(primary_cmd)
+        if arg == "--env" and i + 1 < len(primary_cmd)
+    ]
+    tag_entries = [e for e in env_pairs if e.startswith(f"{_INSPECT_EXEC_ID_ENV}=")]
+    assert len(tag_entries) == 1
+    expected_tag = tag_entries[0]
+
+    # Cleanup runs with pinned PATH, root workdir, matching user, and the same tag
+    assert "-T" in cleanup_cmd
+    assert cleanup_cmd[cleanup_cmd.index("--workdir") + 1] == "/"
+    assert f"PATH={SYSTEM_PATH}" in cleanup_cmd
+    if user is None:
+        assert "--user" not in cleanup_cmd
+    else:
+        assert cleanup_cmd[cleanup_cmd.index("--user") + 1] == user
+    assert cleanup_cmd[-1] == expected_tag
+    assert cleanup_kwargs["timeout"] == _EXEC_CLEANUP_TIMEOUT
+    assert cleanup_kwargs["timeout_retry"] is False
+    assert cleanup_kwargs["concurrency"] is False
+
+
+@pytest.mark.anyio
+async def test_docker_exec_cancel_cleanup_error_does_not_mask_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    started = anyio.Event()
+
+    async def fake_compose_exec(command: list[str], **kwargs: Any) -> ExecResult[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await anyio.sleep_forever()
+        raise RuntimeError("docker daemon busy")
+
+    monkeypatch.setattr(docker_module, "compose_exec", fake_compose_exec)
+
+    project = ComposeProject(
+        name="test", config=None, sample_id=None, epoch=None, env=None
+    )
+    env = DockerSandboxEnvironment("default", project, "/work")
+
+    cancelled_cleanly = False
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+
+            async def cancel_when_started() -> None:
+                await started.wait()
+                scope.cancel()
+
+            tg.start_soon(cancel_when_started)
+            try:
+                await env.exec(["sleep", "300"])
+            except anyio.get_cancelled_exc_class():
+                cancelled_cleanly = True
+                raise
+
+    assert cancelled_cleanly
+    assert calls == 2
+
+
+@pytest.mark.anyio
+async def test_docker_exec_normal_completion_skips_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exec_mock = AsyncMock(
+        return_value=ExecResult(success=True, returncode=0, stdout="ok", stderr="")
+    )
+    monkeypatch.setattr(docker_module, "compose_exec", exec_mock)
+
+    project = ComposeProject(
+        name="test", config=None, sample_id=None, epoch=None, env=None
+    )
+    env = DockerSandboxEnvironment("default", project, "/work")
+    result = await env.exec(["echo", "ok"])
+    assert result.stdout == "ok"
+    exec_mock.assert_awaited_once()
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+@pytest.mark.anyio
+async def test_docker_real_cancelled_exec_cleans_up_process(
+    timeout_docker_environment: DockerSandboxEnvironment,
+) -> None:
+    marker = "/tmp/inspect-cancel-marker"
+    await timeout_docker_environment.exec(["rm", "-f", marker], timeout=30)
+    with anyio.move_on_after(0.5):
+        await timeout_docker_environment.exec(
+            ["sh", "-c", f"sleep 2; echo done > {marker}"]
+        )
+
+    await anyio.sleep(2.5)
+    check = await timeout_docker_environment.exec(
+        ["sh", "-c", f"cat {marker} 2>/dev/null || echo MISSING"],
+        timeout=30,
+    )
+    assert check.stdout.strip() == "MISSING"
