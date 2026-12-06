@@ -129,7 +129,7 @@ TRANSPORT_TIMEOUT = 180  # Some K8's deployments can be very slow
 @tool()
 def bash_session(
     *,
-    timeout: int | None = None,  # default is max_wait + 5 seconds
+    timeout: int | None = None,  # default is wait_for_output + TRANSPORT_TIMEOUT
     wait_for_output: int | None = None,  # default is 30 seconds
     user: str | None = None,
     instance: str | None = None,
@@ -147,11 +147,13 @@ def bash_session(
     See complete documentation at <https://inspect.aisi.org.uk/tools-standard.html#sec-bash-session>.
 
     Args:
-      timeout: Timeout (in seconds) for command.
+      timeout: Timeout (in seconds) for command. Must be at least
+          `wait_for_output` plus the transport allowance (currently 180
+          seconds), which is also the default.
       wait_for_output: Maximum time (in seconds) to wait for output. If no
           output is received within this period, the function will return an
           empty string. The model may need to make multiple tool calls to obtain
-          all output from a given command.
+          all output from a given command. Defaults to 30 seconds.
       user: Username to run commands as
       instance: Instance id (each unique instance id has its own bash process).
           Defaults to the current `tool_state_scope()`, if any.
@@ -159,7 +161,8 @@ def bash_session(
     Returns:
       String with output from the shell.
     """
-    wait_for_output = wait_for_output or DEFAULT_WAIT_FOR_OUTPUT
+    if wait_for_output is None:
+        wait_for_output = DEFAULT_WAIT_FOR_OUTPUT
     min_timeout = wait_for_output + TRANSPORT_TIMEOUT
     if timeout is None:
         timeout = min_timeout
