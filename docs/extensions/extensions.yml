@@ -334,3 +334,9 @@
     Pairwise ranking scorer (`supposing/pairwise_rank`): places each sample's output among its reference answers by comparing them two at a time against a rubric with an LLM judge, and reports the output's place with a range. The judge can be the model bound to the `grader` role.
   author: "[Supposing](https://github.com/simulplatform-ai)"
   categories: ["Analysis"]
+
+- name: "[benchmark-disclosure](https://github.com/Krishnachaitanyakc/benchmark-disclosure#quick-start)"
+  description: |
+    Checks which items of Epoch AI's Benchmark Reviews rubric a set of Inspect logs can answer. `benchmark-disclosure report` reads `.eval` and `.json` logs plus an optional manifest of benchmark facts and marks each item found, incomplete or not found, with the log location of the evidence. An opt-in hook (`BENCHMARK_DISCLOSURE=1`) writes a report next to each local log. It reports evidence, not a verdict.
+  author: "[Krishna Balusu](https://github.com/Krishnachaitanyakc)"
+  categories: ["Analysis"]
