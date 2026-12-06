@@ -55,6 +55,7 @@ async def _sandbox_user(
     result = await sandbox_env.exec(["adduser", "--help"])
     if "BusyBox" in result.stdout + result.stderr:
         command = ["adduser", "-D", username]
+        remove = ["deluser", "--remove-home", username]
     else:
         command = [
             "adduser",
@@ -63,13 +64,35 @@ async def _sandbox_user(
             "--disabled-password",
             username,
         ]
+        remove = ["userdel", "-r", username]
 
     try:
         result = await sandbox_env.exec(command, user="root", timeout=10)
         assert result.success, f"Failed to add user: {result.stderr}"
         yield
     finally:
-        await sandbox_env.exec(["userdel", "-r", username], user="root")
+        await sandbox_env.exec(remove, user="root")
+
+
+@asynccontextmanager
+async def _user_owned_directory(
+    sandbox_env: SandboxEnvironment, username: str
+) -> AsyncIterator[str]:
+    """Create an account and a directory it owns, and remove both afterwards.
+
+    Requires root access and account creation, as test_exec_as_user does.
+    """
+    async with _sandbox_user(sandbox_env, username):
+        result = await sandbox_env.exec(["mktemp", "-d"])
+        assert result.success, result.stderr
+        directory = result.stdout.strip()
+        try:
+            result = await sandbox_env.exec(["chown", username, directory], user="root")
+            assert result.success, result.stderr
+            yield directory
+        finally:
+            result = await sandbox_env.exec(["rm", "-rf", directory], user="root")
+            assert result.success, result.stderr
 
 
 async def test_read_and_write_file_text(sandbox_env: SandboxEnvironment) -> None:
@@ -279,6 +302,97 @@ async def test_write_file_as_user(sandbox_env: SandboxEnvironment) -> None:
         finally:
             result = await sandbox_env.exec(["rm", "-rf", directory], user="root")
             assert result.success, result.stderr
+
+
+async def test_read_file_as_nonexistent_user(sandbox_env: SandboxEnvironment) -> None:
+    file_name = "test_read_file_as_nonexistent_user.file"
+    await sandbox_env.write_file(file_name, "contents")
+    try:
+        with Raises(SandboxUserUnsupportedError):
+            await sandbox_env.read_file(file_name, user="nonexistent")
+    finally:
+        await _cleanup_file(sandbox_env, file_name)
+
+
+async def test_write_file_as_nonexistent_user(sandbox_env: SandboxEnvironment) -> None:
+    file_name = "test_write_file_as_nonexistent_user.file"
+    try:
+        with Raises(SandboxUserUnsupportedError):
+            await sandbox_env.write_file(file_name, "contents", user="nonexistent")
+        result = await sandbox_env.exec(["ls", file_name])
+        assert not result.success, "The file should not have been written"
+    finally:
+        await _cleanup_file(sandbox_env, file_name)
+
+
+async def test_read_file_as_user_not_found(sandbox_env: SandboxEnvironment) -> None:
+    username = "inspect-ai-test-read-missing"
+    async with _user_owned_directory(sandbox_env, username) as directory:
+        file_name = f"{directory}/nonexistent"
+        with Raises(FileNotFoundError) as e_info:
+            await sandbox_env.read_file(file_name, user=username)
+        assert file_name in str(e_info.value), (
+            f"FileNotFoundError should contain the filename, got {e_info.value=}"
+        )
+
+
+async def test_read_file_as_user_is_directory(sandbox_env: SandboxEnvironment) -> None:
+    username = "inspect-ai-test-read-directory"
+    async with _user_owned_directory(sandbox_env, username) as directory:
+        with Raises(IsADirectoryError):
+            await sandbox_env.read_file(directory, user=username)
+
+
+async def test_write_file_as_user_is_directory(sandbox_env: SandboxEnvironment) -> None:
+    username = "inspect-ai-test-write-directory"
+    async with _user_owned_directory(sandbox_env, username) as directory:
+        with Raises(IsADirectoryError):
+            await sandbox_env.write_file(directory, "contents", user=username)
+
+
+async def test_write_file_as_user_creates_parent_directories(
+    sandbox_env: SandboxEnvironment,
+) -> None:
+    """Missing parent directories are created as the user, or not at all."""
+    username = "inspect-ai-test-write-parents"
+    async with _user_owned_directory(sandbox_env, username) as directory:
+        file_name = f"{directory}/parent/child/file"
+        await sandbox_env.write_file(file_name, "contents", user=username)
+        assert await sandbox_env.read_file(file_name, user=username) == "contents"
+        result = await sandbox_env.exec(
+            ["find", f"{directory}/parent", "!", "-user", username, "-print"],
+            user="root",
+        )
+        assert result.success, result.stderr
+        assert result.stdout == "", (
+            f"Created paths should belong to the user; got {result.stdout=}"
+        )
+
+        # The user can neither write to nor create directories in this one.
+        result = await sandbox_env.exec(["mkdir", f"{directory}/root"], user="root")
+        assert result.success, result.stderr
+        with Raises(PermissionError):
+            await sandbox_env.write_file(
+                f"{directory}/root/parent/file", "contents", user=username
+            )
+        result = await sandbox_env.exec(["ls", "-A", f"{directory}/root"], user="root")
+        assert result.success, result.stderr
+        assert result.stdout == "", (
+            f"Nothing should have been created; got {result.stdout=}"
+        )
+
+
+async def test_read_and_write_file_binary_as_user(
+    sandbox_env: SandboxEnvironment,
+) -> None:
+    username = "inspect-ai-test-binary-user"
+    async with _user_owned_directory(sandbox_env, username) as directory:
+        file_name = f"{directory}/binary"
+        # Every byte value: not valid UTF-8, and includes NUL, CR and LF.
+        contents = bytes(range(256))
+        await sandbox_env.write_file(file_name, contents, user=username)
+        written = await sandbox_env.read_file(file_name, text=False, user=username)
+        assert written == contents
 
 
 async def test_read_file_is_directory(sandbox_env: SandboxEnvironment) -> None:
