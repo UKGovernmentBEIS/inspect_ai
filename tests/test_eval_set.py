@@ -1265,7 +1265,8 @@ def test_eval_set_resume_uses_task_sandbox_not_log_sandbox(
         assert _recorded_sandbox_samples == ["resolved_override"]
 
 
-def test_eval_set_preserves_token_usage():
+@pytest.mark.parametrize("retry_immediate", [False, True])
+def test_eval_set_preserves_token_usage(retry_immediate: bool) -> None:
     # baseline: a single-sample task that succeeds first try
     with tempfile.TemporaryDirectory() as log_dir:
         success, logs = eval_set(
@@ -1290,11 +1291,7 @@ def test_eval_set_preserves_token_usage():
     # then raises on the first call. The same Task instance is reused across
     # eval_set retries, so the closure-bound counter survives. The first
     # attempt records baseline_tokens (generate ran before the failure), and
-    # the retry records baseline_tokens again — so a final log with token
-    # rollover wired up should exceed baseline_tokens.
-    #
-    # This exercises legacy batch-retry mode (retry_immediate=False), where each
-    # retry produces a fresh eval log and usage is rolled forward across logs.
+    # the retry records baseline_tokens again.
     @solver
     def fail_first_after_generate() -> Solver:
         counter = {"value": 0}
@@ -1317,14 +1314,14 @@ def test_eval_set_preserves_token_usage():
             log_dir=log_dir,
             retry_attempts=2,
             retry_wait=0.1,
-            retry_immediate=False,
+            retry_immediate=retry_immediate,
             model="mockllm/model",
         )
         assert success
         retried_log = read_eval_log(logs[0].location)
         retried_tokens = retried_log.stats.model_usage[model_name].total_tokens
 
-    assert retried_tokens > baseline_tokens
+    assert retried_tokens == 2 * baseline_tokens
 
 
 def test_eval_set_retry_nan_dict_score_leaves() -> None:

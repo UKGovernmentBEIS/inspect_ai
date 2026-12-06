@@ -3,7 +3,7 @@ import logging
 import os
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import Context, copy_context
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from typing import (
     Any,
@@ -72,7 +72,13 @@ from inspect_ai.log import EvalConfig, EvalLog
 from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
 from inspect_ai.model import GenerateConfigArgs
-from inspect_ai.model._model import Model, ModelName, ensure_model_controller
+from inspect_ai.model._model import (
+    Model,
+    ModelName,
+    ensure_model_controller,
+    model_usage,
+    role_usage,
+)
 from inspect_ai.review._policy import ReviewPolicy, config_from_review_policies
 from inspect_ai.scorer._metric import to_metric_specs
 from inspect_ai.scorer._reducer import ScoreReducer, reducer_log_names
@@ -723,6 +729,10 @@ async def _run_task(
                                     f"{inner}"
                                 )
                                 result = unwritten_task_log(options.logger, inner)
+                                # task_run ran in this context, so its usage
+                                # is available even when the final write fails.
+                                result.stats.model_usage = deepcopy(model_usage())
+                                result.stats.role_usage = deepcopy(role_usage())
                     written_log = options.logger.pop_finished_log()
                     # task_scope swallows only its own cancellation (a
                     # run-level one propagates), so no log here means the
@@ -1207,6 +1217,16 @@ async def dispatch_tasks(
                                     options,
                                     sample_source=sample_source,
                                     display_name=retry_display_name,
+                                    # An unwritten attempt can have empty stats.
+                                    # Keep its inherited usage in that case.
+                                    initial_model_usage=deepcopy(
+                                        result.stats.model_usage
+                                        or options.initial_model_usage
+                                    ),
+                                    initial_role_usage=deepcopy(
+                                        result.stats.role_usage
+                                        or options.initial_role_usage
+                                    ),
                                 )
                         elif result is not None:
                             # no retry follows — unwind the runner's pre-mark, which
