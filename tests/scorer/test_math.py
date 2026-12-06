@@ -658,6 +658,22 @@ def test_leading_separator_then_unmapped_character_does_not_match_digit(
     assert _score_answer(answer, ("5",)).status != "correct"
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "\uff0e" * 20_000 + " ANSWER: 5",
+        "\uff0e" * 20_000 + "\nANSWER: 5",
+        "\u066b\u0640" * 10_000 + " ANSWER: 5",
+        "\uff11" + "\uff0e" * 20_000 + " ANSWER: 5",
+    ],
+    ids=["full-stops", "full-stops-newline", "arabic-tatweel", "digit-then-full-stops"],
+)
+def test_long_separator_run_before_final_answer_is_linear(answer: str) -> None:
+    # Separators with no digit ahead are scanned once, not once per separator.
+    assert _score_answer(answer, ("5",)).status == "correct"
+
+
 def test_ascii_digits_with_arabic_thousands_separator_do_not_match_fragment() -> None:
     assert _score_answer("1\u066c234", ("234",)).status != "correct"
 
@@ -675,6 +691,15 @@ async def test_math_scorer_rejects_non_ascii_separator_fragments() -> None:
         result = await scorer(simple_task_state(model_output=answer), Target([target]))
         assert result is not None
         assert result.value == INCORRECT, answer
+
+
+@pytest.mark.timeout(30)
+async def test_math_scorer_credits_answer_after_long_separator_run() -> None:
+    scorer = math()
+    answer = "\uff0e" * 6000 + " ANSWER: 5"
+    result = await scorer(simple_task_state(model_output=answer), Target(["5"]))
+    assert result is not None
+    assert result.value == CORRECT
 
 
 async def test_math_scorer_accepts_non_ascii_digits() -> None:

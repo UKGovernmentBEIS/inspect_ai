@@ -274,10 +274,14 @@ def _ascii_decimal_digits(text: str) -> str:
     """
     if text.isascii():
         return text
+    digit_ahead = _digit_ahead(text)
     out: list[str] = []
     i = 0
     while i < len(text):
-        if not (text[i].isdecimal() or _starts_with_decimal_separator(text, i)):
+        leading_separator = (
+            text[i] in _LEADING_DECIMAL_SEPARATORS and digit_ahead[i + 1]
+        )
+        if not (text[i].isdecimal() or leading_separator):
             out.append(text[i])
             i += 1
             continue
@@ -292,17 +296,18 @@ def _ascii_decimal_digits(text: str) -> str:
     return "".join(out)
 
 
-def _starts_with_decimal_separator(text: str, index: int) -> bool:
-    # True if a digit follows, directly or after joining characters other than
-    # whitespace (marks, tatweel, format characters), e.g. "٫ـ٥".
-    if text[index] not in _LEADING_DECIMAL_SEPARATORS:
-        return False
-    i = index + 1
-    while i < len(text) and not text[i].isspace() and _joins_digits(text, i):
-        if text[i].isdecimal():
-            return True
-        i += 1
-    return False
+def _digit_ahead(text: str) -> list[bool]:
+    # digit_ahead[i] is True if a digit is at i, or follows it after joining
+    # characters other than whitespace (marks, tatweel, format characters), as in
+    # "٫ـ٥". A leading decimal separator starts a run only if a digit is ahead.
+    # Computed in one backward pass so long separator runs stay linear.
+    ahead = [False] * (len(text) + 1)
+    for i in range(len(text) - 1, -1, -1):
+        char = text[i]
+        ahead[i] = char.isdecimal() or (
+            ahead[i + 1] and not char.isspace() and _joins_digits(text, i)
+        )
+    return ahead
 
 
 def _joins_digits(text: str, index: int) -> bool:
