@@ -674,6 +674,15 @@ def test_long_separator_run_before_final_answer_is_linear(answer: str) -> None:
     assert _score_answer(answer, ("5",)).status == "correct"
 
 
+@pytest.mark.parametrize("answer", ["\u066b \u0665", "ANSWER: \u066b \u0665"])
+def test_leading_separator_followed_by_space_scores_like_ascii(answer: str) -> None:
+    # Like ASCII ". 5", a space after the separator ends it, so this reads as 5.
+    ascii_answer = answer.replace("\u066b", ".").replace("\u0665", "5")
+    for target in ("5", "0.5"):
+        expected = _score_answer(ascii_answer, (target,)).status
+        assert _score_answer(answer, (target,)).status == expected
+
+
 def test_ascii_digits_with_arabic_thousands_separator_do_not_match_fragment() -> None:
     assert _score_answer("1\u066c234", ("234",)).status != "correct"
 
