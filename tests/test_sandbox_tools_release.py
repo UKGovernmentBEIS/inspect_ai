@@ -416,7 +416,7 @@ def test_wizard_already_published_grep_matches_dry_run_output(
     all_published: bool,
 ) -> None:
     match = re.search(
-        r'grep -q "(\^Dry run: [^"]*)" <<<"\$PRECHECK"', WIZARD.read_text()
+        r'grep -q "(\^--dry-run: [^"]*)" <<<"\$PRECHECK"', WIZARD.read_text()
     )
     assert match, "already-published grep not found in the wizard"
     pattern = match.group(1)
@@ -431,10 +431,15 @@ def test_wizard_already_published_grep_matches_dry_run_output(
     monkeypatch.setattr(sys, "argv", ["upload_to_s3.py", "36", "--dry-run"])
     mod.main()
 
-    grep = run_unpatched(
-        ["grep", "-q", pattern], input=capsys.readouterr().out, text=True
-    )
+    out = capsys.readouterr().out
+    grep = run_unpatched(["grep", "-q", pattern], input=out, text=True)
     assert (grep.returncode == 0) == all_published
+    # The wizard's real run prints this output too, so it must not call the
+    # release a dry run or ask for a separate real upload.
+    assert "Dry run:" not in out
+    assert "real upload" not in out
+    if not all_published:
+        assert "do not commit SHA256SUMS until they are" in out
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -593,3 +598,77 @@ def test_check_summary_survives_a_failed_pr_lookup() -> None:
     steps = _job_steps(yaml.safe_load(PUBLISH_WORKFLOW.read_text()), "check")
     [summary] = [step for step in steps if step.get("name") == "Write the job summary"]
     assert '|| prs="(lookup failed)"' in summary["run"]
+
+
+def _wizard_fn(name: str) -> str:
+    match = re.search(rf"\n{name}\(\) \{{\n.*?\n\}}\n", WIZARD.read_text(), re.S)
+    assert match, f"{name} function not found in the wizard"
+    return match.group(0)
+
+
+def _fake_gh(tmp_path: Path, body: str) -> dict[str, str]:
+    """An environment whose PATH starts with a `gh` stub running `body`."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    gh = bindir / "gh"
+    gh.write_text(f"#!/usr/bin/env bash\n{body}\n")
+    gh.chmod(0o755)
+    return {**GIT_ENV, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+
+@pytest.mark.parametrize("exit_status", [0, 1])
+def test_auto_watch_run_is_quiet_and_keeps_exit_status(
+    tmp_path: Path, exit_status: int
+) -> None:
+    calls = tmp_path / "calls"
+    # `gh run watch` floods stdout; `gh run view` prints the status or jobs.
+    env = _fake_gh(
+        tmp_path,
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(calls))}\n'
+        'if [[ "$2" == watch ]]; then\n'
+        '  for i in $(seq 500); do echo "refresh $i"; done\n'
+        f"  exit {exit_status}\n"
+        "fi\n"
+        'if [[ "$*" == *--json* ]]; then echo FINAL-STATUS; else echo JOBS-SUMMARY; fi',
+    )
+    script = (
+        "set -euo pipefail\n"
+        'note() { printf "%s\\n" "$1"; }\n'
+        "AUTO=1\nUPSTREAM_REPO=o/r\n"
+        f"{_wizard_fn('watch_run')}\n"
+        "watch_run 7\n"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == exit_status
+    assert "refresh" not in result.stdout
+    assert "FINAL-STATUS" in result.stdout
+    # A failed run also shows its jobs, so the log names the job that failed.
+    assert ("JOBS-SUMMARY" in result.stdout) == (exit_status != 0)
+    watch = calls.read_text().splitlines()[0].split()
+    assert watch[:3] == ["run", "watch", "7"]
+    assert "--exit-status" in watch
+    assert watch[watch.index("--interval") + 1] == "30"
+
+
+def test_wizard_stops_when_no_pr_has_the_branch_as_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write(repo, "README", "x\n")
+    _commit(repo, "base")
+    _git(repo, "checkout", "-q", "-b", "feature-orca-suffix")
+    # `gh pr list --head` matches no PR, so its jq prints three empty fields.
+    env = _fake_gh(tmp_path, 'if [[ "$1" == pr ]]; then echo "  "; fi')
+    result = subprocess.run(
+        ["bash", str(WIZARD), "--auto"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 1
+    assert "No open PR in UKGovernmentBEIS/inspect_ai has the head branch" in (
+        result.stdout
+    )
+    assert "'feature-orca-suffix'" in result.stdout
