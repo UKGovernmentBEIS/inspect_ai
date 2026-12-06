@@ -98,6 +98,7 @@ from inspect_ai.log._file import (
     ReadEvalLogsProgress,
     list_eval_logs,
     read_eval_log_headers,
+    write_log_dir_file,
     write_log_dir_manifest,
     write_log_listing,
 )
@@ -1583,23 +1584,44 @@ async def _keep_alive_park(eval_set_id: str, log_dir: str) -> None:
 
 
 def eval_set_id_for_log_dir(log_dir: str, eval_set_id: str | None = None) -> str:
-    EVAL_SET_ID_FILE = ".eval-set-id"
-    fs = filesystem(log_dir)
-    eval_set_id_file = f"{log_dir}{fs.sep}{EVAL_SET_ID_FILE}"
-    if fs.exists(eval_set_id_file):
-        with file(eval_set_id_file, "r") as f:
-            eval_set_id_existing = f.read().strip()
-            if eval_set_id and eval_set_id != eval_set_id_existing:
-                raise PrerequisiteError(
-                    f"[bold]ERROR[/bold]: The eval set ID '{eval_set_id}' is not the same as the existing eval set ID '{eval_set_id_existing}'."
-                )
-            return eval_set_id_existing
+    """ID of the eval set in `log_dir`.
 
-    if not eval_set_id:
-        eval_set_id = uuid()
-    with file(eval_set_id_file, "w") as f:
-        f.write(eval_set_id)
+    An existing ID is the one in the parsed `eval-set.json`, so whatever is at
+    that name yields an ID only when it is an eval set manifest. A new ID is
+    recorded there at once, with no tasks, so a run that stops before
+    `write_eval_set_info` keeps its ID. `.eval-set-id` is written for other
+    tools and is not read.
+    """
+    fs = filesystem(log_dir)
+    location = fs.dir_location(log_dir)
+    manifest = f"{location}{fs.sep}eval-set.json"
+    existing = _recorded_eval_set_id(manifest)
+    if existing is None:
+        eval_set_id = eval_set_id or uuid()
+        write_log_dir_file(
+            manifest, to_json_safe(EvalSet(eval_set_id=eval_set_id, tasks=[]))
+        )
+    elif eval_set_id and eval_set_id != existing:
+        raise PrerequisiteError(
+            f"[bold]ERROR[/bold]: The eval set ID '{eval_set_id}' is not the same as the existing eval set ID '{existing}'."
+        )
+    else:
+        eval_set_id = existing
+    write_log_dir_file(f"{location}{fs.sep}.eval-set-id", eval_set_id.encode())
     return eval_set_id
+
+
+def _recorded_eval_set_id(manifest: str) -> str | None:
+    # read errors are raised: an ID that cannot be read must not be replaced
+    if not filesystem(manifest).exists(manifest):
+        return None
+    with file(manifest, "rb") as f:
+        contents = f.read()
+    try:
+        return EvalSet.model_validate_json(contents).eval_set_id or None
+    except ValueError:
+        logger.warning(f"'{manifest}' is not an eval set manifest and is replaced.")
+        return None
 
 
 def _resume_scan_tasks(
@@ -2767,9 +2789,7 @@ def write_eval_set_info(
 
     # form target path and write
     manifest = f"{log_dir}{fs.sep}eval-set.json"
-    eval_set_json = to_json_safe(eval_set_info)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(eval_set_json)
+    write_log_dir_file(manifest, to_json_safe(eval_set_info), fs_options)
 
 
 def read_eval_set_info(log_dir: str, fs_options: dict[str, Any] = {}) -> EvalSet | None:

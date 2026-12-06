@@ -1,5 +1,6 @@
 import contextlib
 import gc
+import gzip
 import importlib
 import json
 import logging
@@ -30,6 +31,7 @@ from test_helpers.utils import (
     skip_if_no_package,
     skip_if_trio,
     sleep_for_solver,
+    symlink_or_skip,
 )
 from typing_extensions import override
 
@@ -51,6 +53,7 @@ from inspect_ai._eval.evalset import (
     as_previous_tasks,
     epochs_changed,
     eval_set,
+    eval_set_id_for_log_dir,
     latest_completed_task_eval_logs,
     list_all_eval_logs,
     log_samples_complete,
@@ -83,6 +86,7 @@ from inspect_ai.log._file import (
     list_eval_logs,
     read_eval_log,
     write_eval_log,
+    write_log_dir_file,
     write_log_dir_manifest,
     write_log_listing,
 )
@@ -668,6 +672,433 @@ def test_log_dir_manifest_keys_relative_to_listed_names(
         assert list(keys) == [log]
 
 
+_METADATA_FILES = ["logs.json", "eval-set.json", ".eval-set-id", "listing.json"]
+
+
+def _link_metadata_file(log_dir: Path, name: str, referent_exists: bool) -> Path:
+    """Link `name` in `log_dir` to a file outside it, and return that file.
+
+    Skips where the platform does not let this user create links.
+    """
+    outside = log_dir.parent / "outside"
+    outside.mkdir(exist_ok=True)
+    referent = outside / "referent"
+    if referent_exists and not referent.exists():
+        referent.write_text("original")
+    log_dir.mkdir(exist_ok=True)
+    (log_dir / name).unlink(missing_ok=True)
+    symlink_or_skip((log_dir / name), referent)
+    return referent
+
+
+def _assert_link_not_followed(referent: Path, referent_exists: bool) -> None:
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in referent.parent.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+
+
+def _write_metadata_file(log_dir: str, name: str) -> None:
+    if name == "logs.json":
+        write_log_dir_manifest(log_dir)
+    elif name == "listing.json":
+        write_log_listing(log_dir)
+    elif name == "eval-set.json":
+        write_eval_set_info(
+            "eval-set-id",
+            log_dir,
+            tasks=[],
+            all_logs=[],
+            eval_set_args=EvalSetArgsInTaskIdentifier(config=GenerateConfig()),
+        )
+    else:
+        eval_set_id_for_log_dir(log_dir)
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize("name", _METADATA_FILES)
+def test_metadata_write_replaces_a_link(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, name, referent_exists)
+
+    _write_metadata_file(str(log_dir), name)
+
+    _assert_link_not_followed(referent, referent_exists)
+    assert not (log_dir / name).is_symlink() and (log_dir / name).is_file()
+    # a new eval set id is recorded in the manifest as well
+    written = [".eval-set-id", "eval-set.json"] if name == ".eval-set-id" else [name]
+    assert sorted(path.name for path in log_dir.iterdir()) == written
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize("name", ["logs.json", "eval-set.json", "listing.json"])
+def test_eval_set_replaces_a_linked_metadata_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = tmp_path / "outside" / "referent"
+
+    @solver
+    def link_again() -> Solver:
+        # the link is made again while the task runs. `listing.json` has
+        # been written by then, `logs.json` has not (the directory held no
+        # log), and `eval-set.json` is not written again
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if name != "eval-set.json":
+                _link_metadata_file(log_dir, name, referent_exists)
+            return state
+
+        return solve
+
+    _link_metadata_file(log_dir, name, referent_exists)
+    success, logs = eval_set(
+        Task(name="foo", dataset=[Sample(input="hi")], solver=link_again()),
+        log_dir=str(log_dir),
+        retry_attempts=0,
+        model="mockllm/model",
+        embed_viewer=name == "listing.json",
+    )
+
+    assert success and len(logs) == 1
+    _assert_link_not_followed(referent, referent_exists)
+    assert not (log_dir / name).is_symlink()
+    assert json.loads((log_dir / name).read_bytes())
+
+
+@pytest.mark.parametrize("referent_exists", [True, False])
+def test_eval_set_does_not_read_a_linked_eval_set_id(
+    tmp_path: Path, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    referent = _link_metadata_file(log_dir, ".eval-set-id", referent_exists)
+
+    success, logs = eval_set(
+        Task(name="foo", dataset=[Sample(input="hi")]),
+        log_dir=str(log_dir),
+        retry_attempts=0,
+        model="mockllm/model",
+    )
+
+    assert success
+    _assert_link_not_followed(referent, referent_exists)
+    assert not (log_dir / ".eval-set-id").is_symlink()
+    eval_set_id = logs[0].eval.eval_set_id
+    assert eval_set_id and eval_set_id != "original"
+    assert (log_dir / ".eval-set-id").read_text() == eval_set_id
+    assert eval_set_id_for_log_dir(str(log_dir)) == eval_set_id
+
+
+def _write_eval_set_json(log_dir: Path, eval_set_id: str) -> None:
+    log_dir.mkdir(exist_ok=True)
+    (log_dir / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": eval_set_id, "tasks": []})
+    )
+
+
+def test_eval_set_id_is_the_one_in_the_manifest(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    _write_eval_set_json(log_dir, "from-manifest")
+    (log_dir / ".eval-set-id").write_text("from-id-file")
+
+    assert eval_set_id_for_log_dir(str(log_dir)) == "from-manifest"
+    assert eval_set_id_for_log_dir(str(log_dir), "from-manifest") == "from-manifest"
+    # the id file is written to match, for other tools
+    assert (log_dir / ".eval-set-id").read_text() == "from-manifest"
+    with pytest.raises(PrerequisiteError, match="from-manifest"):
+        eval_set_id_for_log_dir(str(log_dir), "another-id")
+
+
+def test_eval_set_id_file_is_not_read_without_a_manifest(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / ".eval-set-id").write_text("from-id-file")
+
+    generated = eval_set_id_for_log_dir(str(log_dir))
+
+    assert generated != "from-id-file"
+    assert (log_dir / ".eval-set-id").read_text() == generated
+
+
+def test_new_eval_set_id_is_recorded_before_tasks_are(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+
+    eval_set_id = eval_set_id_for_log_dir(str(log_dir), "given-id")
+
+    assert eval_set_id == "given-id"
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.eval_set_id == "given-id" and info.tasks == []
+    assert eval_set_id_for_log_dir(str(log_dir)) == "given-id"
+    with pytest.raises(PrerequisiteError, match="given-id"):
+        eval_set_id_for_log_dir(str(log_dir), "another-id")
+
+
+def test_eval_set_keeps_its_id_after_a_run_that_fails_to_start(
+    tmp_path: Path,
+) -> None:
+    log_dir = tmp_path / "logs"
+    task = Task(name="foo", dataset=[Sample(input="hi")])
+
+    # two tasks with the same identifier fail the eval set before any task runs
+    with pytest.raises(PrerequisiteError):
+        eval_set(
+            [task, task], log_dir=str(log_dir), retry_attempts=0, model="mockllm/model"
+        )
+    first_id = (log_dir / ".eval-set-id").read_text()
+
+    success, logs = eval_set(
+        task, log_dir=str(log_dir), retry_attempts=0, model="mockllm/model"
+    )
+
+    assert success and logs[0].eval.eval_set_id == first_id
+
+
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_eval_set_id_is_not_taken_from_a_linked_id_file(
+    tmp_path: Path, link: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    referent = tmp_path / "referent"
+    referent.write_text("original")
+    if link == "symbolic":
+        symlink_or_skip(log_dir / ".eval-set-id", referent)
+    else:
+        os.link(referent, log_dir / ".eval-set-id")
+
+    eval_set_id = eval_set_id_for_log_dir(str(log_dir))
+
+    assert eval_set_id != "original"
+    assert referent.read_text() == "original"
+    assert "original" not in caplog.text
+
+
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_linked_manifest_gives_an_id_only_when_it_is_a_manifest(
+    tmp_path: Path, link: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    referent = tmp_path / "referent"
+
+    def link_manifest(content: str) -> None:
+        referent.write_text(content)
+        (log_dir / "eval-set.json").unlink(missing_ok=True)
+        if link == "symbolic":
+            symlink_or_skip(log_dir / "eval-set.json", referent)
+        else:
+            os.link(referent, log_dir / "eval-set.json")
+
+    # any other file gives nothing, is not changed and is not quoted
+    link_manifest("original")
+    eval_set_id = eval_set_id_for_log_dir(str(log_dir))
+    assert eval_set_id != "original"
+    assert referent.read_text() == "original"
+    assert "original" not in caplog.text
+    assert (log_dir / "eval-set.json").is_file()
+    assert not (log_dir / "eval-set.json").is_symlink()
+
+    # another eval set's manifest gives that eval set's id
+    link_manifest(json.dumps({"eval_set_id": "other-set", "tasks": []}))
+    assert eval_set_id_for_log_dir(str(log_dir)) == "other-set"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"eval_set_id": "trunc', "[]", '{"tasks": []}', b"\xff\xfe".decode("latin-1")],
+)
+def test_eval_set_id_is_new_when_the_manifest_is_not_one(
+    tmp_path: Path, content: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "eval-set.json").write_text(content, encoding="latin-1")
+
+    assert eval_set_id_for_log_dir(str(log_dir), "given-id") == "given-id"
+    assert "is not an eval set manifest" in caplog.text
+    assert content not in caplog.text
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.eval_set_id == "given-id"
+
+
+def test_empty_eval_set_id_in_the_manifest_is_no_id(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    _write_eval_set_json(log_dir, "")
+
+    assert eval_set_id_for_log_dir(str(log_dir), "given-id") == "given-id"
+    assert eval_set_id_for_log_dir(str(log_dir)) == "given-id"
+
+
+def test_manifest_that_cannot_be_read_is_an_error(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    (log_dir / "eval-set.json").mkdir(parents=True)
+
+    with pytest.raises(OSError):
+        eval_set_id_for_log_dir(str(log_dir))
+    assert (log_dir / "eval-set.json").is_dir()
+    assert not (log_dir / ".eval-set-id").exists()
+
+
+def test_failed_check_for_a_manifest_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log_dir = tmp_path / "logs"
+    _write_eval_set_json(log_dir, "recorded-id")
+
+    def exists(self: Any, path: str, **kwargs: Any) -> bool:
+        raise PermissionError("not authorized")
+
+    monkeypatch.setattr("fsspec.implementations.local.LocalFileSystem.exists", exists)
+    with pytest.raises(PermissionError):
+        eval_set_id_for_log_dir(str(log_dir))
+    monkeypatch.undo()
+
+    # the recorded id is kept and no id file is written
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.eval_set_id == "recorded-id"
+    assert not (log_dir / ".eval-set-id").exists()
+
+
+def test_eval_set_id_files_for_a_log_dir_with_a_trailing_separator() -> None:
+    root = f"memory://eval-set-id-{os.getpid()}"
+    fs = filesystem(root)
+    try:
+        eval_set_id = eval_set_id_for_log_dir(f"{root}/logs/", "given-id")
+
+        assert eval_set_id == "given-id"
+        assert fs.read_bytes(f"{root}/logs/.eval-set-id") == b"given-id"
+        assert fs.exists(f"{root}/logs/eval-set.json")
+        assert eval_set_id_for_log_dir(f"{root}/logs") == "given-id"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            fs.fs.rm(root, recursive=True)
+
+
+def test_metadata_files_are_written_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    for name in _METADATA_FILES:
+        _write_metadata_file(str(log_dir), name)
+
+    assert log_dir.is_symlink()
+    assert sorted(path.name for path in real.iterdir()) == sorted(_METADATA_FILES)
+    assert eval_set_id_for_log_dir(str(log_dir)) == (real / ".eval-set-id").read_text()
+
+
+def test_metadata_files_are_written_where_the_log_dir_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a percent sequence in a directory name is part of the name
+    log_dir = tmp_path / "logs%20dir"
+    monkeypatch.chdir(tmp_path)
+
+    for name in _METADATA_FILES:
+        _write_metadata_file("logs%20dir", name)
+
+    assert sorted(path.name for path in log_dir.iterdir()) == sorted(_METADATA_FILES)
+    assert [path.name for path in tmp_path.iterdir()] == ["logs%20dir"]
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.eval_set_id == "eval-set-id"
+    assert eval_set_id_for_log_dir(str(log_dir)) == eval_set_id_for_log_dir(
+        "logs%20dir"
+    )
+
+
+def test_log_dir_file_write_matches_a_plain_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a new file gets the mode a plain open gives it, in a directory that
+    # is created as a plain open through `file()` creates it
+    write_log_dir_file(str(tmp_path / "made" / "new"), b"{}")
+    (tmp_path / "plain").write_bytes(b"{}")
+    assert (tmp_path / "made" / "new").read_bytes() == b"{}"
+    assert (tmp_path / "made" / "new").stat().st_mode == (
+        tmp_path / "plain"
+    ).stat().st_mode
+    assert [path.name for path in (tmp_path / "made").iterdir()] == ["new"]
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    write_log_dir_file("~/home/name", b"{}")
+    assert (tmp_path / "home" / "name").read_bytes() == b"{}"
+
+    with pytest.raises(FileNotFoundError):
+        write_log_dir_file(
+            str(tmp_path / "missing" / "name"), b"{}", {"auto_mkdir": False}
+        )
+    assert not (tmp_path / "missing").exists()
+
+
+def test_log_dir_file_write_honours_fs_options_that_change_the_open(
+    tmp_path: Path,
+) -> None:
+    write_log_dir_file(str(tmp_path / "packed"), b"{}", {"compression": "gzip"})
+    assert gzip.decompress((tmp_path / "packed").read_bytes()) == b"{}"
+
+    path = str(tmp_path / "name")
+    options = {"protocol": "memory"}
+    try:
+        write_log_dir_file(path, b"bytes", options)
+        assert filesystem(path, options).read_bytes(path) == b"bytes"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            filesystem(path, options).fs.rm(path)
+    assert not (tmp_path / "name").exists()
+
+
+def test_log_dir_file_write_tries_a_refused_rename_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows refuses the rename while another handle has the file open
+    target = tmp_path / "logs.json"
+    refusals = 0
+    replace = os.replace
+
+    def refuse_then_replace(src: str, dst: str) -> None:
+        nonlocal refusals
+        if refusals > 0:
+            refusals -= 1
+            raise PermissionError("in use")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", refuse_then_replace)
+    monkeypatch.setattr("inspect_ai.log._file.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 3)
+
+    refusals = 2
+    write_log_dir_file(str(target), b"{}")
+    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
+
+    refusals = 3
+    with pytest.raises(PermissionError):
+        write_log_dir_file(str(target), b"[]")
+    assert target.read_bytes() == b"{}"
+    assert [path.name for path in tmp_path.iterdir()] == ["logs.json"]
+
+    # elsewhere a refused rename is an error at once
+    monkeypatch.setattr("inspect_ai.log._file._WRITE_ATTEMPTS", 1)
+    refusals = 1
+    with pytest.raises(PermissionError):
+        write_log_dir_file(str(target), b"[]")
+    assert refusals == 0
+
+
+def test_log_dir_file_write_on_a_filesystem_that_is_not_local() -> None:
+    path = f"memory://log-dir-file-{os.getpid()}/name"
+    try:
+        write_log_dir_file(path, b"bytes")
+        assert filesystem(path).read_bytes(path) == b"bytes"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            filesystem(path).fs.rm(path)
+
+
 def test_eval_set_retry_in_same_second_does_not_clobber_failed_log() -> None:
     """The retry's log must not collide with the failed log's filename.
 
@@ -929,8 +1360,12 @@ def test_eval_set_refuses_a_log_dir_holding_shards(tmp_path: Path, option: str) 
         # listed local names use forward slashes, also on Windows
         assert companion.as_posix() in str(raised.value)
     assert "inspect log merge-shards" in str(raised.value)
-    # no log, manifest, viewer or scan output; the eval set id comes first
-    assert _files_below(log_dir) - {Path(".eval-set-id")} == files
+    # no log, log listing, viewer or scan output; the eval set id is recorded first,
+    # in `eval-set.json` and `.eval-set-id`
+    recorded_id = {Path(".eval-set-id"), Path("eval-set.json")}
+    assert _files_below(log_dir) - recorded_id == files
+    info = read_eval_set_info(str(log_dir))
+    assert info is not None and info.tasks == []
 
 
 def test_eval_set_accepts_log_dir_after_delete_shards(tmp_path: Path) -> None:
