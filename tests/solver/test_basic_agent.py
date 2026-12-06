@@ -1,14 +1,25 @@
 import pytest
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ScoreEvent
 from inspect_ai.log import EvalLog
 from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
 from inspect_ai.model._model_output import ModelUsage
-from inspect_ai.scorer import Score, Scorer, Target, accuracy, includes, scorer
+from inspect_ai.scorer import (
+    CORRECT,
+    INCORRECT,
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    includes,
+    match,
+    scorer,
+)
 from inspect_ai.solver import Solver, TaskState, basic_agent, solver, system_message
 from inspect_ai.solver._solver import Generate
-from inspect_ai.tool import Tool, tool
+from inspect_ai.tool import Tool, ToolCall, tool
 
 
 @tool
@@ -40,6 +51,56 @@ AGENT_CONTINUE_MESSAGE = "Please proceed."
 
 AGENT_SUBMIT_TOOL_NAME = "agent_submit"
 AGENT_SUBMIT_TOOL_DESCRIPTION = "Submit an answer."
+
+
+@pytest.mark.parametrize(
+    ("message_limit", "parallel", "answer", "attempts", "expected_limit"),
+    [
+        pytest.param(5, False, "42", 1, "message", id="single-submit"),
+        pytest.param(6, True, "42", 1, "message", id="parallel-submit"),
+        pytest.param(5, False, "41", 2, "message", id="incorrect-with-attempts"),
+        pytest.param(6, False, "42", 1, None, id="within-limit"),
+        pytest.param(5, False, None, 1, "message", id="no-submit"),
+    ],
+)
+async def test_basic_agent_submit_at_message_limit(
+    message_limit: int,
+    parallel: bool,
+    answer: str | None,
+    attempts: int,
+    expected_limit: str | None,
+) -> None:
+    model_name = "mockllm/model"
+    arguments = {"x": 6, "y": 36}
+    first = ModelOutput.for_tool_call(model_name, "addition", arguments, content="")
+    last = (
+        ModelOutput.for_tool_call(model_name, "addition", arguments, content="working")
+        if answer is None
+        else ModelOutput.for_tool_call(
+            model_name, "submit", {"answer": answer}, content=""
+        )
+    )
+    if parallel:
+        assert last.message.tool_calls is not None
+        last.message.tool_calls.insert(
+            0, ToolCall(id="extra", function="addition", arguments=arguments)
+        )
+    task = Task(
+        dataset=[Sample(input="What is 6 + 36?", target="42")],
+        solver=basic_agent(tools=[addition()], max_attempts=attempts),
+        scorer=match(),
+        message_limit=message_limit,
+    )
+    model = get_model(model_name, custom_outputs=[first, last])
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert (sample.limit.type if sample.limit else None) == expected_limit
+    assert sample.output.completion == (answer if answer is not None else "working")
+    assert sample.scores
+    assert sample.scores["match"].value == (CORRECT if answer == "42" else INCORRECT)
+    assert sum(isinstance(event, ScoreEvent) for event in sample.events) == 1
 
 
 def run_basic_agent(

@@ -213,9 +213,8 @@ def basic_agent(
                             state.tools,
                             max_output=max_tool_output,
                         )
-                        state.messages.extend(tool_results)
-
-                        # was an answer submitted?
+                        # Preserve the answer for scoring if appending
+                        # the tool results exceeds the message limit.
                         answer = submission(tool_results)
                         if answer is not None:
                             if submit_append:
@@ -225,6 +224,8 @@ def basic_agent(
                             else:
                                 state.output.completion = answer
 
+                        state.messages.extend(tool_results)
+                        if answer is not None:
                             # exit if we are at max_attempts
                             attempts += 1
                             if attempts >= max_attempts:

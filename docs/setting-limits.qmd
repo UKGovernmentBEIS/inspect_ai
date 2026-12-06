@@ -106,7 +106,7 @@ def intercode_ctf():
     )
 ```
 
-This sets a limit of 30 total messages in a conversation before the model is forced to give up. At that point, whatever `output` happens to be in the `TaskState` will be scored (presumably leading to a score of incorrect).
+This sets a limit of 30 total messages in a conversation before the model is forced to give up. At that point, the `output` in the `TaskState` is scored. If appending tool results exceeds the message limit after `react()` or `basic_agent()` has received a submission, the submitted answer is used for scoring and the sample still records the message limit.
 
 ### Token Limit
 
