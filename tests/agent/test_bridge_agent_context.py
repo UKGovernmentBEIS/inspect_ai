@@ -767,8 +767,14 @@ async def test_utility_request_outside_the_solve_is_setup() -> None:
     assert [event.origin for event in events] == ["setup"]
 
 
-async def test_utility_request_is_a_utility_span_in_the_timeline() -> None:
-    """A utility call sharing the agent's system prompt and making tool calls."""
+@pytest.mark.parametrize("calls_tools", [False, True])
+async def test_utility_request_is_a_utility_span_in_the_timeline(
+    calls_tools: bool,
+) -> None:
+    """A utility call sharing the agent's system prompt: a utility span, unless it makes tool calls.
+
+    Its classification comes from the bridged request, which the sandbox can shape, so a utility call that makes tool calls stays on the main thread rather than being hidden.
+    """
     from inspect_ai._sentinel._scope import sentinel_solving
     from inspect_ai.event import SpanBeginEvent, SpanEndEvent, timeline_build
     from inspect_ai.event._timeline import TimelineEvent, TimelineSpan
@@ -794,7 +800,7 @@ async def test_utility_request_is_a_utility_span_in_the_timeline() -> None:
         "mockllm/model",
         custom_outputs=[
             reply("", "c1"),
-            reply("", "u1"),
+            reply("", "u1") if calls_tools else reply("A summary.", None),
             reply("done", None),
         ],
     )
@@ -841,10 +847,10 @@ async def test_utility_request_is_a_utility_span_in_the_timeline() -> None:
 
     events = [*first, *utility, *second]
     assert [event.origin for event in events] == ["agent", "utility", "agent"]
-    assert utility[0].output.message.tool_calls
-    assert build(events) == [utility[0].uuid]
-    # recorded as an agent turn (as before), the shared system prompt and its
-    # tool calls leave it on the main thread
+    assert bool(utility[0].output.message.tool_calls) == calls_tools
+    assert build(events) == ([] if calls_tools else [utility[0].uuid])
+    # recorded as an agent turn (as before), the shared system prompt leaves it
+    # on the main thread
     as_agent = [event.model_copy(update={"origin": "agent"}) for event in events]
     assert build(as_agent) == []
 

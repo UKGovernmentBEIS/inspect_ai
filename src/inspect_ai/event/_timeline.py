@@ -1978,7 +1978,8 @@ def _wrap_utility_events(
     ``inputs.outside``, is utility and never sets the primary prompt. A call
     recorded as ``"agent"`` goes through the rules above, as a call with no
     ``origin`` does, since a bridged agent's warm-ups and helper calls are
-    recorded as ``"agent"``.
+    recorded as ``"agent"``. So does a ``"utility"`` call that makes tool
+    calls (``_may_be_turn``).
 
     With `turns` (replay's log driver only: `_continuity`), where calls
     record no ``origin`` and one of a conversation's calls continues another,
@@ -2089,9 +2090,14 @@ def is_utility_wrapper(span: TimelineSpan) -> bool:
 
 
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:
-    """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`."""
+    """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`.
+
+    A `"utility"` call that makes tool calls may be a turn too: its classification comes from the bridged request, which the sandbox can shape, so it judges such a call as it would an `"agent"` one rather than hiding a call that acts.
+    """
     if event.origin is None:
         return id(event) not in inputs.outside
+    if event.origin == "utility":
+        return _has_tool_calls(event)
     return is_agent_turn(event.origin)
 
 

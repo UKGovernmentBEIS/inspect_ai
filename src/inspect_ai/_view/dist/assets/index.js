@@ -85397,7 +85397,8 @@ function eventToNode(event) {
 * A call whose recorded `origin` is not "agent" is utility and never sets
 * the primary prompt. A call recorded as "agent" goes through the rules
 * above, as a call with no `origin` does, since a bridged agent's warm-ups
-* and helper calls are recorded as "agent".
+* and helper calls are recorded as "agent". So does a "utility" call that
+* makes tool calls (mayBeTurn).
 *
 * Operates recursively on the entire span tree.
 */ function wrapUtilityEvents(agent) {
@@ -85449,7 +85450,13 @@ function eventToNode(event) {
 }
 /**
 * An agent turn by its recorded origin, or a call that records none.
+*
+* A "utility" call that makes tool calls may be a turn too: its
+* classification comes from the bridged request, which the sandbox can
+* shape, so it is judged as an "agent" call would be rather than hiding a
+* call that acts.
 */ function mayBeTurn(event) {
+	if (event.origin === "utility") return hasToolCalls(event);
 	return event.origin == null || isAgentTurn(event.origin);
 }
 function isWarmupCall(event) {

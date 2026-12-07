@@ -10090,8 +10090,9 @@ def test_a_bridged_utility_call_replays_in_its_conversation_with_a_stored_timeli
 ) -> None:
     log, seen = r7_bridged_utility_log(backend, monkeypatch)
     stored = timeline_build(logged_sample(log).events)
-    # the timeline shows the utility call in a span of its own
-    assert len(r7_utility_wrappers(stored)) == 1
+    # the utility call calls a tool, so the timeline keeps it in its agent's
+    # span rather than a utility span of its own
+    assert len(r7_utility_wrappers(stored)) == 0
     # the steps replayed with the stored timeline fall into the conversations
     # they ran in: the utility call's with its agent's
     live = r7_conversations(assert_replay_rebuilds_bridge_steps(log, seen))
