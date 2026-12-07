@@ -178,10 +178,11 @@ model (`ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py`).
   Compaction has no rejections: a provider that cannot compact raises.
 - **Not checked.** A cache hit (nothing was dispatched); calls with cost
   suspended; and an output a sentinel sidecar produces in place of a
-  provider reply, either before the request is sent or in place of a
-  provider error that ended a sent call (`refused_output()` and
-  `refusal_after_error()` in `src/inspect_ai/_sentinel/_sidecar/_act.py`,
-  reached from `Model._generate_prepared()`), whose billed usage is
+  provider reply, either when the sidecar answers the request with its
+  refusal (`refused_output()`, from `Model._generate()`) or in place of an
+  error that ended a sent call (`refusal_after_error()`, from
+  `Model._generate_prepared()`; both in
+  `src/inspect_ai/_sentinel/_sidecar/_act.py`), whose billed usage is
   charged when the sidecar reports it and otherwise nothing. The reply a
   provider returns to a paused call that the sidecar resends is a provider
   reply and is checked.
