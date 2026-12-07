@@ -14,6 +14,7 @@ from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope
 from inspect_ai._util.content import ContentData, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.event import CompactionEvent, Event, ModelEvent
+from inspect_ai.log import EvalSample
 from inspect_ai.log._recover._reconstruct import MessageAccumulator
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
@@ -30,6 +31,7 @@ from inspect_ai.model._compaction._compaction import compaction
 from inspect_ai.model._compaction.auto import CompactionAuto
 from inspect_ai.model._compaction.edit import CompactionEdit
 from inspect_ai.model._compaction.native import CompactionNative
+from inspect_ai.model._compaction.types import CompactionStrategy
 from inspect_ai.model._model import (
     CompactionNotApplied,
     CompactionResponseUnusable,
@@ -846,6 +848,101 @@ async def test_anthropic_auto_fallback_counts_both_calls_once() -> None:
     assert limit.usage == tokens(native) + tokens(summary)
 
 
+# --- live provider tests: the events and usage of a real compaction ---
+
+
+def _compact_in_eval(
+    model: str, strategy: CompactionStrategy, messages: list[ChatMessage]
+) -> EvalSample:
+    """Run one forced compaction of `messages` as a sample's only model work."""
+
+    @solver
+    def compact_once() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            handler = compaction(strategy, prefix=[], model=get_model())
+            await handler.compact_input(messages, force=True)
+            return state
+
+        return solve
+
+    log = eval(Task(dataset=[Sample(input="hi")], solver=compact_once()), model=model)[
+        0
+    ]
+    assert log.status == "success", log.error
+    assert log.samples
+    return log.samples[0]
+
+
+def _compaction_calls(sample: EvalSample) -> tuple[CompactionEvent, list[ModelEvent]]:
+    """The sample's one compaction and the model calls it links, checked against the sample.
+
+    The linked calls are the sample's only model events, each a completed
+    compaction request with its usage and raw call, and together they
+    account for all of the sample's model usage.
+    """
+    (event,) = _compaction_events(sample.events)
+    assert event.metadata is not None
+    assert "error" not in event.metadata
+    calls = _by_id(sample.events, event.metadata["model_events"])
+    assert calls == _model_events(sample.events)
+    usages: list[ModelUsage] = []
+    for call in calls:
+        assert call.origin == "compaction"
+        assert call.pending is None
+        assert call.call is not None
+        assert call.call.request and call.call.response
+        assert call.output.usage is not None and call.output.usage.total_tokens > 0
+        usages.append(call.output.usage)
+    (usage,) = sample.model_usage.values()
+    assert usage.input_tokens == sum(u.input_tokens for u in usages)
+    assert usage.output_tokens == sum(u.output_tokens for u in usages)
+    assert usage.total_tokens == sum(u.total_tokens for u in usages)
+    return event, calls
+
+
+@skip_if_no_openai
+def test_openai_live_native_compaction_logs_its_request() -> None:
+    sample = _compact_in_eval(
+        "openai/gpt-5.4-mini", CompactionNative(), _sample_messages()
+    )
+    event, (request,) = _compaction_calls(sample)
+    assert request.error is None
+    assert request.output.empty
+    assert event.tokens_after is not None
+
+
+@skip_if_no_anthropic
+def test_anthropic_live_native_compaction_logs_its_request() -> None:
+    # just over Anthropic's 50k-token minimum, so compaction triggers
+    sample = _compact_in_eval(
+        "anthropic/claude-haiku-5-5", CompactionNative(), _long_messages(pairs=10)
+    )
+    event, (request,) = _compaction_calls(sample)
+    assert request.error is None
+    assert request.output.empty
+    assert request.call is not None
+    request_body = cast(dict[str, Any], request.call.request)
+    (edit,) = request_body["extra_body"]["context_management"]["edits"]
+    assert edit["type"] == "compact_20260112"
+    assert event.tokens_after is not None
+
+
+@skip_if_no_anthropic
+def test_anthropic_live_auto_falls_back_when_compaction_does_not_trigger() -> None:
+    """A billed native call that did not trigger counts its usage; the summary follows."""
+    # short, and ending with a user message (no assistant prefill)
+    messages = _sample_messages() + [ChatMessageUser(content="Please continue.")]
+    sample = _compact_in_eval("anthropic/claude-haiku-5-5", CompactionAuto(), messages)
+    event, (native, summary) = _compaction_calls(sample)
+    assert native.error is not None and "did not trigger" in native.error
+    assert native.output.empty
+    assert summary.error is None
+    assert not summary.output.empty
+    assert event.metadata is not None
+    assert event.metadata["strategy_applied"] == "CompactionSummary"
+    assert "did not trigger" in event.metadata["fallback_reason"]
+
+
 # --- _compaction_from_message tests ---
 
 
@@ -925,11 +1022,12 @@ def test_compaction_from_content_data_with_non_string_content(
     assert result["content"] is None
 
 
-def _long_messages() -> list[ChatMessage]:
+def _long_messages(pairs: int = 30) -> list[ChatMessage]:
     """Create a message list with enough tokens to meet the minimum compaction threshold.
 
     Anthropic requires minimum 50k tokens for compaction trigger.
-    With trigger at 90%, we need ~56k tokens total.
+    With trigger at 90%, we need ~56k tokens total. Each pair is about 5.8k
+    tokens for Claude: 10 pairs are about 58k.
     """
     # Each repetition is ~20 tokens, so 100 reps = ~2000 tokens per message
     long_text = (
@@ -939,8 +1037,7 @@ def _long_messages() -> list[ChatMessage]:
     messages: list[ChatMessage] = [
         ChatMessageSystem(content="You are a helpful assistant.", id="sys1"),
     ]
-    # 30 pairs * ~4000 tokens per pair = ~120k tokens (well above 56k minimum)
-    for i in range(30):
+    for i in range(pairs):
         messages.append(ChatMessageUser(content=long_text, id=f"user_{i}"))
         messages.append(
             ChatMessageAssistant(content=f"Response {i}: {long_text}", id=f"asst_{i}")
