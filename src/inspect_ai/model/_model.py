@@ -1290,6 +1290,7 @@ class Model:
                         through_sidecar.mode,
                         prepared.input,
                         config.timeout,
+                        connection,
                     )
                     if through_sidecar is not None
                     else contextlib.nullcontext()
