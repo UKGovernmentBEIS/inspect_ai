@@ -240,6 +240,7 @@ class ActiveSample:
         self._interrupt_action: SampleCancelAction | None = None
         self._limit_exceeded_error: LimitExceededError | None = None
         self._sentinel_failure: Exception | None = None
+        self._solve_ended = False
         # One-shot terminal signal (see `terminal` / `wait_terminal`).
         # Created lazily on first wait — anyio.Event() needs a running async
         # context — and set by whichever terminal transition fires first
@@ -468,10 +469,11 @@ class ActiveSample:
         for a working limit; the runner records the kept failure as the
         sample's error once the group has exited. Cancellation reaches every
         later checkpoint in the attempt, so code that catches the failure as
-        an `Exception` can't carry on. Later failures change nothing.
+        an `Exception` can't carry on. Later failures change nothing, and
+        neither does one raised once the solve has ended (`solve_ended`).
         `on_interrupt` is not fired: no `InterruptEvent` source describes it.
         """
-        if self._sentinel_failure is not None:
+        if self._sentinel_failure is not None or self._solve_ended:
             return
         self._sentinel_failure = failure
         self._fire_terminal()
@@ -513,6 +515,19 @@ class ActiveSample:
     @property
     def sentinel_failure(self) -> Exception | None:
         return self._sentinel_failure
+
+    def solve_ended(self) -> None:
+        """Mark the attempt's solve as over, before scoring and cleanup.
+
+        From here a sentinel failure neither ends the attempt nor refuses its
+        steps (`sentinel_failed`): what the sample still runs (scoring and end
+        hooks, task cleanup) behaves as it does for a sample with no failure.
+        """
+        self._solve_ended = True
+
+    @property
+    def solve_has_ended(self) -> bool:
+        return self._solve_ended
 
 
 def init_active_samples() -> None:

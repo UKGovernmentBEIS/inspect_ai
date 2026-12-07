@@ -2308,6 +2308,43 @@ def test_task_cleanup_runs_its_tools_after_a_sentinel_failure(failed: str) -> No
         assert checks == ["counted_addition", "counted_addition"]
 
 
+def test_end_hooks_run_their_tools_after_a_sentinel_failure() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleAttemptEnd, SampleEnd, hooks
+
+    released: list[str] = []
+    finished: list[str] = []
+
+    async def release(hook: str) -> None:
+        await execute_tools([counted_call(hook, 1, 2)], [counted_addition(released)])
+        finished.append(hook)
+
+    @hooks(name="d3_end_runs_a_tool", description="runs a tool as a sample ends")
+    class EndRunsATool(Hooks):
+        async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+            await release("attempt_end")
+
+        async def on_sample_end(self, data: SampleEnd) -> None:
+            await release("sample_end")
+
+    try:
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=d3_generates_once(),
+            sentinel=[d3_fails_a_turn()],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_end_runs_a_tool", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the solve is over: the hooks' tool calls are not refused
+    assert released == ["1+2", "1+2"]
+    assert finished == ["attempt_end", "sample_end"]
+
+
 def test_a_sentinel_failure_in_an_attempt_start_hook_cancels_the_attempt() -> None:
     from inspect_ai._util.registry import _registry
     from inspect_ai.hooks import Hooks, SampleAttemptStart, hooks

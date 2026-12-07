@@ -51,11 +51,7 @@ from inspect_ai._display.core.display import TaskCancel, TaskDisplayMetric
 from inspect_ai._eval.task.scan import Scanners
 from inspect_ai._sentinel._config import SentinelProxy, SentinelRoot
 from inspect_ai._sentinel._context import SentinelFailure
-from inspect_ai._sentinel._scope import (
-    sentinel_scope,
-    sentinel_solving,
-    sentinel_task_cleanup,
-)
+from inspect_ai._sentinel._scope import sentinel_scope, sentinel_solving
 from inspect_ai._sentinel._sidecar._call import end_sidecar_sample
 from inspect_ai._sentinel._sidecar._endpoint import Sidecar
 from inspect_ai._sentinel._sidecar._state import (
@@ -3700,6 +3696,7 @@ async def _task_run_sample_attempt(
 
                     # mark completed
                     state.completed = True
+                    active.solve_ended()
 
                     # set timeout for scoring. if the original timeout was hit we still
                     # want to provide opportunity for scoring, but we don't necessarily
@@ -3844,8 +3841,7 @@ async def _task_run_sample_attempt(
                             if cleanup is not None:
                                 with anyio.CancelScope(shield=True):
                                     try:
-                                        with sentinel_task_cleanup():
-                                            await cleanup(state)
+                                        await cleanup(state)
                                     except Exception as ex:
                                         py_logger.warning(
                                             f"Exception occurred during task cleanup: {ex}",

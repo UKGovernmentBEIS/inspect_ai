@@ -114,7 +114,7 @@ from ._provenance import (
     keep_reviews,
     result_digest,
 )
-from ._scope import BRIDGE_CHECK_SPAN, in_task_cleanup, sentinel_scope
+from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
 from ._stats import sample_tally
 from ._steps import (
     ConversationRecord,
@@ -186,14 +186,15 @@ async def _refuse_once_failed() -> None:
     running monitors or recording another failure. Nothing is awaited until a
     failure is kept.
 
-    The task's cleanup is not refused: it runs after the attempt has ended,
-    to release what the sample holds, and the failure is already the sample's
-    error. Its steps are checked as they are for a sample with no failure.
+    Only the solve is refused. What runs in the sample after it (scoring
+    and end hooks, task cleanup) is checked as for a sample with no failure:
+    the failure is already the sample's error, and that work releases what
+    the sample holds.
     """
-    if in_task_cleanup():
-        return
     active = sample_active()
-    failure = active.sentinel_failure if active is not None else None
+    if active is None or active.solve_has_ended:
+        return
+    failure = active.sentinel_failure
     if isinstance(failure, SentinelFailure):
         await checkpoint()
         raise SentinelFailure(failure.error) from failure.error
