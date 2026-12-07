@@ -2609,6 +2609,8 @@ def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
     # error. So it fetches the error again, and the call fails with the
     # provider's error. The provider is not called again.
     assert sample.error is not None and "403" in sample.error.message
+    # the whole error: the cut-off copy ends before its message
+    assert "Refused." in sample.error.message
     assert len(stand_in.judged_reply_requests) >= 2
     assert len(stand_in.model_calls) == 2
 

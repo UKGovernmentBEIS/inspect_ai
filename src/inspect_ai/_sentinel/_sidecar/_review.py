@@ -296,11 +296,11 @@ async def finish_paused_call(
                 )
             )
             if marked != error_try:
-                # The response is not the provider's error that Inspect tried
-                # to fetch, because it lacks the sidecar's header for that
-                # try. It is the sidecar's own refusal, which the provider's
-                # code may even have read as a reply. Inspect ignores it and
-                # gets the state again.
+                # The response is not the whole provider's error that Inspect
+                # tried to fetch. It lacks the sidecar's header for that try,
+                # as the sidecar's own refusal does, which the provider's code
+                # may even have read as a reply. Or its body was cut off.
+                # Inspect ignores it and gets the state again.
                 latest = _LatestError(
                     status=status_code_of(error) if error is not None else None,
                     from_later_send=True,
