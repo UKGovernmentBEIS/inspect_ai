@@ -23,6 +23,7 @@ from dataclasses import replace
 from functools import partial, reduce
 from pathlib import Path
 from typing import Any, ClassVar, Literal, NamedTuple
+from unittest.mock import patch
 
 import anyio
 import pytest
@@ -163,6 +164,7 @@ from inspect_ai.scorer import (
     Scorer,
     Target,
     includes,
+    match,
     mean,
     scorer,
 )
@@ -567,6 +569,47 @@ def rescore_setup(action: str) -> Setup:
     return run
 
 
+def eval_set_setup(store: MotoStore, log_dir: Path, failures: Path) -> bool:
+    """eval_set() with no retries; the eval_set_retry row runs its retry."""
+    success, _ = eval_set(
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")], scorer=includes()
+        ),
+        log_dir=str(log_dir),
+        model="mockllm/model",
+        display="none",
+        retry_attempts=0,
+        tamper_evident_store=store.url,
+    )
+    return success
+
+
+def score_api_setup(action: ScoreAction) -> Setup:
+    """The Python score() of the log, written back with write_eval_log()."""
+
+    def run(store: MotoStore, log_dir: Path, failures: Path) -> bool:
+        assert plain_setup(store, log_dir, failures)
+        (info,) = list_eval_logs(str(log_dir))
+        log = read_eval_log(info)
+        nonce = eval_nonce(store, log.eval.eval_id)
+        with patch.dict(os.environ, {RESCORE_NONCE_ENV: nonce}):
+            try:
+                scored = score(
+                    log,
+                    match(),
+                    action=action,
+                    display="none",
+                    tamper_evident_store=store.url,
+                )
+            except TamperEvidentStoreError:
+                return False
+        write_eval_log(scored, log.location)
+        return True
+
+    return run
+
+
+SCORE_ACTIONS: list[ScoreAction] = ["append", "overwrite"]
 MODEL = sample_write("1")
 TOOL = sample_write("2")
 SECOND_MODEL = sample_write("2")
@@ -574,6 +617,7 @@ SAMPLE_CLOSING = sample_write(CLOSING)
 
 SETUPS: list[tuple[str, Setup, list[Failure]]] = [
     ("plain", plain_setup, [MODEL, SAMPLE_CLOSING, eval_closing_write()]),
+    ("eval_set", eval_set_setup, [MODEL, SAMPLE_CLOSING, eval_closing_write()]),
     (
         "host_tool",
         host_tool_setup,
@@ -622,6 +666,16 @@ SETUPS: list[tuple[str, Setup, list[Failure]]] = [
             [rescore_write("start"), rescore_write("sample"), rescore_write("closing")],
         )
         for action in ["append", "overwrite"]
+    ),
+    # the CLI's rescore rows and these share score_async, which writes the
+    # store; score() is sync and its caller writes the .eval file
+    *(
+        (
+            f"score_api_{action}",
+            score_api_setup(action),
+            [rescore_write("start"), rescore_write("sample"), rescore_write("closing")],
+        )
+        for action in SCORE_ACTIONS
     ),
 ]
 
@@ -4701,3 +4755,38 @@ def test_unsupported_added_task_refused(
                 del _registry["hooks:tamper_enqueue_on_run_start"]
     assert runs == []
     assert tamper_check(evalhost_env, tmp_path).findings == []
+
+
+def test_task_retry_attempts_after_failed_write_has_no_findings(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    refuse_puts: Callable[[Refuse], list[str]],
+) -> None:
+    """A failed write stops the first eval, and task_retry_attempts starts a new one.
+
+    The first eval's s0 attempt has no closing record: it is listed as
+    stopped, and the retry, which runs s0 again, settles it. No findings.
+    """
+    evals = refuse_puts(sample_write("1").refuse)
+    (log,) = eval(
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")], scorer=includes()
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        task_retry_attempts=1,
+        tamper_evident_store=evalhost_env.url,
+    )
+    first, retry = evals
+    assert log.eval.eval_id == retry
+    assert log.status == "success", log.error
+    failed = _eval_log(tmp_path, first)
+    assert failed.status == "error"
+    assert failed.error and f"refused {first}/s0.1/1/1" in failed.error.message
+
+    report = tamper_check(evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.stopped == [f"{first}/s0.1/1"], report
+    assert report.inconclusive_evals == [], report
+    assert report.inconclusive_samples == [], report
