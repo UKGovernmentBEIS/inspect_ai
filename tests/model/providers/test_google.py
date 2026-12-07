@@ -4113,6 +4113,7 @@ async def test_dropped_connection_is_retried_by_inspect(
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
 
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     async with server:
