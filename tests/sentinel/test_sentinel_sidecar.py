@@ -4798,6 +4798,44 @@ def test_a_refusal_of_an_unpriced_model_under_a_cost_limit_is_not_recovered() ->
     assert _registered(stand_in, "request_result") == []
 
 
+def test_a_sidecars_refusal_without_billed_usage_goes_on_under_a_cost_limit() -> None:
+    # the refusal output is the sidecar's, not a provider reply, so a cost
+    # limit does not require usage of it
+    withheld = {
+        "message": _turn_json(("call_1", None)),
+        "results": {"call_1": "Tokyo is not allowed."},
+        "redacted": ["call_1"],
+    }
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(status=400, judgment={"outcome": "reject", "withheld": withheld}),
+            Turn(text="I can't look that up."),
+        ]
+    )
+
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        cost_limit=100.0,
+    )
+    # a cost limit needs the agent's model priced
+    set_model_cost(
+        "anthropic/claude-haiku-4-5",
+        ModelCost(input=1.0, output=5.0, input_cache_write=1.25, input_cache_read=0.1),
+    )
+    try:
+        [log] = eval(task, model=_model(stand_in), display="none")
+    finally:
+        clear_model_info_cache()
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    # the refused call's event holds the refusal, not an unmetered call's error
+    assert [e.error for e in _model_events(log)] == [None, None]
+    assert _turns(sample)[-1].text == "I can't look that up."
+
+
 _REJECTED_WHOLE = {
     "status": 400,
     "judgment": {

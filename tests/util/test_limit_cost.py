@@ -6,7 +6,9 @@ import anyio
 import pytest
 from test_helpers.limits import generate_with_retry_boundary, priced_models
 
+from inspect_ai import Task, eval
 from inspect_ai.agent import Agent, AgentState, agent, run
+from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleLimitEvent
 from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.model import (
@@ -714,6 +716,155 @@ async def test_unpriced_refusal_is_not_retried(
 
     assert asked == []
     assert calls == []
+
+
+def _unreported_model(calls: list[list[ChatMessage]], rejection: bool = False) -> Model:
+    """A model whose replies report usage of zero, and record each call."""
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append(input)
+        output = ModelOutput.from_content(
+            "mockllm/model",
+            "too long" if rejection else "hello",
+            stop_reason="model_length" if rejection else "stop",
+        )
+        output.usage = ModelUsage()
+        output._rejection = rejection
+        return output
+
+    return get_model("mockllm/model", custom_outputs=outputs)
+
+
+async def test_reply_without_usage_fails_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls)
+    # a provider that would retry any error
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
+    transcript = Transcript()
+    init_transcript(transcript)
+
+    with (
+        priced_models({"model": 1.0}),
+        cost_limit(1.0) as cost,
+        token_limit(1_000) as tokens,
+        turn_limit(10) as turns,
+    ):
+        for _ in range(2):
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                await model.generate(
+                    "", cache=True, config=GenerateConfig(max_retries=2)
+                )
+            assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
+
+    # each call was sent once, and neither was retried, cached or marked:
+    # the second call was sent and failed in the same way
+    assert len(calls) == 2
+    assert (cost.usage, tokens.usage, turns.usage) == (0, 0, 0)
+    events = [e for e in transcript.events if isinstance(e, ModelEvent)]
+    assert len(events) == 2
+    for event in events:
+        # the attempt's event records the error and the provider's call
+        assert event.error == _UNREPORTED_USAGE_MESSAGE
+        assert event.call is not None
+        assert event.call.response == {"content": "hello"}
+        assert event.pending is None
+
+
+async def test_rejection_without_usage_returned_under_cost_limit() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls, rejection=True)
+
+    with priced_models({"model": 1.0}), cost_limit(1.0) as limit:
+        output = await model.generate("")
+
+    assert output.stop_reason == "model_length"
+    assert limit.usage == 0
+
+
+@pytest.mark.parametrize("scope", ["none", "meter", "suspended"])
+async def test_reply_without_usage_returned_outside_cost_limit(scope: str) -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls)
+
+    with priced_models({"model": 1.0}):
+        if scope == "none":
+            output = await model.generate("")
+        elif scope == "meter":
+            with cost_limit(None):
+                output = await model.generate("")
+        else:
+            with cost_limit(1.0), suspend_cost_limit():
+                output = await model.generate("")
+
+    assert output.completion == "hello"
+
+
+def test_reply_without_usage_fails_the_sample_under_a_cost_limit() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls)
+
+    with priced_models({"model": 1.0}):
+        [log] = eval(
+            Task(dataset=[Sample(input="hi")], cost_limit=1.0),
+            model=model,
+            display="none",
+        )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == _UNREPORTED_USAGE_MESSAGE
+    assert sample.output.empty
+
+
+@pytest.mark.parametrize("usage", [None, ModelUsage()], ids=["none", "zeros"])
+async def test_native_compaction_without_usage_fails_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch, usage: ModelUsage | None
+) -> None:
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        return [ChatMessageUser(content="compacted")], usage
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+
+    with priced_models({"model": 1.0}):
+        with cost_limit(1.0) as limit:
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                await model.compact(messages, [])
+        assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
+        assert limit.usage == 0
+
+        # outside a cost limit, or with cost suspended, it is returned
+        compacted, _ = await model.compact(messages, [])
+        assert compacted[0].text == "compacted"
+        with cost_limit(1.0), suspend_cost_limit():
+            await model.compact(messages, [])
+
+
+async def test_native_compaction_with_usage_charged_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        return [ChatMessageUser(content="compacted")], ModelUsage(
+            input_tokens=1, output_tokens=1, total_tokens=2
+        )
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+
+    with priced_models({"model": 1_000_000.0}), cost_limit(10.0) as limit:
+        await model.compact([ChatMessageUser(content="hi")], [])
+
+    assert limit.usage == pytest.approx(2.0)
 
 
 def _consume_cost(amount: float) -> None:
