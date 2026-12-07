@@ -6,6 +6,7 @@ from inspect_ai.model._providers._bedrock_family import (
     CLAUDE,
     CLAUDE_WITHOUT_PROMPT_CACHE,
     ERGO,
+    GPT,
     GPT_OSS,
     LLAMA_3,
     LLAMA_3_8B_70B,
@@ -43,7 +44,13 @@ from inspect_ai.model._providers._bedrock_family import (
         ("meta.llama3-8b-instruct-v1:0", LLAMA_3_8B_70B),
         ("mistral.mistral-large-2407-v1:0", MISTRAL_LARGE),
         ("mistral.mistral-7b-instruct-v0:2", UNRECOGNIZED),
-        ("us.openai.gpt-5.6-sol", UNRECOGNIZED),
+        ("us.openai.gpt-5.6-sol", GPT),
+        ("global.openai.gpt-6.2-astra", GPT),
+        ("openai.gpt-5.4", GPT),
+        # Bedrock serves GPT-5.4 and later, so an earlier name is not assumed
+        # to take the setting
+        ("openai.gpt-5.2", UNRECOGNIZED),
+        ("openai.gpt-4.1", UNRECOGNIZED),
         ("us.deepseek.r1-v1:0", UNRECOGNIZED),
         (
             "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",

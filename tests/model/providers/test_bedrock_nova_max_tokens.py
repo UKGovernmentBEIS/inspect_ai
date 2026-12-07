@@ -163,7 +163,7 @@ def test_ergo_reasoning_effort_ignored_with_warning(
 @pytest.mark.parametrize(
     "model_name",
     [
-        "us.openai.gpt-5.6-sol",
+        "us.deepseek.r1-v1:0",
         "us.meta.llama3-3-70b-instruct-v1:0",
         "mistral.mistral-large-2407-v1:0",
     ],
@@ -415,6 +415,9 @@ async def test_nova_generate_request(
         ("global.amazon.ergo-1.0", {"read_timeout": 30}, 4096, 4096, 30),
         ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
         ("us.anthropic.claude-sonnet-4-6", {}, None, 32_000, 3600),
+        # GPT reasons by default, so it gets no limit and a longer wait too
+        ("us.openai.gpt-5.6-sol", {}, None, None, 1800),
+        ("global.openai.gpt-6.2-sol", {"read_timeout": 30}, 4096, 4096, 30),
         # opaque profile ids identified as Ergo after the model is created
         ("custom-ergo-profile", {}, None, None, 900),
         ("custom-ergo-canonical", {}, None, None, 900),
