@@ -37,14 +37,16 @@ from .._model import ModelAPI, RetryDecision
 from .._model_call import ModelCall
 from .._model_output import ModelOutput, ModelUsage, ServedModelUsage
 from .._openai import (
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
     is_latest_model,
-    is_o_series_model,
     openai_classify_retry,
     openai_should_retry,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._openai_responses import (

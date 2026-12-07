@@ -163,7 +163,7 @@ def test_ergo_reasoning_effort_ignored_with_warning(
 @pytest.mark.parametrize(
     "model_name",
     [
-        "us.openai.gpt-5.6-sol",
+        "us.deepseek.r1-v1:0",
         "us.meta.llama3-3-70b-instruct-v1:0",
         "mistral.mistral-large-2407-v1:0",
     ],

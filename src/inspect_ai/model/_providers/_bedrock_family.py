@@ -11,6 +11,8 @@ from typing import Literal, TypeAlias
 
 from inspect_ai._util.constants import DEFAULT_MAX_TOKENS
 
+from .._openai_models import openai_gpt_version
+
 # --- how a family takes `reasoning_effort` -------------------------------------
 
 
@@ -22,6 +24,11 @@ class ClaudeThinking:
 @dataclass(frozen=True)
 class EffortField:
     """A `reasoning_effort` request field that takes `low`, `medium` or `high`."""
+
+
+@dataclass(frozen=True)
+class GPTReasoning:
+    """OpenAI GPT's `reasoning.effort`, whose accepted levels depend on the model."""
 
 
 @dataclass(frozen=True)
@@ -40,7 +47,9 @@ class NoEffort:
     """Whether `none` is what the model does anyway, so it needs no warning."""
 
 
-Effort: TypeAlias = ClaudeThinking | EffortField | NovaReasoningConfig | NoEffort
+Effort: TypeAlias = (
+    ClaudeThinking | EffortField | GPTReasoning | NovaReasoningConfig | NoEffort
+)
 
 
 # --- what a family supports -----------------------------------------------------
@@ -94,6 +103,7 @@ UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
 """A family the provider knows nothing about: every setting at its default."""
 
 GPT_OSS = BedrockFamily(EffortField())
+GPT = BedrockFamily(GPTReasoning())
 
 # Claude writes about 90 tokens per second, so more than about 4,096 output
 # tokens outlasts botocore's 60s default. AWS recommends 3,600s for Claude.
@@ -161,6 +171,8 @@ def bedrock_family(name: str) -> BedrockFamily:
     name = name.lower()
     if "gpt-oss" in name:
         return GPT_OSS
+    if openai_gpt_version(name) is not None:
+        return GPT
     if "claude" in name:
         if any(model in name for model in _CLAUDE_WITHOUT_PROMPT_CACHE):
             return CLAUDE_WITHOUT_PROMPT_CACHE
