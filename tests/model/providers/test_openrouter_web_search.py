@@ -24,7 +24,14 @@ from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._openai_responses import RESPONSES_VERBATIM
 from inspect_ai.model._providers import openrouter as openrouter_module
 from inspect_ai.model._providers.openrouter import OpenRouterAPI
-from inspect_ai.tool import ToolDef, ToolFunction, ToolInfo, ToolParams, web_search
+from inspect_ai.tool import (
+    ToolChoice,
+    ToolDef,
+    ToolFunction,
+    ToolInfo,
+    ToolParams,
+    web_search,
+)
 
 
 def _api(model_name: str = "openai/gpt-5-mini", **kwargs: Any) -> OpenRouterAPI:
@@ -348,6 +355,30 @@ async def test_request_sends_session_header(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.anyio
+async def test_responses_request_resolves_tools_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _api("anthropic/claude-sonnet-4.5")
+    resolve_tools = api.resolve_tools
+    calls: list[ToolChoice] = []
+
+    def spy(
+        tools: list[ToolInfo], tool_choice: ToolChoice, config: GenerateConfig
+    ) -> tuple[list[ToolInfo], ToolChoice, GenerateConfig]:
+        calls.append(tool_choice)
+        return resolve_tools(tools, tool_choice, config)
+
+    monkeypatch.setattr(api, "resolve_tools", spy)
+    await _generate(
+        monkeypatch,
+        api,
+        [_web_search_info({"openrouter": {}})],
+        _response([_answer("ok")]),
+    )
+    assert calls == ["auto"]
+
+
+@pytest.mark.anyio
 async def test_extra_headers_override_session_header(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -394,14 +425,21 @@ async def test_responses_api_without_web_search_sends_openrouter_args(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        ContentReasoning(
+            reasoning="Thinking.",
+            signature='reasoning-details://[{"type": "reasoning.text", "text": "Thinking.", "signature": "sig"}]',
+        ),
+        ContentReasoning(reasoning="Thinking.", internal="reasoning"),
+        ContentReasoning(reasoning="Thinking.", internal="think"),
+    ],
+)
 async def test_chat_completions_reasoning_not_replayed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, reasoning: ContentReasoning
 ) -> None:
     # reasoning from an earlier Chat Completions request (before the search)
-    reasoning = ContentReasoning(
-        reasoning="Thinking.",
-        signature='reasoning-details://[{"type": "reasoning.text", "text": "Thinking.", "signature": "sig"}]',
-    )
     _, request = await _generate(
         monkeypatch,
         _api("anthropic/claude-sonnet-4.5"),
@@ -536,6 +574,7 @@ async def test_no_server_tool_usage_without_searches(
         _response([_answer("No search needed.")], usage={"cost": 0.001}),
     )
     assert "openrouter_cost" not in (output.metadata or {})
+    assert "server_tool_use_details" not in (output.metadata or {})
 
 
 @pytest.mark.anyio

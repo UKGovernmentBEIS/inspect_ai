@@ -396,7 +396,7 @@ async def agent_bridge(
        web_search: Configuration for mapping model internal
           web_search tools to Inspect. By default (in-process bridges), will map
           to the internal provider of the target model (supported for OpenAI,
-          Anthropic, Gemini, Grok, Perplexity, and OpenRouter). Pass an alternate
+          Anthropic, Gemini, Grok, and Perplexity). Pass an alternate
           configuration to use to use an external provider like
           Tavili or Exa for models that don't support internal search, or
           `False` to withhold web search from the bridged agent entirely.

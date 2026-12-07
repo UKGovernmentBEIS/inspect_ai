@@ -20,7 +20,6 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
-from openai.types.responses import Response
 from typing_extensions import override
 
 from inspect_ai._util.logger import warn_once
@@ -242,14 +241,6 @@ class OpenAICompatibleAPI(ModelAPI):
         """Whether `generate()` sends a request with these tools to the Responses API."""
         return bool(self.responses_api)
 
-    def responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:
-        """Hook for subclasses to add fields to Responses API requests."""
-        return None
-
-    def responses_process_response(self, response: Response) -> Response:
-        """Hook for subclasses to adapt Responses API responses before conversion."""
-        return response
-
     async def generate(
         self,
         input: list[ChatMessage],
@@ -282,8 +273,6 @@ class OpenAICompatibleAPI(ModelAPI):
                 handle_bad_request=self.handle_bad_request,
                 handle_stream_error=self.handle_stream_error,
                 streaming=self.resolve_stream(config),
-                extra_body=self.responses_extra_body(config),
-                process_response=self.responses_process_response,
             )
 
         else:

@@ -1,7 +1,8 @@
 import json
 from logging import getLogger
-from typing import Any, cast
+from typing import Any, cast, get_args
 
+from openai._types import NOT_GIVEN
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessageParam,
@@ -31,6 +32,7 @@ from inspect_ai.model._model_output import (
 )
 from inspect_ai.model._openai import (
     CompletionsReasoningContent,
+    CompletionsReasoningSource,
     OpenAIResponseError,
     chat_choices_from_openai,
     openai_chat_message,
@@ -41,6 +43,7 @@ from inspect_ai.tool._tool_info import ToolInfo
 
 from .._generate_config import GenerateConfig
 from .openai_compatible import OpenAICompatibleAPI
+from .openai_responses import generate_responses
 from .util import sample_cache_affinity_key
 
 OPENROUTER_API_KEY = "OPENROUTER_API_KEY"
@@ -102,6 +105,8 @@ class OpenRouterAPI(OpenAICompatibleAPI):
     OpenRouter across Anthropic-direct, Bedrock, and Vertex routing. Set
     `cache_prompt=False` in `GenerateConfig` to disable. Cache writes returned
     by the upstream provider are surfaced as `ModelUsage.input_tokens_cache_write`.
+    Requests sent to the Responses API (with OpenRouter web search, or with
+    `responses_api=True`) do not receive these markers.
     """
 
     def __init__(
@@ -181,7 +186,9 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         web_search = any(_is_openrouter_web_search(tool, config) for tool in tools)
         if web_search and self.emulate_tools:
             raise ValueError(
-                "emulate_tools is not compatible with OpenRouter's web search server tool"
+                "emulate_tools is not compatible with OpenRouter's web search server "
+                "tool. To use emulated tools, pass an external web_search() provider "
+                "(e.g. web_search('tavily'))."
             )
         tools = [_with_openrouter_web_search(tool, config) for tool in tools]
         if isinstance(tool_choice, ToolFunction) and any(
@@ -191,12 +198,10 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             raise ValueError(
                 "OpenRouter's web search server tool cannot be forced with "
                 f"tool_choice=ToolFunction('{tool_choice.name}'). Use "
-                "tool_choice='any' to make the model search."
+                "tool_choice='any' with web_search() as the only tool to make the "
+                "model search."
             )
-        tools, tool_choice, config = super().resolve_tools(tools, tool_choice, config)
-        if self.uses_responses_api(tools, config):
-            config = self._responses_config(config)
-        return tools, tool_choice, config
+        return super().resolve_tools(tools, tool_choice, config)
 
     def _responses_config(self, config: GenerateConfig) -> GenerateConfig:
         # the Responses request takes headers from config.extra_headers only,
@@ -235,8 +240,8 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             reasoning["enabled"] = self.reasoning_enabled
         return reasoning
 
-    @override
-    def responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:
+    def _responses_extra_body(self, config: GenerateConfig) -> dict[str, Any] | None:
+        # routing args, as sent with Chat Completions (see completion_params)
         return {**(config.extra_body or {}), **self._routing()} or None
 
     def _routing(self) -> dict[str, Any]:
@@ -250,8 +255,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             routing["transforms"] = self.transforms
         return routing
 
-    @override
-    def responses_process_response(self, response: Response) -> Response:
+    def _process_responses_response(self, response: Response) -> Response:
         response.output = [
             _without_uncited_annotations(_web_search_call(item))
             for item in response.output
@@ -410,19 +414,56 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
-        # Delegate to the OpenAI-compatible base and post-process usage to
-        # surface Anthropic-style cache_creation_input_tokens (which OpenRouter
-        # passes through for Anthropic-routed models but the base does not parse)
-        # and server tool usage.
+        # Delegate to the OpenAI-compatible base (or, for the Responses API,
+        # send OpenRouter's request fields and adapt its output items) and
+        # post-process usage to surface Anthropic-style cache_creation_input_tokens
+        # (which OpenRouter passes through for Anthropic-routed models but the
+        # base does not parse) and server tool usage.
         if self.uses_responses_api(tools, config):
-            input = _without_reasoning_details(input)
-        result = await super().generate(input, tools, tool_choice, config)
+            result = await self._generate_responses(input, tools, tool_choice, config)
+        else:
+            result = await super().generate(input, tools, tool_choice, config)
         if isinstance(result, tuple):
             output, call = result
             if isinstance(output, ModelOutput):
                 _apply_cache_creation_usage(output, call)
                 _add_server_tool_usage(output, call)
         return result
+
+    async def _generate_responses(
+        self,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        tools, tool_choice, config = self.resolve_tools(tools, tool_choice, config)
+        config = self._responses_config(config)
+        prompt_cache = self.prompt_cache_params(config)
+        return await generate_responses(
+            client=self.client,
+            http_hooks=self._http_hooks,
+            model_name=self.service_model_name(),
+            model_family=self.model_family(),
+            input=_without_chat_completions_reasoning(input),
+            tools=tools,
+            tool_choice=tool_choice,
+            config=config,
+            background=None,
+            service_tier=None,
+            prompt_cache_key=prompt_cache.key,
+            prompt_cache_retention=prompt_cache.retention,
+            safety_identifier=NOT_GIVEN,
+            responses_store=self.responses_store,
+            synthesize_phase=self.responses_phase,
+            model_info=self.responses_model_info(),
+            batcher=None,
+            handle_bad_request=self.handle_bad_request,
+            handle_stream_error=self.handle_stream_error,
+            streaming=self.resolve_stream(config),
+            extra_body=self._responses_extra_body(config),
+            process_response=self._process_responses_response,
+        )
 
     @override
     async def _generate_completion(
@@ -529,23 +570,27 @@ def _is_openrouter_web_search(tool: ToolInfo, config: GenerateConfig) -> bool:
     )
 
 
-def _without_reasoning_details(input: list[ChatMessage]) -> list[ChatMessage]:
-    # reasoning returned as OpenRouter reasoning_details (by Chat Completions,
-    # e.g. before web_search() was added) cannot be replayed on the Responses API
-    def is_reasoning_details(content: object) -> bool:
+def _without_chat_completions_reasoning(input: list[ChatMessage]) -> list[ChatMessage]:
+    # reasoning returned by Chat Completions (e.g. before web_search() was added),
+    # as OpenRouter reasoning_details or as text, cannot be replayed on the
+    # Responses API
+    def is_chat_completions_reasoning(content: object) -> bool:
         return isinstance(content, ContentReasoning) and (
-            content.signature or ""
-        ).startswith(OPENROUTER_REASONING_DETAILS_SIGNATURE)
+            (content.signature or "").startswith(OPENROUTER_REASONING_DETAILS_SIGNATURE)
+            or content.internal in get_args(CompletionsReasoningSource)
+        )
 
     return [
         message.model_copy(
             update={
-                "content": [c for c in message.content if not is_reasoning_details(c)]
+                "content": [
+                    c for c in message.content if not is_chat_completions_reasoning(c)
+                ]
             }
         )
         if isinstance(message, ChatMessageAssistant)
         and not isinstance(message.content, str)
-        and any(is_reasoning_details(c) for c in message.content)
+        and any(is_chat_completions_reasoning(c) for c in message.content)
         else message
         for message in input
     ]

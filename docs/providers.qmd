@@ -1731,7 +1731,7 @@ For `openrouter/anthropic/*` models, Anthropic [prompt caching](https://docs.cla
 
 Note that OpenRouter may distribute consecutive requests for the same model across multiple backends (for Anthropic models: Anthropic-direct, Bedrock, Vertex), and each backend maintains its own prompt cache. To keep a sample on one backend, Inspect sends OpenRouter's [`x-session-id`](https://openrouter.ai/docs/guides/best-practices/prompt-caching) header set to the running sample's unique id: OpenRouter uses it as the sticky routing key, so every turn of a sample returns to the backend holding its warm cache, from the first request rather than only after a cache hit is observed. Override it by setting your own value in `GenerateConfig(extra_headers={"x-session-id": ...})`. For stricter control you can still pin routing to a single backend via the `provider` model-arg, for example `-M provider='{"order":["anthropic"],"allow_fallbacks":false}'`.
 
-The `cache_control` markers are injected just before the request reaches OpenRouter and so will not appear in the request snapshot recorded in `.eval` log files. Verify caching is active by inspecting the usage line (cache reads/writes) on returned `ModelOutput`s.
+The `cache_control` markers are injected just before the request reaches OpenRouter and so will not appear in the request snapshot recorded in `.eval` log files. Verify caching is active by inspecting the usage line (cache reads/writes) on returned `ModelOutput`s. Requests that use OpenRouter's web search go to OpenRouter's Responses API, which does not receive these markers (see [OpenRouter Options](tools-standard.qmd#openrouter-options)).
 
 The following environment variables are supported by the OpenRouter AI provider
 
