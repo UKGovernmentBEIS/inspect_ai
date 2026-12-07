@@ -1869,7 +1869,8 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
 async def test_resume_over_limit_raises(tmp_path: Path) -> None:
     """Normal resume calls check() after restore and raises when already over limit.
 
-    The resume event is still recorded, after the limit's own event.
+    The resume event is still recorded, after the limit's own event, and
+    on_resume is not called.
     """
     from inspect_ai.event._sample_limit import SampleLimitEvent
     from inspect_ai.model._model_output import ModelUsage
@@ -1887,8 +1888,11 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
 
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
     hydration.host.sample_runtime = payload
+    on_resume = AsyncMock()
     setup = _CheckpointerSetup(
-        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+        config=ResolvedCheckpointConfig(
+            trigger=TurnInterval(every=1), on_resume=on_resume
+        ),
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
@@ -1910,8 +1914,9 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
         e for e in recorded.events if isinstance(e, (SampleLimitEvent, InfoEvent))
     ]
     assert isinstance(limit, SampleLimitEvent) and limit.type == "token"
-    assert isinstance(resume, InfoEvent)
+    assert isinstance(resume, InfoEvent) and resume.source == "checkpoint"
     assert resume.data == {"event": "resume", "attempt": "resume", "report": None}
+    on_resume.assert_not_awaited()
     setup.close()
 
 
