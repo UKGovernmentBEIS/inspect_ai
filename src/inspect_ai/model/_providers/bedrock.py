@@ -786,9 +786,10 @@ class BedrockAPI(ModelAPI):
                         tools_supported=family.cache_tools,
                     )
 
-                # Claude 4.7+ runs adaptive-thinking-only and rejects sampling
-                # parameters; other thinking-enabled Claude models also reject
-                # sampling params while thinking is on. See issues #3765, #3766.
+                # Some families take no sampling parameters. Claude 4.7+ runs
+                # adaptive-thinking-only and rejects them; other thinking-enabled
+                # Claude models reject them while thinking is on. See issues
+                # #3765, #3766.
                 caps = self.claude_capabilities()
                 forbid_sampling_params = not family.sampling_params or (
                     caps is not None

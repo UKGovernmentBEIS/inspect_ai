@@ -114,7 +114,8 @@ GPT_OSS = BedrockFamily(EffortField())
 # provider. A 30,000-token response took about 220s in testing, so the
 # 128,000-token maximum would take about 940s.
 # Converse rejects `temperature`, `topP` and `stopSequences` for every GPT
-# model at any effort, and `top_k` for GPT-5.6 and later.
+# model at any effort. GPT-5.6 and later reject `top_k`; GPT-5.4 and 5.5
+# ignore it, as they do any field they don't know.
 GPT = BedrockFamily(
     GPTReasoning(),
     max_tokens=None,

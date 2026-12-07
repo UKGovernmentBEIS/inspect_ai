@@ -1123,10 +1123,16 @@ async def test_stop_seqs_sent_to_other_families(
 async def test_bedrock_gpt_accepts_request_with_sampling_params_and_stop_seqs(
     model_name: str,
 ) -> None:
-    """Converse returns a 400 for any of these on a GPT model."""
+    """Converse returns a 400 if `temperature`, `topP` or `stopSequences` is sent."""
     model = get_model(
         f"bedrock/{model_name}",
-        config=_SAMPLING_AND_STOP.merge(GenerateConfig(reasoning_effort="low")),
+        config=GenerateConfig(
+            temperature=0.5,
+            top_p=0.9,
+            top_k=40,
+            stop_seqs=["END"],
+            reasoning_effort="low",
+        ),
     )
     output = await model.generate("Reply with the single word: ok")
     assert output.completion
