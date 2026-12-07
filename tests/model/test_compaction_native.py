@@ -7,7 +7,11 @@ import anyio
 import httpx2
 import pytest
 from test_helpers.compaction import CompactRetryError, patch_compact
-from test_helpers.utils import skip_if_no_anthropic, skip_if_no_openai
+from test_helpers.utils import (
+    no_flaky_retry,
+    skip_if_no_anthropic,
+    skip_if_no_openai,
+)
 
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope
@@ -850,6 +854,9 @@ async def test_anthropic_auto_fallback_counts_both_calls_once() -> None:
 
 # --- live provider tests: the events and usage of a real compaction ---
 
+# the eval's retry limits bound each request; this bounds the whole test
+_LIVE_TIMEOUT = pytest.mark.timeout(600)
+
 
 def _compact_in_eval(
     model: str, strategy: CompactionStrategy, messages: list[ChatMessage]
@@ -865,9 +872,15 @@ def _compact_in_eval(
 
         return solve
 
-    log = eval(Task(dataset=[Sample(input="hi")], solver=compact_once()), model=model)[
-        0
-    ]
+    # paid requests: bound each one (and its retries) so a provider error can't
+    # loop; the tests' timeout marker bounds the whole run
+    log = eval(
+        Task(dataset=[Sample(input="hi")], solver=compact_once()),
+        model=model,
+        max_retries=2,
+        timeout=240,
+        attempt_timeout=120,
+    )[0]
     assert log.status == "success", log.error
     assert log.samples
     return log.samples[0]
@@ -900,6 +913,8 @@ def _compaction_calls(sample: EvalSample) -> tuple[CompactionEvent, list[ModelEv
     return event, calls
 
 
+@_LIVE_TIMEOUT
+@no_flaky_retry
 @skip_if_no_openai
 def test_openai_live_native_compaction_logs_its_request() -> None:
     sample = _compact_in_eval(
@@ -911,6 +926,8 @@ def test_openai_live_native_compaction_logs_its_request() -> None:
     assert event.tokens_after is not None
 
 
+@_LIVE_TIMEOUT
+@no_flaky_retry
 @skip_if_no_anthropic
 def test_anthropic_live_native_compaction_logs_its_request() -> None:
     # just over Anthropic's 50k-token minimum, so compaction triggers
@@ -927,6 +944,8 @@ def test_anthropic_live_native_compaction_logs_its_request() -> None:
     assert event.tokens_after is not None
 
 
+@_LIVE_TIMEOUT
+@no_flaky_retry
 @skip_if_no_anthropic
 def test_anthropic_live_auto_falls_back_when_compaction_does_not_trigger() -> None:
     """A billed native call that did not trigger counts its usage; the summary follows."""
