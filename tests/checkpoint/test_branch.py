@@ -54,7 +54,11 @@ BRANCH = EvalBranch(
 
 @pytest.fixture(autouse=True)
 def _model_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The models are only constructed, never called."""
+    """The models are only constructed, never called.
+
+    They are not memoized either: a cached model would keep this placeholder
+    key for later tests in the same process.
+    """
     monkeypatch.setenv("OPENROUTER_API_KEY", "not-a-key")
 
 
@@ -84,7 +88,7 @@ def _resolve(
     return resolve_previous_task(
         task,
         {},
-        get_model(MODEL),
+        get_model(MODEL, memoize=False),
         None,
         PreviousTask(
             id="task-id",
@@ -147,8 +151,11 @@ def test_branch_of_a_task_that_disables_checkpointing_is_refused(
 
 
 def test_branch_model_outranks_the_task_model(tmp_path: Path) -> None:
-    task = Task(dataset=[Sample(id="s1", input="input")], model=MODEL)
-    other = get_model(OTHER_MODEL)
+    task = Task(
+        dataset=[Sample(id="s1", input="input")],
+        model=get_model(MODEL, memoize=False),
+    )
+    other = get_model(OTHER_MODEL, memoize=False)
 
     resolved = _resolve(_parent_log(tmp_path), task=task, branch=BRANCH, model=other)
 
