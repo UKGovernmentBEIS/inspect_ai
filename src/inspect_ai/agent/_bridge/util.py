@@ -123,7 +123,7 @@ from inspect_ai.tool._tools._web_search._web_search import (
     _normalize_config,
 )
 from inspect_ai.util._json import JSONSchema
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, first_or_combined_limit
 from inspect_ai.util._span import current_agent_span_id, current_span_id
 
 if TYPE_CHECKING:
@@ -494,7 +494,8 @@ async def _apply_response_filter(
     Exceptions are classified after unwrapping by hand, not with `inner_exception`,
     which follows `__context__` and can pick the exception already being handled.
     A group of only limits, terminations and refusals (e.g. concurrent judges
-    through `collect()`) counts as its first. A group mixing them with any other
+    through `collect()`) counts as its first leaf, or as the combined error of
+    its limits when that leaf is a limit. A group mixing them with any other
     exception is a filter failure. Single-exception groups are unwrapped first only
     so that the `ResponseFilterError` message names the underlying exception.
 
@@ -522,9 +523,7 @@ async def _apply_response_filter(
         if isinstance(inner, ExceptionGroup):
             control, rest = inner.split(control_flow)
             if control is not None and rest is None:
-                inner = control
-                while isinstance(inner, ExceptionGroup):
-                    inner = inner.exceptions[0]
+                inner = cast(Exception, first_or_combined_limit(inner))
         if isinstance(inner, control_flow):
             raise_unwrapped(ex, inner)
         raise ResponseFilterError(f"{type(inner).__name__}: {inner}") from ex

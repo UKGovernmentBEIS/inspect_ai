@@ -78,6 +78,9 @@ async def execute_host_tool(
     a `LimitExceededError` to the sample. If the call does not own every limit
     in it (`owned_by_call()`), the bridge also keeps the error and raises it
     after the agent unwinds, where a native call would propagate it at once.
+    Once the bridge has kept a limit, a request that passes the checks above
+    (and consumes its grant) runs nothing: it is recorded as rejected and
+    answered with the kept limit's tool error.
     A termination
     (`TerminateSampleError`, anywhere in the exception as `find_control_flow`
     finds it, a limit's history included) also propagates unchanged: the
@@ -321,6 +324,27 @@ async def _execute_granted(
     event_id = grant.proposal.take_id() if grant is not None else uuid()
     view = grant.proposal.call.view if grant is not None else None
     call_message_id = grant.proposal.message_id if grant is not None else None
+
+    kept = bridge.generation_limit
+    if kept is not None:
+        # the agent is ending: nothing the call would run (the tool, its
+        # input validation, a model call of its own) runs
+        mapped = tool_call_error(kept, tool)
+        assert mapped is not None
+        refused = ToolError(mapped.error.message)
+        await _record_rejection(
+            bridge,
+            tool,
+            arguments if isinstance(arguments, dict) else {},
+            mapped.error,
+            metadata,
+            event_id=event_id,
+            view=view,
+            call_message_id=call_message_id,
+            grant=grant,
+            raised=refused,
+        )
+        raise refused
 
     try:
         tool_def = ToolDef(tool_fn)

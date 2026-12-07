@@ -1878,22 +1878,46 @@ async def test_bridged_limit_the_call_does_not_own_is_kept(
 async def test_bridged_limits_the_calls_do_not_own_accumulate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Successive host tool calls add the limits they do not own to those kept.
+    """Host tool calls admitted together add the limits they do not own to those kept.
 
     The kept limits are in entry order, whatever order the calls reached them
-    in, and a limit already kept is not added again.
+    in, and a limit already kept is not added again. A later call runs no tool
+    and gets the kept limits' tool error.
     """
     with turn_limit(5) as turns, token_limit(100) as tokens:
         token_error = LimitExceededError("token", value=101, limit=100, source=tokens)
         turn_error = LimitExceededError("turn", value=6, limit=5, source=turns)
         raised = [token_error, turn_error, turn_error]
-        tool = _grouped_host_tool(lambda: [raised.pop(0)])
+        entered = 0
+        all_entered = anyio.Event()
+
+        async def execute() -> str:
+            """Raise once every call has entered.
+
+            Returns:
+                Never returns.
+            """
+            nonlocal entered
+            entered += 1
+            if entered == 3:
+                all_entered.set()
+            with anyio.fail_after(10):
+                await all_entered.wait()
+            raise raised.pop(0)
+
+        tool = ToolDef(
+            execute, name="grouped", description="Raise.", parameters={}
+        ).as_tool()
         bridge = _bridge_with_tools([tool])
+        execute_call = call_tool(bridge)
 
-        await _serve_grouped(monkeypatch, tool, bridge)
-        assert bridge.generation_limit is token_error
+        async def one_call() -> None:
+            with pytest.raises(ToolError):
+                await execute_call("srv", "grouped", {})
 
-        await _serve_grouped(monkeypatch, tool, bridge)
+        async with anyio.create_task_group() as tg:
+            for _ in range(3):
+                tg.start_soon(one_call)
         kept = bridge.generation_limit
         assert kept is not None
         assert kept.limits == [turn_error, token_error]
@@ -1902,6 +1926,7 @@ async def test_bridged_limits_the_calls_do_not_own_accumulate(
         assert reply == (
             "Error calling method call_tool: The tool exceeded its turn limit of 5."
         )
+        assert entered == 3
         assert bridge.generation_limit is kept
         assert active.limit_exceeded.call_count == 0
 
