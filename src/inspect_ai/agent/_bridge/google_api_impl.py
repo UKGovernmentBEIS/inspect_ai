@@ -132,6 +132,7 @@ async def inspect_google_api_request_impl(
 
     # translate tool choice
     resolved_tool_config = _google_tool_config(tool_config)
+    _require_allowed_functions_declared(resolved_tool_config.allowed_names, tools)
     tools = _tools_for_allowed_names(tools, resolved_tool_config.allowed_names)
     tool_choice = relax_tool_choice_for_withheld(
         resolved_tool_config.tool_choice, tools
@@ -415,10 +416,10 @@ def tools_from_google_tools(
 class _GoogleToolConfig(NamedTuple):
     """Tool choice from a Google `toolConfig`, and names to keep.
 
-    `allowed_names` is set only for mode ANY with more than one
-    `allowedFunctionNames` entry. The request then keeps only those tools,
-    because ``"any"`` does not name them. A single name is a `ToolFunction`.
-    `None` leaves the declared tools unchanged.
+    `allowed_names` is the deduped allow-list when mode is ANY and that list
+    is non-empty. The request rejects a name that is not a function
+    declaration, then keeps only those tools. One name is a `ToolFunction`;
+    several stay ``"any"``. `None` leaves the declared tools unchanged.
     """
 
     tool_choice: ToolChoice | None
@@ -468,12 +469,14 @@ def _google_tool_config(tool_config: Any) -> _GoogleToolConfig:
         case "AUTO":
             return _GoogleToolConfig("auto", None)
         case "ANY":
-            # One allowed name forces that function. Several still require a
-            # call; the names are returned so the request can drop other tools.
-            if len(allowed_names) == 1:
-                return _GoogleToolConfig(ToolFunction(name=allowed_names[0]), None)
-            if len(allowed_names) > 1:
-                return _GoogleToolConfig("any", allowed_names)
+            # Dedupe before the one-vs-several choice so a repeated name still
+            # forces that function. The request rejects any name that was not
+            # declared, then drops the other tools.
+            deduped = _unique_in_order(allowed_names)
+            if len(deduped) == 1:
+                return _GoogleToolConfig(ToolFunction(name=deduped[0]), deduped)
+            if len(deduped) > 1:
+                return _GoogleToolConfig("any", deduped)
             return _GoogleToolConfig("any", None)
         case "NONE":
             return _GoogleToolConfig("none", None)
@@ -483,13 +486,48 @@ def _google_tool_config(tool_config: Any) -> _GoogleToolConfig:
             return _GoogleToolConfig("auto", None)
 
 
+def _unique_in_order(names: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        unique.append(name)
+    return unique
+
+
+def _require_allowed_functions_declared(
+    allowed_names: list[str] | None, tools: list[ToolInfo | Tool]
+) -> None:
+    """Reject an ANY allow-list name that is not a function declaration.
+
+    Mode ANY is the only mode that sets `allowed_names`. This runs before
+    those names narrow the tools and before a missing `ToolFunction` falls
+    back to ``"auto"``, so an undeclared name is a 400.
+    """
+    if not allowed_names:
+        return
+    declared = {tool.name for tool in tools if isinstance(tool, ToolInfo)}
+    missing = [name for name in allowed_names if name not in declared]
+    if not missing:
+        return
+    noun = "function" if len(missing) == 1 else "functions"
+    quoted = ", ".join(repr(name) for name in missing)
+    raise BridgePolicyError(
+        "invalid request field in bridged request "
+        "(toolConfig.functionCallingConfig.allowedFunctionNames: "
+        f"undeclared {noun} {quoted})"
+    )
+
+
 def _tools_for_allowed_names(
     tools: list[ToolInfo | Tool], allowed_names: list[str] | None
 ) -> list[ToolInfo | Tool]:
     """Keep tools named in `allowed_names`.
 
-    `None` leaves `tools` unchanged. Mode ANY with several allowed names uses
-    this because ``"any"`` does not carry the names itself.
+    `None` leaves `tools` unchanged. A non-empty ANY allow-list uses this so
+    declarations outside that list are not sent with the choice.
     """
     if allowed_names is None:
         return tools
