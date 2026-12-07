@@ -5,12 +5,12 @@ Covers config plumbing, service/batch gating, response-side detection
 declined-attempt stripping rule, and replay/bridge round-tripping.
 """
 
-from typing import Any, Iterator, cast
+from typing import Any, Iterator, Literal, cast
 
 import pytest
 from anthropic._models import construct_type
 from anthropic.types.message import Message
-from test_helpers.utils import setenv_if_unset
+from test_helpers.utils import setenv_if_unset, skip_if_no_anthropic
 
 from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.model import (
@@ -20,6 +20,7 @@ from inspect_ai.model import (
     ModelOutput,
     StopCategory,
     StopDetails,
+    get_model,
 )
 from inspect_ai.model._providers.anthropic import (
     FALLBACK_BETA,
@@ -198,6 +199,58 @@ def test_fallback_sent_on_models_that_accept_it(model_name: str) -> None:
     _params, extra_body, _headers, betas = api.completion_config(config)
     assert extra_body["fallbacks"] == [{"model": FALLBACK_MODEL}]
     assert FALLBACK_BETA in betas
+
+
+def test_fallback_entry_turns_thinking_off_for_between_tools() -> None:
+    """Only Sonnet 5.5 accepts `between_tools`, so each fallback entry replaces it."""
+    api = AnthropicAPI(model_name="claude-sonnet-5-5", api_key="test-key")
+    config = GenerateConfig(
+        max_tokens=64, fallback_models=["claude-sonnet-5"], reasoning_effort="none"
+    )
+    params, extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {"type": "between_tools"}
+    assert extra_body["fallbacks"] == [
+        {"model": "claude-sonnet-5", "thinking": {"type": "disabled"}}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "fallback_model", "reasoning_effort"),
+    [
+        # thinking is on, and the fallback model takes the same setting
+        ("claude-sonnet-5-5", "claude-sonnet-5", None),
+        ("claude-sonnet-5-5", "claude-sonnet-5", "high"),
+        # `disabled` is a setting the fallback model accepts too
+        ("claude-opus-5", "claude-opus-4-8", "none"),
+    ],
+)
+def test_fallback_entry_inherits_other_thinking_settings(
+    model_name: str,
+    fallback_model: str,
+    reasoning_effort: Literal["none", "high"] | None,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(
+        max_tokens=64,
+        fallback_models=[fallback_model],
+        reasoning_effort=reasoning_effort,
+    )
+    _params, extra_body, _headers, _betas = api.completion_config(config)
+    assert extra_body["fallbacks"] == [{"model": fallback_model}]
+
+
+@pytest.mark.anyio
+@skip_if_no_anthropic
+async def test_fallback_accepted_with_reasoning_effort_none() -> None:
+    """The API checks each fallback entry as a request to that entry's model."""
+    model = get_model(
+        "anthropic/claude-sonnet-5-5",
+        config=GenerateConfig(
+            max_tokens=200, fallback_models=["claude-sonnet-5"], reasoning_effort="none"
+        ),
+    )
+    output = await model.generate("Say ok.")
+    assert output.completion
 
 
 # ---------------------------------------------------------------------------
