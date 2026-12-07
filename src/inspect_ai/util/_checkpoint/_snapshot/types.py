@@ -57,7 +57,8 @@ the only implementation."""
 class SnapshotContext:
     """Per-(sandbox, attempt) context the core provides to every strategy call.
 
-    Frozen per attempt; constructed by the core during hydration.
+    Frozen per attempt; constructed by the core during hydration, and by
+    the checkpoint source seed for its trim.
     """
 
     sandbox_name: str

@@ -66,7 +66,7 @@ _MemoryFileSystem: Any = importlib.import_module(
 
 @pytest.fixture(autouse=True)
 def _no_trim(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def skip(sample_root: str) -> None:
+    async def skip(sample_root: str, checkpoint_id: int) -> None:
         return None
 
     monkeypatch.setattr(_source_seed, "trim_to_committed", skip)
@@ -461,17 +461,55 @@ async def test_source_record_of_the_source_is_not_inherited(tmp_path: Path) -> N
     )
 
 
-async def test_failed_copy_leaves_no_destination_dir(tmp_path: Path) -> None:
+async def test_a_stale_destination_dir_holds_only_the_seeded_copy(
+    tmp_path: Path,
+) -> None:
+    source_dir = _build_source(tmp_path)
+    dest = str(tmp_path / "new.checkpoints")
+    for epoch in (1, 2):
+        stale = Path(sample_checkpoints_dir(dest, "s1", epoch))
+        (stale / "restic" / "host" / "data").mkdir(parents=True)
+        (stale / "restic" / "host" / "data" / "stale").write_bytes(b"stale")
+        (stale / "ckpt-00004.json").write_text(_checkpoint_json(4))
+
+    await seed_from_source(
+        source=_src(tmp_path, checkpoint_id=3),
+        destination_eval_dir=dest,
+        epochs=[1, 2],
+        log_location=str(tmp_path / "new.eval"),
+    )
+
+    expected = {
+        rel: content
+        for rel, content in _files(source_dir).items()
+        if rel not in {"context/events.json", "ckpt-00004.json", "ckpt-00005.json"}
+    }
+    for epoch in (1, 2):
+        d = Path(sample_checkpoints_dir(dest, "s1", epoch))
+        assert {k: v for k, v in _files(d).items() if k != "source.json"} == expected
+
+
+async def test_failed_copy_leaves_no_destination_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A copy failing part way removes every epoch's dir, complete or not."""
     _build_source(tmp_path)
     dest = tmp_path / "new.checkpoints"
     d = Path(sample_checkpoints_dir(str(dest), "s1", 2))
-    # a directory where a payload file must land makes that file's copy fail
-    (d / "restic" / "host" / "config").mkdir(parents=True)
+    copy_data = resume_copy._copy_payload_data
 
+    async def fail_part_way_into_epoch_2(
+        source_dir: str, destination_dir: str, rels: list[str]
+    ) -> None:
+        if Path(destination_dir) == d:
+            await copy_data(source_dir, destination_dir, rels[:1])
+            raise OSError("injected: epoch 2 copy failed")
+        await copy_data(source_dir, destination_dir, rels)
+
+    monkeypatch.setattr(resume_copy, "_copy_payload_data", fail_part_way_into_epoch_2)
     log_location = str(tmp_path / "new.eval")
 
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="injected"):
         await seed_from_source(
             source=_src(tmp_path, checkpoint_id=3),
             destination_eval_dir=str(dest),
@@ -611,10 +649,10 @@ async def test_a_local_destination_gets_nothing_before_the_trim(
     dest = str(tmp_path / "new.checkpoints")
     log_location = str(tmp_path / "new.eval")
     first = Path(sample_checkpoints_dir(dest, "s1", 1))
-    trimmed: list[tuple[str, bool]] = []
+    trimmed: list[tuple[str, int, bool]] = []
 
-    async def record_the_destination(sample_root: str) -> None:
-        trimmed.append((sample_root, first.exists()))
+    async def record_the_destination(sample_root: str, checkpoint_id: int) -> None:
+        trimmed.append((sample_root, checkpoint_id, first.exists()))
 
     monkeypatch.setattr(_source_seed, "trim_to_committed", record_the_destination)
     await seed_from_source(
@@ -624,7 +662,7 @@ async def test_a_local_destination_gets_nothing_before_the_trim(
         log_location=log_location,
     )
 
-    assert trimmed == [(sample_staging_dir(log_location, "s1", 1), False)]
+    assert trimmed == [(sample_staging_dir(log_location, "s1", 1), 3, False)]
     assert (first / "ckpt-00003.json").exists()
 
 
@@ -635,7 +673,7 @@ async def test_a_failed_trim_leaves_no_destination_or_staging_dir(
     dest = tmp_path / "new.checkpoints"
     log_location = str(tmp_path / "new.eval")
 
-    async def fail(sample_root: str) -> None:
+    async def fail(sample_root: str, checkpoint_id: int) -> None:
         raise ValueError("injected trim failure")
 
     monkeypatch.setattr(_source_seed, "trim_to_committed", fail)
@@ -860,7 +898,7 @@ async def test_trim_refuses_a_dir_with_no_committed_checkpoint(
     source_dir = _build_source(tmp_path, checkpoint_ids=[])
 
     with pytest.raises(ValueError, match=r"no committed checkpoint in .*s1__1"):
-        await trim_to_committed(str(source_dir))
+        await trim_to_committed(str(source_dir), 1)
 
 
 async def test_trim_refuses_a_dir_with_no_host_repo(tmp_path: Path) -> None:
@@ -868,7 +906,7 @@ async def test_trim_refuses_a_dir_with_no_host_repo(tmp_path: Path) -> None:
     shutil.rmtree(source_dir / "restic" / "host")
 
     with pytest.raises(ValueError, match=r"no host restic repo in .*s1__1"):
-        await trim_to_committed(str(source_dir))
+        await trim_to_committed(str(source_dir), 5)
 
 
 async def test_trim_refuses_an_unknown_strategy(tmp_path: Path) -> None:
@@ -882,7 +920,7 @@ async def test_trim_refuses_an_unknown_strategy(tmp_path: Path) -> None:
     (source_dir / "ckpt-00001.json").write_text(checkpoint.model_dump_json())
 
     with pytest.raises(ValueError, match=r"'nope'.* in .*s1__1"):
-        await trim_to_committed(str(source_dir))
+        await trim_to_committed(str(source_dir), 1)
 
 
 def _archive_checkpoint_json(checkpoint_id: int) -> str:
@@ -905,30 +943,57 @@ def _archive_checkpoint_json(checkpoint_id: int) -> str:
     return checkpoint.model_dump_json()
 
 
-async def test_trim_deletes_the_later_archives(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The archive strategy's leg of the trim, with the host repo's restic calls stubbed."""
-    source_dir = _build_source(tmp_path, checkpoint_ids=[])
-    archives = source_dir / "sandboxes" / "bulk" / "archive"
-    (archives / "ckpt-00003.tar.gz").write_bytes(b"tarball")
-    for n in [1, 2, 3]:
-        (source_dir / f"ckpt-{n:05d}.json").write_text(_archive_checkpoint_json(n))
-    host_calls: list[str] = []
+@pytest.fixture
+def host_restic_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Stub the trim's restic calls on the host repo, and record them."""
+    calls: list[str] = []
 
     async def restic() -> Path:
         return Path("restic")
 
     async def drop(restic: Path, repo: str, password: str, latest_id: int) -> None:
-        host_calls.append(f"drop above {latest_id}")
+        calls.append(f"drop above {latest_id}")
 
     async def prune(restic: Path, repo: str, password: str) -> None:
-        host_calls.append("prune")
+        calls.append("prune")
 
     monkeypatch.setattr(_source_seed, "resolve_restic", restic)
     monkeypatch.setattr(_source_seed, "drop_orphan_snapshots", drop)
     monkeypatch.setattr(_source_seed, "prune_unreferenced_data", prune)
-    await trim_to_committed(str(source_dir))
+    return calls
+
+
+async def test_trim_deletes_the_later_archives(
+    tmp_path: Path, host_restic_calls: list[str]
+) -> None:
+    source_dir = _build_source(tmp_path, checkpoint_ids=[])
+    archives = source_dir / "sandboxes" / "bulk" / "archive"
+    (archives / "ckpt-00003.tar.gz").write_bytes(b"tarball")
+    for n in [1, 2, 3]:
+        (source_dir / f"ckpt-{n:05d}.json").write_text(_archive_checkpoint_json(n))
+
+    await trim_to_committed(str(source_dir), 3)
 
     assert sorted(p.name for p in archives.iterdir()) == ["ckpt-00003.tar.gz"]
-    assert host_calls == ["drop above 3", "prune"]
+    assert host_restic_calls == ["drop above 3", "prune"]
+
+
+async def test_a_checkpoint_file_holding_another_id_fails_the_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_restic_calls: list[str]
+) -> None:
+    """The host repo is cut at the chosen checkpoint, never at the id a file holds."""
+    source_dir = _build_source(tmp_path)
+    (source_dir / "ckpt-00003.json").write_text(_checkpoint_json(5))
+    dest = tmp_path / "new.checkpoints"
+    monkeypatch.setattr(_source_seed, "trim_to_committed", trim_to_committed)
+
+    with pytest.raises(ValueError, match=r"in .*s1__1 records checkpoint 5, not 3"):
+        await seed_from_source(
+            source=_src(tmp_path, checkpoint_id=3),
+            destination_eval_dir=str(dest),
+            epochs=[1, 2],
+            log_location=str(tmp_path / "new.eval"),
+        )
+
+    assert host_restic_calls == []
+    assert not dest.exists()

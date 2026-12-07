@@ -208,9 +208,10 @@ class CheckpointConfig(CheckpointSampleConfig):
     it bounds the host disk written on a sandbox's behalf."""
 
     source: CheckpointSource | None = None
-    """Start samples from a checkpoint of a sample in another eval's
-    log. ``None`` = inherit / start from scratch. Settable only at the
-    task or eval layer (eval wins over task)."""
+    """Start the sample whose id equals ``source.sample_id`` from a
+    checkpoint of a sample in another eval's log. ``None`` = inherit /
+    start from scratch. Settable only at the task or eval layer (eval
+    wins over task)."""
 
 
 class CheckpointDisabled(CheckpointConfig):

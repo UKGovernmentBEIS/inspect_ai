@@ -21,16 +21,14 @@ covers.
 
 from __future__ import annotations
 
-import shutil
 from functools import partial
 from logging import getLogger
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import anyio
 
 from inspect_ai._util._async import tg_collect
-from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
-from inspect_ai._util.file import filesystem, local_path
+from inspect_ai._util.file import local_path
 from inspect_ai._util.log_layout import eval_checkpoints_dir
 from inspect_ai._util.trace import trace_action
 from inspect_ai.util._restic import resolve_restic
@@ -38,6 +36,7 @@ from inspect_ai.util._restic import resolve_restic
 from ._layout.sample_checkpoints_dir import (
     SOURCE_RECORD_FILE,
     checkpoint_file_id,
+    delete_sample_checkpoints_dir,
     ensure_restic_config,
     resolve_source_checkpoint_id,
     sample_checkpoints_dir,
@@ -80,10 +79,11 @@ async def seed_from_source(
     once, into the work dir; the other epochs' dirs are copied from the
     first epoch's dir within the destination. Each copy gets a record of
     this source, written after every payload, so a dir holding a record
-    holds the whole payload. The source is only read. If the seed fails,
-    the destination dirs are removed (best effort) before the error
-    propagates; a cancelled seed leaves them. The staging dir is removed
-    on every exit.
+    holds the whole payload. The source is only read. A destination dir
+    that already exists is removed first, so each holds exactly the
+    trimmed copy. If the seed fails, the destination dirs are removed
+    (best effort) before the error propagates; a cancelled seed leaves
+    them. The staging dir is removed on every exit.
 
     Runs before the destination log's first write, for the reason given
     on ``copy_resume_payloads``; the checkpoint is resolved before
@@ -130,25 +130,42 @@ async def seed_from_source(
         async with limiter:
             await copy_payload_files(first, destination_dir)
 
+    remove_epoch_dirs = partial(
+        delete_sample_checkpoints_dir,
+        destination_eval_dir,
+        source.sample_id,
+        log_location=log_location,
+    )
+
     with trace_action(
         logger,
         "Checkpoint Source Seed",
         f"{source_dir} at checkpoint {checkpoint_id} -> {destination_eval_dir}",
     ):
         try:
-            # a crashed run may have left files here
-            await clear_sample_staging_dir(log_location, source.sample_id, epochs[0])
+            # a crashed run may have left files in the destination dirs or the
+            # work dir (the first epoch's staging dir). This runs before the
+            # work dir is filled because it also clears the staging dirs
+            for epoch in epochs:
+                await remove_epoch_dirs(epoch)
             work = await ensure_sample_staging_dir(
                 log_location, source.sample_id, epochs[0]
             )
             await copy_payload_files(source_dir, work, include=up_to_the_checkpoint)
-            await trim_to_committed(work)
+            await trim_to_committed(work, checkpoint_id)
             await copy_payload_files(work, first)
             await tg_collect([partial(copy_first_to, d) for d in destination_dirs[1:]])
             for d in destination_dirs:
                 await write_source_record(d, record)
         except Exception:
-            await _remove_dirs(destination_dirs)
+            for epoch in epochs:
+                try:
+                    await remove_epoch_dirs(epoch)
+                except Exception as ex:
+                    logger.warning(
+                        f"checkpoint source seed: could not remove epoch {epoch}'s "
+                        f"dirs: {ex}"
+                    )
             raise
         finally:
             with anyio.CancelScope(shield=True):
@@ -158,19 +175,20 @@ async def seed_from_source(
     return checkpoint_id
 
 
-async def trim_to_committed(sample_root: str) -> None:
+async def trim_to_committed(sample_root: str, checkpoint_id: int) -> None:
     """Delete what the committed checkpoints in ``sample_root`` do not need.
 
-    Forgets the host snapshots tagged above the latest committed
-    checkpoint and every sandbox snapshot no committed checkpoint
-    records, then deletes the data only those snapshots referenced. The
-    seed runs it on its work dir, after leaving out the checkpoint files
-    above the chosen checkpoint.
+    Forgets the host snapshots tagged above ``checkpoint_id`` and every
+    sandbox snapshot no committed checkpoint records, then deletes the
+    data only those snapshots referenced. The seed runs it on its work
+    dir, after leaving out the checkpoint files above the chosen
+    checkpoint, ``checkpoint_id``.
 
     Raises:
         ValueError: ``sample_root`` holds no committed checkpoint or no
-            host repo, or the latest committed checkpoint names a snapshot
-            strategy this build does not know.
+            host repo, its latest committed checkpoint file records
+            another id than ``checkpoint_id``, or that checkpoint names a
+            snapshot strategy this build does not know.
     """
     committed = await scan_committed_checkpoints(sample_root)
     if not committed:
@@ -179,6 +197,12 @@ async def trim_to_committed(sample_root: str) -> None:
     if not await anyio.Path(host_repo).is_dir():
         raise ValueError(f"checkpoint source: no host restic repo in {sample_root}")
     latest = committed[-1]
+    if latest.checkpoint_id != checkpoint_id:
+        raise ValueError(
+            f"checkpoint source: the latest committed checkpoint file in "
+            f"{sample_root} records checkpoint {latest.checkpoint_id}, not "
+            f"{checkpoint_id}"
+        )
     try:
         strategies = {
             name: create_strategy_named(snapshot_strategy_name(details))
@@ -189,7 +213,7 @@ async def trim_to_committed(sample_root: str) -> None:
 
     password = (await ensure_restic_config(sample_root)).restic_password
     restic = await resolve_restic()
-    await drop_orphan_snapshots(restic, host_repo, password, latest.checkpoint_id)
+    await drop_orphan_snapshots(restic, host_repo, password, checkpoint_id)
     await prune_unreferenced_data(restic, host_repo, password)
     for name, strategy in strategies.items():
         subpath = strategy_storage_subpath(strategy.name, name)
@@ -204,19 +228,3 @@ async def trim_to_committed(sample_root: str) -> None:
                 purge_discarded=True,
             ),
         )
-
-
-async def _remove_dirs(dirs: Iterable[str]) -> None:
-    """Best-effort removal of each of ``dirs`` and everything under it."""
-    async_fs = get_async_filesystem()
-    for d in dirs:
-        try:
-            if not is_s3_filename(d) and filesystem(d).is_local():
-                await anyio.to_thread.run_sync(
-                    partial(shutil.rmtree, d, ignore_errors=True)
-                )
-            else:
-                for uri in [u async for u in async_fs.iter_files(d, recursive=True)]:
-                    await async_fs.delete_file(uri)
-        except Exception as ex:
-            logger.warning(f"checkpoint source seed: could not remove {d}: {ex}")
