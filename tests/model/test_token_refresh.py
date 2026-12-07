@@ -494,22 +494,26 @@ async def test_refresh_credentials_after_retry_backoff(
 
 @pytest.mark.real_retry_wait
 @pytest.mark.parametrize(
-    ("limit", "down"),
+    ("limit", "down", "within"),
     [
-        pytest.param(GenerateConfig(timeout=36000), 0, id="no-max-retries"),
-        pytest.param(GenerateConfig(max_retries=15), 240, id="max-retries"),
+        # two waits after an auth failure: 3 to 6 s, then 6 to 9 s
+        pytest.param(GenerateConfig(timeout=36000), 0, 15, id="no-max-retries"),
+        # two waits at the 10-minute cap
+        pytest.param(GenerateConfig(max_retries=15), 240, 1200, id="max-retries"),
     ],
 )
 async def test_a_key_that_expires_during_a_long_backoff_is_replaced_in_time(
-    monkeypatch: pytest.MonkeyPatch, limit: GenerateConfig, down: int
+    monkeypatch: pytest.MonkeyPatch, limit: GenerateConfig, down: int, within: int
 ) -> None:
     """A call ten failures deep is answered though its 30-minute key expires meanwhile.
 
-    The key service is down for `down` seconds from the first refused key.
+    The key service is down for `down` seconds from the first refused key, and
+    the call is answered `within` seconds of it.
     """
     now = 0.0  # the clock; the retry loop's sleeps move it
     held = 1800.0  # the hook's key: a key is the time it expires at
     back_at = 0.0  # when the key service answers again
+    waited = 0.0  # since the first refused key
     busy = 10
 
     class Keys(Hooks):
@@ -546,8 +550,10 @@ async def test_a_key_that_expires_during_a_long_backoff_is_replaced_in_time(
             return isinstance(ex, Mock401Exception)
 
     async def sleep(seconds: float) -> None:
-        nonlocal now
+        nonlocal now, waited
         now += seconds
+        if back_at:
+            waited += seconds
         assert now < 12 * 3600, "still retrying after 12 hours"
 
     monkeypatch.setattr("inspect_ai.model._retry._sleep", sleep)
@@ -557,6 +563,7 @@ async def test_a_key_that_expires_during_a_long_backoff_is_replaced_in_time(
     modelapi(name="expiring_key")(lambda: Provider)
     model = get_model("expiring_key/m", memoize=False, api_key_vars=["EXPIRING_KEY"])
     assert (await model.generate("hi", config=limit)).completion == "answered"
+    assert waited <= within
 
 
 _OPENAI_COMPLETION = {

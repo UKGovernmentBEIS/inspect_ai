@@ -142,7 +142,8 @@ def model_retry_config(
         auth_failures = 0
 
         def default_wait(rs: RetryCallState) -> float:
-            # A refreshed key is sent only after these waits, so it has to outlive them.
+            # Auth failures back off on their own count. The key hooks are asked again
+            # only after this wait, so a long one delays the new key or outlasts it.
             nonlocal auth_failures
             ex = rs.outcome.exception() if rs.outcome else None
             if not (
