@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,13 @@ def test_prepare_log_viewer():
         "/test_logs/",
     )
     check_log_viewer(df, {"tests/analysis": "https://logs.example.com"}, "/test_logs/")
+    check_log_viewer(df, {str(LOGS_DIR): "https://logs.example.com"})
+    check_log_viewer(df, {f"{LOGS_DIR}{os.sep}": "https://logs.example.com"})
+    check_log_viewer(
+        df,
+        {str(LOGS_DIR.parent): "https://logs.example.com"},
+        "/test_logs/",
+    )
 
 
 def test_prepare_log_viewer_windows_paths():
