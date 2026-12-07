@@ -2552,3 +2552,83 @@ async def test_score_resets_usage_context_vars_on_scorer_error(
         sample_model_usage_context_var.reset(t_smu)
         role_usage_context_var.reset(t_ru)
         model_usage_context_var.reset(t_mu)
+
+
+async def test_score_accumulates_sample_model_fallbacks(tmp_path: pathlib.Path) -> None:
+    """Rescoring preserves existing solver fallbacks and accumulates grader fallbacks once."""
+    from inspect_ai.model import ModelFallback, get_model
+    from inspect_ai.solver import Generate, solver
+
+    def _with_fallback(
+        served_model: str, primary: str, backup: str, content: str
+    ) -> ModelOutput:
+        out = ModelOutput.from_content(served_model, content)
+        out.fallback = ModelFallback(model=primary, fallback_model=backup)
+        return out
+
+    solver_model = get_model(
+        "mockllm/solver",
+        memoize=False,
+        custom_outputs=[
+            _with_fallback("solver/backup", "solver/primary", "solver/backup", "draft"),
+            _with_fallback("shared/backup", "shared/primary", "shared/backup", "final"),
+        ],
+    )
+    grader_model = get_model(
+        "mockllm/grader",
+        memoize=False,
+        custom_outputs=[
+            _with_fallback(
+                "shared/backup", "shared/primary", "shared/backup", "GRADE: C"
+            ),
+        ],
+    )
+
+    @solver
+    def _two_turn_fallback_solver():
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().generate("first")
+            state.output = await get_model().generate("second")
+            return state
+
+        return solve
+
+    @scorer(metrics=[accuracy()])
+    def _fallback_grader() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            res = await grader_model.generate("Grade")
+            return Score(value=1.0 if "C" in res.completion else 0.0)
+
+        return score
+
+    plain = (
+        await eval_async(
+            Task(
+                dataset=[Sample(id="s1", input="2+2?", target="4")],
+                solver=_two_turn_fallback_solver(),
+            ),
+            model=solver_model,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert plain.samples is not None
+    expected_initial = [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=1),
+    ]
+    assert plain.samples[0].model_fallbacks == expected_initial
+
+    rescored = await score_async(
+        log=plain,
+        scorers=[_fallback_grader()],
+        action="overwrite",
+        display="none",
+    )
+
+    # copy=True leaves the input log unmutated
+    assert plain.samples[0].model_fallbacks == expected_initial
+    assert rescored.samples is not None
+    assert rescored.samples[0].model_fallbacks == [
+        ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=2),
+    ]
