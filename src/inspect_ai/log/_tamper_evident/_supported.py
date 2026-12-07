@@ -1,4 +1,4 @@
-"""The setups the tamper-evident store supports, and the one check that refuses the rest."""
+"""The setups the tamper-evident store supports, and the one check that refuses the setups it does not support."""
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
@@ -26,13 +26,15 @@ def check_supported(
     bridged_tools: "Sequence[BridgedToolsSpec] | None" = None,
     in_process_bridge: bool = False,
     rescore_file: str | None = None,
+    rescored_log_format: Literal["eval", "json"] = "eval",
 ) -> None:
     """Refuse a setup the tamper-evident store does not support.
 
     Each argument defaults to a supported value, so a caller passes only the
     settings known where it runs: eval start, the configuration of each task
-    as it enters the run (`configure_task`), rescore start, and the start of
-    a `sandbox_agent_bridge()` or an `agent_bridge()`. Settings not listed
+    as it enters the run (`configure_task`), rescore start, the start of
+    a `sandbox_agent_bridge()` or an `agent_bridge()`, and a
+    `write_eval_log()` of a log that a rescore with the store marked. Settings not listed
     here do not change what a sample logs or how it runs, so any value is
     supported. Call it only when the store is on.
 
@@ -47,6 +49,8 @@ def check_supported(
        in_process_bridge: An `agent_bridge()` starts: its agent runs its own
           tools in the Inspect process, outside `execute_tools()`.
        rescore_file: A `.eval` file that a rescore reads or writes.
+       rescored_log_format: The format that `write_eval_log()` writes a log
+          in, when the log carries a rescore marker.
 
     Raises:
        PrerequisiteError: One or more settings have a value the store does not
@@ -73,6 +77,11 @@ def check_supported(
             "rescore_file",
             rescore_file is None or rescore_file.endswith(".eval"),
             "a .eval file to rescore and to write",
+        ),
+        (
+            "rescored_log_format",
+            rescored_log_format == "eval",
+            "a .eval file to write a log rescored with the store",
         ),
     ]
     unsupported = [
