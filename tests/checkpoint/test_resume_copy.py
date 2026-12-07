@@ -13,8 +13,9 @@ out the checkpoint files above the chosen checkpoint, and gives each
 copy a ``source.json`` record of where it came from. Resume detection
 reads that record to tell a resume from the source from a retry. The
 payloads here are placeholder files, not restic repos, so the seed's
-trim is stubbed out except in the tests of its refusals; the e2e tests
-in ``test_checkpoint_source_e2e.py`` cover it on real repos.
+trim is stubbed out except in the tests of its refusals and of its
+archive-strategy leg (with the host repo's restic calls stubbed); the
+e2e tests in ``test_checkpoint_source_e2e.py`` cover it on real repos.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from inspect_ai.util._checkpoint._layout.schemas import (
     SnapshotDetails,
 )
 from inspect_ai.util._checkpoint._layout.staging_dir import sample_staging_dir
+from inspect_ai.util._checkpoint._repo_ops import checkpoint_tag
 from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
 from inspect_ai.util._checkpoint._source_seed import (
     seed_from_source,
@@ -881,3 +883,52 @@ async def test_trim_refuses_an_unknown_strategy(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match=r"'nope'.* in .*s1__1"):
         await trim_to_committed(str(source_dir))
+
+
+def _archive_checkpoint_json(checkpoint_id: int) -> str:
+    """``_checkpoint_json`` with sandbox ``bulk`` recorded as the archive strategy does."""
+    checkpoint = Checkpoint.model_validate_json(_checkpoint_json(checkpoint_id))
+    tag = checkpoint_tag(checkpoint_id)
+    checkpoint.sandboxes = {
+        "bulk": SnapshotDetails.model_validate(
+            dict(
+                snapshot_id=tag,
+                size_bytes=7,
+                duration_ms=1,
+                strategy="archive",
+                archive=f"{tag}.tar.gz",
+                content_sha256="0" * 64,
+                roots=["/root"],
+            )
+        )
+    }
+    return checkpoint.model_dump_json()
+
+
+async def test_trim_deletes_the_later_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The archive strategy's leg of the trim, with the host repo's restic calls stubbed."""
+    source_dir = _build_source(tmp_path, checkpoint_ids=[])
+    archives = source_dir / "sandboxes" / "bulk" / "archive"
+    (archives / "ckpt-00003.tar.gz").write_bytes(b"tarball")
+    for n in [1, 2, 3]:
+        (source_dir / f"ckpt-{n:05d}.json").write_text(_archive_checkpoint_json(n))
+    host_calls: list[str] = []
+
+    async def restic() -> Path:
+        return Path("restic")
+
+    async def drop(restic: Path, repo: str, password: str, latest_id: int) -> None:
+        host_calls.append(f"drop above {latest_id}")
+
+    async def prune(restic: Path, repo: str, password: str) -> None:
+        host_calls.append("prune")
+
+    monkeypatch.setattr(_source_seed, "resolve_restic", restic)
+    monkeypatch.setattr(_source_seed, "drop_orphan_snapshots", drop)
+    monkeypatch.setattr(_source_seed, "prune_unreferenced_data", prune)
+    await trim_to_committed(str(source_dir))
+
+    assert sorted(p.name for p in archives.iterdir()) == ["ckpt-00003.tar.gz"]
+    assert host_calls == ["drop above 3", "prune"]
