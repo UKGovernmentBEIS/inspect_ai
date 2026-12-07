@@ -23,6 +23,7 @@ from inspect_ai.event import ModelEvent
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
@@ -365,6 +366,115 @@ async def test_openai_native_compaction_is_not_a_conversation_turn() -> None:
         recovered, recovered_output = acc.result()
         assert "Original question" not in assistant_texts(recovered)
         assert recovered_output.completion == second.completion
+
+
+def _openai_chat_completions_model(paths: list[str]) -> Model:
+    """An OpenAI model off the Responses API (as for `openai/gpt-4o` by default).
+
+    Records the path of every request; chat completions answer with a summary.
+    """
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/input_tokens"):
+            body: dict[str, Any] = {
+                "object": "response.input_tokens",
+                "input_tokens": 100,
+            }
+            return httpx2.Response(200, json=body, request=request)
+        assert request.url.path == "/v1/chat/completions"
+        body = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Summary of work."},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    return get_model(
+        "openai/gpt-4o",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond)),
+        responses_api=False,
+        memoize=False,
+    )
+
+
+async def test_openai_compaction_off_the_responses_api_records_no_event() -> None:
+    """Native compaction off the Responses API sends nothing, so logs no event."""
+    paths: list[str] = []
+    init_transcript(Transcript())
+    async with _openai_chat_completions_model(paths) as model:
+        with pytest.raises(NotImplementedError, match="requires the Responses API"):
+            await model.compact([ChatMessageUser(content="hello")], [])
+
+    assert paths == []
+    assert [e for e in transcript().events if isinstance(e, ModelEvent)] == []
+
+
+async def test_openai_native_compaction_off_the_responses_api_fails_without_an_event() -> (
+    None
+):
+    """`CompactionNative` still raises `NotImplementedError`, and links no request."""
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.native import CompactionNative
+
+    paths: list[str] = []
+    init_transcript(Transcript())
+    async with _openai_chat_completions_model(paths) as model:
+        handler = compaction(CompactionNative(threshold=1000), [], model=model)
+        with pytest.raises(NotImplementedError, match="requires the Responses API"):
+            await handler.compact_input([ChatMessageUser(content="hello")], force=True)
+
+    assert "/v1/responses/compact" not in paths
+    events = transcript().events
+    assert [e for e in events if isinstance(e, ModelEvent)] == []
+    (failed,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert failed.metadata is not None
+    assert "requires the Responses API" in failed.metadata["error"]
+    assert "model_events" not in failed.metadata
+
+
+async def test_openai_auto_compaction_off_the_responses_api_logs_only_the_summary() -> (
+    None
+):
+    """`CompactionAuto` falls back to summary, which is its only logged request."""
+    from inspect_ai.event import CompactionEvent
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.auto import CompactionAuto
+
+    paths: list[str] = []
+    init_transcript(Transcript())
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="Original question"),
+        ChatMessageAssistant(content="An answer."),
+        ChatMessageUser(content="A follow-up."),
+    ]
+    async with _openai_chat_completions_model(paths) as model:
+        handler = compaction(CompactionAuto(threshold=1000), [], model=model)
+        await handler.compact_input(messages, force=True)
+
+    assert "/v1/responses/compact" not in paths
+    assert paths.count("/v1/chat/completions") == 1
+    events = transcript().events
+    (summary,) = [e for e in events if isinstance(e, ModelEvent)]
+    assert summary.origin == "compaction"
+    assert summary.error is None
+    (event,) = [e for e in events if isinstance(e, CompactionEvent)]
+    assert event.metadata is not None
+    assert "error" not in event.metadata
+    assert event.metadata["model_events"] == [summary.uuid]
+    assert event.metadata["strategy_applied"] == "CompactionSummary"
 
 
 async def test_openai_failed_compaction_links_the_error_response() -> None:

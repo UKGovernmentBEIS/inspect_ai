@@ -852,6 +852,11 @@ class OpenAIAPI(ModelAPI):
                     )
 
     @override
+    def _native_compaction_available(self) -> bool:
+        # compact() refuses a model off the Responses API before any request
+        return self.responses_api
+
+    @override
     async def compact(
         self,
         input: list[ChatMessage],

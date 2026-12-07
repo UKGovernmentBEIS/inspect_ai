@@ -834,15 +834,17 @@ class ModelAPI(abc.ABC):
             f"{self.__class__.__name__} does not support native compaction."
         )
 
+    def _native_compaction_available(self) -> bool:
+        """Whether `compact()` makes a request for this model.
 
-def _implements_compact(api: ModelAPI) -> bool:
-    """Whether `api` overrides `ModelAPI.compact()`.
-
-    The base implementation raises without making a request, so a call to it
-    records no `ModelEvent`. `CompactionAuto` calls it at every compaction
-    with a provider that has no native compaction, before it falls back.
-    """
-    return getattr(api.compact, "__func__", None) is not ModelAPI.compact
+        When False, `compact()` raises `NotImplementedError` without making a
+        request, and `Model.compact()` calls it without recording a
+        `ModelEvent`: `CompactionAuto` tries native compaction at every
+        compaction before it falls back. By default, whether the provider
+        overrides `compact()`; a provider whose `compact()` refuses some
+        models before sending anything overrides this too.
+        """
+        return getattr(self.compact, "__func__", None) is not ModelAPI.compact
 
 
 class CompactionNotApplied(NotImplementedError):
@@ -1735,8 +1737,10 @@ class Model:
         rebuild the conversation from model events do not take it for one. A
         response that compacted nothing (`CompactionNotApplied`, or
         `CompactionResponseUnusable` for a response with no compaction) has its
-        usage recorded before the error propagates. A provider that does not
-        implement `ModelAPI.compact()` makes no request and records no event.
+        usage recorded before the error propagates. A provider that cannot make
+        a native compaction request for the model (it does not implement
+        `ModelAPI.compact()`, or an OpenAI model is not on the Responses API)
+        makes no request and records no event.
 
         Args:
           input: Chat message input (if a `str` is passed it is converted to a `ChatUserMessage`).
@@ -1755,7 +1759,7 @@ class Model:
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
 
-        if not _implements_compact(self.api):
+        if not self.api._native_compaction_available():
             # raises the provider's NotImplementedError
             return await self.api.compact(input, tools, config, instructions)
 
