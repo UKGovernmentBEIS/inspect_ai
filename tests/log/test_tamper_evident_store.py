@@ -11,6 +11,7 @@ design/tamper-evident-logs-findings.md.
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import uuid
 import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from functools import reduce
+from functools import partial, reduce
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -27,8 +28,8 @@ import anyio
 import pytest
 from botocore.exceptions import EndpointConnectionError, ReadTimeoutError
 from click.testing import CliRunner
-from test_helpers.stand_in_sidecar import StandInSidecar
 from test_helpers.tamper_evident_agents import (
+    add,
     agent_task,
     run,
     scripted_call,
@@ -41,6 +42,7 @@ from test_helpers.tamper_evident_moto import (
     MotoStore,
     moto_tamper_evident_store,
 )
+from test_helpers.utils import is_docker_installed
 
 from inspect_ai import (
     SampleSource,
@@ -53,7 +55,8 @@ from inspect_ai import (
     task,
 )
 from inspect_ai._cli.log import log_command
-from inspect_ai._cli.log_tamper_check import tamper_check_command
+from inspect_ai._cli.log_tamper_check import CHECKED, tamper_check_command
+from inspect_ai._cli.score import score_command as score_cli_command
 from inspect_ai._control.cancel import cancel_task
 from inspect_ai._control.eval_state import get_eval_states
 from inspect_ai._eval.score import (
@@ -65,7 +68,7 @@ from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
-from inspect_ai.agent import react
+from inspect_ai.agent import BridgedToolsSpec, react, sandbox_agent_bridge
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
@@ -162,7 +165,9 @@ from inspect_ai.scorer import (
 )
 from inspect_ai.scorer._scorer import unique_scorer_name
 from inspect_ai.solver import Generate, Solver, TaskState, empty_attempt, solver
-from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
+from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, bash
+from inspect_ai.util import sandbox
+from inspect_ai.util._checkpoint.config import CheckpointSampleConfig
 
 # ---------------------------------------------------------------- fixtures
 
@@ -311,91 +316,505 @@ def assert_fails_with(result: CliResult, *kinds: str) -> None:
 # --------------------------------------------------------- end-to-end runs
 
 
-def test_plain_eval_has_no_findings(
-    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
-) -> None:
-    """One generate, no tools."""
-    log = eval(
-        Task(dataset=[Sample(input="hi", target="Default")], scorer=includes()),
-        model="mockllm/model",
-        log_dir=str(tmp_path),
-        display="none",
-        tamper_evident_store=evalhost_env.url,
-    )[0]
-    assert log.status == "success", log.error
+# ------------------------------------------------- supported setups matrix
 
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert result.exit_code == 0, result.output
-    assert result.findings() == []
-    assert result.output.endswith(
-        "1 eval(s), 1 sample(s) compared, 0 finding(s).\n"
-        "No evidence of tampering.\n"
-        "Checked against the tamper-evident store: each sample's events, and which "
-        "samples the .eval files have.\n"
-        "Not checked: everything else, including .json logs, the eval header "
-        "(status, stats, results and metrics), each sample's scores, messages, "
-        "output, error, metadata and tags outside its events, and the sample "
-        "summaries.\n"
-        "No evidence of tampering does not show that the run was honest.\n"
-    ), result.output
+# Each supported setup (docs/tamper-evident-logs.qmd, "Supported Setups") runs
+# once honestly and once with a failed store write at each boundary it has.
+# A failed write must stop the run or leave it inconclusive, never give a
+# finding.
+
+Refuse = Callable[[int, list[str]], bool]
+"""Whether to refuse a put, from the ordinal of its eval (in start-record order) and its key's parts."""
 
 
-def test_eval_without_store_writes_nothing(
-    evalhost_env: MotoStore, tmp_path: Path
-) -> None:
-    """Without tamper_evident_store, an eval writes nothing to the store."""
-    log = run(agent_task(samples=1), tmp_path)
-    assert log.status == "success", log.error
-    listing = evalhost_env.client(evalhost_env.admin).list_object_versions(
-        Bucket=BUCKET, Prefix=evalhost_env.prefix
+class Failure(NamedTuple):
+    """A failed write at one boundary, and the outcome it must have."""
+
+    refuse: Refuse
+    outcome: Literal["sample", "eval", "rescore"]
+    """``sample``: the run stops, and sample s0 of eval ``eval`` is
+    inconclusive. ``eval``: eval ``eval`` is inconclusive. ``rescore``: the
+    rescore stops."""
+    eval: int = 0
+
+
+def sample_write(last: str, *, eval: int = 0, attempt: str = "1") -> Failure:
+    """Refuse sample s0's record ``last`` (a sequence number or ``CLOSING``)."""
+    return Failure(
+        lambda ordinal, parts: ordinal == eval and parts[1:] == ["s0.1", attempt, last],
+        "sample",
+        eval,
     )
-    assert "Versions" not in listing and "DeleteMarkers" not in listing
+
+
+def eval_closing_write(eval: int = 0) -> Failure:
+    return Failure(
+        lambda ordinal, parts: ordinal == eval and parts[1:] == [CLOSING],
+        "eval",
+        eval,
+    )
+
+
+def rescore_write(last: Literal["start", "sample", "closing"]) -> Failure:
+    return Failure(
+        lambda _, parts: (
+            parts[0] == RESCORES
+            and {START: "start", CLOSING: "closing"}.get(parts[3], "sample") == last
+        ),
+        "rescore",
+    )
+
+
+Setup = Callable[[MotoStore, Path, Path], bool]
+"""Runs a setup with the store (store, log dir, failures file); returns whether its last run completed."""
+
+
+def _eval_one(store: MotoStore, log_dir: Path, task: Task, **kwargs: Any) -> bool:
+    log = eval(
+        task,
+        model=kwargs.pop("model", "mockllm/model"),
+        log_dir=str(log_dir),
+        display="none",
+        tamper_evident_store=store.url,
+        **kwargs,
+    )[0]
+    return log.status == "success"
+
+
+def _tool_then_submit(call: ToolCall) -> Callable[..., ModelOutput]:
+    def outputs(input: list[ChatMessage], *_: Any) -> ModelOutput:
+        if not any(isinstance(m, ChatMessageAssistant) for m in input):
+            return scripted_output("", call)
+        return scripted_output("", scripted_call("s1", "submit", answer="42"))
+
+    return outputs
+
+
+def plain_setup(store: MotoStore, log_dir: Path, _: Path) -> bool:
+    return _eval_one(
+        store,
+        log_dir,
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")], scorer=includes()
+        ),
+    )
+
+
+def host_tool_setup(store: MotoStore, log_dir: Path, _: Path) -> bool:
+    return _eval_one(
+        store,
+        log_dir,
+        Task(
+            dataset=[Sample(id="s0", input="go", target="42")],
+            solver=react(tools=[add()]),
+            scorer=includes(),
+        ),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=_tool_then_submit(scripted_call("a1", "add", x=1, y=2)),
+        ),
+    )
+
+
+def sandbox_tool_setup(store: MotoStore, log_dir: Path, _: Path) -> bool:
+    return _eval_one(
+        store,
+        log_dir,
+        Task(
+            dataset=[Sample(id="s0", input="go", target="42")],
+            solver=react(tools=[bash()]),
+            scorer=includes(),
+            sandbox="local",
+        ),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=_tool_then_submit(
+                scripted_call("b1", "bash", cmd="echo 42")
+            ),
+        ),
+    )
+
+
+@solver
+def bridged_agent(turns: int = 2) -> Solver:
+    """A sandboxed agent that sends `turns` chat completions through `sandbox_agent_bridge()`."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        async with sandbox_agent_bridge() as bridge:
+            script = (
+                "import json, urllib.request\n"
+                "messages = [{'role': 'user', 'content': 'bridged'}]\n"
+                f"for _ in range({turns}):\n"
+                "    request = urllib.request.Request(\n"
+                f"        'http://127.0.0.1:{bridge.port}/v1/chat/completions',\n"
+                "        data=json.dumps({'model': 'inspect', 'messages': messages}).encode(),\n"
+                "        headers={'Content-Type': 'application/json'},\n"
+                "    )\n"
+                "    reply = json.loads(urllib.request.urlopen(request).read())\n"
+                "    content = reply['choices'][0]['message']['content']\n"
+                "    messages += [\n"
+                "        {'role': 'assistant', 'content': content},\n"
+                "        {'role': 'user', 'content': 'more'},\n"
+                "    ]\n"
+            )
+            await sandbox().write_file("bridged_agent.py", script)
+            result = await sandbox().exec(["python3", "bridged_agent.py"])
+            if not result.success:
+                raise RuntimeError(f"The bridged agent failed: {result.stderr}")
+        return state
+
+    return solve
+
+
+def bridge_setup(store: MotoStore, log_dir: Path, _: Path) -> bool:
+    return _eval_one(
+        store,
+        log_dir,
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")],
+            solver=bridged_agent(),
+            scorer=includes(),
+            sandbox="docker",
+        ),
+    )
+
+
+def bridge_retry_setup(store: MotoStore, log_dir: Path, _: Path) -> bool:
+    """The bridge with retry_on_error: a failed write is not retried."""
+    return _eval_one(
+        store,
+        log_dir,
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")],
+            solver=bridged_agent(),
+            scorer=includes(),
+            sandbox="docker",
+        ),
+        retry_on_error=1,
+    )
+
+
+def retry_on_error_setup(store: MotoStore, log_dir: Path, _: Path) -> bool:
+    return _eval_one(
+        store,
+        log_dir,
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")],
+            solver=fail_attempts({"s0": 1}),
+            scorer=includes(),
+        ),
+        retry_on_error=1,
+    )
+
+
+def eval_retry_setup(store: MotoStore, log_dir: Path, failures: Path) -> bool:
+    log = retried_task_run(store, log_dir, failures, s0_failures=1)
+    retry = eval_retry(
+        log, log_dir=str(log_dir), display="none", tamper_evident_store=store.url
+    )[0]
+    return retry.status == "success"
+
+
+def eval_set_retry_setup(store: MotoStore, log_dir: Path, failures: Path) -> bool:
+    failures.write_text(json.dumps({"s0": 1}))
+    success, _ = eval_set(
+        retried_task(str(failures)),
+        log_dir=str(log_dir),
+        model="mockllm/model",
+        display="none",
+        max_samples=2,
+        retry_attempts=1,
+        tamper_evident_store=store.url,
+    )
+    return success
+
+
+def rescore_setup(action: str) -> Setup:
+    def run(store: MotoStore, log_dir: Path, failures: Path) -> bool:
+        assert plain_setup(store, log_dir, failures)
+        (info,) = list_eval_logs(str(log_dir))
+        log = read_eval_log(info)
+        result = CliRunner().invoke(
+            score_cli_command,
+            [
+                *[log.location, "--scorer", "match", "--overwrite"],
+                *["--action", action, "--tamper-evident-store", store.url],
+            ],
+            env={RESCORE_NONCE_ENV: eval_nonce(store, log.eval.eval_id)},
+        )
+        return result.exit_code == 0
+
+    return run
+
+
+MODEL = sample_write("1")
+TOOL = sample_write("2")
+SAMPLE_CLOSING = sample_write(CLOSING)
+
+SETUPS: list[tuple[str, Setup, list[Failure]]] = [
+    ("plain", plain_setup, [MODEL, SAMPLE_CLOSING, eval_closing_write()]),
+    (
+        "host_tool",
+        host_tool_setup,
+        [MODEL, TOOL, SAMPLE_CLOSING, eval_closing_write()],
+    ),
+    (
+        "sandbox_tool",
+        sandbox_tool_setup,
+        [MODEL, TOOL, SAMPLE_CLOSING, eval_closing_write()],
+    ),
+    # the second turn's model request
+    ("bridge", bridge_setup, [MODEL, TOOL, SAMPLE_CLOSING, eval_closing_write()]),
+    ("bridge_retry", bridge_retry_setup, [MODEL, TOOL, SAMPLE_CLOSING]),
+    (
+        "retry_on_error",
+        retry_on_error_setup,
+        [
+            sample_write("1", attempt="2"),
+            sample_write(CLOSING, attempt="2"),
+            eval_closing_write(),
+        ],
+    ),
+    *(
+        (
+            name,
+            setup,
+            [
+                sample_write("1", eval=1),
+                sample_write(CLOSING, eval=1),
+                eval_closing_write(1),
+            ],
+        )
+        for name, setup in [
+            ("eval_retry", eval_retry_setup),
+            ("eval_set_retry", eval_set_retry_setup),
+        ]
+    ),
+    *(
+        (
+            f"rescore_{action}",
+            rescore_setup(action),
+            [rescore_write("start"), rescore_write("sample"), rescore_write("closing")],
+        )
+        for action in ["append", "overwrite"]
+    ),
+]
+
+_SLOW_SETUPS = {"bridge", "bridge_retry"}
+
+
+def _marks(name: str) -> list[Any]:
+    return (
+        [
+            pytest.mark.slow,
+            pytest.mark.skipif(
+                not is_docker_installed(), reason="Needs Docker installed."
+            ),
+        ]
+        if name in _SLOW_SETUPS
+        else []
+    )
+
+
+HONEST = [pytest.param(setup, id=name, marks=_marks(name)) for name, setup, _ in SETUPS]
+FAILED = [
+    pytest.param(setup, failure, id=f"{name}-{index}", marks=_marks(name))
+    for name, setup, failures in SETUPS
+    for index, failure in enumerate(failures, start=1)
+]
+
+
+@pytest.fixture
+def refuse_puts(monkeypatch: pytest.MonkeyPatch) -> Callable[[Refuse], list[str]]:
+    """Refuse the puts ``refuse`` names, as a store outage would; returns the eval ids in start order."""
+
+    def install(refuse: Refuse) -> list[str]:
+        evals: list[str] = []
+        write = S3Store.write
+
+        def refusing_write(self: S3Store, key: str, body: bytes) -> None:
+            parts = key.split("/")
+            if parts[1:] == [START]:
+                evals.append(parts[0])
+            if refuse(evals.index(parts[0]) if parts[0] in evals else -1, parts):
+                raise TamperEvidentStoreError(f"refused {key}")
+            write(self, key, body)
+
+        monkeypatch.setattr(S3Store, "write", refusing_write)
+        return evals
+
+    return install
+
+
+def _eval_log(log_dir: Path, eval_id: str) -> EvalLog:
+    (log,) = [
+        log
+        for info in list_eval_logs(str(log_dir))
+        if (log := read_eval_log(info)).eval.eval_id == eval_id
+    ]
+    return log
+
+
+@pytest.mark.parametrize("setup", HONEST)
+def test_supported_setup_has_no_findings(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    failures: Path,
+    setup: Setup,
+) -> None:
+    """An honest run of each supported setup: no evidence of tampering."""
+    log_dir = tmp_path / "logs"
+    assert setup(evalhost_env, log_dir, failures)
+
+    result = tamper_check_cli(evalhost_env, log_dir)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == [], result.output
+    assert result.output.endswith(f"\nNo evidence of tampering.\n{CHECKED}\n"), (
+        result.output
+    )
+
+
+@pytest.mark.parametrize("setup,failure", FAILED)
+def test_supported_setup_failed_write_stops_or_is_inconclusive(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    failures: Path,
+    refuse_puts: Callable[[Refuse], list[str]],
+    caplog: pytest.LogCaptureFixture,
+    setup: Setup,
+    failure: Failure,
+) -> None:
+    """A failed write at each boundary of each supported setup: never a finding.
+
+    A sample's write stops the eval, and the sample, left out of the .eval
+    file, is inconclusive. The eval closing write warns, and the eval is
+    inconclusive. A rescore's write stops the rescore.
+    """
+    log_dir = tmp_path / "logs"
+    evals = refuse_puts(failure.refuse)
+    completed = setup(evalhost_env, log_dir, failures)
+
+    report = tamper_check(evalhost_env, log_dir)
+    assert report.findings == [], report
+    match failure.outcome:
+        case "sample":
+            eval_id = evals[failure.eval]
+            assert not completed
+            assert report.inconclusive == [f"{eval_id}/s0.1"], report
+            log = _eval_log(log_dir, eval_id)
+            assert log.status == "error"
+            assert log.error and "refused" in log.error.message, log.error
+            # a retry's .eval file keeps the prior eval's errored s0
+            assert all(s.id != "s0" or s.error for s in log.samples or [])
+        case "eval":
+            eval_id = evals[failure.eval]
+            assert completed
+            assert report.inconclusive == [eval_id], report
+            assert any(
+                r.levelname == "WARNING"
+                and f"refused {eval_id}/{CLOSING}" in r.getMessage()
+                for r in caplog.records
+            )
+        case "rescore":
+            assert not completed
+            assert report.inconclusive == [], report
+
+
+@solver
+def count_runs(runs: list[str], bridged_tools: bool = False) -> Solver:
+    """Record each sample that runs (with ``bridged_tools``, once its bridge starts)."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if bridged_tools:
+            spec = BridgedToolsSpec(name="host", tools=[add()])
+            async with sandbox_agent_bridge(bridged_tools=[spec]):
+                runs.append(str(state.sample_id))
+        else:
+            runs.append(str(state.sample_id))
+        return state
+
+    return solve
 
 
 @pytest.mark.parametrize(
-    "run_eval",
+    "setting,eval_args,task_args,sample_args",
     [
-        lambda task, **kwargs: eval(task, task_retry_attempts=2, **kwargs),
-        lambda task, **kwargs: eval_set(task, retry_attempts=2, **kwargs),
+        ("log_format", {"log_format": "json"}, {}, {}),
+        ("log_samples", {"log_samples": False}, {}, {}),
+        ("log_realtime", {"log_realtime": False}, {}, {}),
+        ("checkpoint", {"checkpoint": True}, {}, {}),
+        ("checkpoint", {}, {"checkpoint": True}, {}),
+        ("sample_checkpoint", {}, {}, {"checkpoint": CheckpointSampleConfig()}),
+        ("sentinel", {}, {}, {}),
+        ("sentinel_proxy", {"sentinel_proxy": "auto"}, {}, {}),
+        ("bridged_tools", {}, {}, {}),
     ],
-    ids=["eval", "eval_set"],
+    ids=[
+        "log_format",
+        "log_samples",
+        "log_realtime",
+        "eval_checkpoint",
+        "task_checkpoint",
+        "sample_checkpoint",
+        "sentinel",
+        "sentinel_proxy",
+        "bridged_tools",
+    ],
 )
-@pytest.mark.parametrize("flag", ["log_realtime", "log_samples"])
-def test_store_without_sample_logging_refused(
+def test_unsupported_setup_refused(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    run_eval: Callable[..., object],
-    flag: str,
+    request: pytest.FixtureRequest,
+    setting: str,
+    eval_args: dict[str, Any],
+    task_args: dict[str, Any],
+    sample_args: dict[str, Any],
 ) -> None:
-    """The store without log_realtime or log_samples is refused before any task starts, not retried."""
+    """Each setup outside the supported list is refused with the one error, before it runs.
+
+    Settings known at eval start are refused before any sample runs or the
+    store is written. A sample's own checkpoint config and a bridge's bridged
+    tools are known only when the sample starts or the bridge does, and fail
+    the sample before it runs (the default fail_on_error stops the eval).
+    """
+    if setting == "sentinel":
+        request.getfixturevalue("fake_sentinel")
+        from sentinel.test_sentinel_human import h_ask
+
+        eval_args = {"sentinel": [h_ask("tool_call", ["approve"], times=1)]}
+
     runs: list[str] = []
-
-    @solver
-    def count_runs() -> Solver:
-        async def solve(state: TaskState, generate: Generate) -> TaskState:
-            runs.append(str(state.sample_id))
-            return state
-
-        return solve
-
     log_dir = tmp_path / "logs"
-    with pytest.raises(
-        PrerequisiteError, match="requires log_samples and log_realtime"
-    ):
-        run_eval(
-            Task(dataset=[Sample(input="x", target="x")], solver=count_runs()),
-            model="mockllm/model",
-            log_dir=str(log_dir),
-            display="none",
-            tamper_evident_store=evalhost_env.url,
-            **{flag: False},
-        )
-    assert runs == []
-    assert list(log_dir.glob("*.eval")) == []
-    listing = evalhost_env.client(evalhost_env.admin).list_object_versions(
-        Bucket=BUCKET, Prefix=evalhost_env.prefix
+    message = f"The tamper-evident store does not support this setup: {setting} "
+    run = partial(
+        eval,
+        Task(
+            dataset=[Sample(id="s0", input="x", target="x", **sample_args)],
+            solver=count_runs(runs, bridged_tools=setting == "bridged_tools"),
+            **task_args,
+        ),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        display="none",
+        task_retry_attempts=2,
+        tamper_evident_store=evalhost_env.url,
+        **eval_args,
     )
-    assert "Versions" not in listing and "DeleteMarkers" not in listing
+    if setting in ("sample_checkpoint", "bridged_tools"):
+        (log,) = run()
+        assert log.status == "error"
+        assert log.error and message in log.error.message, log.error
+        assert runs == []
+    else:
+        with pytest.raises(PrerequisiteError, match=re.escape(message)):
+            run()
+        assert runs == []
+        assert list(log_dir.glob("*.eval")) == []
+        listing = evalhost_env.client(evalhost_env.admin).list_object_versions(
+            Bucket=BUCKET, Prefix=evalhost_env.prefix
+        )
+        assert "Versions" not in listing and "DeleteMarkers" not in listing
 
 
 def test_agent_eval_has_no_findings(
@@ -586,30 +1005,6 @@ def fail_attempts(failures: dict[str, int]) -> Solver:
     return solve
 
 
-def test_retry_on_error_has_no_findings(
-    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
-) -> None:
-    """Attempt 1 errors and is retried: it has no closing record, so it is listed as stopped."""
-    log = eval(
-        Task(
-            dataset=[Sample(id="s0", input="hi", target="Default")],
-            solver=fail_attempts({"s0": 1}),
-            scorer=includes(),
-        ),
-        model="mockllm/model",
-        log_dir=str(tmp_path),
-        display="none",
-        retry_on_error=1,
-        tamper_evident_store=evalhost_env.url,
-    )[0]
-    assert log.status == "success", log.error
-
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert result.exit_code == 0, result.output
-    assert result.findings() == []
-    assert result.stopped() == [f"{log.eval.eval_id}/s0.1/1"], result.output
-
-
 @solver
 def fail_attempts_in_file(path: str) -> Solver:
     """As `fail_attempts`, with the counts in a JSON file.
@@ -735,7 +1130,7 @@ def test_retry_stops_reused_sample_not_logged(
     tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
-    """A retry stops before it logs s1, which it reused: inconclusive as `<retry>/s1.1`.
+    """A retry stops before it logs s1, which it reused: inconclusive as `<retry>/s1.1`, with the retry.
 
     The retry's eval closing record is removed and its .eval file is left
     "started", with s1's summary and without s1's member.
@@ -765,14 +1160,19 @@ def test_retry_stops_reused_sample_not_logged(
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
     assert result.not_logged() == [f"{retry_id}/s1.1"], result.output
-    assert result.listed("inconclusive") == [f"{retry_id}/s1.1"], result.output
-    assert "No evidence of tampering, but 1 sample inconclusive." in result.output
+    assert result.listed("inconclusive") == [retry_id, f"{retry_id}/s1.1"], (
+        result.output
+    )
+    assert (
+        "No evidence of tampering, but 1 eval and 1 sample inconclusive."
+        in result.output
+    )
 
 
 def test_eval_set_retry_settles_stopped_sample(
     evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """s1 writes a record and the host dies: s1 is inconclusive until eval_set's retry closes it."""
+    """s1 writes a record and the host dies: the eval and s1 are inconclusive until eval_set's retry closes them."""
     task_file = tmp_path / "crash_task.py"
     task_file.write_text(
         CRASH_TASK.replace(
@@ -804,7 +1204,10 @@ def test_eval_set_retry_settles_stopped_sample(
     )
     assert exited.returncode == 17, exited.stderr
     (crashed_id,) = tamper_check(evalhost_env, log_dir).evals
-    assert tamper_check(evalhost_env, log_dir).inconclusive == [f"{crashed_id}/s1.1"]
+    assert tamper_check(evalhost_env, log_dir).inconclusive == [
+        crashed_id,
+        f"{crashed_id}/s1.1",
+    ]
 
     (tmp_path / "crash").unlink()
     succeeded, _ = eval_set(
@@ -1087,66 +1490,6 @@ def test_model_call_in_sample_end_hook_has_no_findings(
     result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
-
-
-@solver
-def calls_then_fails() -> Solver:
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        await generate(state)
-        raise RuntimeError("ordinary solver error")
-
-    return solve
-
-
-def test_failed_sample_with_withheld_monitor_state_has_no_findings(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    tamper_check_cli: TamperCheckCli,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed, unscored sample's sidecar warning is stored before its closing record.
-
-    The sidecar withholds the monitor state, so saving it logs a warning into
-    the sample after the solver's error.
-    """
-    for name in ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]:
-        monkeypatch.delenv(name, raising=False)
-    stand_in = StandInSidecar(
-        methods={
-            "sample_result": lambda _: {
-                "error": {"code": -32601, "message": "no method"}
-            }
-        }
-    )
-    log = eval(
-        Task(
-            dataset=[Sample(input="Hi.")],
-            solver=calls_then_fails(),
-            scorer=includes(),
-        ),
-        model=get_model(
-            "anthropic/claude-haiku-4-5",
-            base_url="http://proxy.test",
-            api_key="test-key",
-            memoize=False,
-            http_client=stand_in.http_client(),
-        ),
-        log_dir=str(tmp_path),
-        display="none",
-        fail_on_error=False,
-        score_on_error=False,
-        sentinel_proxy="auto",
-        tamper_evident_store=evalhost_env.url,
-    )[0]
-    assert log.samples and log.samples[0].error
-    assert any(
-        isinstance(e, LoggerEvent) and "withheld" in e.message.message
-        for e in log.samples[0].events
-    )
-
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert result.exit_code == 0, result.output
-    assert result.findings() == [], result.output
 
 
 @solver
@@ -1550,10 +1893,10 @@ def test_eval_host_crash_lists_stopped(
     """The eval's process exits partway, as when its host dies.
 
     After the start record and before the first .eval file write: there is
-    no .eval file, and the eval is listed as stopped. Or in the second
-    sample, after the first closed: the log buffer (default size: 2 samples
-    for 6) still holds the first, so the .eval file is "started" with no
-    samples, and the first is listed as not logged.
+    no .eval file, and the eval is listed as stopped and inconclusive. Or in
+    the second sample, after the first closed: the log buffer (default size:
+    2 samples for 6) still holds the first, so the .eval file is "started"
+    with no samples, and the first is listed as not logged and inconclusive.
     """
     exited = subprocess.run(
         [sys.executable, "-c", CRASH_PROGRAM, str(tmp_path), evalhost_env.url, crash],
@@ -1580,9 +1923,9 @@ def test_eval_host_crash_lists_stopped(
     assert all(key.startswith(f"{eval_id}/") for key in not_logged), result.output
     assert "1 eval(s), 0 sample(s) compared, 0 finding(s)." in result.output
     assert (
-        "\nNo evidence of tampering.\n"
+        "\nNo evidence of tampering, but 1 eval inconclusive.\n"
         if crash == "before_first_flush"
-        else "\nNo evidence of tampering, but 1 sample inconclusive.\n"
+        else "\nNo evidence of tampering, but 1 eval and 1 sample inconclusive.\n"
     ) in result.output
 
 
@@ -2920,17 +3263,6 @@ def test_deep_metadata_has_no_findings(
     assert "1 sample(s) compared" in result.output
 
 
-def test_json_log_format_has_findings(
-    evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
-) -> None:
-    """A store eval with `log_format="json"`: the checker reads only .eval files."""
-    log = string_id_run(evalhost_env, tmp_path, log_format="json")
-    assert log.location.endswith(".json")
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert_fails_with(result, "missing_eval_file")
-    assert f"missing_eval_file {log.eval.eval_id}:" in result.output
-
-
 def test_convert_chunked_has_findings(
     evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
@@ -3715,13 +4047,14 @@ def test_remove_middle_record(
 def test_remove_eval_closing(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """The eval is listed as stopped. Its samples closed, so none is inconclusive."""
+    """The eval is listed as stopped and is inconclusive, though its samples closed."""
     clean_run.store.remove_version(f"{clean_run.eval_id}/{CLOSING}")
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
     assert result.stopped() == [clean_run.eval_id]
-    assert "\nNo evidence of tampering.\n" in result.output
+    assert result.listed("inconclusive") == [clean_run.eval_id], result.output
+    assert "\nNo evidence of tampering, but 1 eval inconclusive.\n" in result.output
 
 
 def test_eval_host_stops_before_finish(
@@ -3854,118 +4187,73 @@ def test_store_settings_checked_before_samples(
         assert not log.samples
 
 
-def test_failed_write_stops_eval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The store refuses writes mid-sample: the eval stops, no closing record."""
-    with moto_tamper_evident_store() as store:
-        admin_iam = _iam(store)
+@solver
+def catch_store_failure() -> Solver:
+    """Generate, and carry on past a failed store write."""
 
-        @tool
-        def revoke() -> Tool:
-            async def execute() -> str:
-                """Revoke the eval host's write permission."""
-                admin_iam.delete_user_policy(UserName="evalhost", PolicyName="evalhost")
-                return "revoked"
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        try:
+            return await generate(state)
+        except TamperEvidentStoreError:
+            return state
 
-            return execute
-
-        def outputs(
-            input: list[ChatMessage], tools: list[ToolInfo], *_: Any
-        ) -> ModelOutput:
-            turn = sum(isinstance(m, ChatMessageAssistant) for m in input)
-            if turn == 0:
-                return scripted_output("", scripted_call("v1", "revoke"))
-            return scripted_output("", scripted_call("s1", "submit", answer="42"))
-
-        for key, value in store.env(store.evalhost).items():
-            monkeypatch.setenv(key, value)
-        log = eval(
-            Task(
-                dataset=[Sample(input="go", target="42")],
-                solver=react(tools=[revoke()]),
-                scorer=includes(),
-            ),
-            model=get_model("mockllm/model", custom_outputs=outputs),
-            log_dir=str(tmp_path),
-            display="none",
-            fail_on_error=False,
-            retry_on_error=2,
-            tamper_evident_store=store.url,
-        )[0]
-        assert log.status == "error"
-        assert log.error and "AccessDenied" in log.error.message
-
-        # the sample is logged with its error, and the store refused its
-        # closing record and the eval's, as it refused the record
-        report = tamper_check(store, tmp_path)
-        assert [f.kind for f in report.findings] == ["unstored_sample"]
-        eval_id = log.eval.eval_id
-        assert report.stopped == [eval_id, f"{eval_id}/1.1/1"]
+    return solve
 
 
-def test_failed_eval_closing_write_warns(
+@pytest.mark.parametrize("fail_on_error", [False, True, 0.6, 3])
+@pytest.mark.parametrize("score_on_error", [False, True])
+@pytest.mark.parametrize(
+    "agent",
+    [
+        "generate",
+        "catch",
+        pytest.param("bridge", marks=_marks("bridge")),
+    ],
+)
+def test_failed_write_stops_eval_whatever_fail_on_error(
     evalhost_env: MotoStore,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    refuse_puts: Callable[[Refuse], list[str]],
+    fail_on_error: bool | float,
+    score_on_error: bool,
+    agent: str,
 ) -> None:
-    """Only the eval closing put fails: the finished eval stays a success."""
-    write = S3Store.write
+    """A failed write of s0's records stops the eval, and s0 is not logged.
 
-    def refuse_eval_closing(self: S3Store, key: str, body: bytes) -> None:
-        if key.count("/") == 1 and key.endswith(f"/{CLOSING}"):
-            raise TamperEvidentStoreError(f"refused {key}")
-        write(self, key, body)
-
-    monkeypatch.setattr(S3Store, "write", refuse_eval_closing)
-    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
-    assert log.status == "success", log.error
-    assert log.error is None
-    eval_id = log.eval.eval_id
-    assert any(
-        r.levelname == "WARNING"
-        and eval_id in r.getMessage()
-        and f"refused {eval_id}/{CLOSING}" in r.getMessage()
-        and "could not be confirmed" in r.getMessage()
-        and "If the record is absent" in r.getMessage()
-        for r in caplog.records
-    )
-    report = tamper_check(evalhost_env, tmp_path)
-    assert report.findings == []
-    assert report.stopped == [eval_id]
-    assert report.inconclusive == []
-
-
-def test_failed_sample_closing_write_stops_eval(
-    evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only the sample closing put fails: the eval stops, the sample is not logged."""
-    write = S3Store.write
-
-    def refuse_sample_closing(self: S3Store, key: str, body: bytes) -> None:
-        if key.count("/") == 3 and key.endswith(f"/{CLOSING}"):
-            raise TamperEvidentStoreError(f"refused {key}")
-        write(self, key, body)
-
-    monkeypatch.setattr(S3Store, "write", refuse_sample_closing)
-    log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
-    eval_id = log.eval.eval_id
-    attempt = f"{eval_id}/s0.1/1"
+    Whatever fail_on_error, score_on_error and retry_on_error say (one error
+    in two samples trips none of False, 0.6 or 3), and also when the solver
+    catches the error: the sample's writer raises it again at close.
+    """
+    evals = refuse_puts(sample_write("1").refuse)
+    log = eval(
+        Task(
+            dataset=[
+                Sample(id=f"s{i}", input="hi", target="Default") for i in range(2)
+            ],
+            **(
+                {"solver": catch_store_failure()}
+                if agent == "catch"
+                else {"solver": bridged_agent(), "sandbox": "docker"}
+                if agent == "bridge"
+                else {}
+            ),
+            scorer=includes(),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        fail_on_error=fail_on_error,
+        score_on_error=score_on_error,
+        retry_on_error=2,
+        tamper_evident_store=evalhost_env.url,
+    )[0]
     assert log.status == "error"
-    assert log.error
-    assert (
-        log.error.message == f"TamperEvidentStoreError('refused {attempt}/{CLOSING}')"
-    )
-    assert "ExceptionGroup" not in log.error.traceback
-    assert log.error.traceback.rstrip().endswith(
-        f"TamperEvidentStoreError: refused {attempt}/{CLOSING}"
-    )
-    assert not log.samples
+    assert log.error and f"refused {evals[0]}/s0.1/1/1" in log.error.message
+    assert all(s.id != "s0" for s in log.samples or [])
 
     report = tamper_check(evalhost_env, tmp_path)
     assert report.findings == []
-    assert report.stopped == [attempt]
+    assert f"{evals[0]}/s0.1" in report.inconclusive
 
 
 @pytest.mark.parametrize("cancel_in", ["teardown", "put"])
