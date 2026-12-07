@@ -320,7 +320,12 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
             for eval_id, e in stored.items()
             for sample_part in e.stopped_samples
         ),
-        *(s for cs in compared.values() for c in cs for s in c.not_logged_samples),
+        *(
+            (eval_id, n.sample_part)
+            for eval_id, cs in compared.items()
+            for c in cs
+            for n in c.not_logged
+        ),
     }
     return TamperCheckReport(
         evals=sorted(evals),
@@ -337,7 +342,7 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
             ),
         ],
         not_logged=[
-            key for cs in compared.values() for c in cs for key in c.not_logged
+            n.key for cs in compared.values() for c in cs for n in c.not_logged
         ],
         inconclusive_evals=sorted(
             eval_id
@@ -523,15 +528,21 @@ def _read_eval(
     )
 
 
+class _NotLogged(NamedTuple):
+    """A closed sample not in the .eval file of a stopped eval."""
+
+    key: str
+    """``<eval-id>/<sample-id>.<epoch>/<attempt>``, as listed."""
+    sample_part: str
+    """``<sample-id>.<epoch>``."""
+
+
 class _Compared(NamedTuple):
     findings: list[Finding]
     samples_compared: int
     named_by: list[str] = []
     """The later evals that name the eval as prior, if it has no .eval file."""
-    not_logged: list[str] = []
-    """Closed samples not in the .eval file of a stopped eval."""
-    not_logged_samples: list[tuple[str, str]] = []
-    """The same samples, as ``(eval id, <sample-id>.<epoch>)``."""
+    not_logged: list[_NotLogged] = []
 
 
 def _compare_eval_file(
@@ -582,13 +593,11 @@ def _compare_eval_file(
 
     # an eval stopped before it finished its .eval file (or its host
     # stopped writing) may not have logged every sample it closed
-    not_logged: list[str] = []
-    not_logged_samples: list[tuple[str, str]] = []
+    not_logged: list[_NotLogged] = []
 
     def missing_sample(message: str, key: str, sample_part: str) -> None:
         if stored.closing is None and status == "started":
-            not_logged.append(key)
-            not_logged_samples.append((eval_id, sample_part))
+            not_logged.append(_NotLogged(key, sample_part))
         else:
             finding("missing_sample", message, key)
 
@@ -732,12 +741,7 @@ def _compare_eval_file(
             f"The samples of {eval_file} name different latest rescores: "
             f"{latest_names}.",
         )
-    return _Compared(
-        findings,
-        compared,
-        not_logged=not_logged,
-        not_logged_samples=not_logged_samples,
-    )
+    return _Compared(findings, compared, not_logged=not_logged)
 
 
 def _closed_by_retry(
