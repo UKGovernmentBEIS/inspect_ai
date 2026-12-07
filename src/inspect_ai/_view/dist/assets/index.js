@@ -48583,11 +48583,13 @@ function parseCentralDirectory(buffer) {
 }
 // src/client/remote/remoteLogFile.ts
 var OPEN_RETRY_LIMIT = 5;
-var SampleNotFoundError$1 = class SampleNotFoundError$1 extends Error {
-	constructor(message) {
-		super(message || "Sample not found");
+/**
+* The log has no EvalSample for the sample: a zip without the entry, or (from
+* `log_data/sampleFetch`) a backend that returns none.
+*/ var SampleNotFoundError = class extends Error {
+	constructor(logFile, id, epoch) {
+		super(`Sample ${id}/${epoch} not found in ${logFile}`);
 		this.name = "SampleNotFoundError";
-		Object.setPrototypeOf(this, SampleNotFoundError$1.prototype);
 	}
 };
 /**
@@ -48698,7 +48700,7 @@ var journalFileIndex = (filename) => parseInt(filename.slice(19), 10);
 	* Reads a specific sample file.
 	*/ const readSample = async (sampleId, epoch, onProgress) => {
 		const sampleFile = `samples/${sampleId}_epoch_${epoch}.json`;
-		if (!remoteZipFile.centralDirectory.has(sampleFile)) throw new SampleNotFoundError$1(`Unable to read sample file ${sampleFile} - it is not present in the manifest.`);
+		if (!remoteZipFile.centralDirectory.has(sampleFile)) throw new SampleNotFoundError(url, sampleId, epoch);
 		return normalizeEvalSample(await readJSONFile(sampleFile, void 0, { preprocess: clearLargeEventsArray }, onProgress));
 	};
 	/**
@@ -48983,14 +48985,14 @@ var isEvalFile = (file) => {
 				return await remoteLogFile.readSample(String(id), epoch, onProgress);
 			}
 			function handleError(error) {
-				if (error instanceof SampleNotFoundError$1) return void 0;
+				if (error instanceof SampleNotFoundError) return void 0;
 				if (error instanceof FileSizeLimitError) throw new SampleSizeLimitedExceededError(id, epoch, error.maxBytes);
 				throw error;
 			}
 			try {
 				return await fetchSample(true);
 			} catch (error) {
-				if (error instanceof SampleNotFoundError$1) try {
+				if (error instanceof SampleNotFoundError) try {
 					return await fetchSample(false);
 				} catch (retryError) {
 					return handleError(retryError);
@@ -57162,9 +57164,15 @@ var newRow$1 = (handle) => ({
 	* Call `listener` after each commit that wrote log rows, from this tab or
 	* another one on the same origin. Returns the unsubscribe.
 	*/ onLogRowsChanged(listener) {
-		const logsParts = `idb://${DB_NAME}/${this.db.logs.name}/`;
+		return this.onTableChanged(this.db.logs.name, listener);
+	}
+	/** As `onLogRowsChanged`, for commits that wrote sample summaries. */ onSampleSummariesChanged(listener) {
+		return this.onTableChanged(this.db.sample_summaries.name, listener);
+	}
+	onTableChanged(table, listener) {
+		const tableParts = `idb://${DB_NAME}/${table}/`;
 		const onMutated = (parts) => {
-			if ("all" in parts || Object.keys(parts).some((part) => part.startsWith(logsParts))) listener();
+			if ("all" in parts || Object.keys(parts).some((part) => part.startsWith(tableParts))) listener();
 		};
 		Dexie.on("storagemutated", onMutated);
 		return () => Dexie.on("storagemutated").unsubscribe(onMutated);
@@ -57275,14 +57283,15 @@ var newRow$1 = (handle) => ({
 			await this.mergeRows(Object.fromEntries(entries.map(([file, { patch }]) => [file, patch])));
 			const files = entries.map(([filePath]) => filePath);
 			await db.sample_summaries.where("file_path").anyOf(files).delete();
-			await db.sample_summaries.bulkPut(entries.flatMap(([filePath, { summaries }]) => summaries.map(({ summary, derived }) => ({
+			const records = entries.flatMap(([filePath, { summaries }]) => summaries.map(({ summary, derived }) => ({
 				file_path: filePath,
 				id: summary.id,
 				epoch: summary.epoch,
 				summary,
 				derived,
 				cached_at: now
-			}))));
+			})));
+			if (records.length > 0) await db.sample_summaries.bulkPut(records);
 		});
 	}
 	async readSampleSummaries(scope) {
@@ -57417,6 +57426,7 @@ var databaseLogsListingKey = (universe, accessorsKey, filter, orderBy, paginatio
 	orderBy ?? null,
 	pagination ?? null
 ];
+/** Every samples listing, for any log dir. */ var samplesListingKeyRoot = ["log_data", "samples"];
 /** The universe slot of a {@link databaseLogsListingKey} — for same-universe
 *  checks (placeholders) without hard-coding the key shape at call sites. */ var listingKeyUniverse = (queryKey) => queryKey[databaseLogsListingKeyRoot.length];
 /**
@@ -57451,16 +57461,21 @@ var databaseLogsListingKey = (universe, accessorsKey, filter, orderBy, paginatio
 		settled: () => running ?? Promise.resolve()
 	};
 };
-/** Refetch the mounted log-list queries and wait for them. */ var refetchLogListings = async () => {
-	await queryClient.cancelQueries({ queryKey: databaseLogsListingKeyRoot });
-	await queryClient.invalidateQueries({ queryKey: databaseLogsListingKeyRoot });
+/** Refetch the mounted queries under `keyRoot` and wait for them. */ var refetchListings = async (keyRoot) => {
+	await queryClient.cancelQueries({ queryKey: keyRoot });
+	await queryClient.invalidateQueries({ queryKey: keyRoot });
 };
-var logListings = serialRefetcher(refetchLogListings, {
+var listingRefetcher = (keyRoot) => serialRefetcher(() => refetchListings(keyRoot), {
 	leadMs: 100,
 	floorMs: 500
 });
+var logListings = listingRefetcher(databaseLogsListingKeyRoot);
+var sampleListings = listingRefetcher(samplesListingKeyRoot);
 /** The rows the log list reads have changed. */ var logRowsChanged = () => {
 	logListings.changed();
+};
+/** The rows the sample lists read have changed. */ var sampleRowsChanged = () => {
+	sampleListings.changed();
 };
 /** The database is readable: retry the mounted log lists whose read failed. */ var logRowsReadable = () => {
 	if (queryClient.getQueryCache().findAll({
@@ -57481,7 +57496,7 @@ var opening = null;
 	opening ??= OpenDatabase.open().then((db) => {
 		current$1 = db;
 		opening = null;
-		db.onLogRowsChanged(logRowsChanged);
+		db.onLogRowsChanged(logRowsChanged), db.onSampleSummariesChanged(sampleRowsChanged);
 		return db;
 	}, (error) => {
 		opening = null;
@@ -57550,11 +57565,7 @@ var opening = null;
 };
 // src/log_data/samplesListing.ts
 var EMPTY_ROWS = [];
-/** The whole key family for a dir — the invalidation target. */ var samplesListingDirKey = (logDir) => [
-	"log_data",
-	"samples",
-	logDir
-];
+/** The whole key family for a dir. */ var samplesListingDirKey = (logDir) => [...samplesListingKeyRoot, logDir];
 var samplesListingKey = (params) => [
 	...samplesListingDirKey(params.logDir),
 	params.scope,
@@ -57672,10 +57683,6 @@ var readSamplesListing = async (params) => {
 		exact: true
 	});
 	queryClient.setQueryData(key, rows);
-};
-/** Mark every samples listing under the dir stale and refetch the observed
-*  ones (Dexie-backed, so a refetch is a local read). */ var invalidateSamplesListings = (logDir) => {
-	queryClient.invalidateQueries({ queryKey: samplesListingDirKey(logDir) });
 };
 /** Drop every samples listing entry under the dir (clear-all path). */ var removeSamplesListings = (logDir) => {
 	queryClient.removeQueries({ queryKey: samplesListingDirKey(logDir) });
@@ -57886,19 +57893,14 @@ var writePreviews = async (db, logDir, previews) => {
 * own store. Cache updates land synchronously; samples rows land BEFORE the
 * row merge (the status flip is what drops a running log's pending-buffer
 * rows, so a render between the two updates must already have the settled
-* rows). Persistence is one transaction per call. The samples sweep is
-* persistence-gated: samples listings read from the database, and in db-less
-* sessions invalidating would clobber the pushes — the only landing spot —
-* with an empty read. Resolves to the payloads that could not be
-* ingested (those logs stay at their current depth).
+* rows). Persistence is one transaction per call; its commit is what
+* refreshes the other samples listings. Resolves to the payloads that could
+* not be ingested (those logs stay at their current depth).
 */ var writeDetails = async (db, logDir, details) => {
 	const { prepared, failures } = prepareBatch(details);
 	await Promise.all(prepared.map(([name, file]) => pushFileSamples(logDir, name, toSamplesListingRows(name, file.header, file.summaries))));
 	mergePatches(logDir, Object.fromEntries(prepared.map(([name, file]) => [name, file.patch])));
-	if (db) {
-		await db.writeLogDetails(Object.fromEntries(prepared));
-		invalidateSamplesListings(logDir);
-	}
+	if (db) await db.writeLogDetails(Object.fromEntries(prepared));
 	return failures;
 };
 /**
@@ -57917,20 +57919,19 @@ var writePreviews = async (db, logDir, previews) => {
 	putLogs(logDir, next);
 	for (const row of next) if (nameSet.has(row.name)) pushLog(logDir, row);
 	if (db) await db.resetDepth(names);
-	invalidateSamplesListings(logDir);
+	sampleRowsChanged();
 };
 var clearFile = async (db, logDir, name) => {
 	evictFile(logDir, name);
 	if (db) await db.clearCacheForFile(name);
-	invalidateSamplesListings(logDir);
 };
 var clearAll = async (db, logDir) => {
 	clearCache(logDir);
 	if (db) await db.clearAllData();
 };
-var invalidateOnRowSeed = (logDir) => {
+var invalidateOnRowSeed = () => {
 	logRowsChanged();
-	invalidateSamplesListings(logDir);
+	sampleRowsChanged();
 };
 /**
 * The seam as a fetch-engine sink: the write surface bound to a directory and
@@ -57939,11 +57940,11 @@ var invalidateOnRowSeed = (logDir) => {
 */ var createLogsContentSink = (db, logDir) => ({
 	replaceRows: (rows) => {
 		setRows(logDir, rows);
-		invalidateOnRowSeed(logDir);
+		invalidateOnRowSeed();
 	},
 	mergeRows: (patches) => {
 		mergeRows(logDir, patches);
-		invalidateOnRowSeed(logDir);
+		invalidateOnRowSeed();
 	},
 	setListing: (handles) => setListing(logDir, handles),
 	mergePreviews: (previews) => mergePreviews(logDir, previews),
@@ -60022,17 +60023,6 @@ var oneOrMany = (walk) => (value, resolve) => Array.isArray(value) ? listOf(walk
 /** Resolves an `EvalSample.input`; a string input stays as written. */ var resolveInputAttachments = resolver(sampleInput);
 // src/log_data/sampleFetch.ts
 /**
-* The backend has no EvalSample for the sample (e.g. a running sample whose buffer
-* was flushed but whose log hasn't landed yet). A typed error rather than an
-* `undefined` return so react-query queryFns can call `fetchSample` directly;
-* callers that want the error-summary fallback catch this specifically.
-*/ var SampleNotFoundError = class extends Error {
-	constructor(logFile, id, epoch) {
-		super(`Sample ${id}/${epoch} not found in ${logFile}`);
-		this.name = "SampleNotFoundError";
-	}
-};
-/**
 * Accepts raw sample JSON of any vintage and produces a fully-resolved
 * EvalSample: boundary normalization (legacy-shape migration + read-time
 * defaults, see `normalizeEvalSample`), then pool-ref expansion and
@@ -60055,7 +60045,9 @@ var oneOrMany = (walk) => (value, resolve) => Array.isArray(value) ? listOf(walk
 /**
 * Fetch a completed sample's EvalSample and normalize it (legacy-shape migration,
 * pool-ref expansion, attachment resolution). Throws `SampleNotFoundError`
-* when the backend has no EvalSample for the sample.
+* rather than returning `undefined` when the backend has no EvalSample (e.g. a
+* running sample whose buffer was flushed before its log landed), so
+* react-query queryFns can call it directly.
 */ var fetchSample = async (api, logFile, id, epoch) => {
 	const sample = await api.get_log_sample(logFile, id, epoch);
 	if (!sample) throw new SampleNotFoundError(logFile, id, epoch);
@@ -85668,9 +85660,9 @@ function buildTimeline(events) {
 		}
 		if (agentNode) {
 			agentNode.name = "main";
+			extractAgentResults(agentNode);
 			wrapUtilityEvents(agentNode);
 			classifyUtilityAgents(agentNode);
-			extractAgentResults(agentNode);
 			if (initSpanObj) agentNode.content = [initSpanObj, ...agentNode.content];
 			if (scoringSpan) agentNode.content.push(scoringSpan);
 			root = agentNode;
@@ -85688,9 +85680,9 @@ function buildTimeline(events) {
 	} else {
 		const agentRoot = buildAgentFromTree(tree);
 		if (agentRoot) {
+			extractAgentResults(agentRoot);
 			wrapUtilityEvents(agentRoot);
 			classifyUtilityAgents(agentRoot);
-			extractAgentResults(agentRoot);
 			root = agentRoot;
 		} else root = new TimelineSpan({
 			id: "root",
@@ -87132,13 +87124,24 @@ var setDepth = (nodes, depth) => {
 /**
 * Node ids are the event uuid. Logs that predate uuids fall back to
 * `fallbackIds` (keyed by event identity; see `eventFallbackIds`) so an id
-* survives filtering, and only then to the tree path.
+* survives filtering, and only then to the tree path. Wrappers the pipeline
+* generates are then named after their first child.
 */ function treeifyEvents(events, depth, fallbackIds) {
 	const useSpans = hasSpans(events);
 	events = injectScorersSpan(events);
 	const nodes = useSpans ? treeifyWithSpans(events, depth, fallbackIds) : treeifyWithSteps(events, depth, fallbackIds);
-	return useSpans ? transformTree(nodes) : nodes;
+	return nameGeneratedNodes(useSpans ? transformTree(nodes) : nodes);
 }
+var kTreePositionIdPrefix = "event_node_";
+var nameGeneratedNodes = (nodes) => {
+	for (const node of nodes) {
+		nameGeneratedNodes(node.children);
+		const firstChild = node.children[0];
+		if (firstChild && node.id.startsWith(kTreePositionIdPrefix) && isGeneratedWrapper(node.event)) node.id = `group:${firstChild.id}`;
+	}
+	return nodes;
+};
+var isGeneratedWrapper = (event) => event.event === "step" && (event.name === "53787D8A-D3FC-426D-B383-9F880B70E4AA" || event.name === "sample_init");
 /**
 * Position-based ids for events without a uuid. Keyed by event identity, with
 * a (type, timestamp) signature as a second key for the pipeline steps that
@@ -87215,7 +87218,7 @@ var createNodeFactory = (depth, fallbackIds) => {
 		childCounts.set(parentKey, nextIndex + 1);
 		const parentPath = parent ? pathByNode.get(parent) : void 0;
 		const path = parentPath !== void 0 ? `${parentPath}.${nextIndex}` : `${nextIndex}`;
-		const node = new EventNode(event.uuid || fallbackIds?.get(event) || `event_node_${path}`, event, parent ? parent.depth + 1 : depth);
+		const node = new EventNode(event.uuid || fallbackIds?.get(event) || `${kTreePositionIdPrefix}${path}`, event, parent ? parent.depth + 1 : depth);
 		pathByNode.set(node, path);
 		if (parent) parent.children.push(node);
 		else rootNodes.push(node);
