@@ -207,7 +207,7 @@ class S3Backend:
                             client, "get_object_lock_configuration", "AccessDenied"
                         ),
                     ),
-                    "Cannot read the Object Lock settings: AccessDenied",
+                    "cannot read the Object Lock settings: AccessDenied",
                 )
 
     def _admin_key(self, key: str) -> dict[str, str]:

@@ -86,10 +86,14 @@ class S3Store(TamperEvidentStore):
             raise TamperEvidentStoreError(_put_error(key, ex)) from ex
 
     def probe_append_only(self, key: str, body: bytes) -> None:
-        """Try the same put again (412), and to read and delete the record (denied).
+        """Try the same put again with If-None-Match (412), and to read and delete the record (denied).
 
         The eval host's role cannot read the bucket policy, so it tries the
-        actions that must fail. It also reads the Object Lock settings.
+        actions that must fail. The conditional put gets 412 on any bucket, so
+        it does not test the policy that denies a put without If-None-Match: a
+        second version written without it is reported by the checker from the
+        listing (COMPLIANCE keeps every version). It also reads the Object
+        Lock settings.
         """
         full_key = self._key(key)
 
@@ -123,7 +127,7 @@ class S3Store(TamperEvidentStore):
             )
 
     def setup_problems(self) -> list[str]:
-        """The Object Lock settings.
+        """The setup problems: one message if Object Lock is not in COMPLIANCE mode or cannot be read.
 
         The bucket policy is not read: an overwrite that got through is a
         second version, which the checker reports from the listing.
@@ -140,7 +144,7 @@ class S3Store(TamperEvidentStore):
         except ClientError as ex:
             if error_code(ex) == "ObjectLockConfigurationNotFoundError":
                 return "Object Lock is not enabled on the bucket."
-            return f"Cannot read the Object Lock settings: {error_code(ex)}."
+            return f"cannot read the Object Lock settings: {error_code(ex)}."
         if not _compliance_lock(lock):
             return f"Object Lock is not in COMPLIANCE mode: {lock}"
         return None

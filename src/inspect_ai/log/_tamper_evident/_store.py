@@ -56,12 +56,14 @@ class TamperEvidentStore(abc.ABC):
 
     @abc.abstractmethod
     def probe_append_only(self, key: str, body: bytes) -> None:
-        """After the start record at ``key``, check that the host can only add records.
+        """After the start record at ``key``, try what the store must refuse.
 
-        Try what the store must refuse: overwrite the record, read it, and
-        delete it. The host must not be able to read records, so the read must
-        be denied too. Raise on a wrong setup. This finds setup mistakes; it is
-        not a security check (a compromised host can report anything).
+        A conditional overwrite of the record (only if absent) must be
+        refused, and a read and a delete of it must be denied. The probe does
+        not try an overwrite without the condition: a second version written
+        that way is reported by the checker afterwards, since every version
+        is kept. Raise on a wrong setup. This finds setup mistakes; it is not
+        a security check (a compromised host can report anything).
         """
 
     @abc.abstractmethod
