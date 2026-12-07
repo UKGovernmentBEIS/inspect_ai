@@ -19,7 +19,7 @@ receive the error. The check runs in one place, the model layer, on the
 usage of the whole call: when a provider sums several requests into one call
 (continuations, retries of a malformed function call), their total is
 checked. Usage a provider reported before an error is carried to the
-converted output and priced at the rates of the model that served it. A
+converted output and priced like a completed request's usage. A
 stream that ends without usage fails under a cost limit like any other
 unreported call, and the error says how to turn streaming off.
 
@@ -73,8 +73,10 @@ without bound. This happens on ordinary paths, not only on broken servers:
 5. **Reported usage reaches the output.** A converted error carries the
    usage its own request reported before the error, wherever the provider's
    code holds it, and, in a provider that sums requests, the usage of every
-   earlier request. That usage is priced at the rates of the model that
-   served the request, as a completed request's is.
+   earlier request. That usage is priced as a completed request's is: at
+   the rates of the model that served it, with the usual fallback to the
+   called model's rates when a serving model has no cost data
+   ([Model Cost](../docs/setting-limits.qmd#model-cost)).
 6. **No mark.** A failed check marks nothing on the limit. The next call is
    dispatched and checked like any other.
 
@@ -119,16 +121,14 @@ example) leaves the call unreported, so under a cost limit it fails:
 otherwise repeated calls of that shape would spend without advancing the
 limit.
 
-The label is `ModelOutput._rejection`, a Pydantic private attribute in
-`src/inspect_ai/model/_model_output.py`, held in memory only. It is not
-serialized, so it is not in the log schema, the viewer or the cache key,
-and nothing outside Inspect's own providers sets it. The cache's read-back
-check ignores it (`_comparable()` in `src/inspect_ai/model/_cache.py`), so
-a labelled rejection is cached as an unlabelled one is; a cache hit carries
-no label, which the check does not need. `ModelOutput.__setstate__`
-restores a pickle made before the label existed without it, and refuses
-with a `ValueError` a subclass pickle that has other private state but no
-label. Tests: `tests/model/test_model_output.py`, `tests/model/test_cache.py`.
+The label lives on `ModelOutput` (`src/inspect_ai/model/_model_output.py`)
+in memory only, and only Inspect's own providers set it. It is not
+serialized, so it is not in the log schema, the viewer or the cache key. A
+labelled rejection is cached as an unlabelled one is
+(`src/inspect_ai/model/_cache.py`), and a cache hit carries no label, which
+the check does not need. Pickles of `ModelOutput` made before the label
+existed still load. Tests: `tests/model/test_model_output.py`,
+`tests/model/test_cache.py`.
 
 ### Provider settlements
 
@@ -141,7 +141,7 @@ carries; its tests are in the matching file under `tests/model/providers/`.
 | OpenAI Chat Completions and every OpenAI-compatible provider | `ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py` records what the stream delivered: whether any chunk carried output, the last usage reported (kept across later usage-less chunks) and the serving model. The shared `generate()` settles a converted error from it through `settle_converted_error()`, so subclasses that convert in their own handlers are covered. A provider that strips content from chunks before the final accumulation records them first (`record_chat_completion_chunks()`) |
 | OpenAI Responses (streaming, background, batch) | `_StreamState` in `openai_responses.py`: a converted error carries the usage of the request's last `Response`, with that response's model, and is a rejection only when neither the stream nor that response carried output or usage |
 | LiteLLM proxy | As OpenAI-compatible; its malformed-function-call loop sums every attempt's usage into the final output and clears the label when a discarded attempt delivered a choice or reported usage |
-| Anthropic | `_ContinuationChain` in `anthropic.py`: a converted error from any of `generate()`'s conversion sites carries the usage the failing stream reported so far plus every earlier request's, attributed per serving model (`metadata["served_usage"]`) so a chain that fell back is priced at each model's rates, and is a rejection only when no request of the chain produced anything |
+| Anthropic | `_ContinuationChain` in `anthropic.py`: a converted error from any of `generate()`'s conversion sites carries the usage the failing stream reported so far plus every earlier request's, attributed per serving model (`metadata["served_usage"]`) so a chain that fell back is priced per serving model as a completed chain is, and is a rejection only when no request of the chain produced anything |
 | Google | `_ContinuationChain` in `google.py`: a converted `ClientError` carries the usage of every leg of every malformed-function-call attempt, the failing streamed leg's last report included, keeps the call's original input-context size, and is a rejection only when no leg delivered output or usage |
 | Grok | The last usage a stream reported, rather than the SDK accumulator's last chunk; a converted error carries it |
 | Groq, Bedrock | The usage their own stream accumulators hold, carried to an output converted from a later stream error |
@@ -156,11 +156,11 @@ unset and the model layer derives it from the summed usage, as it does when
 such a chain succeeds: an overestimate, which can only make compaction
 trigger early (decision: Ransom, 2026-12-01).
 
-Two stream shapes are refused rather than settled: a Chat Completions
-stream that reports usage and later reports zero usage, and one that
-reports cache writes before an error only as
-`cache_creation_input_tokens`, which the conversion cannot count. Each
-raises a `ValueError` that names the model.
+Two Chat Completions stream shapes are refused rather than settled, with
+or without a cost limit: a stream that reports usage and later reports zero
+usage, and one that reports cache writes before an error in a form the
+conversion cannot count. Each fails the call with an error that names the
+model (`ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py`).
 
 ### Where the check runs
 
@@ -190,11 +190,11 @@ raises a `ValueError` that names the model.
 
 `UnmeteredCallError` is the private `PrerequisiteError` subclass in
 `src/inspect_ai/util/_limit.py` that the unpriced-model refusal also
-raises. Its message for an unreported reply names the model, says its cost
-is unknown, and ends with fixed guidance on turning streaming off
-(`-M streaming=false`, or `-M stream=false` for OpenAI-compatible providers
-and SageMaker, or the cost limit documentation for providers with no flag).
-It never quotes the provider's response.
+raises. Its message for an unreported reply (`check_usage_reported()`)
+names the model, says its cost is unknown, and ends with fixed guidance on
+turning streaming off, which
+[Usage Reporting](../docs/setting-limits.qmd#cost-limit-usage) gives in
+full. It never quotes the provider's response.
 
 Its routes are the limit-handling design's: `Model.should_retry()` never
 retries it, it fails the sample as a sample error when it reaches the
@@ -231,7 +231,9 @@ Native compaction does not pass through the sidecar's recovery, so its
   under a cost limit as without one, for rejections delivered as a status
   or first in a stream.
 - **Converted errors keep their usage**, with or without a cost limit, and
-  are priced at the serving model's rates.
+  are priced as completed requests are (rule 5), including the fallback to
+  the called model's rates when a serving model has no cost data. The
+  pre-dispatch refusal of unpriced models checks only the called model.
 - **Not seen by a cost limit**, as in the limit-handling design: failed
   attempts, calls cancelled in flight, and requests a provider's SDK
   retried inside one call.
@@ -255,8 +257,9 @@ Native compaction does not pass through the sidecar's recovery, so its
   summary compaction, which is metered, but retries native compaction on
   every pass, so an unmetered native compaction costs one native call per
   pass, bounded by the passes a trigger allows.
-- **Token limits are unchanged.** A call without usage is also invisible to
-  a token limit; only a cost limit requires usage.
+- **Token limits do not require usage.** A call without usage is also
+  invisible to a token limit; only a cost limit requires it. Token limits
+  do count the usage providers now carry to converted errors.
 - **A model whose cost data is zero must still report usage.** No provider
   here returns usage-less output for a model likely to be priced at zero
   under a cost limit, and the error says what is missing.
@@ -316,8 +319,9 @@ Native compaction does not pass through the sidecar's recovery, so its
 
 ## Compatibility
 
-Nothing changes outside a cost limit, for suspended calls, or for providers
-and servers that report usage. Under a cost limit:
+The requirement for reported usage applies only under a cost limit, so it
+changes nothing for calls outside one, for suspended calls, or for
+providers and servers that report usage. Under a cost limit:
 
 - A call whose reply has no reported usage fails the sample with
   `UnmeteredCallError`: a stream that ends without usage (including streams
@@ -333,9 +337,13 @@ and servers that report usage. Under a cost limit:
   fail; outputs without usage still get `mockllm`'s default usage
   (`_ensure_default_usage()`).
 
-With or without a cost limit, usage that providers reported before a
-converted error reaches the output, so sample and eval usage, token limits
-and cost include it.
+With or without a cost limit:
+
+- Usage that providers reported before a converted error reaches the
+  output, so sample and eval usage, token limits and cost include it.
+- A Chat Completions stream that reports usage and later reports zero
+  usage, or reports cache writes before an error in a form the conversion
+  cannot count, fails the call ("Provider settlements").
 
 Stored data and public API: no log, schema, viewer-type or cache-format
 change; the rejection label is not serialized, and the `ModelEvent` of a
