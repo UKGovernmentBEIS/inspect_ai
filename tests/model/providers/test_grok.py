@@ -161,13 +161,27 @@ def test_grok_service_tier_requires_sdk_support(monkeypatch) -> None:
 
 
 @skip_if_no_grok
-def test_grok_batch_submission_smoke() -> None:
+def test_grok_batch_submission_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     """Batch submission should not be rejected immediately by Grok provider.
 
     The sample's time limit ends the wait for the batch result. It cancels the
     wait cooperatively, so it cannot interrupt grpc's own callbacks the way an
-    exception raised from a SIGALRM handler can.
+    exception raised from a SIGALRM handler can. The test records the batch
+    ids that submission returns, so a submission that does not finish within
+    the time limit fails the test.
     """
+    created_batch_ids: list[str] = []
+    create_batch = GrokBatcher._create_batch
+
+    async def recording_create_batch(
+        self: GrokBatcher, batch_requests: list[BatchRequest[Any]]
+    ) -> str:
+        batch_id = await create_batch(self, batch_requests)
+        created_batch_ids.append(batch_id)
+        return batch_id
+
+    monkeypatch.setattr(GrokBatcher, "_create_batch", recording_create_batch)
+
     log = eval(
         Task(
             dataset=[Sample(input="What is 2+2?", target="4")],
@@ -185,6 +199,7 @@ def test_grok_batch_submission_smoke() -> None:
     # the batch either completed or was still pending at the time limit
     assert sample.error is None
     assert sample.limit is None or sample.limit.type == "time"
+    assert len(created_batch_ids) == 1, "batch submission did not finish"
 
 
 def _make_grok_batcher_and_batch(
