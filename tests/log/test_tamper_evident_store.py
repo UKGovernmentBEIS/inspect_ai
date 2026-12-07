@@ -522,6 +522,17 @@ def eval_retry_setup(store: MotoStore, log_dir: Path, failures: Path) -> bool:
     return retry.status == "success"
 
 
+def task_retry_attempts_setup(store: MotoStore, log_dir: Path, failures: Path) -> bool:
+    failures.write_text(json.dumps({"s0": 1}))
+    return _eval_one(
+        store,
+        log_dir,
+        retried_task(str(failures)),
+        max_samples=2,
+        task_retry_attempts=1,
+    )
+
+
 def eval_set_retry_setup(store: MotoStore, log_dir: Path, failures: Path) -> bool:
     failures.write_text(json.dumps({"s0": 1}))
     success, _ = eval_set(
@@ -556,6 +567,7 @@ def rescore_setup(action: str) -> Setup:
 
 MODEL = sample_write("1")
 TOOL = sample_write("2")
+SECOND_MODEL = sample_write("2")
 SAMPLE_CLOSING = sample_write(CLOSING)
 
 SETUPS: list[tuple[str, Setup, list[Failure]]] = [
@@ -570,9 +582,12 @@ SETUPS: list[tuple[str, Setup, list[Failure]]] = [
         sandbox_tool_setup,
         [MODEL, TOOL, SAMPLE_CLOSING, eval_closing_write()],
     ),
-    # the second turn's model request
-    ("bridge", bridge_setup, [MODEL, TOOL, SAMPLE_CLOSING, eval_closing_write()]),
-    ("bridge_retry", bridge_retry_setup, [MODEL, TOOL, SAMPLE_CLOSING]),
+    (
+        "bridge",
+        bridge_setup,
+        [MODEL, SECOND_MODEL, SAMPLE_CLOSING, eval_closing_write()],
+    ),
+    ("bridge_retry", bridge_retry_setup, [MODEL, SECOND_MODEL, SAMPLE_CLOSING]),
     (
         "retry_on_error",
         retry_on_error_setup,
@@ -593,6 +608,7 @@ SETUPS: list[tuple[str, Setup, list[Failure]]] = [
             ],
         )
         for name, setup in [
+            ("task_retry_attempts", task_retry_attempts_setup),
             ("eval_retry", eval_retry_setup),
             ("eval_set_retry", eval_set_retry_setup),
         ]
@@ -2162,45 +2178,16 @@ def test_eval_retry_of_crashed_log(
         ], result.output
 
 
-def test_task_retry_attempts_has_no_findings(
+def test_eval_set_retry_without_cleanup_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
     tamper_check_cli: TamperCheckCli,
     failures: Path,
 ) -> None:
-    """task_retry_attempts: the second eval reuses s1 from the first."""
-    failures.write_text(json.dumps({"s0": 1}))
-    log_dir = tmp_path / "logs"
-    log = eval(
-        retried_task(str(failures)),
-        model="mockllm/model",
-        log_dir=str(log_dir),
-        display="none",
-        max_samples=2,
-        task_retry_attempts=1,
-        tamper_evident_store=evalhost_env.url,
-    )[0]
-    assert log.status == "success", log.error
-    assert logged_samples(evalhost_env, log.eval.eval_id) == ["s0.1", "s1.1"]
+    """eval_set retry with retry_cleanup=False: both .eval files are compared.
 
-    result = tamper_check_cli(evalhost_env, log_dir)
-    assert result.exit_code == 0, result.output
-    assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
-
-
-@pytest.mark.parametrize("retry_cleanup", [True, False])
-def test_eval_set_retry_has_no_findings(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    tamper_check_cli: TamperCheckCli,
-    failures: Path,
-    retry_cleanup: bool,
-) -> None:
-    """eval_set retry: the second eval reuses s1 from the first.
-
-    retry_cleanup (the default) deletes the failed attempt's .eval file. The
-    second eval's start record names the first eval, so the missing file is
-    not a finding, and s1 is still compared with the first eval's records.
+    The matrix runs the default, which deletes the failed attempt's .eval
+    file.
     """
     failures.write_text(json.dumps({"s0": 1}))
     log_dir = tmp_path / "logs"
@@ -2211,18 +2198,17 @@ def test_eval_set_retry_has_no_findings(
         display="none",
         max_samples=2,
         retry_attempts=1,
-        retry_cleanup=retry_cleanup,
+        retry_cleanup=False,
         tamper_evident_store=evalhost_env.url,
     )
     assert success, logs[0].error
-    assert len(list(log_dir.glob("*.eval"))) == (1 if retry_cleanup else 2)
+    assert len(list(log_dir.glob("*.eval"))) == 2
     assert logged_samples(evalhost_env, logs[0].eval.eval_id) == ["s0.1", "s1.1"]
 
     result = tamper_check_cli(evalhost_env, log_dir)
     assert result.exit_code == 0, result.output
-    compared = 2 if retry_cleanup else 4
-    assert f"2 eval(s), {compared} sample(s) compared, 0 finding(s)." in result.output
-    assert ("prior_without_file " in result.output) == retry_cleanup
+    assert "2 eval(s), 4 sample(s) compared, 0 finding(s)." in result.output
+    assert "prior_without_file " not in result.output
 
 
 @pytest.mark.parametrize(
@@ -3018,24 +3004,31 @@ def rescored_lines(result: CliResult) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "actions",
+    "actions,stream",
     [
-        ["overwrite"],
-        ["append"],
-        ["append", "append"],
-        ["append", "overwrite"],
-        ["append", "overwrite", "overwrite"],
-        ["append", "overwrite", "overwrite", "append"],
+        (["overwrite"], True),
+        (["append"], True),
+        *(
+            (actions, stream)
+            for actions in [
+                ["append", "append"],
+                ["append", "overwrite"],
+                ["append", "overwrite", "overwrite"],
+                ["append", "overwrite", "overwrite", "append"],
+            ]
+            for stream in [False, True]
+        ),
     ],
 )
-@pytest.mark.parametrize("stream", [False, True])
 def test_rescore_has_no_findings(
     clean_run: CleanRun,
     tamper_check_cli: TamperCheckCli,
     actions: list[str],
     stream: bool,
 ) -> None:
-    """`inspect score --tamper-evident-store`, one or more times: no findings.
+    """`inspect score --tamper-evident-store` with --stream, or more than once: no findings.
+
+    The matrix runs one rescore without --stream.
 
     Each check lists each rescore and the original results. After append,
     overwrite, overwrite, the append's marker is left and the first
