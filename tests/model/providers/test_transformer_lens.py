@@ -125,19 +125,21 @@ def test_transformer_lens_requires_version_4(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("chat_template", "prepend_bos", "is_encoder_decoder"),
+    ("chat_template", "prepend_bos", "is_encoder_decoder", "padding_side"),
     [
-        ("model chat template", False, False),
-        ("model chat template", True, False),
-        ("model chat template", False, True),
-        (None, False, False),
-        ("", False, False),
+        ("model chat template", False, False, None),
+        ("model chat template", False, False, "left"),
+        ("model chat template", True, False, "left"),
+        ("model chat template", False, True, None),
+        (None, False, False, None),
+        ("", False, False, "left"),
     ],
 )
 async def test_transformer_lens_chat_template(
     chat_template: str | None,
     prepend_bos: bool,
     is_encoder_decoder: bool,
+    padding_side: str | None,
     fake_transformer_lens: Callable[..., None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -168,6 +170,8 @@ async def test_transformer_lens_chat_template(
     generate_args: dict[str, Any] = {"max_new_tokens": 1}
     if prepend_bos:
         generate_args["prepend_bos"] = True
+    if padding_side is not None:
+        generate_args["padding_side"] = padding_side
     model = get_model(
         "transformer_lens/test-model",
         memoize=False,
@@ -193,7 +197,10 @@ async def test_transformer_lens_chat_template(
         if prepend_bos:
             tokenizer.assert_not_called()
             to_tokens.assert_called_once_with(
-                rendered_prompt, prepend_bos=True, padding_side=None, truncate=False
+                rendered_prompt,
+                prepend_bos=True,
+                padding_side=padding_side,
+                truncate=False,
             )
         else:
             to_tokens.assert_not_called()
@@ -217,7 +224,7 @@ async def test_transformer_lens_chat_template(
         tokenizer.assert_not_called()
         to_tokens.assert_not_called()
         generate.assert_called_once_with(
-            input="system: Be brief.\nuser: Hello\n", max_new_tokens=1
+            input="system: Be brief.\nuser: Hello\n", **generate_args
         )
     assert response.completion == "Hi"
 

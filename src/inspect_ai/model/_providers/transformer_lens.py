@@ -71,6 +71,9 @@ class TransformerLensAPI(ModelAPI):
                 **self.tl_generate_args,
                 "return_type": "tokens",
             }
+            # The template produces a single unpadded prompt. With tensor input,
+            # padding_side can make generate treat a genuine BOS token as padding.
+            padding_side = generation_args.pop("padding_side", None)
             model_config = getattr(
                 getattr(self.model, "original_model", None), "config", None
             )
@@ -79,7 +82,7 @@ class TransformerLensAPI(ModelAPI):
                 input_tokens = self.model.to_tokens(
                     input_str,
                     prepend_bos=generation_args["prepend_bos"],
-                    padding_side=generation_args.get("padding_side"),
+                    padding_side=padding_side,
                     truncate=False,
                 )
             else:
