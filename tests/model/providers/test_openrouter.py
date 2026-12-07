@@ -962,3 +962,69 @@ async def test_openrouter_responses_api_does_not_send_explicit_cache_fields(
         if isinstance(content, list):
             for block in content:
                 assert "prompt_cache_breakpoint" not in block
+
+
+async def test_converted_stream_error_usage_attributed_to_served_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage a router stream reported before a converted error is priced at the model that served it."""
+    import httpx2
+    from openai import APIError
+    from openai.types.chat import ChatCompletionChunk
+
+    from inspect_ai.model import ChatMessageUser
+
+    chunk = ChatCompletionChunk.model_validate(
+        dict(
+            id="c",
+            object="chat.completion.chunk",
+            created=0,
+            model="anthropic/claude-sonnet-4.5",
+            choices=[dict(index=0, delta=dict(content="par"))],
+            usage=dict(prompt_tokens=10, completion_tokens=3, total_tokens=13),
+        )
+    )
+    error = APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "https://openrouter.ai/api/v1"),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            code="content_policy_violation",
+        ),
+    )
+
+    class _Stream:
+        async def __aenter__(self) -> "_Stream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                yield chunk
+                raise error
+
+            return gen()
+
+    api = _make_api("openrouter/openrouter/auto", stream=True)
+
+    async def create(**kwargs: Any) -> _Stream:
+        return _Stream()
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    try:
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output.model == "anthropic/claude-sonnet-4.5"
+        served = api.served_model_usage(output)
+        assert served is not None
+        assert served[0].model == "anthropic/claude-sonnet-4.5"
+        assert served[0].usage == output.usage
+    finally:
+        await api.aclose()

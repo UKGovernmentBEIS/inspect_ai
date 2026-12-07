@@ -1,6 +1,5 @@
 import base64
 import json
-import re
 from dataclasses import replace
 from logging import getLogger
 from typing import (
@@ -21,7 +20,7 @@ if TYPE_CHECKING:
     from botocore.exceptions import ClientError
 
 from inspect_ai._util._async import current_async_backend
-from inspect_ai._util.constants import DEFAULT_MAX_TOKENS, NO_CONTENT
+from inspect_ai._util.constants import NO_CONTENT
 from inspect_ai._util.content import (
     Content,
     ContentImage,
@@ -75,6 +74,14 @@ from .._stream import (
     report_model_stream_progress,
     report_model_stream_start,
 )
+from ._bedrock_family import (
+    BedrockFamily,
+    ClaudeThinking,
+    EffortField,
+    NoEffort,
+    NovaReasoningConfig,
+    bedrock_family,
+)
 from ._claude import (
     CLAUDE_4,
     Adaptive,
@@ -113,10 +120,6 @@ REDACTED_CONTENT_KEY = "bedrock_redacted_content"
 
 # a Claude name the capability table doesn't place: a new model or a prompt router
 _UNPLACED_CLAUDE = replace(CLAUDE_4, thinking=OptInThinking(effort_as_budget=False))
-
-NOVA_NON_REASONING_MODEL_PATTERN = re.compile(
-    r"(?:^|[./])amazon\.nova-(?:micro|lite|pro|premier)-v1(?::|$)"
-)
 
 # Model for Bedrock Converse API (Response)
 # generated from: https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime/client/converse.html#converse
@@ -394,23 +397,6 @@ def _lock_object_additional_properties(schema: JSONSchema) -> None:
             _lock_object_additional_properties(any_schema)
 
 
-# Claude families AWS documents as not supporting Converse prompt caching.
-# Everything else is treated as supported — see `supports_prompt_cache()` for
-# why the gate is an exclusion list rather than an inclusion list.
-CACHE_UNSUPPORTED_CLAUDE = (
-    # Bedrock spells Claude 2 `claude-v2` / `claude-v2:1`; the native anthropic
-    # provider's list uses the `claude-2` form, so match both.
-    "claude-2",
-    "claude-v2",
-    "claude-instant",
-    "claude-3-sonnet",
-    "claude-3-haiku",
-    "claude-3-opus",
-    # only the 20241022 (v2) 3.5 sonnet supports caching, not the 20240620 v1
-    "claude-3-5-sonnet-20240620",
-)
-
-
 def _response_json_schema(response_schema: ResponseSchema) -> dict[str, Any]:
     """Prepare a response schema for Bedrock structured output.
 
@@ -510,45 +496,19 @@ class BedrockAPI(ModelAPI):
     def resolved_read_timeout(self, config: GenerateConfig) -> int:
         """Read timeout for the Bedrock client.
 
-        Converse sends nothing until generation finishes. A full 131,072-token
-        Ergo response (see `max_tokens`) took about 300s in testing. Claude
-        writes about 90 tokens per second, so more than about 4,096 output
-        tokens outlasts botocore's 60s default; AWS recommends 3,600s for
-        Claude. Resolved per request, like `max_tokens`, so it follows the
-        request's size and a family registered after construction.
+        Resolved per request, like `max_tokens`, so it follows the request's
+        size and a family registered after construction.
         """
         if self.read_timeout is not None:
             return self.read_timeout
-        if self.is_ergo():
-            return 900
-        if self.is_claude() and (config.max_tokens or 0) > 4096:
-            return 3600
-        return 60
+        family = self.family()
+        if family.long_read_timeout is not None and (config.max_tokens or 0) > 4096:
+            return family.long_read_timeout
+        return family.read_timeout
 
     @override
     def max_tokens(self) -> int | None:
-        family = self.model_family().lower()
-        # Ergo always reasons, so the 2048 default stops it before it answers.
-        # Send no limit, as for OpenAI and Google models; Bedrock then applies
-        # the model's 131,072-token maximum.
-        if self.is_ergo():
-            return None
-
-        if any(
-            name in family
-            for name in ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
-        ):
-            return 2048
-
-        if any(name in family for name in ("llama3", "llama-3")):
-            return 4096
-
-        elif "mistral-large" in family:
-            return 8192
-
-        # Other models will just the default
-        else:
-            return DEFAULT_MAX_TOKENS
+        return self.family().max_tokens
 
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
@@ -644,47 +604,16 @@ class BedrockAPI(ModelAPI):
             ]
         return False
 
-    def is_gpt_oss(self) -> bool:
-        return "gpt-oss" in self.model_family().lower()
-
-    def is_claude(self) -> bool:
-        return "claude" in self.model_family().lower()
-
-    def is_nova(self) -> bool:
-        return "nova" in self.model_family().lower()
-
-    def is_ergo(self) -> bool:
-        family = self.model_family().lower()
-        return "amazon.ergo" in family or "amazon/ergo" in family
-
-    def supports_nova_reasoning(self) -> bool:
-        """Preserve reasoning unless the Nova model is known not to support it."""
-        return (
-            NOVA_NON_REASONING_MODEL_PATTERN.search(self.model_family().lower()) is None
-        )
-
-    def supports_prompt_cache(self) -> bool:
-        """Whether this model accepts Converse `cachePoint` blocks.
-
-        Exclusion-based, mirroring the model gating in the native anthropic
-        provider: any Claude that isn't on the deny list is assumed to
-        support caching, so a new family (claude 5, and whatever follows)
-        keeps working without a code change here. An inclusion list would
-        silently drop caching every time Anthropic changes the id scheme.
-        """
-        if self.is_nova():
-            return True
-        if not self.is_claude():
-            return False
-        family = self.model_family().lower()
-        return not any(name in family for name in CACHE_UNSUPPORTED_CLAUDE)
+    def family(self) -> BedrockFamily:
+        """What the model's family supports over Converse."""
+        return bedrock_family(self.model_family())
 
     def cache_prompt_enabled(self, config: GenerateConfig) -> bool:
         # "auto" and None both mean enabled, matching anthropic.py
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
-        return cache_prompt and self.supports_prompt_cache()
+        return cache_prompt and self.family().prompt_cache
 
     def claude_capabilities(self) -> ClaudeCapabilities | None:
         """What the model supports, if it is Claude.
@@ -693,7 +622,7 @@ class BedrockAPI(ModelAPI):
         thinks only on an explicit `reasoning_tokens` here. The native
         anthropic provider assumes adaptive thinking.
         """
-        if not self.is_claude():
+        if not isinstance(self.family().effort, ClaudeThinking):
             return None
         return (
             claude_capabilities(parse_claude_model(self.model_family()))
@@ -835,8 +764,9 @@ class BedrockAPI(ModelAPI):
                     )
 
                 # Resolve the input messages into converse messages
+                family = self.family()
                 system, messages = await converse_messages(
-                    input, emulate_reasoning=self.is_claude()
+                    input, emulate_reasoning=family.reasoning_as_text
                 )
 
                 if self.cache_prompt_enabled(config):
@@ -844,7 +774,7 @@ class BedrockAPI(ModelAPI):
                         system,
                         messages,
                         tool_config,
-                        tools_supported=self.is_claude(),
+                        tools_supported=family.cache_tools,
                     )
 
                 # Claude 4.7+ runs adaptive-thinking-only and rejects sampling
@@ -871,7 +801,7 @@ class BedrockAPI(ModelAPI):
                 # Lower effort levels ("low", "medium") still accept maxTokens, so we
                 # must only omit it for the "high" case. See issue #3767.
                 nova_high_effort_reasoning = (
-                    self.is_nova()
+                    isinstance(family.effort, NovaReasoningConfig)
                     and reasoning_cfg.get("reasoningConfig", {}).get(
                         "maxReasoningEffort"
                     )
@@ -1036,7 +966,7 @@ class BedrockAPI(ModelAPI):
         if config.top_k:
             if forbid_sampling_params:
                 warn_once(logger, self._sampling_param_warning("top_k"))
-            elif self.is_nova():
+            elif self.family().top_k == "inference_config":
                 fields["inferenceConfig"] = {"topK": config.top_k}
             else:
                 fields["top_k"] = config.top_k
@@ -1045,9 +975,7 @@ class BedrockAPI(ModelAPI):
             schema_format = self._output_config_format(config)
             if schema_format is not None:
                 fields.setdefault("output_config", {})["format"] = schema_format
-            elif not self.is_ergo():
-                # Ergo's schema goes in the top-level `outputConfig` instead
-                # (see _converse_output_config)
+            elif self.family().response_schema is None:
                 warn_once(
                     logger,
                     f"bedrock model '{self.model_name}' does not support "
@@ -1070,7 +998,10 @@ class BedrockAPI(ModelAPI):
         producers therefore emit the format entry so that neither wins the
         union at the other's expense. See issue #4097 and PR #4020.
         """
-        if config.response_schema is None or not self.is_claude():
+        if (
+            config.response_schema is None
+            or self.family().response_schema != "output_config"
+        ):
             return None
 
         return {
@@ -1088,7 +1019,7 @@ class BedrockAPI(ModelAPI):
         the installed botocore predates `outputConfig`.
         """
         response_schema = config.response_schema
-        if response_schema is None or not self.is_ergo():
+        if response_schema is None or self.family().response_schema != "text_format":
             return None
         # older botocore rejects outputConfig as an unknown parameter
         verify_required_version("Structured output for Ergo", "botocore", "1.42.42")
@@ -1109,48 +1040,35 @@ class BedrockAPI(ModelAPI):
     def reasoning_config(
         self, config: GenerateConfig, forced_tool_choice: bool = False
     ) -> dict[str, Any]:
-        if self.is_gpt_oss():
-            # gpt-oss and Nova 2 accept only low/medium/high; "none" means no
-            # reasoning config at all.
-            effort = clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
-            if effort is not None:
-                return {"reasoning_effort": effort}
-        elif (caps := self.claude_capabilities()) is not None:
-            return self._claude_reasoning_config(caps, config, forced_tool_choice)
-        elif self.is_nova():
-            effort = clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
-            if effort is not None:
-                if self.supports_nova_reasoning():
-                    return {
-                        "reasoningConfig": {
-                            "type": "enabled",
-                            "maxReasoningEffort": effort,
-                        }
-                    }
-                warn_once(
-                    logger,
-                    f"bedrock model '{self.model_name}' does not support "
-                    "'reasoning_effort'; ignoring it.",
+        effort = self.family().effort
+        match effort:
+            case ClaudeThinking():
+                caps = self.claude_capabilities()
+                assert caps is not None
+                return self._claude_reasoning_config(caps, config, forced_tool_choice)
+            case EffortField():
+                level = clamp_reasoning_effort_to_low_medium_high(
+                    config.reasoning_effort
                 )
-        elif self.is_ergo() and config.reasoning_effort is not None:
-            warn_once(
-                logger,
-                f"bedrock model '{self.model_name}' does not support "
-                "'reasoning_effort' over the Converse API; ignoring it.",
-            )
-        elif config.reasoning_effort is not None:
-            # a family with no effort mapping here
-            warn_once(
-                logger,
-                f"bedrock model '{self.model_name}': the bedrock provider has no "
-                "'reasoning_effort' setting for this model's family, so it is "
-                "ignored and the model's default applies. If the model id "
-                "doesn't name its family (an inference profile ARN, for "
-                "example), register its family with "
-                f"set_model_info('{self.model_name}', ModelInfo(family=...)).",
-            )
-
-        return {}
+                return {} if level is None else {"reasoning_effort": level}
+            case NovaReasoningConfig():
+                level = clamp_reasoning_effort_to_low_medium_high(
+                    config.reasoning_effort
+                )
+                if level is None:
+                    return {}
+                return {
+                    "reasoningConfig": {"type": "enabled", "maxReasoningEffort": level}
+                }
+            case NoEffort(warning=warning, honors_none=honors_none):
+                ignored = config.reasoning_effort is not None and not (
+                    honors_none and config.reasoning_effort == "none"
+                )
+                if ignored:
+                    warn_once(logger, warning.format(model=self.model_name))
+                return {}
+            case _:
+                assert_never(effort)
 
     def _claude_reasoning_config(
         self, caps: ClaudeCapabilities, config: GenerateConfig, forced_tool_choice: bool

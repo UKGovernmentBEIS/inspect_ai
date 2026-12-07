@@ -76,7 +76,8 @@ def _sha256_of_file(path: Path) -> str:
 def _sha256_of_s3_object(filename: str) -> str | None:
     """Return the digest of a published object, or None if it isn't published.
 
-    Objects are public-read, so this needs no credentials.
+    The bucket policy makes release objects publicly readable, so this needs
+    no credentials.
     """
     try:
         hasher = hashlib.sha256()
@@ -264,8 +265,6 @@ def main() -> None:
             filename,
             "--body",
             str(BINARIES_DIR / filename),
-            "--acl",
-            "public-read",
             "--if-none-match",
             "*",
         ]

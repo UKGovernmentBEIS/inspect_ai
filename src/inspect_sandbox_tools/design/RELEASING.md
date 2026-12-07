@@ -245,9 +245,10 @@ the wizard is re-run after a publish run succeeded), the wizard does not
 dispatch the publish workflow.
 
 `upload_to_s3.py` uploads all four artifacts (amd64/arm64 × glibc/musl) to the
-`inspect-sandbox-tools` bucket (us-east-2) with public-read ACL so runtime S3
-downloads work without credentials, using `aws s3api put-object
---if-none-match '*'` so a put never overwrites. It refuses to run unless
+`inspect-sandbox-tools` bucket (us-east-2) with `aws s3api put-object
+--if-none-match '*'`, so a put never overwrites. It sets no object ACL: the
+bucket policy makes release objects publicly readable, so runtime S3 downloads
+work without credentials. It refuses to run unless
 `{VERSION}` matches the committed `sandbox_tools_version.txt`, skips any object
 already published with matching bytes, refuses to overwrite a published version
 with different bytes (published S3 objects are immutable; if a published
