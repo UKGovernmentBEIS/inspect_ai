@@ -344,6 +344,7 @@ async def run_model_service(
             "generate_google": _forward_provider_errors(
                 generate_google(web_search, code_execution, bridge), bridge
             ),
+            "initialize_mcp": initialize_mcp(bridge),
             "list_tools": list_tools(bridge),
             "call_tool": call_tool(bridge),
         },
@@ -432,6 +433,24 @@ def generate_google(
         return completion
 
     return generate
+
+
+def initialize_mcp(
+    bridge: SandboxAgentBridge,
+) -> Callable[[str], Awaitable[JsonValue]]:
+    """Return initialization metadata (e.g. instructions) for a bridged tools server."""
+
+    async def execute(server: str) -> JsonValue:
+        if server not in bridge.bridged_tools:
+            raise ValueError(f"Unknown bridged tools server: {server}")
+
+        result: dict[str, JsonValue] = {}
+        instructions = bridge.bridged_tools_instructions.get(server)
+        if instructions is not None:
+            result["instructions"] = instructions
+        return result
+
+    return execute
 
 
 def list_tools(

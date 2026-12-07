@@ -147,6 +147,10 @@ class MCPServerLocal(MCPServer):
     async def tools(self) -> list[Tool]:
         return await self._task_session().tools()
 
+    @override
+    async def instructions(self) -> str | None:
+        return await self._task_session().instructions()
+
     # create a separate MCPServer session per async task, keyed by the running
     # task OBJECT, rather than per sample. A handoff/subagent's turn, including
     # its own tools() resolution, runs in its own child task, so it gets a
@@ -182,6 +186,7 @@ class _Connection:
     exit_stack: AsyncExitStack
     refcount: int = 1
     tool_list: list[MCPTool] | None = None
+    instructions: str | None = None
 
 
 class MCPServerLocalSession(MCPServer):
@@ -206,6 +211,9 @@ class MCPServerLocalSession(MCPServer):
         # the life of this session. An open connection lists and caches its own
         # tools instead, so it never reads this.
         self._unconnected_tool_list: list[MCPTool] | None = None
+        self._unconnected_instructions: str | None = None
+        self._unconnected_instructions_loaded: bool = False
+        self._last_instructions: str | None = None
 
     @override
     async def __aenter__(self) -> MCPServer:
@@ -214,7 +222,11 @@ class MCPServerLocalSession(MCPServer):
         else:
             async with AsyncExitStack() as exit_stack:
                 session = await self._connect(exit_stack)
-                self._conn = _Connection(session, exit_stack.pop_all())
+                self._conn = _Connection(
+                    session,
+                    exit_stack.pop_all(),
+                    instructions=self._last_instructions,
+                )
         return self
 
     @override
@@ -243,17 +255,37 @@ class MCPServerLocalSession(MCPServer):
             if conn.tool_list is None:
                 conn.tool_list = await self._list_tools(conn.session)
             mcp_tools = conn.tool_list
+            instructions = conn.instructions
         else:
             if self._unconnected_tool_list is None:
                 async with AsyncExitStack() as exit_stack:
                     session = await self._connect(exit_stack)
                     tool_list = await self._list_tools(session)
                 self._unconnected_tool_list = tool_list
+                self._unconnected_instructions = self._last_instructions
+                self._unconnected_instructions_loaded = True
             mcp_tools = self._unconnected_tool_list
+            instructions = self._unconnected_instructions
 
-        return [
-            self._tool_def_from_mcp_tool(mcp_tool).as_tool() for mcp_tool in mcp_tools
-        ]
+        tools: list[Tool] = []
+        for mcp_tool in mcp_tools:
+            tool = self._tool_def_from_mcp_tool(mcp_tool).as_tool()
+            if instructions:
+                setattr(tool, "_mcp_instructions", instructions)
+            tools.append(tool)
+        return tools
+
+    @override
+    async def instructions(self) -> str | None:
+        conn = self._conn
+        if conn is not None:
+            return conn.instructions
+        if not self._unconnected_instructions_loaded:
+            async with AsyncExitStack() as exit_stack:
+                await self._connect(exit_stack)
+            self._unconnected_instructions = self._last_instructions
+            self._unconnected_instructions_loaded = True
+        return self._unconnected_instructions
 
     async def _list_tools(self, session: ClientSession) -> list[MCPTool]:
         """List every tool, following `tools/list` pagination to the last page."""
@@ -384,7 +416,8 @@ class MCPServerLocalSession(MCPServer):
                 ClientSession(read, write, sampling_callback=self._sampling_fn())
             )
         with trace_action(logger, "MCPServer", f"initialize session ({self._name})"):
-            await session.initialize()
+            init_result = await session.initialize()
+        self._last_instructions = init_result.instructions
         return session
 
     def _sampling_fn(self) -> SamplingFnT | None:

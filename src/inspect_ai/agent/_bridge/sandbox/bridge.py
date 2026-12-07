@@ -19,6 +19,7 @@ from inspect_ai.model._model import (
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.tool._mcp._tools_bridge import BridgedToolsSpec
 from inspect_ai.tool._sandbox_tools_utils.sandbox import sandbox_with_injected_tools
+from inspect_ai.tool._tool import Tool
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tools._code_execution import CodeExecutionProviders
 from inspect_ai.tool._tools._web_search._web_search import (
@@ -445,6 +446,19 @@ async def _wait_for_listening(listening: anyio.Event) -> None:
         ) from None
 
 
+def _extract_mcp_instructions(tools: Sequence[Tool]) -> str | None:
+    seen: list[str] = []
+    for tool in tools:
+        instructions = getattr(tool, "_mcp_instructions", None)
+        if (
+            isinstance(instructions, str)
+            and instructions
+            and instructions not in seen
+        ):
+            seen.append(instructions)
+    return "\n\n".join(seen) if seen else None
+
+
 def _register_bridged_tools(
     bridge: SandboxAgentBridge, spec: BridgedToolsSpec, port: int
 ) -> MCPServerConfigHTTP:
@@ -453,10 +467,16 @@ def _register_bridged_tools(
     Tools are registered in bridge.bridged_tools for execution by the service.
     Returns an MCPServerConfigHTTP with URL pointing to the MCP HTTP endpoint.
     """
+    instructions = (
+        spec.instructions
+        if spec.instructions is not None
+        else _extract_mcp_instructions(spec.tools)
+    )
     bridge.register_bridged_tools(
         spec.name,
         {ToolDef(tool).name: tool for tool in spec.tools},
         require_proposal=spec.require_proposal,
+        instructions=instructions,
     )
 
     # Return MCP config with HTTP URL

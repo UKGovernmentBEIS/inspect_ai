@@ -2394,14 +2394,20 @@ async def model_proxy_server(
             req_id = json_body.get("id")
 
             if method == "initialize":
-                return _jsonrpc_response(
-                    req_id,
-                    {
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": server_name, "version": "1.0.0"},
-                    },
-                )
+                result_payload: dict[str, Any] = {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": server_name, "version": "1.0.0"},
+                }
+                try:
+                    init_meta = await call_bridge_model_service_async(
+                        "initialize_mcp", server=server_name
+                    )
+                except Exception:
+                    init_meta = None
+                if isinstance(init_meta, dict) and init_meta.get("instructions"):
+                    result_payload["instructions"] = init_meta["instructions"]
+                return _jsonrpc_response(req_id, result_payload)
 
             elif method == "notifications/initialized":
                 # Notifications don't get a response
