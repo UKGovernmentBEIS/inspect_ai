@@ -463,6 +463,13 @@ jobs:
             util/sandbox:
               - "src/inspect_ai/util/_sandbox/**"
               - "tests/util/sandbox/**"
+            # The tamper-evident store's bridge rows run a
+            # sandbox_agent_bridge() in Docker. The area also runs the other
+            # slow tests in tests/log/.
+            log:
+              - "src/inspect_ai/log/_tamper_evident/**"
+              - "src/inspect_ai/agent/_bridge/sandbox/**"
+              - "tests/log/test_tamper_evident_store.py"
 
   # Fast gate: confirm sandbox_tools_version.txt is bumped above N (normally
   # N+1) when the injectable source changed. Blocks downstream slow jobs on
