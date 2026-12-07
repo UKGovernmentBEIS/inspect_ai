@@ -1,6 +1,7 @@
 from typing import Any
 
 import pytest
+from test_helpers.live_models import ANTHROPIC_MODEL, OPENAI_MODEL
 from test_helpers.utils import (
     skip_if_no_anthropic,
     skip_if_no_deepseek,
@@ -44,19 +45,19 @@ async def test_groq_stop_reason() -> None:
 @skip_if_no_openai
 @skip_if_trio
 async def test_openai_stop_reason() -> None:
-    await check_stop_reason("openai/gpt-4o-mini")
+    await check_stop_reason(OPENAI_MODEL, responses_api=False)
 
 
 @skip_if_no_openai
 @skip_if_trio
 async def test_openai_responses_stop_reason() -> None:
-    await check_stop_reason("openai/gpt-4o-mini", responses_api=True)
+    await check_stop_reason(OPENAI_MODEL, responses_api=True)
 
 
 @skip_if_no_anthropic
 @skip_if_trio
 async def test_anthropic_stop_reason() -> None:
-    await check_stop_reason("anthropic/claude-haiku-4-5")
+    await check_stop_reason(ANTHROPIC_MODEL)
 
 
 @pytest.mark.flaky
