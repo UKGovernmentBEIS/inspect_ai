@@ -40,7 +40,7 @@ To get started using Inspect:
 
 2.  If you are using VS Code, install the [Inspect VS Code Extension](vscode.qmd) (not required but highly recommended).
 
-To develop and run evaluations, you'll also need access to a model, which typically requires installation of a Python package as well as ensuring that the appropriate API key is available in the environment. For example:
+To develop and run evaluations, you'll also need access to a model, which typically requires installation of a Python package as well as ensuring that the appropriate API key is available in the environment. For example (where `simpleqa.py` is the [SimpleQA example](#benchmark-simpleqa) below, saved to a file):
 
 ::: {.panel-tabset .code-tabset}
 #### OpenAI
