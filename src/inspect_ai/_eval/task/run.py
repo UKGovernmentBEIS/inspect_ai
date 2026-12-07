@@ -211,6 +211,8 @@ from inspect_ai.util._early_stopping import (
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    check_sample_limits_at_exit,
+    first_or_combined_limit,
     monitor_working_limit,
     record_sample_limit_data,
     reset_sample_limit_data,
@@ -3218,6 +3220,7 @@ async def _task_run_sample_attempt(
             start_time: float | None = None
             failure: _AttemptError | _AttemptCancel | None = None
             solver_cancel: BaseException | None = None
+            solvers_returned = False
             scoring_finished = False
             monitor_state_copied = False
             # the interrupt the solver phase handled; one stamped later (the
@@ -3431,7 +3434,7 @@ async def _task_run_sample_attempt(
                             async def run(tg: TaskGroup) -> None:
                                 # access to state, limit, and errors
                                 nonlocal state, limit, solver_cancel
-                                nonlocal handled_interrupt
+                                nonlocal handled_interrupt, solvers_returned
 
                                 try:
                                     # start the sample
@@ -3487,6 +3490,7 @@ async def _task_run_sample_attempt(
                                     async with span("solvers"):
                                         with sentinel_solving():
                                             state = await plan(state, generate)
+                                    solvers_returned = True
 
                                 # some 'cancel' exceptions are actually user interrupts or the
                                 # result of monitor_working_limit() - for these exceptions we
@@ -3623,9 +3627,19 @@ async def _task_run_sample_attempt(
                                         "cancellation (not a sample limit, an operator "
                                         "interrupt, or an eval cancel)"
                                     ) from solver_cancel
+                                # a limit swallowed by the solvers or by work
+                                # that finished in the group's cleanup; a
+                                # resume for scoring restores spent budgets
+                                # on purpose
+                                if solvers_returned and not (
+                                    resume_checkpoint is not None
+                                    and resume_checkpoint.attempt
+                                    == "resume_for_scoring"
+                                ):
+                                    check_sample_limits_at_exit()
                             except Exception as ex:
                                 if deciding_sentinel_failure() is None:
-                                    raise_unwrapped(ex, inner_exception(ex))
+                                    raise_unwrapped(ex, first_or_combined_limit(ex))
                             finally:
                                 # capture sample limits
                                 record_sample_limit_data(

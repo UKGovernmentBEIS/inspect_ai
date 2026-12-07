@@ -33,6 +33,7 @@ from typing import Any, Generic, Optional, Type, TypeVar
 import anyio
 
 from inspect_ai.util import (
+    ExecResult,
     OutputLimitExceededError,
     SandboxEnvironment,
     SandboxEnvironmentLimits,
@@ -712,6 +713,53 @@ async def test_exec_input_large(sandbox_env: SandboxEnvironment) -> None:
     reported = int(result.stdout.strip().split()[0])
     assert reported == size, (
         f"wc -c reported {reported} bytes from stdin, expected {size}"
+    )
+
+
+async def _exec_no_input(
+    sandbox_env: SandboxEnvironment, cmd: list[str]
+) -> ExecResult[str]:
+    # The timeout turns a provider that leaves stdin open into a failure
+    # instead of a hang.
+    try:
+        return await sandbox_env.exec(cmd, timeout=10)
+    except TimeoutError as ex:
+        raise AssertionError(
+            f"{cmd} timed out: with no input, a command reading stdin should "
+            f"see end-of-file ({ex})"
+        ) from None
+
+
+async def test_exec_no_input_eof(sandbox_env: SandboxEnvironment) -> None:
+    result = await _exec_no_input(sandbox_env, ["cat"])
+    assert result.success, (
+        f"cat with no input failed: {result.returncode=}, stderr=[{result.stderr}]"
+    )
+    assert result.stdout == "", (
+        f"cat with no input should produce no output, got {result.stdout=!r}"
+    )
+
+
+async def test_exec_no_input_read(sandbox_env: SandboxEnvironment) -> None:
+    result = await _exec_no_input(
+        sandbox_env, ["sh", "-c", 'read line; echo "status=$? line=[$line]"']
+    )
+    assert result.stdout == "status=1 line=[]\n", (
+        f"read with no input should fail at end-of-file, got {result.stdout=!r}"
+    )
+
+
+async def test_exec_no_input_continues_after_eof(
+    sandbox_env: SandboxEnvironment,
+) -> None:
+    result = await _exec_no_input(
+        sandbox_env, ["sh", "-c", "echo before; cat; echo after; exit 70"]
+    )
+    assert result.stdout == "before\nafter\n", (
+        f"output around a stdin reader should be intact, got {result.stdout=!r}"
+    )
+    assert result.returncode == 70, (
+        f"Return code should match, got {result.returncode=}, expected 70"
     )
 
 
