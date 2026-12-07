@@ -66,7 +66,13 @@ A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
   `fixtures.py`. Adding a header to an allowlist is a reviewed change, made
   when a fixture shows the SDK or Inspect reads it.
 - Payloads are stored decoded: `body` (JSON), `text` (served byte for byte)
-  or `events` (a stream, as SSE `event`/`data`). The player adds the framing.
+  or `events` (a stream). The player adds the framing. On an SSE wire an
+  event is `event` (where the wire names events) and `data`. On an AWS
+  event-stream wire (`bedrock-converse`) an event is `message_type` (`event`
+  or `exception`), `event` (the event or exception type, such as
+  `contentBlockDelta` or `modelStreamErrorException`) and `data` (the
+  frame's JSON object); the player encodes each one as a frame with its
+  CRCs.
 - A fixture stores nothing about the request.
 
 A wire has one `ok` fixture per mode. A second normal response per wire and
@@ -80,25 +86,31 @@ the wire's main `ok`.
 Normal responses and the errors a live API produces on request (`ok`,
 `max_tokens`, `model_length`) are captured by `capture.py` with a provider
 key, never in CI. With the key in the environment (`OPENAI_API_KEY`,
-`ANTHROPIC_API_KEY`), from the `tests` directory:
+`ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, or AWS credentials and a region for
+Bedrock), from the `tests` directory:
 
 ```bash
 uv run python -m model.provider_suite.capture openai-chat ok streamed
 uv run python -m model.provider_suite.capture anthropic-messages max_tokens non_streamed
+uv run python -m model.provider_suite.capture bedrock-converse ok streamed
 ```
 
 The script sends one of the suite's fixed prompts through the provider's SDK
 with its retries off, keeps only allowlisted response headers, stores the
 payload as it arrived once the content encoding is removed, and records the
-date, model and SDK version. `model_length` sends a prompt of
-`--context-tokens` words; set it above the model's context window (the
-current fixtures used 1,100,000 for `gpt-4.1` and 1,500,000 for
-`claude-sonnet-4-6`). The script writes nothing when the response is not
+date, model and SDK version. The Google script posts to the Gemini REST
+endpoint over httpx instead, since the SDK does not return the raw
+response, and splits a stream with the SDK's own parser. Its `max_tokens`
+capture asks for low thinking, so the token limit cuts text rather than
+thoughts. `model_length` sends a prompt of `--context-tokens` words; set it
+above the model's context window (the current fixtures used 1,100,000 for
+`gpt-4.1` and `gemini-3.8-flash`, and 1,500,000 for `claude-sonnet-4-6`). The script writes nothing when the response is not
 what the case asks for: a 200 with text that ends normally for `ok`, a 200
 with text cut at the token limit for `max_tokens` (each with its reported
 usage), the wire's prompt-too-long rejection, with HTTP 400, for
-`model_length`. A stream is split into events by the wire's own SDK decoder,
-so a fixture holds the events the SDK read. The script also writes nothing
+`model_length`. A stream is split into events by the wire's own SDK decoder
+(botocore's parser for an AWS event stream), so a fixture holds the events
+the SDK read. The script also writes nothing
 for a payload that is not valid UTF-8 or cannot be stored as UTF-8, or an
 event whose data is a JSON string (the fixture format would serve it without
 its quotes). A wire has one `ok` per mode, so delete the `ok` fixture a
@@ -141,7 +153,10 @@ runs its scenario once per fixture.
 
 An adapter points a provider at the player through model arguments it
 already accepts (`base_url`, the streaming argument, `max_retries` to turn
-the SDK's own retries off). It never patches the provider. Every request the
+the SDK's own retries off). It never patches the provider. Bedrock's retry
+count is set only by the environment, so its adapter sets
+`AWS_MAX_ATTEMPTS=1` instead. Google's SDK retries no HTTP status as Inspect
+configures it, so its adapter has nothing to turn off. Every request the
 provider sends must be the scenario's own: the player fails a request to any
 endpoint other than its wire's generate endpoints, even one the provider
 swallows. So an Anthropic fixture with a thinking block carries

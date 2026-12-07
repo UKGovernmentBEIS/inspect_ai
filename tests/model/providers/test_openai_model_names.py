@@ -2,7 +2,7 @@
 
 is_latest() recognizes OpenAI predeployment/codename models (names matching no
 known family) as the current frontier, mirroring the Anthropic provider's
-is_claude_latest(). Folding it into is_gpt_5()/is_gpt_5_plus() means a codename
+unlisted releases. Folding it into is_gpt_5()/is_gpt_5_plus() means a codename
 gets full frontier behavior (responses API, reasoning options, etc.).
 """
 

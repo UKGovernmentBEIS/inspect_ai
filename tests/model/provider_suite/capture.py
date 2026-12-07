@@ -5,25 +5,30 @@ From the `tests` directory:
     uv run python -m model.provider_suite.capture openai-chat ok streamed
 
 The request is one of the suite's fixed prompts, sent through the provider's
-SDK with its retries off. Only response headers on the wire's allowlist are
-kept, no request header is stored, and the payload is stored as it arrived
-once the transport's content encoding is removed. See README.md.
+SDK with its retries off (Google's goes to its REST endpoint over httpx, since
+its SDK does not hand back the raw response). Only response headers on the
+wire's allowlist are kept, no request header is stored, and the payload is
+stored as it arrived once the transport's content encoding is removed. See
+README.md.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from .fixtures import CASE_MODES, FIXTURES_DIR, WIRES, Fixture, Mode, Response
 from .runner import PROMPT
 
 MAX_TOKENS_PROMPT = "Count from 1 to 50, separated by spaces."
 MAX_TOKENS = 10
+RESPONSES_MAX_TOKENS = 16
+"""The Responses API's smallest `max_output_tokens`."""
 
 CAPTURABLE = ("ok", "max_tokens", "model_length")
 
@@ -80,6 +85,32 @@ def _events(decoder: _SSEDecoder, content: bytes) -> list[dict[str, Any]]:
     return events
 
 
+def _aws_events(content: bytes) -> list[dict[str, Any]]:
+    """The messages of an AWS event stream, split by botocore's own parser.
+
+    A stream that ends inside a message loses that message, as it does in
+    botocore. Only `event` and `exception` messages with a JSON object
+    payload are stored; any other message is refused.
+    """
+    from botocore.eventstream import EventStreamBuffer
+
+    buffer = EventStreamBuffer()
+    buffer.add_data(content)
+    events: list[dict[str, Any]] = []
+    for message in buffer:
+        # botocore's stubs type the parsed headers as an int
+        headers: dict[str, Any] = vars(message)["headers"]
+        message_type = headers.get(":message-type")
+        if message_type not in ("event", "exception"):
+            raise ValueError(f"an event-stream message of type {message_type!r}")
+        name = headers[":event-type" if message_type == "event" else ":exception-type"]
+        data = json.loads(_decoded(message.payload))
+        if not isinstance(data, dict):
+            raise ValueError(f"an event-stream payload that is not an object: {data}")
+        events.append({"event": name, "message_type": message_type, "data": data})
+    return events
+
+
 def _response(
     wire: str,
     status: int,
@@ -87,15 +118,19 @@ def _response(
     content: bytes,
     decoder: _SSEDecoder | None = None,
 ) -> dict[str, Any]:
-    """The fixture response; `decoder` splits a stream into events."""
-    allowed = WIRES[wire].allowed_headers
-    kept = {k.lower(): v for k, v in headers.items() if k.lower() in allowed}
+    """The fixture response; `decoder` splits an SSE stream into events."""
     payload = (
         {"events": _events(decoder, content)}
         if decoder is not None
         else _payload(_decoded(content))
     )
-    return {"status": status, "headers": kept, **payload}
+    return {"status": status, "headers": _kept_headers(wire, headers), **payload}
+
+
+def _kept_headers(wire: str, headers: Any) -> dict[str, str]:
+    """The response headers on the wire's allowlist."""
+    allowed = WIRES[wire].allowed_headers
+    return {k.lower(): v for k, v in headers.items() if k.lower() in allowed}
 
 
 def capture_openai_chat(
@@ -186,6 +221,161 @@ def capture_anthropic_messages(
     return response, f"anthropic {anthropic.__version__}"
 
 
+def capture_openai_responses(
+    case: str, mode: Mode, model: str, base_url: str | None, context_tokens: int
+) -> tuple[dict[str, Any], str]:
+    import openai
+    from openai._streaming import SSEDecoder
+
+    client = openai.OpenAI(base_url=base_url, max_retries=0)
+    request: dict[str, Any] = {
+        "model": model,
+        "input": _messages(case, context_tokens),
+        "store": False,
+    }
+    if case == "max_tokens":
+        request["max_output_tokens"] = RESPONSES_MAX_TOKENS
+    try:
+        if mode == "streamed":
+            with client.responses.with_streaming_response.create(
+                **request, stream=True
+            ) as raw:
+                response = _response(
+                    "openai-responses",
+                    raw.status_code,
+                    raw.headers,
+                    raw.http_response.read(),
+                    SSEDecoder(),
+                )
+        else:
+            raw = client.responses.with_raw_response.create(**request)
+            response = _response(
+                "openai-responses",
+                raw.status_code,
+                raw.headers,
+                raw.http_response.content,
+            )
+    except openai.APIStatusError as ex:
+        response = _response(
+            "openai-responses",
+            ex.status_code,
+            ex.response.headers,
+            ex.response.content,
+        )
+    return response, f"openai {openai.__version__}"
+
+
+class _GenaiSSE(NamedTuple):
+    event: str | None
+    data: str
+
+
+class _GenaiSSEDecoder:
+    """Splits a stream as google-genai does; its events carry no name."""
+
+    def iter_bytes(self, iterator: Iterator[bytes]) -> Iterator[_GenaiSSE]:
+        import httpx
+        from google.genai._api_client import HttpResponse
+
+        response = httpx.Response(200, content=b"".join(iterator))
+        for data in HttpResponse({}, response)._iter_response_stream():
+            yield _GenaiSSE(None, data)
+
+
+GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com"
+
+
+def capture_google_genai(
+    case: str, mode: Mode, model: str, base_url: str | None, context_tokens: int
+) -> tuple[dict[str, Any], str]:
+    import httpx
+    from google.genai import __version__ as genai_version
+
+    api_key = os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("set GOOGLE_API_KEY to capture from the Gemini API")
+    request: dict[str, Any] = {
+        "contents": [
+            {"role": "user", "parts": [{"text": m["content"]}]}
+            for m in _messages(case, context_tokens)
+        ]
+    }
+    if case == "max_tokens":
+        # with its default thinking, the model spends the budget on thoughts
+        request["generationConfig"] = {
+            "maxOutputTokens": MAX_TOKENS,
+            "thinkingConfig": {"thinkingLevel": "low"},
+        }
+    method = "streamGenerateContent" if mode == "streamed" else "generateContent"
+    url = f"{base_url or GOOGLE_BASE_URL}/v1beta/models/{model}:{method}"
+    with httpx.Client(timeout=120) as client:
+        raw = client.post(
+            url,
+            params={"alt": "sse"} if mode == "streamed" else None,
+            headers={"x-goog-api-key": api_key},
+            json=request,
+        )
+    streamed = mode == "streamed" and raw.status_code == 200
+    response = _response(
+        "google-genai",
+        raw.status_code,
+        raw.headers,
+        raw.content,
+        _GenaiSSEDecoder() if streamed else None,
+    )
+    return response, f"google-genai {genai_version}"
+
+
+def capture_bedrock_converse(
+    case: str, mode: Mode, model: str, base_url: str | None, context_tokens: int
+) -> tuple[dict[str, Any], str]:
+    import botocore
+    import botocore.session
+    from botocore.config import Config
+    from botocore.exceptions import ClientError
+
+    # typed as Any: botocore's stubs have no generated operation methods
+    client: Any = botocore.session.get_session().create_client(
+        "bedrock-runtime",
+        endpoint_url=base_url,
+        config=Config(retries={"total_max_attempts": 1}),
+    )
+    http_responses: list[Any] = []
+    client.meta.events.register(
+        "after-call.bedrock-runtime",
+        lambda http_response, **kwargs: http_responses.append(http_response),
+    )
+    request: dict[str, Any] = {
+        "modelId": model,
+        "messages": [
+            {"role": m["role"], "content": [{"text": m["content"]}]}
+            for m in _messages(case, context_tokens)
+        ],
+    }
+    if case == "max_tokens":
+        request["inferenceConfig"] = {"maxTokens": MAX_TOKENS}
+    try:
+        if mode == "streamed":
+            client.converse_stream(**request)
+        else:
+            client.converse(**request)
+    except ClientError:
+        pass
+    (raw,) = http_responses
+    if mode == "streamed" and raw.status_code == 200:
+        # botocore leaves a stream's body unread until it is iterated
+        response = {
+            "status": raw.status_code,
+            "headers": _kept_headers("bedrock-converse", raw.headers),
+            "events": _aws_events(raw.raw.read()),
+        }
+    else:
+        response = _response(
+            "bedrock-converse", raw.status_code, raw.headers, raw.content
+        )
+    return response, f"botocore {botocore.__version__}"
+
+
 def _openai_context_length(response: Response) -> bool:
     error = (response.body or {}).get("error")
     return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
@@ -200,28 +390,63 @@ def _anthropic_context_length(response: Response) -> bool:
     )
 
 
+def _google_context_length(response: Response) -> bool:
+    error = (response.body or {}).get("error")
+    return (
+        isinstance(error, dict)
+        and error.get("status") == "INVALID_ARGUMENT"
+        and "exceeds the maximum number of tokens" in str(error.get("message", ""))
+    )
+
+
+def _bedrock_context_length(response: Response) -> bool:
+    error_type = response.headers.get("x-amzn-errortype", "")
+    message = str((response.body or {}).get("message", "")).lower()
+    return error_type.startswith("ValidationException") and (
+        "too long" in message
+        or "too many input tokens" in message
+        # input plus max_tokens over Claude's window
+        or "exceed context limit" in message
+    )
+
+
 CONTEXT_LENGTH_ERRORS = {
     "openai-chat": _openai_context_length,
+    "openai-responses": _openai_context_length,
     "anthropic-messages": _anthropic_context_length,
+    "google-genai": _google_context_length,
+    "bedrock-converse": _bedrock_context_length,
 }
 """Whether a response is the wire's rejection of a prompt that is too long."""
 
 STOP_REASONS = {
     ("openai-chat", "ok"): "stop",
     ("openai-chat", "max_tokens"): "length",
+    ("openai-responses", "ok"): "completed",
+    ("openai-responses", "max_tokens"): "max_output_tokens",
     ("anthropic-messages", "ok"): "end_turn",
     ("anthropic-messages", "max_tokens"): "max_tokens",
+    ("google-genai", "ok"): "STOP",
+    ("google-genai", "max_tokens"): "MAX_TOKENS",
+    ("bedrock-converse", "ok"): "end_turn",
+    ("bedrock-converse", "max_tokens"): "max_tokens",
 }
 """The wire stop reason an `ok` or `max_tokens` capture must end with."""
 
 CAPTURES = {
     "openai-chat": capture_openai_chat,
+    "openai-responses": capture_openai_responses,
     "anthropic-messages": capture_anthropic_messages,
+    "google-genai": capture_google_genai,
+    "bedrock-converse": capture_bedrock_converse,
 }
 
 DEFAULT_MODELS = {
     "openai-chat": "gpt-4.1",
+    "openai-responses": "gpt-4.1",
     "anthropic-messages": "claude-sonnet-4-6",
+    "google-genai": "gemini-3.8-flash",
+    "bedrock-converse": "amazon.nova-pro-v1:0",
 }
 
 

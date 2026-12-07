@@ -38,7 +38,11 @@ from inspect_ai.model._providers._claude import (
     Budget,
     parse_claude_model,
 )
-from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
+from inspect_ai.model._providers.anthropic import (
+    AnthropicAPI,
+    _content_list,
+    _is_claude_5,
+)
 from inspect_ai.model._providers.util import (
     is_claude_fable_5_1_model,
     is_claude_opus_5_5_model,
@@ -2267,7 +2271,7 @@ async def test_anthropic_prompt_caching_changing_suffix() -> None:
 @pytest.mark.parametrize(
     "model_name,requested,expected",
     [
-        # xhigh: requires 4.7+ (is_claude_latest), downgrades to high otherwise
+        # xhigh: requires 4.7+, downgrades to high otherwise
         ("claude-opus-4-5", "xhigh", "high"),
         ("claude-opus-4-6", "xhigh", "high"),
         ("claude-opus-4-7", "xhigh", "xhigh"),
@@ -2686,11 +2690,13 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     )
 
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_5() is True
-    assert api.is_claude_latest() is False
-    assert api.is_claude_frontier() is True
-    assert isinstance(api.claude_capabilities().thinking, AdaptiveOnly)
-    assert api.is_claude_4_8_or_later() is True
+    model = parse_claude_model(api.model_family())
+    assert model is not None and model.major == 5
+    caps = api.claude_capabilities()
+    assert caps.unknown_release is False
+    assert isinstance(caps.thinking, AdaptiveOnly)
+    assert caps.context_1m and caps.web_search_filtering
+    assert caps.mid_conversation_system
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)
     assert _supports_memory(api.model_family()) is True
@@ -2878,7 +2884,7 @@ def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
     assert is_claude_opus_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert api.is_claude_5() is True
+        assert _is_claude_5(api.model_family()) is True
         assert is_claude_fable_5_1_model(api.model_family()) is False
 
 
@@ -2911,7 +2917,7 @@ def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
     assert is_claude_sonnet_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert api.is_claude_5() is True
+        assert _is_claude_5(api.model_family()) is True
         assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
@@ -2945,7 +2951,7 @@ def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> 
     assert is_haiku_5_5 is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert api.is_claude_5() is True
+        assert _is_claude_5(api.model_family()) is True
         assert is_claude_sonnet_5_5_model(api.model_family()) is False
         assert is_claude_opus_5_5_model(api.model_family()) is False
 
@@ -5383,3 +5389,68 @@ def test_anthropic_claude_5_suffix_is_not_a_point_release(model_name: str) -> No
     config = GenerateConfig(reasoning_effort="none", max_tokens=64)
     params, _extra_body, _headers, _betas = api.completion_config(config)
     assert params["thinking"] == {"type": "disabled"}
+
+
+def _text_editor_tool() -> ToolInfo:
+    from inspect_ai.tool._tool_params import ToolParam, ToolParams
+
+    names = [
+        "command",
+        "file_text",
+        "insert_line",
+        "new_str",
+        "old_str",
+        "path",
+        "view_range",
+    ]
+    return ToolInfo(
+        name="text_editor",
+        description="Edit files.",
+        parameters=ToolParams(
+            properties={name: ToolParam(type="string") for name in names}
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-3-haiku-20240307", "text_editor_20250124"),
+        ("claude-3-7-sonnet-20250219", "text_editor_20250124"),
+        ("claude-3-5-sonnet-20241022", "text_editor_20241022"),
+        ("claude-sonnet-4-5", "text_editor_20250728"),
+        ("claude-opus-4-20250514", "text_editor_20250728"),
+        ("claude-opus-4-1", "text_editor_20250728"),
+        ("claude-opus-4-5", "text_editor_20250728"),
+        ("claude-opus-4-8", "text_editor_20250728"),
+        ("claude-opus-5", "text_editor_20250728"),
+        # a release the provider doesn't list gets the newest version
+        ("claude-saga-6", "text_editor_20250728"),
+        ("some-other-model", "text_editor_20250728"),
+        # these two have no native text editor
+        ("claude-3-opus-20240229", None),
+        ("claude-3-5-haiku-20241022", None),
+    ],
+)
+def test_anthropic_text_editor_tool_version(
+    model_name: str, expected: str | None
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    param = api.text_editor_tool_param(_text_editor_tool())
+    assert (param["type"] if param else None) == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        # a listed release is looked up under its own name
+        ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
+        ("claude-opus-4-8", "anthropic/claude-opus-4-8"),
+        ("claude-3-7-sonnet-20250219", "anthropic/claude-3-7-sonnet-20250219"),
+    ],
+)
+def test_anthropic_input_tokens_name_for_listed_release(
+    model_name: str, expected: str
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.input_tokens_name() == expected
