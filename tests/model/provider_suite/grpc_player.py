@@ -16,6 +16,7 @@ swallows the error it gets.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import struct
 from collections.abc import Awaitable, Callable
 from types import TracebackType
@@ -29,6 +30,11 @@ from .player import Delivery, PlayerError, _finish
 
 _UNARY = "GetCompletion"
 _STREAM = "GetCompletionChunk"
+
+EXECUTE_BATCH_ERROR: type[Exception] = importlib.import_module(
+    "grpc._cython.cygrpc"
+).ExecuteBatchError
+"""What a gRPC server send raises when the call's connection is gone."""
 
 CUT_CLOSE_TIMEOUT = 5.0
 """Seconds the relay waits for the provider to close its end after a cut."""
@@ -301,7 +307,7 @@ class GrpcPlayer:
             assert relay is not None
             if delivery.fault == "drop":
                 relay.drop()
-                await context.abort(grpc.StatusCode.UNAVAILABLE, "dropped")
+                await _abort_dropped(context)
 
         fixture = delivery.fixture
         assert fixture is not None
@@ -379,6 +385,26 @@ class _Handler(grpc.GenericRpcHandler):
         return grpc.unary_unary_rpc_method_handler(unary)
 
 
+class _SendAfterDrop(Exception):
+    """A dropped call's status send failed on its closed connection."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+async def _abort_dropped(context: grpc.aio.ServicerContext) -> None:
+    """End a call whose connection the relay has closed.
+
+    The status send can race the closed connection and fail. The client sees
+    the drop either way, so that failure is expected, not the player's own.
+    """
+    try:
+        await context.abort(grpc.StatusCode.UNAVAILABLE, "dropped")
+    except EXECUTE_BATCH_ERROR as ex:
+        raise _SendAfterDrop(ex) from ex
+
+
 async def _serving(
     player: GrpcPlayer,
     method: str,
@@ -390,6 +416,9 @@ async def _serving(
         return await player.serve(method, context, write)
     except (asyncio.CancelledError, grpc.aio.AbortError):
         raise
+    except _SendAfterDrop as ex:
+        # gRPC handles a failed send on a closed connection itself
+        raise ex.error from None
     except Exception as ex:
         player.errors.append(f"the player failed: {ex!r}")
         raise

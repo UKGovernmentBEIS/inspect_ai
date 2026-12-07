@@ -37,7 +37,7 @@ from .fixtures import (
     load_fixture,
     load_fixtures,
 )
-from .grpc_player import GrpcPlayer, _Relay
+from .grpc_player import EXECUTE_BATCH_ERROR, GrpcPlayer, _Relay
 from .matrix import MISSING
 from .player import Delivery, Fault, Player, PlayerError, bypass_proxies
 from .runner import (
@@ -1928,7 +1928,9 @@ def test_grpc_wire_accepts_its_generate_methods(path: str) -> None:
     assert WIRES["xai-grpc"].is_endpoint(path)
 
 
-async def _grpc_call(target: str, method: str, streamed: bool) -> grpc.RpcError:
+async def _grpc_call(
+    target: str, method: str, streamed: bool, timeout: float | None = None
+) -> grpc.RpcError:
     """Call `method` on `target` with an empty request; return the error it fails with."""
     async with grpc.aio.insecure_channel(
         target, options=[("grpc.enable_retries", 0)]
@@ -1938,10 +1940,10 @@ async def _grpc_call(target: str, method: str, streamed: bool) -> grpc.RpcError:
         unary: Any = channel.unary_unary(method)
         try:
             if streamed:
-                async for _ in stream(b""):
+                async for _ in stream(b"", timeout=timeout):
                     pass
             else:
-                await unary(b"")
+                await unary(b"", timeout=timeout)
         except grpc.RpcError as ex:
             return ex
     raise AssertionError(f"{method} succeeded")
@@ -2001,6 +2003,46 @@ async def test_grpc_player_faults_close_the_connection(
     player.check()
     assert error.code() == grpc.StatusCode.UNAVAILABLE
     assert player.requests == 1
+
+
+class _FailingAbort:
+    """A servicer context whose status send fails, as on a closed connection."""
+
+    def __init__(self, context: grpc.aio.ServicerContext) -> None:
+        self._context = context
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._context, name)
+
+    async def abort(self, *args: Any, **kwargs: Any) -> None:
+        raise EXECUTE_BATCH_ERROR("Failed send_status_from_server")
+
+
+@skip_if_trio
+@pytest.mark.parametrize("dropped", [True, False], ids=["drop", "error"])
+async def test_grpc_player_expects_a_failed_status_send_only_after_a_drop(
+    dropped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A status send that fails after a drop is not a player failure; elsewhere it is."""
+    serve = GrpcPlayer.serve
+
+    async def failing_abort(
+        player: GrpcPlayer, method: str, context: Any, write: Any
+    ) -> bytes | None:
+        failing: Any = _FailingAbort(context)
+        return await serve(player, method, failing, write)
+
+    monkeypatch.setattr(GrpcPlayer, "serve", failing_abort)
+    transient = load_fixture(GROK_FIXTURES / "transient.unavailable.both.json")
+    delivery = Delivery(None, fault="drop") if dropped else Delivery(transient)
+    async with GrpcPlayer(WIRES["xai-grpc"], [delivery]) as player:
+        # with the status unsent and the connection open, only a deadline ends it
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False, 2)
+    if dropped:
+        player.check()
+    else:
+        with pytest.raises(PlayerError, match="ExecuteBatchError"):
+            player.check()
 
 
 class _Written:
