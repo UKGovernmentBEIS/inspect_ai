@@ -32,6 +32,10 @@ from inspect_ai._util.images import inline_media_data
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.version import verify_required_version
 from inspect_ai.log._samples import set_active_model_event_call
+from inspect_ai.model._openai_models import (
+    always_reasons_model,
+    supports_native_max_reasoning_effort,
+)
 from inspect_ai.model._reasoning import (
     clamp_reasoning_effort_to_low_medium_high,
     reasoning_to_think_tag,
@@ -78,6 +82,7 @@ from ._bedrock_family import (
     BedrockFamily,
     ClaudeThinking,
     EffortField,
+    GPTReasoning,
     NoEffort,
     NovaReasoningConfig,
     bedrock_family,
@@ -1055,6 +1060,8 @@ class BedrockAPI(ModelAPI):
                     config.reasoning_effort
                 )
                 return {} if level is None else {"reasoning_effort": level}
+            case GPTReasoning():
+                return self._gpt_reasoning_config(config)
             case NovaReasoningConfig():
                 level = clamp_reasoning_effort_to_low_medium_high(
                     config.reasoning_effort
@@ -1073,6 +1080,29 @@ class BedrockAPI(ModelAPI):
                 return {}
             case _:
                 assert_never(effort)
+
+    def _gpt_reasoning_config(self, config: GenerateConfig) -> dict[str, Any]:
+        """The `reasoning.effort` field for an OpenAI GPT model.
+
+        Converse takes the levels the OpenAI API does for each model, apart
+        from `minimal`, which it rejects for every GPT model it serves.
+        """
+        level = config.reasoning_effort
+        family = self.model_family()
+        if level is None:
+            return {}
+        if level == "none" and always_reasons_model(family):
+            warn_once(
+                logger,
+                f"bedrock model '{self.model_name}' always reasons, so "
+                "reasoning_effort='none' is ignored and the model's default applies.",
+            )
+            return {}
+        if level == "minimal":
+            level = "low"
+        elif level == "max" and not supports_native_max_reasoning_effort(family):
+            level = "xhigh"
+        return {"reasoning": {"effort": level}}
 
     def _claude_reasoning_config(
         self, caps: ClaudeCapabilities, config: GenerateConfig, forced_tool_choice: bool
