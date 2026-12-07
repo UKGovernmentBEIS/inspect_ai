@@ -8,9 +8,9 @@ writes one record per sample once its scorers finish.
 
 import os
 import secrets
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import anyio
 from pydantic import BaseModel
@@ -46,6 +46,10 @@ from ._store import (
     put_start_and_check,
     sample_key_part,
 )
+from ._supported import check_supported
+
+if TYPE_CHECKING:
+    from inspect_ai.tool._mcp._tools_bridge import BridgedToolsSpec
 
 
 def _body(record: BaseModel) -> bytes:
@@ -156,6 +160,29 @@ class SampleRecordWriter:
     def failed(self) -> bool:
         """Whether a write has failed (``close()`` then raises the failure)."""
         return self._failure is not None
+
+    def check_supported(
+        self,
+        *,
+        bridged_tools: "Sequence[BridgedToolsSpec] | None" = None,
+        in_process_bridge: bool = False,
+    ) -> None:
+        """Refuse a setup that starts inside the sample, as `check_supported()` does.
+
+        The refusal is kept as a failed write is, so the eval stops with it, as
+        it does when the setup is refused at eval start: the sample is not
+        retried, scored or logged, whatever `fail_on_error` says.
+
+        Raises:
+           PrerequisiteError: The setup is not supported.
+        """
+        try:
+            check_supported(
+                bridged_tools=bridged_tools, in_process_bridge=in_process_bridge
+            )
+        except PrerequisiteError as ex:
+            self._failure = self._failure or ex
+            raise
 
     def _raise_if_failed(self) -> None:
         if self._failure is not None:

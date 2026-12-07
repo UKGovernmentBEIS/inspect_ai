@@ -108,6 +108,13 @@ the docs table. It runs at five points, each with the settings known there:
   agent runs its own function tools in the Inspect process, outside
   `execute_tools()`, so no tool stage writes a boundary record.
 
+The two bridge refusals raise inside a running sample, through
+`SampleRecordWriter.check_supported()`. The writer keeps the refusal as it
+keeps a failed write, so the eval stops with it: no retry, no score unless
+the solver caught it, and `close()` raises it whatever `fail_on_error` and `continue_on_fail` say
+(`test_bridge_refusal_stops_eval`). `SampleRefusedError` is not used: it
+stops only the sample and counts toward `fail_on_error`.
+
 `Sample(checkpoint=...)` is not checked: it cannot turn checkpointing on.
 
 The refused setups are the ones that an honest run cannot pass: a `.json` log

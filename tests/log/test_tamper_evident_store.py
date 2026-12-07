@@ -925,8 +925,8 @@ def test_unsupported_setup_refused(
 
     Settings known at eval start or when a task is configured are refused
     before any sample runs or the store is written. A bridge is known only
-    when it starts, and fails the sample before the agent runs (the default
-    fail_on_error stops the eval). A rescore of a
+    when it starts: the refusal stops the eval before the agent runs (see
+    `test_bridge_refusal_stops_eval`). A rescore of a
     .json file, or to one, is refused before it writes the file or the store.
     """
     log_dir = tmp_path / "logs"
@@ -994,15 +994,91 @@ def test_unsupported_setup_refused(
         assert log.status == "error"
         assert log.error and message in log.error.message, log.error
         assert runs == []
-        # the failed sample stores its own records when it closes, and they
-        # match its .eval sample
-        assert tamper_check(evalhost_env, log_dir).findings == []
+        report = tamper_check(evalhost_env, log_dir)
+        assert report.findings == [], report
+        # each task retry is refused the same way
+        assert report.inconclusive_samples == [
+            f"{eval_id}/s0.1" for eval_id in report.evals
+        ], report
     else:
         with pytest.raises(PrerequisiteError, match=re.escape(message)):
             run()
         assert runs == []
         assert [*log_dir.glob("*.eval"), *log_dir.glob("*.json")] == []
         assert _store_versions(evalhost_env) == []
+
+
+@scorer(metrics=[mean()])
+def count_scored(scored: list[str]) -> Scorer:
+    """Record each sample that is scored."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        scored.append(str(state.sample_id))
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"retry_on_error": 2, "score_on_error": True},
+        {"fail_on_error": 0.5},
+        {"fail_on_error": False, "continue_on_fail": True},
+    ],
+    ids=["retry_and_score_on_error", "fail_on_error_tolerance", "continue_on_fail"],
+)
+@pytest.mark.parametrize("bridge", ["bridged_tools", "in_process"])
+def test_bridge_refusal_stops_eval(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    bridge: Literal["bridged_tools", "in_process"],
+    options: dict[str, Any],
+) -> None:
+    """A bridge refused inside the sample stops the eval, as a refusal at eval start does.
+
+    No retry, no score, and one error, whatever retry_on_error,
+    score_on_error, fail_on_error and continue_on_fail say.
+    """
+    starts: list[str] = []
+    runs: list[str] = []
+    scored: list[str] = []
+
+    @solver
+    def start_then_bridge() -> Solver:
+        inner = count_runs(runs, bridge)
+
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            starts.append(str(state.sample_id))
+            return await inner(state, generate)
+
+        return solve
+
+    log = eval(
+        Task(
+            dataset=[Sample(id=f"s{i}", input="x", target="x") for i in range(4)],
+            solver=start_then_bridge(),
+            scorer=count_scored(scored),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        max_samples=1,
+        tamper_evident_store=evalhost_env.url,
+        **options,
+    )[0]
+    setting = "bridged_tools" if bridge == "bridged_tools" else "in_process_bridge"
+    assert log.status == "error"
+    assert log.error and (
+        f"The tamper-evident store does not support this setup: {setting} "
+        in log.error.message
+    ), log.error
+    # no attempt is retried, and the eval stops before every sample starts
+    # (the next sample can start before the refused one closes)
+    assert 0 < len(set(starts)) == len(starts) < 4, starts
+    assert runs == []
+    assert scored == []
+    assert not log.samples
 
 
 def test_in_process_bridge_runs_without_store(tmp_path: Path) -> None:
