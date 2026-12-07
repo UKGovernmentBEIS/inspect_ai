@@ -695,7 +695,27 @@ def _marks(name: str) -> list[Any]:
     )
 
 
-HONEST = [pytest.param(setup, id=name, marks=_marks(name)) for name, setup, _ in SETUPS]
+class RetryCounts(NamedTuple):
+    """What an honest retry row must show beyond no findings."""
+
+    compared: str
+    """The checker's count line, e.g. ``2 eval(s), 4 sample(s) compared``."""
+    eval_files: int
+    prior_without_file: bool = False
+
+
+RETRY_COUNTS = {
+    "task_retry_attempts": RetryCounts("2 eval(s), 4 sample(s) compared", 2),
+    "eval_retry": RetryCounts("2 eval(s), 4 sample(s) compared", 2),
+    # retry_cleanup (the default) deletes the failed eval's .eval file
+    "eval_set_retry": RetryCounts("2 eval(s), 2 sample(s) compared", 1, True),
+}
+
+
+HONEST = [
+    pytest.param(setup, RETRY_COUNTS.get(name), id=name, marks=_marks(name))
+    for name, setup, _ in SETUPS
+]
 FAILED = [
     pytest.param(setup, failure, id=f"{name}-{index}", marks=_marks(name))
     for name, setup, failures in SETUPS
@@ -734,15 +754,20 @@ def _eval_log(log_dir: Path, eval_id: str) -> EvalLog:
     return log
 
 
-@pytest.mark.parametrize("setup", HONEST)
+@pytest.mark.parametrize("setup,retry_counts", HONEST)
 def test_supported_setup_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
     tamper_check_cli: TamperCheckCli,
     failures: Path,
     setup: Setup,
+    retry_counts: RetryCounts | None,
 ) -> None:
-    """An honest run of each supported setup: no evidence of tampering."""
+    """An honest run of each supported setup: no evidence of tampering.
+
+    In a retry row, the retry reuses s1 from the first eval, and its eval
+    closing record lists both samples as in its .eval file.
+    """
     log_dir = tmp_path / "logs"
     assert setup(evalhost_env, log_dir, failures)
 
@@ -752,6 +777,15 @@ def test_supported_setup_has_no_findings(
     assert result.output.endswith(f"\nNo evidence of tampering.\n{CHECKED}\n"), (
         result.output
     )
+    if retry_counts is not None:
+        assert f"{retry_counts.compared}, 0 finding(s)." in result.output
+        assert ("prior_without_file " in result.output) == (
+            retry_counts.prior_without_file
+        )
+        logs = [read_eval_log(info) for info in list_eval_logs(str(log_dir))]
+        assert len(logs) == retry_counts.eval_files
+        (retry,) = [log for log in logs if log.status == "success"]
+        assert logged_samples(evalhost_env, retry.eval.eval_id) == ["s0.1", "s1.1"]
 
 
 @pytest.mark.parametrize("setup,failure", FAILED)

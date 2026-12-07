@@ -488,8 +488,10 @@ The store tests run each of these end to end against moto and check them with
   `retry_on_error`, the failed attempt has no closing record and is listed
   as `stopped`.
 - `task_retry_attempts`, `eval_retry`, and a retry of a retry
-  (`test_supported_setup_has_no_findings`, `test_eval_retry_has_no_findings`). The
-  tests assert each eval's `logged` list.
+  (`test_supported_setup_has_no_findings`, `test_eval_retry_has_no_findings`).
+  The matrix asserts the retry eval's `logged` list, the count of `.eval`
+  files and the compared counts for each retry row (`eval_set` retry
+  included). The retry-of-a-retry test asserts each eval's `logged` list.
 - `eval_set` retries with and without `retry_cleanup`, narrower retries by
   `sample_id` or epochs, a limited dynamic feed, a pruned prior record, and
   an admission copy that fails or is cancelled
