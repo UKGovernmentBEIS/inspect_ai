@@ -157,14 +157,13 @@ class SampleRecordWriter:
         """Whether a write has failed (``close()`` then raises the failure)."""
         return self._failure is not None
 
-    def raise_if_failed(self) -> None:
-        """Raise the failure of an earlier write, even one a solver caught."""
+    def _raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
 
     async def write(self) -> None:
         """Store the rows recorded since the last write, and wait for the store."""
-        self.raise_if_failed()
+        self._raise_if_failed()
         rows, marks = self._buffer_db.sample_rows_after(
             self._ref.sample_id, self._ref.epoch, self._marks
         )
@@ -178,7 +177,7 @@ class SampleRecordWriter:
             await self._put(seq, rows)
         for confirmed in earlier:
             await confirmed.wait()
-        self.raise_if_failed()
+        self._raise_if_failed()
 
     async def _put(self, seq: int, rows: BufferRows) -> None:
         record = SampleRecord(

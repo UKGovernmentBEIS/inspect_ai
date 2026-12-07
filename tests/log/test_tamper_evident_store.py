@@ -4282,13 +4282,15 @@ def test_store_settings_checked_before_samples(
 
 
 @solver
-def catch_store_failure() -> Solver:
-    """Generate, and carry on past a failed store write."""
+def catch_store_failure(then_sleep: bool = False) -> Solver:
+    """Generate, and carry on past a failed store write (with ``then_sleep``, into the time limit)."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         try:
             return await generate(state)
         except TamperEvidentStoreError:
+            if then_sleep:
+                await anyio.sleep(30)
             return state
 
     return solve
@@ -4306,7 +4308,7 @@ def count_scored(scored: list[str]) -> Scorer:
 
 
 @pytest.mark.parametrize("fail_on_error", [False, True])
-@pytest.mark.parametrize("agent", ["generate", "catch"])
+@pytest.mark.parametrize("agent", ["generate", "catch", "catch_then_time_limit"])
 def test_failed_write_stops_eval_whatever_fail_on_error(
     evalhost_env: MotoStore,
     tmp_path: Path,
@@ -4316,9 +4318,9 @@ def test_failed_write_stops_eval_whatever_fail_on_error(
 ) -> None:
     """A failed write of s0's records stops the eval, and s0 is not scored or logged.
 
-    Whatever fail_on_error, score_on_error and retry_on_error say (one error
-    in two samples does not trip False), and also when the solver catches
-    the error: the sample ends with the failure of its writer.
+    Whatever fail_on_error and retry_on_error say (one error in two samples
+    does not trip False), with score_on_error on, and also when the solver
+    catches the error and returns or then hits its time limit.
     """
     evals = refuse_puts(sample_write("1").refuse)
     scored: list[str] = []
@@ -4327,7 +4329,9 @@ def test_failed_write_stops_eval_whatever_fail_on_error(
             dataset=[
                 Sample(id=f"s{i}", input="hi", target="Default") for i in range(2)
             ],
-            solver=catch_store_failure() if agent == "catch" else generate(),
+            solver=generate()
+            if agent == "generate"
+            else catch_store_failure(then_sleep=agent == "catch_then_time_limit"),
             scorer=count_scored(scored),
         ),
         model="mockllm/model",
@@ -4336,6 +4340,7 @@ def test_failed_write_stops_eval_whatever_fail_on_error(
         fail_on_error=fail_on_error,
         score_on_error=True,
         retry_on_error=2,
+        time_limit=1 if agent == "catch_then_time_limit" else None,
         tamper_evident_store=evalhost_env.url,
     )[0]
     assert log.status == "error"
