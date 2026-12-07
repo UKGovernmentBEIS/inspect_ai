@@ -875,10 +875,43 @@ def test_hf_end_tokens_eos_forms(
     assert end_tokens.pad_token_id == expected_pad
 
 
+def test_hf_no_eos_keeps_trailing_pad_id_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # without an EOS id `generate` doesn't pad finished rows, so real trailing
+    # tokens equal to the tokenizer's pad id are output, not padding
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=None, pad_token_id=None)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=2)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+        assert end_tokens == provider.EndTokens(
+            eos_token_ids=frozenset(), pad_token_id=None
+        )
+        assert provider._output_length([5, 2, 5, 2], end_tokens) == 4
+
+
+def test_hf_empty_eos_list_keeps_pad_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `generate` still adds an EOS stopping criterion for an empty EOS list,
+    # so rows that end on a stop string are padded
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=[], pad_token_id=None)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=2)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+    assert end_tokens == provider.EndTokens(eos_token_ids=frozenset(), pad_token_id=2)
+
+
 @pytest.mark.parametrize(
     ("tokens", "eos", "pad", "expected"),
     [
-        pytest.param([5, 0, 0], set(), 0, 1, id="pad-not-eos-trailing-run"),
+        pytest.param([5, 0, 0], {2}, 0, 1, id="pad-not-eos-trailing-run"),
         pytest.param([0, 0, 0], {2}, 0, 0, id="all-pad-pad-not-eos"),
         pytest.param([5, 6, 7], {2}, 0, 3, id="no-eos-no-pad"),
         pytest.param([5, 6, 7], set(), None, 3, id="no-end-tokens"),

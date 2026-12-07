@@ -446,9 +446,14 @@ class HuggingFaceAPI(ModelAPI):
         EOS ids come from the model's generation config. The pad id is the
         tokenizer's when it has one (`generate` is passed it explicitly), else
         the generation config's, else the first EOS id, as `generate` does.
+        When the generation config has no `eos_token_id`, `generate` has no EOS
+        stopping criterion and doesn't pad finished rows, so the pad id is None
+        and no tokens are trimmed.
         """
         generation_config = getattr(self.model, "generation_config", None)
         eos = getattr(generation_config, "eos_token_id", None)
+        if eos is None:
+            return EndTokens(eos_token_ids=frozenset(), pad_token_id=None)
         eos_ids = (
             [eos]
             if isinstance(eos, int)
