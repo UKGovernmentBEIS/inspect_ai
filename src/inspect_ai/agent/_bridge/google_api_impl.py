@@ -39,6 +39,7 @@ from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParams
+from inspect_ai.tool._tool_util import tool_to_tool_info
 from inspect_ai.tool._tools._code_execution import (
     CodeExecutionProviders,
     code_execution,
@@ -105,7 +106,7 @@ async def inspect_google_api_request_impl(
         "systemInstruction", json_data.get("system_instruction")
     )
     google_tools: list[dict[str, Any]] | None = json_data.get("tools")
-    # client-controlled; validated by tool_choice_from_google_tool_config below
+    # client-controlled; validated by _google_tool_config below
     tool_config: Any = json_data.get("toolConfig", json_data.get("tool_config"))
     # client-controlled; validated by generate_config_from_google below
     generation_config: Any = json_data.get(
@@ -130,8 +131,10 @@ async def inspect_google_api_request_impl(
     )
 
     # translate tool choice
+    resolved_tool_config = _google_tool_config(tool_config)
+    tools = _tools_for_allowed_names(tools, resolved_tool_config.allowed_names)
     tool_choice = relax_tool_choice_for_withheld(
-        tool_choice_from_google_tool_config(tool_config), tools
+        resolved_tool_config.tool_choice, tools
     )
 
     # translate messages
@@ -409,15 +412,32 @@ def tools_from_google_tools(
     return tools
 
 
+class _GoogleToolConfig(NamedTuple):
+    """Tool choice from a Google `toolConfig`, and names to keep.
+
+    `allowed_names` is set only for mode ANY with more than one
+    `allowedFunctionNames` entry. The request then keeps only those tools,
+    because ``"any"`` does not name them. A single name is a `ToolFunction`.
+    `None` leaves the declared tools unchanged.
+    """
+
+    tool_choice: ToolChoice | None
+    allowed_names: list[str] | None
+
+
 def tool_choice_from_google_tool_config(
     tool_config: Any,
 ) -> ToolChoice | None:
+    return _google_tool_config(tool_config).tool_choice
+
+
+def _google_tool_config(tool_config: Any) -> _GoogleToolConfig:
     # `Any` rather than `dict[str, Any] | None`: the value is client-controlled
     # JSON, so each container is guarded before it is dereferenced for a
     # mistyped value to 400 rather than escape as a raw `AttributeError`.
     tool_config = client_request_object(tool_config, "toolConfig")
     if not tool_config:
-        return None
+        return _GoogleToolConfig(None, None)
 
     function_calling_config = (
         client_request_object(
@@ -446,15 +466,40 @@ def tool_choice_from_google_tool_config(
 
     match mode:
         case "AUTO":
-            return "auto"
+            return _GoogleToolConfig("auto", None)
         case "ANY":
-            return "any"
+            # One allowed name forces that function. Several still require a
+            # call; the names are returned so the request can drop other tools.
+            if len(allowed_names) == 1:
+                return _GoogleToolConfig(ToolFunction(name=allowed_names[0]), None)
+            if len(allowed_names) > 1:
+                return _GoogleToolConfig("any", allowed_names)
+            return _GoogleToolConfig("any", None)
         case "NONE":
-            return "none"
+            return _GoogleToolConfig("none", None)
         case _:
             if len(allowed_names) == 1:
-                return ToolFunction(name=allowed_names[0])
-            return "auto"
+                return _GoogleToolConfig(ToolFunction(name=allowed_names[0]), None)
+            return _GoogleToolConfig("auto", None)
+
+
+def _tools_for_allowed_names(
+    tools: list[ToolInfo | Tool], allowed_names: list[str] | None
+) -> list[ToolInfo | Tool]:
+    """Keep tools named in `allowed_names`.
+
+    `None` leaves `tools` unchanged. Mode ANY with several allowed names uses
+    this because ``"any"`` does not carry the names itself.
+    """
+    if allowed_names is None:
+        return tools
+    allowed = set(allowed_names)
+    return [
+        tool
+        for tool in tools
+        if (tool.name if isinstance(tool, ToolInfo) else tool_to_tool_info(tool).name)
+        in allowed
+    ]
 
 
 def messages_from_google_contents(

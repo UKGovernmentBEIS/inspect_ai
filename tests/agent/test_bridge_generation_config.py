@@ -1516,6 +1516,49 @@ def test_google_invalid_tool_config_rejected(tool_config: Any, field: str):
             },
             "auto",
         ),
+        # mode ANY reads allowedFunctionNames: one name forces that function,
+        # several stay "any" (the request path narrows the tools). AUTO, NONE,
+        # and an empty list are unchanged.
+        (
+            {
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["get_weather"],
+                }
+            },
+            ToolFunction(name="get_weather"),
+        ),
+        (
+            {
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["get_weather", "get_time"],
+                }
+            },
+            "any",
+        ),
+        (
+            {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": []}},
+            "any",
+        ),
+        (
+            {
+                "functionCallingConfig": {
+                    "mode": "AUTO",
+                    "allowedFunctionNames": ["get_weather"],
+                }
+            },
+            "auto",
+        ),
+        (
+            {
+                "functionCallingConfig": {
+                    "mode": "NONE",
+                    "allowedFunctionNames": ["get_weather"],
+                }
+            },
+            "none",
+        ),
     ],
 )
 def test_google_valid_tool_config(tool_config: Any, expected: Any):
@@ -1565,6 +1608,95 @@ async def test_google_mistyped_tool_config_rejected_on_request_path():
 
     assert provider_error_payload(ex.value)["status"] == 400
     assert called == [], "request must be rejected before the model is called"
+
+
+_GOOGLE_FUNCTIONS = ("get_weather", "get_time", "get_location")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "allowed", "expected_choice", "expected_tools"),
+    [
+        ("ANY", ["get_weather"], ToolFunction(name="get_weather"), ["get_weather"]),
+        (
+            "ANY",
+            ["get_time", "get_weather"],
+            "any",
+            ["get_weather", "get_time"],
+        ),
+        ("ANY", [], "any", list(_GOOGLE_FUNCTIONS)),
+        ("AUTO", ["get_weather"], "auto", list(_GOOGLE_FUNCTIONS)),
+        ("NONE", ["get_weather"], "none", []),
+    ],
+)
+async def test_google_any_allowed_function_names(
+    mode: str,
+    allowed: list[str],
+    expected_choice: ToolChoice,
+    expected_tools: list[str],
+) -> None:
+    """ANY with allowedFunctionNames restricts which tools the model receives.
+
+    One name forces that function. Several names keep ``"any"`` and drop every
+    other declared tool (declaration order). An empty list, AUTO, and NONE do
+    not apply the allow-list.
+    """
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+
+    seen: list[tuple[Any, list[str]]] = []
+
+    def _capture(
+        input: Any, tools: list[Any], tool_choice: Any, config: Any
+    ) -> ModelOutput:
+        seen.append((tool_choice, [tool.name for tool in tools]))
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", custom_outputs=_capture)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "gemini-3-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": name,
+                            "description": name,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"value": {"type": "string"}},
+                            },
+                        }
+                        for name in _GOOGLE_FUNCTIONS
+                    ]
+                }
+            ],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": mode,
+                    "allowedFunctionNames": allowed,
+                }
+            },
+        },
+        web_search_providers=None,
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+
+    assert seen == [(expected_choice, expected_tools)]
 
 
 def test_google_generation_config_fields_the_provider_sends_are_all_read():
