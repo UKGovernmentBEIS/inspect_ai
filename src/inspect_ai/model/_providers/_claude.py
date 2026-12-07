@@ -28,7 +28,7 @@ class ClaudeModel(NamedTuple):
     """The Claude release a model name refers to."""
 
     line: str | None
-    """`opus`, `sonnet`, `haiku`, `fable`, `mythos` or another codename. None for Claude 3 names, which put the version first."""
+    """`opus`, `sonnet`, `haiku`, `fable`, `mythos` or another codename. None for Claude 3 names."""
 
     major: int
 
@@ -36,14 +36,16 @@ class ClaudeModel(NamedTuple):
     """None for a Claude 4 name whose suffix is not a version (`claude-opus-4-latest`)."""
 
 
-# claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
-_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+# the version first, as every Claude 3 name has it and some Claude 4 names do:
+# claude-3-haiku, claude-3-5-sonnet, claude-3.7-sonnet, claude-4-sonnet,
+# claude-4.5-sonnet
+_VERSION_FIRST = re.compile(r"claude-([34])(?:[-.]([0-9]))?-(?=([a-zA-Z]+))")
 _CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
-# a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
-_CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
-_CLAUDE_4_MINOR = re.compile(r"-([0-9])")
+# a Claude 4 base release: a date (-20250514, @20250514), a context-window
+# suffix (-1m) or nothing after the major
+_CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|-[0-9]+m(?![0-9A-Za-z])|(?![-.\w])")
 # a point release: -1, .1 or -10, but not a date (-20260101) or a context-window
 # suffix (-1m)
 _POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
@@ -51,18 +53,17 @@ _POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
 
 def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
     """The release one Claude token of `name` refers to."""
-    if token.re is _CLAUDE_3:
-        return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
+    if token.re is _VERSION_FIRST:
+        major, minor, line = int(token.group(1)), token.group(2), token.group(3)
+        return ClaudeModel(None if major == 3 else line, major, int(minor or 0))
     line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
-    if major == 4:
-        if _CLAUDE_4_BASE.match(rest):
-            return ClaudeModel(line, 4, 0)
-        if not rest.startswith("-"):
-            return None
-        minor = _CLAUDE_4_MINOR.match(rest)
-        return ClaudeModel(line, 4, int(minor.group(1)) if minor else None)
     point = _POINT_RELEASE.match(rest)
-    return ClaudeModel(line, major, int(point.group(1)) if point else 0)
+    if point:
+        return ClaudeModel(line, major, int(point.group(1)))
+    if major == 4 and not _CLAUDE_4_BASE.match(rest):
+        # a suffix that is no version (`-latest`), or no release name at all
+        return ClaudeModel(line, 4, None) if rest.startswith("-") else None
+    return ClaudeModel(line, major, 0)
 
 
 def parse_claude_model(name: str) -> ClaudeModel | None:
@@ -72,21 +73,18 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
     `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
 
-    It reads a name as the `AnthropicAPI.is_claude_*` methods it replaced
-    did, including where those were loose. A Claude 4 minor is one digit matched
-    as a prefix, so `4-10` reads as 4.1. A Claude 4 version followed by
-    anything but a dash or a date, such as the dotted `claude-sonnet-4.5`, is
-    not placed.
+    Also reads the forms gateways use: a dotted version (`claude-sonnet-4.5`,
+    `claude-3.5-sonnet`) and a Claude 4 name with the version first
+    (`claude-4-sonnet`).
 
-    Those predicates matched substrings anywhere in a name. This reads one
-    token and takes the line from it: the last with a known line, since a
+    It reads one token and takes the line from it: the last with a known line, since a
     deployment name can hold another Claude-like token
     (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
     word or a second release elsewhere (`opus-pool/claude-sonnet-4`,
     `claude-3-haiku-pool/claude-opus-5`) can therefore be read differently.
     """
     tokens = sorted(
-        [*_CLAUDE_3.finditer(name), *_CLAUDE_LINE.finditer(name)],
+        [*_VERSION_FIRST.finditer(name), *_CLAUDE_LINE.finditer(name)],
         key=lambda token: token.start(),
     )
     if not tokens:
@@ -94,7 +92,7 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     known = [
         token
         for token in tokens
-        if token.re is _CLAUDE_3 or token.group(1) in _CLAUDE_LINES
+        if token.re is _VERSION_FIRST or token.group(1) in _CLAUDE_LINES
     ]
     return _token_model((known or tokens)[-1], name)
 

@@ -217,6 +217,13 @@ def test_gpt_oss_reasoning_effort_clamped_to_low_medium_high(
     assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == expected
 
 
+def test_bedrock_reads_a_dotted_claude_family() -> None:
+    """A dotted family name, as `set_model_info` may register, is the release it names."""
+    api = _make_api("anthropic.claude-sonnet-4.5")
+    config = GenerateConfig(reasoning_effort="high", max_tokens=32_000)
+    assert api.reasoning_config(config)["thinking"]["type"] == "enabled"
+
+
 # --- reasoning_effort + reasoning_tokens precedence -----------------------
 
 
