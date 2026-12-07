@@ -85,7 +85,7 @@ class S3Store(TamperEvidentStore):
         except ClientError as ex:
             raise TamperEvidentStoreError(_put_error(key, ex)) from ex
 
-    def check_setup(self, key: str, body: bytes) -> None:
+    def probe_append_only(self, key: str, body: bytes) -> None:
         """Try the same put again (412), and to read and delete the record (denied).
 
         The eval host's role cannot read the bucket policy, so it tries the
@@ -117,37 +117,33 @@ class S3Store(TamperEvidentStore):
         refused("read", {"AccessDenied"}, self._client.get_object)
         refused("delete", {"AccessDenied"}, self._client.delete_object)
 
-        try:
-            lock = self._client.get_object_lock_configuration(Bucket=self.bucket)[
-                "ObjectLockConfiguration"
-            ]
-        except ClientError as ex:
+        if (problem := self._object_lock_problem()) is not None:
             raise TamperEvidentStoreError(
-                f"Tamper-evident store check: cannot read Object Lock settings: {ex}"
-            ) from ex
-        if not _compliance_lock(lock):
-            raise TamperEvidentStoreError(
-                f"Tamper-evident store check: bucket '{self.bucket}' needs Object Lock "
-                f"with default retention in COMPLIANCE mode (found {lock})"
+                f"Tamper-evident store check: bucket '{self.bucket}': {problem}"
             )
 
-    def settings(self) -> list[str]:
+    def setup_problems(self) -> list[str]:
         """The Object Lock settings.
 
         The bucket policy is not read: an overwrite that got through is a
         second version, which the checker reports from the listing.
         """
+        problem = self._object_lock_problem()
+        return [] if problem is None else [problem]
+
+    def _object_lock_problem(self) -> str | None:
+        """What is wrong with the bucket's Object Lock settings (None: COMPLIANCE mode)."""
         try:
             lock = self._client.get_object_lock_configuration(Bucket=self.bucket).get(
                 "ObjectLockConfiguration", {}
             )
         except ClientError as ex:
             if error_code(ex) == "ObjectLockConfigurationNotFoundError":
-                return ["Object Lock is not enabled on the bucket."]
-            return [f"Cannot read the Object Lock settings: {error_code(ex)}."]
+                return "Object Lock is not enabled on the bucket."
+            return f"Cannot read the Object Lock settings: {error_code(ex)}."
         if not _compliance_lock(lock):
-            return [f"Object Lock is not in COMPLIANCE mode: {lock}"]
-        return []
+            return f"Object Lock is not in COMPLIANCE mode: {lock}"
+        return None
 
     def versions(self) -> list[RecordVersion]:
         """Every version and delete marker under the prefix.

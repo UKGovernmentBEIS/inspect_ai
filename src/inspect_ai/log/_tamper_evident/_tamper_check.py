@@ -218,7 +218,7 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
           record has a later store format version than this inspect_ai
           reads).
     """
-    findings = [Finding(kind="settings", message=m) for m in store.settings()]
+    findings = [Finding(kind="settings", message=m) for m in store.setup_problems()]
 
     # every version of every key; a second version means an overwrite got
     # through, and a deleted entry a delete

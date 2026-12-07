@@ -55,16 +55,18 @@ class TamperEvidentStore(abc.ABC):
         """Create the record. Raise on any failure, also when the key exists."""
 
     @abc.abstractmethod
-    def check_setup(self, key: str, body: bytes) -> None:
-        """After the start record at ``key``, try what the store must refuse.
+    def probe_append_only(self, key: str, body: bytes) -> None:
+        """After the start record at ``key``, check that the host can only add records.
 
-        Raise on a wrong setup. This finds setup mistakes; it is not a
-        security check (a compromised host can report anything).
+        Try what the store must refuse: overwrite the record, read it, and
+        delete it. The host must not be able to read records, so the read must
+        be denied too. Raise on a wrong setup. This finds setup mistakes; it is
+        not a security check (a compromised host can report anything).
         """
 
     @abc.abstractmethod
-    def settings(self) -> list[str]:
-        """One message per wrong setting, and one per setting it cannot read."""
+    def setup_problems(self) -> list[str]:
+        """One message per problem with the store's settings, and one per setting it cannot read (empty: none)."""
 
     @abc.abstractmethod
     def versions(self) -> list[RecordVersion]:
@@ -88,9 +90,9 @@ async def put(store: TamperEvidentStore, key: str, body: bytes) -> None:
 
 
 async def put_start_and_check(store: TamperEvidentStore, key: str, body: bytes) -> None:
-    """``put`` the start record, then ``store.check_setup`` in a worker thread."""
+    """``put`` the start record, then ``store.probe_append_only`` in a worker thread."""
     await put(store, key, body)
-    await _fail_closed(store.check_setup, key, body)
+    await _fail_closed(store.probe_append_only, key, body)
 
 
 async def _fail_closed(

@@ -302,10 +302,10 @@ class _Failing(TamperEvidentStore):
     def write(self, key: str, body: bytes) -> None:
         raise self.error
 
-    def check_setup(self, key: str, body: bytes) -> None:
+    def probe_append_only(self, key: str, body: bytes) -> None:
         raise self.error
 
-    def settings(self) -> list[str]:
+    def setup_problems(self) -> list[str]:
         return []
 
     def versions(self) -> list[RecordVersion]:
@@ -330,24 +330,26 @@ async def test_put_fails_closed() -> None:
         await put_start_and_check(CheckFails(RuntimeError("boom")), "k", b"")
 
 
-async def test_check_setup_passes(backend: Backend) -> None:
+async def test_probe_append_only_passes(backend: Backend) -> None:
     await put_start_and_check(backend.host(), "e/start", b"{}")
 
 
 @pytest.mark.parametrize("problem", ["can_read", "can_delete", "no_lock"])
-async def test_check_setup_fails(backend: Backend, problem: HostProblem) -> None:
+async def test_probe_append_only_fails(backend: Backend, problem: HostProblem) -> None:
     with pytest.raises(TamperEvidentStoreError):
         await put_start_and_check(backend.wrong_host(problem), "e/start", b"{}")
 
 
-async def test_settings_pass(backend: Backend) -> None:
-    assert backend.checker().settings() == []
+async def test_setup_problems_pass(backend: Backend) -> None:
+    assert backend.checker().setup_problems() == []
 
 
 @pytest.mark.parametrize("problem", ["no_lock", "unreadable"])
-def test_settings_report_problem(backend: Backend, problem: SettingsProblem) -> None:
+def test_setup_problems_report_problem(
+    backend: Backend, problem: SettingsProblem
+) -> None:
     with backend.wrong_settings(problem) as (checker, message):
-        (reported,) = checker.settings()
+        (reported,) = checker.setup_problems()
         assert re.search(message, reported), reported
 
 
