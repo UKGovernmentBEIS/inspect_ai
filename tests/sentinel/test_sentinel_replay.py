@@ -13186,6 +13186,87 @@ def test_a_call_refused_after_a_sentinel_failure_replays_no_check() -> None:
     ]
 
 
+@tool(parallel=True)
+def r8_calls_itself() -> Tool:
+    async def execute(depth: int) -> str:
+        """Run this call again once a sentinel failure is recorded.
+
+        Args:
+            depth: How many calls enclose this one.
+        """
+        from inspect_ai.log._samples import sample_active
+
+        active = sample_active()
+        assert active is not None
+        with anyio.CancelScope(shield=True):
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+            again = ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                    )
+                ],
+            )
+            try:
+                await execute_tools([again], [r8_calls_itself()])
+            except Exception:
+                pass
+        return "done"
+
+    return execute
+
+
+@protocol
+def r8_fails_ordered_addition() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.function == "ordered_addition":
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+def test_a_refused_call_to_the_tool_that_encloses_it_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[use_tools(r8_calls_itself(), ordered_addition()), generate()],
+        sentinel=[r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(
+            r7_tool_calls(
+                ToolCall(
+                    id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                ),
+                ToolCall(
+                    id="fails", function="ordered_addition", arguments={"x": 1, "y": 10}
+                ),
+            )
+        ),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the call the tool made was refused without its check running, and is
+    # logged inside the tool's own span; replay must not read that span as
+    # the refused call's
+    assert [e.id for e in sample.events if isinstance(e, ToolEvent)] == [
+        "outer",
+        "fails",
+        "outer",
+    ]
+    assert [
+        step.step.call.id
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == ["outer", "fails"]
+
+
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_replay(
     monkeypatch: pytest.MonkeyPatch,
