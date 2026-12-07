@@ -18,6 +18,7 @@ from inspect_ai.model._providers._bedrock_family import (
     NOVA_1,
     NOVA_2,
     UNRECOGNIZED,
+    WRITER_PALMYRA,
     BedrockFamily,
     bedrock_family,
 )
@@ -51,6 +52,9 @@ from inspect_ai.model._providers._bedrock_family import (
         ("mistral.mistral-7b-instruct-v0:2", MISTRAL_7B),
         ("mistral.mixtral-8x7b-instruct-v0:1", MIXTRAL),
         ("us.meta.llama4-maverick-17b-instruct-v1:0", LLAMA_4),
+        ("writer.palmyra-x4-v1:0", WRITER_PALMYRA),
+        ("us.writer.palmyra-x5-v1:0", WRITER_PALMYRA),
+        ("writer.palmyra-vision-7b", UNRECOGNIZED),
         ("mistral.mistral-small-2402-v1:0", UNRECOGNIZED),
         ("us.openai.gpt-5.6-sol", GPT),
         ("global.openai.gpt-6.2-astra", GPT),

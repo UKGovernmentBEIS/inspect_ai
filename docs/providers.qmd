@@ -686,6 +686,7 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
 | Llama 4, Mistral Large, Mistral 7B | 8,192 |
 | Mixtral | 4,096 |
+| Writer Palmyra X4, X5 | 8,192 |
 | Any other family | no limit sent |
 
 When no limit is sent, Bedrock applies its own default for the model, which is not always the model's maximum: it was 8,192 tokens for DeepSeek V3.2, which accepts 163,840. Set `--max-tokens` if a model stops early with `stop_reason="max_tokens"`. Requests to these families wait up to 900 seconds for a response (`-M read_timeout=<seconds>` to change it).

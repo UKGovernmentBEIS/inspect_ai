@@ -667,9 +667,12 @@ def test_claude_read_timeout(
         ("us.meta.llama4-scout-17b-instruct-v1:0", 8192),
         ("mistral.mistral-7b-instruct-v0:2", 8192),
         ("mistral.mixtral-8x7b-instruct-v0:1", 4096),
+        ("writer.palmyra-x4-v1:0", 8192),
+        ("us.writer.palmyra-x5-v1:0", 8192),
         # no limit is sent for a family the provider doesn't know
         ("mistral.mistral-small-2402-v1:0", None),
         ("us.deepseek.r1-v1:0", None),
+        ("writer.palmyra-vision-7b", None),
     ],
 )
 def test_default_max_tokens_by_family(model_name: str, expected: int | None) -> None:

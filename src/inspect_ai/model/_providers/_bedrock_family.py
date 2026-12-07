@@ -168,11 +168,13 @@ LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
 LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
 MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
-# AWS documents a default of 512 tokens for these three, which could not be
-# tested, so each is sent the most it can output
+# AWS documents a default of 512 tokens for Llama 4, Mistral 7B and Mixtral,
+# and of 16 for Writer Palmyra X4 and X5. None could be tested, so each is
+# sent the most it can output.
 LLAMA_4 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 MISTRAL_7B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 MIXTRAL = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
+WRITER_PALMYRA = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 
 # Claude models AWS documents as not supporting Converse prompt caching. Every
 # other Claude is assumed to support it, so a new release keeps caching
@@ -223,4 +225,6 @@ def bedrock_family(name: str) -> BedrockFamily:
         return MISTRAL_7B
     if "mixtral" in name:
         return MIXTRAL
+    if "palmyra-x4" in name or "palmyra-x5" in name:
+        return WRITER_PALMYRA
     return UNRECOGNIZED
