@@ -20,9 +20,10 @@ Inspect makes every fetch and resend with the provider's own client, so the
 provider's own code reads the response as it reads any reply.
 """
 
+import contextlib
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging import getLogger
@@ -75,6 +76,7 @@ from ._lookup import (
 from ._received import CancelledCall, ReceivedCall, record_send
 
 if TYPE_CHECKING:
+    from inspect_ai.model._model import ConnectionSlot
     from inspect_ai.model._response_headers import ResponseHeaders
 
 logger = getLogger(__name__)
@@ -661,6 +663,46 @@ def _call_status_text(result: dict[str, Any]) -> str:
     if state == "awaiting_review":
         return "Another question is open for the call."
     return "The call has not ended yet."
+
+
+@contextlib.asynccontextmanager
+async def connection_freed(received: ReceivedCall) -> AsyncIterator[None]:
+    """Give up the call's connection slot while a person decides.
+
+    A paused call has no request open: the sidecar answered it and keeps the
+    call. Holding its slot through the person's wait would count it towards
+    the model's `max_connections`, so samples waiting on people would keep
+    every other sample from calling the model. The questions, the answers and
+    the checks on them are calls to the sidecar's endpoint for evals, which
+    need no slot.
+
+    The slot is taken again when the context ends, also after an error, which
+    may be retried. The lookup holds the context open across lookups that find
+    the question still open, which need no slot, and ends it once the sidecar
+    says anything else, before Inspect fetches, resends or retries the call. The wait for it is the sample's waiting time, and the
+    call's `timeout` doesn't count it. A cancellation leaves the slot given up,
+    so it never waits for another call to give one back. A slot the call
+    doesn't hold, as once its connection context has ended, is left alone.
+    """
+    slot = received.connection
+    if slot is None or not slot.held:
+        yield
+        return
+    await slot.release()
+    try:
+        yield
+    except Exception:
+        await _take_slot_again(received, slot)
+        raise
+    await _take_slot_again(received, slot)
+
+
+async def _take_slot_again(received: ReceivedCall, slot: "ConnectionSlot") -> None:
+    began = time.monotonic()
+    try:
+        await slot.acquire()
+    finally:
+        received.connection_wait += time.monotonic() - began
 
 
 async def ask_person(received: ReceivedCall) -> None:

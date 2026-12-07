@@ -24,6 +24,7 @@ from .._model_output import ModelOutput
 from .._openai import (
     apply_initial_system_checkpoint,
     chat_choices_from_openai,
+    chat_completion_stream_receipt,
     messages_to_openai,
     model_output_from_openai,
     openai_chat_completion_stream_final,
@@ -63,7 +64,10 @@ async def generate_completions(
     streaming = streaming and batcher is None
 
     # allocate request_id (so we can see it from ModelCall)
-    with http_hooks.request() as request_id:
+    with (
+        http_hooks.request() as request_id,
+        chat_completion_stream_receipt() as receipt,
+    ):
         # unlike text models, vision models require a max_tokens (and set it to a very low
         # default, see https://community.openai.com/t/gpt-4-vision-preview-finish-details/475911/10)
         OPENAI_IMAGE_DEFAULT_TOKENS = 4096
@@ -153,9 +157,9 @@ async def generate_completions(
             model_call.set_error(
                 as_error_response(e.body), http_hooks.end_request(request_id)
             )
-            return openai_handle_bad_request(
-                openai_api.service_model_name(), e
-            ), model_call
+            handled = openai_handle_bad_request(openai_api.service_model_name(), e)
+            receipt.settle(handled)
+            return handled, model_call
         except APIError as e:
             output = openai_handle_stream_error(openai_api.service_model_name(), e)
             if output is None:
@@ -163,6 +167,7 @@ async def generate_completions(
             model_call.set_error(
                 as_error_response(e.body), http_hooks.end_request(request_id)
             )
+            receipt.settle(output)
             return output, model_call
 
 

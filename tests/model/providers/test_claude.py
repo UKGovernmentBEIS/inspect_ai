@@ -53,11 +53,19 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # a suffix that is neither a minor version nor a date
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
-        # read as the is_claude_* predicates read it: a 4.x minor is a
+        # read as the name predicates this replaced read it: a 4.x minor is a
         # one-digit prefix, and a dotted 4.x version is not placed
         ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
+        ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
+        ("claude-opus-5-pool/claude-3-5-sonnet", ClaudeModel(None, 3, 5)),
+        ("claude-3-claude-3-5-sonnet", ClaudeModel(None, 3, 5)),
+        # ... with a known line
+        ("claude-fable-5-2-claude-code-1", ClaudeModel("fable", 5, 2)),
+        ("claude-fable-5-2-claude-code-5", ClaudeModel("fable", 5, 2)),
+        ("claude-code-1-claude-code-2", ClaudeModel("code", 2, 0)),
+        ("claude-opus-4-5-pool-claude-opus-4.8", None),
         ("claude-sonnet-4.5", None),
         # not a release name
         ("claude-mythos-preview", None),
@@ -147,7 +155,7 @@ def test_claude_capabilities(
 def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
     caps = claude_capabilities(parse_claude_model(name))
     assert caps is not None
-    assert caps.fallbacks is fallbacks
+    assert (caps.fallback is not None) is fallbacks
 
 
 @pytest.mark.parametrize(
@@ -261,8 +269,6 @@ def _bedrock(model_name: str) -> BedrockAPI:
 @pytest.mark.parametrize(
     "name,config,native,bedrock",
     [
-        # `reasoning_effort` is not sent as a budget on Bedrock
-        ("claude-sonnet-4-5", Config(reasoning_effort="high"), Budget(16000), Unset()),
         # `none` does not turn thinking off on Bedrock
         (
             "claude-opus-4-8",

@@ -1283,7 +1283,7 @@ class GoogleGenAIAPI(ModelAPI):
         # predeployment/codename models are treated as the current frontier;
         # restricted to the dev endpoint (vertex custom endpoints/deployments
         # have arbitrary names that say nothing about the model behind them).
-        # Mirrors OpenAI's is_latest_model() / Anthropic's is_claude_latest().
+        # Mirrors OpenAI's is_latest_model() and Anthropic's unlisted releases.
         if self.is_vertex():
             return False
         return gemini_is_latest(self.model_family())

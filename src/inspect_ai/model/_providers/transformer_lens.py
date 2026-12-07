@@ -1,6 +1,6 @@
 from typing import Any
 
-from transformer_lens import HookedTransformer  # type: ignore
+from transformer_lens import TransformerBridge  # type: ignore
 
 from inspect_ai._util.content import (
     ContentAudio,
@@ -38,8 +38,8 @@ class TransformerLensAPI(ModelAPI):
         # Get the model from external code that initialized it
         # Using 'tl_model' to avoid conflict with get_model's 'model' parameter
         assert "tl_model" in model_args, "tl_model is required in model_args"
-        assert isinstance(model_args["tl_model"], HookedTransformer), (
-            "tl_model must be a transformer_lens.HookedTransformer"
+        assert isinstance(model_args["tl_model"], TransformerBridge), (
+            "tl_model must be a transformer_lens.TransformerBridge"
         )
 
         self.model = model_args["tl_model"]
