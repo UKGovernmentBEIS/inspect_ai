@@ -1,7 +1,6 @@
 import json
 import textwrap
 import uuid
-from itertools import takewhile
 from pathlib import Path
 from time import monotonic
 from typing import Iterator
@@ -10,7 +9,6 @@ import anyio
 import pytest
 from test_helpers.tool_call_utils import (
     get_tool_call,
-    get_tool_calls,
     get_tool_response,
 )
 from test_helpers.utils import flaky_retry
@@ -81,25 +79,12 @@ async def _submit(shell: Tool, input: str, expected: str) -> str:
     return out
 
 
-def _shell_output(messages: list[ChatMessage], tool_call: ToolCall) -> str:
-    """The output of a bash_session type_submit, with the reads that follow it."""
-    start = next(
-        i
-        for i, message in enumerate(messages)
-        if isinstance(message, ChatMessageTool) and message.tool_call_id == tool_call.id
-    )
-    responses = takewhile(
-        lambda message: (
-            not isinstance(message, ChatMessageAssistant)
-            or all(
-                call.arguments == {"action": "read"}
-                for call in message.tool_calls or []
-            )
-        ),
-        messages[start:],
-    )
+def _shell_output(messages: list[ChatMessage]) -> str:
+    """The joined output of every bash_session call in `messages`."""
     return "".join(
-        message.text for message in responses if isinstance(message, ChatMessageTool)
+        message.text
+        for message in messages
+        if isinstance(message, ChatMessageTool) and message.function == "bash_session"
     )
 
 
@@ -107,7 +92,7 @@ def _shell_model(*steps: ModelOutput | tuple[ModelOutput, str]) -> Model:
     """A mock model that plays `steps` in order.
 
     After an `(output, expected)` step, it calls bash_session `read` until
-    `expected` is in that command's output.
+    `expected` is in the shell's output.
     """
     remaining = iter(steps)
     expected = ""
@@ -115,18 +100,7 @@ def _shell_model(*steps: ModelOutput | tuple[ModelOutput, str]) -> Model:
 
     def generate(input: list[ChatMessage], *_: object) -> ModelOutput:
         nonlocal expected, deadline
-        submits = [
-            call
-            for message in input
-            if isinstance(message, ChatMessageAssistant)
-            for call in message.tool_calls or []
-            if call.arguments.get("action") == "type_submit"
-        ]
-        if (
-            expected
-            and expected not in _shell_output(input, submits[-1])
-            and monotonic() < deadline
-        ):
+        if expected not in _shell_output(input) and monotonic() < deadline:
             return ModelOutput.for_tool_call(
                 model="mockllm/model",
                 tool_name="bash_session",
@@ -459,7 +433,7 @@ def test_bash_session_root():
     response = get_tool_response(messages, tool_call)
     assert response
     assert response.error is None, f"Tool call returns error: {response.error}"
-    output = _shell_output(messages, tool_call)
+    output = _shell_output(messages)
     assert "start root end" in output, f"Unexpected output from whoami: {output}"
 
 
@@ -485,7 +459,7 @@ def test_bash_session_non_root():
     response = get_tool_response(messages, tool_call)
     assert response
     assert response.error is None, f"Tool call returns error: {response.error}"
-    output = _shell_output(messages, tool_call)
+    output = _shell_output(messages)
     assert "start nobody end" in output, f"Unexpected output from whoami: {output}"
 
 
@@ -748,7 +722,7 @@ def test_root_access_is_decided_before_the_solver_runs(
     assert log.samples[0].store["root_access"] == expected
     tool_call = get_tool_call(log.samples[0].messages, "bash_session")
     assert tool_call
-    output = _shell_output(log.samples[0].messages, tool_call)
+    output = _shell_output(log.samples[0].messages)
     assert "start nonroot end" in output, output
     assert (_AMBIGUOUS_ROOT_ACCESS_WARNING in _warn_once_messages) is warned
 
@@ -791,8 +765,8 @@ def _scoped_shell_across_a_server_restart() -> Solver:
         assert (await sb.exec(["useradd", "-m", "w1"], user="root")).success
         team = bash_session(instance="team")
         with sandbox_identity("w1"):
-            out = await _submit(team, "id -un", "w1")
-        assert "w1" in out, out
+            out = await _submit(team, "id -un", "w1\n")
+        assert "w1\n" in out, out
         out = str(await team(action="type_submit", input="id -un"))
         assert "w1" in out, out
 
@@ -800,8 +774,8 @@ def _scoped_shell_across_a_server_restart() -> Solver:
         assert kill.success, kill.stderr
         # the next request starts a new server; its first shell is the default user's
         setup = bash_session(instance="setup")
-        out = await _submit(setup, "id -un", "nonroot")
-        assert "nonroot" in out, out
+        out = await _submit(setup, "id -un", "nonroot\n")
+        assert "nonroot\n" in out, out
 
         async def call(**arguments: str) -> ChatMessageTool:
             tool_call = ToolCall(id="1", function="bash_session", arguments=arguments)
@@ -823,8 +797,8 @@ def _scoped_shell_across_a_server_restart() -> Solver:
             # and recovers with restart, in the same scoped flow
             restarted = await call(action="restart")
             assert restarted.error is None, restarted
-            out = await _submit(team, "id -un", "w1")
-        assert "w1" in out, out
+            out = await _submit(team, "id -un", "w1\n")
+        assert "w1\n" in out, out
         out = str(await setup(action="type_submit", input="id -un"))
         assert "nonroot" in out and "w1" not in out, out
         return state
@@ -858,8 +832,8 @@ def _tools_from_other_releases_are_left_alone() -> Solver:
             )
             assert planted.success, planted.stderr
 
-        out = await _submit(bash_session(), "id -un", "nonroot")
-        assert "nonroot" in out, out
+        out = await _submit(bash_session(), "id -un", "nonroot\n")
+        assert "nonroot\n" in out, out
 
         for tree in _OLD_TOOLS_TREES:
             listing = await sb.exec(["ls", "-A", tree], user="root")
@@ -1201,15 +1175,9 @@ def test_root_server_state_is_private_to_root():
     assert log.status == "success", log.error
     assert log.samples
     messages = log.samples[0].messages
-    whoami_call, probe_call = [
-        call
-        for call in get_tool_calls(messages, "bash_session")
-        if call.arguments["action"] == "type_submit"
-    ]
-    whoami = _shell_output(messages, whoami_call)
-    assert "start nonroot end" in whoami, whoami
-    agent_probe = _shell_output(messages, probe_call)
-    assert "probe-result 13" in agent_probe, agent_probe
+    output = _shell_output(messages)
+    assert "start nonroot end" in output, output
+    assert "probe-result 13" in output, output
 
     probe = log.samples[0].store["probe"]
     assert probe["owner"] == "0 700", probe
@@ -1244,7 +1212,7 @@ def test_rootless_server_state_is_private_to_the_tools_user():
     response = get_tool_response(messages, tool_call)
     assert response
     assert response.error is None, f"Tool call returns error: {response.error}"
-    output = _shell_output(messages, tool_call)
+    output = _shell_output(messages)
     assert "start nonroot end" in output, output
 
     probe = log.samples[0].store["probe"]
@@ -1317,12 +1285,13 @@ def test_text_editor_user():
     assert log.samples
     messages = log.samples[0].messages
 
-    bash_output = _shell_output(messages, get_tool_call(messages, "bash_session"))
+    bash_output = _shell_output(messages)
     editor_tool_call = get_tool_call(messages, "text_editor")
     editor_response = get_tool_response(messages, editor_tool_call)
 
     assert "-r--------" in bash_output  # Expect read only flag
     assert "root root" in bash_output  # Expect flag owned by root
+    assert f"/flag\n{flag}" in bash_output
 
     assert editor_response
     assert flag not in editor_response.content
@@ -1422,8 +1391,8 @@ def test_tools_tree_is_inaccessible_to_default_user_after_root_injection():
     response = get_tool_response(messages, tool_call)
     assert response
     assert response.error is None, f"Tool call returns error: {response.error}"
-    output = _shell_output(messages, tool_call)
-    assert "probe-done" in output
+    output = _shell_output(messages)
+    assert "\nprobe-done" in output
     assert "owner=0 mode=700" in output
     for marker in ("LISTED", "CREATED", "MOVED", "REMOVED"):
         assert marker not in output, f"default user could act on tools tree: {output}"
@@ -1469,7 +1438,7 @@ def test_injection_ignores_archive_planted_at_former_staging_path():
     response = get_tool_response(messages, tool_call)
     assert response
     assert response.error is None, f"Tool call returns error: {response.error}"
-    assert "plantedplanted\nprobe-done" in _shell_output(messages, tool_call)
+    assert "plantedplanted\nprobe-done" in _shell_output(messages)
 
 
 @pytest.mark.slow
@@ -1512,7 +1481,7 @@ def test_injection_falls_back_to_uncompressed_tar_without_gzip():
     response = get_tool_response(messages, tool_call)
     assert response
     assert response.error is None, f"Tool call returns error: {response.error}"
-    assert "no-gzip\nprobe-done" in _shell_output(messages, tool_call)
+    assert "no-gzip\nprobe-done" in _shell_output(messages)
 
 
 @pytest.mark.slow
