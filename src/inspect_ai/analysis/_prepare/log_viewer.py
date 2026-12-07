@@ -1,5 +1,6 @@
 import os
 from typing import Literal
+from urllib.parse import urlparse
 
 from inspect_ai._util.file import absolute_file_path
 from inspect_ai.analysis._prepare.operation import Operation
@@ -103,6 +104,13 @@ def log_viewer(
 
 def _normalize_file_path(file: str) -> str:
     file = os.path.expanduser(file)
+    # Normalize Windows separators to forward slashes for local paths so
+    # prefix matching works no matter which separator style the log path
+    # or the mapping key uses. Remote URLs (e.g. s3://...) are left
+    # untouched; a single-letter scheme is a Windows drive letter
+    # (e.g. C:/...), not a URL scheme.
+    if len(urlparse(file).scheme) <= 1:
+        file = file.replace("\\", "/")
     return absolute_file_path(file)
 
 
