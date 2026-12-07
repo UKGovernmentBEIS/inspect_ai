@@ -910,14 +910,16 @@ async def test_a_utility_classification_outlives_a_span_in_the_filter() -> None:
 @pytest.mark.parametrize(
     "outer,inner,origins",
     [
-        ("utility", "root", ["utility", "utility"]),
+        ("utility", "root", ["agent", "utility"]),
+        ("utility", None, ["agent", "utility"]),
         ("root", "utility", ["utility", "agent"]),
         ("root", "root", ["agent", "agent"]),
     ],
 )
-async def test_a_nested_request_cannot_leave_a_utility_request(
-    outer: Kind, inner: Kind, origins: list[str]
+async def test_a_nested_request_records_its_own_classification(
+    outer: Kind, inner: Kind | None, origins: list[str]
 ) -> None:
+    """A nested request starts as unknown, as its context does, and the outer request's classification returns when it ends."""
     from inspect_ai._sentinel._scope import sentinel_solving
 
     async def nesting(
@@ -947,15 +949,18 @@ async def test_a_nested_request_cannot_leave_a_utility_request(
     assert [event.origin for event in events] == origins
 
 
-async def test_a_task_spawned_in_a_utility_request_is_not_utility_after_it() -> None:
+async def test_a_task_spawned_in_a_utility_request_keeps_its_origin() -> None:
+    """A spawned task keeps the context it started with, and so its origin, after the request ends."""
     from inspect_ai._sentinel._scope import current_origin, sentinel_solving
     from inspect_ai.model._model import collect_model_events
 
+    started = anyio.Event()
     go = anyio.Event()
     seen: dict[str, Any] = {}
 
     async def later() -> None:
         seen["during"] = current_origin()
+        started.set()
         await go.wait()
         seen["after"] = current_origin()
         with collect_model_events() as generations:
@@ -974,74 +979,88 @@ async def test_a_task_spawned_in_a_utility_request_is_not_utility_after_it() -> 
             ) -> None:
                 set_agent_bridge_context(AgentBridgeContext("utility"))
                 tg.start_soon(later)
-                await anyio.sleep(0)
+                await started.wait()
                 return None
 
             events = await _bridged_origins(spawning)
+            # the request's own task is reset with the request
             assert current_origin() == "agent"
             go.set()
 
     assert [event.origin for event in events] == ["utility"]
-    assert seen == {"during": "utility", "after": "agent", "events": ["agent"]}
+    assert seen == {"during": "utility", "after": "utility", "events": ["utility"]}
 
 
-async def test_a_task_spawned_in_a_utility_attempt_follows_the_retry() -> None:
-    from inspect_ai._sentinel._scope import current_origin, sentinel_solving
+async def test_a_context_set_in_a_spawned_task_is_that_task_s_origin_only() -> None:
+    from inspect_ai._sentinel._scope import sentinel_solving
+    from inspect_ai._util._async import tg_collect
+    from inspect_ai.model._model import collect_model_events
 
-    seen: list[str] = []
-    looked = anyio.Event()
-    retried = anyio.Event()
-    finished = anyio.Event()
-    calls = {"n": 0}
+    spawned: list[str | None] = []
 
-    async def watch() -> None:
-        seen.append(current_origin())
-        looked.set()
-        await retried.wait()
-        seen.append(current_origin())
-        finished.set()
+    async def classify_and_generate() -> None:
+        set_agent_bridge_context(AgentBridgeContext("utility"))
+        with collect_model_events() as generations:
+            await get_model("mockllm/model").generate("side call")
+        spawned.extend(g.event.origin for g in generations)
+
+    async def spawning(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> None:
+        await tg_collect([classify_and_generate])
+        return None
 
     with sentinel_solving():
-        async with anyio.create_task_group() as tg:
+        events = await _bridged_origins(spawning)
+    assert spawned == ["utility"]
+    # the spawned task's call, then the request's own generation
+    assert [event.origin for event in events] == ["utility", "agent"]
 
-            async def refuse_then_root(
-                model: Model,
-                messages: list[ChatMessage],
-                tools: list[ToolInfo],
-                tool_choice: ToolChoice | None,
-                config: GenerateConfig,
-            ) -> ModelOutput | None:
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    set_agent_bridge_context(AgentBridgeContext("utility"))
-                    tg.start_soon(watch)
-                    await looked.wait()
-                    return ModelOutput.from_content(
-                        model="mockllm/model",
-                        content="refused",
-                        stop_reason="content_filter",
+
+async def test_a_custom_compaction_s_own_call_is_utility() -> None:
+    """Compaction runs under the utility context, so a strategy's call made outside a final region is utility's whatever the request's kind; an approver's stays `"approval"`."""
+    from inspect_ai._sentinel._scope import sentinel_solving
+    from inspect_ai.model._model import collect_model_events
+
+    call = ToolCall(id="1", function="bash", arguments={"cmd": "ls"})
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput(
+                model="mockllm/model",
+                choices=[
+                    ChatCompletionChoice(
+                        message=ChatMessageAssistant(content="", tool_calls=[call]),
+                        stop_reason="tool_calls",
                     )
-                set_agent_bridge_context(AgentBridgeContext("root"))
-                retried.set()
-                await finished.wait()
-                return None
-
-            bridge = AgentBridge(
-                state=AgentState(messages=[]),
-                filter=refuse_then_root,
-                retry_refusals=1,
+                ],
             )
-            await bridge_generate(
-                bridge,
-                get_model("mockllm/model"),
-                [ChatMessageUser(content="hi")],
-                [],
-                None,
-                GenerateConfig(),
-                requested_model="scaffold-slug",
-            )
-
-    assert seen == ["utility", "agent"]
+        ],
+    )
+    bridge = AgentBridge(
+        state=AgentState(messages=[]),
+        filter=_classifying_filter("root"),
+        compaction=_GeneratingCompaction(get_model("mockllm/model")),
+    )
+    bridge.approval = [
+        ApprovalPolicy(attribution_approver(get_model("mockllm/model"), []), "*")
+    ]
+    with sentinel_solving(), collect_model_events() as generations:
+        await bridge_generate(
+            bridge,
+            model,
+            [ChatMessageUser(content="hello " * 50)],
+            [],
+            None,
+            GenerateConfig(),
+            requested_model="scaffold-slug",
+        )
+    # compaction's call, the request's generation, the approver's call
+    assert [g.event.origin for g in generations] == ["utility", "agent", "approval"]
 
 
 async def test_a_utility_request_that_raises_leaves_the_next_request_agent() -> None:

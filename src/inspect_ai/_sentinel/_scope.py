@@ -1,10 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
 from typing import Literal, NamedTuple
-
-import anyio
 
 ModelOrigin = Literal[
     "agent",
@@ -42,35 +39,6 @@ _scope: ContextVar[_Scope] = ContextVar(
 )
 
 
-@dataclass
-class _UtilityRequest:
-    """One bridged request's utility classification, shared with the tasks it spawns.
-
-    Shared rather than copied, so a task spawned during the request sees the
-    classification change on a later attempt and lapse when the request ends.
-    """
-
-    outer: "_UtilityRequest | None"
-    task: object
-    utility: bool = False
-    active: bool = True
-
-    def live(self) -> bool:
-        """Whether calls made under this request are utility's: it or a request it is nested in is classified so, while in flight."""
-        return self.active and (
-            self.utility or (self.outer is not None and self.outer.live())
-        )
-
-
-# the innermost bridged request in flight
-_utility_request: ContextVar[_UtilityRequest | None] = ContextVar(
-    "sentinel_utility_request", default=None
-)
-
-UTILITY_REQUEST_ORIGIN: ModelOrigin = "utility"
-"""The origin of an agent-turn call made in a bridged request classified as utility."""
-
-
 @contextmanager
 def sentinel_solving() -> Iterator[None]:
     token = _solving.set(True)
@@ -96,16 +64,19 @@ def sentinel_scope(origin: ModelOrigin, *, final: bool = False) -> Iterator[None
 def current_origin() -> ModelOrigin:
     """The origin of a model call made here: the innermost region's kind, `"setup"` for an agent call outside the solve.
 
-    An agent call (not in a final region) in a bridged request classified as utility is `UTILITY_REQUEST_ORIGIN`'s.
+    An agent call (not in a final region) made where the agent bridge context (`current_agent_bridge_context()`) is utility's is `"utility"`.
     """
+    # deferred: importing it loads `inspect_ai.agent`, which imports this module
+    from inspect_ai.agent._bridge.context import current_agent_bridge_context
+
     scope = _scope.get()
     if scope.origin != "agent":
         return scope.origin
     if not solving():
         return "setup"
-    request = _utility_request.get()
-    if not scope.final and request is not None and request.live():
-        return UTILITY_REQUEST_ORIGIN
+    context = current_agent_bridge_context()
+    if not scope.final and context is not None and context.kind == "utility":
+        return "utility"
     return "agent"
 
 
@@ -137,36 +108,3 @@ def enter_scope(origin: ModelOrigin, *, final: bool = False) -> Token[_Scope]:
 
 def exit_scope(token: Token[_Scope]) -> None:
     _scope.reset(token)
-
-
-@contextmanager
-def utility_request_scope() -> Iterator[None]:
-    """Bound `set_utility_request()` to one bridged request.
-
-    A request nested in a utility request stays utility whatever its own kind. When the request ends, its classification no longer applies anywhere, including in tasks it spawned.
-    """
-    request = _UtilityRequest(_utility_request.get(), _current_task())
-    token = _utility_request.set(request)
-    try:
-        yield
-    finally:
-        request.active = False
-        _utility_request.reset(token)
-
-
-def set_utility_request(utility: bool) -> None:
-    """Classify the bridged request in flight as utility, or not.
-
-    Read when a call's origin is resolved (`current_origin()`), so a region entered or left after this call (a span, `model_origin()`, a tool) neither loses it nor is overridden by it. Only the task handling the request classifies it, as only there does `set_agent_bridge_context()` reach the request; elsewhere, and outside a request, this is a no-op.
-    """
-    request = _utility_request.get()
-    if request is not None and request.active and request.task == _current_task():
-        request.utility = utility
-
-
-def _current_task() -> object:
-    try:
-        return anyio.get_current_task().id
-    except RuntimeError:
-        # no event loop (synchronous code): one task at most
-        return None
