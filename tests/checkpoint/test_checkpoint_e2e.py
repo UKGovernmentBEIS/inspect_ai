@@ -80,13 +80,31 @@ from checkpoint.resume_kill_thinking_harness import (
     CRASH_FILE_ENV,
     committed_thinking_signatures,
 )
-from inspect_ai import eval_retry
+from inspect_ai import Task, eval, eval_retry, task
 from inspect_ai._util.file import local_path
-from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
+from inspect_ai.agent import react
+from inspect_ai.dataset import Sample
+from inspect_ai.event import (
+    Event,
+    InfoEvent,
+    ModelEvent,
+    SpanBeginEvent,
+    SpanEndEvent,
+    ToolEvent,
+)
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import list_eval_logs, read_eval_log
-from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.scorer import CORRECT
+from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
+from inspect_ai.util import CheckpointConfig, TurnInterval
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir,
 )
@@ -974,3 +992,75 @@ def test_checkpoint_retry_preserves_queued_sample_checkpoints(
         "the queued sample did not resume from its checkpoints — its "
         "prior-attempt progress was silently discarded"
     )
+
+
+MOCK_MODEL = "mockllm/model"
+
+
+@tool
+def fail_on_second_call() -> Tool:
+    calls = 0
+
+    async def execute() -> str:
+        """Count one call; the second one raises.
+
+        Returns:
+            The number of calls so far.
+        """
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("tool failed on its second call")
+        return str(calls)
+
+    return execute
+
+
+def _call_the_tool(
+    input: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice,
+    config: GenerateConfig,
+) -> ModelOutput:
+    return ModelOutput.for_tool_call(MOCK_MODEL, "fail_on_second_call", {})
+
+
+@task
+def errors_after_a_checkpoint() -> Task:
+    """Commits checkpoint 1 at the start of turn 2, then errors in that turn."""
+    return Task(
+        dataset=[Sample(id=1, input="Call the tool.")],
+        solver=react(tools=[fail_on_second_call()]),
+        # on the task, not the eval: eval_retry() rebuilds the task from this
+        # factory, while a model passed to eval() would lose its script
+        model=get_model(MOCK_MODEL, custom_outputs=_call_the_tool),
+        checkpoint=CheckpointConfig(trigger=TurnInterval(every=1)),
+    )
+
+
+@pytest.mark.slow
+def test_resume_over_a_lowered_limit_still_writes_the_resume_event(
+    tmp_path: Path,
+) -> None:
+    """The restored tokens exceed a 1-token limit, which ends the sample at the restore."""
+    first = eval(errors_after_a_checkpoint(), log_dir=str(tmp_path))[0]
+    assert first.status == "error"
+    assert first.samples is not None
+    assert any(isinstance(e, CheckpointEvent) for e in first.samples[0].events)
+
+    lowered = first.model_copy(deep=True)
+    lowered.eval.config.token_limit = 1
+    log = eval_retry(lowered, log_dir=str(tmp_path))[0]
+    assert log.samples is not None
+    sample = log.samples[0]
+    assert sample.error is None, sample.error
+    assert sample.limit is not None and sample.limit.type == "token"
+    resumes = [
+        e.data
+        for e in sample.events
+        if isinstance(e, InfoEvent)
+        and e.source == "checkpoint"
+        and isinstance(e.data, dict)
+        and e.data.get("event") == "resume"
+    ]
+    assert len(resumes) == 1 and resumes[0]["attempt"] == "resume"
