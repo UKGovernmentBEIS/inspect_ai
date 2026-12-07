@@ -1,0 +1,55 @@
+"""Which family a Bedrock model name belongs to."""
+
+import pytest
+
+from inspect_ai.model._providers._bedrock_family import (
+    CLAUDE,
+    CLAUDE_WITHOUT_PROMPT_CACHE,
+    ERGO,
+    GPT_OSS,
+    LLAMA_3,
+    LLAMA_3_8B_70B,
+    MISTRAL_LARGE,
+    NOVA,
+    NOVA_1,
+    UNRECOGNIZED,
+    BedrockFamily,
+    bedrock_family,
+)
+
+
+@pytest.mark.parametrize(
+    "name,family",
+    [
+        ("openai.gpt-oss-120b-1:0", GPT_OSS),
+        ("us.anthropic.claude-opus-4-8", CLAUDE),
+        ("anthropic.claude-3-5-sonnet-20241022-v2:0", CLAUDE),
+        ("anthropic.claude-3-5-sonnet-20240620-v1:0", CLAUDE_WITHOUT_PROMPT_CACHE),
+        ("anthropic.claude-3-haiku-20240307-v1:0", CLAUDE_WITHOUT_PROMPT_CACHE),
+        ("anthropic.claude-v2:1", CLAUDE_WITHOUT_PROMPT_CACHE),
+        # a prompt router that names its family
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/anthropic.claude:1",
+            CLAUDE,
+        ),
+        ("amazon.nova-2-lite-v1:0", NOVA),
+        ("us.amazon.nova-premier-v1:0", NOVA_1),
+        ("amazon.nova-pro-v1:0", NOVA_1),
+        ("global.amazon.ergo-1.0", ERGO),
+        ("amazon/ergo-1.0", ERGO),
+        ("meta.llama3-1-405b-instruct-v1:0", LLAMA_3),
+        ("us.meta.llama3-2-90b-instruct-v1:0", LLAMA_3),
+        ("meta.llama3-70b-instruct-v1:0", LLAMA_3_8B_70B),
+        ("meta.llama3-8b-instruct-v1:0", LLAMA_3_8B_70B),
+        ("mistral.mistral-large-2407-v1:0", MISTRAL_LARGE),
+        ("mistral.mistral-7b-instruct-v0:2", UNRECOGNIZED),
+        ("us.openai.gpt-5.6-sol", UNRECOGNIZED),
+        ("us.deepseek.r1-v1:0", UNRECOGNIZED),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            UNRECOGNIZED,
+        ),
+    ],
+)
+def test_bedrock_family(name: str, family: BedrockFamily) -> None:
+    assert bedrock_family(name) is family

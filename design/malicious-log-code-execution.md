@@ -426,9 +426,15 @@ builds the log's model roles (see [Not this design](#not-this-design)).
 
 ### `eval-retry`
 
-A retry imports the recorded task file and solver file and uses the model,
-base URL, model args, sandbox, approval, review, sentinel and ACP settings
-from the log, which is its purpose. Its recovery passes `trust_log=True`
+A retry imports the recorded task file and uses the model, base URL, model
+args, sandbox, approval, review, sentinel and ACP settings from the log, which
+is its purpose. From the recorded solver spec (`solver_from_spec()`) it
+creates only a registered `@solver` or `@agent` factory: by name, or, for a
+file-based spec (`file.py` or `file.py@name`), one whose name the imported
+file gives a `@solver` or `@agent` decorator.
+Eval applies the same rule, so it records no other spec, and a retry never
+calls any other function the log names with the log's arguments. The imported
+file's top-level code still runs. A retry's recovery passes `trust_log=True`
 ([above](#callers-inside-inspect)). It prints no record: the retry's new log
 stores the task file, solver, model and base URL, sandbox, sentinel and ACP
 settings it used (decision: Ransom, 2026-10-27).
@@ -464,7 +470,10 @@ retry or rescore runs from the original project directory. Resolving against
 the log's location would break every log kept in a `logs/` subdirectory, and
 requiring a user-supplied match adds a flag to every retry for no gain once
 read operations import nothing. Paths are not confined to a project root
-(decision: Ransom, 2026-10-06; see Alternatives considered).
+(decision: Ransom, 2026-10-06; see Alternatives considered). A recorded task
+or solver path can name any file on the machine, including one in an installed
+package, and importing it runs its top-level code, which is why retry and
+score trust the log.
 
 ## Registry names
 
@@ -512,6 +521,11 @@ factory does with ordinary string options.
   reached makes recovery warn and write without results.
 - 2026-10-27: the printed record is limited to `inspect score`; `eval-retry`
   prints none.
+- 2026-12-04: a retry trusts the log only for what it needs to reproduce the
+  recorded eval. A file-based solver spec creates only a registered `@solver`
+  or `@agent` factory the file names with that decorator, never another
+  function the log names;
+  undecorated agent functions are no longer bridged.
 
 ## Alternatives considered
 
@@ -593,6 +607,12 @@ see, by caller (the user docs linked in the Overview cover the fixes):
   names](#score-keys-are-registry-names)). A path-shaped name that is not
   registered under that literal name is no longer imported; it is handled as
   any unregistered name.
+- `--solver file.py` or `file.py@name` (and `eval(solver=SolverSpec(...))`)
+  whose file defines no `@solver` or `@agent`, or whose name is not one: a
+  `PrerequisiteError` at eval and at retry. An undecorated agent function
+  for the deprecated `bridge()` solver is no longer bridged; decorate it with
+  `@agent` and use `agent_bridge()`. `bridge(fn)` called from Python is
+  unchanged.
 
 A score-edit endpoint in the viewer
 ([viewer log editing](viewer_log_editing.md), Phase 3) must call
@@ -634,11 +654,18 @@ an eval set resumes from.
   `config_deserialize()` during parsing. A plugin that treats a string option
   as a path or model name is trusted installed code.
 - What remains in run operations is their purpose: the task file, the solver
-  file (retry), the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
+  file and the registered `@solver` or `@agent` factory it names (retry),
+  the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
   task), the model and its base URL and args, the model roles, the sandbox,
   approval and review policies, the sentinel configuration (installed monitor
   and protocol factories built with the log's parameters), and the ACP
   binding. The printed records show some of these but are not a safeguard.
+
+Operations that read a log directory (log reading, `inspect view`,
+`inspect view bundle`) must not follow a symbolic link in the log directory to
+a file outside it. This is a requirement that is not yet implemented: the view
+server and `inspect view bundle` do not enforce it, so a log directory holding
+such a link is not safe to serve or bundle.
 
 The viewer's rendering of log content is a separate threat (content, not
 code) and is not covered here.

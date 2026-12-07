@@ -20,7 +20,7 @@ def test_fail_on_error_false_never_fails(
     )
 
 
-@pytest.mark.parametrize("fail_on_error", [None, True])
+@pytest.mark.parametrize("fail_on_error", [None, True, 0, 0.0])
 @pytest.mark.parametrize(
     "sample_error_count,total_sample_count,expected",
     [

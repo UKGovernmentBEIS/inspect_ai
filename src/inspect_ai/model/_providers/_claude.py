@@ -37,7 +37,8 @@ class ClaudeModel(NamedTuple):
 
 
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
-_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|[a-zA-Z])")
+_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+_CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
 # a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
@@ -48,32 +49,11 @@ _CLAUDE_4_MINOR = re.compile(r"-([0-9])")
 _POINT_RELEASE = re.compile(r"[-.]([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
 
 
-def parse_claude_model(name: str) -> ClaudeModel | None:
-    """The release `name` refers to, or None if it names no Claude release.
-
-    Reads the first-party id, alias, Bedrock and Vertex forms
-    (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
-    `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
-
-    It reads a name as the `is_claude_*` predicates do, which the providers
-    still use for other decisions, including where those are loose. A Claude
-    4 minor is one digit matched as a prefix, so `4-10` reads as 4.1. A Claude
-    4 version followed by anything but a dash or a date, such as the dotted
-    `claude-sonnet-4.5`, is not placed.
-
-    Those predicates match substrings anywhere in a name. This reads one
-    token, the last, and takes the line from it. An alias with a tier word
-    elsewhere (`opus-pool/claude-sonnet-4`) or a Claude 3 token beside a later
-    one can therefore be read differently.
-    """
-    if match := _CLAUDE_3.search(name):
-        return ClaudeModel(line=None, major=3, minor=int(match.group(1) or 0))
-    # the last token: a hosting prefix can hold a Claude-like token of its own
-    matches = list(_CLAUDE_LINE.finditer(name))
-    if not matches:
-        return None
-    match = matches[-1]
-    line, major, rest = match.group(1), int(match.group(2)), name[match.end() :]
+def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
+    """The release one Claude token of `name` refers to."""
+    if token.re is _CLAUDE_3:
+        return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
+    line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
     if major == 4:
         if _CLAUDE_4_BASE.match(rest):
             return ClaudeModel(line, 4, 0)
@@ -83,6 +63,40 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
         return ClaudeModel(line, 4, int(minor.group(1)) if minor else None)
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
+
+
+def parse_claude_model(name: str) -> ClaudeModel | None:
+    """The release `name` refers to, or None if it names no Claude release.
+
+    Reads the first-party id, alias, Bedrock and Vertex forms
+    (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
+    `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
+
+    It reads a name as the `AnthropicAPI.is_claude_*` methods it replaced
+    did, including where those were loose. A Claude 4 minor is one digit matched
+    as a prefix, so `4-10` reads as 4.1. A Claude 4 version followed by
+    anything but a dash or a date, such as the dotted `claude-sonnet-4.5`, is
+    not placed.
+
+    Those predicates matched substrings anywhere in a name. This reads one
+    token and takes the line from it: the last with a known line, since a
+    deployment name can hold another Claude-like token
+    (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
+    word or a second release elsewhere (`opus-pool/claude-sonnet-4`,
+    `claude-3-haiku-pool/claude-opus-5`) can therefore be read differently.
+    """
+    tokens = sorted(
+        [*_CLAUDE_3.finditer(name), *_CLAUDE_LINE.finditer(name)],
+        key=lambda token: token.start(),
+    )
+    if not tokens:
+        return None
+    known = [
+        token
+        for token in tokens
+        if token.re is _CLAUDE_3 or token.group(1) in _CLAUDE_LINES
+    ]
+    return _token_model((known or tokens)[-1], name)
 
 
 # --- what a release supports ------------------------------------------------
@@ -99,6 +113,12 @@ class OptInThinking:
 
     adaptive: bool = False
     """Also accepts adaptive thinking at an effort, which `reasoning_effort` then uses."""
+
+    effort_as_budget: bool = True
+    """Whether `reasoning_effort` asks for a budget when it can't ask for adaptive thinking.
+
+    False where only `reasoning_tokens` turns thinking on.
+    """
 
 
 @dataclass(frozen=True)
@@ -123,6 +143,60 @@ ThinkingSupport: TypeAlias = NoThinking | OptInThinking | AdaptiveOnly
 
 
 @dataclass(frozen=True)
+class ComputerUse:
+    """How a release takes Anthropic's native computer use."""
+
+    tool: Literal["computer_20250124", "computer_20251124"] | None
+    """The version of the `computer` tool the model accepts.
+
+    None if the model gets no native computer use.
+    """
+
+    toolset: Literal["accepted", "default", "only"] | None = None
+    """What the model does with the computer toolset where a platform offers it.
+
+    `accepted`: takes it on request and the `computer` tool otherwise.
+    `default`: takes it unless the `computer` tool is asked for. `only`:
+    rejects the `computer` tool there. None if the model doesn't support the
+    toolset.
+    """
+
+    toolset_on_foundry: bool = False
+    """Whether Foundry offers the toolset for the model.
+
+    The Claude API and Vertex offer it for every model that supports it, and
+    Bedrock for none.
+    """
+
+
+@dataclass(frozen=True)
+class Fallback:
+    """The release accepts the `fallbacks` param."""
+
+    target: str | None = None
+    """A model the release permits as a fallback target, if one is known."""
+
+
+@dataclass(frozen=True)
+class ThinkingBinding:
+    """The provider opts the release into dropping thinking blocks that no longer match.
+
+    The newest releases bind each thinking block to the request prefix that
+    produced it and return a 400 when an edited history replays one. The
+    binding-controls beta drops such a block instead. A release that doesn't
+    bind accepts the opt-in (verified live on Claude 4.6 through Fable 5 and
+    on Mythos 5, 5.1 and preview).
+    """
+
+    on_bedrock: bool = False
+    """Whether Bedrock offers the beta for the model.
+
+    The Claude API offers it for every model. Vertex and Foundry offer it for
+    none that has been verified.
+    """
+
+
+@dataclass(frozen=True)
 class ClaudeCapabilities:
     """What a Claude release supports."""
 
@@ -130,6 +204,8 @@ class ClaudeCapabilities:
 
     max_output_tokens: int
     """Ceiling for the default `max_tokens`."""
+
+    computer: ComputerUse
 
     top_efforts: frozenset[Literal["xhigh", "max"]] = frozenset()
     """Which of the `xhigh` and `max` efforts the model accepts.
@@ -143,70 +219,193 @@ class ClaudeCapabilities:
     interleaved_thinking: bool = True
     """Whether a thinking request opts into the interleaved thinking beta."""
 
-    fallbacks: bool = False
-    """Whether the Claude API accepts the `fallbacks` param for the model.
+    fallback: Fallback | None = None
+    """Set if the Claude API accepts the `fallbacks` param for the model.
 
     Only a model that publishes `allowed_fallback_models` does. The others
     return a 400 for it.
     """
 
+    binding: ThinkingBinding | None = None
+    """Set if the provider opts the release into thinking-block binding controls."""
+
+    text_editor: Literal[
+        "text_editor_20250124", "text_editor_20241022", "text_editor_20250728"
+    ] = "text_editor_20250728"
+    """The version of the text editor tool the model takes."""
+
+    context_1m: bool = False
+    """Whether the model's context window is 1M tokens."""
+
+    web_search_filtering: bool = False
+    """Whether the model takes the web search and web fetch tools with dynamic filtering."""
+
+    mid_conversation_system: bool = False
+    """Whether the model takes a `system` message after the first turn."""
+
+    unknown_release: bool = False
+    """Whether the provider treats the model as a new release it knows nothing of.
+
+    Set for a 4.x minor this table doesn't list and for a name that is no
+    Claude 3, 4 or 5 release. A Claude 5 line this table doesn't list is a
+    known generation and is not marked.
+    """
+
+
+_COMPUTER_2025_01 = ComputerUse("computer_20250124")
+_COMPUTER_2025_11 = ComputerUse("computer_20251124")
+_TOOLSET_ACCEPTED = replace(_COMPUTER_2025_11, toolset="accepted")
+_TOOLSET_DEFAULT = replace(_COMPUTER_2025_11, toolset="default")
+_TOOLSET_ONLY = replace(_COMPUTER_2025_11, toolset="only")
 
 # the ceiling is above these models' real output limits (4k and 8k) and is
 # reached only through the 64k floor for `xhigh`/`max` effort
 _CLAUDE_3_0 = ClaudeCapabilities(
-    NoThinking(), max_output_tokens=64_000, max_tokens=4096
+    NoThinking(),
+    max_output_tokens=64_000,
+    computer=_COMPUTER_2025_01,
+    max_tokens=4096,
+    text_editor="text_editor_20250124",
+)
+# native computer use is not enabled for 3.5
+_CLAUDE_3_5 = replace(
+    _CLAUDE_3_0, computer=ComputerUse(tool=None), text_editor="text_editor_20241022"
 )
 # 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
 _CLAUDE_3_7 = ClaudeCapabilities(
-    OptInThinking(), max_output_tokens=128_000, interleaved_thinking=False
+    OptInThinking(),
+    max_output_tokens=128_000,
+    computer=_COMPUTER_2025_01,
+    interleaved_thinking=False,
+    text_editor="text_editor_20250124",
 )
-CLAUDE_4 = ClaudeCapabilities(OptInThinking(), max_output_tokens=64_000)
+CLAUDE_4 = ClaudeCapabilities(
+    OptInThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01
+)
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
-# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget
+# Opus 4.5 was the first to take the `computer_20251124` tool
+_OPUS_4_5 = replace(CLAUDE_4, computer=_COMPUTER_2025_11)
+# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget.
+# It also brought the 1M context window and web search with dynamic filtering.
 _CLAUDE_4_6 = replace(
-    CLAUDE_4, thinking=OptInThinking(adaptive=True), top_efforts=frozenset({"max"})
+    CLAUDE_4,
+    thinking=OptInThinking(adaptive=True),
+    top_efforts=frozenset({"max"}),
+    computer=_COMPUTER_2025_11,
+    context_1m=True,
+    web_search_filtering=True,
 )
 _OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
 # 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
-    CLAUDE_4,
+    _CLAUDE_4_6,
     thinking=AdaptiveOnly(off=Off("disabled")),
     top_efforts=frozenset({"xhigh", "max"}),
 )
 _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
+# 4.8 added the computer toolset and mid-conversation system messages
+_CLAUDE_4_8 = replace(
+    _CLAUDE_4_7, computer=_TOOLSET_ACCEPTED, mid_conversation_system=True
+)
+_OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
+# a 4.x minor this table doesn't list is assumed to bind thinking blocks, as
+# the newest releases do
+_CLAUDE_4_UNLISTED = replace(
+    _CLAUDE_4_8, binding=ThinkingBinding(), unknown_release=True
+)
+_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release=True)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
-_CLAUDE_5 = replace(_OPUS_4_7, thinking=AdaptiveOnly(off=None), fallbacks=True)
-_SONNET_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled")), fallbacks=False)
+# Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
+# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
+# assumed for Mythos, which is unverified, or for a Claude 5 line this table
+# doesn't list.
+# The toolset is GA for Fable and Mythos, so they use it where it is offered.
+_CLAUDE_5 = replace(
+    _OPUS_4_8,
+    thinking=AdaptiveOnly(off=None),
+    fallback=Fallback("claude-opus-4-8"),
+    computer=_TOOLSET_DEFAULT,
+)
+_SONNET_5 = replace(
+    _CLAUDE_5,
+    thinking=AdaptiveOnly(Off("disabled")),
+    fallback=None,
+    computer=_TOOLSET_ACCEPTED,
+)
 # Opus 5, Sonnet 5.5 and Haiku 5.5 return a 400 for turned-off thinking with an
 # effort above `high` (Opus 4.8 and Sonnet 5 accept the combination)
-_OPUS_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("disabled", "high")))
+_OPUS_5 = replace(
+    _CLAUDE_5,
+    thinking=AdaptiveOnly(Off("disabled", "high")),
+    computer=_TOOLSET_ACCEPTED,
+)
+# the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
+# and bind thinking blocks
+_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY, binding=ThinkingBinding())
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
-_SONNET_5_5 = replace(_CLAUDE_5, thinking=AdaptiveOnly(Off("between_tools", "high")))
-_HAIKU_5_5 = replace(_OPUS_5, fallbacks=False)
+_SONNET_5_5 = replace(
+    _CLAUDE_5,
+    thinking=AdaptiveOnly(Off("between_tools", "high")),
+    fallback=Fallback("claude-sonnet-5"),
+    computer=_TOOLSET_ONLY,
+    # the one model Bedrock has been verified to offer the beta for
+    binding=ThinkingBinding(on_bedrock=True),
+)
+_HAIKU_5_5 = replace(
+    _OPUS_5, fallback=None, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
+)
+# Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
+# opted in with them.
+_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding())
+# Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
+# offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
+# 5.1 handling until that is verified live.
+_FABLE_5_2 = replace(
+    _FABLE_5_1, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
+)
+# Mythos and a Claude 5 line this table doesn't list get no fallback target
+_CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
+_MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
+# a Claude 5 line this table doesn't list is assumed to bind thinking blocks
+_CLAUDE_5_UNLISTED = _MYTHOS_5_1
 
-UNPLACED_CLAUDE_4 = _OPUS_4_7
+UNPLACED_CLAUDE_4 = _OPUS_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
 
-A dotted `claude-sonnet-4.5` is one. It gets the newest 4.x row.
+A dotted `claude-sonnet-4.5` is one. It is treated as an unlisted 4.x minor.
 """
 
 UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     AdaptiveOnly(off=Off("disabled")),
     max_output_tokens=128_000,
+    computer=_TOOLSET_ACCEPTED,
     top_efforts=frozenset({"xhigh", "max"}),
-    fallbacks=True,
+    fallback=Fallback(),
+    binding=ThinkingBinding(),
+    context_1m=True,
+    web_search_filtering=True,
+    mid_conversation_system=True,
+    unknown_release=True,
 )
 """What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
 
 It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
-`disabled`, the top efforts and fallbacks. A new model therefore works before
-this table lists it, and the API rejects what the model doesn't support.
+`disabled`, the top efforts, fallbacks and the computer toolset. A new model
+therefore works before this table lists it, and the API rejects what the
+model doesn't support. It is also assumed to bind thinking blocks.
+"""
+
+NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
+"""What the native provider assumes of a name with no `claude-<letter>` in it.
+
+A compatible endpoint serving another model is one. It gets no binding
+opt-in, because the opt-in sends a `thinking` setting.
 """
 
 
@@ -214,28 +413,40 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
     """What a release supports, or None if this table doesn't place it.
 
     The first matching case wins. A 4.x minor that isn't listed is treated as
-    the newest 4.x, and a later point release of a Claude 5 line keeps the
-    capabilities of the last one listed for it.
+    the newest 4.x that also binds thinking blocks, and a later point release
+    of a Claude 5 line keeps the capabilities of the last one listed for it.
     """
     match model:
-        case ClaudeModel(line=None, major=3, minor=0 | 5):
+        case ClaudeModel(line=None, major=3, minor=0):
             return _CLAUDE_3_0
+        case ClaudeModel(line=None, major=3, minor=5):
+            return _CLAUDE_3_5
         case ClaudeModel(line=None, major=3, minor=7):
             return _CLAUDE_3_7
         case ClaudeModel(line="opus", major=4, minor=0 | 1):
             return _OPUS_4
+        case ClaudeModel(line="opus", major=4, minor=5):
+            return _OPUS_4_5
         case ClaudeModel(major=4, minor=0 | 1 | 5):
             return CLAUDE_4
         case ClaudeModel(line="opus", major=4, minor=6):
             return _OPUS_4_6
         case ClaudeModel(major=4, minor=6):
             return _CLAUDE_4_6
-        case ClaudeModel(line="opus", major=4):
+        case ClaudeModel(line="opus", major=4, minor=7):
             return _OPUS_4_7
-        case ClaudeModel(major=4):
+        case ClaudeModel(major=4, minor=7):
             return _CLAUDE_4_7
+        case ClaudeModel(line="opus", major=4, minor=8):
+            return _OPUS_4_8
+        case ClaudeModel(major=4, minor=8):
+            return _CLAUDE_4_8
+        case ClaudeModel(line="opus", major=4):
+            return _OPUS_4_UNLISTED
+        case ClaudeModel(major=4):
+            return _CLAUDE_4_UNLISTED
         case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
-            return _CLAUDE_5
+            return _OPUS_5_5
         case ClaudeModel(line="opus", major=5):
             return _OPUS_5
         case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 5:
@@ -244,8 +455,18 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return _SONNET_5
         case ClaudeModel(line="haiku", major=5, minor=minor) if (minor or 0) >= 5:
             return _HAIKU_5_5
-        case ClaudeModel(major=5):
+        case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 2:
+            return _FABLE_5_2
+        case ClaudeModel(line="fable", major=5, minor=minor) if (minor or 0) >= 1:
+            return _FABLE_5_1
+        case ClaudeModel(line="fable", major=5):
             return _CLAUDE_5
+        case ClaudeModel(line="mythos", major=5, minor=minor) if (minor or 0) >= 1:
+            return _MYTHOS_5_1
+        case ClaudeModel(line="mythos" | "haiku", major=5):
+            return _CLAUDE_5_NO_TARGET
+        case ClaudeModel(major=5):
+            return _CLAUDE_5_UNLISTED
         case _:
             return None
 
@@ -324,13 +545,16 @@ def budget_tokens(caps: ClaudeCapabilities, config: GenerateConfig) -> int | Non
     """The thinking budget a config asks for.
 
     `reasoning_tokens` when set. Otherwise `reasoning_effort` as a token
-    count, on models that don't think adaptively.
+    count, on models that don't think adaptively (see
+    `OptInThinking.effort_as_budget`).
     """
     if config.reasoning_tokens is not None:
         return config.reasoning_tokens
-    if not thinks_adaptively(caps.thinking):
-        return effort_to_reasoning_tokens(config.reasoning_effort)
-    return None
+    match caps.thinking:
+        case OptInThinking(adaptive=False, effort_as_budget=True) | NoThinking():
+            return effort_to_reasoning_tokens(config.reasoning_effort)
+        case _:
+            return None
 
 
 def resolve_thinking(caps: ClaudeCapabilities, config: GenerateConfig) -> Thinking:

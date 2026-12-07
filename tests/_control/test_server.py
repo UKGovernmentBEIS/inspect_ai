@@ -112,6 +112,9 @@ def test_stop_reraises_cancellation_without_warning(
             await stop_task
         # the cancellation must have propagated (stop did not swallow it)...
         assert stop_task.cancelled()
+        # ...and stop() dropped the uvicorn server, whose listeners hold the
+        # run's context on Python 3.15+
+        assert server._uvicorn_server is None
         return cleaned_up
 
     with caplog.at_level(logging.WARNING, logger="inspect_ai._control.server"):

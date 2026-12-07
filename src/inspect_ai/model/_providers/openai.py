@@ -737,7 +737,7 @@ class OpenAIAPI(ModelAPI):
         """Model name used for looking up model input tokens (context window)."""
         # codename/predeployment models alias to the current frontier so the
         # context window / token accounting match (bump when a newer frontier
-        # ships). Mirrors Anthropic's is_claude_latest() aliasing.
+        # ships). The Anthropic provider does the same for an unlisted release.
         if self.is_latest():
             return FRONTIER_MODELS["openai"]
         return super().input_tokens_name()
