@@ -215,26 +215,28 @@ def test_fallback_entry_turns_thinking_off_for_between_tools() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model_name", "reasoning_effort"),
+    ("model_name", "fallback_model", "reasoning_effort"),
     [
         # thinking is on, and the fallback model takes the same setting
-        ("claude-sonnet-5-5", None),
-        ("claude-sonnet-5-5", "high"),
+        ("claude-sonnet-5-5", "claude-sonnet-5", None),
+        ("claude-sonnet-5-5", "claude-sonnet-5", "high"),
         # `disabled` is a setting the fallback model accepts too
-        ("claude-opus-5", "none"),
+        ("claude-opus-5", "claude-opus-4-8", "none"),
     ],
 )
 def test_fallback_entry_inherits_other_thinking_settings(
-    model_name: str, reasoning_effort: Literal["none", "high"] | None
+    model_name: str,
+    fallback_model: str,
+    reasoning_effort: Literal["none", "high"] | None,
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(
         max_tokens=64,
-        fallback_models=[FALLBACK_MODEL],
+        fallback_models=[fallback_model],
         reasoning_effort=reasoning_effort,
     )
     _params, extra_body, _headers, _betas = api.completion_config(config)
-    assert extra_body["fallbacks"] == [{"model": FALLBACK_MODEL}]
+    assert extra_body["fallbacks"] == [{"model": fallback_model}]
 
 
 @pytest.mark.anyio

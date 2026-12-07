@@ -1614,13 +1614,14 @@ class AnthropicAPI(ModelAPI):
                 betas.append(FALLBACK_BETA)
                 # The API checks each entry as a request to that entry's
                 # model, and only Sonnet 5.5 accepts `between_tools`.
-                override: dict[str, Any] = (
+                entry_thinking: dict[str, Any] = (
                     {"thinking": {"type": "disabled"}}
                     if isinstance(thinking, Off) and thinking.type == "between_tools"
                     else {}
                 )
                 extra_body["fallbacks"] = [
-                    {"model": model} | override for model in config.fallback_models
+                    {"model": model} | entry_thinking
+                    for model in config.fallback_models
                 ]
 
         # look for any of our native fields not in GenerateConfig in extra_body
