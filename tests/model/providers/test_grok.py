@@ -2,6 +2,7 @@ import asyncio
 import importlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -15,6 +16,7 @@ from test_helpers.utils import skip_if_no_grok, skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
+from inspect_ai.event import SampleLimitEvent
 from inspect_ai.model import (
     BatchConfig,
     ChatMessageUser,
@@ -166,18 +168,18 @@ def test_grok_batch_submission_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
 
     The sample's time limit ends the wait for the batch result. It cancels the
     wait cooperatively, so it cannot interrupt grpc's own callbacks the way an
-    exception raised from a SIGALRM handler can. The test records the batch
-    ids that submission returns, so a submission that does not finish within
+    exception raised from a SIGALRM handler can. The test records when
+    submission returns a batch id, so a submission that does not finish within
     the time limit fails the test.
     """
-    created_batch_ids: list[str] = []
+    batches_created_at: list[datetime] = []
     create_batch = GrokBatcher._create_batch
 
     async def recording_create_batch(
         self: GrokBatcher, batch_requests: list[BatchRequest[Any]]
     ) -> str:
         batch_id = await create_batch(self, batch_requests)
-        created_batch_ids.append(batch_id)
+        batches_created_at.append(datetime.now(timezone.utc))
         return batch_id
 
     monkeypatch.setattr(GrokBatcher, "_create_batch", recording_create_batch)
@@ -189,7 +191,9 @@ def test_grok_batch_submission_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
             time_limit=4,
         ),
         # grok-3-mini currently rejects this batch endpoint for some keys.
-        model="grok/grok-4-1-fast-non-reasoning",
+        # a fresh model, so a retried attempt does not reuse the batcher whose
+        # worker the previous attempt's eval cancelled
+        model=get_model("grok/grok-4-1-fast-non-reasoning", memoize=False),
         batch=BatchConfig(size=1, send_delay=0, tick=0.1),
         fail_on_error=True,
     )[0]
@@ -199,7 +203,12 @@ def test_grok_batch_submission_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
     # the batch either completed or was still pending at the time limit
     assert sample.error is None
     assert sample.limit is None or sample.limit.type == "time"
-    assert len(created_batch_ids) == 1, "batch submission did not finish"
+    assert len(batches_created_at) == 1, "batch submission did not finish"
+    if sample.limit is not None:
+        limit_event = next(e for e in sample.events if isinstance(e, SampleLimitEvent))
+        assert batches_created_at[0] <= limit_event.timestamp, (
+            "batch submission finished after the sample's time limit"
+        )
 
 
 def _make_grok_batcher_and_batch(
