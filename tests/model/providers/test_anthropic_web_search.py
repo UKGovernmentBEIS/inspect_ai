@@ -477,6 +477,10 @@ async def test_explicit_allowed_callers_live() -> None:
     "model_name,expected",
     [
         ("claude-sonnet-4-5", {"web_search_20250305", "web_fetch_20250910"}),
+        # a dotted or version-first name is the same release
+        ("claude-sonnet-4.5", {"web_search_20250305", "web_fetch_20250910"}),
+        ("claude-4.5-sonnet", {"web_search_20250305", "web_fetch_20250910"}),
+        ("claude-opus-4.8", {"web_search_20260209", "web_fetch_20260209"}),
         # dynamic filtering arrived with 4.6
         ("claude-sonnet-4-6", {"web_search_20260209", "web_fetch_20260209"}),
         ("claude-opus-5", {"web_search_20260209", "web_fetch_20260209"}),

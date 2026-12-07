@@ -471,7 +471,6 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--sentinel",
         type=str,
         envvar="INSPECT_EVAL_SENTINEL",
-        hidden=True,
         help="Config file or registered protocol name of the monitors and protocols that watch the agent's steps (requires inspect_sentinel).",
     )
     @click.option(
@@ -480,7 +479,6 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         multiple=True,
         type=str,
         envvar="INSPECT_EVAL_SENTINEL_ARGS",
-        hidden=True,
         help="One or more arguments for the registered monitor or protocol named by --sentinel (e.g. --sentinel-arg key=value).",
     )
     @click.option(
