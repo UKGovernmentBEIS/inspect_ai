@@ -111,9 +111,11 @@ the docs table. It runs at five points, each with the settings known there:
 The two bridge refusals raise inside a running sample, through
 `SampleRecordWriter.check_supported()`. The writer keeps the refusal as it
 keeps a failed write, so the eval stops with it: no retry, no score unless
-the solver caught it, and `close()` raises it whatever `fail_on_error` and `continue_on_fail` say
-(`test_bridge_refusal_stops_eval`). `SampleRefusedError` is not used: it
-stops only the sample and counts toward `fail_on_error`.
+the solver caught it, and `close()` raises it whatever `fail_on_error` and
+`continue_on_fail` say (`test_bridge_refusal_stops_eval`).
+`SampleRefusedError` is not used: it stops only the sample and counts toward
+`fail_on_error`. A task retry (`task_retry_attempts`, or an `eval_set()`
+retry, 10 by default) runs the eval again, and the bridge refuses it again.
 
 `Sample(checkpoint=...)` is not checked: it cannot turn checkpointing on.
 
@@ -127,7 +129,7 @@ calls have no boundary of their own.
 
 `TaskLogger.log_start` calls `EvalRecordWriter.start` before any sample
 starts. It writes the start record, then runs the store check
-(`put_start_and_check`, which calls `S3Store.check_setup`):
+(`put_start_and_check`, which calls `S3Store.probe_append_only`):
 
 1. The same put again must get 412.
 2. A read and a delete of the record must get `AccessDenied`.
@@ -180,8 +182,8 @@ The failure policy has one rule for a sample's records and one exception:
   handler in `_task_run_sample_attempt` gives an attempt whose writer failed
   no retry (`SampleRecordWriter.failed`), also when the solver raised
   another error in its place. Without this, a retry would end the attempt
-  without `close()`. A sample whose solver caught the error, or raised
-  another error in its place, may be scored, but it is never logged. A
+  without `close()`. A sample whose solver caught the error and returned
+  may be scored, but it is never logged. A
   bridged agent is the usual case: `sandbox_agent_bridge()` turns the store
   error into an error reply to the agent CLI.
 - When a sample's closing put reaches S3 and its response is lost, the
@@ -212,13 +214,18 @@ botocore 1.43.117 and changes with its retry behavior.
 
 ### Cancellation
 
-A cancel can stop a sample at any point, as without the store. A sample
-stopped before its closing record is listed as `stopped`. A sample stopped
-after its closing record and before it is logged is `not_logged`: the eval
-closing record does not list it
-(`test_eval_retry_after_cancel_in_close_has_no_findings`). A put already in
-its worker thread finishes before the cancel is delivered, so an eval
-stopped during an S3 outage waits while botocore retries that put.
+`SampleRecordWriter._put` shields each put. Without the shield, a cancel
+already pending when a put starts (another sample's error, the sample's
+own time limit, or a sample interrupt) stops the put after its sequence
+number was taken. The writer then keeps the cancel as a failed write and the
+eval stops (`test_eval_retry_after_cancel_at_boundary_has_no_findings`,
+`test_time_limit_at_boundary_has_no_findings`). A cancel can otherwise stop
+a sample at any point, as without the store. A sample stopped before its
+closing record is listed as `stopped`. A sample stopped after its closing
+record and before it is logged is `not_logged`: the eval closing record does
+not list it (`test_eval_retry_after_cancel_in_close_has_no_findings`). The
+cost is that an eval stopped during an S3 outage waits while botocore
+retries a put already started.
 
 ### End
 
@@ -471,7 +478,7 @@ eval with no closing record is inconclusive, also after a retry closes.
     unreadable record stops the checker.
 22. **A provider interface, with S3 as its only provider.** `TamperEvidentStore`
     in `log/_tamper_evident/_store.py` is an ABC with five synchronous methods:
-    `write` and `check_setup` for the eval host, and `settings`, `versions`
+    `write` and `probe_append_only` for the eval host, and `setup_problems`, `versions`
     and `read` for the checker. A provider is one subclass and one `case`
     in `store_from_url`, which picks it by the URL scheme and imports it
     only then. The writer calls the module functions `put` and

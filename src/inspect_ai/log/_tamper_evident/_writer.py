@@ -169,9 +169,11 @@ class SampleRecordWriter:
     ) -> None:
         """Refuse a setup that starts inside the sample, as `check_supported()` does.
 
-        The refusal is kept as a failed write is, so the eval stops with it, as
-        it does when the setup is refused at eval start: the sample is not
-        retried, scored or logged, whatever `fail_on_error` says.
+        The refusal is kept as a failed write is, so the eval stops with it,
+        whatever `fail_on_error`, `continue_on_fail`, `score_on_error` and
+        `retry_on_error` say. The sample is not retried or logged, and it is
+        scored only if the solver caught the error. A task retry runs the
+        eval again, and the bridge refuses it again.
 
         Raises:
            PrerequisiteError: The setup is not supported.
@@ -215,11 +217,15 @@ class SampleRecordWriter:
             rows=rows,
         )
         try:
-            await put(
-                self._eval.store,
-                self._ref.key(self._eval.eval_id, str(seq)),
-                _body(record),
-            )
+            # shielded: a cancel already pending would otherwise stop the put
+            # before it starts, after its sequence number was taken, and the
+            # cancelled sample could not then write its closing record
+            with anyio.CancelScope(shield=True):
+                await put(
+                    self._eval.store,
+                    self._ref.key(self._eval.eval_id, str(seq)),
+                    _body(record),
+                )
         except BaseException as ex:
             self._failure = self._failure or TamperEvidentStoreError(
                 f"An earlier write to the tamper-evident store failed for this sample: {ex}"

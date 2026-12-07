@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
@@ -145,6 +146,7 @@ from inspect_ai.log._tamper_evident._tamper_check import (
 from inspect_ai.log._tamper_evident._writer import (
     RESCORE_NONCE_ENV,
     EvalRecordWriter,
+    store_boundary,
 )
 from inspect_ai.model import (
     ChatMessage,
@@ -1763,6 +1765,142 @@ def test_model_call_in_sample_end_hook_has_no_findings(
     result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
+
+
+@solver
+def boundary_after_cancel(path: str, first: bool) -> Solver:
+    """While the file holds true, s0 writes at a boundary with a cancel pending.
+
+    s0 waits in a worker thread until the eval's failure (s1) has cancelled
+    s2 (s1 raises only once s2 waits), then writes before (`first`) or after
+    its generate. The cancel reaches s0 at its next checkpoint, which is in
+    that write.
+    """
+
+    async def s0_boundary_after_cancel() -> None:
+        cancel_gates["s0_waiting"].set()
+        assert await anyio.to_thread.run_sync(cancel_gates["cancelled"].wait, 30)
+        await store_boundary()
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        failing = json.loads(Path(path).read_text())
+        if failing and first and state.sample_id == "s0":
+            await s0_boundary_after_cancel()
+        state = await generate(state)
+        if failing:
+            if state.sample_id == "s0":
+                await s0_boundary_after_cancel()
+            if state.sample_id == "s1":
+                assert await anyio.to_thread.run_sync(
+                    cancel_gates["s0_waiting"].wait, 30
+                )
+                assert await anyio.to_thread.run_sync(
+                    cancel_gates["s2_waiting"].wait, 30
+                )
+                raise RuntimeError("attempt fails")
+            if state.sample_id == "s2":
+                try:
+                    cancel_gates["s2_waiting"].set()
+                    await anyio.sleep_forever()
+                finally:
+                    cancel_gates["cancelled"].set()
+        return state
+
+    return solve
+
+
+@task
+def boundary_after_cancel_task(fail: str, first: bool) -> Task:
+    return Task(
+        dataset=[Sample(id=f"s{i}", input="hi", target="Default") for i in range(3)],
+        solver=boundary_after_cancel(fail, first),
+        scorer=includes(),
+    )
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_eval_retry_after_cancel_at_boundary_has_no_findings(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    tamper_check_cli: TamperCheckCli,
+    monkeypatch: pytest.MonkeyPatch,
+    first: bool,
+) -> None:
+    """s1 fails, and s0 starts its first or a later record with the cancel pending.
+
+    The record is still written, so s0, cancelled, writes its closing record.
+    Then eval_retry.
+    """
+    monkeypatch.setitem(cancel_gates, "s0_waiting", threading.Event())
+    monkeypatch.setitem(cancel_gates, "s2_waiting", threading.Event())
+    monkeypatch.setitem(cancel_gates, "cancelled", threading.Event())
+    fail = tmp_path / "fail.json"
+    fail.write_text("true")
+    log = eval(
+        boundary_after_cancel_task(str(fail), first),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        max_samples=3,
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert log.status == "error"
+    assert log.error and "attempt fails" in log.error.message, log.error
+
+    fail.write_text("false")
+    log = eval_retry(
+        log,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert log.status == "success", log.error
+
+    result = tamper_check_cli(evalhost_env, tmp_path)
+    assert result.exit_code == 0, result.output
+    assert result.findings() == []
+    assert result.not_logged() == [], result.output
+    assert "2 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
+
+
+@solver
+def generate_past_time_limit() -> Solver:
+    """Generate, block past the 1 s time limit, then generate again.
+
+    The time limit's cancel is pending when the next boundary's put starts.
+    """
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state = await generate(state)
+        time.sleep(1.5)
+        return await generate(state)
+
+    return solve
+
+
+def test_time_limit_at_boundary_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """A sample's time limit is pending when a put starts: the sample ends on its limit and the eval succeeds."""
+    log = eval(
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")],
+            solver=generate_past_time_limit(),
+            scorer=includes(),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        time_limit=1,
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples and log.samples[0].limit, log.samples
+    assert log.samples[0].limit.type == "time"
+
+    report = tamper_check(evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.not_logged == [] and report.inconclusive_samples == [], report
 
 
 class StuckScoringHook(Hooks):
