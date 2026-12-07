@@ -755,7 +755,7 @@ class GenerateInput:
     generator: Generator
     decoder: Decoder
     batch_size: int
-    end_tokens: EndTokens | None = None
+    end_tokens: EndTokens
     """EOS and padding ids, used to find where each sample's output ends."""
 
 
@@ -970,7 +970,7 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                 item.future.set_exception(ex)
 
 
-def _output_length(tokens: list[int], end_tokens: EndTokens | None) -> int:
+def _output_length(tokens: list[int], end_tokens: EndTokens) -> int:
     """Number of tokens a sample generated, excluding batch padding.
 
     `generate` pads a finished sequence with a trailing run of pad ids, so the
@@ -978,10 +978,10 @@ def _output_length(tokens: list[int], end_tokens: EndTokens | None) -> int:
     starts, whichever is first. A pad id generated mid-text is counted. When
     the pad id is also an EOS id, a sample that ended on a stop string and was
     then padded can't be told apart from one that ended on EOS, so it counts
-    one token too many.
+    one token too many. When the pad id is not an EOS id, a sample whose real
+    output ends with the pad id has those tokens dropped, since they look like
+    padding.
     """
-    if end_tokens is None:
-        return len(tokens)
     length = len(tokens)
     for i, token in enumerate(tokens):
         if token in end_tokens.eos_token_ids:

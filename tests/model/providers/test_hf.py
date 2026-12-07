@@ -848,6 +848,55 @@ def test_hf_end_tokens_pad_id_matches_generate(
     assert end_tokens.eos_token_ids == frozenset({2})
 
 
+@pytest.mark.parametrize(
+    ("eos", "expected_eos", "expected_pad"),
+    [
+        (2, {2}, 2),
+        ((2, 7), {2, 7}, 2),
+        ([7, 2], {2, 7}, 7),
+        (None, set(), None),
+    ],
+)
+def test_hf_end_tokens_eos_forms(
+    monkeypatch: pytest.MonkeyPatch,
+    eos: int | tuple[int, ...] | list[int] | None,
+    expected_eos: set[int],
+    expected_pad: int | None,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=eos, pad_token_id=None)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=None)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+    assert end_tokens.eos_token_ids == frozenset(expected_eos)
+    assert end_tokens.pad_token_id == expected_pad
+
+
+@pytest.mark.parametrize(
+    ("tokens", "eos", "pad", "expected"),
+    [
+        pytest.param([5, 0, 0], set(), 0, 1, id="pad-not-eos-trailing-run"),
+        pytest.param([0, 0, 0], {2}, 0, 0, id="all-pad-pad-not-eos"),
+        pytest.param([5, 6, 7], {2}, 0, 3, id="no-eos-no-pad"),
+        pytest.param([5, 6, 7], set(), None, 3, id="no-end-tokens"),
+        pytest.param([], {2}, 2, 0, id="empty"),
+    ],
+)
+def test_hf_output_length_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: list[int],
+    eos: set[int],
+    pad: int | None,
+    expected: int,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        end_tokens = provider.EndTokens(eos_token_ids=frozenset(eos), pad_token_id=pad)
+        assert provider._output_length(tokens, end_tokens) == expected
+
+
 class _FakeLogprobs:
     """Stands in for the stacked `[batch, step, vocab]` logprobs tensor."""
 
