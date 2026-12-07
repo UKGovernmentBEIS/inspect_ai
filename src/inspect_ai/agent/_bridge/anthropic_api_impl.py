@@ -773,10 +773,19 @@ def anthropic_stop_details(
     explanation = stop_details.explanation
     if category is None and explanation is None and stop_details.type != "refusal":
         return None
+    # Anthropic represents refusals without a matching policy category as null.
+    match category:
+        case (
+            "cyber" | "bio" | "frontier_llm" | "reasoning_extraction" | "general_harms"
+        ) as named_category:
+            anthropic_category = named_category
+        case _:
+            anthropic_category = None
+
     details_class = BetaRefusalStopDetails if beta else RefusalStopDetails
-    return details_class.model_construct(
+    return details_class(
         type="refusal",
-        category=cast(Any, category),
+        category=anthropic_category,
         explanation=explanation,
     )
 

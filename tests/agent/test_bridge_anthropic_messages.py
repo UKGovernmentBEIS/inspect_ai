@@ -699,7 +699,7 @@ async def test_request_impl_stop_details_edge_cases(
     assert from_list.stop_details.type == "refusal"
     assert from_list.stop_details.category == "bio"
 
-    # Cross-provider or future category strings pass through without validation failure.
+    # Anthropic clients can strictly validate refusals from other providers.
     cross_provider = await _run_anthropic_request_impl(
         monkeypatch,
         ModelOutput.from_content(
@@ -714,11 +714,14 @@ async def test_request_impl_stop_details_edge_cases(
         ),
         beta=beta,
     )
-    assert cross_provider.stop_details is not None
-    assert cross_provider.stop_details.type == "refusal"
-    assert cross_provider.stop_details.category == "HARM_CATEGORY_DANGEROUS_CONTENT"
+    validated = type(cross_provider).model_validate_json(
+        cross_provider.model_dump_json(warnings=False), strict=True
+    )
+    assert validated.stop_details is not None
+    assert validated.stop_details.type == "refusal"
+    assert validated.stop_details.category is None
     assert (
-        cross_provider.stop_details.explanation
+        validated.stop_details.explanation
         == "Content filtered: HARM_CATEGORY_DANGEROUS_CONTENT (HIGH)"
     )
 
