@@ -1318,7 +1318,10 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     checkpoint_source = checkpoint_source_from_config(checkpoint, eval_checkpoint)
     if checkpoint_source is not None:
         if eval_checkpoints_dir is None:
-            raise RuntimeError("checkpoint source requires checkpointing to be enabled")
+            raise RuntimeError(
+                "checkpoint source requires checkpointing, which checkpoint=False "
+                "at the task or eval layer disables"
+            )
         if checkpoint_source.sample_id not in sample_ids:
             raise RuntimeError(
                 f"checkpoint source sample id {checkpoint_source.sample_id!r} "

@@ -99,6 +99,8 @@ MODEL = "mockllm/model"
 ANSWER = "done"
 # the script submits once this many tool results are in the conversation
 SUBMIT_AFTER = 5
+UNREAD_SOURCE = "logs/never-read.eval"
+"""A source log for the tests whose eval fails before the source is read."""
 
 
 @tool
@@ -514,59 +516,78 @@ def test_retry_with_the_source_refuses_the_first_model_call(
     assert not [e for e in sample.events if isinstance(e, ModelEvent)]
 
 
-@pytest.mark.slow
-def test_source_requires_checkpointing(first_log: EvalLog, tmp_path: Path) -> None:
+def test_source_requires_checkpointing(tmp_path: Path) -> None:
     log = eval(
         task_with(counting(), checkpoint=False),
         log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-    )[0]
-
-    assert log.status == "error"
-    assert log.error is not None and "requires checkpointing" in log.error.message
-    assert not log.samples
-
-
-@pytest.mark.slow
-def test_source_requires_explicit_sample_ids(
-    first_log: EvalLog, tmp_path: Path
-) -> None:
-    task = task_with(counting(), dataset=[Sample(input="Count.", target=ANSWER)])
-    with pytest.raises(PrerequisiteError, match="explicit ids"):
-        eval(
-            task,
-            log_dir=str(tmp_path),
-            checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-        )
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize(
-    "sample_id,checkpoint_id,message",
-    [
-        ("1", 2, "'1' (str) is not among the samples this eval runs"),
-        (1, 99, "checkpoint source copy failed (from {log})"),
-    ],
-)
-def test_bad_source_fails_before_the_log(
-    first_log: EvalLog,
-    tmp_path: Path,
-    sample_id: int | str,
-    checkpoint_id: int,
-    message: str,
-) -> None:
-    log = eval(
-        counting(),
-        log_dir=str(tmp_path),
-        checkpoint=_source(
-            first_log.location, sample_id=sample_id, checkpoint_id=checkpoint_id
-        ),
+        checkpoint=_source(UNREAD_SOURCE, sample_id=1, checkpoint_id=2),
     )[0]
 
     assert log.status == "error"
     assert log.error is not None
-    assert message.format(log=first_log.location) in log.error.message
+    assert "checkpoint=False at the task or eval layer" in log.error.message
+    assert not log.samples
+
+
+def test_source_requires_explicit_sample_ids(tmp_path: Path) -> None:
+    task = task_with(counting(), dataset=[Sample(input="Count.", target=ANSWER)])
+    with pytest.raises(
+        PrerequisiteError, match=r"task 'counting'.* order.*explicit ids"
+    ):
+        eval(
+            task,
+            log_dir=str(tmp_path),
+            checkpoint=_source(UNREAD_SOURCE, sample_id=1, checkpoint_id=2),
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_source_on_a_samples_own_config_is_refused(tmp_path: Path) -> None:
+    sample_config = CheckpointConfig(
+        source=CheckpointSource(log=UNREAD_SOURCE, sample_id=1)
+    )
+    task = task_with(
+        counting(),
+        dataset=[Sample(id=1, input="Count.", target=ANSWER, checkpoint=sample_config)],
+    )
+    with pytest.raises(
+        PrerequisiteError, match=r"Sample 1 of task 'counting'.* task or eval layer"
+    ):
+        eval(task, log_dir=str(tmp_path))
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_source_sample_id_the_eval_does_not_run_fails_before_the_log(
+    tmp_path: Path,
+) -> None:
+    log = eval(
+        counting(),
+        log_dir=str(tmp_path),
+        checkpoint=_source(UNREAD_SOURCE, sample_id="1", checkpoint_id=2),
+    )[0]
+
+    assert log.status == "error"
+    assert log.error is not None
+    assert "'1' (str) is not among the samples this eval runs" in log.error.message
+    # no log and no checkpoints dir
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.slow
+def test_a_missing_source_checkpoint_fails_before_the_log(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    log = eval(
+        counting(),
+        log_dir=str(tmp_path),
+        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=99),
+    )[0]
+
+    assert log.status == "error"
+    assert log.error is not None
+    assert f"checkpoint source copy failed (from {first_log.location})" in (
+        log.error.message
+    )
     # no log and no checkpoints dir
     assert list(tmp_path.iterdir()) == []
 

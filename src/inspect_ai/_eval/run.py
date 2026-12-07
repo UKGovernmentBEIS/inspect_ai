@@ -203,13 +203,19 @@ async def eval_run(
             ) is not None and any(sample.id is None for sample in task.dataset):
                 raise PrerequisiteError(
                     "A checkpoint source names its sample by id, but some samples "
-                    "in this task's dataset have no id. Ids assigned by position "
-                    "depend on the run's order and limit; give the samples "
-                    "explicit ids."
+                    f"in task '{task.name}' have no id. Ids assigned by position "
+                    "follow the dataset's order, which shuffling changes; give the "
+                    "samples explicit ids."
                 )
             for id, sample in enumerate(task.dataset):
                 if sample.id is None:
                     sample.id = id + 1
+                if getattr(sample.checkpoint, "source", None) is not None:
+                    raise PrerequisiteError(
+                        f"Sample {sample.id!r} of task '{task.name}' sets a "
+                        "checkpoint source in its own checkpoint config. A source "
+                        "can only be set at the task or eval layer."
+                    )
 
             # Ensure sample ids are unique
             ensure_unique_ids(task.dataset)
