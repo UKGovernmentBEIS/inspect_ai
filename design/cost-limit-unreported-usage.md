@@ -7,7 +7,8 @@ limit, a model call whose provider reply carries no usage, or usage of zero,
 fails: the reply is not returned, and the sample fails with
 `UnmeteredCallError`, the error the
 [limit-handling design](limit-handling.md#unpriced-models) uses to refuse
-unpriced models. The check does not run outside a cost limit or while cost
+unpriced models, unless a sentinel sidecar replaces the error with a
+refusal of its own. The check does not run outside a cost limit or while cost
 is suspended (approval, review, sentinel monitors).
 
 One kind of reply is exempt: a *rejection*, an error the provider delivered
@@ -177,8 +178,10 @@ model (`ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py`).
   Compaction has no rejections: a provider that cannot compact raises.
 - **Not checked.** A cache hit (nothing was dispatched); calls with cost
   suspended; and an output a sentinel sidecar produces in place of a
-  provider reply (`refused_output()` in
-  `src/inspect_ai/_sentinel/_sidecar/_act.py`), whose billed usage is
+  provider reply, either before the request is sent or in place of a
+  provider error that ended a sent call (`refused_output()` and
+  `refusal_after_error()` in `src/inspect_ai/_sentinel/_sidecar/_act.py`,
+  reached from `Model._generate_prepared()`), whose billed usage is
   charged when the sidecar reports it and otherwise nothing. The reply a
   provider returns to a paused call that the sidecar resends is a provider
   reply and is checked.
@@ -210,8 +213,9 @@ provider error that ends a sent call, and the sidecar's outcome stands:
   replaces the error (with `UnmeteredCallError` as its cause) and fails the
   sample.
 - If the sidecar refused a native call and withheld a turn, its refusal
-  output replaces the error and the agent continues; that output is not
-  checked (above).
+  output (`refusal_after_error()`) replaces the error and the agent
+  continues; that output is not checked ("Where the check runs"), so when
+  the sidecar reports no billed usage the call goes on unmetered.
 - For a bridged call, a sidecar rejection leaves the error standing.
 
 Native compaction does not pass through the sidecar's recovery, so its
@@ -225,7 +229,10 @@ Native compaction does not pass through the sidecar's recovery, so its
   rejection.** This covers generations and native compaction from every
   provider in this repository; an extension provider's converted errors
   carry no label and are checked like replies, so one without usage fails
-  with `UnmeteredCallError` rather than passing unmetered.
+  with `UnmeteredCallError` rather than passing unmetered. One route lets
+  an unmetered native call continue: a sentinel sidecar that refused the
+  call can replace the error with its own refusal output ("The error"),
+  which is charged only the billed usage the sidecar reports.
 - **Recovery from rejections keeps working.** ReAct's overflow recovery and
   refusal handling see the same `model_length` and `content_filter` outputs
   under a cost limit as without one, for rejections delivered as a status
@@ -328,7 +335,9 @@ providers and servers that report usage. Under a cost limit:
   a provider starts by default), any reply with all-zero usage, a streamed
   policy block after output when the stream reported no usage before it,
   and an extension provider's usage-less output, its converted errors
-  included. Native compaction that returns no usage fails the same way.
+  included. Native compaction that returns no usage fails the same way. A
+  native call that a sentinel sidecar refused goes on with the sidecar's
+  refusal output instead ("The error").
 - A multi-request call with an earlier request that produced output without
   usage and a rejected final request (a LiteLLM proxy Gemini
   malformed-function retry, for example) fails the sample, and ReAct's
