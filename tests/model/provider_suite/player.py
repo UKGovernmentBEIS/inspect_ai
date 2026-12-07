@@ -179,7 +179,7 @@ class Player:
         number = self.requests
         self._arrived(number).set()
         path = target.split("?", 1)[0]
-        if method != "POST" or path not in self.wire.endpoints:
+        if method != "POST" or not self.wire.is_endpoint(path):
             self.errors.append(
                 f"request {number}: {method} {path} is not a {self.wire.name} "
                 "generate endpoint"
@@ -203,7 +203,7 @@ class Player:
                     f"{self.requests} arrived within {HOLD_TIMEOUT}s"
                 )
                 return
-        await _write_delivery(writer, delivery)
+        await _write_delivery(writer, self.wire, delivery)
 
 
 async def _finish(work: Coroutine[Any, Any, None]) -> None:
@@ -231,7 +231,9 @@ async def _wait_closed(writer: asyncio.StreamWriter) -> None:
         pass
 
 
-async def _write_delivery(writer: asyncio.StreamWriter, delivery: Delivery) -> None:
+async def _write_delivery(
+    writer: asyncio.StreamWriter, wire: Wire, delivery: Delivery
+) -> None:
     if delivery.fault == "drop":
         return
     fixture = delivery.fixture
@@ -239,7 +241,7 @@ async def _write_delivery(writer: asyncio.StreamWriter, delivery: Delivery) -> N
     response = fixture.response
     headers = dict(response.headers)
     if response.events is not None:
-        headers.setdefault("content-type", "text/event-stream")
+        headers.setdefault("content-type", wire.stream_content_type)
         headers["transfer-encoding"] = "chunked"
         writer.write(_head(response.status, headers))
         chunks = [] if delivery.fault == "empty" else fixture.encode_events()
