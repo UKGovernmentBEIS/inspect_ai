@@ -6,11 +6,14 @@ assistant turns. No sandbox: the host restic repo is the only snapshot,
 except in the Docker test of what a sourced sample's sandbox can reach.
 Each test starts a new eval from one of those checkpoints through
 ``CheckpointConfig(source=CheckpointSource(...))``, except the test of the
-seed itself, which calls ``seed_from_source`` directly.
+seed itself, which calls ``seed_from_source`` directly, and the unit test
+of the model-call check. The tests whose eval fails before the source is
+read need no source log and are not ``slow``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -19,6 +22,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -31,6 +35,7 @@ from checkpoint.transcript_store_cache import (
     redirect_transcript_store_cache_dir,
 )
 from inspect_ai import Task, eval, eval_retry, task, task_with
+from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope, sentinel_solving
 from inspect_ai._util import asyncfiles
 from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.error import PrerequisiteError
@@ -53,6 +58,7 @@ from inspect_ai.log import (
     invalidate_samples,
     resolve_sample_attachments,
 )
+from inspect_ai.log import _samples as log_samples
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageTool,
@@ -60,6 +66,7 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
+from inspect_ai.model._model import _check_checkpoint_source_restored
 from inspect_ai.scorer import (
     CORRECT,
     Score,
@@ -458,6 +465,42 @@ def test_a_scorer_in_the_solve_may_call_a_model_before_the_restore(
 
     assert log.status == "success", log.error
     assert _first_call_assistant_turns(_only_sample(log)) == 2
+
+
+@pytest.mark.parametrize(
+    "has_active,entered,in_solve,origin,refused",
+    [
+        pytest.param(True, False, True, "agent", True, id="in-the-solve-before-entry"),
+        pytest.param(True, False, True, "scorer", False, id="scorer"),
+        pytest.param(True, False, False, "agent", False, id="outside-the-solve"),
+        pytest.param(True, True, True, "agent", False, id="after-entry"),
+        pytest.param(False, False, True, "agent", False, id="no-active-sample"),
+    ],
+)
+def test_model_call_check_of_a_sourced_sample(
+    monkeypatch: pytest.MonkeyPatch,
+    has_active: bool,
+    entered: bool,
+    in_solve: bool,
+    origin: ModelOrigin,
+    refused: bool,
+) -> None:
+    active = SimpleNamespace(
+        checkpoint_sourced=True, checkpointer=SimpleNamespace(was_entered=entered)
+    )
+    monkeypatch.setattr(
+        log_samples, "sample_active", lambda: active if has_active else None
+    )
+
+    with contextlib.ExitStack() as stack:
+        if in_solve:
+            stack.enter_context(sentinel_solving())
+        stack.enter_context(sentinel_scope(origin))
+        if refused:
+            with pytest.raises(RuntimeError, match="did not restore from it"):
+                _check_checkpoint_source_restored()
+        else:
+            _check_checkpoint_source_restored()
 
 
 @pytest.mark.slow
