@@ -8,8 +8,6 @@ this.
 
 from __future__ import annotations
 
-from botocore.exceptions import ConnectionClosedError
-
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
@@ -36,17 +34,6 @@ GAPS: list[Gap] = [
         )
         for mode in ("streamed", "non_streamed")
     ],
-    # with botocore's retries off, Inspect does not retry a response cut short
-    Gap(
-        "bedrock",
-        "connection_dropped",
-        "non_streamed",
-        "ok.documented.non_streamed",
-        "inspect",
-        TRACKING,
-        raises=ConnectionClosedError,
-        origin="aiobotocore",
-    ),
 ]
 
 # These cells wait on an incident or a documented error shape.
