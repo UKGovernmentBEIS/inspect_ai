@@ -3189,9 +3189,10 @@ def _print_branch_checkpoints(
         ]
 
     table = Table(box=box.SQUARE)
-    for column in ("Sample", "Epoch", "Checkpoint", "Created"):
+    table.add_column("Sample", overflow="fold")
+    for column in ("Epoch", "Checkpoint", "Time"):
         table.add_column(column, no_wrap=True)
-    table.add_column("After", overflow="fold")
+    table.add_column("After", min_width=30, ratio=1, overflow="fold")
     for (id, e), checkpoints, calls in zip(
         samples, run_coroutine(with_async_fs(scan)()), tool_calls
     ):
@@ -3200,7 +3201,7 @@ def _print_branch_checkpoints(
                 str(id),
                 str(e),
                 str(checkpoint_record.checkpoint_id),
-                f"{checkpoint_record.created_at:%Y-%m-%d %H:%M:%S}",
+                f"{checkpoint_record.created_at:%H:%M:%S}",
                 "\n".join(calls.get(checkpoint_record.checkpoint_id, [])),
             )
     if table.row_count == 0:
