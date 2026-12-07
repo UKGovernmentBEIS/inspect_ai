@@ -83,6 +83,7 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
     eval_checkpoints_dir_from_config,
 )
+from inspect_ai.util._checkpoint.config import checkpoint_source_from_config
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironmentConfigType,
@@ -197,6 +198,15 @@ async def eval_run(
         for resolved_task in resolved_tasks:
             # add sample ids to dataset if they aren't there (start at 1 not 0)
             task = resolved_task.task
+            if checkpoint_source_from_config(
+                resolved_task.checkpoint, eval_checkpoint
+            ) is not None and any(sample.id is None for sample in task.dataset):
+                raise PrerequisiteError(
+                    "A checkpoint source names its sample by id, but some samples "
+                    "in this task's dataset have no id. Ids assigned by position "
+                    "depend on the run's order and limit; give the samples "
+                    "explicit ids."
+                )
             for id, sample in enumerate(task.dataset):
                 if sample.id is None:
                     sample.id = id + 1

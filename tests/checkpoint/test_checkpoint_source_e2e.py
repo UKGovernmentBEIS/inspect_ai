@@ -33,6 +33,7 @@ from checkpoint.transcript_store_cache import (
 from inspect_ai import Task, eval, eval_retry, task, task_with
 from inspect_ai._util import asyncfiles
 from inspect_ai._util._async import current_async_backend
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import file, filesystem
 from inspect_ai.agent import as_solver, react
 from inspect_ai.dataset import Sample
@@ -524,6 +525,20 @@ def test_source_requires_checkpointing(first_log: EvalLog, tmp_path: Path) -> No
     assert log.status == "error"
     assert log.error is not None and "requires checkpointing" in log.error.message
     assert not log.samples
+
+
+@pytest.mark.slow
+def test_source_requires_explicit_sample_ids(
+    first_log: EvalLog, tmp_path: Path
+) -> None:
+    task = task_with(counting(), dataset=[Sample(input="Count.", target=ANSWER)])
+    with pytest.raises(PrerequisiteError, match="explicit ids"):
+        eval(
+            task,
+            log_dir=str(tmp_path),
+            checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
+        )
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.slow
