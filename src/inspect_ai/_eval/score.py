@@ -74,6 +74,7 @@ from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
 from inspect_ai.log._tamper_evident import RescoreRecordWriter, store_from_url
 from inspect_ai.log._tamper_evident._records import latest_marker
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.log._tamper_evident._writer import rescore_nonce
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
@@ -317,6 +318,8 @@ async def score_async(
     """
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
+    if tamper_evident_store is not None:
+        check_supported(rescore_files=[log.location])
     nonce = rescore_nonce() if tamper_evident_store is not None else None
 
     # Resolve scorers and their score names once, before any sample is scored.

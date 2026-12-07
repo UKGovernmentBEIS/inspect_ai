@@ -34,6 +34,7 @@ from inspect_ai._util.file import filesystem, local_path
 from inspect_ai._util.platform import platform_init
 from inspect_ai.log._log import EvalLog, EvalResults, EvalSample
 from inspect_ai.log._recorders import create_recorder_for_location
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model._model import Model, get_model
 from inspect_ai.scorer._metric import Metric, MetricSpec
 
@@ -244,6 +245,8 @@ async def score(
     output_file = _resolve_output_file(
         log_file, output_file=output_file, overwrite=overwrite
     )
+    if tamper_evident_store is not None:
+        check_supported(rescore_files=[output_file])
     write_recorder = create_recorder_for_location(output_file, log_dir)
 
     read_sample = None

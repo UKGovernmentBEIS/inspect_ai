@@ -81,6 +81,7 @@ from inspect_ai.log import EvalConfig, EvalLog, EvalLogInfo, IncompleteAction
 from inspect_ai.log._file import read_eval_log_async
 from inspect_ai.log._recorders import create_recorder_for_format
 from inspect_ai.log._recorders.buffer import cleanup_sample_buffers
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import (
     GenerateConfig,
     GenerateConfigArgs,
@@ -105,6 +106,7 @@ from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
+from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._display import (
     DisplayType,
@@ -973,12 +975,18 @@ async def _eval_async_inner(
                 "ERROR: --log-shared is not compatible with the json log format."
             )
 
-        if tamper_evident_store is not None and (
-            log_samples is False or log_realtime is False
-        ):
-            raise PrerequisiteError(
-                "Writing to a tamper-evident store requires log_samples and log_realtime (the sample buffer)."
-            )
+        if tamper_evident_store is not None:
+            for resolved_task in resolved_tasks:
+                check_supported(
+                    log_format=log_format or DEFAULT_LOG_FORMAT,
+                    log_samples=log_samples,
+                    log_realtime=log_realtime,
+                    checkpoint=merge_checkpoint_configs(
+                        resolved_task.task.checkpoint, None, checkpoint
+                    ),
+                    sentinel=eval_sentinel or resolved_task.task.sentinel,
+                    sentinel_proxy=sentinel_proxy,
+                )
 
         # resolve solver
         if is_agent(solver):

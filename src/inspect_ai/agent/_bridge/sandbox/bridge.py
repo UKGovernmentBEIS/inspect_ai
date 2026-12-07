@@ -8,6 +8,8 @@ from shortuuid import uuid
 
 from inspect_ai._util._async import raise_unwrapped
 from inspect_ai._util.working import untracked_sandbox_execs
+from inspect_ai.log._tamper_evident._supported import check_supported
+from inspect_ai.log._tamper_evident._writer import sample_record_writer
 from inspect_ai.model._compaction.types import CompactionStrategy
 from inspect_ai.model._model import (
     GenerateFilter,
@@ -225,6 +227,9 @@ async def sandbox_agent_bridge(
             (see ``ModelResponseFilter``). Return ``None`` to pass through;
             return a ``ModelOutput`` to replace the response.
     """
+    if bridged_tools and sample_record_writer() is not None:
+        check_supported(bridged_tools=bridged_tools)
+
     # instance id for this bridge
     instance = f"proxy_{uuid()}"
 

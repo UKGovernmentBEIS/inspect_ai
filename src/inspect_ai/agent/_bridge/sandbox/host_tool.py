@@ -19,7 +19,6 @@ from inspect_ai._util.working import (
 from inspect_ai.agent._channel.observer import null_execution_observer
 from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log._samples import sample_active
-from inspect_ai.log._tamper_evident import store_boundary
 from inspect_ai.log._transcript import transcript
 from inspect_ai.model._call_tools import (
     _exceeds_max_depth,
@@ -377,14 +376,6 @@ async def _execute_granted(
     observer = (
         sample.execution_observer if sample is not None else null_execution_observer()
     )
-    # a tool can compromise the process, so store the response that
-    # requested it first, as execute_tools does for each stage; a failed
-    # write fails the sample, not just this call
-    try:
-        await store_boundary()
-    except Exception as ex:
-        bridge.request_fail(ex)
-        raise
     call_start = sample_clock()
     recorded = False
     scope = anyio.CancelScope()
