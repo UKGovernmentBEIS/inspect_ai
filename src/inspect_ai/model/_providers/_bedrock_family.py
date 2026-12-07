@@ -133,23 +133,26 @@ CLAUDE = BedrockFamily(
 )
 CLAUDE_WITHOUT_PROMPT_CACHE = replace(CLAUDE, prompt_cache=False)
 
-# Bedrock's own default for Nova is 1,000 to 2,000 tokens. Nova 2 Lite accepts
-# 65,535 and reasons.
+# Bedrock's own default for Nova is 1,000 to 2,000 tokens. The first Nova
+# models can output no more than 10,000, so that is the default for a Nova
+# name that doesn't say which it is (a prompt router, for example).
 NOVA = BedrockFamily(
     NovaReasoningConfig(),
-    max_tokens=32_000,
+    max_tokens=10_000,
     prompt_cache=True,
     top_k="inference_config",
 )
-# the first Nova models don't reason, and can output no more than 10,000 tokens
+# the first Nova models don't reason
 NOVA_1 = replace(
     NOVA,
     effort=NoEffort(
         "bedrock model '{model}' does not support 'reasoning_effort'; ignoring it.",
         honors_none=True,
     ),
-    max_tokens=10_000,
 )
+# Nova 2 reasons, and used 16,000 tokens at `medium` effort in testing. Nova 2
+# Lite accepts 65,535.
+NOVA_2 = replace(NOVA, max_tokens=32_000)
 
 # Ergo always reasons. With no limit sent, Bedrock applies the model's
 # 131,072-token maximum. A response of that size took about 300s in testing.
@@ -165,6 +168,11 @@ LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
 LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
 MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+# AWS documents a default of 512 tokens for these three, which could not be
+# tested, so each is sent the most it can output
+LLAMA_4 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+MISTRAL_7B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+MIXTRAL = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 
 # Claude models AWS documents as not supporting Converse prompt caching. Every
 # other Claude is assumed to support it, so a new release keeps caching
@@ -200,11 +208,19 @@ def bedrock_family(name: str) -> BedrockFamily:
     if "amazon.ergo" in name or "amazon/ergo" in name:
         return ERGO
     if "nova" in name:
-        return NOVA_1 if _NOVA_1.search(name) else NOVA
+        if _NOVA_1.search(name):
+            return NOVA_1
+        return NOVA_2 if "nova-2-" in name else NOVA
     if any(model in name for model in _LLAMA_3_8B_70B):
         return LLAMA_3_8B_70B
     if "llama3" in name or "llama-3" in name:
         return LLAMA_3
+    if "llama4" in name or "llama-4" in name:
+        return LLAMA_4
     if "mistral-large" in name:
         return MISTRAL_LARGE
+    if "mistral-7b" in name:
+        return MISTRAL_7B
+    if "mixtral" in name:
+        return MIXTRAL
     return UNRECOGNIZED

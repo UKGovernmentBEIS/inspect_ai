@@ -445,7 +445,7 @@ async def test_ergo_default_max_tokens_and_read_timeout(
 
     Ergo sends no output limit, so Bedrock applies the model's maximum; Claude
     gets the anthropic provider's default. Explicit max_tokens and
-    read_timeout override them; other models keep the provider-wide defaults.
+    read_timeout override them; each other family has its own defaults.
     """
     from inspect_ai.model import get_model
 
@@ -657,9 +657,18 @@ def test_claude_read_timeout(
         ("mistral.mistral-large-2407-v1:0", 8192),
         ("amazon.nova-lite-v1:0", 10_000),
         ("us.amazon.nova-2-lite-v1:0", 32_000),
+        # a Nova name that doesn't say which model it is may be a first Nova
+        ("amazon/nova-pro", 10_000),
+        (
+            "arn:aws:bedrock:us-east-1:123456789012:default-prompt-router/amazon.nova:1",
+            10_000,
+        ),
         ("openai.gpt-oss-20b-1:0", 64_000),
+        ("us.meta.llama4-scout-17b-instruct-v1:0", 8192),
+        ("mistral.mistral-7b-instruct-v0:2", 8192),
+        ("mistral.mixtral-8x7b-instruct-v0:1", 4096),
         # no limit is sent for a family the provider doesn't know
-        ("mistral.mistral-7b-instruct-v0:2", None),
+        ("mistral.mistral-small-2402-v1:0", None),
         ("us.deepseek.r1-v1:0", None),
     ],
 )

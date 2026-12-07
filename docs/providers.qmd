@@ -681,10 +681,11 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | Family | Default |
 |---|---|
 | OpenAI GPT-OSS | 64,000 |
-| Amazon Nova 2 and later | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
-| Amazon Nova Micro, Lite, Pro and Premier | 10,000 |
+| Amazon Nova 2 | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
+| Other Amazon Nova models | 10,000 |
 | Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
-| Mistral Large | 8,192 |
+| Llama 4, Mistral Large, Mistral 7B | 8,192 |
+| Mixtral | 4,096 |
 | Any other family | no limit sent |
 
 When no limit is sent, Bedrock applies its own default for the model, which is not always the model's maximum: it was 8,192 tokens for DeepSeek V3.2, which accepts 163,840. Set `--max-tokens` if a model stops early with `stop_reason="max_tokens"`. Requests to these families wait up to 900 seconds for a response (`-M read_timeout=<seconds>` to change it).
