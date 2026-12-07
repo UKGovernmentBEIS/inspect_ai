@@ -418,8 +418,10 @@ archives), and only then copies anything to a destination dir.
 The residual risks above follow a sample into every eval that names it
 as a source: what makes the sample's checkpoints fail to restore makes
 a seed from them, or the restore of the seeded copy, fail too, and the
-seed's host restic commands derive keys from the same sandbox-authored
-key files.
+host restic commands the restic strategy runs on the copied sandbox
+repositories in the seed derive keys from the same sandbox-authored key
+files. The seed's `forget` and `prune` on the host repository use that
+repository's host-authored keys.
 The seed is also the one place the host runs a pack-rewriting restic
 command (`prune`) on a sandbox-authored repository. It runs on a
 private copy in the work dir, which no sandbox has received and no
