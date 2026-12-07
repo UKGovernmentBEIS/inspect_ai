@@ -128,7 +128,7 @@ def simpleqa():
 
 4.  The `generate()` solver simply sends each `input` to the model and collects its response.
 
-5.  Because the answers are free-form text, `model_graded_qa()` uses a model to grade each response against the `target`.
+5.  Because the answers are free-form text, `model_graded_qa()` uses a model to grade each response against the `target`. Unless you set a grader model, this is the model being evaluated, so it grades its own answers (see [Model Grading](model-graded.qmd)).
 
 Run it from the command line with `inspect eval`, choosing a model with `--model`:
 
