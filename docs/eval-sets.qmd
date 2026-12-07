@@ -296,6 +296,12 @@ Or equivalently:
 eval_set(["security", "persuasion"], log_dir="logs-suite-42")
 ```
 
+::: {.callout-note}
+## Same-named helper modules are shared across directories
+
+When a run loads tasks from more than one directory, a helper module imported by name (for example `from utils import load_dataset`) is loaded only once: every task after the first reuses the first directory's module, with no warning. If two task directories each have their own `utils.py`, give the helpers distinct names, put each in its own package, or run the directories as separate evals.
+:::
+
 ## Listing and Filtering
 
 ### Recursive Listings
