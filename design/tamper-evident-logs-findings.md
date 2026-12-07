@@ -21,7 +21,7 @@ are in [Probe results](#probe-results).
 
 | Question | Answer |
 | --- | --- |
-| 1. No legitimate event version is written after a boundary stored the event complete | False for bridged host tools that a scaffold calls one at a time. True for every other path that was run. |
+| 1. No legitimate event version is written after a boundary stored the event complete | False for bridged host tools that a scaffold calls one at a time, and for a sentinel `human()` decision at a bridged host tool. Both are refused with the store (see [Supported setups](#supported-setups)). True for every other path that was run. |
 | 2. Every buffered event has a uuid | True. |
 | 3. A sample rebuilt from buffer rows matches the sample logged from memory | True, when no code other than the store logs a warning from a worker thread during the sample. |
 | 4. Time per boundary write | Against local moto: median 4.5 ms with 1 sample, 34 ms with 10 samples at once. Real S3 is not measured. |
@@ -79,8 +79,31 @@ in the id needs no encoding.
 The eval writes to the store when it gets `tamper_evident_store` (`eval()`,
 `eval_set()`, `eval_retry()`) or `--tamper-evident-store` (`inspect eval`,
 `eval-set`, `eval-retry`). Without the option, it writes nothing to the
-store. The option needs `log_realtime`, which is on by default, because the
-records come from the sample buffer.
+store.
+
+### Supported setups
+
+`check_supported()` (`log/_tamper_evident/_supported.py`) holds the settings
+that the store depends on, each with the values it supports, and refuses any
+other value with one `PrerequisiteError` that names each setting and links
+the docs table. It runs at four points, each with the settings known there:
+
+- Eval start, in `_eval_async_inner`, before any sample runs or any store
+  write: `log_format` (`.eval` only), `log_samples` and `log_realtime` (the
+  records come from the sample buffer), the checkpoint config merged for each
+  task, `sentinel` and `sentinel_proxy`.
+- Rescore start (`score_async`, and the output file in `inspect score`): the
+  input and output must be `.eval` files.
+- A `sandbox_agent_bridge()` start with `bridged_tools` and the store on.
+- A sample start (`_task_run_sample_attempt`): the sample's merged checkpoint
+  config and its own `Sample(checkpoint=...)`, and the checkpoint config of a
+  task that a `TaskSource` adds after eval start.
+
+The refused setups are the ones that an honest run cannot pass: a `.json` log
+is not read by the checker, a resumed sample's restored state is not
+checked, and bridged host tools and the sentinel update events after a
+boundary stored them (`late_event_version`). The sentinel on a task that a
+`TaskSource` adds after eval start is not refused.
 
 ### Start
 
@@ -105,7 +128,6 @@ each write:
   defines, so a retry or a resend of the request also writes first
   (`model/_model.py`).
 - Before each stage of tool calls (`model/_call_tools.py`).
-- Before each bridged host tool runs (`agent/_bridge/sandbox/host_tool.py`).
 - At sample end, after scoring (`_eval/task/run.py`): the last rows, then the
   sample closing record.
 
@@ -128,18 +150,29 @@ When botocore retried the put, the error message says that the record may be
 the eval's own earlier put (`_put_error` reads
 `ResponseMetadata.RetryAttempts`).
 
-A failed write raises `TamperEvidentStoreError`. The sample gets no retry and no
-score, and the eval fails whatever `fail_on_error` and `retry_on_error` say
-(`_eval/task/run.py`, `_eval/task/error.py`). After a failed put, the
-attempt writes nothing more: later boundaries raise, and `close` writes no
-closing record.
+The failure policy has one rule for a sample's records and one exception:
 
-The eval closing record is the exception: it is written after the `.eval`
-file is finished, so when its write cannot be confirmed,
-`TaskLogger.log_finish` logs a warning with the eval id and the error, and
-keeps the eval's status. The checker lists the eval as `stopped` if the
-record is absent. After a lost response (the put reached S3 and the retry got
-a 412), the record exists and the checker reports nothing.
+- A failed write of a sample's records stops the eval, and the sample is not
+  in the `.eval` file. The checker lists the sample as inconclusive. The
+  writer keeps the failure: later boundaries raise it, and
+  `SampleRecordWriter.close()` raises it at sample end and writes no closing
+  record. The sample end runs `close()` before the sample is logged, and the
+  error leaves the sample task, so the eval stops whatever `fail_on_error`
+  and `score_on_error` say, also when a solver caught the error. The error
+  handler in `_task_run_sample_attempt` gives an attempt whose writer failed
+  no retry and no score (`SampleRecordWriter.failed`), also when the solver
+  raised another error in its place, as a bridged agent does with the error
+  reply of its model request. Without this, a retry would end the attempt
+  without `close()`.
+- The eval closing record is written after the `.eval` file is finished, so
+  when its write cannot be confirmed, `TaskLogger.log_finish` logs a warning
+  with the eval id and the error, and keeps the eval's status. The checker
+  lists the eval as `stopped` and inconclusive if the record is absent. After
+  a lost response (the put reached S3 and the retry got a 412), the record
+  exists and the checker reports nothing.
+
+A rescore's failed write raises from `score_async`, so the rescore stops
+with no closing record and is listed as `stopped`.
 
 An event that the sample buffer cannot insert does not reach the store. The
 transcript logs the error and the sample goes on, and the checker then
@@ -445,8 +478,11 @@ unless a later eval whose prior-eval chain includes its eval closed it.
 The store tests run each of these end to end against moto and check them with
 0 findings:
 
-- `retry_on_error`: the failed attempt has no closing record and is listed
-  as `stopped` (`test_retry_on_error_has_no_findings`).
+- Each supported setup, once honestly and once with a failed store write at
+  each of its boundaries (`test_supported_setup_has_no_findings`,
+  `test_supported_setup_failed_write_stops_or_is_inconclusive`). With
+  `retry_on_error`, the failed attempt has no closing record and is listed
+  as `stopped`.
 - `task_retry_attempts`, `eval_retry`, and a retry of a retry
   (`test_task_retry_attempts_has_no_findings`, `test_eval_retry_has_no_findings`). The
   tests assert each eval's `logged` list.
@@ -478,12 +514,12 @@ not yet known whether the path gives a finding.
 
 | Path | Code | Honest run gives | Test |
 |---|---|---|---|
-| Finish | `_eval/task/run.py`, `_tamper_evident/_writer.py` | nothing | `test_plain_eval_has_no_findings`, `test_agent_eval_has_no_findings` |
-| Sample or eval error, `retry_on_error` | `_eval/task/run.py` | nothing; lists the failed attempt as `stopped` | `test_retry_on_error_has_no_findings` |
+| Each supported setup (plain, host tools, sandbox tools, `sandbox_agent_bridge()` with no bridged tools, `retry_on_error`, `eval_retry`, `eval_set` retry, rescore append and overwrite) | see [Supported setups](#supported-setups) | nothing; `retry_on_error` lists the failed attempt as `stopped` | `test_supported_setup_has_no_findings`, `test_agent_eval_has_no_findings` |
 | Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_tamper_check.py` | nothing | `test_deep_metadata_has_no_findings` |
 | Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | `event_mismatch`; with sample or score metadata about 251 deep, an eval error (the closing record cannot be written) | none |
 | Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_tamper_check.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off gives no finding | none: one manual run (MockLLM, 60 tool calls; 234 gives no finding) |
-| Failed store write | `_tamper_evident/_writer.py` | `unstored_sample`; nothing (the attempt `stopped`, the sample not logged) when the sample's last writes in `close()` fail; the eval `stopped` for the eval closing record | `test_failed_write_stops_eval`, `test_failed_sample_closing_write_stops_eval`, `test_failed_eval_closing_write_warns` |
+| Failed store write, at each boundary of each supported setup | `_tamper_evident/_writer.py`, `_eval/task/run.py` | nothing: the eval stops and the sample is inconclusive; for the eval closing record, the eval is inconclusive; a rescore stops | `test_supported_setup_failed_write_stops_or_is_inconclusive`, `test_failed_write_stops_eval_whatever_fail_on_error` |
+| Unsupported setup (`log_format="json"`, `log_samples` or `log_realtime` off, checkpoints, sentinel, bridged tools) | `log/_tamper_evident/_supported.py` | refused with one error | `test_unsupported_setup_refused` |
 | Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
 | Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `unstored_sample` (and the eval `stopped`) when it stays | `test_eval_retry_of_crashed_log` |
@@ -497,11 +533,9 @@ not yet known whether the path gives a finding.
 | Viewer edit (`edit_eval_log`, tags and metadata, header only) | `_view/common.py:387` | nothing expected: changes only `log_updates`, which is not compared | none: known gap |
 | Viewer delete (`delete_log`) | `_view/common.py:520` | `missing_eval_file` | `test_delete_eval_file[viewer]` |
 | Mid-run config update (`inspect ctl config`) | `_eval/task/log.py:1111`, `log/_recorders/eval.py:285` | nothing expected: `config_updates` is written before the eval closing record and is not compared | none: known gap |
-| Eval with `log_format="json"` | `log/_recorders/json.py` | `missing_eval_file`: the checker reads only `.eval` files | `test_json_log_format_has_findings` |
 | `inspect log convert` `.eval` to `.eval` | `log/_convert.py:104` | nothing expected | none: known gap |
 | `inspect log convert-chunked` | `_cli/log.py:232`, `log/_recorders/chunked/convert.py:170` | `unstored_sample` for each chunk member, `missing_sample` for each sample | `test_convert_chunked_has_findings` |
 | Shard merge (`merge_eval_log_shards()`, `inspect log merge-shards`) | `log/_shards/_api.py:77`, `_cli/log_merge_shards.py` | `unstored_eval`: the merged log has an eval id of its own (see Not handled in [Known limits](#known-limits)); with `delete_shards` (`--delete-shards`, which `eval_set()` tells users to run), also `missing_eval_file` for each deleted shard | `test_shard_merge_has_findings` |
-| Checkpoint resume | none | not checked (see Not handled in [Known limits](#known-limits)) | none |
 
 `Transcript._event_updated` callers. A caller that updates a pending event
 gives nothing; one that updates a complete event can give
@@ -512,10 +546,10 @@ gives nothing; one that updates a complete event can give
 | `model/_model.py:1403` (timing) | nothing: same record | `test_agent_eval_has_no_findings`, `test_samples_at_once_have_no_findings` |
 | `model/_model.py:1455` (sidecar `act_on_judgment`) | undetermined | none |
 | `_sentinel/_sidecar/_judging.py:98` | undetermined | none |
-| `_sentinel/_dispatch.py:411` (`covered_message`) | `late_event_version` | `test_bridged_human_decision_against_tamper_evident_store` |
-| `agent/_bridge/types.py:728` (`message_id`) | `late_event_version` when tools are called one at a time | `test_host_tools_against_tamper_evident_store[serial]` |
+| `_sentinel/_dispatch.py:411` (`covered_message`) | refused: the sentinel is not a supported setup | none |
+| `agent/_bridge/types.py:728` (`message_id`) | refused: bridged tools are not a supported setup | none |
 | `agent/_bridge/util.py:1866` (`agent_tool_call_ids`) | undetermined | none |
-| `agent/_bridge/sandbox/host_tool.py:451` | nothing: pending | `test_host_tools_against_tamper_evident_store` |
+| `agent/_bridge/sandbox/host_tool.py:451` | refused: bridged tools are not a supported setup | none |
 | `model/_call_tools.py:595, 643, 732, 787, 855` | nothing: pending | 643: `test_agent_eval_has_no_findings`; others (cancel, timeout) none: known gap |
 | `model/_model.py:2759` (an error clears pending) | nothing expected | none: known gap |
 | `model/_stream.py:396, 509` | nothing: pending | `test_streaming_eval_has_no_findings` |
@@ -532,7 +566,7 @@ these cases. This section has the full text.
 
 - **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the checker reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the checker reports `missing_sample`. Each attempt and eval with no closing record is also listed as `stopped`, and the checker still checks every record that it wrote.
 
-- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is still in the `.eval` file with its error, so the checker reports `unstored_sample` for a run that was not changed. If the failed write is one of the sample's last writes, in `close()` (its last rows or its closing record), the sample is not logged and the eval stops with status `error`. Its eval closing record is written, and the checker lists the attempt as `stopped` with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) is listed as `stopped`.
+- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is not logged and the eval stops with status `error` (see [Failures](#failures)). Its eval closing record is written, and the checker lists the attempt as `stopped` and the sample as inconclusive, with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) is listed as `stopped` and inconclusive.
 
 - **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `unstored_sample` for each of those samples, and the crashed eval is listed as `stopped`. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then gives no finding (`test_eval_retry_of_crashed_log`).
 
@@ -604,7 +638,8 @@ Stopped runs:
 
 - A `stopped` line can be an honest cancel or crash, or a compromised host
   that stopped writing. The checker does not decide, and the same applies
-  to `not_logged`. A stopped attempt's events, and a stopped eval's status,
+  to `not_logged`. A failed store write, and a failed write of the eval
+  closing record, also leave the sample or the eval inconclusive. A stopped attempt's events, and a stopped eval's status,
   stats and results, are not compared with the `.eval` file.
 - A retry that stops while it runs a sample again can keep the earlier
   eval's copy. The checker compares that copy with the nearest earlier
@@ -653,13 +688,6 @@ Rescores:
 
 Honest runs that give a finding:
 
-- A failed write to the store during a sample gives `unstored_sample`. In
-  a retry that runs a sample again that the prior eval closed with an error,
-  it gives `event_mismatch` "(reused from ...)" instead, because the retry's
-  copy has no closed attempt. A failure of the sample's last writes, in
-  `close()`, gives neither: the sample is not logged.
-- A failed write of the eval closing record, after the `.eval` file is
-  finished, lists the eval as `stopped`.
 - A recovered log of a crashed eval that stays (`inspect log recover`, a
   failed `eval_retry`, `incomplete_action="error"`, or an `eval_set` retry
   with `retry_cleanup=False`) gives `unstored_sample` for the samples
@@ -674,18 +702,12 @@ Honest runs that give a finding:
   error), or that skips the buffer because a worker thread logged a warning
   during the sample, never reaches the store. The checker reports
   `event_mismatch`.
-- A scaffold that calls bridged host tools one at a time gives
-  `late_event_version` (see [Answers, 1](#1-no-legitimate-late-event-versions)).
-- A `human()` decision at an agent bridge's `tool_call` stage for a bridged
-  host tool gives `late_event_version` (same section).
 - `inspect log exclude`, `inspect log zero` and `edit_score()` give
   `event_mismatch` (the score edit event) for each sample they change
   (`test_log_change_after_run`).
 - `inspect log convert-chunked` gives `unstored_sample` for each chunk
   member and `missing_sample` for each sample
   (`test_convert_chunked_has_findings`).
-- An eval run with `log_format="json"` gives `missing_eval_file`
-  (`test_json_log_format_has_findings`).
 - A merged shard log gives `unstored_eval`, and with `delete_shards`
   (`inspect log merge-shards --delete-shards`) also `missing_eval_file` for
   each deleted shard (`test_shard_merge_has_findings`).
@@ -693,8 +715,6 @@ Honest runs that give a finding:
 Not handled:
 
 - Merged shard logs, and samples removed during the run.
-- Checkpoint resume: the checker does not check a resumed sample's
-  restored state against the earlier eval's records.
 - Cost of a check: the checker reads every record of every eval under the
   prefix, with one S3 request per record.
 - A forged event row that is not JSON, or not a JSON object, and that a
@@ -726,35 +746,34 @@ No late version was found in:
   run at once.
 - `test_streaming_eval_has_no_findings`: pending model versions with partial
   output, then the complete version.
-- `test_host_tools_against_tamper_evident_store[parallel]`: bridged host tools
-  called two at a time.
+- `test_supported_setup_has_no_findings[bridge]`: an agent in a Docker
+  sandbox that sends two chat completions through `sandbox_agent_bridge()`.
 - A timing script, not in the branch: 40 samples per run.
 
 The model event's second complete version (timing fields set and the event
 sent again) was in the same record as the first in every run.
 
 Five callers update an event after it may have been stored complete. Two
-give `late_event_version` in a run; three are undetermined (the sidecar
-bullet covers two of them):
+give `late_event_version` in an honest run, and the store refuses both
+setups (see [Supported setups](#supported-setups)). Three are undetermined
+(the sidecar bullet covers two of them):
 
-- **Bridge `message_id`.** `agent/_bridge/types.py` sets the tool event's
-  `message_id` when the scaffold's next request arrives. When the scaffold
-  calls bridged host tools one at a time, the second call's boundary stores
-  the first call complete, and the update comes in the next record.
-  `test_host_tools_against_tamper_evident_store[serial]` gets 2
-  `late_event_version` findings, one per round. Parallel calls finish
-  before the next request, so the update is in the same record.
-- **Sentinel `covered_message`.** `_record_covered`
+- **Bridge `message_id`** (refused: bridged tools). `agent/_bridge/types.py`
+  sets the tool event's `message_id` when the scaffold's next request
+  arrives. When the scaffold calls bridged host tools one at a time, a
+  boundary before the second call stores the first call complete, and the
+  update comes in the next record: one `late_event_version` per round.
+  Parallel calls finish before the next request, so the update is in the
+  same record.
+- **Sentinel `covered_message`** (refused: the sentinel). `_record_covered`
   (`_sentinel/_dispatch.py`) sets `covered_message` on a `human()`
   decision's `SentinelEvent` at an agent bridge's `tool_call` stage when a
   later request carries the tool's result. A `SentinelEvent` has no pending
-  state, and the boundary that `_execute_granted` (`host_tool.py`) runs
-  before a bridged host tool has already stored it, so the update comes in a
-  later record. `test_bridged_human_decision_against_tamper_evident_store`
-  gets 1 `late_event_version`.
-- **Sentinel sidecar updates** (`_sentinel/_sidecar/_judging.py:98`, and
-  the output update after `act_on_judgment` in `model/_model.py:1455`).
-  Not run.
+  state, so a boundary before the bridged host tool stores it complete, and
+  the update comes in a later record.
+- **Sentinel sidecar updates** (refused: the sentinel;
+  `_sentinel/_sidecar/_judging.py:98`, and the output update after
+  `act_on_judgment` in `model/_model.py:1455`). Not run.
   `count_judging_as_waiting` and the sidecar output update run after the
   generate call awaits the sidecar's decision. No boundary of the same agent
   falls in between, but a boundary of another sub-agent of the same sample
@@ -898,8 +917,8 @@ If-None-Match policy can only be checked on real AWS.
 - The `--tamper-evident-store` flag of `inspect eval`: it is passed through
   and type-checked, but no test runs a CLI eval with it. The rescore tests
   run `inspect score --tamper-evident-store`.
-- The sentinel sidecar, sandboxed bridged agents (the bridge runs in
-  process), checkpoint resume, and large model inputs.
+- Large model inputs. The sentinel, bridged tools and checkpoints are
+  refused with the store, so no test runs them with it.
 - The cross-account setup in the user docs.
 - The known gaps in [Paths that write or change a log](#paths-that-write-or-change-a-log),
   each expected to give nothing: `uninvalidate_samples()`, the viewer's
@@ -916,6 +935,7 @@ Run the tests from the repo root:
 
 ```bash
 pytest tests/log/test_tamper_evident_store.py tests/log/test_tamper_evident_store_contract.py
+pytest --runslow -k bridge tests/log/test_tamper_evident_store.py  # needs Docker
 INSPECT_ASYNC_BACKEND=trio pytest tests/log/test_tamper_evident_store.py
 pytest tests/log/test_tamper_evident_store.py tests/log/test_tamper_evident_store_contract.py --runtrio
 pytest tests/agent/test_bridge_approval.py -k tamper_evident_store
