@@ -1,12 +1,18 @@
+import json
 from pathlib import Path
 
+import pytest
+
+from inspect_ai import Task, eval
 from inspect_ai._util.version import has_required_version
 from inspect_ai.analysis._dataframe.columns import parse
 from inspect_ai.analysis._dataframe.samples.columns import (
     SampleColumn,
     SampleSummary,
 )
+from inspect_ai.analysis._dataframe.samples.extract import sample_path_reads_metadata
 from inspect_ai.analysis._dataframe.samples.table import samples_df
+from inspect_ai.dataset import Sample
 
 LOGS_DIR = Path(__file__).parent / "test_logs"
 
@@ -44,3 +50,41 @@ def test_sample_full_inferred_from_path() -> None:
     assert SampleColumn(
         "completion", path=parse("output.completion")
     )._full == has_required_version("jsonpath-ng", "1.9.0")
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        SampleColumn("long_text", path="metadata.long_text"),
+        SampleColumn("long_text", path=parse("metadata.long_text")),
+        SampleColumn("all_metadata", path="metadata"),
+    ],
+)
+def test_sample_param_full_reads_custom_metadata_columns(
+    tmp_path: Path, column: SampleColumn
+) -> None:
+    long_text = "x" * 2000
+    log = eval(
+        Task(dataset=[Sample(input="hi", metadata={"long_text": long_text})]),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+    )[0]
+
+    df = samples_df(log.location, columns=SampleSummary + [column], full=True)
+
+    value = df[column.name].iloc[0]
+    if column.name == "all_metadata":
+        value = json.loads(value)["long_text"]
+    assert value == long_text
+
+
+def test_sample_path_reads_metadata() -> None:
+    assert sample_path_reads_metadata("metadata")
+    assert sample_path_reads_metadata("metadata.long_text")
+    assert sample_path_reads_metadata("metadata['long text']")
+    assert sample_path_reads_metadata(parse("metadata.long_text"))
+    assert sample_path_reads_metadata("(metadata).long_text")
+    assert not sample_path_reads_metadata("metadata_extra")
+    assert not sample_path_reads_metadata("output.completion")
+    assert not sample_path_reads_metadata(None)
