@@ -74,6 +74,14 @@ def test_claude_47_reasoning_effort_emits_adaptive_output_config():
     }
 
 
+@pytest.mark.parametrize("family", ["anthropic.claude-sonnet-4.5", "claude-4-5-sonnet"])
+def test_bedrock_reads_a_gateway_spelling_of_a_claude_family(family: str) -> None:
+    """A family name as `set_model_info` may register it is the release it names."""
+    api = _make_api(family)
+    config = GenerateConfig(reasoning_effort="high", max_tokens=32_000)
+    assert api.reasoning_config(config)["thinking"]["type"] == "enabled"
+
+
 def test_claude_46_reasoning_effort_emits_adaptive():
     api = _make_api(CLAUDE_46)
     config = GenerateConfig(reasoning_effort="medium")
@@ -215,14 +223,6 @@ def test_gpt_oss_reasoning_effort_clamped_to_low_medium_high(
     """gpt-oss accepts only low/medium/high; 'none' sends nothing (#5933)."""
     api = _make_api(GPT_OSS)
     assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == expected
-
-
-@pytest.mark.parametrize("family", ["anthropic.claude-sonnet-4.5", "claude-4-5-sonnet"])
-def test_bedrock_reads_a_gateway_spelling_of_a_claude_family(family: str) -> None:
-    """A family name as `set_model_info` may register it is the release it names."""
-    api = _make_api(family)
-    config = GenerateConfig(reasoning_effort="high", max_tokens=32_000)
-    assert api.reasoning_config(config)["thinking"]["type"] == "enabled"
 
 
 # --- reasoning_effort + reasoning_tokens precedence -----------------------
