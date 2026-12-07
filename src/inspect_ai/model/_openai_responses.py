@@ -268,6 +268,21 @@ class ResponsesModelInfo(Protocol):
         ...
 
 
+def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> bool:
+    """Whether the model reasons at this `reasoning_effort`.
+
+    While it does, the API rejects sampling params (`temperature`, `top_p`,
+    logprobs) on both the Responses and Chat Completions APIs.
+    """
+    return model_info.always_reasons() or (
+        model_info.is_gpt_5_plus()
+        and (
+            effort not in [None, "none"]
+            or (effort is None and model_info.reasons_by_default())
+        )
+    )
+
+
 def _extract_compaction_from_content_data(
     content: str | list[Content],
 ) -> ResponseCompactionItemParamParam | None:

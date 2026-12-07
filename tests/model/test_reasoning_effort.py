@@ -732,6 +732,16 @@ def test_openai_responses_reasoning_mode_composes_with_effort():
     assert params["reasoning"]["effort"] == "high"
 
 
+@pytest.mark.parametrize("model_name,sent", [("gpt-5.4", False), ("gpt-4.1", True)])
+def test_openai_responses_pro_mode_drops_sampling_params(model_name, sent):
+    # from gpt-5.1, pro mode reasons whatever the effort
+    params = _responses_params_for(
+        model_name,
+        GenerateConfig(reasoning_mode="pro", reasoning_effort="none", top_p=0.9),
+    )
+    assert ("top_p" in params) is sent
+
+
 # -- OpenAI Responses `reasoning` object in extra_body --
 
 

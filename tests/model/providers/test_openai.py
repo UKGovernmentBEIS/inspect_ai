@@ -222,6 +222,102 @@ async def test_openai_temperature_dropped_for_default_reasoning_models(
 
 
 @skip_if_no_openai
+def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
+    """The Chat Completions request params the `openai` provider builds."""
+    from inspect_ai.model._providers.openai import OpenAIAPI
+    from inspect_ai.model._providers.openai_completions import (
+        completion_params_completions,
+    )
+
+    api = OpenAIAPI(model_name=model_name, api_key="test-key", responses_api=False)
+    return completion_params_completions(api, GenerateConfig(**config), tools=False)
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,sent",
+    [
+        ("gpt-4.1", None, True),
+        ("gpt-4.1", "low", True),
+        ("gpt-5.4", None, True),
+        ("gpt-5.4", "none", True),
+        ("gpt-5.4", "low", False),
+        ("gpt-5.5", None, False),
+        ("gpt-5.5", "none", True),
+        ("gpt-6.2-sol", "low", False),
+        ("o3", None, False),
+        ("bedrock/gpt-5.6-sol", None, False),
+    ],
+)
+def test_chat_completions_sampling_params_dropped_while_reasoning(
+    model_name: str, effort: str | None, sent: bool
+) -> None:
+    """The API rejects them while the model reasons, as on the Responses API."""
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        params = _chat_completions_params(
+            model_name,
+            top_p=0.9,
+            logprobs=True,
+            top_logprobs=2,
+            reasoning_effort=effort,
+        )
+
+    for param in ("top_p", "logprobs", "top_logprobs"):
+        assert (param in params) is sent
+        warned = any(f"'{param}'" in call.args[1] for call in mock_warn.call_args_list)
+        assert warned is not sent
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,sent,warns",
+    [
+        # OpenAI's Chat Completions API takes `max` for no model
+        ("gpt-5.4", "max", "xhigh", False),
+        ("gpt-5.6-sol", "max", "xhigh", True),
+        ("gpt-6.2-sol", "max", "xhigh", True),
+        ("gpt-5.6-sol", "xhigh", "xhigh", False),
+        # Bedrock's takes it from GPT-5.6
+        ("bedrock/gpt-5.5", "max", "xhigh", False),
+        ("bedrock/gpt-5.6-sol", "max", "max", False),
+    ],
+)
+def test_chat_completions_max_reasoning_effort(
+    model_name: str, effort: str, sent: str, warns: bool
+) -> None:
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        params = _chat_completions_params(model_name, reasoning_effort=effort)
+
+    assert params["reasoning_effort"] == sent
+    assert mock_warn.called is warns
+
+
+@skip_if_no_openai
+async def test_chat_completions_reasoning_model_with_sampling_params() -> None:
+    # `num_choices` selects Chat Completions, where gpt-5.5 reasons by default
+    # and the API rejects `top_p` and logprobs
+    model = get_model(
+        "openai/gpt-5.5",
+        config=GenerateConfig(num_choices=2, top_p=0.9, logprobs=True, top_logprobs=2),
+    )
+    output = await model.generate([ChatMessageUser(content="Say hello.")])
+    assert len(output.choices) == 2
+    assert output.completion
+
+
+@skip_if_no_openai
+async def test_chat_completions_max_reasoning_effort_live() -> None:
+    model = get_model(
+        "openai/gpt-5.6-luna",
+        responses_api=False,
+        config=GenerateConfig(reasoning_effort="max"),
+    )
+    output = await model.generate([ChatMessageUser(content="Say hello.")])
+    assert output.completion
+
+
 def test_openai_verbosity() -> None:
     log = eval(
         Task(dataset=[Sample(input="Please tell a story about toys.")]),
