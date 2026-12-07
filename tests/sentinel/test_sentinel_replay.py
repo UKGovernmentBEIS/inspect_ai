@@ -13090,6 +13090,41 @@ def test_native_checks_replay_under_a_span_id_provider_that_yields(
     }
 
 
+@protocol
+def r7_fails_a_call() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_call_whose_check_fails_is_logged_under_a_span_id_provider_that_yields(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, False)),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the failure cancels the sample before the failed call's tool span is
+    # allocated; the call is logged all the same, and replay rebuilds its step
+    [event] = [e for e in sample.events if isinstance(e, ToolEvent)]
+    assert event.function == "ordered_addition" and event.failed
+    assert [
+        (step.stage, step.step.call.id)
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == [("tool_call", event.id)]
+
+
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_replay(
     monkeypatch: pytest.MonkeyPatch,

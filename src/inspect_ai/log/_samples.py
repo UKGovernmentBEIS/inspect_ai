@@ -310,6 +310,10 @@ class ActiveSample:
         if self._interrupt_action is not None:
             self._fire_on_interrupt("user_cancel")
             tg.cancel_scope.cancel()
+        elif self._sentinel_failure is not None:
+            # kept while the sample initialized (a checked step in a sample
+            # hook), when there was no task group to cancel
+            tg.cancel_scope.cancel()
 
     def complete(self) -> None:
         self.completed = datetime.now(timezone.utc).timestamp()

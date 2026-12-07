@@ -2308,6 +2308,48 @@ def test_task_cleanup_runs_its_tools_after_a_sentinel_failure(failed: str) -> No
         assert checks == ["counted_addition", "counted_addition"]
 
 
+def test_a_sentinel_failure_in_an_attempt_start_hook_cancels_the_attempt() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleAttemptStart, hooks
+
+    checks: list[str] = []
+    progressed: list[str] = []
+
+    @hooks(name="d3_start_runs_a_tool", description="runs a tool at attempt start")
+    class StartRunsATool(Hooks):
+        async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+            await execute_tools(
+                [counted_call("at_start", 1, 2)], [counted_addition([])]
+            )
+
+    @solver
+    def carries_on() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await anyio.lowlevel.checkpoint()
+            progressed.append("solver")
+            return state
+
+        return solve
+
+    try:
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=carries_on(),
+            sentinel=[d3_fails_once(checks)],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_start_runs_a_tool", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the failure was kept before the attempt had a task group; the attempt
+    # is cancelled when it starts, so unchecked solver work stops too
+    assert checks == ["counted_addition"]
+    assert progressed == []
+
+
 def test_a_scaffold_that_catches_nothing_from_the_sentinel_is_unaffected() -> None:
     executed: list[str] = []
     agent_calls: list[list[ChatMessage]] = []

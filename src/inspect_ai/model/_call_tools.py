@@ -1114,8 +1114,11 @@ async def call_tool(
             selected = decision is not None and decision.action == "modify"
             if not selected and _changed_in_place(call, shown):
                 raise ToolApprovalError(_CHANGED_IN_PLACE)
-        except (SentinelFailure, ToolApprovalError, TerminateSampleError):
-            await record_pending_tool_event()
+        except (SentinelFailure, ToolApprovalError, TerminateSampleError) as ex:
+            # a sentinel failure has cancelled the sample (`fail_sample`):
+            # the failed call is still recorded, though its span may await
+            with anyio.CancelScope(shield=isinstance(ex, SentinelFailure)):
+                await record_pending_tool_event()
             raise
         if selected:
             if modified.function != shown.function:
