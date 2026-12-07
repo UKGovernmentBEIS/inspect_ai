@@ -10001,84 +10001,168 @@ def test_a_call_run_in_a_final_region_has_no_tool_steps() -> None:
     assert not [s for s in replay if s.stage.startswith("tool")]
 
 
-@solver
-def r7_makes_a_bridged_utility_call() -> Solver:
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        from inspect_ai.agent._bridge.context import (
-            AgentBridgeContext,
-            set_agent_bridge_context,
-        )
-        from inspect_ai.agent._bridge.types import AgentBridge
-        from inspect_ai.agent._bridge.util import bridge_generate
-
-        async def classifying(*args: Any) -> None:
-            set_agent_bridge_context(AgentBridgeContext("utility"))
-            return None
-
-        tools = [addition()]
-        output, _ = await bridge_generate(
-            AgentBridge(AgentState(messages=state.messages), filter=classifying),
-            get_model(),
-            state.messages,
-            tools,
-            None,
-            GenerateConfig(),
-            requested_model=None,
-        )
-        await execute_tools([*state.messages, output.message], tools)
-        state.output = await get_model().generate(state.messages)
-        return state
-
-    return solve
-
-
-def test_a_bridged_utility_call_replays_as_checked_as_it_ran() -> None:
-    replay = assert_replay_equals_live(
-        r7_makes_a_bridged_utility_call(),
-        outputs(call("addition", x=1, y=1), done()),
+def r7_classifies_the_first_request_as_utility() -> Any:
+    """A bridge request filter that classifies the scaffold's first request as utility and the rest as the root agent's."""
+    from inspect_ai.agent._bridge.context import (
+        AgentBridgeContext,
+        set_agent_bridge_context,
     )
+
+    requests = 0
+
+    async def classify(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: Any,
+        config: GenerateConfig,
+    ) -> None:
+        nonlocal requests
+        requests += 1
+        set_agent_bridge_context(
+            AgentBridgeContext("utility" if requests == 1 else "root")
+        )
+        return None
+
+    return classify
+
+
+def r7_bridged_utility_log(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[EvalLog, dict[str, Step]]:
+    """A bridged scaffold's log: a request classified as utility that calls a tool, then the agent's turn with its result."""
+    log, seen = scaffold_log(
+        backend,
+        monkeypatch,
+        r7_tool_calls(read("a.txt", "read_1")),
+        scaffold=openai_scaffold(filter=r7_classifies_the_first_request_as_utility()),
+    )
+    assert [
+        e.origin for e in logged_sample(log).events if isinstance(e, ModelEvent)
+    ] == ["utility", "agent"]
+    return log, seen
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_utility_call_replays_as_checked_as_it_ran(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, seen = r7_bridged_utility_log(backend, monkeypatch)
+    replay = assert_replay_rebuilds_bridge_steps(log, seen)
     # both calls are checked at their generate stages, and the utility call's
     # tool call at its tool stages, as live
     assert [s.stage for s in replay if s.stage.startswith("model")] == [
         "model_input",
         "model_output",
     ] * 2
-    assert [s for s in replay if s.stage.startswith("tool")]
+    assert sorted(s.stage for s in replay if s.stage.startswith("tool")) == [
+        "tool_call",
+        "tool_result",
+    ]
 
 
-def test_a_bridged_utility_call_replays_in_its_conversation_with_a_stored_timeline() -> (
-    None
-):
+def r7_conversations(replay: Sequence["ReplayStep"]) -> list[int]:
+    """Each step's conversation, numbered by first appearance (a stored timeline names its own)."""
+    named: dict[str, int] = {}
+    return [named.setdefault(s.step.conversation, len(named)) for s in replay]
+
+
+def r7_utility_wrappers(timeline: Timeline) -> list[TimelineSpan]:
+    """The spans a timeline made to hold one utility call each."""
+    from inspect_ai.event._timeline import is_utility_wrapper
+
+    found: list[TimelineSpan] = []
+
+    def walk(span: TimelineSpan) -> None:
+        for item in span.content:
+            if isinstance(item, TimelineSpan):
+                if is_utility_wrapper(item):
+                    found.append(item)
+                walk(item)
+
+    walk(timeline.root)
+    return found
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_bridged_utility_call_replays_in_its_conversation_with_a_stored_timeline(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log, seen = r7_bridged_utility_log(backend, monkeypatch)
+    stored = timeline_build(logged_sample(log).events)
+    # the timeline shows the utility call in a span of its own
+    assert len(r7_utility_wrappers(stored)) == 1
+    # the steps replayed with the stored timeline fall into the conversations
+    # they ran in: the utility call's with its agent's
+    live = r7_conversations(assert_replay_rebuilds_bridge_steps(log, seen))
+    assert set(live) == {0}
+    assert r7_conversations(replayed(log, timeline=stored)) == live
+
+
+@solver
+def r7_makes_an_agent_call_the_timeline_wraps(
+    kind: Literal["warm-up", "helper"],
+) -> Solver:
+    """A tool loop with a call recorded as `"agent"` that the timeline shows as utility: a warm-up (`max_tokens=1`), or a helper call under another system prompt."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        model = get_model()
+        tools = [addition()]
+        system = ChatMessageSystem(content="Add numbers.")
+        messages: list[ChatMessage] = [system, *state.messages]
+        if kind == "warm-up":
+            await model.generate(
+                [system, ChatMessageUser(content="warmup")],
+                config=GenerateConfig(max_tokens=1),
+            )
+        output = await model.generate(messages, tools)
+        result = await execute_tools([*messages, output.message], tools)
+        messages = [*messages, output.message, *result.messages]
+        if kind == "helper":
+            await model.generate(
+                [ChatMessageSystem(content="Title the session."), *state.messages]
+            )
+        state.output = await model.generate(messages, tools)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("kind", ["warm-up", "helper"])
+def test_an_agent_call_the_timeline_wraps_replays_in_its_conversation_with_a_stored_timeline(
+    kind: Literal["warm-up", "helper"],
+) -> None:
     seen: dict[str, Step] = {}
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
-        solver=r7_makes_a_bridged_utility_call(),
+        solver=r7_makes_an_agent_call_the_timeline_wraps(kind),
         sentinel=[r7_probe(seen, copies=True)],
     )
-    model = outputs(call("addition", x=1, y=1), done())
+    turn = call("addition", x=1, y=1)
+    model = (
+        outputs(done("."), turn, done())
+        if kind == "warm-up"
+        else outputs(turn, done("Adding"), done())
+    )
     [log] = eval(task, model=model)
     assert log.status == "success", log.error
     assert log.location
     [sample] = read_eval_log(log.location, resolve_attachments="full").samples or []
+    assert [e.origin for e in sample.events if isinstance(e, ModelEvent)] == [
+        "agent"
+    ] * 3
     stored = timeline_build(sample.events)
-    # the timeline shows the utility call in a span of its own
-    wrapped = [
-        span
-        for span in stored.root.content
-        if isinstance(span, TimelineSpan) and span.utility
-    ]
-    assert len(wrapped) == 1
-
-    def conversations(replay: list["ReplayStep"]) -> list[int]:
-        """Each step's conversation, numbered by first appearance (a stored timeline names its own)."""
-        named: dict[str, int] = {}
-        return [named.setdefault(s.step.conversation, len(named)) for s in replay]
-
-    # the steps replayed with the stored timeline fall into the conversations
-    # they ran in: the utility call's with its agent's
-    live = conversations(assert_logged_replay_equals_live(log, seen))
+    # the timeline shows the call in a span of its own
+    assert len(r7_utility_wrappers(stored)) == 1
+    # recorded as an agent turn, the call is checked in its agent's
+    # conversation, live and replayed with the stored timeline
+    live = r7_conversations(
+        assert_logged_replay_equals_live(
+            log, seen, inferred="the call is inferred as utility, so not a turn"
+        )
+    )
     assert set(live) == {0}
-    assert conversations(replayed(log, timeline=stored)) == live
+    assert r7_conversations(replayed(log, timeline=stored)) == live
 
 
 @scorer(metrics=[])
