@@ -235,7 +235,7 @@ def test_gpt_oss_reasoning_effort_clamped_to_low_medium_high(
         ("us.openai.gpt-6-luna", "none", "none"),
     ],
 )
-def test_gpt_reasoning_effort_sent_as_reasoning_effort_field(
+def test_gpt_reasoning_effort_sent_as_reasoning_effort(
     model_name: str,
     effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     expected: str,
@@ -661,7 +661,7 @@ async def test_bedrock_forced_tool_choice_wiring(
 # field, so one might expect the second request of a tool loop to fail with
 # thinking actually enabled. Live runs show it works; these tests pin that.
 
-from test_helpers.utils import skip_if_no_bedrock  # noqa: E402
+from test_helpers.utils import skip_if_no_bedrock, skip_if_trio  # noqa: E402
 
 from inspect_ai.model import ChatMessageTool, ChatMessageUser, get_model  # noqa: E402
 from inspect_ai.tool import ToolChoice, ToolInfo  # noqa: E402
@@ -1063,6 +1063,24 @@ async def test_claude_sampling_params_dropped_when_rejected(
 
 
 @pytest.mark.anyio
+@skip_if_trio
+@skip_if_no_bedrock
+async def test_bedrock_gpt_reasoning_effort_none_turns_reasoning_off() -> None:
+    """Converse reads the field: this problem takes over 1,000 output tokens at the default effort."""
+    model = get_model(
+        "bedrock/us.openai.gpt-5.6-sol",
+        config=GenerateConfig(reasoning_effort="none"),
+    )
+    output = await model.generate(
+        "Count the ordered triples (a, b, c) of positive integers with a < b < c, "
+        "a + b + c = 60, gcd(a, b, c) = 1 and abc divisible by 7. "
+        "Reply with only the number."
+    )
+    assert output.usage is not None and output.usage.output_tokens < 100
+
+
+@pytest.mark.anyio
+@skip_if_trio
 @skip_if_no_bedrock
 @pytest.mark.parametrize(
     "model_name,effort",

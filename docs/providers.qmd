@@ -670,6 +670,8 @@ If you are using Anthropic models on Bedrock, you can alternatively use the [Ant
 
 For Claude, the `bedrock` provider uses the same default `max_tokens` as the `anthropic` provider: 32,000 (4,096 for Claude 3 and 3.5) plus room for thinking, capped per model. Bedrock [deducts `max_tokens` from your token quota](https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-token-burndown.html) when each request starts and returns what goes unused, so set `--max-tokens` lower if short answers hit your tokens-per-minute quota. Without streaming, Converse returns nothing until the response is complete, so Claude requests for more than 4,096 output tokens get a 3,600-second read timeout, as AWS recommends (`-M read_timeout=<seconds>` to change it).
 
+For OpenAI GPT models (GPT-5 and later), which reason by default, the `bedrock` provider sends no output limit, as the `openai` provider does; set `--max-tokens` to cap output and cost. Their read timeout defaults to 900 seconds (`-M read_timeout=<seconds>` to change it).
+
 ### Amazon Ergo {#amazon-ergo-on-bedrock}
 
 [Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) is served only through cross-Region inference profiles, so use `global.amazon.ergo-1.0` or `us.amazon.ergo-1.0`:

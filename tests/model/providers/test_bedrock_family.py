@@ -47,6 +47,8 @@ from inspect_ai.model._providers._bedrock_family import (
         ("us.openai.gpt-5.6-sol", GPT),
         ("global.openai.gpt-6.2-astra", GPT),
         ("openai.gpt-5.4", GPT),
+        # an earlier GPT has no reasoning setting
+        ("openai.gpt-4.1", UNRECOGNIZED),
         ("us.deepseek.r1-v1:0", UNRECOGNIZED),
         (
             "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
