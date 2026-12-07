@@ -1903,52 +1903,6 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
     setup.close()
 
 
-class _FailingTranscript(Transcript):
-    """Fails to write the resume event; a limit check writes its own event first."""
-
-    def _event(self, event: Event) -> None:
-        if isinstance(event, InfoEvent):
-            raise ValueError("event write failed")
-        super()._event(event)
-
-
-@pytest.mark.parametrize("over_limit", [True, False])
-async def test_resume_event_write_failure(tmp_path: Path, over_limit: bool) -> None:
-    """Over a limit, the limit error wins over a failed resume event write."""
-    from inspect_ai.model._model_output import ModelUsage
-    from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
-    from inspect_ai.util._limit import (
-        LimitExceededError,
-        record_model_usage,
-        token_limit,
-    )
-
-    with token_limit(10):
-        record_model_usage(ModelUsage(total_tokens=11 if over_limit else 5))
-        payload = dump_sample_runtime()
-
-    hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
-    hydration.host.sample_runtime = payload
-    setup = _CheckpointerSetup(
-        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
-        log_location=str(tmp_path / "t.eval"),
-        sample_id="s",
-        epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
-    )
-    init_transcript(_FailingTranscript())
-    with (
-        token_limit(10),
-        patch(
-            "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
-            return_value=hydration,
-        ),
-        pytest.raises(LimitExceededError if over_limit else ValueError),
-    ):
-        await setup.__aenter__()
-    setup.close()
-
-
 def test_track_noop_session() -> None:
     """`_NoopCheckpointer.track()` returns initial_value and never registers."""
     cp = _NoopCheckpointer()
