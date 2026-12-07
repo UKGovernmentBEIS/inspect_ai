@@ -464,8 +464,11 @@ def test_bedrock_http_log_message_redacts_url_credentials(
                 "url": "https://user:SECRET@bedrock.test/model/m/converse?key=SECRET",
             }
         )
+        # a response with no url is logged without one
+        hooks.converse_response_received(response_dict={"status_code": 200})
     assert (
         "POST https://<redacted>@bedrock.test/model/m/converse?<redacted> - 200"
         in caplog.text
     )
+    assert "POST  - 200" in caplog.text
     assert "SECRET" not in caplog.text

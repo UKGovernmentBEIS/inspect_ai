@@ -115,8 +115,8 @@ class HttpHooks:
         # reporting retries: hooks are constructed in provider __init__s,
         # *before* get_model() stamps `qualified_model_name` on the instance,
         # so the name can't be captured here. None (e.g. a bare ModelAPI used
-        # outside get_model) leaves retries
-        # unattributed in the throughput registry.
+        # outside get_model) leaves retries unattributed in the throughput
+        # registry.
         self._api = api
 
     def _start_request(self) -> str:
