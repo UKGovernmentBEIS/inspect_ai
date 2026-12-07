@@ -3629,6 +3629,10 @@ async def _task_run_sample_attempt(
                                         "cancellation (not a sample limit, an operator "
                                         "interrupt, or an eval cancel)"
                                     ) from solver_cancel
+                                # a solver that caught a failed store write
+                                # still ends with it, so it is not scored
+                                if sample_record_writer is not None:
+                                    sample_record_writer.raise_if_failed()
                             except Exception as ex:
                                 raise_unwrapped(ex, inner_exception(ex))
                             finally:

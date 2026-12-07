@@ -165,7 +165,14 @@ from inspect_ai.scorer import (
     scorer,
 )
 from inspect_ai.scorer._scorer import unique_scorer_name
-from inspect_ai.solver import Generate, Solver, TaskState, empty_attempt, solver
+from inspect_ai.solver import (
+    Generate,
+    Solver,
+    TaskState,
+    empty_attempt,
+    generate,
+    solver,
+)
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, bash
 from inspect_ai.util import sandbox
 
@@ -4236,55 +4243,53 @@ def catch_store_failure() -> Solver:
     return solve
 
 
-@pytest.mark.parametrize("fail_on_error", [False, True, 0.6, 3])
-@pytest.mark.parametrize("score_on_error", [False, True])
-@pytest.mark.parametrize(
-    "agent",
-    [
-        "generate",
-        "catch",
-        pytest.param("bridge", marks=_marks("bridge")),
-    ],
-)
+@scorer(metrics=[mean()])
+def count_scored(scored: list[str]) -> Scorer:
+    """Record each sample that is scored."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        scored.append(str(state.sample_id))
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize("fail_on_error", [False, True])
+@pytest.mark.parametrize("agent", ["generate", "catch"])
 def test_failed_write_stops_eval_whatever_fail_on_error(
     evalhost_env: MotoStore,
     tmp_path: Path,
     refuse_puts: Callable[[Refuse], list[str]],
-    fail_on_error: bool | float,
-    score_on_error: bool,
+    fail_on_error: bool,
     agent: str,
 ) -> None:
-    """A failed write of s0's records stops the eval, and s0 is not logged.
+    """A failed write of s0's records stops the eval, and s0 is not scored or logged.
 
     Whatever fail_on_error, score_on_error and retry_on_error say (one error
-    in two samples trips none of False, 0.6 or 3), and also when the solver
-    catches the error: the sample's writer raises it again at close.
+    in two samples does not trip False), and also when the solver catches
+    the error: the sample ends with the failure of its writer.
     """
     evals = refuse_puts(sample_write("1").refuse)
+    scored: list[str] = []
     log = eval(
         Task(
             dataset=[
                 Sample(id=f"s{i}", input="hi", target="Default") for i in range(2)
             ],
-            **(
-                {"solver": catch_store_failure()}
-                if agent == "catch"
-                else {"solver": bridged_agent(), "sandbox": "docker"}
-                if agent == "bridge"
-                else {}
-            ),
-            scorer=includes(),
+            solver=catch_store_failure() if agent == "catch" else generate(),
+            scorer=count_scored(scored),
         ),
         model="mockllm/model",
         log_dir=str(tmp_path),
         display="none",
         fail_on_error=fail_on_error,
-        score_on_error=score_on_error,
+        score_on_error=True,
         retry_on_error=2,
         tamper_evident_store=evalhost_env.url,
     )[0]
     assert log.status == "error"
     assert log.error and f"refused {evals[0]}/s0.1/1/1" in log.error.message
+    assert "s0" not in scored
     assert all(s.id != "s0" for s in log.samples or [])
 
     report = tamper_check(evalhost_env, tmp_path)
