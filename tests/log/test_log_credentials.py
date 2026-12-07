@@ -28,7 +28,7 @@ from inspect_ai.model._model_config import (
     model_config_to_model,
     model_to_model_config,
 )
-from inspect_ai.model._providers.util.hooks import HttpxHooks
+from inspect_ai.model._providers.util.hooks import ConverseHooks, HttpxHooks
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
 from inspect_ai.tool._tool_info import REDACTED
@@ -434,7 +434,7 @@ def test_model_args_without_credentials_are_recorded_as_before() -> None:
     }
 
 
-async def test_http_log_message_redacts_base_url_credentials(
+async def test_http_log_message_redacts_url_credentials(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     client = httpx2.AsyncClient(
@@ -442,6 +442,30 @@ async def test_http_log_message_redacts_base_url_credentials(
     )
     HttpxHooks(client)
     with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
-        await client.get("https://user:SECRET@example.test/v1/models")
-    assert "GET https://<redacted>@example.test/v1/models" in caplog.text
+        await client.get("https://user:SECRET@example.test/v1/models?key=SECRET#SECRET")
+        await client.get("https://example.test/v1/models")
+    assert (
+        "GET https://<redacted>@example.test/v1/models?<redacted>#<redacted>"
+        in caplog.text
+    )
+    # a URL with nothing to redact is logged as given
+    assert "GET https://example.test/v1/models " in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_bedrock_http_log_message_redacts_url_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    hooks = ConverseHooks.__new__(ConverseHooks)
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        hooks.converse_response_received(
+            response_dict={
+                "status_code": 200,
+                "url": "https://user:SECRET@bedrock.test/model/m/converse?key=SECRET",
+            }
+        )
+    assert (
+        "POST https://<redacted>@bedrock.test/model/m/converse?<redacted> - 200"
+        in caplog.text
+    )
     assert "SECRET" not in caplog.text
