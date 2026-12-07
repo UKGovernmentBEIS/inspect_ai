@@ -80,6 +80,7 @@ from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.util._json import json_schema_dump, json_schema_to_base_model
+from inspect_ai.util._limit import usage_reported
 
 from .._generate_config import GenerateConfig, normalized_batch_config
 from .._model_output import (
@@ -284,7 +285,7 @@ class GrokAPI(ModelAPI):
         (e.g. `sherlock-think`) that match none of the known naming
         conventions. Treat any such unrecognized name as the latest model so it
         gets frontier behavior. Mirrors OpenAI's `is_latest_model()` and
-        Anthropic's `is_claude_latest()`.
+        the Anthropic provider's unlisted releases.
         """
         name = self.model_family().lower()
         if any(token in name for token in _NON_GENERATIVE_TOKENS):
@@ -381,6 +382,11 @@ class GrokAPI(ModelAPI):
             filter=_grok_media_filter,
         )
 
+        # what a stream delivered before it ended or failed: whether any output
+        # arrived, and the last usage it reported (xai_sdk's accumulator copies
+        # every chunk's usage, so a later chunk without usage would zero it)
+        stream_output = False
+        stream_usage: ModelUsage | None = None
         try:
             if self._batcher:
                 # Batch requests carry response_format/schema to xAI; parse() is only
@@ -411,6 +417,14 @@ class GrokAPI(ModelAPI):
                         streamed_response: Response | None = None
                         async for streamed_response, chunk in chat.stream():
                             await _report_grok_stream_chunk(chunk)
+                            stream_output = stream_output or _grok_chunk_has_output(
+                                chunk
+                            )
+                            chunk_usage = _model_usage_from_sampling_usage(
+                                chunk.proto.usage
+                            )
+                            if usage_reported(chunk_usage):
+                                stream_usage = chunk_usage
                         if streamed_response is None:
                             raise NoStreamDataError(
                                 "No response chunks received from streaming "
@@ -425,23 +439,30 @@ class GrokAPI(ModelAPI):
                 MessageToDict(chat_response._proto), time.monotonic() - start_time
             )
 
-            # return
-            return self._model_output_from_response(chat_response, tools), model_call
+            output = self._model_output_from_response(chat_response, tools)
+            if stream_usage is not None:
+                output.usage = stream_usage
+            return output, model_call
         except grpc.RpcError as ex:
             model_call.set_error(
                 {"error": {"code": str(ex.code()), "details": ex.details()}},
                 time.monotonic() - start_time,
             )
+            converted: ModelOutput | Exception
             if ex.code() == grpc.StatusCode.PERMISSION_DENIED:
                 handled = self._handle_grpc_permission_denied(ex)
                 if handled:
-                    return handled, model_call
+                    converted = handled
                 else:
                     raise ex
             elif ex.code() == grpc.StatusCode.INVALID_ARGUMENT:
-                return self._handle_grpc_bad_request(ex), model_call
+                converted = self._handle_grpc_bad_request(ex)
             else:
                 raise ex
+            if isinstance(converted, ModelOutput):
+                converted.usage = stream_usage
+                converted._rejection = not stream_output and stream_usage is None
+            return converted, model_call
 
     def _resolve_streaming(self, config: GenerateConfig) -> bool:
         """Whether to stream this generate call.
@@ -843,6 +864,23 @@ async def _report_grok_stream_chunk(chunk: Chunk) -> None:
         report_model_stream_progress(completion_tokens)
     elif not reported:
         report_model_stream_progress()
+
+
+def _grok_chunk_has_output(chunk: Chunk) -> bool:
+    """Whether a streamed chunk delivered any output, in any of its outputs.
+
+    Text, reasoning (plain or encrypted), tool calls and citations (inline or
+    on the chunk) count; a chunk that only carries the role, a finish reason
+    or usage does not.
+    """
+    return bool(chunk.proto.citations) or any(
+        output.delta.content
+        or output.delta.reasoning_content
+        or output.delta.encrypted_content
+        or output.delta.tool_calls
+        or output.delta.citations
+        for output in chunk.proto.outputs
+    )
 
 
 def _tool_call_from_grok_call(

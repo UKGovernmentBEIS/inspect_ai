@@ -167,6 +167,27 @@ async def test_cache_shares_entries_across_credentials(
     assert calls == 1
 
 
+@pytest.mark.parametrize("model_arg", ["auth_token", "stop_token"])
+async def test_cache_keeps_entries_apart_for_other_model_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_arg: str
+) -> None:
+    """A model arg that logs record as redacted still tells two models apart."""
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    calls = 0
+
+    async def generate_output(*args: Any, **kwargs: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.from_content(model="mockllm", content="3")
+
+    for value in ["first", "second"]:
+        model_args: dict[str, Any] = {model_arg: value}
+        model = get_model("mockllm/model", memoize=False, **model_args)
+        monkeypatch.setattr(model.api, "generate", generate_output)
+        assert (await model.generate("Hello", cache=True)).completion == "3"
+    assert calls == 2
+
+
 _fail_after_generate = {"fail": False}
 
 
@@ -707,6 +728,23 @@ def test_cache_entry_from_before_input_context_tokens(
     assert [e.cache for e in events] == ["read"]
     assert events[0].output.input_context_tokens is None
     assert output_input_context_tokens(events[0].output) == 5
+
+
+def test_cache_stores_rejection_without_its_label(cache_root: Path) -> None:
+    """A labelled rejection is cached as an unlabelled output is; a hit has no label."""
+    entry = _entry("mockllm/model")
+    output = ModelOutput.from_content(
+        model="m", content="prompt is too long", stop_reason="model_length"
+    )
+    output._rejection = True
+
+    assert cache_store(entry=entry, output=output) is True
+    # the label is cleared on the comparison copy only
+    assert output._rejection is True
+    fetched = cache_fetch(entry)
+    assert fetched is not None
+    assert fetched._rejection is False
+    assert fetched.completion == "prompt is too long"
 
 
 def test_cache_trace_omits_key_components(

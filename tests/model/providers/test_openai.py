@@ -1003,6 +1003,135 @@ async def test_chat_completions_streaming_converts_mid_stream_safeguard_block() 
     assert model_call.error is True
 
 
+@pytest.mark.parametrize(
+    "before_error,batched,rejection,output_tokens",
+    [
+        pytest.param(None, False, True, None, id="status-400"),
+        pytest.param(None, True, True, None, id="batched-status-400"),
+        pytest.param([], False, True, None, id="stream-error-first"),
+        pytest.param(
+            [
+                dict(choices=[dict(index=0, delta=dict(content="par"))]),
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=10, completion_tokens=3, total_tokens=13),
+                ),
+            ],
+            False,
+            False,
+            3,
+            id="stream-error-after-usage",
+        ),
+    ],
+)
+async def test_chat_completions_converted_error_rejection_and_usage(
+    before_error: list[dict[str, Any]] | None,
+    batched: bool,
+    rejection: bool,
+    output_tokens: int | None,
+) -> None:
+    """A converted error is a rejection only before any output or usage, and carries the stream's usage."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from openai import APIError, BadRequestError
+    from openai._types import NOT_GIVEN
+    from openai.types.chat import ChatCompletionChunk
+
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.model._providers.openai_completions import generate_completions
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    body = dict(
+        message="Your prompt was blocked by our content policy.",
+        type="invalid_request_error",
+        code="content_policy_violation",
+    )
+    request = httpx2.Request("POST", "https://test/v1/chat/completions")
+    status_error = BadRequestError(
+        message="blocked",
+        response=httpx2.Response(status_code=400, request=request),
+        body=body,
+    )
+    # the served model differs from the requested one (e.g. an Azure deployment)
+    chunks = [
+        ChatCompletionChunk.model_validate(
+            dict(
+                id="c",
+                object="chat.completion.chunk",
+                created=0,
+                model="gpt-4o-2024-08-06",
+            )
+            | chunk
+        )
+        for chunk in before_error or []
+    ]
+
+    class _FakeStream:
+        async def __aenter__(self) -> "_FakeStream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for chunk in chunks:
+                    yield chunk
+                raise APIError(message="blocked", request=request, body=body)
+
+            return gen()
+
+    client = MagicMock()
+    if before_error is None:
+        client.chat.completions.create = AsyncMock(side_effect=status_error)
+    else:
+        client.chat.completions.create = AsyncMock(return_value=_FakeStream())
+    batcher = MagicMock()
+    batcher.generate_for_request = AsyncMock(side_effect=status_error)
+
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+
+    openai_api = MagicMock()
+    openai_api.api_model_name.return_value = "gpt-4o"
+    openai_api.service_model_name.return_value = "gpt-4o"
+    openai_api.service_tier = None
+    openai_api.is_o_series.return_value = False
+    openai_api.is_gpt.return_value = True
+    openai_api.is_gpt_5.return_value = False
+
+    result = await generate_completions(
+        client=client,
+        http_hooks=http_hooks,
+        model_name="gpt-4o",
+        input=[ChatMessageUser(content="hi")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        prompt_cache_key=NOT_GIVEN,
+        prompt_cache_retention=NOT_GIVEN,
+        safety_identifier=NOT_GIVEN,
+        openai_api=openai_api,
+        batcher=batcher if batched else None,
+        streaming=before_error is not None,
+    )
+
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is rejection
+    if output_tokens is None:
+        assert output.usage is None
+        assert output.model == "gpt-4o"
+    else:
+        assert output.usage is not None
+        assert output.usage.output_tokens == output_tokens
+        # recovered usage names the model that served it
+        assert output.model == "gpt-4o-2024-08-06"
+
+
 # -- GPT-6 Astra (live) --
 #
 # Astra always reasons and rejects sampling params, so these exercise the

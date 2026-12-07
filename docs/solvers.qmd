@@ -484,7 +484,7 @@ def solver_that_scores() -> Solver:
         
         return state
     
-    return solver
+    return solve
 ```
 
 Note that the `score` function returns a list of `Score` (as its possible that a task could have multiple scorers).

@@ -182,6 +182,25 @@ Provider request and response ids are logged regardless of these options, so you
 - `ModelEvent.request_ids`: the request id and HTTP status of each request sent to generate the response, including retries. Recorded for OpenAI and OpenAI-compatible providers, Anthropic, Groq, Mistral and Bedrock, except in batch mode.
 - `ModelOutput.response_id`: the provider's id for the response (e.g. `resp_...` or `msg_...`).
 
+## Credential Redaction {#sec-log-credentials}
+
+Logs are often shared, so Inspect takes steps to keep credentials out of them. The `api_key` and `aws_*` model arguments are left out. Other credentials are recorded with their name and the value `<redacted>`:
+
+-   Model arguments and request headers (`extra_headers`, or headers within a model argument such as `default_headers`) whose name ends in `key`, `token`, `secret`, `password`, `auth`, `authorization` or `cookie`, ignoring case and separators. Cache and idempotency keys, and tokenizer special tokens such as `pad_token`, are recorded as given.
+-   The `user:password@` part of a model base URL.
+
+Only the log is changed. The request goes to the model with the real value: a header shown as `Authorization: <redacted>` in a recorded model API call was sent as you gave it.
+
+Redaction is best effort. It goes by name alone, so a credential under another name, or in a URL query string, is recorded as given. So is the `extra_headers` argument of the `generate()` solver, which is recorded like any other solver argument. Logs written by earlier versions keep what they recorded.
+
+The surest way to keep a credential out of a log is to give it the way the model provider normally takes it, most often an environment variable such as `OPENAI_API_KEY` (see [Model Providers](providers.qmd)). A credential given that way is not among the arguments and configuration that a log records. Put a credential in a model argument, a header or a base URL only when the provider gives you no other way.
+
+Within an [eval set](eval-sets.qmd), two tasks that differ only in a redacted value are the same task: one call with both is refused as not distinct, and a later call reuses the earlier task's log.
+
+### Retrying and Scoring a Log
+
+`eval_retry()` and `score()` create their models from a log. (`score()` scores a log after the eval; the scoring that is part of an eval is not affected.) A model created from a log does not have the redacted values, and refuses to send requests rather than send `<redacted>`. Any model argument, header or base URL `user:password@` that is exactly `<redacted>` is refused, whatever its name; text that only contains it is not. When scoring, pass the model again with `model` or `model_roles` (`--model` or `--model-role`).
+
 ## Log File API {#sec-log-file-api}
 
 ### EvalLog
@@ -193,7 +212,7 @@ The `EvalLog` object returned from `eval()` provides programmatic interface to t
 | Field | Type | Description |
 |-------------------|--------------------|---------------------------------|
 | `version` | `int` | File format version (currently 2). |
-| `status` | `str` | Status of evaluation (`"started"`, `"success"`, or `"error"`). |
+| `status` | `str` | Status of evaluation (`"started"`, `"success"`, `"cancelled"`, or `"error"`). |
 | `eval` | `EvalSpec` | Top level eval details including task, model, creation time, etc. |
 | `plan` | `EvalPlan` | List of solvers and model generation config used for the eval. |
 | `results` | `EvalResults` | Aggregate results computed by scorer metrics. |
@@ -296,7 +315,7 @@ It may also be useful to read only the summary level information about samples (
 summaries = read_eval_log_sample_summaries(log_file)
 ```
 
-The `summaries` are a list of `EvalSampleSummary` objects, one for each sample. Some sample data is "thinned" in the interest of keeping the summaries small: images are removed from `input`, `metadata` is restricted to scalar values (with strings truncated to 1k), and scores include only their `value`.
+The `summaries` are a list of `EvalSampleSummary` objects, one for each sample. Some sample data is "thinned" in the interest of keeping the summaries small: images are removed from `input`, `metadata` keeps scalar values (with strings truncated to 1k) and other values only if their JSON is 1k or less (larger values are replaced with a placeholder), and scores keep their `value`, `answer`, `explanation`, `reason`, and `metadata` (thinned in the same way).
 
 Reading only sample summaries will take orders of magnitude less time than reading all of the samples one-by-one, so if you only need access to summary level data, always prefer this function to reading the entire log file.
 
@@ -781,7 +800,7 @@ $ inspect log list --json --status cancelled
 
 ### Reading Logs
 
-The `inspect log list` command will return set of URIs to log files which will use a variety of protocols (e.g. `file://`, `s3://`, `gcs://`, etc.). You might be tempted to try to read these URIs directly, however you should always do so using the `inspect log dump` command for two reasons:
+The `inspect log list` command will return a set of log file locations: paths for local logs (relative to the current directory, or absolute with `--absolute`) and URIs for remote logs (e.g. `s3://`, `gcs://`, etc.). You might be tempted to try to read these files directly, however you should always do so using the `inspect log dump` command for two reasons:
 
 1.  As described above in [Log Format](#sec-log-format), log files may be stored in binary or text. the `inspect log dump` command will print any log file as plain text JSON no matter its underlying format.
 2.  Log files can be located on remote storage systems (e.g. Amazon S3) that users have configured read/write credentials for within their Inspect environment, and you'll want to be sure to take advantage of these credentials.
@@ -807,7 +826,7 @@ Or for an entire directory:
 $ inspect log convert logs --to eval --output-dir logs-eval
 ```
 
-Logs that are already in the target format are simply copied to the output directory. By default, log files in the target directory will not be overwritten, however you can add the `--overwrite` flag to force an overwrite.
+Logs that are already in the target format are still read and rewritten rather than copied, which updates logs from older versions of Inspect to the current format (see [Storage Optimization](#storage-optimization)). By default, log files in the target directory will not be overwritten, however you can add the `--overwrite` flag to force an overwrite.
 
 Note that the output directory is always required to enforce the practice of not doing conversions that result in side-by-side log files that are identical save for their format.
 

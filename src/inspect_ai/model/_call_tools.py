@@ -90,7 +90,13 @@ from inspect_ai.tool._tool_info import parse_docstring
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util import OutputLimitExceededError
 from inspect_ai.util._json import dataclass_fields
-from inspect_ai.util._limit import LimitExceededError, apply_limits
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    apply_limits,
+    combined_limit_error,
+    entered_inside,
+    limit_scope_marker,
+)
 from inspect_ai.util._sandbox.environment import (
     SandboxTimeoutError,
     SandboxUnavailableError,
@@ -332,41 +338,50 @@ async def _execute_tools_impl(
                 else null_execution_observer()
             )
 
-            try:
+            # the limits entered in this call (its body's and its approver's) are
+            # the call's own (`owned_by_call()`)
+            with limit_scope_marker() as call_marker:
                 try:
-                    with _observer.track_tool_call(call.id, event), known_work():
-                        called = await call_tool(
-                            tdefs,
-                            message.text,
-                            message.id,
-                            call,
-                            event,
-                            conversation,
-                            on_execute=note_executed_call,
-                        )
-                        result = called.result
-                        messages = called.messages
-                        output = called.output
-                        agent = called.agent
-                        agent_span_id = called.agent_span_id
-                # unwrap exception group
-                except Exception as ex:
-                    raise_unwrapped(ex, decisive_tool_exception(ex))
+                    try:
+                        with _observer.track_tool_call(call.id, event), known_work():
+                            called = await call_tool(
+                                tdefs,
+                                message.text,
+                                message.id,
+                                call,
+                                event,
+                                conversation,
+                                on_execute=note_executed_call,
+                            )
+                            result = called.result
+                            messages = called.messages
+                            output = called.output
+                            agent = called.agent
+                            agent_span_id = called.agent_span_id
+                    # unwrap exception group
+                    except Exception as ex:
+                        raise_unwrapped(ex, decisive_tool_exception(ex))
 
-            except SentinelFailure as ex:
-                tool_exception = _sentinel_exception(ex)
-            except Exception as ex:
-                mapped = tool_call_error(ex, call.function)
-                if mapped is not None:
-                    tool_error = mapped.error
-                    if mapped.result is not None:
-                        result = mapped.result
-                elif isinstance(ex, ValueError):
-                    # pre-existing: a ValueError other than the null-byte case
-                    # escapes the per-call handler rather than being captured
-                    raise
-                else:
-                    tool_exception = ex
+                except SentinelFailure as ex:
+                    tool_exception = _sentinel_exception(ex)
+                except Exception as ex:
+                    mapped = (
+                        tool_call_error(ex, call.function)
+                        # a limit the call does not own propagates, as a termination does
+                        if not isinstance(ex, LimitExceededError)
+                        or owned_by_call(ex, call_marker)
+                        else None
+                    )
+                    if mapped is not None:
+                        tool_error = mapped.error
+                        if mapped.result is not None:
+                            result = mapped.result
+                    elif isinstance(ex, ValueError):
+                        # pre-existing: a ValueError other than the null-byte case
+                        # escapes the per-call handler rather than being captured
+                        raise
+                    else:
+                        tool_exception = ex
 
             content, truncated = resolve_tool_content(
                 result,
@@ -1357,14 +1372,17 @@ async def agent_handoff(
     # run the agent with limits
     limit_error: LimitExceededError | None = None
     agent_state = AgentState(messages=copy(agent_conversation))
-    try:
-        # The agent_tool's limits will be applied multiple times if the agent is handed
-        # off to multiple times which is not supported, so create a copy of each limit.
-        with apply_limits(deepcopy(agent_tool.limits)):
-            async with span(name=agent_name, type=AGENT_SPAN_TYPE):
-                agent_state = await agent_tool.agent(agent_state, **arguments)
-    except LimitExceededError as ex:
-        limit_error = ex
+    with limit_scope_marker() as call_marker:
+        try:
+            # The agent_tool's limits will be applied multiple times if the agent is handed
+            # off to multiple times which is not supported, so create a copy of each limit.
+            with apply_limits(deepcopy(agent_tool.limits)):
+                async with span(name=agent_name, type=AGENT_SPAN_TYPE):
+                    agent_state = await agent_tool.agent(agent_state, **arguments)
+        except LimitExceededError as ex:
+            if not owned_by_call(ex, call_marker):
+                raise
+            limit_error = ex
 
     # find the demaraction line of 'new' messages
     agent_conversation_boundary_indices = [
@@ -2108,10 +2126,12 @@ def decisive_tool_exception(ex: Exception) -> Exception:
     behind an expected tool error, so every leaf is considered, in group order
     (the group structure only, not causes or context): the first sample
     termination wins, then the first unexpected exception (one
-    `tool_call_error()` does not map), then the first `LimitExceededError`
-    (an output limit is the tool's own, an expected error); otherwise the
-    first leaf, as every leaf is an expected tool error. A non-group exception
-    is returned as is.
+    `tool_call_error()` does not map), then the group's limits: its only
+    `LimitExceededError`, or the combined error of all of them (see
+    `LimitExceededError.limits`), so that the caller's ownership test
+    (`owned_by_call()`) sees every limit (an output limit is the tool's own,
+    an expected error); otherwise the first leaf, as every leaf is an
+    expected tool error. A non-group exception is returned as is.
 
     Callers classify the result and apply the disposition the exception would
     get if raised bare.
@@ -2120,7 +2140,8 @@ def decisive_tool_exception(ex: Exception) -> Exception:
         ex: The exception raised by tool execution.
 
     Returns:
-        The decisive leaf (`ex` itself if it is not a group).
+        The decisive leaf, or the combined error of the group's limits (`ex`
+        itself if it is not a group).
     """
     leaves = _group_leaves(ex)
     for leaf in leaves:
@@ -2130,10 +2151,37 @@ def decisive_tool_exception(ex: Exception) -> Exception:
         # the function name only shapes messages, not the classification
         if tool_call_error(leaf, "") is None:
             return leaf
-    for leaf in leaves:
-        if isinstance(leaf, LimitExceededError):
-            return leaf
+    limits = [leaf for leaf in leaves if isinstance(leaf, LimitExceededError)]
+    if len(limits) == 1:
+        return limits[0]
+    if limits:
+        combined = combined_limit_error(ex)
+        assert combined is not None
+        return combined
     return leaves[0]
+
+
+def owned_by_call(error: LimitExceededError, marker: object) -> bool:
+    """Whether a tool call, handoff or bridged host tool owns every limit in `error`.
+
+    The call turns an error it owns into a tool error (or a handoff's limit
+    message), and lets any other propagate whole to an owner of all of it.
+    A limit is the call's own when it was entered inside the call (its node
+    carries the call's scope `marker`, see `limit_scope_marker()`), when it
+    is a message limit, which measured the call's own conversation, or when
+    it has no source (it has no node, so it keeps the mapping a tool gives
+    any limit error).
+
+    Args:
+        error: A limit error, bare or combined.
+        marker: The call's scope marker.
+    """
+    return all(
+        member.source is None
+        or member.type == "message"
+        or entered_inside(member.source, marker)
+        for member in error.limits
+    )
 
 
 def _group_leaves(ex: Exception) -> list[Exception]:

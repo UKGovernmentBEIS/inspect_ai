@@ -511,7 +511,7 @@ async def test_after_a_generate_the_person_sees_history_or_else_what_the_model_s
         # an ACP client dismissing the request reports reject
         (False, ["approve", "terminate"], "reject", "terminate"),
         (True, ["approve", "terminate"], "reject", "terminate"),
-        # the console's Enter default is approve
+        # an unexpected affirmative response from a surface
         (False, ["reject", "terminate"], "approve", "reject"),
         (False, ["terminate"], "approve", "terminate"),
         (True, ["terminate"], "approve", "terminate"),
@@ -531,9 +531,7 @@ async def test_an_answer_that_was_not_offered_fails_closed(
     assert answer.decision == expected
     assert answer.reason is not None
     # later steps read this answer, so it says the person did not choose
-    assert answer.reason.startswith(
-        "The person closed the prompt without choosing; failing closed"
-    )
+    assert "unoffered decision" in answer.reason
     assert f"{answered}: dismissed" in answer.reason
 
 
@@ -2014,9 +2012,8 @@ def test_a_closed_prompt_is_seen_later_by_its_explanation(
     assert last.decisions is not None
     [record] = last.decisions
     assert record.decided.report.action == "reject"
-    assert (record.decided.report.explanation or "").startswith(
-        "The person closed the prompt without choosing; failing closed"
-    )
+    assert "unoffered decision" in (record.decided.report.explanation or "")
+    assert "escalate: closed the panel" in (record.decided.report.explanation or "")
     # the person didn't answer, though the host answered for them
     assert log.samples and log.samples[0].sentinel_stats
     [stats] = log.samples[0].sentinel_stats.values()

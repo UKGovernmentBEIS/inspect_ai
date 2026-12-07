@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@40b7c888e3a8c34a083e8354099b18d1d7e936a0 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-approval-ping@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
@@ -51,7 +51,7 @@ jobs:
           # full history and tags for setuptools_scm and the main-ancestry
           # check; blob:none skips historical file contents. The submodule
           # is not built, but setuptools_scm records its file list in the
-          # sdist, as it does for a local release.
+          # sdist.
           fetch-depth: 0
           filter: "blob:none"
           submodules: true

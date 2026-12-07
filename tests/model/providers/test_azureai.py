@@ -578,6 +578,43 @@ async def _generate_with_completion(api: AzureAIAPI, completion: Any) -> Any:
     return output
 
 
+@pytest.mark.parametrize(
+    ("status_code", "rejection"),
+    [
+        # an error status arrives before any output or usage
+        (400, True),
+        # an error without a status broke off a response body
+        (None, False),
+    ],
+)
+async def test_azureai_converted_error_is_a_rejection_only_for_a_status(
+    status_code: int | None, rejection: bool
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from inspect_ai.model import ChatMessageUser, ModelOutput
+
+    error = HttpResponseError("This model's maximum context length is 8192 tokens")
+    error.status_code = status_code
+    client = MagicMock()
+    client.close = AsyncMock()
+    client.complete = AsyncMock(side_effect=error)
+    with patch(
+        "inspect_ai.model._providers.azureai.ChatCompletionsClient",
+        return_value=client,
+    ):
+        output, _ = await _azureai_api(streaming=False).generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output._rejection is rejection
+
+
 async def test_azureai_output_records_response_id() -> None:
     from datetime import datetime, timezone
 

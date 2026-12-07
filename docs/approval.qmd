@@ -122,7 +122,7 @@ from inspect_ai import Task, task
 from inspect_ai.scorer import match
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import bash, python
-from inspect_ai.approval import human_approver
+from inspect_ai.approval import ApprovalPolicy, human_approver
 
 @task
 def linux_task():
@@ -134,7 +134,7 @@ def linux_task():
         ],
         scorer=match(),
         sandbox=("docker", "compose.yaml"),
-        approval=human_approver()
+        approval=[ApprovalPolicy(human_approver(), "*")]
     )
 ```
 

@@ -211,6 +211,8 @@ from inspect_ai.util._early_stopping import (
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    check_sample_limits_at_exit,
+    first_or_combined_limit,
     monitor_working_limit,
     record_sample_limit_data,
     reset_sample_limit_data,
@@ -681,6 +683,13 @@ class SampleAttempt:
     ``TaskState`` mints one).
     """
 
+    sample_started: bool = False
+    """Whether an earlier attempt of this run emitted sample start.
+
+    Sample start is emitted once per run, by the first attempt that starts;
+    an attempt that fails during initialization does not emit it.
+    """
+
     @property
     def number(self) -> int:
         """1-based attempt number."""
@@ -700,6 +709,7 @@ class SampleAttempt:
             retry_limit=self.retry_limit,
             errors=self.errors + (retry.error,),
             sample_uuid=retry.sample_uuid,
+            sample_started=self.sample_started or retry.sample_started,
         )
 
 
@@ -712,6 +722,9 @@ class _SampleRetry:
 
     sample_uuid: str
     """The attempt's sample uuid, carried to the retry."""
+
+    sample_started: bool
+    """Whether this attempt emitted sample start."""
 
 
 @dataclass(frozen=True)
@@ -3207,6 +3220,7 @@ async def _task_run_sample_attempt(
             start_time: float | None = None
             failure: _AttemptError | _AttemptCancel | None = None
             solver_cancel: BaseException | None = None
+            solvers_returned = False
             scoring_finished = False
             monitor_state_copied = False
             # the interrupt the solver phase handled; one stamped later (the
@@ -3216,6 +3230,7 @@ async def _task_run_sample_attempt(
             limit: EvalSampleLimit | None = None
             sample_summary: EvalSampleSummary | None = None
             attempt_started = False
+            sample_start_emitted = False
             sample_row_started = False
             # the realtime row's start is the sample's admission; the flushed
             # record's `started_at` is taken later, after sandbox init, and
@@ -3407,7 +3422,7 @@ async def _task_run_sample_attempt(
                             async def run(tg: TaskGroup) -> None:
                                 # access to state, limit, and errors
                                 nonlocal state, limit, solver_cancel
-                                nonlocal handled_interrupt
+                                nonlocal handled_interrupt, solvers_returned
 
                                 try:
                                     # start the sample
@@ -3463,6 +3478,7 @@ async def _task_run_sample_attempt(
                                     async with span("solvers"):
                                         with sentinel_solving():
                                             state = await plan(state, generate)
+                                    solvers_returned = True
 
                                 # some 'cancel' exceptions are actually user interrupts or the
                                 # result of monitor_working_limit() - for these exceptions we
@@ -3564,8 +3580,10 @@ async def _task_run_sample_attempt(
                                 if logger is not None and not sample_row_started:
                                     await logger.start_sample(sample_summary)
 
-                                # only emit the sample start once: not on retries
-                                if attempt.is_first:
+                                # once per run, by the first attempt that
+                                # gets here
+                                if not attempt.sample_started:
+                                    sample_start_emitted = True
                                     await emit_sample_start(
                                         eval_set_id,
                                         run_id,
@@ -3594,8 +3612,18 @@ async def _task_run_sample_attempt(
                                         "cancellation (not a sample limit, an operator "
                                         "interrupt, or an eval cancel)"
                                     ) from solver_cancel
+                                # a limit swallowed by the solvers or by work
+                                # that finished in the group's cleanup; a
+                                # resume for scoring restores spent budgets
+                                # on purpose
+                                if solvers_returned and not (
+                                    resume_checkpoint is not None
+                                    and resume_checkpoint.attempt
+                                    == "resume_for_scoring"
+                                ):
+                                    check_sample_limits_at_exit()
                             except Exception as ex:
-                                raise_unwrapped(ex, inner_exception(ex))
+                                raise_unwrapped(ex, first_or_combined_limit(ex))
                             finally:
                                 # capture sample limits
                                 record_sample_limit_data(
@@ -3752,7 +3780,7 @@ async def _task_run_sample_attempt(
                                                     results[scorer_name] = SampleScore(
                                                         score=score_result,
                                                         sample_id=sample.id,
-                                                        sample_metadata=sample.metadata,
+                                                        sample_metadata=state.metadata,
                                                         scorer=registry_unqualified_name(
                                                             scorer
                                                         ),
@@ -4012,7 +4040,11 @@ async def _task_run_sample_attempt(
 
             # hand the error back to the task_run_sample loop, which advances
             # the attempt (appending the error, carrying the uuid) and re-enters
-            return _SampleRetry(error=retry_error, sample_uuid=state.uuid)
+            return _SampleRetry(
+                error=retry_error,
+                sample_uuid=state.uuid,
+                sample_started=sample_start_emitted,
+            )
 
         case _AttemptAbandoned():
             await emit_attempt_end(will_retry=False)

@@ -22,12 +22,18 @@ either way:
 |------|-----|
 | Change an injectable build input (the source or a build file; see "Build inputs") and bump the version (`check-version-bump` requires both in the same PR) | PR author |
 | Review and approve | Reviewer |
-| Dispatch the CI build at the approved head commit, upload to S3, commit `SHA256SUMS` to the PR branch | Maintainer (S3 credentials), via the wizard |
+| Dispatch the CI build at the approved head commit, start the publish workflow, commit `SHA256SUMS` to the PR branch | Maintainer, via the wizard |
+| Approve the `sandbox-tools-release` deployment so the upload runs | A required reviewer of that environment (jjallaire, dragonstyle, epatey, or ransomr) |
 | Merge once `slow-tool-tests-release` is green | Maintainer |
 
-CI builds the binaries; no one builds release binaries on their own machine.
-For a contributor's PR, the maintainer pushes `SHA256SUMS` to the fork's
-branch, which needs "Allow edits by maintainers" (on by default).
+CI builds the binaries and CI uploads them; no one builds release binaries or
+uploads to S3 from their own machine. The upload runs in the
+`publish` job of the `sandbox-tools-publish.yml` workflow under the
+`sandbox-tools-release` environment, and only after the workflow's `check` job
+has verified the build and a required reviewer approves that deployment. The maintainer who
+runs the wizard needs no AWS credentials. For a contributor's PR, the
+maintainer pushes `SHA256SUMS` to the fork's branch, which needs "Allow edits
+by maintainers" (on by default).
 
 ## Release Steps
 
@@ -40,6 +46,17 @@ runs):
 ```sh
 scripts/release-sandbox-tools.sh [--dry-run] [--auto]
 ```
+
+The local branch name must equal the PR's head branch name. The wizard finds
+the PR with `gh pr list --head <branch>` and pushes the digest commit with a
+bare `git push`, so a local branch with a different name (for example, a
+worktree branch with an added suffix) stops the wizard at its first stage.
+`gh pr checkout <N>` gives the right name.
+
+A dry run rewrites `src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` and
+leaves it modified in the working tree, for inspection. Do not commit it.
+Restore it with
+`git checkout -- src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS`.
 
 The sections below document the underlying commands. For a walkthrough of the
 flow and every failure with its recovery, see
@@ -199,19 +216,90 @@ Routes each artifact to the matching distro set: glibc variants across Ubuntu/De
 
 ### 5. Upload to S3
 
+The upload runs in CI, not on anyone's machine. The wizard starts the
+`sandbox-tools-publish.yml` workflow with the build run id and the version:
+
 ```bash
-python src/inspect_ai/tool/_sandbox_tools_utils/upload_to_s3.py {VERSION}
+gh workflow run sandbox-tools-publish.yml --repo UKGovernmentBEIS/inspect_ai \
+  --ref main -f run_id={RUN_ID} -f version={VERSION}
 ```
 
-Uploads all four artifacts (amd64/arm64 × glibc/musl) to the `inspect-sandbox-tools` bucket (us-east-2) with public-read ACL so runtime S3 downloads work without credentials.
+The workflow has two jobs:
 
-The script refuses to run unless `{VERSION}` matches the committed `sandbox_tools_version.txt`, refuses to overwrite a published version with different bytes (published S3 objects are immutable — if a published object is wrong, bump the version and publish fresh artifacts; never fix a problem by re-uploading), rewrites `src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` with the digests of the four local artifacts (the downloaded CI artifacts, so it matches the run's `SHA256SUMS`) before uploading, and round-trip verifies each uploaded object.
+- `check` has no environment, no AWS credentials and no `id-token: write`. It
+  re-checks the build run (succeeded, first attempt, from `main`), reads the
+  built commit from its title and confirms that commit's version file equals
+  `{VERSION}`, downloads the four artifacts, re-verifies their attestations
+  (the same check as step 3), and runs `upload_to_s3.py {VERSION} --dry-run`,
+  which fails if `{VERSION}` is already published with different bytes. It
+  records the four digests as a job output and writes a job summary with the
+  built commit, the open PRs that contain it with their heads, and the
+  digests.
+- `publish` needs `check` and runs under the `sandbox-tools-release`
+  environment, so it waits for a required reviewer's approval. It downloads
+  the artifact again, stops unless the four files match the digests `check`
+  recorded (`sha256sum --strict --check`), and only then assumes the S3 role
+  and runs `upload_to_s3.py {VERSION} --check-no-overwrite`, which first proves
+  the role cannot overwrite an object. See `design/release-process.md` for the
+  AWS setup.
+
+Before approving, the reviewer opens the run and reads the finished `check`
+job's summary. They check that the built commit is the approved release PR's
+head. When the wizard reuses an earlier build, the built commit is an earlier
+commit with the same build inputs as the PR head, so the summary shows the
+head differs; the reviewer then confirms the build inputs match. The summary
+omits PRs from forks; for a fork release PR, compare the built commit with the
+PR's head on the PR page.
+
+The summary shows on the run page in GitHub. The REST API does not serve job
+summaries, and `gh run view --log` fails until the whole run finishes, which
+is after the approval. From a shell, read the finished `check` job's log
+instead. The `Write the job summary` step's `BUILT_SHA` value in that log is
+the built commit:
+
+```bash
+JOB_ID=$(gh run view {PUBLISH_RUN_ID} --repo UKGovernmentBEIS/inspect_ai \
+  --json jobs --jq '.jobs[] | select(.name == "check") | .databaseId')
+gh api --allow-escape-sequences \
+  repos/UKGovernmentBEIS/inspect_ai/actions/jobs/$JOB_ID/logs | grep BUILT_SHA:
+```
+
+The log does not show the summary's table of open PRs. Compare the built
+commit with the release PR's head (`gh pr view {PR} --json headRefOid`).
+
+If all four objects are already published with matching bytes (for example,
+the wizard is re-run after a publish run succeeded), the wizard does not
+dispatch the publish workflow.
+
+`upload_to_s3.py` uploads all four artifacts (amd64/arm64 × glibc/musl) to the
+`inspect-sandbox-tools` bucket (us-east-2) with `aws s3api put-object
+--if-none-match '*'`, so a put never overwrites. It sets no object ACL: the
+bucket policy makes release objects publicly readable, so runtime S3 downloads
+work without credentials. It refuses to run unless
+`{VERSION}` matches the committed `sandbox_tools_version.txt`, skips any object
+already published with matching bytes, refuses to overwrite a published version
+with different bytes (published S3 objects are immutable; if a published
+object is wrong, bump the version and publish fresh artifacts, never fix a
+problem by re-uploading), rewrites
+`src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` with the digests of the
+four local artifacts (the downloaded CI artifacts, so it matches the run's
+`SHA256SUMS`), and round-trip verifies each uploaded object. After the publish
+run succeeds, the wizard runs `upload_to_s3.py {VERSION} --dry-run` locally to
+hash the same artifacts, confirm the published objects match, and write the
+committable `SHA256SUMS` (the dry run makes no network write).
+
+Emergency manual upload: if the publish workflow cannot run, an admin can
+upload by hand using the admin SSO role (not the CI role):
+`python src/inspect_ai/tool/_sandbox_tools_utils/upload_to_s3.py {VERSION}`
+from a checkout holding the four verified artifacts in
+`src/inspect_ai/binaries/`. This is a break-glass path; the normal path is the
+approved CI job.
 
 **URL pattern:** `https://inspect-sandbox-tools.s3.us-east-2.amazonaws.com/inspect-sandbox-tools-{arch}[-musl]-v{version}`
 
 ### 6. Commit the digest file
 
-Commit the rewritten `SHA256SUMS` to the release PR branch (the upload script prints the exact commands). The digests must land in the same PR as the version bump: every consumer (runtime S3 download, `pypi-release.py`, the `slow-tool-tests-release` CI gate) verifies fetched bytes against them, and the release gate stays red until both the upload completes and the sums are pushed.
+Commit the rewritten `SHA256SUMS` to the release PR branch; the upload script does not print git commands for this. The digests must land in the same PR as the version bump: every consumer (runtime S3 download, `pypi-release.py`, the `slow-tool-tests-release` CI gate) verifies fetched bytes against them, and the release gate stays red until both the upload completes and the sums are pushed.
 
 Fail-closed window: while a version bump is merged (or installed non-editably from the PR branch) with the sums not yet rewritten, clean/pypi runtime downloads treat the missing sums entry as a fatal integrity failure. Once the rewritten sums are committed but before the S3 objects land, downloads 404 and fall back to the local-build prompt; the upload-before-commit ordering makes that window hard to reach. After upload, a digest mismatch anywhere is a stop-the-line signal — investigate; never re-upload over a published object.
 
@@ -221,13 +309,9 @@ Once `slow-tool-tests-release` is green, merge through the normal review process
 
 ### 8. PyPI release (when releasing inspect_ai)
 
-`inspect_ai` releases go through Release Please (see `design/release-process.md`). Its release PR runs `.github/workflows/release-pr-checks.yml`, which fails if any artifact pinned in `SHA256SUMS` is not on S3 with its pinned digest (`pypi-release.py verify-sandbox-tools-published`), so publish the sandbox tools before merging the release PR. Merging it runs `.github/workflows/release.yml`, which pulls sandbox tools from S3 with the release script's `prepare` command and checks the built wheel with `verify-dist` before uploading to PyPI. The build and upload steps live in `.github/actions/build-dist` and `.github/actions/publish-dist`, shared with the break-glass `.github/workflows/publish.yml` (a GitHub Release published by a person for a version tag such as `0.3.278`, no `v` prefix) and with `.github/workflows/publish-parity.yml`, which rebuilds the latest PyPI version and compares it with PyPI's files (`verify-parity`). The local break-glass path runs the same gates:
+`inspect_ai` releases go through Release Please (see `design/release-process.md`). Its release PR runs `.github/workflows/release-pr-checks.yml`, which fails if any artifact pinned in `SHA256SUMS` is not on S3 with its pinned digest (`pypi-release.py verify-sandbox-tools-published`), so publish the sandbox tools before merging the release PR. Merging it runs `.github/workflows/release.yml`, which pulls sandbox tools from S3 with the release script's `prepare` command and checks the built wheel with `verify-dist` before uploading to PyPI. The build and upload steps live in `.github/actions/build-dist` and `.github/actions/publish-dist`, shared with the break-glass `.github/workflows/publish.yml` (a GitHub Release published by a person for a version tag such as `0.3.278`, no `v` prefix) and with `.github/workflows/publish-parity.yml`, which rebuilds the latest PyPI version and compares it with PyPI's files (`verify-parity`).
 
-```bash
-python scripts/pypi-release.py release {INSPECT_AI_VERSION}
-```
-
-Either path downloads the **glibc** binaries from S3 into `src/inspect_ai/binaries/`, bundles them into the wheel as package data, and publishes to PyPI. The sdist and wheel are both built from the checkout (`python -m build --sdist --wheel`), so `MANIFEST.in` can leave the binaries out of the sdist and the wheel still gets them. The musl variants are intentionally **not** bundled — they live on S3 and are fetched at runtime when a musl sandbox is detected (keeps the wheel small for the common case).
+The build downloads the **glibc** binaries from S3 into `src/inspect_ai/binaries/`, bundles them into the wheel as package data, and publishes to PyPI. The sdist and wheel are both built from the checkout (`python -m build --sdist --wheel`), so `MANIFEST.in` can leave the binaries out of the sdist and the wheel still gets them. The musl variants are intentionally **not** bundled — they live on S3 and are fetched at runtime when a musl sandbox is detected (keeps the wheel small for the common case).
 
 ## How binaries are resolved at runtime
 
@@ -254,6 +338,8 @@ The install state detection (`_get_install_state`) determines which tiers are at
 | `src/inspect_ai/tool/_sandbox_tools_utils/injectable_paths.txt` | Pathspecs of the inputs that feed the binary; a change to any requires a version bump (read by `check-version-bump` and `sandbox.py`) |
 | `src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS` | Pinned digests for the four published artifacts (written by `upload_to_s3.py`; see `BINARY_INTEGRITY.md`) |
 | `.github/workflows/sandbox-tools-build.yml` | Release build (dispatched by a maintainer) |
+| `.github/workflows/sandbox-tools-publish.yml` | S3 upload (the only credentialed path; gated by the `sandbox-tools-release` environment) |
+| `scripts/verify-sandbox-tools-attestations.sh` | Attestation check shared by the wizard and the publish workflow |
 | `src/inspect_ai/tool/_sandbox_tools_utils/build_within_container.py` | Build orchestrator |
 | `src/inspect_ai/tool/_sandbox_tools_utils/Dockerfile.pyinstaller{,.musl}` | Builder images (base images pinned by digest) |
 | `src/inspect_ai/tool/_sandbox_tools_utils/requirements.{in,txt}` | Hashed lock of the Python packages the builders install |
@@ -261,4 +347,4 @@ The install state detection (`_get_install_state`) determines which tiers are at
 | `src/inspect_ai/tool/_sandbox_tools_utils/build_executable.py` | Runs inside Docker container |
 | `src/inspect_ai/tool/_sandbox_tools_utils/validate_distros.py` | Cross-distro validation |
 | `src/inspect_ai/tool/_sandbox_tools_utils/sandbox.py` | Runtime resolution and injection |
-| `scripts/pypi-release.py` | PyPI release script (downloads from S3) |
+| `scripts/pypi-release.py` | Build and check steps for the PyPI workflows (downloads from S3) |
