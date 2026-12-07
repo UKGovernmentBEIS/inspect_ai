@@ -9,8 +9,6 @@ import re
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias
 
-from inspect_ai._util.constants import DEFAULT_MAX_TOKENS
-
 from .._openai_models import openai_gpt_version
 
 # --- how a family takes `reasoning_effort` -------------------------------------
@@ -61,11 +59,21 @@ class BedrockFamily:
 
     effort: Effort
 
-    max_tokens: int | None = DEFAULT_MAX_TOKENS
-    """Default `max_tokens`. None sends no limit."""
+    max_tokens: int | None = None
+    """Default `max_tokens`.
 
-    read_timeout: int = 60
-    """Seconds to wait for a response. Converse sends nothing until generation finishes."""
+    None sends no limit, and Bedrock applies its own default for the model.
+    No one number suits every family: the output limits Bedrock enforces run
+    from 2,048 to over a million tokens, and it rejects a request above the
+    model's.
+    """
+
+    read_timeout: int = 900
+    """Seconds to wait for a response.
+
+    Converse sends nothing until generation finishes, and a response of 8,000
+    to 19,000 tokens took 80 to 230 seconds across six families in testing.
+    """
 
     long_read_timeout: int | None = None
     """The read timeout for a request whose `max_tokens` is above 4,096, if longer."""
@@ -102,18 +110,21 @@ _NO_EFFORT_SETTING = NoEffort(
 UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
 """A family the provider knows nothing about: every setting at its default."""
 
-GPT_OSS = BedrockFamily(EffortField())
-# GPT reasons by default, and at `max` effort the provider default of 2048
-# stopped GPT-5.6 before it answered. No limit is sent, as on the `openai`
-# provider. A 30,000-token response took about 220s in testing, so the
-# 128,000-token maximum would take about 940s.
-GPT = BedrockFamily(GPTReasoning(), max_tokens=None, read_timeout=1800)
+# GPT-OSS reasons, and Bedrock's own default of 4,096 tokens stops it before
+# it answers. Both models accept 128,000.
+GPT_OSS = BedrockFamily(EffortField(), max_tokens=64_000)
+# GPT reasons by default. With no limit sent, as on the `openai` provider,
+# Bedrock lets it run to its maximum. A 30,000-token response took about 220s
+# in testing, so the 128,000-token maximum would take about 940s.
+GPT = BedrockFamily(GPTReasoning(), read_timeout=1800)
 
-# Claude writes about 90 tokens per second, so more than about 4,096 output
-# tokens outlasts botocore's 60s default. AWS recommends 3,600s for Claude.
-# Its default `max_tokens` comes from the release (`max_tokens_for_config`).
+# Claude writes about 90 tokens per second, so a request for 4,096 tokens or
+# fewer finishes inside botocore's 60s default, and a hung one fails sooner.
+# AWS recommends 3,600s for longer Claude requests. Claude's default
+# `max_tokens` comes from the release (`max_tokens_for_config`).
 CLAUDE = BedrockFamily(
     ClaudeThinking(),
+    read_timeout=60,
     long_read_timeout=3600,
     prompt_cache=True,
     cache_tools=True,
@@ -122,27 +133,31 @@ CLAUDE = BedrockFamily(
 )
 CLAUDE_WITHOUT_PROMPT_CACHE = replace(CLAUDE, prompt_cache=False)
 
-NOVA = BedrockFamily(NovaReasoningConfig(), prompt_cache=True, top_k="inference_config")
-# the first Nova models don't reason
+# Bedrock's own default for Nova is 1,000 to 2,000 tokens. Nova 2 Lite accepts
+# 65,535 and reasons.
+NOVA = BedrockFamily(
+    NovaReasoningConfig(),
+    max_tokens=32_000,
+    prompt_cache=True,
+    top_k="inference_config",
+)
+# the first Nova models don't reason, and can output no more than 10,000 tokens
 NOVA_1 = replace(
     NOVA,
     effort=NoEffort(
         "bedrock model '{model}' does not support 'reasoning_effort'; ignoring it.",
         honors_none=True,
     ),
+    max_tokens=10_000,
 )
 
-# Ergo always reasons, so the provider default of 2048 stops it before it
-# answers. No limit is sent, as for OpenAI and Google models, and Bedrock
-# applies the model's 131,072-token maximum. A response of that size took
-# about 300s in testing.
+# Ergo always reasons. With no limit sent, Bedrock applies the model's
+# 131,072-token maximum. A response of that size took about 300s in testing.
 ERGO = BedrockFamily(
     NoEffort(
         "bedrock model '{model}' does not support 'reasoning_effort' over the "
         "Converse API; ignoring it."
     ),
-    max_tokens=None,
-    read_timeout=900,
     response_schema="text_format",
 )
 
