@@ -456,6 +456,8 @@ async def test_http_log_message_redacts_url_credentials(
 def test_bedrock_http_log_message_redacts_url_credentials(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # botocore's response dict has no url today, so the message carries none;
+    # the url case guards against one being added
     hooks = ConverseHooks.__new__(ConverseHooks)
     with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
         hooks.converse_response_received(
