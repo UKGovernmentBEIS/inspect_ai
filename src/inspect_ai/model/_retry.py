@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from inspect_ai.model._model import RetryDecision
 
 
+# The longest wait after an authentication failure. The retry log warns from it.
+AUTH_FAILURE_MAX_WAIT = 10 * 60
+
+
 class ModelRetryConfig(TypedDict):
     wait: WaitBaseT
     retry: RetryBaseT
@@ -151,12 +155,12 @@ def model_retry_config(
             ):
                 auth_failures = 0
                 return backoff(rs)
+            auth_failures += 1
             # With max_retries a call keeps its pace, so its retries outlast an outage.
             if generate_config_override("max_retries", max_retries) is None:
-                auth_failures += 1
                 rs = copy.copy(rs)
                 rs.attempt_number = auth_failures
-            return min(backoff(rs), 10 * 60)
+            return min(backoff(rs), AUTH_FAILURE_MAX_WAIT)
 
         wait = default_wait
 

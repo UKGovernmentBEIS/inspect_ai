@@ -6,6 +6,10 @@ from tenacity import RetryCallState, wait_exponential_jitter
 from tenacity.wait import WaitBaseT
 
 from inspect_ai._util.retry import backoff_multiplier
+from inspect_ai.model._generate_overrides import (
+    reset_generate_config_overrides,
+    set_generate_config_override,
+)
 from inspect_ai.model._retry import model_retry_config
 
 
@@ -66,28 +70,41 @@ class _AuthFailure(Exception):
 
 @pytest.mark.real_retry_wait
 @pytest.mark.parametrize(
-    ("max_retries", "failures", "expected"),
+    ("max_retries", "live_max_retries", "failures", "expected"),
     [
         # auth failures in a row: 3 s, doubling to a 10-minute cap
         pytest.param(
+            None,
             None,
             "aaaaaaaaaa",
             [3, 6, 12, 24, 48, 96, 192, 384, 600, 600],
             id="in-a-row",
         ),
         # another failure waits the call's own backoff and restarts the count
-        pytest.param(None, "aaoa", [3, 6, 12, 3], id="count-restarts"),
+        pytest.param(None, None, "aaoa", [3, 6, 12, 3], id="count-restarts"),
         # with max_retries: the call's own backoff, capped after an auth failure
         pytest.param(
             15,
+            None,
             "oooooooooaa",
             [3, 6, 12, 24, 48, 96, 192, 384, 768, 600, 600],
             id="max-retries",
         ),
+        # a live max_retries cleared before the last failure: the count went on
+        pytest.param(
+            None,
+            50,
+            "aaaaaaaaaa",
+            [3, 6, 12, 24, 48, 96, 192, 384, 600, 600],
+            id="live-max-retries-cleared",
+        ),
     ],
 )
 def test_model_retry_wait_after_auth_failures(
-    max_retries: int | None, failures: str, expected: list[int]
+    max_retries: int | None,
+    live_max_retries: int | None,
+    failures: str,
+    expected: list[int],
 ) -> None:
     config = model_retry_config(
         "m",
@@ -99,9 +116,17 @@ def test_model_retry_wait_after_auth_failures(
         is_auth_failure=lambda ex: isinstance(ex, _AuthFailure),
     )
     state = RetryCallState(cast(Any, None), None, (), {})
-    for attempt, (failure, base) in enumerate(zip(failures, expected), start=1):
-        state.attempt_number = attempt
-        ex = _AuthFailure() if failure == "a" else Exception()
-        state.set_exception((type(ex), ex, None))
-        # the expected wait, plus up to 3 s of jitter below a cap
-        assert base <= config["wait"](state) <= base + 3
+    try:
+        for attempt, (failure, base) in enumerate(zip(failures, expected), start=1):
+            if live_max_retries is not None:
+                last = attempt == len(failures)
+                set_generate_config_override(
+                    "max_retries", None if last else live_max_retries
+                )
+            state.attempt_number = attempt
+            ex = _AuthFailure() if failure == "a" else Exception()
+            state.set_exception((type(ex), ex, None))
+            # the expected wait, plus up to 3 s of jitter below a cap
+            assert base <= config["wait"](state) <= base + 3
+    finally:
+        reset_generate_config_overrides()
