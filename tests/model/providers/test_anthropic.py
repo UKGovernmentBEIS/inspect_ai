@@ -3073,7 +3073,7 @@ def test_anthropic_fable_5_1_binding_applies_without_thinking_blocks() -> None:
         "claude-opus-4-9",
         "claude-sonnet-4-9",
         # a Claude 4 name whose version can't be read
-        "claude-opus-4.8",
+        "claude-opus-4x",
     ],
 )
 def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) -> None:
@@ -5447,6 +5447,11 @@ def test_anthropic_text_editor_tool_version(
         ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
         ("claude-opus-4-8", "anthropic/claude-opus-4-8"),
         ("claude-3-7-sonnet-20250219", "anthropic/claude-3-7-sonnet-20250219"),
+        # ... written as the model database has it
+        ("claude-opus-4.8", "anthropic/claude-opus-4-8"),
+        ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-5"),
+        ("claude-4-sonnet-20250514", "anthropic/claude-sonnet-4-0-20250514"),
+        ("claude-3.7-sonnet", "anthropic/claude-3-7-sonnet"),
     ],
 )
 def test_anthropic_input_tokens_name_for_listed_release(
@@ -5454,3 +5459,45 @@ def test_anthropic_input_tokens_name_for_listed_release(
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.input_tokens_name() == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,thinking_type",
+    [
+        # dotted versions, as gateways such as OpenRouter write them
+        ("claude-sonnet-4.5", "enabled"),
+        ("claude-opus-4.1", "enabled"),
+        ("claude-3.7-sonnet", "enabled"),
+        ("claude-sonnet-4.6", "adaptive"),
+        # Claude 4 names that put the version first
+        ("claude-4-sonnet-20250514", "enabled"),
+        ("claude-4.5-sonnet", "enabled"),
+        ("claude-4-sonnet-thinking", "enabled"),
+        # any capitalization, as in an Azure deployment name
+        ("Claude-4-0-Sonnet-2411", "enabled"),
+        # Claude 3.5 has no thinking
+        ("claude-3.5-sonnet", None),
+        # a two-digit minor is a 4.x release newer than any listed, not 4.1
+        ("claude-opus-4-10", "adaptive"),
+    ],
+)
+def test_anthropic_reads_dotted_and_version_first_names(
+    model_name: str, thinking_type: str | None
+) -> None:
+    """Each name gets the thinking its release takes.
+
+    The dotted and version-first names of Claude 4.5 and earlier got adaptive
+    thinking, which those releases reject.
+    """
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(max_tokens=32_000, reasoning_effort="high")
+    params, _e, _h, _b = api.completion_config(config)
+    assert params.get("thinking", {}).get("type") == thinking_type
+
+
+def test_anthropic_version_first_name_keeps_its_line() -> None:
+    """Opus 4 has a 32,000-token output limit, which the other Claude 4 lines don't."""
+    api = AnthropicAPI(model_name="claude-4-opus-20250514", api_key="test-key")
+    assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 32_000
+    api = AnthropicAPI(model_name="claude-4-sonnet-20250514", api_key="test-key")
+    assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48_000
