@@ -944,9 +944,15 @@ async def test_live_reply_is_charged_under_cost_limit(
     async def on_stream(event: StreamEvent) -> None:
         streams.append(event)
 
+    # Anthropic streams by default above 8192 max_tokens, so pin its mode
+    anthropic = model.startswith("anthropic/")
+    model_args: dict[str, Any] = {"streaming": streamed} if anthropic else {}
+    config = GenerateConfig(max_tokens=1024) if anthropic else GenerateConfig()
+
     with priced_models({model: 1.0}), cost_limit(1.0) as limit:
-        output = await get_model(model).generate(
+        output = await get_model(model, **model_args).generate(
             "Reply with one short sentence about the sea.",
+            config=config,
             on_stream=on_stream if streamed else None,
         )
 
