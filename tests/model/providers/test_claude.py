@@ -53,9 +53,33 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # a suffix that is neither a minor version nor a date
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
-        # read as the name predicates this replaced read it: a 4.x minor is a
-        # one-digit prefix, and a dotted 4.x version is not placed
-        ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
+        # a minor can have two digits
+        ("claude-opus-4-10", ClaudeModel("opus", 4, 10)),
+        ("claude-sonnet-4-12-20270101", ClaudeModel("sonnet", 4, 12)),
+        # dotted versions, as gateways such as OpenRouter write them
+        ("claude-sonnet-4.5", ClaudeModel("sonnet", 4, 5)),
+        ("claude-opus-4.1", ClaudeModel("opus", 4, 1)),
+        ("anthropic/claude-opus-4.8", ClaudeModel("opus", 4, 8)),
+        ("claude-3.5-sonnet", ClaudeModel(None, 3, 5)),
+        ("anthropic/claude-3.7-sonnet", ClaudeModel(None, 3, 7)),
+        # Claude 4 names that put the version first
+        ("claude-4-sonnet", ClaudeModel("sonnet", 4, 0)),
+        ("claude-4-opus-20250514", ClaudeModel("opus", 4, 0)),
+        ("claude-4.5-sonnet", ClaudeModel("sonnet", 4, 5)),
+        ("claude-4-5-haiku", ClaudeModel("haiku", 4, 5)),
+        # ... where the version is complete, so a suffix is not a minor
+        ("claude-4-sonnet-thinking", ClaudeModel("sonnet", 4, 0)),
+        ("claude-4-sonnet-6", ClaudeModel("sonnet", 4, 0)),
+        # ... and only a Claude 4 line is moved
+        ("claude-4-claude-sonnet-4-5", ClaudeModel("sonnet", 4, 5)),
+        ("claude-4-prod", None),
+        # a deployment label run on to the minor
+        ("claude-sonnet-4-5prod", ClaudeModel("sonnet", 4, 5)),
+        # any capitalization, as in an Azure deployment name
+        ("Claude-4-0-Sonnet-2411", ClaudeModel("sonnet", 4, 0)),
+        ("Claude-Opus-4-8", ClaudeModel("opus", 4, 8)),
+        # a Claude 3 alias with no line after the version
+        ("claude-3-7-20250219", ClaudeModel(None, 3, 7)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
         ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
@@ -65,11 +89,13 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-fable-5-2-claude-code-1", ClaudeModel("fable", 5, 2)),
         ("claude-fable-5-2-claude-code-5", ClaudeModel("fable", 5, 2)),
         ("claude-code-1-claude-code-2", ClaudeModel("code", 2, 0)),
-        ("claude-opus-4-5-pool-claude-opus-4.8", None),
-        ("claude-sonnet-4.5", None),
+        ("claude-opus-4-5-pool-claude-opus-4.8", ClaudeModel("opus", 4, 8)),
+        # a version-first token with no known line doesn't hide a release
+        ("claude-opus-5-5-claude-4-pool", ClaudeModel("opus", 5, 5)),
         # not a release name
         ("claude-mythos-preview", None),
         ("claude-3-6-sonnet", None),
+        ("claude-opus-4x", None),
         ("some-other-model", None),
     ],
 )
@@ -97,8 +123,16 @@ _ALWAYS = AdaptiveOnly(off=None)
         ("claude-opus-4-6", OptInThinking(adaptive=True), "max", 128_000),
         ("claude-opus-4-7", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-8", _OFF, "xhigh+max", 128_000),
+        # dotted and version-first names are the same releases
+        ("claude-3.5-sonnet", NoThinking(), "high", 64_000),
+        ("claude-3.7-sonnet", OptInThinking(), "high", 128_000),
+        ("claude-sonnet-4.5", OptInThinking(), "high", 64_000),
+        ("claude-4-opus", OptInThinking(), "high", 32_000),
+        ("claude-4.5-sonnet", OptInThinking(), "high", 64_000),
+        ("claude-sonnet-4.6", OptInThinking(adaptive=True), "max", 64_000),
         # a 4.x minor or alias not listed keeps the newest 4.x capabilities
         ("claude-sonnet-4-9", _OFF, "xhigh+max", 64_000),
+        ("claude-opus-4-10", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-latest", _OFF, "xhigh+max", 128_000),
         ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
         (

@@ -11,6 +11,13 @@ from __future__ import annotations
 import httpx
 import httpx2
 import pytest
+from botocore.exceptions import (
+    BotoCoreError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
 from inspect_ai.model import RetryDecision, get_model
 
@@ -866,6 +873,40 @@ def test_bedrock_unknown_code_does_not_retry() -> None:
         operation_name="Converse",
     )
     decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is False
+
+
+@pytest.mark.parametrize(
+    "error_class",
+    [
+        ConnectionClosedError,
+        ReadTimeoutError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+    ],
+)
+def test_bedrock_transport_error_classifies_as_transient(
+    error_class: type[BotoCoreError],
+) -> None:
+    """A dropped or timed-out connection is retried when botocore's retries are off."""
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    ex = error_class(endpoint_url="https://bedrock-runtime.us-east-1.amazonaws.com")
+    decision = api.should_retry(ex)
+    assert isinstance(decision, RetryDecision)
+    assert decision.retry is True
+    assert decision.kind == "transient"
+
+
+def test_bedrock_non_transport_botocore_error_does_not_retry() -> None:
+    from botocore.exceptions import NoCredentialsError
+
+    from inspect_ai.model._providers.bedrock import BedrockAPI
+
+    api = BedrockAPI.__new__(BedrockAPI)
+    decision = api.should_retry(NoCredentialsError())
     assert isinstance(decision, RetryDecision)
     assert decision.retry is False
 

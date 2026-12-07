@@ -2,7 +2,7 @@ from typing import cast
 
 from openai.types.responses import WebSearchTool, WebSearchToolParam
 
-from inspect_ai.model._openai import is_gpt_5_model
+from inspect_ai.model._openai_models import is_gpt_5_model
 from inspect_ai.tool._tool_info import ToolInfo
 
 COMPATIBLE_MODELS = ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o3", "o4-mini"]
