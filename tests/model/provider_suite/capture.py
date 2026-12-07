@@ -6,7 +6,8 @@ From the `tests` directory:
 
 The request is one of the suite's fixed prompts, sent through the provider's
 SDK with its retries off (Google's goes to its REST endpoint over httpx, since
-its SDK does not hand back the raw response). Only response headers on the
+its SDK does not hand back the raw response; xAI's goes through the SDK's
+gRPC stub, which hands back the status and metadata). Only response headers on the
 wire's allowlist are kept, no request header is stored, and the payload is
 stored as it arrived once the transport's content encoding is removed. See
 README.md.
@@ -30,7 +31,13 @@ MAX_TOKENS = 10
 RESPONSES_MAX_TOKENS = 16
 """The Responses API's smallest `max_output_tokens`."""
 
-CAPTURABLE = ("ok", "max_tokens", "model_length")
+CAPTURABLE = ("ok", "max_tokens", "model_length", "bad_request")
+
+BAD_REQUEST_WIRES = ("xai-grpc",)
+"""Wires whose capture produces a bad request on request (an out-of-range
+temperature). Other wires' bad requests come from incidents or documentation."""
+
+BAD_TEMPERATURE = 5.0
 
 
 def _messages(case: str, context_tokens: int) -> list[dict[str, str]]:
@@ -376,6 +383,70 @@ def capture_bedrock_converse(
     return response, f"botocore {botocore.__version__}"
 
 
+def capture_xai_grpc(
+    case: str, mode: Mode, model: str, base_url: str | None, context_tokens: int
+) -> tuple[dict[str, Any], str]:
+    import importlib
+
+    import grpc
+    from google.protobuf.json_format import MessageToDict
+
+    # xai_sdk ships no type stubs
+    xai_sdk: Any = importlib.import_module("xai_sdk")
+    user = importlib.import_module("xai_sdk.chat").user
+
+    client = xai_sdk.Client(
+        api_host=base_url or "api.x.ai",
+        # the SDK's own retries off
+        channel_options=[("grpc.enable_retries", 0)],
+        use_insecure_channel=base_url is not None and base_url.startswith("127.0.0.1:"),
+    )
+    options: dict[str, Any] = {}
+    if case == "max_tokens":
+        options["max_tokens"] = MAX_TOKENS
+    elif case == "bad_request":
+        options["temperature"] = BAD_TEMPERATURE
+    chat = client.chat.create(
+        model=model,
+        messages=[user(m["content"]) for m in _messages(case, context_tokens)],
+        **options,
+    )
+    # the SDK's chat object builds the request; the stub hands back the call
+    request = chat._make_request(1)
+    stub = chat._stub
+    payload: dict[str, Any] = {}
+    try:
+        if mode == "streamed":
+            call = stub.GetCompletionChunk(request)
+            chunks = []
+            try:
+                for chunk in call:
+                    chunks.append(MessageToDict(chunk))
+            finally:
+                payload["chunks"] = chunks
+        else:
+            message, call = stub.GetCompletion.with_call(request)
+            payload["message"] = MessageToDict(message)
+    except grpc.RpcError as ex:
+        call = ex
+    code = call.code()
+    if code != grpc.StatusCode.OK:
+        payload["status"] = code.name
+        payload["details"] = call.details() or ""
+    trailers = _kept_headers("xai-grpc", dict(call.trailing_metadata() or ()))
+    if trailers:
+        payload["trailers"] = trailers
+    if payload.get("chunks") == [] and code != grpc.StatusCode.OK:
+        del payload["chunks"]
+    response = {
+        "status": 200,
+        "headers": _kept_headers("xai-grpc", dict(call.initial_metadata() or ())),
+        "grpc": payload,
+    }
+    client.close()
+    return response, f"xai-sdk {xai_sdk.__version__}"
+
+
 def _openai_context_length(response: Response) -> bool:
     error = (response.body or {}).get("error")
     return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
@@ -410,12 +481,25 @@ def _bedrock_context_length(response: Response) -> bool:
     )
 
 
+def _xai_context_length(response: Response) -> bool:
+    payload = response.grpc
+    return (
+        payload is not None
+        and payload.status == "INVALID_ARGUMENT"
+        and any(
+            marker in payload.details.lower()
+            for marker in ("input_too_large", "prompt length")
+        )
+    )
+
+
 CONTEXT_LENGTH_ERRORS = {
     "openai-chat": _openai_context_length,
     "openai-responses": _openai_context_length,
     "anthropic-messages": _anthropic_context_length,
     "google-genai": _google_context_length,
     "bedrock-converse": _bedrock_context_length,
+    "xai-grpc": _xai_context_length,
 }
 """Whether a response is the wire's rejection of a prompt that is too long."""
 
@@ -430,6 +514,8 @@ STOP_REASONS = {
     ("google-genai", "max_tokens"): "MAX_TOKENS",
     ("bedrock-converse", "ok"): "end_turn",
     ("bedrock-converse", "max_tokens"): "max_tokens",
+    ("xai-grpc", "ok"): "REASON_STOP",
+    ("xai-grpc", "max_tokens"): "REASON_MAX_LEN",
 }
 """The wire stop reason an `ok` or `max_tokens` capture must end with."""
 
@@ -439,6 +525,7 @@ CAPTURES = {
     "anthropic-messages": capture_anthropic_messages,
     "google-genai": capture_google_genai,
     "bedrock-converse": capture_bedrock_converse,
+    "xai-grpc": capture_xai_grpc,
 }
 
 DEFAULT_MODELS = {
@@ -447,22 +534,35 @@ DEFAULT_MODELS = {
     "anthropic-messages": "claude-sonnet-4-6",
     "google-genai": "gemini-3.8-flash",
     "bedrock-converse": "amazon.nova-pro-v1:0",
+    "xai-grpc": "grok-4.3",
 }
 
 
 def _check_case(wire: str, case: str, fixture: Fixture) -> None:
     """Refuse a response that is not the case the capture asked for."""
-    status = fixture.response.status
+    payload = fixture.response.grpc
+    status = fixture.response.status if payload is None else f"gRPC {payload.status}"
+    # a 400 (on gRPC, INVALID_ARGUMENT) reaches the SDK's error path, as the
+    # scenario needs
+    rejected = status == 400 or status == "gRPC INVALID_ARGUMENT"
     if case == "model_length":
-        # a 400 reaches the SDK's status-error path, as the scenario needs
-        if status != 400 or not CONTEXT_LENGTH_ERRORS[wire](fixture.response):
+        if not rejected or not CONTEXT_LENGTH_ERRORS[wire](fixture.response):
             raise RuntimeError(
-                f"a model_length capture got HTTP {status}, not a rejection of "
-                "a prompt that is too long; nothing was written"
+                f"a model_length capture got {_status_text(status)}, not a "
+                "rejection of a prompt that is too long; nothing was written"
             )
         return
-    if status != 200:
-        raise RuntimeError(f"a {case} capture got HTTP {status}; nothing was written")
+    if case == "bad_request":
+        if not rejected or CONTEXT_LENGTH_ERRORS[wire](fixture.response):
+            raise RuntimeError(
+                f"a bad_request capture got {_status_text(status)}, not a "
+                "rejected request; nothing was written"
+            )
+        return
+    if status not in (200, "gRPC OK"):
+        raise RuntimeError(
+            f"a {case} capture got {_status_text(status)}; nothing was written"
+        )
     stop_reason = WIRES[wire].stop_reason(fixture)
     if stop_reason != STOP_REASONS[(wire, case)]:
         raise RuntimeError(
@@ -473,6 +573,10 @@ def _check_case(wire: str, case: str, fixture: Fixture) -> None:
         raise RuntimeError(f"a {case} capture has no text; nothing was written")
     if WIRES[wire].usage(fixture) is None:
         raise RuntimeError(f"a {case} capture reports no usage; nothing was written")
+
+
+def _status_text(status: int | str) -> str:
+    return f"HTTP {status}" if isinstance(status, int) else status
 
 
 def capture(
@@ -486,8 +590,10 @@ def capture(
     today: date | None = None,
 ) -> Path:
     """Capture one fixture and write it to `directory/<wire>/`."""
-    if case not in CAPTURABLE:
-        raise ValueError(f"case {case!r} is not captured on request")
+    if case not in CAPTURABLE or (
+        case == "bad_request" and wire not in BAD_REQUEST_WIRES
+    ):
+        raise ValueError(f"case {case!r} is not captured on request for {wire}")
     if mode not in CASE_MODES[case]:
         raise ValueError(f"no scenario runs a {case} fixture in mode {mode!r}")
     model = model or DEFAULT_MODELS[wire]

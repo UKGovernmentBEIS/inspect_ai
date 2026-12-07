@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import grpc
 import httpx
 import pytest
 from anthropic._streaming import SSEDecoder as AnthropicSSEDecoder
@@ -35,8 +36,9 @@ from .fixtures import (
     load_fixture,
     load_fixtures,
 )
+from .grpc_player import GrpcPlayer, _Relay
 from .matrix import MISSING
-from .player import Delivery, Player, PlayerError, bypass_proxies
+from .player import Delivery, Fault, Player, PlayerError, bypass_proxies
 from .runner import (
     INSPECT_RETRIES,
     Outcome,
@@ -563,7 +565,7 @@ def test_every_adapter_and_mode_has_a_concurrent_test() -> None:
     missing = {(m.adapter, m.mode) for m in MISSING if m.scenario == "concurrent"}
     expected = {(a.name, mode) for a in ADAPTERS.values() for mode in a.modes}
     assert covered == expected - missing
-    assert len(covered) == 10
+    assert len(covered) == 12
 
 
 @skip_if_trio
@@ -1740,3 +1742,264 @@ def test_matrix_check_refuses_a_gap_on_a_cell_that_does_not_apply(
         does_not_apply=[DoesNotApply("openai", "rate_limit", mode, "test")],
     )
     assert any("also recorded as does not apply" in p for p in problems)
+
+
+GROK_FIXTURES = Path(__file__).parent / "fixtures/xai-grpc"
+GROK_OK = load_fixture(GROK_FIXTURES / "ok.recorded.non_streamed.json")
+GROK_STREAM = load_fixture(GROK_FIXTURES / "ok.recorded.streamed.json")
+
+
+def _grok_fixture(mode: str = "both", **grpc_payload: Any) -> dict[str, Any]:
+    return _fixture(
+        wire="xai-grpc",
+        mode=mode,
+        response={"status": 200, "headers": {}, "grpc": grpc_payload},
+    )
+
+
+_CHUNK = {"outputs": [{"delta": {"content": "Hi"}}]}
+_MESSAGE = {"outputs": [{"message": {"content": "Hi"}, "finishReason": "REASON_STOP"}]}
+
+
+@pytest.mark.parametrize(
+    "fixture,message",
+    [
+        (
+            _fixture(
+                response={"status": 200, "grpc": {"status": "UNAVAILABLE"}},
+            ),
+            "not a gRPC wire",
+        ),
+        (
+            _fixture(wire="xai-grpc", response={"status": 503, "body": {}}),
+            "payload is grpc",
+        ),
+        (
+            _fixture(
+                wire="xai-grpc",
+                response={"status": 503, "grpc": {"status": "UNAVAILABLE"}},
+            ),
+            "HTTP status 200",
+        ),
+        (_grok_fixture(status="NO_SUCH_STATUS"), "unknown gRPC status"),
+        (_grok_fixture(status="UNAVAILABLE", chunks=[_CHUNK]), "stream payload"),
+        (
+            _grok_fixture("non_streamed", status="UNAVAILABLE", chunks=[_CHUNK]),
+            "stream payload",
+        ),
+        (_grok_fixture("streamed", message=_MESSAGE), "mode 'non_streamed'"),
+        (
+            _grok_fixture("non_streamed", status="UNAVAILABLE", message=_MESSAGE),
+            "carries no message",
+        ),
+        (
+            _grok_fixture("streamed", message=_MESSAGE, chunks=[_CHUNK]),
+            "not both",
+        ),
+        (_grok_fixture("non_streamed"), "status OK has messages"),
+        (
+            _grok_fixture("streamed", chunks=[{"outputs": [{"no_such_field": 1}]}]),
+            "does not parse",
+        ),
+        (
+            _grok_fixture(status="UNAVAILABLE", trailers={"set-cookie": "a"}),
+            "allowlist",
+        ),
+    ],
+)
+def test_grpc_schema_refuses(
+    tmp_path: Path, fixture: dict[str, Any], message: str
+) -> None:
+    path = _write(tmp_path, "fixture", fixture)
+    with pytest.raises(FixtureError, match=message):
+        load_fixture(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/xai_api.Chat/GetCompletion", "/xai_api.Chat/GetCompletionChunk"],
+)
+def test_grpc_wire_accepts_its_generate_methods(path: str) -> None:
+    assert WIRES["xai-grpc"].is_endpoint(path)
+
+
+async def _grpc_call(target: str, method: str, streamed: bool) -> grpc.RpcError:
+    """Call `method` on `target` with an empty request; return the error it fails with."""
+    async with grpc.aio.insecure_channel(
+        target, options=[("grpc.enable_retries", 0)]
+    ) as channel:
+        # untyped: no serializers, so requests and responses are bytes
+        stream: Any = channel.unary_stream(method)
+        unary: Any = channel.unary_unary(method)
+        try:
+            if streamed:
+                async for _ in stream(b""):
+                    pass
+            else:
+                await unary(b"")
+        except grpc.RpcError as ex:
+            return ex
+    raise AssertionError(f"{method} succeeded")
+
+
+@skip_if_trio
+async def test_grpc_player_fails_request_to_other_method() -> None:
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
+        error = await _grpc_call(
+            player.base_url, "/xai_api.Tokenize/TokenizeText", streamed=False
+        )
+    assert error.code() == grpc.StatusCode.UNIMPLEMENTED
+    with pytest.raises(PlayerError, match="not a xai-grpc generate endpoint"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_fails_request_it_has_no_response_for() -> None:
+    async with GrpcPlayer(WIRES["xai-grpc"], []) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
+    with pytest.raises(PlayerError, match="request 1: no response"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_fails_a_stream_served_to_a_non_streamed_call() -> None:
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_STREAM)]) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
+    with pytest.raises(PlayerError, match="served to a non-streamed call"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_hold_not_met_reports_arrivals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(player_module, "HOLD_TIMEOUT", 0.2)
+    deliveries = [Delivery(GROK_OK, hold=2), Delivery(GROK_OK, hold=2)]
+    async with GrpcPlayer(WIRES["xai-grpc"], deliveries) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
+    with pytest.raises(PlayerError, match="held for 2 requests, but 1 arrived"):
+        player.check()
+
+
+@skip_if_trio
+@pytest.mark.parametrize("fixture", [GROK_OK, GROK_STREAM], ids=lambda f: f.name)
+@pytest.mark.parametrize("fault", ["drop", "cut"])
+async def test_grpc_player_faults_close_the_connection(
+    fixture: Fixture, fault: Fault
+) -> None:
+    """A dropped or cut connection fails the call as the client sees it."""
+    streamed = fixture.response.grpc is not None and bool(fixture.response.grpc.chunks)
+    method = "/xai_api.Chat/GetCompletion" + ("Chunk" if streamed else "")
+    delivery = Delivery(None if fault == "drop" else fixture, fault=fault)
+    async with GrpcPlayer(WIRES["xai-grpc"], [delivery]) as player:
+        error = await _grpc_call(player.base_url, method, streamed)
+    player.check()
+    assert error.code() == grpc.StatusCode.UNAVAILABLE
+    assert player.requests == 1
+
+
+class _Written:
+    """A stand-in for the provider's connection that keeps what is written."""
+
+    def __init__(self) -> None:
+        self.data = b""
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+
+def _frame(frame_type: int, stream_id: int, payload: bytes) -> bytes:
+    return (
+        len(payload).to_bytes(3, "big")
+        + bytes([frame_type, 0])
+        + stream_id.to_bytes(4, "big")
+        + payload
+    )
+
+
+def test_grpc_relay_cut_stops_part_way_through_the_data() -> None:
+    """The cut counts only response DATA payload; other frames pass whole."""
+    written = _Written()
+    client: Any = written
+    relay = _Relay(client, client)
+    relay.cut(5)
+    headers = _frame(0x1, 1, b"hdrs")
+    settings = _frame(0x4, 0, b"")
+    first = _frame(0x0, 1, b"abc")
+    second = _frame(0x0, 1, b"defgh")
+    assert relay._send(headers) and relay._send(settings) and relay._send(first)
+    assert not relay._send(second)
+    assert written.data == headers + settings + first + second[: 9 + 2]
+
+
+def test_xai_usage_reads_as_inspect_counts_it() -> None:
+    """Usage leaves cached tokens out of input and counts uncounted reasoning as output."""
+    message = {
+        "outputs": [{"message": {"content": "Hi"}, "finishReason": "REASON_STOP"}],
+        "usage": {
+            "promptTokens": 200,
+            "cachedPromptTextTokens": 128,
+            "completionTokens": 2,
+            "reasoningTokens": 170,
+            "totalTokens": 372,
+        },
+    }
+    fixture = Fixture.model_validate(
+        _grok_fixture("non_streamed", message=message) | {"case": "ok"}
+    )
+    assert WIRES["xai-grpc"].usage(fixture) == Usage(72, 172, 372)
+    assert WIRES["xai-grpc"].stop_reason(fixture) == "REASON_STOP"
+
+
+def test_xai_streamed_text_joins_the_chunks_first_output() -> None:
+    chunks = [
+        {"outputs": [{"delta": {"content": "Hel"}}]},
+        {"outputs": [{"index": 1, "delta": {"content": "other"}}]},
+        {"outputs": [{"delta": {"content": "lo"}, "finishReason": "REASON_STOP"}]},
+    ]
+    fixture = Fixture.model_validate(
+        _grok_fixture("streamed", chunks=chunks) | {"case": "ok"}
+    )
+    assert WIRES["xai-grpc"].text(fixture) == "Hello"
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "served_name",
+    [
+        "ok.recorded.streamed",
+        "ok.recorded.non_streamed",
+        "max_tokens.recorded.streamed",
+        "bad_request.recorded.non_streamed",
+        "model_length.recorded.non_streamed",
+    ],
+)
+async def test_grpc_capture_stores_what_the_server_sent(
+    served_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    served = load_fixture(GROK_FIXTURES / f"{served_name}.json")
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(served)]) as player:
+        base_url = player.base_url
+        path = await anyio.to_thread.run_sync(
+            lambda: capture(
+                "xai-grpc",
+                served.case,
+                served.modes[0],
+                base_url=base_url,
+                context_tokens=10,
+                directory=tmp_path,
+                today=date(2026, 12, 7),
+            )
+        )
+    player.check()
+    captured = load_fixture(path)
+    assert captured.source.kind == "recorded"
+    assert captured.response == served.response
+
+
+def test_capture_refuses_a_bad_request_on_a_wire_without_a_trigger(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="not captured on request"):
+        capture("openai-chat", "bad_request", "non_streamed", directory=tmp_path)

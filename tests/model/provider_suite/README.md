@@ -11,7 +11,8 @@ the player bypass any proxy the environment sets. The design is
 |---|---|
 | `fixtures/<wire>/*.json` | What a provider sends: one response per file |
 | `fixtures.py` | The fixture schema, each wire's endpoints and header allowlist |
-| `player.py` | The loopback server and its delivery faults |
+| `player.py` | The loopback HTTP server and its delivery faults |
+| `grpc_player.py` | The loopback gRPC server for `xai-grpc` and its delivery faults |
 | `adapters.py` | How each provider is pointed at the player |
 | `scenarios.py` | The scenario table and the completeness check |
 | `runner.py` | Each scenario's expected result |
@@ -73,6 +74,13 @@ A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
   `contentBlockDelta` or `modelStreamErrorException`) and `data` (the
   frame's JSON object); the player encodes each one as a frame with its
   CRCs.
+- On the gRPC wire (`xai-grpc`) the payload is `grpc`: `status` (a gRPC
+  status name such as `OK` or `UNAVAILABLE`), `details`, `trailers` (the
+  trailing metadata, on the allowlist like headers) and either `message`
+  (the one response of a non-streamed call) or `chunks` (the messages of a
+  streamed call), each in protobuf JSON form. `response.headers` is the
+  initial metadata, and `response.status` is always 200. An error status
+  can follow chunks, for an error part-way through a stream.
 - A fixture stores nothing about the request.
 
 A wire has one `ok` fixture per mode. A second normal response per wire and
@@ -86,13 +94,14 @@ the wire's main `ok`.
 Normal responses and the errors a live API produces on request (`ok`,
 `max_tokens`, `model_length`) are captured by `capture.py` with a provider
 key, never in CI. With the key in the environment (`OPENAI_API_KEY`,
-`ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, or AWS credentials and a region for
-Bedrock), from the `tests` directory:
+`ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, or AWS credentials and
+a region for Bedrock), from the `tests` directory:
 
 ```bash
 uv run python -m model.provider_suite.capture openai-chat ok streamed
 uv run python -m model.provider_suite.capture anthropic-messages max_tokens non_streamed
 uv run python -m model.provider_suite.capture bedrock-converse ok streamed
+uv run python -m model.provider_suite.capture xai-grpc bad_request non_streamed
 ```
 
 The script sends one of the suite's fixed prompts through the provider's SDK
@@ -102,7 +111,10 @@ date, model and SDK version. The Google script posts to the Gemini REST
 endpoint over httpx instead, since the SDK does not return the raw
 response, and splits a stream with the SDK's own parser. Its `max_tokens`
 capture asks for low thinking, so the token limit cuts text rather than
-thoughts. `model_length` sends a prompt of `--context-tokens` words; set it
+thoughts. The xAI script calls the SDK's gRPC stub directly, so it keeps
+the status, details and metadata the server sent. On `xai-grpc` the script
+also captures `bad_request`, by sending an out-of-range temperature.
+`model_length` sends a prompt of `--context-tokens` words; set it
 above the model's context window (the current fixtures used 1,100,000 for
 `gpt-4.1` and `gemini-3.8-flash`, and 1,500,000 for `claude-sonnet-4-6`). The script writes nothing when the response is not
 what the case asks for: a 200 with text that ends normally for `ok`, a 200
@@ -155,13 +167,21 @@ An adapter points a provider at the player through model arguments it
 already accepts (`base_url`, the streaming argument, `max_retries` to turn
 the SDK's own retries off). It never patches the provider. Bedrock's retry
 count is set only by the environment, so its adapter sets
-`AWS_MAX_ATTEMPTS=1` instead. Google's SDK retries no HTTP status as Inspect
+`AWS_MAX_ATTEMPTS=1` instead. Grok turns gRPC's own retries off with
+`disable_retry`, and Inspect's own retry wait for that setting is skipped;
+in the `sdk` variant gRPC's native retry backoff (about 0.1 seconds) runs
+for real. Google's SDK retries no HTTP status as Inspect
 configures it, so its adapter has nothing to turn off. Every request the
 provider sends must be the scenario's own: the player fails a request to any
 endpoint other than its wire's generate endpoints, even one the provider
 swallows. So an Anthropic fixture with a thinking block carries
 `usage.output_tokens_details` (otherwise the provider counts the thinking
 text with a `count_tokens` request).
+
+The gRPC player's `cut` closes the connection after half the response
+messages' bytes. gRPC can fail the call before it hands the client messages
+that had fully arrived, so a streamed Grok call may see no chunk before the
+error.
 
 Credential refresh with a request in flight is checked by
 `test_refresh_preserves_concurrent_requests` in

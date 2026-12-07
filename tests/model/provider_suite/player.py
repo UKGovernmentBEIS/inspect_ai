@@ -58,7 +58,14 @@ class Delivery:
         if self.fixture is None and self.fault != "drop":
             raise ValueError("only a dropped connection serves no fixture")
         if self.fault == "empty" and (
-            self.fixture is None or self.fixture.response.events is None
+            self.fixture is None
+            or (
+                self.fixture.response.events is None
+                and (
+                    self.fixture.response.grpc is None
+                    or self.fixture.response.grpc.chunks is None
+                )
+            )
         ):
             raise ValueError("the empty fault applies to a streamed fixture")
 
