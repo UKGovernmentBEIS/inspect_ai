@@ -232,14 +232,14 @@ def main() -> None:
     if args.dry_run:
         if to_upload:
             print(
-                f"Dry run: {len(to_upload)} of {len(filenames)} artifacts are not "
-                f"yet published. SHA256SUMS was written but is not committable "
-                f"until a real upload publishes them."
+                f"--dry-run: uploaded nothing. {len(to_upload)} of {len(filenames)} "
+                f"artifacts are not yet published, so do not commit SHA256SUMS "
+                f"until they are."
             )
         else:
             print(
-                "Dry run: all four artifacts are already published with matching "
-                "bytes. SHA256SUMS was written and is committable."
+                "--dry-run: uploaded nothing. All four artifacts are already "
+                "published with matching bytes, so SHA256SUMS is committable."
             )
         return
 
