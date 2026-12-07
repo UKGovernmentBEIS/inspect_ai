@@ -1,13 +1,14 @@
 import functools
 import json
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from random import randint
 from typing import Any, Generator
 
 import anyio
 import pytest
-from test_helpers.limits import check_limit_event, find_limit_event
+from test_helpers.limits import check_limit_event, find_limit_event, priced_models
 from test_helpers.tools import addition
 from test_helpers.utils import (
     flaky_retry,
@@ -37,9 +38,9 @@ from inspect_ai.approval import (
     auto_approver,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import ModelEvent, SubtaskEvent, ToolEvent
+from inspect_ai.event import ModelEvent, SampleLimitEvent, SubtaskEvent, ToolEvent
 from inspect_ai.log._log import EvalLog, EvalSample
-from inspect_ai.log._samples import awaiting_human
+from inspect_ai.log._samples import awaiting_human, sample_active
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -75,11 +76,16 @@ from inspect_ai.tool import (
     ToolResult,
     tool,
 )
-from inspect_ai.util import sandbox, subtask
+from inspect_ai.util import background, sandbox, subtask
 from inspect_ai.util._concurrency import concurrency
 from inspect_ai.util._limit import (
+    LimitExceededError,
     TokenLimit,
     UnmeteredCallError,
+    cost_limit,
+    record_model_cost,
+    record_model_usage,
+    record_turn,
     sample_limits,
     suspend_limits,
     suspend_working_limit,
@@ -967,6 +973,249 @@ def test_operator_limit_records_reason() -> None:
     summary = log.samples[0].summary()
     assert summary.limit == "operator"
     assert summary.limit_reason == "Tool call approver requested termination."
+
+
+def _swallowing_solver(action: str) -> Solver:
+    """A solver that makes one call, catches any limit error, and ends.
+
+    `action` is how it ends: "return", "raise_budget" (raise the sample
+    token limit, then return), "error" (raise a RuntimeError) or
+    "interrupt" (an operator interrupt).
+    """
+
+    @solver
+    def swallowing() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            try:
+                await get_model().generate("hi")
+            except LimitExceededError:
+                if action == "raise_budget":
+                    state.token_limit = 100
+            if action == "error":
+                raise RuntimeError("solver failed")
+            if action == "interrupt":
+                active = sample_active()
+                assert active is not None
+                active.interrupt("score")
+                await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    return swallowing()
+
+
+@pytest.mark.parametrize(
+    "tokens,action,limited",
+    [
+        (11, "return", "token"),
+        (10, "return", None),
+        (11, "raise_budget", None),
+        (11, "interrupt", "operator"),
+    ],
+)
+def test_sample_exit_check_records_a_swallowed_limit(
+    tokens: int, action: str, limited: str | None
+) -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(tokens))
+    )
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=_swallowing_solver(action),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert (sample.limit.type if sample.limit else None) == limited
+
+
+@pytest.mark.parametrize(
+    "spent,primary,events",
+    [
+        ("cost", "cost", ["cost"]),
+        ("turn", "turn", ["turn"]),
+        ("all", "token", ["cost", "token", "turn"]),
+    ],
+)
+def test_sample_exit_check_records_every_exceeded_budget(
+    spent: str, primary: str, events: list[str]
+) -> None:
+    @solver
+    def spends_without_a_check() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            if spent in ("token", "all"):
+                record_model_usage(ModelUsage(total_tokens=11))
+            if spent in ("cost", "all"):
+                record_model_cost(2.0)
+            if spent in ("turn", "all"):
+                record_turn()
+                record_turn()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=spends_without_a_check(),
+        token_limit=10,
+        cost_limit=1.0,
+        turn_limit=1,
+    )
+
+    with priced_models({"model": 1.0}):
+        log = eval(task, model="mockllm/model")[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == primary
+    limit_events = [e.type for e in sample.events if isinstance(e, SampleLimitEvent)]
+    assert sorted(limit_events) == events
+
+
+def test_sample_exit_check_reads_the_live_limits_not_a_returned_copy() -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+
+    @solver
+    def returns_a_copy() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            copied = deepcopy(state)
+            try:
+                await get_model().generate("hi")
+            except LimitExceededError:
+                pass
+            return copied
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=returns_a_copy(),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == "token"
+
+
+def test_sample_exit_check_does_not_hide_a_solver_error() -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=_swallowing_solver("error"),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model, fail_on_error=False)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.error is not None and "solver failed" in sample.error.message
+    assert sample.limit is None
+
+
+@pytest.mark.parametrize("plan_ends", ["return", "raise"])
+def test_sample_exit_check_sees_a_limit_reached_in_background_cleanup(
+    plan_ends: str,
+) -> None:
+    model = get_model(
+        "mockllm/model", custom_outputs=repeat_forever(mock_model_output(11))
+    )
+
+    @solver
+    def starts_a_worker() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            started = anyio.Event()
+
+            async def worker() -> None:
+                try:
+                    started.set()
+                    await anyio.sleep_forever()
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            await get_model().generate("hi")
+                        except LimitExceededError:
+                            pass
+
+            background(worker)
+            await started.wait()
+            if plan_ends == "raise":
+                raise RuntimeError("solver failed")
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=starts_a_worker(),
+        token_limit=10,
+    )
+
+    log = eval(task, model=model, fail_on_error=False)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    if plan_ends == "return":
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    else:
+        assert sample.error is not None and "solver failed" in sample.error.message
+        assert sample.limit is None
+
+
+@pytest.mark.parametrize("leading_error", [False, True])
+def test_sample_records_the_combined_limits_of_an_escaping_group(
+    leading_error: bool,
+) -> None:
+    @solver
+    def raises_a_group() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            sample_token = sample_limits().token
+            with cost_limit(1.0) as inner:
+                errors: list[Exception] = [
+                    LimitExceededError("cost", value=2, limit=1, source=inner),
+                    LimitExceededError(
+                        "token", value=11, limit=10, source=sample_token
+                    ),
+                ]
+                if leading_error:
+                    errors.insert(0, RuntimeError("solver failed"))
+                raise ExceptionGroup("escaping", errors)
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input="Say Hello")],
+        solver=raises_a_group(),
+        token_limit=10,
+    )
+
+    log = eval(task, model="mockllm/model", fail_on_error=False)[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    if leading_error:
+        assert sample.error is not None and "solver failed" in sample.error.message
+        assert sample.limit is None
+    else:
+        # the sample's token limit was entered first, so it is the primary
+        # limit, though the inner cost limit's error came first in the group
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
 
 
 # Working time under concurrent and late-known waits
