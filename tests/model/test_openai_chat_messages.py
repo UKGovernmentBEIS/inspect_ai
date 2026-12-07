@@ -525,6 +525,18 @@ async def test_assistant_multiple_internal_blocks_between_reasoning_round_trip(
     assert restored.content == original.content
 
 
+async def test_assistant_content_list_has_no_leading_newline() -> None:
+    single = ChatMessageAssistant(content=[ContentText(text="hello")])
+    serialized, _ = openai_assistant_content(single)
+    assert serialized == "hello"
+
+    multiple = ChatMessageAssistant(
+        content=[ContentText(text="a"), ContentText(text="b")]
+    )
+    serialized, _ = openai_assistant_content(multiple)
+    assert serialized == "a\nb"
+
+
 async def test_assistant_internal_indentation_round_trip() -> None:
     original = ChatMessageAssistant(
         content=[

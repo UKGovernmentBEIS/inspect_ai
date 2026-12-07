@@ -671,23 +671,25 @@ def openai_assistant_content(
 
     if isinstance(message.content, str):
         return message.content, {}
-    else:
-        content = ""
-        extra_body: dict[str, JsonValue] = {}
-        for c in message.content:
-            if c.type == "reasoning":
-                c_reasoning = reasoning_handler(c)
-                if isinstance(c_reasoning, dict):
-                    extra_body = {**extra_body, **c_reasoning}
-                else:
-                    content = f"{content}\n{c_reasoning}\n"
 
-            elif c.type == "text":
-                content = f"{content}\n{c.text}"
-                if c.internal is not None:
-                    content = f"{content}\n<{content_internal_tag(c.internal)}>\n"
+    # assemble the smuggled content as blocks joined by a single newline, so
+    # the separator never lands before the first block
+    segments: list[str] = []
+    extra_body: dict[str, JsonValue] = {}
+    for c in message.content:
+        if c.type == "reasoning":
+            c_reasoning = reasoning_handler(c)
+            if isinstance(c_reasoning, dict):
+                extra_body = {**extra_body, **c_reasoning}
+            else:
+                segments.append(c_reasoning)
 
-    return content, extra_body
+        elif c.type == "text":
+            segments.append(c.text)
+            if c.internal is not None:
+                segments.append(f"<{content_internal_tag(c.internal)}>")
+
+    return "\n".join(segments), extra_body
 
 
 def default_reasoning_handler(
