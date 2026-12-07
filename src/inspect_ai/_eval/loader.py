@@ -379,6 +379,12 @@ def resolve_previous_task(
         eval_checkpoint,
     )
     branch = previous_task.branch
+    if previous_task.log.eval.branch is not None and prior_checkpoints_dir is None:
+        raise PrerequisiteError(
+            f"{previous_task.log.location} is a branch, which resumes from its "
+            "checkpoints, but task "
+            f"'{loaded_task.name}' runs with checkpointing disabled."
+        )
     if branch is None:
         # carry token usage forward from the prior log so cumulative totals stay
         # accurate across retries. Deep-copy so the prior log is never mutated.
@@ -404,6 +410,7 @@ def resolve_previous_task(
                 f"Task '{loaded_task.name}' disables checkpointing, so a branch "
                 "of it has no checkpoint to restore."
             )
+        _check_branch_sample_ids(loaded_task, previous_task.log)
         initial_model_usage = initial_role_usage = None
         sample_source = eval_log_sample_source(
             None, None, loaded_task.dataset
@@ -431,6 +438,23 @@ def resolve_previous_task(
         # a retry of a branched eval is still a branch of the same checkpoint
         branch=branch or previous_task.log.eval.branch,
     )
+
+
+def _check_branch_sample_ids(task: Task, previous_log: EvalLog) -> None:
+    """Refuse a branch whose sample ids may name a different sample than they did.
+
+    A branch restores a checkpoint by (sample id, epoch). Ids the dataset
+    assigns by position are stable only if the dataset kept its order and size.
+    """
+    if all(sample.id is not None for sample in task.dataset):
+        return
+    spec = previous_log.eval.dataset
+    if spec.shuffled or task.dataset.shuffled or spec.samples != len(task.dataset):
+        raise PrerequisiteError(
+            f"Task '{task.name}' numbers its samples by position, and its dataset "
+            "was shuffled or has changed size since the eval branched from, so a "
+            "sample id may name a different sample. Give the samples ids to branch."
+        )
 
 
 def _retain_untrusted_content(task: Task, previous_log: EvalLog) -> None:

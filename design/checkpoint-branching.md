@@ -19,7 +19,8 @@ with a different model or with a user message added at that point.
 inspect eval ctf.py --checkpoint=turn:1
 inspect eval-branch logs/<log>.eval                       # list checkpoints
 inspect eval-branch logs/<log>.eval --sample-id web-1 --checkpoint-id 6 \
-    --model openai/gpt-6-luna --message "Try a different approach."
+    --model openai/gpt-6-luna --message "Try a different approach." \
+    --checkpoint=turn:1
 ```
 
 The uses are comparisons from a shared state: what another model does from

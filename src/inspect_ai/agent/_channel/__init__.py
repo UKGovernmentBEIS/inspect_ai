@@ -167,14 +167,21 @@ def _post_resume_message(ch: AgentChannel) -> None:
     checkpointer holds it from the agent's entry, which restores the
     conversation, until the first channel the agent then opens takes it:
     the loop's next turn boundary appends it after the restored messages.
+    The transcript records the delivery; an agent that opens no channel never
+    takes the message, and the checkpointer warns at teardown.
     """
+    from inspect_ai.event._info import InfoEvent
     from inspect_ai.log._samples import sample_active
+    from inspect_ai.log._transcript import transcript
 
     sample = sample_active()
     message = sample.checkpointer.take_resume_message() if sample is not None else None
     if message is not None:
         ch._post(
             UserMessage(message=ChatMessageUser(content=message, source="operator"))
+        )
+        transcript()._event(
+            InfoEvent(source="checkpoint", data={"event": "resume_message_posted"})
         )
 
 

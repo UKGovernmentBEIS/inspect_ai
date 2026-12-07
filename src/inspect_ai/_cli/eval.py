@@ -20,6 +20,7 @@ from rich.table import Table
 from typing_extensions import Unpack
 
 from inspect_ai import Epochs, eval, eval_branch, eval_retry
+from inspect_ai._eval.eval import branch_checkpoints_dir, branch_source_task
 from inspect_ai._eval.evalset import eval_set
 from inspect_ai._eval.handoff import (
     LaunchHandoff,
@@ -54,7 +55,7 @@ from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.event import Event, ToolEvent
 from inspect_ai.event._checkpoint import CheckpointEvent
-from inspect_ai.log import IncompleteAction
+from inspect_ai.log import IncompleteAction, read_eval_log
 from inspect_ai.log._file import (
     log_file_info,
     read_eval_log_sample,
@@ -71,7 +72,6 @@ from inspect_ai.scorer._reducer import create_reducers
 from inspect_ai.solver._solver import SolverSpec
 from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
-    eval_checkpoints_dir_from_config,
     sample_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint
@@ -3165,9 +3165,10 @@ def _print_branch_checkpoints(
     checkpoint: CheckpointConfig,
 ) -> None:
     """Print the checkpoints of a log's samples that a branch can start from."""
-    checkpoints_dir = eval_checkpoints_dir_from_config(log_file, None, checkpoint)
-    if checkpoints_dir is None:
-        raise PrerequisiteError("A branch cannot run with checkpointing disabled.")
+    eval_log = read_eval_log(log_file, header_only=True)
+    checkpoints_dir = branch_checkpoints_dir(
+        eval_log, branch_source_task(eval_log), checkpoint
+    )
     selected = sample_id_filter(sample_id).matches if sample_id is not None else None
     samples = [
         (summary.id, summary.epoch)

@@ -56,7 +56,7 @@ from inspect_ai._util._async import (
     raise_unwrapped,
     unwrap_exception_group,
 )
-from inspect_ai._util.asyncfiles import with_async_fs
+from inspect_ai._util.asyncfiles import AsyncFilesystem, with_async_fs
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import (
     DEFAULT_EPOCHS,
@@ -130,7 +130,12 @@ from inspect_ai.util._notify import build_apprise, init_apprise
 
 from .context import init_eval_context
 from .eval_set_pruning import is_placeholder
-from .loader import resolve_task_file_sandbox, resolve_task_source, resolve_tasks
+from .loader import (
+    load_tasks,
+    resolve_task_file_sandbox,
+    resolve_task_source,
+    resolve_tasks,
+)
 from .run import eval_run
 from .task import Epochs, PreviousTask, Task, TaskSource
 from .task.enqueue import (
@@ -145,6 +150,7 @@ from .task.images import InputMediaPolicy
 from .task.resolved import ResolvedTask, resolved_model_names
 from .task.sample_source import HANDLE_DATASET_NAME
 from .task.tasks import Tasks
+from .task.util import sample_id_filter
 
 log = logging.getLogger(__name__)
 
@@ -1879,6 +1885,30 @@ async def eval_retry_async(
     return EvalLogs(eval_logs)
 
 
+def _previous_task_spec(eval_log: EvalLog) -> str:
+    """The task a log records, as a spec `load_tasks()` accepts.
+
+    The task needs to be either filesystem or registry based to be run again
+    (a log has too little context to reconstruct an ephemeral `Task`).
+    """
+    task_name = eval_log.eval.task_registry_name or eval_log.eval.task
+    task_file = eval_log.eval.task_file
+    if task_file:
+        if not Path(task_file).exists():
+            raise FileNotFoundError(f"Task file '{task_file}' not found")
+        return f"{task_file}@{task_name}"
+    if registry_lookup("task", task_name) is None and not task_name.startswith("hf/"):
+        # if this object is in a package then let the user know
+        # that they need to register it to work with eval-retry
+        package_name = registry_package_name(task_name)
+        if package_name is not None:
+            raise FileNotFoundError(
+                f"Task '{task_name}' is located in package '{package_name}' but has not been registered so cannot be retried. See https://inspect.aisi.org.uk/tasks.html#packaging for additional details on registering tasks in packages."
+            )
+        raise FileNotFoundError(f"Task '{task_name}' not found.")
+    return task_name
+
+
 async def _eval_previous_async(
     eval_log: EvalLog,
     *,
@@ -1932,31 +1962,11 @@ async def _eval_previous_async(
     checkpoint of `eval_log`, it is a new task run of the branched sample
     alone, resumed from that checkpoint. `model` replaces the logged model.
     """
-    # the task needs to be either filesystem or registry
-    # based in order to do a retry (we don't have enough
-    # context to reconstruct ephemeral Task instances)
-    task: str | None
     task_id = eval_log.eval.task_id
-    task_name = eval_log.eval.task_registry_name or eval_log.eval.task
-    task_file = eval_log.eval.task_file
-    if task_file:
-        if not Path(task_file).exists():
-            raise FileNotFoundError(f"Task file '{task_file}' not found")
-        task = f"{task_file}@{task_name}"
-    else:
-        if registry_lookup("task", task_name) is None and not task_name.startswith(
-            "hf/"
-        ):
-            # if this object is in a package then let the user know
-            # that they need to register it to work with eval-retry
-            package_name = registry_package_name(task_name)
-            if package_name is not None:
-                raise FileNotFoundError(
-                    f"Task '{task_name}' is located in package '{package_name}' but has not been registered so cannot be retried. See https://inspect.aisi.org.uk/tasks.html#packaging for additional details on registering tasks in packages."
-                )
-            else:
-                raise FileNotFoundError(f"Task '{task_name}' not found.")
-        task = task_name
+    task = _previous_task_spec(eval_log)
+    if checkpoint is None and (branch or eval_log.eval.branch) is not None:
+        # a branch resumes from its checkpoints, which a retry of it needs too
+        checkpoint = True
 
     # see if there is solver spec in the eval log
     solver = (
@@ -2326,17 +2336,13 @@ async def eval_branch_async(
     checkpoint = normalize_checkpoint(True if checkpoint is None else checkpoint)
 
     # fail before any sandbox starts when the checkpoint cannot be branched
-    checkpoints_dir = eval_checkpoints_dir_from_config(
-        eval_log.location, None, checkpoint
-    )
-    if checkpoints_dir is None:
-        raise PrerequisiteError(
-            "A branch restores a checkpoint, so it cannot run with "
-            "checkpointing disabled."
+    task = branch_source_task(eval_log)
+    checkpoints_dir = branch_checkpoints_dir(eval_log, task, checkpoint)
+    sample_id = _branch_sample_id(task, sample_id)
+    async with AsyncFilesystem():
+        await branchable_checkpoint(
+            sample_checkpoints_dir(checkpoints_dir, sample_id, epoch), checkpoint_id
         )
-    await branchable_checkpoint(
-        sample_checkpoints_dir(checkpoints_dir, sample_id, epoch), checkpoint_id
-    )
     _check_branch_log_dir(log_dir or os.environ.get("INSPECT_LOG_DIR", "./logs"))
 
     return await _eval_previous_async(
@@ -2357,6 +2363,48 @@ async def eval_branch_async(
         sandbox_cleanup=sandbox_cleanup,
         debug_errors=debug_errors,
     )
+
+
+def branch_source_task(eval_log: EvalLog) -> Task:
+    """The task a log records, loaded with the arguments it was run with."""
+    return load_tasks(
+        [_previous_task_spec(eval_log)], dict(eval_log.eval.task_args_passed)
+    )[0]
+
+
+def branch_checkpoints_dir(
+    eval_log: EvalLog, task: Task, checkpoint: CheckpointConfig | None
+) -> str:
+    """Where the eval a log records keeps its checkpoints.
+
+    The task's checkpoint configuration and `checkpoint` (the configuration
+    given to the eval, which the log does not record) together decide it.
+    """
+    checkpoints_dir = eval_checkpoints_dir_from_config(
+        eval_log.location, task.checkpoint, checkpoint
+    )
+    if checkpoints_dir is None:
+        raise PrerequisiteError(
+            "A branch restores a checkpoint, so it cannot run with "
+            "checkpointing disabled."
+        )
+    return checkpoints_dir
+
+
+def _branch_sample_id(task: Task, sample_id: str | int) -> str | int:
+    """The id of the one sample in the task's dataset that `sample_id` selects.
+
+    A branch records and restores by the dataset's own id, so `5` and `"05"`
+    name the same sample, as they do for `eval(sample_id=...)`.
+    """
+    matches = sample_id_filter(sample_id).matches
+    ids = [sample.id for sample in task.dataset if matches(sample.id)]
+    if len(ids) != 1 or ids[0] is None:
+        raise PrerequisiteError(
+            f"Sample id {sample_id!r} selects {len(ids)} samples of task "
+            f"'{task.name}'; a branch needs exactly one."
+        )
+    return ids[0]
 
 
 def _check_branch_log_dir(log_dir: str) -> None:

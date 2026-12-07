@@ -92,7 +92,8 @@ inspect eval-branch logs/<log-file-name>.eval   # list its checkpoints
 inspect eval-branch logs/<log-file-name>.eval \
     --sample-id web-1 --checkpoint-id 6 \
     --model openai/gpt-6-luna \
-    --message "Try a different approach."
+    --message "Try a different approach." \
+    --checkpoint=turn:1                         # so the branch can be branched
 ```
 
 Listing a log's checkpoints shows, for each one, the tool calls that came just before it, which is usually enough to find the turn to branch from:
@@ -135,7 +136,7 @@ Some things to keep in mind when branching:
 
 -   A branch inherits the sample's limits, and its usage up to the checkpoint.
 
--   The message is delivered to the agent as an operator message, so it reaches agents that follow the [intervention](intervention.qmd) pattern (as the built-in `react()` and `deepagent()` do).
+-   The message is delivered to the agent as an operator message, so it reaches agents that follow the [intervention](intervention.qmd) pattern (as the built-in `react()` and `deepagent()` do): it is posted to the first agent channel opened after the agent restores its conversation, and the transcript records an info event when it is. An agent that opens no channel does not receive it, and a warning is logged.
 
 -   A different model is given the conversation the earlier model produced. Providers differ in what they accept of another model's reasoning; `reasoning_history` controls what is replayed.
 

@@ -14,12 +14,18 @@ from pydantic import JsonValue
 
 from inspect_ai import Task
 from inspect_ai._cli.eval import checkpoint_tool_calls
+from inspect_ai._eval.eval import (
+    _branch_sample_id,
+    branch_checkpoints_dir,
+    eval_branch_async,
+)
 from inspect_ai._eval.loader import resolve_previous_task
 from inspect_ai._eval.task import PreviousTask
 from inspect_ai._eval.task.resolved import ResolvedTask
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.agent._channel import UserMessage, agent_channel
 from inspect_ai.dataset import Sample
-from inspect_ai.event import Event, ToolEvent
+from inspect_ai.event import Event, InfoEvent, ToolEvent
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import (
     EvalBranch,
@@ -29,6 +35,7 @@ from inspect_ai.log import (
     EvalSpec,
     EvalStats,
 )
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import Model, ModelUsage, get_model
 from inspect_ai.util import CheckpointConfig
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
@@ -180,3 +187,120 @@ def test_checkpoint_tool_calls_lists_the_calls_each_checkpoint_followed() -> Non
     assert calls[2][0] == "bash: " + "x" * 69 + "…"
     assert calls[2][1] == "submit"
     assert calls[3] == []
+
+
+@pytest.mark.parametrize(
+    ("shuffled", "logged_samples"),
+    [
+        pytest.param(True, 2, id="shuffled"),
+        pytest.param(False, 3, id="resized"),
+    ],
+)
+def test_branch_refuses_position_numbered_samples_that_moved(
+    tmp_path: Path, shuffled: bool, logged_samples: int
+) -> None:
+    """Without ids, a sample's id is its position, which a shuffle or resize moves."""
+    task = Task(dataset=[Sample(input="a"), Sample(input="b")])
+    if shuffled:
+        task.dataset.shuffle(seed=1)
+    log = _parent_log(tmp_path)
+    log.eval.dataset = EvalDataset(samples=logged_samples)
+
+    with pytest.raises(PrerequisiteError, match="numbers its samples by position"):
+        _resolve(log, task=task, branch=BRANCH)
+
+
+def test_branch_allows_position_numbered_samples_that_did_not_move(
+    tmp_path: Path,
+) -> None:
+    task = Task(dataset=[Sample(input="a"), Sample(input="b")])
+    log = _parent_log(tmp_path)
+    log.eval.dataset = EvalDataset(samples=2)
+
+    assert _resolve(log, task=task, branch=BRANCH).branch == BRANCH
+
+
+def test_retry_of_a_branch_without_checkpoints_is_refused(tmp_path: Path) -> None:
+    """Otherwise the retry would run the sample from the start, labelled a branch."""
+    task = Task(dataset=[Sample(id="s1", input="input")], checkpoint=False)
+
+    with pytest.raises(PrerequisiteError, match="is a branch"):
+        _resolve(_parent_log(tmp_path, branch=BRANCH), task=task)
+
+
+def test_branch_sample_id_is_the_dataset_id() -> None:
+    task = Task(dataset=[Sample(id=5, input="a"), Sample(id="web-1", input="b")])
+
+    assert _branch_sample_id(task, "5") == 5
+    assert _branch_sample_id(task, "web-1") == "web-1"
+    with pytest.raises(PrerequisiteError, match="selects 2 samples"):
+        _branch_sample_id(task, "*")
+    with pytest.raises(PrerequisiteError, match="selects 0 samples"):
+        _branch_sample_id(task, "web-2")
+
+
+def test_branch_checkpoints_dir_uses_the_task_checkpoint_location(
+    tmp_path: Path,
+) -> None:
+    task = Task(
+        checkpoint=CheckpointConfig(checkpoints_location=str(tmp_path / "ckpts"))
+    )
+    log = _parent_log(tmp_path)
+
+    checkpoints_dir = branch_checkpoints_dir(log, task, CheckpointConfig())
+
+    assert checkpoints_dir == str(tmp_path / "ckpts" / "parent.checkpoints")
+
+
+async def test_eval_branch_async_checks_the_checkpoint_before_running(
+    tmp_path: Path,
+) -> None:
+    """Callable on its own: the up-front check sets up its own file access."""
+    task_file = tmp_path / "task.py"
+    task_file.write_text(
+        "from inspect_ai import Task, task\n"
+        "from inspect_ai.dataset import Sample\n\n"
+        "@task\n"
+        "def parent():\n"
+        "    return Task(dataset=[Sample(id='s1', input='input')])\n"
+    )
+    log = _parent_log(tmp_path)
+    log.eval.task = "parent"
+    log.eval.task_file = str(task_file)
+
+    with pytest.raises(PrerequisiteError, match="can start from: none"):
+        await eval_branch_async(
+            log, sample_id="s1", checkpoint_id=1, log_dir=str(tmp_path / "logs")
+        )
+
+
+async def test_resume_message_is_posted_to_the_first_channel_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    messages = ["Try another approach."]
+
+    class FakeCheckpointer:
+        def take_resume_message(self) -> str | None:
+            return messages.pop() if messages else None
+
+    class FakeSample:
+        acp_transport = None
+        checkpointer = FakeCheckpointer()
+
+    monkeypatch.setattr("inspect_ai.log._samples.sample_active", lambda: FakeSample())
+    init_transcript(Transcript())
+
+    async with agent_channel() as first:
+        posted = first._drain()
+    async with agent_channel() as second:
+        assert second._drain() == []
+
+    [item] = posted
+    assert isinstance(item, UserMessage)
+    assert item.message.text == "Try another approach."
+    assert item.message.source == "operator"
+    assert [
+        e.data
+        for e in transcript().events
+        if isinstance(e, InfoEvent) and e.source == "checkpoint"
+    ] == [{"event": "resume_message_posted"}]
