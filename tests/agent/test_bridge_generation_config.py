@@ -1685,6 +1685,77 @@ async def test_google_any_allowed_function_names(
 
 
 @pytest.mark.anyio
+async def test_google_any_allow_list_drops_builtin_with_same_name() -> None:
+    """ANY keeps the declared function, not a built-in of the same name.
+
+    googleSearch is a `web_search` tool. A function declaration also named
+    `web_search` must be the only tool the model receives.
+    """
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+    from inspect_ai.tool._tool_info import internal_tool_type
+
+    seen: list[tuple[Any, list[Any]]] = []
+
+    def _capture(
+        input: Any, tools: list[Any], tool_choice: Any, config: Any
+    ) -> ModelOutput:
+        seen.append((tool_choice, tools))
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", custom_outputs=_capture)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "gemini-3-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "web_search",
+                            "description": "declared function",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"value": {"type": "string"}},
+                            },
+                        }
+                    ]
+                },
+                {"googleSearch": {}},
+            ],
+            "toolConfig": {
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": ["web_search"],
+                }
+            },
+        },
+        web_search_providers={},
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+
+    assert len(seen) == 1
+    tool_choice, tools = seen[0]
+    assert tool_choice == ToolFunction(name="web_search")
+    assert [tool.name for tool in tools] == ["web_search"]
+    assert tools[0].description == "declared function"
+    assert internal_tool_type(tools[0]) is None
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("allowed", "missing"),
     [

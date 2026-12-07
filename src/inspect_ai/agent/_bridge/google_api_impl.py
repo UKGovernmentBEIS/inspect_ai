@@ -39,7 +39,6 @@ from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParams
-from inspect_ai.tool._tool_util import tool_to_tool_info
 from inspect_ai.tool._tools._code_execution import (
     CodeExecutionProviders,
     code_execution,
@@ -418,8 +417,9 @@ class _GoogleToolConfig(NamedTuple):
 
     `allowed_names` is the deduped allow-list when mode is ANY and that list
     is non-empty. The request rejects a name that is not a function
-    declaration, then keeps only those tools. One name is a `ToolFunction`;
-    several stay ``"any"``. `None` leaves the declared tools unchanged.
+    declaration, then keeps only those declarations. One name is a
+    `ToolFunction`; several stay ``"any"``. `None` leaves the declared tools
+    unchanged.
     """
 
     tool_choice: ToolChoice | None
@@ -524,19 +524,17 @@ def _require_allowed_functions_declared(
 def _tools_for_allowed_names(
     tools: list[ToolInfo | Tool], allowed_names: list[str] | None
 ) -> list[ToolInfo | Tool]:
-    """Keep tools named in `allowed_names`.
+    """Keep function declarations named in `allowed_names`.
 
-    `None` leaves `tools` unchanged. A non-empty ANY allow-list uses this so
-    declarations outside that list are not sent with the choice.
+    `None` leaves `tools` unchanged. A non-empty ANY allow-list keeps only
+    matching `ToolInfo` declarations. Built-in `Tool` objects are dropped even
+    when their name matches a declaration (googleSearch is also `web_search`).
     """
     if allowed_names is None:
         return tools
     allowed = set(allowed_names)
     return [
-        tool
-        for tool in tools
-        if (tool.name if isinstance(tool, ToolInfo) else tool_to_tool_info(tool).name)
-        in allowed
+        tool for tool in tools if isinstance(tool, ToolInfo) and tool.name in allowed
     ]
 
 
