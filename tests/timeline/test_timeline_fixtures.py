@@ -265,3 +265,18 @@ def test_timeline_fixture_reads_pooled_inputs_as_expanded_ones(
     expanded = _timeline_build(events, continuity=True).root
     pooled = _timeline_build(condensed, message_pool=pool, continuity=True).root
     assert _utility_uuids(pooled) == _utility_uuids(expanded)
+
+
+def test_an_agent_result_only_a_utility_call_holds_is_found_with_pooled_inputs() -> (
+    None
+):
+    # the log's own form: the result is looked up in the message pool
+    from inspect_ai.event._pool import condense_model_event_inputs
+    from inspect_ai.event._timeline import _timeline_build
+
+    fixture = _load_fixture("utility_request_holds_agent_result")
+    events = _events_adapter.validate_python(fixture["events"])
+    condensed, _, entries = condense_model_event_inputs(events, 0, {})
+    pool = [message for _, message in entries]
+    timeline = _timeline_build(condensed, message_pool=pool)
+    _assert_timeline_matches(timeline, fixture["expected"])

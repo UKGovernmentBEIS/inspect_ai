@@ -591,15 +591,12 @@ def _classify_spans(
 ) -> None:
     """Run all span classification passes on a root span.
 
-    With `continuity`, agent results are extracted first, while every model call is still in its span's content: a result can reach only a call continuity then wraps as utility, such as a summary call just after the sub-agent finished.
+    Agent results are extracted first, while every model call is still in its span's content: a result can reach only a call that is then wrapped as utility, such as a summary call just after the sub-agent finished.
     """
-    if continuity:
-        _extract_agent_results(root, inputs)
+    _extract_agent_results(root, inputs)
     turns = _continuity(root, inputs) if continuity else None
     _wrap_utility_events(root, inputs, turns)
     _classify_utility_agents(root, inputs)
-    if not continuity:
-        _extract_agent_results(root, inputs)
 
 
 def _unwrap_solver_span(span: EventTreeSpan) -> EventTreeSpan:
