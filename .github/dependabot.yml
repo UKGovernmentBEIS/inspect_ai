@@ -24,8 +24,8 @@ updates:
     versioning-strategy: lockfile-only
     directory: "/"
     # Without `allow`, version updates bump only direct dependencies, so the
-    # transitive packages in uv.lock never get one. Security updates stay off
-    # because they skip the cooldown.
+    # transitive packages in uv.lock never get one. Keep security updates off
+    # in the repo settings, because they skip the cooldown.
     allow:
       - dependency-type: "all"
     schedule:
