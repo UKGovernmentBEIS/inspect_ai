@@ -364,8 +364,8 @@ def is_latest_model(model_name: str) -> bool:
 
     OpenAI sometimes exposes pre-release models under internal code names (e.g.
     `foo-bar-22`) that match none of the known naming conventions. Treat any such
-    unrecognized name as the latest model so it gets frontier behavior. Mirrors
-    the Anthropic provider's `is_claude_latest()`.
+    unrecognized name as the latest model so it gets frontier behavior. The
+    Anthropic provider does the same for a Claude release it doesn't list.
     """
     name = model_name.lower().removeprefix("openai.")  # bedrock api_model_name prefix
     if any(token in name for token in _NON_GENERATIVE_TOKENS):

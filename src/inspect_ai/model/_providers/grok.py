@@ -285,7 +285,7 @@ class GrokAPI(ModelAPI):
         (e.g. `sherlock-think`) that match none of the known naming
         conventions. Treat any such unrecognized name as the latest model so it
         gets frontier behavior. Mirrors OpenAI's `is_latest_model()` and
-        Anthropic's `is_claude_latest()`.
+        the Anthropic provider's unlisted releases.
         """
         name = self.model_family().lower()
         if any(token in name for token in _NON_GENERATIVE_TOKENS):
