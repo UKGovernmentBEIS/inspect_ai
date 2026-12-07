@@ -3,13 +3,21 @@
 import json
 from typing import Any
 
+import anyio
+import httpx2
 import pytest
+from openai import APIError, BadRequestError, PermissionDeniedError
+from openai.types.chat import ChatCompletion
 
+from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._openai import OpenAIResponseError
+from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.openrouter import (
     OpenRouterAPI,
+    OpenRouterError,
     _add_anthropic_cache_markers,
     _apply_cache_creation_usage,
 )
@@ -962,3 +970,306 @@ async def test_openrouter_responses_api_does_not_send_explicit_cache_fields(
         if isinstance(content, list):
             for block in content:
                 assert "prompt_cache_breakpoint" not in block
+
+
+# -- Context overflow errors ----------------------------------------------------
+
+# Error bodies as OpenRouter returned them for a prompt that did not fit, by who
+# rejected it. `message` and `metadata.raw` are verbatim, request ids removed.
+OVERFLOW_BODIES: dict[str, tuple[dict[str, Any], str]] = {
+    "openrouter-length-check": (
+        {
+            "message": "This endpoint's maximum context length is 128000 tokens. However, you requested about 329727 tokens (329727 of text input). Please reduce the length of the input, or use the context-compression plugin to compress your prompt automatically.",
+            "code": 400,
+            "metadata": {"provider_name": None},
+        },
+        "This endpoint's maximum context length is 128000 tokens. However, you requested about 329727 tokens (329727 of text input). Please reduce the length of the input, or use the context-compression plugin to compress your prompt automatically.",
+    ),
+    "deepinfra-output-reserved": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"error":{"message":"This model\'s maximum context length is 131072 tokens. However, you requested 65536 output tokens and your prompt contains at least 65537 input tokens, for a total of at least 131073 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=65537)","type":"invalid_request_error","param":null,"code":null}}',
+                "provider_name": "DeepInfra",
+                "is_byok": False,
+            },
+        },
+        "This model's maximum context length is 131072 tokens. However, you requested 65536 output tokens and your prompt contains at least 65537 input tokens, for a total of at least 131073 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=65537)",
+    ),
+    "deepinfra-code-only": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"error":{"message":"Input too long: 144575 input tokens, limit is 131072 for this model","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}',
+                "provider_name": "DeepInfra",
+                "is_byok": False,
+                "provider_error_code": "context_length_exceeded",
+            },
+        },
+        "Input too long: 144575 input tokens, limit is 131072 for this model",
+    ),
+    "azure": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{\n  "error": {\n    "message": "This model\'s maximum context length is 128000 tokens. However, your messages resulted in 140939 tokens. Please reduce the length of the messages.",\n    "type": "invalid_request_error",\n    "param": "messages",\n    "code": "context_length_exceeded"\n  }\n}',
+                "provider_name": "Azure",
+                "is_byok": False,
+                "provider_error_code": "context_length_exceeded",
+            },
+        },
+        "This model's maximum context length is 128000 tokens. However, your messages resulted in 140939 tokens. Please reduce the length of the messages.",
+    ),
+    "anthropic-on-vertex": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 301803 tokens > 200000 maximum"}}',
+                "provider_name": "Google",
+                "is_byok": False,
+            },
+        },
+        "prompt is too long: 301803 tokens > 200000 maximum",
+    ),
+    "mistral": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"object":"error","message":"Prompt 575530 > 256000 maximum context length","type":"invalid_request_prompt_too_long","param":null,"code":"3059","raw_status_code":400}',
+                "provider_name": "Mistral",
+                "is_byok": False,
+            },
+        },
+        "Prompt 575530 > 256000 maximum context length",
+    ),
+    "bedrock-nova": (
+        {
+            "message": "The model returned the following errors: Input Tokens Exceeded: Number of input tokens exceeds maximum length. Please update the input to try again.",
+            "code": 400,
+            "metadata": {"error_type": "invalid_request"},
+        },
+        "The model returned the following errors: Input Tokens Exceeded: Number of input tokens exceeds maximum length. Please update the input to try again.",
+    ),
+    "bedrock-quoted-upstream-message": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {
+                "raw": '{"message":"The model returned the following errors: Mantle streaming error: ErrorEvent { error: APIError { type: \\"BadRequestError\\", code: Some(400), message: \\"This model\'s maximum context length is 262144 tokens. However, you requested 14383 output tokens and your prompt contains at least 247762 input tokens, for a total of at least 262145 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=247762)\\", param: None } }"}',
+                "provider_name": "Amazon Bedrock",
+                "is_byok": False,
+            },
+        },
+        'The model returned the following errors: Mantle streaming error: ErrorEvent { error: APIError { type: "BadRequestError", code: Some(400), message: "This model\'s maximum context length is 262144 tokens. However, you requested 14383 output tokens and your prompt contains at least 247762 input tokens, for a total of at least 262145 tokens. Please reduce the length of the input prompt or the number of requested output tokens. (parameter=input_tokens, value=247762)", param: None } }',
+    ),
+    "provider-message-in-error-string": (
+        {
+            "message": "Provider returned error",
+            "code": 400,
+            "metadata": {"raw": '{"error":"prompt is too long: 9 tokens > 8 maximum"}'},
+        },
+        "prompt is too long: 9 tokens > 8 maximum",
+    ),
+    "deepinfra-in-a-200-response": (
+        {
+            "code": 400,
+            "message": "Input too long: 144575 input tokens, limit is 131072 for this model",
+            "metadata": {
+                "error_type": "invalid_request",
+                "provider_code": "context_length_exceeded",
+            },
+        },
+        "Input too long: 144575 input tokens, limit is 131072 for this model",
+    ),
+    "deepinfra-input-length-in-a-200-response": (
+        {
+            "code": 400,
+            "message": "Upstream error from DeepInfra: Requested input length 56949 exceeds maximum input length 32767",
+            "metadata": {"error_type": "invalid_request"},
+        },
+        "Upstream error from DeepInfra: Requested input length 56949 exceeds maximum input length 32767",
+    ),
+}
+
+# errors that are not a context overflow
+OTHER_BODIES: dict[str, Any] = {
+    "provider-says-nothing": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {
+            "raw": '{"error":{"message":"Invalid request","type":"invalid_request_error","param":null,"code":null}}',
+            "provider_name": "DeepInfra",
+            "is_byok": False,
+        },
+    },
+    "marker-outside-the-message": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {
+            "raw": '{"error":{"message":"Failed to call a function.","type":"invalid_request_error","code":"tool_use_failed","failed_generation":"The log says: maximum context length is 131072 tokens"}}',
+            "provider_name": "Groq",
+            "is_byok": False,
+        },
+    },
+    "marker-in-a-body-with-no-message": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {
+            "raw": '{"error":{"code":"tool_use_failed","failed_generation":"The log says: maximum context length is 131072 tokens"}}',
+            "provider_name": "Groq",
+            "is_byok": False,
+        },
+    },
+    "other-upstream-400": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {"raw": '{"error":{"message":"Unsupported value"}}'},
+    },
+    "raw-not-a-string": {
+        "message": "Provider returned error",
+        "code": 400,
+        "metadata": {"raw": {"error": {"message": "maximum context length"}}},
+    },
+    "no-metadata": {"message": "Provider returned error", "code": 400},
+    "not-a-dict": "maximum context length",
+}
+
+
+def _bad_request(body: Any) -> BadRequestError:
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    return BadRequestError(
+        "Error code: 400",
+        response=httpx2.Response(400, request=request, json={"error": body}),
+        body=body,
+    )
+
+
+@pytest.mark.parametrize("case", OVERFLOW_BODIES)
+def test_context_overflow_400_is_model_length(case: str) -> None:
+    body, message = OVERFLOW_BODIES[case]
+    api = _make_api("meta-llama/llama-4-scout")
+
+    output = api.handle_bad_request(_bad_request(body))
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == message
+
+
+@pytest.mark.parametrize("case", OTHER_BODIES)
+def test_other_400_is_still_an_error(case: str) -> None:
+    api = _make_api("meta-llama/llama-4-scout")
+    ex = _bad_request(OTHER_BODIES[case])
+
+    assert api.handle_bad_request(ex) is ex
+
+
+def _completion_error(monkeypatch: pytest.MonkeyPatch, body: Any) -> None:
+    """Make the chat completion request return a 200 response holding an error."""
+
+    async def completion(*args: Any, **kwargs: Any) -> ChatCompletion:
+        await anyio.sleep(0.01)
+        return ChatCompletion.model_construct(error=body)
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "_generate_completion", completion)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", OVERFLOW_BODIES)
+async def test_context_overflow_inside_a_200_response_is_model_length(
+    case: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    body, message = OVERFLOW_BODIES[case]
+    _completion_error(monkeypatch, body)
+    api = _make_api("amazon/nova-micro-v1")
+
+    result = await api.generate(
+        [ChatMessageUser(content="hello")], [], "none", GenerateConfig()
+    )
+
+    assert isinstance(result, tuple)
+    output, call = result
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == message
+    assert call.error is True
+    assert call.response == body
+    assert call.time is not None and call.time > 0
+    assert "request_id not registered" not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", [c for c in OTHER_BODIES if c != "not-a-dict"])
+async def test_other_error_inside_a_200_response_is_raised(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _completion_error(monkeypatch, OTHER_BODIES[case])
+    api = _make_api("amazon/nova-micro-v1")
+
+    with pytest.raises(OpenRouterError):
+        await api.generate(
+            [ChatMessageUser(content="hello")], [], "none", GenerateConfig()
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("code", [408, 429, 500, 502, 504])
+async def test_retried_code_with_overflow_wording_is_still_retried(
+    code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = {"code": code, "message": "maximum context length"}
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    api = _make_api("amazon/nova-micro-v1")
+
+    # streamed
+    assert api.handle_stream_error(APIError("error", request, body=body)) is None
+
+    # not streamed
+    _completion_error(monkeypatch, body)
+    with pytest.raises(OpenAIResponseError):
+        await api.generate(
+            [ChatMessageUser(content="hello")], [], "none", GenerateConfig()
+        )
+
+
+def test_403_with_overflow_wording_is_still_an_error() -> None:
+    body = {"code": 403, "message": "maximum context length"}
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    ex = PermissionDeniedError(
+        "Error code: 403",
+        response=httpx2.Response(403, request=request, json={"error": body}),
+        body=body,
+    )
+    api = _make_api("amazon/nova-micro-v1")
+
+    # chat completions, then the Responses API
+    assert api.handle_bad_request(ex) is ex
+    assert api.handle_stream_error(ex) is None
+
+
+@pytest.mark.parametrize("case", OVERFLOW_BODIES)
+def test_context_overflow_in_a_stream_is_model_length(case: str) -> None:
+    body, message = OVERFLOW_BODIES[case]
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    api = _make_api("amazon/nova-micro-v1")
+
+    output = api.handle_stream_error(APIError(body["message"], request, body=body))
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == message
+
+
+def test_other_error_in_a_stream_is_not_converted() -> None:
+    body = OTHER_BODIES["other-upstream-400"]
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    api = _make_api("amazon/nova-micro-v1")
+
+    assert (
+        api.handle_stream_error(APIError(body["message"], request, body=body)) is None
+    )
