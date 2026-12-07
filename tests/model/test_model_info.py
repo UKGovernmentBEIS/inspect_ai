@@ -906,8 +906,8 @@ class TestGetModelInputTokens:
         assert info.reasoning_effort_default == "high"
 
     def test_claude_latest_defaults_to_1m(self):
-        """An unknown/future Claude model (is_claude_latest) assumes the 1M frontier."""
-        # Use a hypothetical future model name that triggers is_claude_latest()
+        """An unknown/future Claude model assumes the 1M frontier."""
+        # A hypothetical future model name, which the capability table doesn't list
         model = get_model("anthropic/claude-sonnet-4-9")
         tokens = get_model_input_tokens(model)
         assert tokens == 1_000_000

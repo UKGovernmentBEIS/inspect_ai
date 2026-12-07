@@ -38,7 +38,11 @@ from inspect_ai.model._providers._claude import (
     Budget,
     parse_claude_model,
 )
-from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
+from inspect_ai.model._providers.anthropic import (
+    AnthropicAPI,
+    _content_list,
+    _is_claude_5,
+)
 from inspect_ai.model._providers.util import (
     is_claude_fable_5_1_model,
     is_claude_opus_5_5_model,
@@ -2267,7 +2271,7 @@ async def test_anthropic_prompt_caching_changing_suffix() -> None:
 @pytest.mark.parametrize(
     "model_name,requested,expected",
     [
-        # xhigh: requires 4.7+ (is_claude_latest), downgrades to high otherwise
+        # xhigh: requires 4.7+, downgrades to high otherwise
         ("claude-opus-4-5", "xhigh", "high"),
         ("claude-opus-4-6", "xhigh", "high"),
         ("claude-opus-4-7", "xhigh", "xhigh"),
@@ -2686,11 +2690,13 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     )
 
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_5() is True
-    assert api.is_claude_latest() is False
-    assert api.is_claude_frontier() is True
-    assert isinstance(api.claude_capabilities().thinking, AdaptiveOnly)
-    assert api.is_claude_4_8_or_later() is True
+    model = parse_claude_model(api.model_family())
+    assert model is not None and model.major == 5
+    caps = api.claude_capabilities()
+    assert caps.unlisted is False
+    assert isinstance(caps.thinking, AdaptiveOnly)
+    assert caps.context_1m and caps.web_search_filtering
+    assert caps.mid_conversation_system
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)
     assert _supports_memory(api.model_family()) is True
@@ -2878,7 +2884,7 @@ def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
     assert is_claude_opus_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert api.is_claude_5() is True
+        assert _is_claude_5(api.model_family()) is True
         assert is_claude_fable_5_1_model(api.model_family()) is False
 
 
@@ -2911,7 +2917,7 @@ def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
     assert is_claude_sonnet_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert api.is_claude_5() is True
+        assert _is_claude_5(api.model_family()) is True
         assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
@@ -2945,7 +2951,7 @@ def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> 
     assert is_haiku_5_5 is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert api.is_claude_5() is True
+        assert _is_claude_5(api.model_family()) is True
         assert is_claude_sonnet_5_5_model(api.model_family()) is False
         assert is_claude_opus_5_5_model(api.model_family()) is False
 

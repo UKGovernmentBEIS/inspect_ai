@@ -1,4 +1,4 @@
-"""Tests for AnthropicAPI model name detection methods.
+"""Which release the Anthropic provider reads each model name as.
 
 Covers all known model name formats (API IDs, aliases, Bedrock IDs, Vertex IDs)
 across all Claude model generations.
@@ -6,290 +6,29 @@ across all Claude model generations.
 
 import pytest
 
+from inspect_ai.model._providers._claude import (
+    claude_capabilities,
+    parse_claude_model,
+)
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 
-# Methods under test
-DETECTION_METHODS = [
-    "is_claude_3",
-    "is_claude_3_5",
-    "is_claude_3_7",
-    "is_claude_4",
-    "is_claude_4_0",
-    "is_claude_4_1",
-    "is_claude_4_5",
-    "is_claude_4_6",
-    "is_claude_4_7",
-    "is_claude_4_8",
-    "is_claude_5",
-    "is_claude_latest",
-]
 
+def _release(model_name: str) -> tuple[int, int | None] | None:
+    """The (major, minor) of the listed release a name reads as, or None.
 
-def _make_stub(model_name: str) -> object:
-    """Create a stub with service_model_name() and all detection methods bound."""
-
-    class _Stub:
-        pass
-
-    stub = _Stub()
-    stub.service_model_name = lambda: model_name  # type: ignore[attr-defined]
-    stub.model_family = lambda: model_name  # type: ignore[attr-defined]
-
-    # Bind all detection methods (and private helpers) from AnthropicAPI
-    import types
-
-    for name in dir(AnthropicAPI):
-        if name.startswith("is_claude") or name == "_is_claude_4_x":
-            method = getattr(AnthropicAPI, name)
-            if callable(method):
-                setattr(stub, name, types.MethodType(method, stub))
-
-    return stub
-
-
-def _check_model(model_name: str, expected: dict[str, bool]) -> None:
-    """Create a stub and verify all detection methods."""
-    stub = _make_stub(model_name)
-
-    for method_name in DETECTION_METHODS:
-        result = getattr(stub, method_name)()
-        assert result == expected[method_name], (
-            f"{method_name}('{model_name}') = {result}, expected {expected[method_name]}"
-        )
-
-
-# Expected results for each model family
-_CLAUDE_3 = {
-    "is_claude_3": True,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": False,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_3_5 = {
-    "is_claude_3": False,
-    "is_claude_3_5": True,
-    "is_claude_3_7": False,
-    "is_claude_4": False,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_3_7 = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": True,
-    "is_claude_4": False,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_0_SONNET = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": True,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_0_OPUS = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": True,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_1_OPUS = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": True,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_5_SONNET = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": True,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_5_OPUS = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": True,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_5_HAIKU = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": True,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_6_SONNET = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": True,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_6_OPUS = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": True,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_7_OPUS = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": True,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_4_8_OPUS = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": True,
-    "is_claude_5": False,
-    "is_claude_latest": False,
-}
-
-_CLAUDE_FUTURE = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": False,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": True,
-}
-
-_CLAUDE_FUTURE_4_MINOR = {
-    "is_claude_3": False,
-    "is_claude_3_5": False,
-    "is_claude_3_7": False,
-    "is_claude_4": True,
-    "is_claude_4_0": False,
-    "is_claude_4_1": False,
-    "is_claude_4_5": False,
-    "is_claude_4_6": False,
-    "is_claude_4_7": False,
-    "is_claude_4_8": False,
-    "is_claude_5": False,
-    "is_claude_latest": True,
-}
-
-# Claude 5 (any claude-*-5) is a known frontier version, not "latest"/unknown.
-_CLAUDE_5 = {
-    **_CLAUDE_FUTURE,
-    "is_claude_5": True,
-    "is_claude_latest": False,
-}
+    None for a name the capability table lists no release for: the provider
+    then assumes a row (see `ClaudeCapabilities.unlisted`).
+    """
+    model = parse_claude_model(model_name)
+    caps = claude_capabilities(model)
+    provider_caps = AnthropicAPI(
+        model_name=model_name, api_key="test-key"
+    ).claude_capabilities()
+    if model is None or caps is None or caps.unlisted:
+        assert provider_caps.unlisted
+        return None
+    assert provider_caps is caps
+    return (model.major, model.minor)
 
 
 # ── Claude 3 (Haiku) ─────────────────────────────────────────────────────────
@@ -307,7 +46,7 @@ _CLAUDE_5 = {
     ],
 )
 def test_claude_3_haiku(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_3)
+    assert _release(model_name) == (3, 0)
 
 
 # ── Claude 3.5 ────────────────────────────────────────────────────────────────
@@ -323,7 +62,7 @@ def test_claude_3_haiku(model_name: str) -> None:
     ],
 )
 def test_claude_3_5(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_3_5)
+    assert _release(model_name) == (3, 5)
 
 
 # ── Claude 3.7 ────────────────────────────────────────────────────────────────
@@ -336,7 +75,7 @@ def test_claude_3_5(model_name: str) -> None:
     ],
 )
 def test_claude_3_7(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_3_7)
+    assert _release(model_name) == (3, 7)
 
 
 # ── Claude 4.0 Sonnet ────────────────────────────────────────────────────────
@@ -358,7 +97,7 @@ def test_claude_3_7(model_name: str) -> None:
     ],
 )
 def test_claude_4_0_sonnet(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_0_SONNET)
+    assert _release(model_name) == (4, 0)
 
 
 # ── Claude 4.0 Opus ──────────────────────────────────────────────────────────
@@ -380,7 +119,7 @@ def test_claude_4_0_sonnet(model_name: str) -> None:
     ],
 )
 def test_claude_4_0_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_0_OPUS)
+    assert _release(model_name) == (4, 0)
 
 
 # ── Claude 4.1 Opus ──────────────────────────────────────────────────────────
@@ -400,7 +139,7 @@ def test_claude_4_0_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_1_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_1_OPUS)
+    assert _release(model_name) == (4, 1)
 
 
 # ── Claude 4.5 Sonnet ────────────────────────────────────────────────────────
@@ -420,7 +159,7 @@ def test_claude_4_1_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_5_sonnet(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_5_SONNET)
+    assert _release(model_name) == (4, 5)
 
 
 # ── Claude 4.5 Opus ──────────────────────────────────────────────────────────
@@ -440,7 +179,7 @@ def test_claude_4_5_sonnet(model_name: str) -> None:
     ],
 )
 def test_claude_4_5_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_5_OPUS)
+    assert _release(model_name) == (4, 5)
 
 
 # ── Claude 4.5 Haiku ─────────────────────────────────────────────────────────
@@ -460,7 +199,7 @@ def test_claude_4_5_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_5_haiku(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_5_HAIKU)
+    assert _release(model_name) == (4, 5)
 
 
 # ── Claude 4.6 Sonnet ────────────────────────────────────────────────────────
@@ -476,7 +215,7 @@ def test_claude_4_5_haiku(model_name: str) -> None:
     ],
 )
 def test_claude_4_6_sonnet(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_6_SONNET)
+    assert _release(model_name) == (4, 6)
 
 
 # ── Claude 4.6 Opus ──────────────────────────────────────────────────────────
@@ -492,17 +231,17 @@ def test_claude_4_6_sonnet(model_name: str) -> None:
     ],
 )
 def test_claude_4_6_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_6_OPUS)
+    assert _release(model_name) == (4, 6)
 
 
-# ── Future models (is_claude_latest) ─────────────────────────────────────────
+# ── Future models (no listed release) ─────────────────────────────────────────
 
 
 # ── Claude 5 (any claude-*-5) ─────────────────────────────────────────────────
 # Detection matches any claude-<name>-5, so it covers the GA/limited Fable and
 # Mythos names AND forward-compat variants: point releases (claude-fable-5-1),
 # tier-named (claude-opus-5-0), and new codenames (claude-saga-5). All are
-# treated as known Claude 5 (is_claude_5 True, is_claude_latest False).
+# treated as known Claude 5 releases, not as unlisted ones.
 
 
 @pytest.mark.parametrize(
@@ -536,7 +275,8 @@ def test_claude_4_6_opus(model_name: str) -> None:
     ],
 )
 def test_claude_5(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_5)
+    release = _release(model_name)
+    assert release is not None and release[0] == 5
 
 
 # ── Future major versions (newer than Claude 5) ──────────────────────────────
@@ -545,13 +285,13 @@ def test_claude_5(model_name: str) -> None:
 @pytest.mark.parametrize(
     "model_name",
     [
-        # Genuinely future major version — still caught by is_claude_latest()
+        # Genuinely future major version: no listed release
         "claude-opus-6-0",
         "claude-sonnet-6-20270101",
     ],
 )
 def test_future_major_version(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_FUTURE)
+    assert _release(model_name) is None
 
 
 @pytest.mark.parametrize(
@@ -563,7 +303,9 @@ def test_future_major_version(model_name: str) -> None:
     ],
 )
 def test_future_4_minor_version(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_FUTURE_4_MINOR)
+    model = parse_claude_model(model_name)
+    assert model is not None and model.major == 4
+    assert _release(model_name) is None
 
 
 @pytest.mark.parametrize(
@@ -574,7 +316,9 @@ def test_future_4_minor_version(model_name: str) -> None:
     ],
 )
 def test_future_4_minor_version_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_FUTURE_4_MINOR)
+    model = parse_claude_model(model_name)
+    assert model is not None and model.major == 4
+    assert _release(model_name) is None
 
 
 # ── Claude 4.7 Opus ──────────────────────────────────────────────────────────
@@ -592,7 +336,7 @@ def test_future_4_minor_version_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_7_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_7_OPUS)
+    assert _release(model_name) == (4, 7)
 
 
 # ── Claude 4.8 Opus ──────────────────────────────────────────────────────────
@@ -612,11 +356,11 @@ def test_claude_4_7_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_8_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_8_OPUS)
+    assert _release(model_name) == (4, 8)
 
 
 # ── Claude 4.7 hypothetical non-opus variants ────────────────────────────────
-# Sonnet/Haiku 4.7 haven't shipped, but the regex matches them as 4.7
+# Sonnet/Haiku 4.7 haven't shipped, but the parser reads them as 4.7
 # (not "latest"), so the routing for any future 4.7 variant is correct.
 
 
@@ -628,7 +372,7 @@ def test_claude_4_8_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_7_non_opus(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_4_7_OPUS)
+    assert _release(model_name) == (4, 7)
 
 
 @pytest.mark.parametrize(
@@ -640,4 +384,4 @@ def test_claude_4_7_non_opus(model_name: str) -> None:
     ],
 )
 def test_unknown_model(model_name: str) -> None:
-    _check_model(model_name, _CLAUDE_FUTURE)
+    assert _release(model_name) is None
