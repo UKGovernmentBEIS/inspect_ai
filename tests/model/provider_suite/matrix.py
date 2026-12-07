@@ -22,20 +22,6 @@ def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
 
 
 GAPS: list[Gap] = [
-    # google-genai retries a failed connection once, after a wait, without
-    # reporting the retry
-    *[
-        Gap(
-            "google",
-            "connection_dropped",
-            mode,
-            f"ok.recorded.{mode}",
-            "sdk",
-            TRACKING,
-            check="retry_reported",
-        )
-        for mode in ("streamed", "non_streamed")
-    ],
     # with botocore's retries off, Inspect does not retry a response cut short
     Gap(
         "bedrock",
