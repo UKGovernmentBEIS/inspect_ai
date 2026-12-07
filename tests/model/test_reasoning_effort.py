@@ -733,7 +733,9 @@ def test_openai_responses_reasoning_mode_composes_with_effort():
 
 
 @pytest.mark.parametrize("model_name,sent", [("gpt-5.4", False), ("gpt-4.1", True)])
-def test_openai_responses_pro_mode_drops_sampling_params(model_name, sent):
+def test_openai_responses_pro_mode_drops_sampling_params(
+    model_name: str, sent: bool
+) -> None:
     # from gpt-5.1, pro mode reasons whatever the effort
     params = _responses_params_for(
         model_name,
@@ -742,7 +744,7 @@ def test_openai_responses_pro_mode_drops_sampling_params(model_name, sent):
     assert ("top_p" in params) is sent
 
 
-def test_openai_responses_sampling_params_kept_before_gpt_5_1():
+def test_openai_responses_sampling_params_kept_before_gpt_5_1() -> None:
     # an effort does not make a model before gpt-5.1 reason, unless it always does
     params = _responses_params_for(
         "gpt-4.1", GenerateConfig(reasoning_effort="low", top_p=0.9)

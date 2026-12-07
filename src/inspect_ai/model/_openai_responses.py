@@ -269,7 +269,7 @@ class ResponsesModelInfo(Protocol):
 
 
 def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> bool:
-    """Whether the model reasons at this `reasoning_effort`.
+    """Whether a model with reasoning options reasons at this `reasoning_effort`.
 
     While it does, the API rejects sampling params (`temperature`, `top_p`,
     logprobs) on both the Responses and Chat Completions APIs.
