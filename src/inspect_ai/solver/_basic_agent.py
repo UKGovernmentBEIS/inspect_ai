@@ -168,6 +168,7 @@ def basic_agent(
                 for result in tool_results
                 if isinstance(result, ChatMessageTool)
                 and result.function == submit_name
+                and result.error is None
             ),
             None,
         )
