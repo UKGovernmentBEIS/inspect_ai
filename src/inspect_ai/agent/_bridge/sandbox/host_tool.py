@@ -75,8 +75,10 @@ async def execute_host_tool(
     propagate unchanged as the RPC error the scaffold reads as tool output,
     except a `LimitExceededError`, bare or deciding a group: it is raised as a
     `ToolError` with the native message, as the service dispatcher would route
-    a `LimitExceededError` to the sample, where natively the model reads it as
-    a tool error and the agent continues. A termination
+    a `LimitExceededError` to the sample. If the call does not own every limit
+    in it (`owned_by_call()`), the bridge also keeps the error and raises it
+    after the agent unwinds, where a native call would propagate it at once.
+    A termination
     (`TerminateSampleError`, anywhere in the exception as `find_control_flow`
     finds it, a limit's history included) also propagates unchanged: the
     service dispatcher answers the RPC and propagates the termination out of

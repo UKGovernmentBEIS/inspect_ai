@@ -53,6 +53,8 @@ from inspect_ai.util._limit import (
     LimitExceededError,
     UnmeteredCallError,
     message_limit,
+    time_limit,
+    token_limit,
     turn_limit,
 )
 from inspect_ai.util._sandbox.environment import SandboxUnavailableError
@@ -1746,14 +1748,17 @@ def _grouped_host_tool(leaves: Callable[[], list[Exception]] | Exception) -> Too
 
 
 async def _serve_grouped(
-    monkeypatch: pytest.MonkeyPatch, host_tool: Tool
+    monkeypatch: pytest.MonkeyPatch,
+    host_tool: Tool,
+    bridge: "SandboxAgentBridge | None" = None,
 ) -> tuple[str | None, MagicMock, "SandboxAgentBridge"]:
     """Serve one host tool call through the real dispatcher.
 
     Returns the RPC error reply, the mock active sample the dispatcher routes
-    limits to, and the bridge (whose `_failure` is the requested failure).
+    limits to, and the bridge (whose `_failure` is the requested failure): a
+    new one serving `host_tool`, unless `bridge` (already serving it) is given.
     """
-    bridge = _bridge_with_tools([host_tool])
+    bridge = bridge or _bridge_with_tools([host_tool])
     replies: list[str | None] = []
     service = dispatching_service(
         monkeypatch,
@@ -1868,6 +1873,61 @@ async def test_bridged_limit_the_call_does_not_own_is_kept(
             "Error calling method call_tool: The tool exceeded its message limit of 10."
         )
         assert bridge.generation_limit is None
+
+
+async def test_bridged_limits_the_calls_do_not_own_accumulate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successive host tool calls add the limits they do not own to those kept.
+
+    The kept limits are in entry order, whatever order the calls reached them
+    in, and a limit already kept is not added again.
+    """
+    with turn_limit(5) as turns, token_limit(100) as tokens:
+        token_error = LimitExceededError("token", value=101, limit=100, source=tokens)
+        turn_error = LimitExceededError("turn", value=6, limit=5, source=turns)
+        raised = [token_error, turn_error, turn_error]
+        tool = _grouped_host_tool(lambda: [raised.pop(0)])
+        bridge = _bridge_with_tools([tool])
+
+        await _serve_grouped(monkeypatch, tool, bridge)
+        assert bridge.generation_limit is token_error
+
+        await _serve_grouped(monkeypatch, tool, bridge)
+        kept = bridge.generation_limit
+        assert kept is not None
+        assert kept.limits == [turn_error, token_error]
+
+        reply, active, _ = await _serve_grouped(monkeypatch, tool, bridge)
+        assert reply == (
+            "Error calling method call_tool: The tool exceeded its turn limit of 5."
+        )
+        assert bridge.generation_limit is kept
+        assert active.limit_exceeded.call_count == 0
+
+
+async def test_bridged_limit_entered_in_the_call_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A limit the host tool enters and reaches is the call's own: a tool error, nothing kept."""
+
+    async def execute() -> str:
+        """Run out of time.
+
+        Returns:
+            Never returns.
+        """
+        with time_limit(0.01):
+            await anyio.sleep(10)
+        return "done"
+
+    tool = ToolDef(execute, name="grouped", description="Wait.", parameters={})
+    reply, active, bridge = await _serve_grouped(monkeypatch, tool.as_tool())
+    assert reply == (
+        "Error calling method call_tool: The tool exceeded its time limit of 0.01."
+    )
+    assert bridge.generation_limit is None
+    assert active.limit_exceeded.call_count == 0
 
 
 async def test_bridged_nested_group_with_fatal_leaf_fails_the_sample(

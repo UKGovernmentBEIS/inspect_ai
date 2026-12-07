@@ -2,7 +2,18 @@ import datetime
 from dataclasses import dataclass, field
 from datetime import date, time, timezone
 from enum import Enum
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Coroutine,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import anyio
 import pytest
@@ -1331,3 +1342,112 @@ async def test_native_time_limit_entered_in_the_call_is_the_limit_tool_error() -
     message, _ = await _execute_grouped(tool.as_tool())
     assert message.error is not None and message.error.type == "limit"
     assert message.error.message.startswith("The tool exceeded its time limit")
+
+
+def _parallel_limit_tool(
+    execute: Callable[[str], Coroutine[Any, Any, str]],
+) -> Tool:
+    return ToolDef(
+        execute,
+        name="parallel_limits",
+        description="Raise.",
+        parallel=True,
+        parameters=ToolParams(
+            properties={"role": ToolParam(type="string", description="Role.")},
+            required=["role"],
+        ),
+    ).as_tool()
+
+
+async def _execute_parallel(
+    tool: Tool, roles: list[str]
+) -> tuple[BaseException, list[ToolEvent]]:
+    transcript = Transcript()
+    init_transcript(transcript)
+    calls = [
+        ToolCall(id=f"call-{i}", function="parallel_limits", arguments={"role": role})
+        for i, role in enumerate(roles)
+    ]
+    with anyio.fail_after(10), pytest.raises(BaseException) as excinfo:
+        await execute_tools(
+            [ChatMessageAssistant(content=[], tool_calls=calls)], [tool]
+        )
+    events = [e for e in transcript.events if isinstance(e, ToolEvent)]
+    return excinfo.value, events
+
+
+async def test_native_foreign_limit_cancels_a_waiting_sibling() -> None:
+    """A foreign limit leaves `execute_tools()` once a waiting parallel sibling has cleaned up."""
+    waiting = anyio.Event()
+    cleaned_up: list[str] = []
+
+    with cost_limit(1.0) as outer:
+
+        async def execute(role: str) -> str:
+            """Wait, or raise the enclosing cost limit.
+
+            Args:
+                role: "wait" or "raise".
+
+            Returns:
+                Never returns.
+            """
+            if role == "wait":
+                try:
+                    waiting.set()
+                    await anyio.sleep(30)
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.sleep(0)
+                    cleaned_up.append(role)
+            await waiting.wait()
+            raise _exceeded("cost", outer)
+
+        raised, events = await _execute_parallel(
+            _parallel_limit_tool(execute), ["wait", "raise"]
+        )
+
+    assert isinstance(raised, LimitExceededError)
+    assert [error.source for error in raised.limits] == [outer]
+    assert cleaned_up == ["wait"]
+    waited, raising = sorted(events, key=lambda event: event.id)
+    assert not waited.pending and waited.failed is True
+    assert waited.error is not None and waited.error.type == "cancelled"
+    assert not raising.pending and raising.failed is True and raising.error is None
+
+
+async def test_native_parallel_foreign_limits_combine() -> None:
+    """Foreign limits raised by two parallel calls leave as one combined error."""
+    arrived: list[str] = []
+    both = anyio.Event()
+
+    with token_limit(100) as tokens, cost_limit(1.0) as cost:
+
+        async def execute(role: str) -> str:
+            """Raise the enclosing token or cost limit once both calls run.
+
+            Args:
+                role: "token" or "cost".
+
+            Returns:
+                Never returns.
+            """
+            arrived.append(role)
+            if len(arrived) == 2:
+                both.set()
+            # shielded: the first call to raise cancels its sibling, which
+            # must still raise rather than be cancelled
+            with anyio.CancelScope(shield=True):
+                await both.wait()
+            raise (
+                _exceeded("cost", cost)
+                if role == "cost"
+                else _exceeded("token", tokens)
+            )
+
+        raised, _ = await _execute_parallel(
+            _parallel_limit_tool(execute), ["cost", "token"]
+        )
+
+    assert isinstance(raised, LimitExceededError)
+    assert [error.source for error in raised.limits] == [tokens, cost]
