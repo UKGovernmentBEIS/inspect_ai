@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
@@ -8,11 +10,11 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
-from inspect_ai.model._providers.vllm import (
+from inspect_ai.model._providers.util.context_window import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
-    VLLMAPI,
-    _server_context_length,
+    server_context_length,
 )
+from inspect_ai.model._providers.vllm import VLLMAPI
 
 
 @pytest.mark.anyio
@@ -46,12 +48,12 @@ def test_server_context_length_matches_model_id() -> None:
             {"id": "my/model", "max_model_len": 8192},
         ]
     }
-    assert _server_context_length(data, "my/model") == 8192
+    assert server_context_length(data, "my/model") == 8192
 
 
 def test_server_context_length_falls_back_to_sole_entry() -> None:
     data = {"data": [{"id": "served/model", "max_model_len": 8192}]}
-    assert _server_context_length(data, "unmatched") == 8192
+    assert server_context_length(data, "unmatched") == 8192
 
 
 def test_server_context_length_ambiguous_no_match_returns_none() -> None:
@@ -61,16 +63,35 @@ def test_server_context_length_ambiguous_no_match_returns_none() -> None:
             {"id": "b/model", "max_model_len": 8192},
         ]
     }
-    assert _server_context_length(data, "unmatched") is None
+    assert server_context_length(data, "unmatched") is None
 
 
 def test_server_context_length_missing_or_empty() -> None:
     assert (
-        _server_context_length({"data": [{"id": "served/model"}]}, "served/model")
+        server_context_length({"data": [{"id": "served/model"}]}, "served/model")
         is None
     )
-    assert _server_context_length({"data": []}, "x") is None
-    assert _server_context_length({}, "x") is None
+    assert server_context_length({"data": []}, "x") is None
+    assert server_context_length({}, "x") is None
+
+
+def test_server_context_length_rejects_non_positive_and_bool() -> None:
+    for invalid in (0, -1024, True, False, "invalid", None):
+        data = {"data": [{"id": "my/model", "max_model_len": invalid}]}
+        assert server_context_length(data, "my/model") is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [{"id": "my/model", "max_model_len": 8192}],
+        {"data": {"id": "my/model", "max_model_len": 8192}},
+        {"data": ["my/model", 8192, None]},
+    ],
+)
+def test_server_context_length_malformed_payload_returns_none(data: Any) -> None:
+    """A body that isn't a dict holding a list of model cards yields no window."""
+    assert server_context_length(data, "my/model") is None
 
 
 # vLLM sets max_model_len on base model cards only; a LoRA adapter's card
@@ -106,7 +127,7 @@ def _lora_models_response() -> dict:
 def test_server_context_length_lora_adapter_uses_parent() -> None:
     """An adapter card has no window of its own; its parent's applies."""
     assert (
-        _server_context_length(
+        server_context_length(
             _lora_models_response(), "my-adapter", "meta-llama/Llama-3-8B"
         )
         == 8192
@@ -117,7 +138,7 @@ def test_server_context_length_lora_adapter_without_parent() -> None:
     """Adapter cards omitted `parent` in vLLM before v0.6.3."""
     data = _lora_models_response()
     del data["data"][1]["parent"]
-    assert _server_context_length(data, "my-adapter", "meta-llama/Llama-3-8B") == 8192
+    assert server_context_length(data, "my-adapter", "meta-llama/Llama-3-8B") == 8192
 
 
 def test_server_context_length_lora_adapter_with_served_model_name() -> None:
@@ -125,14 +146,14 @@ def test_server_context_length_lora_adapter_with_served_model_name() -> None:
     data = _lora_models_response()
     data["data"][0]["id"] = "llama3"
     data["data"][1]["parent"] = "llama3"
-    assert _server_context_length(data, "my-adapter", "meta-llama/Llama-3-8B") == 8192
+    assert server_context_length(data, "my-adapter", "meta-llama/Llama-3-8B") == 8192
 
 
 def test_server_context_length_unrelated_parent_not_borrowed() -> None:
     """A dangling parent doesn't reach across to an unrelated model's window."""
     data = _lora_models_response()
     data["data"][1]["parent"] = "someone/else"
-    assert _server_context_length(data, "my-adapter", "other/base") is None
+    assert server_context_length(data, "my-adapter", "other/base") is None
 
 
 class _FakeResponse:

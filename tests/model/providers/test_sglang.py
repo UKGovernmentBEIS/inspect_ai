@@ -19,7 +19,6 @@ from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.sglang import SGLangAPI
 from inspect_ai.model._providers.util.context_window import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
-    server_context_length,
 )
 
 
@@ -146,12 +145,6 @@ def isolated_model_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_context_window, "_registered_context_windows", {})
 
 
-def test_server_context_length_rejects_non_positive_and_bool() -> None:
-    for invalid in (0, -1024, True, False, "invalid", None):
-        data = {"data": [{"id": "my/model", "max_model_len": invalid}]}
-        assert server_context_length(data, "my/model") is None
-
-
 @pytest.mark.parametrize("include_v1_suffix", [True, False])
 @pytest.mark.anyio
 async def test_sglang_generate_registers_server_context_window_once(
@@ -178,6 +171,27 @@ async def test_sglang_generate_registers_server_context_window_once(
         assert info is not None
         assert info.context_length == 4096
         assert info.input_tokens == 4096
+
+
+@pytest.mark.anyio
+async def test_sglang_generate_without_max_model_len_keeps_catalog_window(
+    isolated_model_registry: None,
+) -> None:
+    """A /v1/models card without max_model_len latches discovery and registers nothing."""
+    name = "acme/not-in-catalog-sglang-no-len"
+    with _stub_sglang_server(name, max_model_len=None) as (base_url, records):
+        model = get_model(
+            f"sglang/{name}", base_url=base_url, api_key="stub", memoize=False
+        )
+        try:
+            await model.generate("hello")
+            await model.generate("hello again")
+        finally:
+            await model.api.aclose()
+
+        assert records["models"] == 1
+        assert records["completions"] == 2
+        assert _get_model_info_direct(name) is None
 
 
 @pytest.mark.anyio
@@ -248,14 +262,17 @@ async def test_sglang_queued_waiter_reads_refreshed_credentials(
         base_url="http://localhost:30000/v1",
         api_key=token,
     )
-    api.http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    mock_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    api.http_client = mock_client
     try:
         async with anyio.create_task_group() as tg:
             tg.start_soon(api._register_context_window)
             await first_started.wait()
             # Queue a second waiter behind _lock while the first request holds it.
             tg.start_soon(api._register_context_window)
-            await anyio.lowlevel.checkpoint()
+            with anyio.fail_after(5):
+                while api._context_window._lock.statistics().tasks_waiting < 1:
+                    await anyio.lowlevel.checkpoint()
             token = "rotated-key"
             await api.refresh_credentials()
             release_first.set()
@@ -266,13 +283,14 @@ async def test_sglang_queued_waiter_reads_refreshed_credentials(
         assert registered is not None and registered.context_length == 8192
     finally:
         await api.aclose()
+        await mock_client.aclose()
 
 
 @pytest.mark.anyio
 async def test_sglang_local_server_startup_discovers_and_closes(
     isolated_model_registry: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When server_found=False, _start_server initializes discovery and close() resets."""
+    """A locally started server is probed on _register_context_window() and close() resets."""
     monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
     monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
     monkeypatch.delenv("SGLANG_API_KEY", raising=False)

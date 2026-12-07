@@ -46,15 +46,8 @@ from ._vllm_lora import (
 )
 from .openai_compatible import OpenAICompatibleAPI
 from .util.context_window import (
-    CONTEXT_WINDOW_MAX_ATTEMPTS as CONTEXT_WINDOW_MAX_ATTEMPTS,
-)
-from .util.context_window import (
-    CONTEXT_WINDOW_TIMEOUT as CONTEXT_WINDOW_TIMEOUT,
-)
-from .util.context_window import (
     ContextWindowTarget,
     ServerContextWindowDiscovery,
-    server_context_length,
     server_root,
 )
 
@@ -594,19 +587,6 @@ class VLLMAPI(OpenAICompatibleAPI):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _server_context_length(
-    data: dict[str, Any], model_id: str, base_model_id: str | None = None
-) -> int | None:
-    """Extract ``max_model_len`` from a vLLM ``/v1/models`` response."""
-    return server_context_length(
-        data,
-        model_id,
-        base_model_id,
-        provider_label="vLLM",
-        log=logger,
-    )
 
 
 def _is_fatal_vllm_error(ex: BaseException) -> bool:
