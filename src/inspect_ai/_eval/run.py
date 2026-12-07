@@ -71,6 +71,7 @@ from inspect_ai.dataset._dataset import Dataset, Sample
 from inspect_ai.log import EvalConfig, EvalLog
 from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import GenerateConfigArgs
 from inspect_ai.model._model import Model, ModelName, ensure_model_controller
 from inspect_ai.review._policy import ReviewPolicy, config_from_review_policies
@@ -84,6 +85,7 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
     eval_checkpoints_dir_from_config,
 )
+from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironmentConfigType,
@@ -377,6 +379,15 @@ async def eval_run(
                     task.review = review
                 elif task.review:
                     task_eval_config.review = config_from_review_policies(task.review)
+
+                # every way a task enters the run is configured here
+                if tamper_evident_store is not None:
+                    check_supported(
+                        checkpoint=merge_checkpoint_configs(
+                            task.checkpoint, None, eval_checkpoint
+                        ),
+                        sentinel=task.sentinel,
+                    )
 
                 # sentinel (eval_config already reflects an eval-level one)
                 if sentinel is not None:

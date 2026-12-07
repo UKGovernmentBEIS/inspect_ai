@@ -90,11 +90,14 @@ the docs table. It runs at four points, each with the settings known there:
 
 - Eval start, in `_eval_async_inner`, before any sample runs or any store
   write: `log_format` (`.eval` only), `log_samples` and `log_realtime` (the
-  records come from the sample buffer), `sentinel` and `sentinel_proxy`, and
-  for each task its merged checkpoint config and its `sentinel`
-  (`_check_task_supported`).
-- A task that a `TaskSource` adds, when it resolves
-  (`_resolve_enqueued_tasks`): the same `_check_task_supported`.
+  records come from the sample buffer), `sentinel` and `sentinel_proxy`.
+- Each task, when `RunQueue.add` configures it (`configure_task` in
+  `_eval/run.py`), before it runs or writes to the store: its merged
+  checkpoint config and its own `sentinel`. Every task enters the run
+  there: the seed tasks, a task held from a run-start hook, and a task
+  that `enqueue_task()` or a `TaskSource` adds. A refusal raises to the
+  caller that added the task: from a sample, the sample's `enqueue_task()`
+  call; otherwise the eval stops.
 - Rescore start (`score_async`, and the output file in `inspect score`): the
   input and output must be `.eval` files.
 - A `sandbox_agent_bridge()` start with `bridged_tools` and the store on.

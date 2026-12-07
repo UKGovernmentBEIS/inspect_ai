@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from functools import partial, reduce
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, ClassVar, Literal, NamedTuple
 
 import anyio
 import pytest
@@ -48,6 +48,7 @@ from inspect_ai import (
     SampleSource,
     Task,
     TaskSource,
+    enqueue_task,
     eval,
     eval_async,
     eval_retry,
@@ -74,6 +75,7 @@ from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
     Hooks,
+    RunStart,
     SampleAttemptEnd,
     SampleEnd,
     SampleEvent,
@@ -4604,14 +4606,44 @@ class _AddsTask(TaskSource):
         return [self.added()]
 
 
+class _EnqueueOnRunStart(Hooks):
+    add: ClassVar[list[Callable[[], Task]]] = []
+
+    async def on_run_start(self, data: RunStart) -> None:
+        enqueue_task(self.add[0]())
+
+
+@solver
+def enqueue_from_sample(added: Callable[[], Task], raised: list[Exception]) -> Solver:
+    """Enqueue ``added()`` from a running sample; record the error it raises."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        try:
+            enqueue_task(added())
+        except Exception as ex:
+            raised.append(ex)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("path", ["task_source", "enqueue_task", "run_start_hook"])
 @pytest.mark.parametrize("setting", ["checkpoint", "sentinel"])
 def test_unsupported_added_task_refused(
     evalhost_env: MotoStore,
     tmp_path: Path,
     request: pytest.FixtureRequest,
     setting: str,
+    path: str,
 ) -> None:
-    """A task that a TaskSource adds while the eval runs is refused as a task at eval start is."""
+    """A task added while the eval runs is refused as a seed task is.
+
+    Each path calls RunQueue.add from a different place: a TaskSource's
+    next_tasks() from the dispatcher, enqueue_task() from a sample, and
+    enqueue_task() from a run-start hook through add_held(). The check runs
+    where RunQueue.add configures each task. A refusal from a sample raises
+    to the caller; the others stop the eval.
+    """
     if setting == "sentinel":
         request.getfixturevalue("fake_sentinel")
         from sentinel.test_sentinel_human import h_ask
@@ -4622,22 +4654,50 @@ def test_unsupported_added_task_refused(
     else:
         task_args = {"checkpoint": True}
     runs: list[str] = []
-    source = _AddsTask(
-        lambda: Task(
+
+    def added() -> Task:
+        return Task(
             dataset=[Sample(id="a0", input="x", target="x")],
             solver=count_runs(runs),
             name="added",
             **task_args,
         )
-    )
+
     message = f"The tamper-evident store does not support this setup: {setting} "
-    with pytest.raises(PrerequisiteError, match=re.escape(message)):
-        eval(
-            source,
-            model="mockllm/model",
-            log_dir=str(tmp_path),
-            display="none",
-            tamper_evident_store=evalhost_env.url,
-        )
+    run = partial(
+        eval,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )
+    match path:
+        case "task_source":
+            with pytest.raises(PrerequisiteError, match=re.escape(message)):
+                run(_AddsTask(added))
+        case "enqueue_task":
+            raised: list[Exception] = []
+            (log,) = run(
+                Task(
+                    dataset=[Sample(id="s0", input="x", target="x")],
+                    solver=enqueue_from_sample(added, raised),
+                )
+            )
+            assert log.status == "success", log.error
+            (error,) = raised
+            assert isinstance(error, PrerequisiteError)
+            assert message in str(error)
+        case "run_start_hook":
+
+            @hooks("tamper_enqueue_on_run_start", description="adds a task")
+            def enqueue_on_run_start() -> type[Hooks]:
+                return _EnqueueOnRunStart
+
+            _EnqueueOnRunStart.add = [added]
+            try:
+                with pytest.raises(PrerequisiteError, match=re.escape(message)):
+                    run(Task(dataset=[Sample(id="s0", input="x", target="x")]))
+            finally:
+                del _registry["hooks:tamper_enqueue_on_run_start"]
     assert runs == []
     assert tamper_check(evalhost_env, tmp_path).findings == []

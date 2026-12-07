@@ -106,7 +106,6 @@ from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
-from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._display import (
     DisplayType,
@@ -983,8 +982,6 @@ async def _eval_async_inner(
                 sentinel=eval_sentinel,
                 sentinel_proxy=sentinel_proxy,
             )
-            for resolved_task in resolved_tasks:
-                _check_task_supported(resolved_task, checkpoint)
 
         # resolve solver
         if is_agent(solver):
@@ -1095,7 +1092,6 @@ async def _eval_async_inner(
             sample_shuffle=sample_shuffle,
             checkpoint=checkpoint,
             cost_limit=cost_limit,
-            tamper_evident_store=tamper_evident_store,
         )
         # every task name the run has seen, so `task:id` sample selectors
         # resolve against it: the enclosing eval set's tasks (a retry runs a
@@ -1272,23 +1268,6 @@ async def _eval_async_inner(
     return logs
 
 
-def _check_task_supported(
-    resolved_task: ResolvedTask, checkpoint: CheckpointConfig | None
-) -> None:
-    """Refuse a task's checkpoint config or sentinel with the tamper-evident store on.
-
-    Args:
-       resolved_task: A task resolved at eval start or added to the running eval.
-       checkpoint: The eval's checkpoint config.
-    """
-    check_supported(
-        checkpoint=merge_checkpoint_configs(
-            resolved_task.task.checkpoint, None, checkpoint
-        ),
-        sentinel=resolved_task.task.sentinel,
-    )
-
-
 def _resolve_enqueued_tasks(
     tasks: Tasks,
     *,
@@ -1299,7 +1278,6 @@ def _resolve_enqueued_tasks(
     sample_shuffle: bool | int | None,
     checkpoint: CheckpointConfig | None,
     cost_limit: float | None,
-    tamper_evident_store: str | None = None,
 ) -> list[ResolvedTask]:
     """Resolve tasks added to a running eval (via ``enqueue_task``).
 
@@ -1350,9 +1328,6 @@ def _resolve_enqueued_tasks(
     ]
     if not resolved:
         raise ValueError("No tasks to enqueue (resolution produced none).")
-    if tamper_evident_store is not None:
-        for resolved_task in resolved:
-            _check_task_supported(resolved_task, checkpoint)
     first = tasks[0] if isinstance(tasks, list) and tasks else tasks
     if isinstance(first, (ResolvedTask, PreviousTask)) and any(
         is_fed(resolved_task.task) for resolved_task in resolved
