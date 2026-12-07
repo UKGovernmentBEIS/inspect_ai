@@ -338,6 +338,10 @@ def read_checkpoint(checkpoint: Any | None) -> CheckpointSampleConfig | None:
     ``{"every": N}``, so a serialized trigger cannot be trusted, and a sample
     trigger overrides the task's. A missing or null ``trigger`` inherits the
     task or eval trigger (or the default).
+
+    A dataset record cannot set ``source`` either: a checkpoint source is
+    settable only at the task or eval layer, and the sample config would
+    drop it, so the sample would run from the start.
     """
     if is_none_or_nan(checkpoint):
         return None
@@ -361,6 +365,15 @@ def read_checkpoint(checkpoint: Any | None) -> CheckpointSampleConfig | None:
             "trigger=...)) or eval(checkpoint=...), or construct it in a custom "
             "sample_fields "
             f"converter. Got: {trigger!r}"
+        )
+
+    source = checkpoint.get("source") if isinstance(checkpoint, dict) else None
+    if source is not None:
+        raise ValueError(
+            "A dataset record cannot set the checkpoint 'source'. A checkpoint "
+            "source can only be set at the task or eval layer: set it with "
+            "Task(checkpoint=CheckpointConfig(source=...)) or "
+            f"eval(checkpoint=...). Got: {source!r}"
         )
 
     try:
