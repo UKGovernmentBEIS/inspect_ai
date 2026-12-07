@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -17,6 +17,7 @@ from inspect_ai.model._model_output import ModelUsage
 
 if TYPE_CHECKING:
     from inspect_ai.model._chat_message import ChatMessage
+    from inspect_ai.model._model import ConnectionSlot
 
     from .._config import SentinelProxy
     from ._lookup import Looked
@@ -122,6 +123,57 @@ def _unreadable(read: JudgingUsage, entry: dict[str, Any]) -> str | None:
     return None
 
 
+class CancelledCall(NamedTuple):
+    """A call Inspect cancelled at the sidecar, and what the sidecar said of it then."""
+
+    request_id: str
+    looked: "Looked"
+
+
+class ResolvedReview(NamedTuple):
+    """The sidecar's record of a resolved question about a call, with the `x-irid` the call was asked about under when it was resolved."""
+
+    record: dict[str, Any]
+    request_id: str | None
+
+
+def keep_resolved_reviews(
+    received: "ReceivedCall", request_id: str, result: dict[str, Any]
+) -> None:
+    """Keep the sidecar's record of each resolved question in a `request_result` answer, for the eval's log.
+
+    Every answer is kept from, whatever it was asked for: a later one may fail, or no longer hold the records. A later record that leaves out what an earlier one held, as one that names the question and how it ended alone, adds to it and takes nothing away. One of another request, or that says the question ended another way, isn't added to it, so no record is one the sidecar never sent.
+
+    Args:
+        received: Inspect's record of the call.
+        request_id: The `x-irid` the sidecar was asked about.
+        result: The sidecar's answer.
+    """
+    listed = result.get("reviews")
+    if result.get("records") != "held" or not isinstance(listed, list):
+        return
+    for record in listed:
+        if isinstance(record, dict) and isinstance(record.get("id"), str):
+            id = record["id"]
+            said = {name: value for name, value in record.items() if value is not None}
+            earlier = received.reviews_resolved.get(id)
+            if (
+                earlier is not None
+                and earlier.request_id == request_id
+                and all(
+                    name not in said
+                    or name not in earlier.record
+                    or said[name] == earlier.record[name]
+                    for name in ("resolution", "decision", "cause")
+                )
+            ):
+                said = {**earlier.record, **said}
+            if "resolution" not in said:
+                # a question still open, as far as its record says
+                continue
+            received.reviews_resolved[id] = ResolvedReview(said, request_id)
+
+
 @dataclass
 class Send:
     """One send of a paused call's request, timed on the sample clock.
@@ -151,9 +203,12 @@ class ReceivedCall:
         mode: "SentinelProxy" = "auto",
         history: "list[ChatMessage] | None" = None,
         timeout: int | None = None,
+        connection: "ConnectionSlot | None" = None,
     ) -> None:
         self.sidecar = sidecar
         """The sidecar the call goes through, which `request_result` asks."""
+        self.connection = connection
+        """The model's connection slot the call holds, which it gives up while a person decides, so that the person's wait doesn't keep another sample from calling the model."""
         self.registration = registration
         """The attempt's registration of the call's sample at the sidecar, which each request of the call makes sure of as it is sent."""
         self.timeout = timeout
@@ -173,6 +228,11 @@ class ReceivedCall:
         """
         self.registration_time = 0.0
         """Seconds the call's requests took to make sure of the sample's registration at the sidecar, as each was sent.
+
+        It is not the model call's time, so the call's `timeout` doesn't count it.
+        """
+        self.connection_wait = 0.0
+        """Seconds the call waited to take its connection slot again after a person decided, while other calls held the model's connections.
 
         It is not the model call's time, so the call's `timeout` doesn't count it.
         """
@@ -286,8 +346,16 @@ class ReceivedCall:
         Each entry is what the question was about, in words for a warning, and
         when the person answered, in seconds since the epoch.
         """
+        self.reviews_resolved: dict[str, ResolvedReview] = {}
+        """The sidecar's latest record of each resolved question about the call, by question id, from every answer of the sidecar's that held it."""
+        self.reviews_checked: set[str] = set()
+        """The ids of the resolved questions for which Inspect has checked whether a person's answer was used."""
+        self.cancelled: "CancelledCall | None" = None
+        """What the sidecar said of the call once Inspect had cancelled it there, or None for a call Inspect didn't cancel."""
+        self.reported = False
+        """Whether what the sidecar said of the call is in the transcript."""
         self.reviews_logged: set[str] = set()
-        """The ids of the resolved questions whose records are in the eval's log."""
+        """The ids of the resolved questions whose records are in the eval's log as info events."""
         self.warned_unknown_answers: set[str] = set()
         """The ids of the answered questions that Inspect has warned about.
 
@@ -362,6 +430,7 @@ def receiving_call(
     mode: "SentinelProxy" = "auto",
     history: "list[ChatMessage] | None" = None,
     timeout: int | None = None,
+    connection: "ConnectionSlot | None" = None,
 ) -> Iterator[ReceivedCall]:
     """Keep what is learned of an agent call through a sidecar, for the providers to report its request id into.
 
@@ -373,8 +442,9 @@ def receiving_call(
         history: The conversation the call is sent with. Inspect shows it to a
             person who is asked about the call.
         timeout: The call's `timeout`, in seconds, or None for no limit.
+        connection: The model's connection slot the call holds.
     """
-    received = ReceivedCall(sidecar, registration, mode, history, timeout)
+    received = ReceivedCall(sidecar, registration, mode, history, timeout, connection)
     token = _received.set(received)
     try:
         yield received
@@ -494,14 +564,14 @@ def _body_digest(request: Any) -> bytes:
 def time_apart_from_the_call() -> float:
     """Seconds of the current agent call that weren't the model call's own, which the call's `timeout` doesn't count.
 
-    The time people took to answer questions about the call, and the time its requests took to make sure of the sample's registration at the sidecar. It is zero outside a call through a sidecar.
+    The time people took to answer questions about the call, the time its requests took to make sure of the sample's registration at the sidecar, and the time it waited to take its connection slot again after a person decided. It is zero outside a call through a sidecar.
     """
     received = _received.get()
     return _time_apart(received) if received is not None else 0.0
 
 
 def _time_apart(received: ReceivedCall) -> float:
-    return received.person_time + received.registration_time
+    return received.person_time + received.registration_time + received.connection_wait
 
 
 def timeout_left(received: ReceivedCall) -> float | None:

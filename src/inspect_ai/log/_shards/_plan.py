@@ -27,6 +27,7 @@ from inspect_ai.log._log import (
     EvalStatus,
 )
 from inspect_ai.log._recorders.recorder import SampleRecordKey
+from inspect_ai.log._sentinel_stats import eval_sentinel_stats
 from inspect_ai.model._model_output import ModelUsage
 
 from ._errors import ShardSelectionError, ShardSetError
@@ -561,7 +562,14 @@ def build_header(
         eval=eval,
         plan=base.plan,
         results=results,
-        stats=ledger_stats(ledger),
+        stats=ledger_stats(ledger).model_copy(
+            # added up over the merged samples, as a run adds up its own
+            update={
+                "sentinel_stats": eval_sentinel_stats(
+                    summary.sentinel_stats for summary in summaries
+                )
+            }
+        ),
         error=status.error,
         invalidated=invalidated,
         log_updates=merged.log_updates if merged is not None else None,

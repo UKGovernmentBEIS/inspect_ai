@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Tuple, cast
 
 from shortuuid import uuid
+from typing_extensions import TypeGuard
 
 from inspect_ai._eval.task.images import InputMediaPolicy
 from inspect_ai._eval.task.resolved import ResolvedTask
@@ -75,6 +76,23 @@ def _merge_model_roles(
     return merged or None
 
 
+def shuffle_requested(sample_shuffle: bool | int | None) -> TypeGuard[int]:
+    """Whether a `sample_shuffle` value asks for the dataset to be shuffled.
+
+    `None` and `False` mean no shuffle. `True` means shuffle with a random
+    seed. Any other int, including `0`, is a seed. `0` and `False` compare
+    equal in Python, so both call sites must test identity rather than
+    truthiness or `is not None`, otherwise `eval()` and `eval_retry()` resolve
+    the same value differently and retry a different set of samples.
+    """
+    return sample_shuffle is not None and sample_shuffle is not False
+
+
+def shuffle_seed(sample_shuffle: int) -> int | None:
+    """The seed to shuffle with, or `None` to shuffle with a random seed."""
+    return None if sample_shuffle is True else sample_shuffle
+
+
 def resolve_tasks(
     tasks: Tasks,
     task_args: dict[str, Any],
@@ -104,12 +122,10 @@ def resolve_tasks(
 
     def as_resolved_tasks(tasks: list[Task]) -> list[ResolvedTask]:
         # shuffle data in tasks if requested
-        if sample_shuffle:
+        if shuffle_requested(sample_shuffle):
             for task in tasks:
                 if not task.dataset.shuffled:
-                    task.dataset.shuffle(
-                        None if sample_shuffle is True else sample_shuffle
-                    )
+                    task.dataset.shuffle(shuffle_seed(sample_shuffle))
 
         return [
             ResolvedTask(
@@ -331,11 +347,9 @@ def resolve_previous_tasks(
             else:
                 loaded_task_args = previous_task.task_args
                 loaded_task = load_tasks([previous_task.task], loaded_task_args)[0]
-            if sample_shuffle is not None:
+            if shuffle_requested(sample_shuffle):
                 if not loaded_task.dataset.shuffled:
-                    loaded_task.dataset.shuffle(
-                        None if sample_shuffle is True else sample_shuffle
-                    )
+                    loaded_task.dataset.shuffle(shuffle_seed(sample_shuffle))
             result.append(
                 resolve_previous_task(
                     loaded_task,
@@ -887,9 +901,7 @@ def scorer_from_log_name(name: str, task_path: Path | None, /, **kwargs: Any) ->
         # We have the path to a file, so load that and try again
         try:
             load_module(task_path)
-            scorer_fn = scorer_from_registry(name, **kwargs)
-            _validate_scorer(scorer_fn, name, task_pretty_path)
-            return scorer_fn
+            return scorer_from_registry(name, **kwargs)
         except ValueError:
             # we still couldn't load this, request the user provide a path
             raise PrerequisiteError(
@@ -920,17 +932,6 @@ def print_record(record: str) -> None:
         display().print(record)
 
 
-# See if the scorer doesn't have type annotations. Currently the registry will not load
-# the function without type annotations.
-# TODO: We could consider calling this ourselves if we're certain it is what we're looking for
-def _validate_scorer(scorer_fn: Scorer, scorer_name: str, scorer_path: str) -> None:
-    signature = inspect.signature(scorer_fn)
-    if signature.return_annotation is inspect.Signature.empty:
-        raise PrerequisiteError(
-            f"The function '{scorer_name}' in the file '{scorer_path}' requires a return type annotation. Please add a return type annotation to use this function with scoring."
-        )
-
-
 def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) -> Scorer:
     """
     Load a scorer
@@ -944,7 +945,7 @@ def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) ->
         Scorer: the loaded scorer
 
     Raises:
-        PrerequisiteError: If the scorer cannot be found, loaded, or lacks required type annotations
+        PrerequisiteError: If the scorer cannot be found or loaded
     """
     # resolve @ reference
     scorer_file, scorer_name = parse_spec_str(spec.scorer)
@@ -995,9 +996,7 @@ def scorer_from_spec(spec: ScorerSpec, task_path: Path | None, **kwargs: Any) ->
                 solver[0] == scorer_name
                 for solver in (scorer_decorators + scanner_decorators)
             ):
-                scorer_fn = scorer_from_registry(scorer_name, **kwargs)
-                _validate_scorer(scorer_fn, scorer_name, pretty_scorer_file or "")
-                return scorer_fn
+                return scorer_from_registry(scorer_name, **kwargs)
             else:
                 raise PrerequisiteError(
                     f"The function {scorer_name} was not found in file {pretty_scorer_file}."

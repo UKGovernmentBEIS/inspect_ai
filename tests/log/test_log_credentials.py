@@ -1,0 +1,447 @@
+import json
+import pickle
+import zipfile
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx2
+import pytest
+from pydantic import BaseModel
+
+from inspect_ai import Task, eval, eval_set
+from inspect_ai._util.constants import HTTP
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.registry import registry_value
+from inspect_ai.agent._bridge.util import _same_request_config
+from inspect_ai.dataset import Sample
+from inspect_ai.event._model import ModelEvent
+from inspect_ai.log import read_eval_log, write_eval_log
+from inspect_ai.model import (
+    ChatMessageUser,
+    GenerateConfig,
+    Model,
+    ModelOutput,
+    get_model,
+)
+from inspect_ai.model._model_config import (
+    ModelConfig,
+    model_config_to_model,
+    model_to_model_config,
+)
+from inspect_ai.model._providers.util.hooks import HttpxHooks
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
+from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
+from inspect_ai.tool._tool_info import REDACTED
+
+
+def _written_text(directory: Path) -> str:
+    """Everything written beneath `directory` (zip members included)."""
+    text: list[str] = []
+    for path in directory.rglob("*"):
+        if not path.is_file():
+            continue
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as zip:
+                text.extend(
+                    zip.read(name).decode(errors="replace") for name in zip.namelist()
+                )
+        else:
+            text.append(path.read_bytes().decode(errors="replace"))
+    return "\n".join(text)
+
+
+@scorer(metrics=[accuracy()])
+def _graded_by(model: Model, config: GenerateConfig) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_credentials_are_not_written_to_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    log_format: Literal["eval", "json"],
+) -> None:
+    sent_headers: list[httpx2.Headers] = []
+
+    async def send(
+        self: httpx2.AsyncClient, request: httpx2.Request, **kwargs: Any
+    ) -> httpx2.Response:
+        sent_headers.append(request.headers)
+        if "rejected" in request.content.decode():
+            return httpx2.Response(
+                400,
+                request=request,
+                json={
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": "rejected"},
+                },
+            )
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "4"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 4, "output_tokens": 1},
+            },
+        )
+
+    monkeypatch.setattr(httpx2.AsyncClient, "send", send)
+
+    model = get_model(
+        "anthropic/claude-sonnet-4-6",
+        api_key="KEY-SECRET",
+        base_url="https://user:MAIN-URL-SECRET@redaction-test.invalid",
+        streaming=False,
+        default_headers={"X-Gateway-Key": "NESTED-SECRET", "X-Team": "evals"},
+        config=GenerateConfig(
+            max_tokens=32,
+            max_retries=0,
+            extra_headers={"Proxy-Authorization": "Basic MODEL-SECRET"},
+        ),
+        memoize=False,
+    )
+    grader = get_model(
+        "mockllm/grader",
+        base_url="https://user:URL-SECRET@grader-test.invalid/v1",
+        auth_token="GRADER-ARG-SECRET",
+        config=GenerateConfig(extra_headers={"X-Api-Key": "GRADER-SECRET"}),
+        memoize=False,
+    )
+    secrets = [
+        "KEY-SECRET",
+        "NESTED-SECRET",
+        "MODEL-SECRET",
+        "EVAL-SECRET",
+        "URL-SECRET",
+        "MAIN-URL-SECRET",
+        "GRADER-ARG-SECRET",
+        "GRADER-SECRET",
+        "CONFIG-SECRET",
+    ]
+
+    success, logs = eval_set(
+        Task(
+            dataset=[
+                Sample(input="What is 2 + 2?", target="4"),
+                Sample(input="This request is rejected", target="4"),
+            ],
+            solver=generate(),
+            scorer=_graded_by(
+                grader, GenerateConfig(extra_headers={"Cookie": "CONFIG-SECRET"})
+            ),
+        ),
+        log_dir=str(tmp_path / "logs"),
+        log_format=log_format,
+        model=model,
+        model_roles={"grader": grader},
+        extra_headers={"Authorization": "Bearer EVAL-SECRET", "X-Trace-Id": "trace"},
+        fail_on_error=False,
+        ctl_server=False,
+    )
+    assert success
+
+    # the requests were sent with the credentials
+    assert len(sent_headers) == 2
+    for headers in sent_headers:
+        assert headers["Authorization"] == "Bearer EVAL-SECRET"
+        assert headers["X-Gateway-Key"] == "NESTED-SECRET"
+        assert headers["X-Trace-Id"] == "trace"
+
+    # the models keep them
+    assert model.config.extra_headers == {"Proxy-Authorization": "Basic MODEL-SECRET"}
+    assert model.model_args["default_headers"]["X-Gateway-Key"] == "NESTED-SECRET"
+    assert grader.config.extra_headers == {"X-Api-Key": "GRADER-SECRET"}
+
+    # nothing written has them
+    written = _written_text(tmp_path)
+    for secret in secrets:
+        assert secret not in written
+
+    # the log records that they were set, and keeps other values
+    log = read_eval_log(logs[0].location)
+    assert log.eval.model_generate_config.extra_headers == {
+        "Proxy-Authorization": REDACTED
+    }
+    assert log.eval.model_args["default_headers"] == {
+        "X-Gateway-Key": REDACTED,
+        "X-Team": "evals",
+    }
+    assert "api_key" not in log.eval.model_args
+    eval_headers = {"Authorization": REDACTED, "X-Trace-Id": "trace"}
+    assert log.plan.config.extra_headers == eval_headers
+    assert log.eval.model_roles is not None and log.eval.scorers is not None
+    role = log.eval.model_roles["grader"]
+    assert isinstance(role, ModelConfig)
+    assert role.config.extra_headers == {"X-Api-Key": REDACTED}
+    assert role.base_url == f"https://{REDACTED}@grader-test.invalid/v1"
+    assert log.eval.model_base_url == f"https://{REDACTED}@redaction-test.invalid"
+    assert role.args == {"auth_token": REDACTED}
+    scorer_options = log.eval.scorers[0].options
+    assert scorer_options is not None
+    assert scorer_options["model"] == {
+        "model": "mockllm/grader",
+        "config": {"extra_headers": {"X-Api-Key": REDACTED}},
+        "base_url": f"https://{REDACTED}@grader-test.invalid/v1",
+        "model_args": {"auth_token": REDACTED},
+    }
+    assert scorer_options["config"]["extra_headers"] == {"Cookie": REDACTED}
+
+    assert log.samples is not None
+    ok_sample, rejected_sample = log.samples
+    events = [
+        event
+        for sample in log.samples
+        for event in sample.events
+        if isinstance(event, ModelEvent)
+    ]
+    assert len(events) == 2
+    for event in events:
+        assert event.config.extra_headers == eval_headers
+        assert event.call is not None
+        request_headers = event.call.request["extra_headers"]
+        assert isinstance(request_headers, dict)
+        assert request_headers["Authorization"] == REDACTED
+        assert request_headers["X-Trace-Id"] == "trace"
+    assert ok_sample.error is None
+    assert rejected_sample.error is not None
+    assert f'"Authorization": "{REDACTED}"' in rejected_sample.error.message
+
+    # the eval set's task listing has the redacted model args
+    eval_set_info = json.loads((tmp_path / "logs" / "eval-set.json").read_text())
+    assert eval_set_info["tasks"][0]["model_args"]["default_headers"] == {
+        "X-Gateway-Key": REDACTED,
+        "X-Team": "evals",
+    }
+
+
+def test_credential_model_args_are_not_written_to_logs(tmp_path: Path) -> None:
+    success, logs = eval_set(
+        Task(dataset=[Sample(input="Hello", target="Hello")], solver=generate()),
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+        model_args={
+            "api_key": "KEY-SECRET",
+            "aws_access_key_id": "ACCESS-KEY-ID",
+            "aws_secret_access_key": "ACCESS-KEY-SECRET",
+            "aws_region": "us-east-1",
+            "auth_token": "TOKEN-SECRET",
+            "extra_body": {"token": "request data"},
+            "retries": 3,
+        },
+        ctl_server=False,
+    )
+    assert success
+    recorded = {
+        "auth_token": REDACTED,
+        "extra_body": {"token": "request data"},
+        "retries": 3,
+    }
+    assert read_eval_log(logs[0].location).eval.model_args == recorded
+    eval_set_info = json.loads((tmp_path / "eval-set.json").read_text())
+    assert eval_set_info["tasks"][0]["model_args"] == recorded
+    written = _written_text(tmp_path)
+    for value in [
+        "KEY-SECRET",
+        "ACCESS-KEY-ID",
+        "ACCESS-KEY-SECRET",
+        "us-east-1",
+        "TOKEN-SECRET",
+    ]:
+        assert value not in written
+
+
+@solver
+def _with_helper(helper: Model, config: GenerateConfig) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return state
+
+    return solve
+
+
+def test_model_in_solver_spec_is_not_written_to_logs(tmp_path: Path) -> None:
+    helper = {
+        "model": "mockllm/helper",
+        "config": {"extra_headers": {"Authorization": "SECRET"}},
+        "base_url": None,
+        "model_args": {"auth_token": "SECRET"},
+    }
+    args = {
+        "helper": helper,
+        "config": GenerateConfig(extra_headers={"Cookie": "SECRET"}),
+    }
+    log = eval(
+        Task(dataset=[Sample(input="Hello", target="Hello")]),
+        solver=SolverSpec("_with_helper", args=args, args_passed=args),
+        log_dir=str(tmp_path),
+        model="mockllm/model",
+    )[0]
+    assert log.status == "success"
+    assert "SECRET" not in _written_text(tmp_path)
+    recorded = read_eval_log(log.location).eval.solver_args
+    assert recorded is not None
+    assert recorded["helper"]["model_args"] == {"auth_token": REDACTED}
+    assert recorded["config"]["extra_headers"] == {"Cookie": REDACTED}
+
+
+def test_rewriting_a_log_redacts_its_credentials(tmp_path: Path) -> None:
+    log = eval(
+        Task(dataset=[Sample(input="Hello", target="Hello")], solver=generate()),
+        log_dir=str(tmp_path / "logs"),
+        log_format="json",
+        model=get_model(
+            "mockllm/model",
+            base_url="https://user:p[w@model-test.invalid/v1",
+            auth_token="SECRET",
+        ),
+        extra_headers={"Authorization": "SECRET"},
+    )[0]
+    assert log.eval.model_base_url == f"https://{REDACTED}@model-test.invalid/v1"
+
+    # a log written before credentials were redacted records them
+    plaintext = tmp_path / "plaintext.json"
+    plaintext.write_text(Path(log.location).read_text().replace(REDACTED, "SECRET"))
+    before = read_eval_log(str(plaintext))
+    assert before.eval.model_args == {"auth_token": "SECRET"}
+    assert before.eval.model_base_url == "https://SECRET@model-test.invalid/v1"
+    assert before.plan.config.extra_headers == {"Authorization": "SECRET"}
+
+    rewritten = tmp_path / "rewritten.json"
+    write_eval_log(before, str(rewritten))
+    assert "SECRET" in plaintext.read_text()
+    assert "SECRET" not in rewritten.read_text()
+
+
+def test_log_redaction_leaves_config_and_model_identity_unchanged() -> None:
+    def model(config: GenerateConfig, key: str) -> Model:
+        headers = {"X-Api-Key": key}
+        return get_model(
+            "openai/gpt-4o-mini", api_key="k", config=config, default_headers=headers
+        )
+
+    config = GenerateConfig(extra_headers={"Authorization": "Bearer SECRET"})
+    other = GenerateConfig(extra_headers={"Authorization": "Bearer OTHER"})
+    event = ModelEvent(
+        model="openai/gpt-4o-mini",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=config,
+        output=ModelOutput.from_content("openai/gpt-4o-mini", ""),
+    )
+    assert "SECRET" not in event.model_dump_json()
+    assert event.model_dump(include={"config": {"extra_headers"}}) == {
+        "config": {"extra_headers": {"Authorization": REDACTED}}
+    }
+
+    # the config itself is compared and keyed with its headers
+    assert event.config.extra_headers == {"Authorization": "Bearer SECRET"}
+    assert config.model_dump()["extra_headers"] == {"Authorization": "Bearer SECRET"}
+    assert _same_request_config(event.config, config)
+    assert not _same_request_config(event.config, other)
+    assert model(config, "SECRET") is model(config, "SECRET")
+    assert model(config, "SECRET") is not model(other, "SECRET")
+    assert model(config, "SECRET") is not model(config, "OTHER")
+
+    # a model config carries a model to another process with its credentials
+    grader = get_model(
+        "mockllm/grader",
+        base_url="https://user:SECRET@grader-test.invalid/v1",
+        config=config,
+        auth_token="SECRET",
+    )
+    model_config = model_to_model_config(grader)
+    assert "SECRET" not in model_config.model_dump_json()
+    assert model_config.model_dump(include={"args": {"auth_token"}}) == {
+        "args": {"auth_token": REDACTED}
+    }
+    by_hand = ModelConfig(model="mockllm/grader", args={"api_key": "SECRET", "n": 1})
+    assert by_hand.model_dump()["args"] == {"n": 1}
+    carried = model_config_to_model(pickle.loads(pickle.dumps(model_config)))
+    assert carried.api.base_url == grader.api.base_url
+    assert carried.config.extra_headers == config.extra_headers
+    assert carried.model_args == {"auth_token": "SECRET"}
+
+
+async def test_model_refuses_to_send_redacted_credentials() -> None:
+    header = GenerateConfig(extra_headers={"Authorization": REDACTED})
+    from_log = [
+        (get_model("mockllm/model", config=header), None),
+        (get_model("mockllm/model", default_headers={"Authorization": REDACTED}), None),
+        (get_model("mockllm/model"), header),
+    ]
+    for model, config in from_log:
+        with pytest.raises(PrerequisiteError, match="Authorization"):
+            await model.generate("Hello", config=config or GenerateConfig())
+        with pytest.raises(PrerequisiteError, match="Authorization"):
+            await model.count_tokens("Hello", config=config)
+    with pytest.raises(PrerequisiteError, match="Authorization"):
+        await from_log[0][0].compact([ChatMessageUser(content="Hello")], [])
+    url = f"https://{REDACTED}@model-test.invalid/v1"
+    with pytest.raises(PrerequisiteError, match="base_url"):
+        await get_model("mockllm/model", base_url=url).generate("Hello")
+
+    # the marker is refused whatever its name
+    marked: list[dict[str, Any]] = [
+        {"mask": REDACTED},
+        {"extra_body": {"token": REDACTED}},
+    ]
+    for model_args in marked:
+        with pytest.raises(PrerequisiteError, match="model_args"):
+            await get_model("mockllm/model", **model_args).generate("Hello")
+
+    # text that contains the marker is not a redacted credential
+    model = get_model(
+        "mockllm/model",
+        base_url=f"https://model-test.invalid/v1?mask={REDACTED}",
+        mask=f"Bearer {REDACTED}",
+    )
+    # a model is checked as it was created: args changed later (here to refer
+    # to themselves) are not walked on each request
+    model.model_args["cyclic"] = model.model_args
+    config = GenerateConfig(extra_headers={"Authorization": f"Not {REDACTED}"})
+    assert (await model.generate("Hello", config=config)).completion
+
+
+def test_model_args_without_credentials_are_recorded_as_before() -> None:
+    # logs written before redaction hold these forms and eval set task
+    # identifiers hash them, so a change here stops an eval set finding its logs
+    class Settings(BaseModel):
+        retries: int = 1
+        region: str | None = None
+
+    def on_reply() -> None: ...
+
+    model = get_model("mockllm/model", settings=Settings(), on_reply=on_reply)
+
+    # the evaluated model and a role model
+    assert model_to_model_config(model).model_dump()["args"] == {
+        "settings": {"retries": 1},
+        "on_reply": None,
+    }
+    # a model passed as a task, solver or scorer argument
+    assert registry_value(model)["model_args"] == {
+        "settings": {"retries": 1, "region": None},
+        "on_reply": "on_reply",
+    }
+
+
+async def test_http_log_message_redacts_base_url_credentials(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda request: httpx2.Response(200))
+    )
+    HttpxHooks(client)
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        await client.get("https://user:SECRET@example.test/v1/models")
+    assert "GET https://<redacted>@example.test/v1/models" in caplog.text
+    assert "SECRET" not in caplog.text

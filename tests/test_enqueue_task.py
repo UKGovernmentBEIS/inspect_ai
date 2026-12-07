@@ -21,6 +21,7 @@ import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 import pytest
+from test_helpers.limits import priced_models
 
 from inspect_ai import (
     Epochs,
@@ -1404,6 +1405,28 @@ def test_resolve_enqueued_tasks_outside_attempt_resolves_per_run_model() -> None
         assert resolve(resolved_child) == ["mockllm/model"]
 
 
+def test_resolve_enqueued_tasks_requires_a_price_for_the_task_model_only() -> None:
+    def resolve(model: str) -> None:
+        _resolve_enqueued_tasks(
+            child(),
+            models=[get_model(model)],
+            # a role may serve only calls made with cost suspended
+            model_roles={"monitor": "mockllm/monitor"},
+            config=GenerateConfig(),
+            sandbox=None,
+            sample_shuffle=None,
+            checkpoint=None,
+            cost_limit=1.0,
+        )
+
+    with priced_models({"model": 1.0}):
+        resolve("mockllm/model")
+        with pytest.raises(
+            PrerequisiteError, match="No cost data for 'mockllm/model2'"
+        ):
+            resolve("mockllm/model2")
+
+
 def test_enqueue_task_after_creator_attempt_ends_resolves_per_run_model() -> None:
     # a background coroutine started by a creator attempt that adds a task
     # after the attempt has ended is outside any attempt: its task resolves
@@ -2231,7 +2254,7 @@ async def test_fed_task_takes_no_slot(events: _Events) -> None:
     assert all(log.status == "success" for log in logs)
 
 
-async def test_sent_sample_setup_failure_ends_the_fed_task(
+async def test_sent_sample_setup_failure_fails_only_that_sample(
     tmp_path: Path, probe: type[DispatchProbeSandbox], events: _Events
 ) -> None:
     probe.failures["sent"] = 99
@@ -2239,13 +2262,15 @@ async def test_sent_sample_setup_failure_ends_the_fed_task(
 
     async def body() -> None:
         [handle] = enqueue_task(rollout_task())
-        first = await handle.enqueue_sample(Sample(input="a"))
-        outcomes.append(first.error)
-        with pytest.raises(TaskEndedError) as raised:
-            await handle.enqueue_sample(
-                Sample(input="b", sandbox=("dispatch_probe", "sent"))
-            )
-        outcomes.append(raised.value.log)
+        for sample in [
+            Sample(input="a"),
+            Sample(input="b", sandbox=("dispatch_probe", "sent")),
+            Sample(input="c", sandbox=("dispatch_probe", "sent")),
+            Sample(input="d"),
+        ]:
+            run = await handle.enqueue_sample(sample)
+            outcomes.append(run.error.message if run.error else None)
+        handle.close()
 
     with anyio.fail_after(30):
         logs = await eval_async(
@@ -2255,10 +2280,11 @@ async def test_sent_sample_setup_failure_ends_the_fed_task(
             task_retry_attempts=2,
         )
     rollouts = [log for log in logs if log.eval.task == "rollout_task"]
-    assert len(rollouts) == 1 and rollouts[0].status == "error"
+    assert len(rollouts) == 1 and rollouts[0].status == "success"
     assert probe.calls.count("task_init:sent") == 1
-    assert outcomes[0] is None
-    assert outcomes[1] is rollouts[0]
+    assert outcomes[0] is None and outcomes[3] is None
+    for message in outcomes[1:3]:
+        assert message is not None and "task_init failed for sent" in message
 
 
 async def test_cancel_while_a_sent_sample_is_held_in_setup(

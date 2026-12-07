@@ -519,7 +519,7 @@ Scope is a property of each knob, not of the command: task-scoped knobs apply to
 | `--max-tasks N` | process | Override the max concurrently running tasks (`clear` restores launch config). |
 | `--max-sandboxes N` | process | Per-provider sandbox concurrency. |
 | `--max-subprocesses N` | process | Subprocess concurrency (inactive until the run's first subprocess). |
-| `--max-connections N` | process | Adaptive connections scaling ceiling. |
+| `--max-connections N` | process | Adaptive connections scaling ceiling. Also applies to models whose controller is created later (for example, on their first `generate`). |
 | `--key NAME LIMIT` | process | Set a named [`concurrency()`](parallelism.qmd#sec-parallel-solvers-and-scorers) registry limit — any limit tools or task code register by name. |
 | `--log-buffer N` | task | Completed samples buffered before a log write (lower it to write to S3 more often). |
 | `--log-shared S` | task | Shared-log event sync interval in seconds. |

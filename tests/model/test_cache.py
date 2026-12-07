@@ -35,6 +35,7 @@ from inspect_ai.model import (
     CachePolicy,
     ChatCompletionChoice,
     ChatMessageAssistant,
+    ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
     Logprob,
@@ -63,6 +64,14 @@ from inspect_ai.model._call_tools import parse_tool_call
 from inspect_ai.scorer import exact
 from inspect_ai.solver import Generate, TaskState, generate, solver
 from inspect_ai.tool import ToolCall, ToolInfo, ToolParam, ToolParams
+
+
+def test_cache_policy_reads_invalid_expiry_from_older_log() -> None:
+    policy = CachePolicy.model_validate(
+        {"expiry": "3d"}, context=get_deserializing_context()
+    )
+
+    assert policy.expiry == "3d"
 
 
 async def test_cache_separates_model_args(
@@ -156,6 +165,27 @@ async def test_cache_shares_entries_across_credentials(
         monkeypatch.setattr(model.api, "generate", generate_output)
         assert (await model.generate("Hello", cache=True)).completion == "3"
     assert calls == 1
+
+
+@pytest.mark.parametrize("model_arg", ["auth_token", "stop_token"])
+async def test_cache_keeps_entries_apart_for_other_model_args(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, model_arg: str
+) -> None:
+    """A model arg that logs record as redacted still tells two models apart."""
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    calls = 0
+
+    async def generate_output(*args: Any, **kwargs: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.from_content(model="mockllm", content="3")
+
+    for value in ["first", "second"]:
+        model_args: dict[str, Any] = {model_arg: value}
+        model = get_model("mockllm/model", memoize=False, **model_args)
+        monkeypatch.setattr(model.api, "generate", generate_output)
+        assert (await model.generate("Hello", cache=True)).completion == "3"
+    assert calls == 2
 
 
 _fail_after_generate = {"fail": False}
@@ -461,6 +491,26 @@ def _key_for(config: GenerateConfig) -> str:
     ).key
 
 
+def test_cache_key_includes_case_sensitive_model_name() -> None:
+    assert _entry("mockllm/BenchmarkA").key != _entry("mockllm/benchmarka").key
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_cache_fetch_distinguishes_model_names_in_shared_directory(cache_root: Path):
+    upper = _entry("mockllm/BenchmarkA")
+    lower = _entry("mockllm/benchmarka")
+    output = ModelOutput.from_content(model=upper.model, content="Hi")
+    assert cache_store(entry=upper, output=output)
+
+    # On case-sensitive filesystems, make both spellings resolve to one directory.
+    lower_dir = cache_root / lower.model
+    if not lower_dir.exists():
+        lower_dir.symlink_to(cache_root / upper.model, target_is_directory=True)
+
+    assert cache_fetch(lower) is None
+    assert cache_fetch(upper) == output
+
+
 def test_cache_key_excludes_stream_idle_timeout():
     # stream_idle_timeout doesn't affect model output, so toggling it (or
     # setting it at all — keys written before the field existed must still
@@ -522,6 +572,49 @@ def test_cache_key_excludes_content_cache_breakpoint():
 
     # still sensitive to the actual text
     assert _key_for_content(ContentText(text="goodbye")) != base_key
+
+
+def _key_for_tool_loop(**tool_fields: Any) -> str:
+    return CacheEntry(
+        base_url=None,
+        config=GenerateConfig(),
+        input=[
+            ChatMessageUser(content="Add 1 and 2.", id="u1"),
+            ChatMessageAssistant(
+                content="",
+                id="a1",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1", function="addition", arguments={"x": 1, "y": 2}
+                    )
+                ],
+            ),
+            ChatMessageTool(
+                content="3",
+                id="t1",
+                tool_call_id="call_1",
+                function="addition",
+                **tool_fields,
+            ),
+        ],
+        model="mockllm/model",
+        policy=CachePolicy(),
+        tool_choice=None,
+        tools=[],
+    ).key
+
+
+def test_cache_key_excludes_tool_execution_id():
+    # which execution a tool result came from is never sent to the provider,
+    # so it mustn't change the key: each run of a tool loop under a sentinel
+    # gets new execution ids, and would otherwise always miss. Pinned to the
+    # key main computes without the field (which includes the model since
+    # #6839), so existing cache entries still hit.
+    key = "955b128775c12623bedb957dfe6d6cd5"
+    assert _key_for_tool_loop() == key
+    assert _key_for_tool_loop(execution_id=None) == key
+    assert _key_for_tool_loop(execution_id="exec-1") == key
+    assert _key_for_tool_loop(execution_id="exec-2") == key
 
 
 def test_cache_key_excludes_fail_on_refusal():
@@ -635,6 +728,23 @@ def test_cache_entry_from_before_input_context_tokens(
     assert [e.cache for e in events] == ["read"]
     assert events[0].output.input_context_tokens is None
     assert output_input_context_tokens(events[0].output) == 5
+
+
+def test_cache_stores_rejection_without_its_label(cache_root: Path) -> None:
+    """A labelled rejection is cached as an unlabelled output is; a hit has no label."""
+    entry = _entry("mockllm/model")
+    output = ModelOutput.from_content(
+        model="m", content="prompt is too long", stop_reason="model_length"
+    )
+    output._rejection = True
+
+    assert cache_store(entry=entry, output=output) is True
+    # the label is cleared on the comparison copy only
+    assert output._rejection is True
+    fetched = cache_fetch(entry)
+    assert fetched is not None
+    assert fetched._rejection is False
+    assert fetched.completion == "prompt is too long"
 
 
 def test_cache_trace_omits_key_components(

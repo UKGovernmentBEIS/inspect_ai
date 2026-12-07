@@ -161,6 +161,107 @@ publisher. The `pypi` and `npm` environments must allow deployments from
 environment must allow `main`, and the Pages source must be "GitHub Actions".
 `publish-docs.yml` refuses any tag that is not a published release's.
 
+## Sandbox tools S3 publishing
+
+The `inspect-sandbox-tools` injectable binaries are published to S3 by
+`.github/workflows/sandbox-tools-publish.yml`, not by a maintainer's machine.
+That workflow is the only path that holds AWS credentials. It assumes an IAM
+role through GitHub's OIDC provider, in its last step, behind the
+`sandbox-tools-release` environment. The release flow is in
+`src/inspect_sandbox_tools/design/RELEASING.md`; the AWS and GitHub setup is
+recorded here, like the PyPI and npm trusted publishers above.
+
+An admin does this setup once. Replace `<ACCOUNT_ID>` in the trust policy with
+the id of the account that holds the bucket.
+
+Create the `sandbox-tools-release` environment, with its required reviewers and
+its `main`-only branch rule (admin bypass off), before you create the role, and
+set `SANDBOX_TOOLS_AWS_ROLE_ARN` after. GitHub creates a missing environment,
+unprotected, when a job names it, so while the role exists without the
+protected environment, anyone with write access could run a branch workflow
+that names it and assume the role with no approval.
+
+### OIDC provider
+
+Add the GitHub Actions OIDC provider to the account if it is not there:
+`token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
+
+### Role
+
+`inspect-ai-sandbox-tools-release`, max session duration 1 hour. Its trust
+policy allows `sts:AssumeRoleWithWebIdentity` only from this repo's
+`sandbox-tools-release` environment (`StringEquals` on `sub`, not
+`StringLike`, so no wildcard):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:UKGovernmentBEIS/inspect_ai:environment:sandbox-tools-release"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Permission policy
+
+The role may only put objects, and only when the put carries an
+`If-None-Match` header. The `Null` condition requires that header, so the role
+cannot overwrite an object. No Get, List, or Delete:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:PutObjectAcl"],
+      "Resource": "arn:aws:s3:::inspect-sandbox-tools/*",
+      "Condition": {
+        "Null": {
+          "s3:if-none-match": "false"
+        }
+      }
+    }
+  ]
+}
+```
+
+IAM accepts an unknown condition key when you save a policy. So each publish
+run proves the condition before it uploads: `upload_to_s3.py
+--check-no-overwrite` puts the private probe object
+`inspect-sandbox-tools-no-overwrite-probe` three times. The first put seeds it.
+A put without `If-None-Match` must get 403, and a put with it must get 412. Any
+other result fails the run before a release object is put.
+
+### GitHub environment
+
+`sandbox-tools-release`, with required reviewers jjallaire, dragonstyle,
+epatey and ransomr (any one approves alone), "Prevent self-review" off, "Allow
+administrators to bypass configured protection rules" off, and the deployment
+branch rule limited to `main`. Set the environment variable
+`SANDBOX_TOOLS_AWS_ROLE_ARN` to the role's ARN; the workflow reads it as
+`vars.SANDBOX_TOOLS_AWS_ROLE_ARN`. Only the workflow's `publish` job uses the
+environment. It waits for one of those reviewers to approve it, and it starts
+only after the `check` job, which has no environment and no AWS access, has
+verified the build. The person who starts a run may approve it. Before
+approving, the reviewer reads the `check` job's summary, which shows the built
+commit, the open PRs containing it with their heads, and the verified digests,
+and checks that the built commit is the approved release PR's head (the
+summary omits PRs from forks; compare with the head on the PR page). See
+`src/inspect_sandbox_tools/design/RELEASING.md`.
+
 ## Minor or major release
 
 `"versioning": "always-bump-patch"` makes every release a patch, including
@@ -241,8 +342,6 @@ Re-running the Release workflow is safe at any point.
   they are at the tag, so it cannot publish a tag whose publish steps are
   broken (such as 0.3.279); use the recovery dispatch of `release.yml`. Dispatch `npm-publish.yml` on the tag
   with dry-run unchecked.
-- **Local:** `python scripts/pypi-release.py release X.Y.Z` (PyPI only; its
-  tag push no longer triggers npm, so dispatch `npm-publish.yml` on the tag).
 
 None of these deploy the docs; the next release's deploy includes their
 changes.

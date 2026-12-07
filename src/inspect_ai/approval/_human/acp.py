@@ -64,7 +64,7 @@ from inspect_ai.tool._tool_call import (
     substitute_tool_call_content,
 )
 
-from .._approval import Approval, ApprovalDecision
+from .._approval import Approval, ApprovalDecision, cancelled_approval
 from .util import arguments_view
 
 if TYPE_CHECKING:
@@ -152,18 +152,17 @@ def _approval_from_response(
     outcome = response.outcome
     # The discriminator is ``outcome.outcome`` ("selected" | "cancelled").
     if outcome.outcome == "cancelled":
-        return Approval(
-            decision="reject",
-            explanation="ACP client cancelled the permission request.",
+        return cancelled_approval(
+            "reject", "ACP client cancelled the permission request."
         )
     option_id = outcome.option_id  # AllowedOutcome
     if option_id in choices:
         # Safe cast: option_id is one of the literal-string members.
         decision: ApprovalDecision = option_id  # type: ignore[assignment]
         return Approval(decision=decision)
-    return Approval(
-        decision="reject",
-        explanation=(
+    return cancelled_approval(
+        "reject",
+        (
             f"ACP client returned an unknown optionId {option_id!r}; "
             f"valid options were {choices!r}."
         ),
