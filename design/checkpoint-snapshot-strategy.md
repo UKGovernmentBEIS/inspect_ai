@@ -401,6 +401,32 @@ checks with fabricated state. Content-addressed filenames bind names to
 bytes, not to an authentic capture. Root-only paths and per-exec secrets
 protect against an unprivileged agent, not one controlling sandbox root.
 
+A checkpoint source (§4.5) adds a confidentiality requirement: nothing
+the source sample wrote after the chosen checkpoint may reach the new
+eval's storage or any of its sandboxes. Forgetting the later snapshots
+does not meet it. A restore sends a sandbox's whole repository into the
+sandbox, where root can read the repository password from a restic
+process's environment, so data that only a forgotten snapshot
+referenced stays recoverable (`restic recover`). The seed enforces the
+requirement in its work dir (`_source_seed.trim_to_committed`): it
+leaves out the checkpoint files above the chosen one, forgets the host
+snapshots tagged above it and every sandbox snapshot no remaining
+checkpoint records, deletes the data only those snapshots referenced
+(`restic prune --max-unused 0`; the archive strategy deletes the later
+archives), and only then copies anything to a destination dir.
+
+The residual risks above follow a sample into every eval that names it
+as a source: what makes the sample's checkpoints fail to restore makes
+a seed from them, or the restore of the seeded copy, fail too, and the
+seed's host restic commands derive keys from the same sandbox-authored
+key files.
+The seed is also the one place the host runs a pack-rewriting restic
+command (`prune`) on a sandbox-authored repository. It runs on a
+private copy in the work dir, which no sandbox has received and no
+egress manifest covers, so the rewrite cannot conflict with the
+ship-once egress protocol. A repository restic cannot read fails the
+prune, and with it the seed, before anything reaches a destination dir.
+
 Implementation requirements:
 
 - Tooling placed inside the sandbox lives under a root-only (0700)
