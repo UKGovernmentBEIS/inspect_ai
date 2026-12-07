@@ -52,12 +52,11 @@ from .._model_output import (
 from .._openai import (
     OpenAIResponseError,
     chat_choices_from_openai,
-    is_gpt_5_model,
-    is_o_series_model,
     openai_chat_completion_stream_final,
     openai_refusal_model_output,
     record_chat_completion_chunks,
 )
+from .._openai_models import is_gpt_5_model, is_o_series_model
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     _maybe_native_tool_param,
