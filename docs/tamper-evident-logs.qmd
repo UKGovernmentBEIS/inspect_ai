@@ -239,7 +239,7 @@ The `eval_set()` function and `inspect eval-set` command take the same option, a
 
 ### Supported Setups
 
-The store supports the setups in this table. Inspect refuses any other setup with one error that names each setting outside the table. It checks the settings it knows at eval start before any sample runs and before it writes to the store. It checks a task that is added during the eval (by `enqueue_task()`, a `TaskSource` or a hook) before that task runs. If a sample added the task, its `enqueue_task()` call raises the error. It checks `bridged_tools` when a `sandbox_agent_bridge()` starts, and the error then fails that sample. Settings that the table does not name (the model, limits, epochs and so on) do not change what a sample logs, and any value works.
+The store supports the setups in this table. Inspect refuses any other setup with one error that names each setting outside the table. It checks the settings it knows at eval start before any sample runs and before it writes to the store. It checks a task that is added during the eval (by `enqueue_task()`, a `TaskSource` or a hook) before that task runs. The error raises at the call that added the task, and what happens next depends on how the caller handles errors. It checks `bridged_tools` when a `sandbox_agent_bridge()` starts, and it refuses `agent_bridge()` when it starts. The error then fails that sample. Settings that the table does not name (the model, limits, epochs and so on) do not change what a sample logs, and any value works.
 
 | Setting | Supported | Refused |
 |------------------------|------------------------------------|------------------------------------|
@@ -248,6 +248,7 @@ The store supports the setups in this table. Inspect refuses any other setup wit
 | Sample logging | `log_samples` and `log_realtime` on (the defaults) | `log_samples=False` or `log_realtime=False` |
 | Tools | Tools on the host or in a sandbox, called through `execute_tools()` (for example by `react()`) | |
 | Sandboxed agents | `sandbox_agent_bridge()` with no `bridged_tools` | `sandbox_agent_bridge(bridged_tools=...)` |
+| In-process agents | | `agent_bridge()` (and `bridge()`, which uses it): the agent runs its own tools in the Inspect process, outside `execute_tools()` |
 | Retries | `retry_on_error`, `task_retry_attempts`, `eval_retry()` and `eval_set()` retries | |
 | Checkpoints | No checkpointing | `checkpoint` on the eval or the task |
 | Sentinel | No sentinel | `sentinel` on the eval or the task, and `sentinel_proxy` other than `"off"` |

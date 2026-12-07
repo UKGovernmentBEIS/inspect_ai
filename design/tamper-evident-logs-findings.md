@@ -86,7 +86,7 @@ store.
 `check_supported()` (`log/_tamper_evident/_supported.py`) holds the settings
 that the store depends on, each with the values it supports, and refuses any
 other value with one `PrerequisiteError` that names each setting and links
-the docs table. It runs at four points, each with the settings known there:
+the docs table. It runs at five points, each with the settings known there:
 
 - Eval start, in `_eval_async_inner`, before any sample runs or any store
   write: `log_format` (`.eval` only), `log_samples` and `log_realtime` (the
@@ -95,19 +95,26 @@ the docs table. It runs at four points, each with the settings known there:
   `_eval/run.py`), before it runs or writes to the store: its merged
   checkpoint config and its own `sentinel`. Every task enters the run
   there: the seed tasks, a task held from a run-start hook, and a task
-  that `enqueue_task()` or a `TaskSource` adds. A refusal raises to the
-  caller that added the task: from a sample, the sample's `enqueue_task()`
-  call; otherwise the eval stops.
+  that `enqueue_task()` or a `TaskSource` adds. A refusal raises at the
+  call that added the task; what happens next depends on the caller's error
+  handling. A task held from a run-start hook is configured when the run
+  opens, so its refusal stops the eval. A refusal at an `enqueue_task()` in
+  a later hook (`on_task_end`, for example) is logged as a hook error, and
+  the eval goes on.
 - Rescore start (`score_async`, and the output file in `inspect score`): the
   input and output must be `.eval` files.
 - A `sandbox_agent_bridge()` start with `bridged_tools` and the store on.
+- An `agent_bridge()` start with the store on (`in_process_bridge`). Its
+  agent runs its own function tools in the Inspect process, outside
+  `execute_tools()`, so no tool stage writes a boundary record.
 
 `Sample(checkpoint=...)` is not checked: it cannot turn checkpointing on.
 
 The refused setups are the ones that an honest run cannot pass: a `.json` log
 is not read by the checker, a resumed sample's restored state is not
-checked, and bridged host tools and the sentinel update events after a
-boundary stored them (`late_event_version`).
+checked, bridged host tools and the sentinel update events after a
+boundary stored them (`late_event_version`), and an in-process agent's tool
+calls have no boundary of their own.
 
 ### Start
 

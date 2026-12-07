@@ -24,13 +24,15 @@ def check_supported(
     sentinel: "Sentinels | None" = None,
     sentinel_proxy: "SentinelProxy | None" = "off",
     bridged_tools: "Sequence[BridgedToolsSpec] | None" = None,
+    in_process_bridge: bool = False,
     rescore_file: str | None = None,
 ) -> None:
     """Refuse a setup the tamper-evident store does not support.
 
     Each argument defaults to a supported value, so a caller passes only the
-    settings known where it runs: eval start, an added task's resolution,
-    rescore start and a `sandbox_agent_bridge()` start. Settings not listed
+    settings known where it runs: eval start, the configuration of each task
+    as it enters the run (`configure_task`), rescore start, and the start of
+    a `sandbox_agent_bridge()` or an `agent_bridge()`. Settings not listed
     here do not change what a sample logs or how it runs, so any value is
     supported. Call it only when the store is on.
 
@@ -42,6 +44,8 @@ def check_supported(
        sentinel: The eval's or the task's sentinel.
        sentinel_proxy: The eval's `sentinel_proxy` (None is off).
        bridged_tools: A `sandbox_agent_bridge()`'s `bridged_tools`.
+       in_process_bridge: An `agent_bridge()` starts: its agent runs its own
+          tools in the Inspect process, outside `execute_tools()`.
        rescore_file: A `.eval` file that a rescore reads or writes.
 
     Raises:
@@ -59,6 +63,11 @@ def check_supported(
             "bridged_tools",
             not bridged_tools,
             "no bridged_tools in sandbox_agent_bridge()",
+        ),
+        (
+            "in_process_bridge",
+            not in_process_bridge,
+            "no in-process agent_bridge()",
         ),
         (
             "rescore_file",

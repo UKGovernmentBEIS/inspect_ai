@@ -71,7 +71,12 @@ from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
-from inspect_ai.agent import BridgedToolsSpec, react, sandbox_agent_bridge
+from inspect_ai.agent import (
+    BridgedToolsSpec,
+    agent_bridge,
+    react,
+    sandbox_agent_bridge,
+)
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, LoggerEvent, ScoreEvent, ToolEvent
 from inspect_ai.hooks import (
@@ -838,19 +843,33 @@ def test_supported_setup_failed_write_stops_or_is_inconclusive(
 
 
 @solver
-def count_runs(runs: list[str], bridged_tools: bool = False) -> Solver:
-    """Record each sample that runs (with ``bridged_tools``, once its bridge starts)."""
+def count_runs(
+    runs: list[str], bridge: Literal["bridged_tools", "in_process"] | None = None
+) -> Solver:
+    """Record each sample that runs (with ``bridge``, once that bridge starts).
+
+    ``bridged_tools``: a `sandbox_agent_bridge()` with bridged tools.
+    ``in_process``: an `agent_bridge()`.
+    """
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        if bridged_tools:
-            spec = BridgedToolsSpec(name="host", tools=[add()])
-            async with sandbox_agent_bridge(bridged_tools=[spec]):
+        match bridge:
+            case "bridged_tools":
+                spec = BridgedToolsSpec(name="host", tools=[add()])
+                async with sandbox_agent_bridge(bridged_tools=[spec]):
+                    runs.append(str(state.sample_id))
+            case "in_process":
+                async with agent_bridge():
+                    runs.append(str(state.sample_id))
+            case None:
                 runs.append(str(state.sample_id))
-        else:
-            runs.append(str(state.sample_id))
         return state
 
     return solve
+
+
+SENTINEL = object()
+"""Stands for a sentinel in a row of `test_unsupported_setup_refused` (built with its fixture)."""
 
 
 def _store_versions(store: MotoStore) -> list[str]:
@@ -871,9 +890,11 @@ def _store_versions(store: MotoStore) -> list[str]:
         ("log_realtime", {"log_realtime": False}, {}, None),
         ("checkpoint", {"checkpoint": True}, {}, None),
         ("checkpoint", {}, {"checkpoint": True}, None),
-        ("sentinel", {}, {}, None),
+        ("sentinel", {"sentinel": SENTINEL}, {}, None),
+        ("sentinel", {}, {"sentinel": SENTINEL}, None),
         ("sentinel_proxy", {"sentinel_proxy": "auto"}, {}, None),
         ("bridged_tools", {}, {}, None),
+        ("in_process_bridge", {}, {}, None),
         ("rescore_file", {}, {}, "json_input"),
         ("rescore_file", {}, {}, "json_output"),
     ],
@@ -883,9 +904,11 @@ def _store_versions(store: MotoStore) -> list[str]:
         "log_realtime",
         "eval_checkpoint",
         "task_checkpoint",
-        "sentinel",
+        "eval_sentinel",
+        "task_sentinel",
         "sentinel_proxy",
         "bridged_tools",
+        "in_process_bridge",
         "rescore_json_input",
         "rescore_json_output",
     ],
@@ -901,11 +924,11 @@ def test_unsupported_setup_refused(
 ) -> None:
     """Each setup outside the supported list is refused with the one error, before it runs.
 
-    Settings known at eval start are refused before any sample runs or the
-    store is written. A bridge's bridged tools are known only when the bridge
-    starts, and fail the sample before it runs (the default fail_on_error
-    stops the eval). A rescore of a .json file, or to one, is refused before
-    it writes the file or the store.
+    Settings known at eval start or when a task is configured are refused
+    before any sample runs or the store is written. A bridge is known only
+    when it starts, and fails the sample before the agent runs (the default
+    fail_on_error stops the eval). A rescore of a
+    .json file, or to one, is refused before it writes the file or the store.
     """
     log_dir = tmp_path / "logs"
     message = f"The tamper-evident store does not support this setup: {setting} "
@@ -939,14 +962,25 @@ def test_unsupported_setup_refused(
         request.getfixturevalue("fake_sentinel")
         from sentinel.test_sentinel_human import h_ask
 
-        eval_args = {"sentinel": [h_ask("tool_call", ["approve"], times=1)]}
+        sentinel = [h_ask("tool_call", ["approve"], times=1)]
+        eval_args, task_args = (
+            {k: sentinel if v is SENTINEL else v for k, v in args.items()}
+            for args in (eval_args, task_args)
+        )
 
+    bridge: Literal["bridged_tools", "in_process"] | None = (
+        "bridged_tools"
+        if setting == "bridged_tools"
+        else "in_process"
+        if setting == "in_process_bridge"
+        else None
+    )
     runs: list[str] = []
     run = partial(
         eval,
         Task(
             dataset=[Sample(id="s0", input="x", target="x")],
-            solver=count_runs(runs, bridged_tools=setting == "bridged_tools"),
+            solver=count_runs(runs, bridge),
             **task_args,
         ),
         model="mockllm/model",
@@ -956,17 +990,36 @@ def test_unsupported_setup_refused(
         tamper_evident_store=evalhost_env.url,
         **eval_args,
     )
-    if setting == "bridged_tools":
+    if bridge is not None:
         (log,) = run()
         assert log.status == "error"
         assert log.error and message in log.error.message, log.error
         assert runs == []
+        # the failed sample stores its own records when it closes, and they
+        # match its .eval sample
+        assert tamper_check(evalhost_env, log_dir).findings == []
     else:
         with pytest.raises(PrerequisiteError, match=re.escape(message)):
             run()
         assert runs == []
         assert [*log_dir.glob("*.eval"), *log_dir.glob("*.json")] == []
         assert _store_versions(evalhost_env) == []
+
+
+def test_in_process_bridge_runs_without_store(tmp_path: Path) -> None:
+    """`agent_bridge()`, refused with the store, runs as before without it."""
+    runs: list[str] = []
+    (log,) = eval(
+        Task(
+            dataset=[Sample(id="s0", input="x", target="x")],
+            solver=count_runs(runs, "in_process"),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    assert log.status == "success", log.error
+    assert runs == ["s0"]
 
 
 def test_agent_eval_has_no_findings(
@@ -4721,13 +4774,8 @@ def enqueue_from_sample(added: Callable[[], Task], raised: list[Exception]) -> S
 
 
 @pytest.mark.parametrize("path", ["task_source", "enqueue_task", "run_start_hook"])
-@pytest.mark.parametrize("setting", ["checkpoint", "sentinel"])
 def test_unsupported_added_task_refused(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    request: pytest.FixtureRequest,
-    setting: str,
-    path: str,
+    evalhost_env: MotoStore, tmp_path: Path, path: str
 ) -> None:
     """A task added while the eval runs is refused as a seed task is.
 
@@ -4735,17 +4783,10 @@ def test_unsupported_added_task_refused(
     next_tasks() from the dispatcher, enqueue_task() from a sample, and
     enqueue_task() from a run-start hook through add_held(). The check runs
     where RunQueue.add configures each task. A refusal from a sample raises
-    to the caller; the others stop the eval.
+    to the caller; the others stop the eval. The task-level settings are
+    checked the same way; `test_unsupported_setup_refused` runs each for a
+    seed task.
     """
-    if setting == "sentinel":
-        request.getfixturevalue("fake_sentinel")
-        from sentinel.test_sentinel_human import h_ask
-
-        task_args: dict[str, Any] = {
-            "sentinel": [h_ask("tool_call", ["approve"], times=1)]
-        }
-    else:
-        task_args = {"checkpoint": True}
     runs: list[str] = []
 
     def added() -> Task:
@@ -4753,10 +4794,10 @@ def test_unsupported_added_task_refused(
             dataset=[Sample(id="a0", input="x", target="x")],
             solver=count_runs(runs),
             name="added",
-            **task_args,
+            checkpoint=True,
         )
 
-    message = f"The tamper-evident store does not support this setup: {setting} "
+    message = "The tamper-evident store does not support this setup: checkpoint "
     run = partial(
         eval,
         model="mockllm/model",

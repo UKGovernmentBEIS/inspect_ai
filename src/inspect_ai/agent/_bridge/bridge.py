@@ -24,6 +24,8 @@ from inspect_ai._util.logger import warn_once
 from inspect_ai.agent._agent import Agent, AgentState, agent
 from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.log._samples import sample_active
+from inspect_ai.log._tamper_evident._supported import check_supported
+from inspect_ai.log._tamper_evident._writer import sample_record_writer
 from inspect_ai.model._compaction.types import CompactionStrategy
 from inspect_ai.model._model import (
     GenerateFilter,
@@ -432,6 +434,9 @@ async def agent_bridge(
           (see ``ModelResponseFilter``). Return ``None`` to pass through; return
           a ``ModelOutput`` to replace the response.
     """
+    if sample_record_writer() is not None:
+        check_supported(in_process_bridge=True)
+
     # ensure one time init
     init_bridge_request_patch()
 
