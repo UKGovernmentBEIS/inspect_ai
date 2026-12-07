@@ -140,13 +140,17 @@ _T = TypeVar("_T")
 
 
 def _fails_the_sample(
-    *, tool_stage: bool
+    *, tool_stage: bool, result_stage: bool = False
 ) -> Callable[[Callable[_P, Awaitable[_T]]], Callable[_P, Awaitable[_T]]]:
     """Make a `SentinelFailure` leaving a stage's dispatch fail the sample (`fail_sample`).
 
     Once the sample has failed, a stage is refused (`_refuse_once_failed`),
     before its monitors run and again after they return, so a check that was
     running when another step failed the sample doesn't authorise its step.
+    A result stage is refused only after its monitors return: its step has
+    already run (a provider request or a tool that was shielded from the
+    sample's cancellation), so the monitors see its result as the log
+    records it.
 
     A failure raised straight to the agent's code (from a generate stage
     through `Model.generate()`, or from a tool stage through a bridge,
@@ -157,12 +161,14 @@ def _fails_the_sample(
 
     Args:
         tool_stage: The stage is a tool stage, which takes `bridge`.
+        result_stage: The stage checks the result of a step that has run.
     """
 
     def decorate(stage: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
         @wraps(stage)
         async def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-            await _refuse_once_failed(checked=False)
+            if not result_stage:
+                await _refuse_once_failed(checked=False)
             try:
                 result = await stage(*args, **kwargs)
             except SentinelFailure as ex:
@@ -264,7 +270,7 @@ def apply_sentinel_decision(decision: Decision | None, call: ToolCall) -> ToolCa
     return call
 
 
-@_fails_the_sample(tool_stage=True)
+@_fails_the_sample(tool_stage=True, result_stage=True)
 async def sentinel_after_tool_call(
     message: str,
     message_id: str | None,
@@ -365,7 +371,7 @@ async def sentinel_before_generate(
     return step
 
 
-@_fails_the_sample(tool_stage=False)
+@_fails_the_sample(tool_stage=False, result_stage=True)
 async def sentinel_after_generate(
     before: BeforeGenerate, output: ModelOutput, generate_id: str
 ) -> None:

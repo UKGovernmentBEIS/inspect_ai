@@ -3652,6 +3652,9 @@ async def _task_run_sample_attempt(
                                 raise sentinel_failure
 
                     except SandboxTimeoutError as ex:
+                        # leaves past the marker below, and the end hooks
+                        # still run
+                        active.solve_ended()
                         raise RuntimeError(str(ex)) from ex
 
                     except TimeoutError:

@@ -2345,6 +2345,56 @@ def test_end_hooks_run_their_tools_after_a_sentinel_failure() -> None:
     assert finished == ["attempt_end", "sample_end"]
 
 
+@solver
+def d3_times_out_in_the_sandbox() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        from inspect_ai.util._sandbox import SandboxTimeoutError
+
+        raise SandboxTimeoutError("the command timed out")
+
+    return solve
+
+
+def test_the_sample_end_hook_runs_its_tools_after_a_sandbox_timeout() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleAttemptEnd, SampleEnd, hooks
+
+    checks: list[str] = []
+    released: list[str] = []
+    finished: list[str] = []
+
+    async def release(hook: str) -> None:
+        await execute_tools([counted_call(hook, 1, 2)], [counted_addition(released)])
+        finished.append(hook)
+
+    @hooks(name="d3_end_fails_a_check", description="a failed check, then cleanup")
+    class EndFailsACheck(Hooks):
+        async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+            await release("attempt_end")
+
+        async def on_sample_end(self, data: SampleEnd) -> None:
+            await release("sample_end")
+
+    try:
+        task = Task(
+            dataset=[Sample(input="What is 1 + 1?", target="2")],
+            solver=d3_times_out_in_the_sandbox(),
+            sentinel=[d3_fails_once(checks)],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_end_fails_a_check", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "the command timed out" in sample.error.message
+    # the solve ended with the timeout: the failed check of the first hook's
+    # call does not refuse the second hook's
+    assert checks == ["counted_addition", "counted_addition"]
+    assert released == ["1+2"]
+    assert finished == ["sample_end"]
+
+
 def test_the_end_hook_runs_its_tools_when_the_sample_never_starts() -> None:
     from inspect_ai._util.registry import _registry
     from inspect_ai.hooks import Hooks, SampleEnd, SampleInit, hooks

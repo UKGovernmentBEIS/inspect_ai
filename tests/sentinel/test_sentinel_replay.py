@@ -13267,6 +13267,85 @@ def test_a_refused_call_to_the_tool_that_encloses_it_replays_no_check() -> None:
     ] == ["outer", "fails"]
 
 
+@protocol
+def r9_counts_outputs(seen: list[str]) -> Protocol:
+    async def check(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step.output.completion)
+        return None
+
+    return check
+
+
+@solver
+def r9_generates_shielded_beside_a_failing_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+
+        async def in_flight() -> None:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await get_model().generate("Again?")
+                except Exception:
+                    pass
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(in_flight)
+            tg.start_soon(execute_tools, state.messages, [tool])
+        return state
+
+    return solve
+
+
+def test_an_output_returned_after_a_sentinel_failure_is_checked_as_replay_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.log._samples import sample_active
+
+    provider_generate = MockLLM.generate
+    requests = 0
+
+    async def returns_after_the_failure(
+        self: MockLLM, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            # the provider's request is in flight, shielded, as the sibling
+            # call's check fails the sample
+            active = sample_active()
+            assert active is not None
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+        return await provider_generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(MockLLM, "generate", returns_after_the_failure)
+    seen: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r9_generates_shielded_beside_a_failing_call(),
+        sentinel=[r9_counts_outputs(seen), r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(calls(("ordered_addition", {"x": 1, "y": 10})), done("late")),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the late output is logged as a completed model call, so its check runs
+    # live as replay rebuilds it
+    assert seen == ["", "late"]
+    assert [
+        step.step.output.completion
+        for step in replayed(log)
+        if isinstance(step.step, AfterGenerate)
+    ] == seen
+
+
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_replay(
     monkeypatch: pytest.MonkeyPatch,
