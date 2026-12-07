@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from collections import Counter, deque
 from logging import getLogger
 from typing import AbstractSet, Any, Callable, Literal, NamedTuple
@@ -11,10 +12,16 @@ from shortuuid import uuid
 
 from inspect_ai._util.content import (
     Content,
+    ContentAudio,
+    ContentAudioFormat,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
+    ContentVideoFormat,
 )
+from inspect_ai._util.images import as_data_uri
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -757,12 +764,11 @@ def _extract_user_parts(
 
         elif "inlineData" in part or "inline_data" in part:
             inline_data = part.get("inlineData", part.get("inline_data", {}))
-            mime_type = inline_data.get("mimeType", inline_data.get("mime_type", ""))
-            data = inline_data.get("data", "")
-            if mime_type.startswith("image/"):
-                content_parts.append(
-                    ContentImage(image=f"data:{mime_type};base64,{data}")
-                )
+            content_parts.append(_content_from_inline_data(inline_data))
+
+        elif "inlineData" in part or "inline_data" in part:
+            inline_data = part.get("inlineData", part.get("inline_data", {}))
+            content_parts.append(_content_from_inline_data(inline_data))
 
         elif "fileData" in part or "file_data" in part:
             raise BridgePolicyError(
@@ -814,6 +820,130 @@ def _extract_user_parts(
     if content_parts:
         return content_parts, tool_messages
     return None, tool_messages
+
+
+_ASCII_WHITESPACE_RE = re.compile(r"[ \t\r\n]+")
+_MIME_TYPE_RE = re.compile(r"^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$")
+
+_AUDIO_INLINE_FORMATS: dict[str, ContentAudioFormat] = {
+    "wav": "wav",
+    "x-wav": "wav",
+    "wave": "wav",
+    "mp3": "mp3",
+    "mpeg": "mp3",
+}
+
+_VIDEO_INLINE_FORMATS: dict[str, ContentVideoFormat] = {
+    "mp4": "mp4",
+    "mpeg": "mpeg",
+    "quicktime": "mov",
+}
+
+
+def _encode_inline_data_payload(inline_data: dict[str, Any]) -> str:
+    if "data" not in inline_data:
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents[].parts[].inlineData.data: field required)"
+        )
+    raw_data = inline_data["data"]
+    if isinstance(raw_data, bytes):
+        decoded = raw_data
+    elif isinstance(raw_data, str):
+        cleaned = _ASCII_WHITESPACE_RE.sub("", raw_data)
+        if not cleaned:
+            raise BridgePolicyError(
+                "invalid request field in bridged request "
+                "(contents[].parts[].inlineData.data: input should not be empty)"
+            )
+        # Accept both standard (+/) and URL-safe (-_) base64 (e.g. google-genai
+        # Part.from_bytes) without permitting a corrupted mix of both alphabets.
+        is_urlsafe = "-" in cleaned or "_" in cleaned
+        if is_urlsafe and ("+" in cleaned or "/" in cleaned):
+            raise BridgePolicyError(
+                "invalid request field in bridged request "
+                "(contents[].parts[].inlineData.data: invalid base64 payload)"
+            )
+        altchars = b"-_" if is_urlsafe else None
+        padded = cleaned if "=" in cleaned else cleaned + "=" * (-len(cleaned) % 4)
+        try:
+            decoded = base64.b64decode(padded, altchars=altchars, validate=True)
+        except (ValueError, UnicodeEncodeError) as ex:
+            raise BridgePolicyError(
+                "invalid request field in bridged request "
+                "(contents[].parts[].inlineData.data: invalid base64 payload)"
+            ) from ex
+    else:
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents[].parts[].inlineData.data: input should be a string, "
+            f"got {type(raw_data).__name__})"
+        )
+    if not decoded:
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents[].parts[].inlineData.data: input should not be empty)"
+        )
+    return base64.b64encode(decoded).decode("ascii")
+
+
+def _content_from_inline_data(inline_data: Any) -> Content:
+    if not isinstance(inline_data, dict):
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents[].parts[].inlineData: input should be an object, "
+            f"got {type(inline_data).__name__})"
+        )
+    mime_type = inline_data.get("mimeType", inline_data.get("mime_type"))
+    if mime_type is None:
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents[].parts[].inlineData.mimeType: field required)"
+        )
+    if not isinstance(mime_type, str):
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents[].parts[].inlineData.mimeType: input should be a string, "
+            f"got {type(mime_type).__name__})"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in mime_type) or "," in mime_type:
+        raise BridgePolicyError(
+            f"Unsupported inlineData MIME type {mime_type!r} in the Google agent bridge."
+        )
+
+    base_mime = mime_type.split(";", 1)[0].strip().lower()
+    if not _MIME_TYPE_RE.fullmatch(base_mime):
+        raise BridgePolicyError(
+            f"Unsupported inlineData MIME type {mime_type!r} in the Google agent bridge."
+        )
+
+    encoded = _encode_inline_data_payload(inline_data)
+    data_uri = as_data_uri(base_mime, encoded)
+    media_type, _, subtype = base_mime.partition("/")
+    if media_type == "image":
+        return ContentImage(image=data_uri)
+    if media_type in ("application", "text"):
+        return ContentDocument(document=data_uri, mime_type=base_mime)
+    if media_type == "audio":
+        audio_fmt = _AUDIO_INLINE_FORMATS.get(subtype)
+        if audio_fmt is None:
+            raise BridgePolicyError(
+                f"Unsupported inlineData audio MIME type {mime_type!r} "
+                "in the Google agent bridge."
+            )
+        return ContentAudio(audio=data_uri, format=audio_fmt)
+    if media_type == "video":
+        video_fmt = _VIDEO_INLINE_FORMATS.get(subtype)
+        if video_fmt is None:
+            raise BridgePolicyError(
+                f"Unsupported inlineData video MIME type {mime_type!r} "
+                "in the Google agent bridge."
+            )
+        return ContentVideo(video=data_uri, format=video_fmt)
+
+    raise BridgePolicyError(
+        f"Unsupported inlineData MIME type {mime_type!r} in the Google agent bridge."
+    )
 
 
 def _decode_base64(value: str | bytes) -> bytes | None:
@@ -896,6 +1026,10 @@ def _extract_model_parts(
             if text == "(no content)":
                 continue
             content_parts.append(ContentText(text=text))
+
+        elif "inlineData" in part or "inline_data" in part:
+            inline_data = part.get("inlineData", part.get("inline_data", {}))
+            content_parts.append(_content_from_inline_data(inline_data))
 
         elif "fileData" in part or "file_data" in part:
             raise BridgePolicyError(

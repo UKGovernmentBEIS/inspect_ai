@@ -31,7 +31,14 @@ from test_helpers.message_ids import edited_id, handed_calls, recording_placemen
 
 from inspect_ai._sentinel._config import resolve_sentinel_root, resolve_sentinel_spec
 from inspect_ai._sentinel._context import init_sentinel
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    ContentAudio,
+    ContentDocument,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+    ContentVideo,
+)
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
     gemini_response_from_output,
@@ -1128,3 +1135,219 @@ def test_google_bridge_reads_code_execution_tool(
     tool = tools[0]
     assert not isinstance(tool, ToolInfo)
     assert ToolDef(tool).name == "code_execution"
+
+
+@pytest.mark.parametrize(
+    ("mime_type", "expected_cls", "expected_attr"),
+    [
+        ("image/png", ContentImage, {}),
+        (
+            "application/pdf",
+            ContentDocument,
+            {"mime_type": "application/pdf", "filename": "document.pdf"},
+        ),
+        ("APPLICATION/PDF", ContentDocument, {"mime_type": "application/pdf"}),
+        ("application/json", ContentDocument, {"mime_type": "application/json"}),
+        ("text/plain", ContentDocument, {"mime_type": "text/plain"}),
+        ("text/plain; charset=utf-8", ContentDocument, {"mime_type": "text/plain"}),
+        ("audio/mpeg", ContentAudio, {"format": "mp3"}),
+        ("audio/mp3", ContentAudio, {"format": "mp3"}),
+        ("audio/wav", ContentAudio, {"format": "wav"}),
+        ("audio/x-wav", ContentAudio, {"format": "wav"}),
+        ("audio/wave", ContentAudio, {"format": "wav"}),
+        ("video/mp4", ContentVideo, {"format": "mp4"}),
+        ("video/mpeg", ContentVideo, {"format": "mpeg"}),
+        ("video/quicktime", ContentVideo, {"format": "mov"}),
+    ],
+)
+@pytest.mark.parametrize("role", ["user", "model"])
+@pytest.mark.parametrize("snake_case", [False, True])
+def test_google_bridge_converts_inline_data_media(
+    mime_type: str,
+    expected_cls: type[Any],
+    expected_attr: dict[str, Any],
+    role: str,
+    snake_case: bool,
+) -> None:
+    from inspect_ai._util.images import inline_media_data
+
+    raw_bytes = b"\xfb\xff\xfe-sample-bytes"
+    payload = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+    part = (
+        {"inline_data": {"mime_type": mime_type, "data": payload}}
+        if snake_case
+        else {"inlineData": {"mimeType": mime_type, "data": payload}}
+    )
+    messages = messages_from_google_contents(
+        [{"role": role, "parts": [{"text": "Summarise"}, part]}],
+        None,
+    )
+    assert len(messages) == 1
+    content = messages[0].content
+    assert isinstance(content, list)
+    assert len(content) == 2
+    assert content[0] == ContentText(text="Summarise")
+    media = content[1]
+    assert isinstance(media, expected_cls)
+    for attr, value in expected_attr.items():
+        assert getattr(media, attr) == value
+
+    uri_fields: dict[type[Any], str] = {
+        ContentImage: "image",
+        ContentDocument: "document",
+        ContentAudio: "audio",
+        ContentVideo: "video",
+    }
+    decoded_bytes, resolved_mime = inline_media_data(
+        getattr(media, uri_fields[expected_cls])
+    )
+    assert decoded_bytes == raw_bytes
+    assert resolved_mime == mime_type.split(";", 1)[0].strip().lower()
+
+
+def test_google_bridge_accepts_bytes_and_whitespace_wrapped_inline_data() -> None:
+    from inspect_ai._util.images import inline_media_data
+
+    raw = b"\xfb\xff\xfe%PDF-1.4\n"
+    b64_wrapped = f" {base64.b64encode(raw).decode('ascii')[:8]}\n{base64.b64encode(raw).decode('ascii')[8:]} "
+    messages = messages_from_google_contents(
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"inlineData": {"mimeType": "application/pdf", "data": raw}},
+                    {"inlineData": {"mimeType": "text/plain", "data": b64_wrapped}},
+                ],
+            }
+        ],
+        None,
+    )
+    content = messages[0].content
+    assert isinstance(content, list)
+    assert isinstance(content[0], ContentDocument)
+    assert isinstance(content[1], ContentDocument)
+    assert inline_media_data(content[0].document, "document") == (
+        raw,
+        "application/pdf",
+    )
+    assert inline_media_data(content[1].document, "document") == (raw, "text/plain")
+
+
+@pytest.mark.parametrize("role", ["user", "model"])
+@pytest.mark.parametrize(
+    "inline_part",
+    [
+        {"inlineData": {"mimeType": "audio/ogg", "data": "AA=="}},
+        {"inlineData": {"mimeType": "video/webm", "data": "AA=="}},
+        {"inlineData": {"mimeType": "font/woff2", "data": "AA=="}},
+        {"inlineData": {"mimeType": "", "data": "AA=="}},
+        {"inlineData": {"mimeType": "application/pdf/extra", "data": "AA=="}},
+        {"inlineData": {"mimeType": "image/ png", "data": "AA=="}},
+        {"inlineData": {"mimeType": "text/plain;\ncharset=utf-8", "data": "AA=="}},
+        {"inlineData": {"mimeType": 123, "data": "AA=="}},
+        {"inlineData": {"data": "AA=="}},
+        {"inlineData": {"mimeType": "application/pdf"}},
+        {"inlineData": {"mimeType": "application/pdf", "data": ""}},
+        {"inlineData": {"mimeType": "application/pdf", "data": b""}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "   "}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "not-valid!"}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "ab+c-d=="}},
+        {"inlineData": {"mimeType": "application/pdf", "data": 123}},
+        {"inlineData": "not-an-object"},
+    ],
+)
+def test_google_bridge_rejects_unsupported_inline_data(
+    role: str,
+    inline_part: dict[str, Any],
+) -> None:
+    with pytest.raises(BridgePolicyError):
+        messages_from_google_contents(
+            [{"role": role, "parts": [inline_part]}],
+            None,
+        )
+
+
+@pytest.mark.anyio
+async def test_google_bridge_request_forwards_inline_pdf_and_rejects_unsupported() -> (
+    None
+):
+    from inspect_ai._util.images import inline_media_data
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge._errors import provider_error_payload
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.tool._tool_choice import ToolChoice
+
+    calls: list[Any] = []
+
+    def _capture(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: Any,
+    ) -> ModelOutput:
+        calls.append(input)
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", memoize=False, custom_outputs=_capture)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"inspect": model}
+
+    # Exercise exact google-genai serialization, which uses URL-safe base64 (- and _).
+    pdf_bytes = b"\xfb\xff\xfe%PDF-1.4\n1 0 obj<<>>endobj"
+    genai_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
+    wire_part = genai_part.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert (
+        "-" in wire_part["inlineData"]["data"] or "_" in wire_part["inlineData"]["data"]
+    )
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "inspect",
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "Summarise"}, wire_part],
+                }
+            ],
+        },
+        web_search_providers=None,
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+    assert len(calls) == 1
+    user_msg = calls[0][-1]
+    assert isinstance(user_msg.content, list)
+    assert isinstance(user_msg.content[1], ContentDocument)
+    assert user_msg.content[1].mime_type == "application/pdf"
+    assert inline_media_data(user_msg.content[1].document, "document") == (
+        pdf_bytes,
+        "application/pdf",
+    )
+
+    with pytest.raises(BridgePolicyError) as ex:
+        await inspect_google_api_request_impl(
+            json_data={
+                "model": "inspect",
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": "audio/ogg", "data": "AA=="}}
+                        ],
+                    }
+                ],
+            },
+            web_search_providers=None,
+            code_execution_providers=None,
+            bridge=bridge,
+        )
+    assert provider_error_payload(ex.value)["status"] == 400
+    assert len(calls) == 1
