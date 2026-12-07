@@ -1902,8 +1902,10 @@ class ControlServer:
             self._unlink_socket()
             # the process-wide app keeps this server after it stops, and the
             # finished task's context holds the run's ContextVars, such as the
-            # run queue and its logs
+            # run queue and its logs. On Python 3.15+ each `asyncio.Server`
+            # uvicorn created also copies that context.
             self._serve_task = None
+            self._uvicorn_server = None
 
 
 @asynccontextmanager
