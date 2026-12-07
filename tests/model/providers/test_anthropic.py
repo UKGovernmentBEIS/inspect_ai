@@ -5389,3 +5389,64 @@ def test_anthropic_claude_5_suffix_is_not_a_point_release(model_name: str) -> No
     config = GenerateConfig(reasoning_effort="none", max_tokens=64)
     params, _extra_body, _headers, _betas = api.completion_config(config)
     assert params["thinking"] == {"type": "disabled"}
+
+
+def _text_editor_tool() -> ToolInfo:
+    from inspect_ai.tool._tool_params import ToolParam, ToolParams
+
+    names = [
+        "command",
+        "file_text",
+        "insert_line",
+        "new_str",
+        "old_str",
+        "path",
+        "view_range",
+    ]
+    return ToolInfo(
+        name="text_editor",
+        description="Edit files.",
+        parameters=ToolParams(
+            properties={name: ToolParam(type="string") for name in names}
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-3-haiku-20240307", "text_editor_20250124"),
+        ("claude-3-7-sonnet-20250219", "text_editor_20250124"),
+        ("claude-3-5-sonnet-20241022", "text_editor_20241022"),
+        ("claude-sonnet-4-5", "text_editor_20250728"),
+        ("claude-opus-4-8", "text_editor_20250728"),
+        ("claude-opus-5", "text_editor_20250728"),
+        # a release the provider doesn't list gets the newest version
+        ("claude-saga-6", "text_editor_20250728"),
+        # these two have no native text editor
+        ("claude-3-opus-20240229", None),
+        ("claude-3-5-haiku-20241022", None),
+    ],
+)
+def test_anthropic_text_editor_tool_version(
+    model_name: str, expected: str | None
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    param = api.text_editor_tool_param(_text_editor_tool())
+    assert (param["type"] if param else None) == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        # a listed release is looked up under its own name
+        ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
+        ("claude-opus-4-8", "anthropic/claude-opus-4-8"),
+        ("claude-3-7-sonnet-20250219", "anthropic/claude-3-7-sonnet-20250219"),
+    ],
+)
+def test_anthropic_input_tokens_name_for_listed_release(
+    model_name: str, expected: str
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.input_tokens_name() == expected
