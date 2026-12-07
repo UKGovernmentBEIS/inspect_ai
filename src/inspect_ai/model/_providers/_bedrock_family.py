@@ -90,6 +90,12 @@ class BedrockFamily:
     top_k: Literal["top_k", "inference_config"] = "top_k"
     """Where `top_k` goes in the additional model request fields."""
 
+    sampling_params: bool = True
+    """Whether the family takes `temperature`, `top_p` and `top_k`."""
+
+    stop_seqs: bool = True
+    """Whether the family takes stop sequences."""
+
 
 _NO_EFFORT_SETTING = NoEffort(
     "bedrock model '{model}': the bedrock provider has no 'reasoning_effort' "
@@ -107,7 +113,15 @@ GPT_OSS = BedrockFamily(EffortField())
 # stopped GPT-5.6 before it answered. No limit is sent, as on the `openai`
 # provider. A 30,000-token response took about 220s in testing, so the
 # 128,000-token maximum would take about 940s.
-GPT = BedrockFamily(GPTReasoning(), max_tokens=None, read_timeout=1800)
+# Converse rejects `temperature`, `topP` and `stopSequences` for every GPT
+# model at any effort, and `top_k` for GPT-5.6 and later.
+GPT = BedrockFamily(
+    GPTReasoning(),
+    max_tokens=None,
+    read_timeout=1800,
+    sampling_params=False,
+    stop_seqs=False,
+)
 
 # Claude writes about 90 tokens per second, so more than about 4,096 output
 # tokens outlasts botocore's 60s default. AWS recommends 3,600s for Claude.

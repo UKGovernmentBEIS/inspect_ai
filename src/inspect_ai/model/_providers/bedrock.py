@@ -790,10 +790,13 @@ class BedrockAPI(ModelAPI):
                 # parameters; other thinking-enabled Claude models also reject
                 # sampling params while thinking is on. See issues #3765, #3766.
                 caps = self.claude_capabilities()
-                forbid_sampling_params = caps is not None and (
-                    isinstance(caps.thinking, AdaptiveOnly)
-                    or is_thinking(
-                        self.claude_thinking(caps, config, forced_tool_choice)
+                forbid_sampling_params = not family.sampling_params or (
+                    caps is not None
+                    and (
+                        isinstance(caps.thinking, AdaptiveOnly)
+                        or is_thinking(
+                            self.claude_thinking(caps, config, forced_tool_choice)
+                        )
                     )
                 )
 
@@ -817,7 +820,6 @@ class BedrockAPI(ModelAPI):
                     == "high"
                 )
 
-                # Gate temperature / top_p for adaptive-thinking-only models.
                 if forbid_sampling_params and config.temperature is not None:
                     warn_once(logger, self._sampling_param_warning("temperature"))
                     inference_temperature: float | None = None
@@ -830,6 +832,11 @@ class BedrockAPI(ModelAPI):
                 else:
                     inference_top_p = config.top_p
 
+                stop_seqs = config.stop_seqs
+                if stop_seqs is not None and not family.stop_seqs:
+                    warn_once(logger, self._converse_param_warning("stop_seqs"))
+                    stop_seqs = None
+
                 # Make the request
                 request = ConverseClientConverseRequest(
                     modelId=self.model_name,
@@ -841,7 +848,7 @@ class BedrockAPI(ModelAPI):
                         else config.max_tokens,
                         temperature=inference_temperature,
                         topP=inference_top_p,
-                        stopSequences=config.stop_seqs,
+                        stopSequences=stop_seqs,
                     ),
                     additionalModelRequestFields=additionalModelRequestFields,
                     toolConfig=tool_config,
@@ -961,10 +968,18 @@ class BedrockAPI(ModelAPI):
         return output, model_call
 
     def _sampling_param_warning(self, parameter: str) -> str:
+        if not self.family().sampling_params:
+            return self._converse_param_warning(parameter)
         return (
             f"bedrock model '{self.model_name}' does not support the "
             f"'{parameter}' parameter (thinking is on, or the model thinks "
             "adaptively only); ignoring it."
+        )
+
+    def _converse_param_warning(self, parameter: str) -> str:
+        return (
+            f"bedrock model '{self.model_name}' does not support the "
+            f"'{parameter}' parameter over the Converse API; ignoring it."
         )
 
     def _additional_model_request_fields(
