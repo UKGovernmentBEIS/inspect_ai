@@ -959,9 +959,13 @@ async def call_tool(
     # this function is responsible for transcript events so that it can
     # put them in the right enclosure (e.g. handoff/agent/tool). This
     # means that if we throw early we need to do the enclosure when raising.
+    pending_logged = False
+
     async def record_pending_tool_event() -> None:
+        nonlocal pending_logged
         async with span(name=call.function, type="tool"):
             _log_tool_event(event)
+            pending_logged = True
 
     async def record_tool_parsing_error(error: str) -> Exception:
         await record_pending_tool_event()
@@ -1115,10 +1119,17 @@ async def call_tool(
             if not selected and _changed_in_place(call, shown):
                 raise ToolApprovalError(_CHANGED_IN_PLACE)
         except (SentinelFailure, ToolApprovalError, TerminateSampleError) as ex:
-            # a sentinel failure has cancelled the sample (`fail_sample`):
-            # the failed call is still recorded, though its span may await
-            with anyio.CancelScope(shield=isinstance(ex, SentinelFailure)):
+            try:
                 await record_pending_tool_event()
+            except anyio.get_cancelled_exc_class():
+                if not isinstance(ex, SentinelFailure):
+                    raise
+                # the failure cancelled the sample (`fail_sample`), which
+                # interrupted the tool span's id allocation: the failed call
+                # is logged without its span, and its failure still raised
+                if not pending_logged:
+                    _log_tool_event(event)
+                raise ex from None
             raise
         if selected:
             if modified.function != shown.function:

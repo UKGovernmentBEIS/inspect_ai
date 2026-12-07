@@ -13126,6 +13126,28 @@ def test_a_call_whose_check_fails_is_logged_under_a_span_id_provider_that_yields
 
 
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_failed_check_does_not_wait_on_a_span_id_provider_its_failure_cancelled(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    # the provider holds each tool span until all three calls arrive, and the
+    # first failure cancels the other two before they do
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, True)),
+        sentinel=[r7_fails_a_call()],
+        time_limit=5,
+    )
+    log = eval(task, model=outputs(PARALLEL_NATIVE_CALLS))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    assert sample.limit is None
+    failed = [e for e in sample.events if isinstance(e, ToolEvent) and e.failed]
+    assert len(failed) >= 1
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_replay(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
