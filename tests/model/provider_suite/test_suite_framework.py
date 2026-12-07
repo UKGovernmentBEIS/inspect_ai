@@ -1241,7 +1241,20 @@ async def test_player_finishes_its_cleanup_when_cancelled(
 
 
 @skip_if_trio
+@pytest.mark.parametrize(
+    "make_player,handler",
+    [
+        (lambda: Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]), "Player._handle"),
+        (
+            lambda: GrpcPlayer(WIRES["xai-grpc"], []),
+            "GrpcPlayer._relay",
+        ),
+    ],
+    ids=["http", "grpc"],
+)
 async def test_player_exit_closes_a_connection_accepted_before_it(
+    make_player: Callable[[], Player | GrpcPlayer],
+    handler: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A connection whose callback is still queued when exit starts is closed.
@@ -1277,7 +1290,7 @@ async def test_player_exit_closes_a_connection_accepted_before_it(
     client.setblocking(False)
 
     async def serve() -> None:
-        async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+        async with make_player() as player:
             port = int(player.base_url.rsplit(":", 1)[1])
             await loop.sock_connect(client, ("127.0.0.1", port))
             await arrived.wait()
@@ -1299,8 +1312,34 @@ async def test_player_exit_closes_a_connection_accepted_before_it(
         assert not [
             task
             for task in asyncio.all_tasks()
-            if getattr(task.get_coro(), "__qualname__", "") == "Player._handle"
+            if getattr(task.get_coro(), "__qualname__", "") == handler
         ]
+    finally:
+        client.close()
+
+
+@skip_if_trio
+async def test_grpc_player_exit_closes_a_connection_still_reaching_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exit closes a provider connection whose relay is still connecting upstream."""
+    loop = asyncio.get_running_loop()
+    connecting = asyncio.Event()
+
+    async def never_connects(*args: Any, **kwargs: Any) -> Any:
+        connecting.set()
+        await asyncio.Event().wait()
+
+    client = socket.socket()
+    client.setblocking(False)
+    try:
+        async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
+            monkeypatch.setattr(asyncio, "open_connection", never_connects)
+            port = int(player.base_url.rsplit(":", 1)[1])
+            await loop.sock_connect(client, ("127.0.0.1", port))
+            await asyncio.wait_for(connecting.wait(), 10)
+        assert await asyncio.wait_for(loop.sock_recv(client, 1), 10) == b""
+        player.check()
     finally:
         client.close()
 
@@ -1804,6 +1843,29 @@ _MESSAGE = {"outputs": [{"message": {"content": "Hi"}, "finishReason": "REASON_S
         (
             _grok_fixture(status="UNAVAILABLE", trailers={"set-cookie": "a"}),
             "allowlist",
+        ),
+        (
+            _fixture(
+                wire="xai-grpc",
+                response={
+                    "status": 200,
+                    "headers": {"x-request-id": "abc"},
+                    "grpc": {"status": "UNAVAILABLE"},
+                },
+            ),
+            "trailers-only",
+        ),
+        (
+            _fixture(
+                wire="xai-grpc",
+                mode="streamed",
+                response={
+                    "status": 200,
+                    "headers": {"x-request-id": "\u00e9"},
+                    "grpc": {"chunks": [_CHUNK], "trailers": {"x-request-id": "a"}},
+                },
+            ),
+            "non-ASCII",
         ),
     ],
 )

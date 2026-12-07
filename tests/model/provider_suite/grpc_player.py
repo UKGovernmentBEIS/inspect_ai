@@ -135,7 +135,8 @@ class GrpcPlayer:
         self._upstream_port = 0
         self._relays: dict[int, _Relay] = {}
         """Relays by the local port of their connection to the gRPC server."""
-        self._tasks: set[asyncio.Task[None]] = set()
+        self._connections: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
+        """Each accepted provider connection's relay task and its writer."""
 
     @property
     def base_url(self) -> str:
@@ -160,15 +161,25 @@ class GrpcPlayer:
         await _finish(self._shutdown())
 
     async def _shutdown(self) -> None:
+        """Close the relay server and every connection it accepted, then the server.
+
+        As in the HTTP player, yielding once tracks a connection accepted just
+        before the close. A relay cancelled before it started, or while it
+        was still connecting upstream, never closed its client, so every
+        accepted client is closed here.
+        """
         assert self._relay_server is not None and self._server is not None
         self._relay_server.close()
         await asyncio.sleep(0)
         for relay in list(self._relays.values()):
             relay.drop()
-        tasks = list(self._tasks)
-        for task in tasks:
+        connections = dict(self._connections)
+        for task in connections:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*connections, return_exceptions=True)
+        for writer in connections.values():
+            writer.transport.abort()
+        self._connections.clear()
         await self._relay_server.wait_closed()
         await self._server.stop(None)
 
@@ -185,12 +196,10 @@ class GrpcPlayer:
     def _accept(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        self._track(self._relay(reader, writer))
-
-    def _track(self, work: Awaitable[None]) -> None:
-        task = asyncio.ensure_future(work)
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        """Start a connection's relay, tracked from the moment it exists."""
+        task = asyncio.get_running_loop().create_task(self._relay(reader, writer))
+        self._connections[task] = writer
+        task.add_done_callback(lambda done: self._connections.pop(done, None))
 
     async def _relay(
         self, client_reader: asyncio.StreamReader, client: asyncio.StreamWriter
@@ -310,7 +319,7 @@ class GrpcPlayer:
             return None
         if not messages and payload.code != grpc.StatusCode.OK:
             # an error before any message is a trailers-only response
-            await context.abort(payload.code, payload.details, headers + trailers)
+            await context.abort(payload.code, payload.details, trailers)
         await context.send_initial_metadata(headers)
         if write is not None:
             for message in messages:

@@ -80,7 +80,8 @@ A fixture is `fixtures/<wire>/<case>.<label>.<mode>.json`, for example
   (the one response of a non-streamed call) or `chunks` (the messages of a
   streamed call), each in protobuf JSON form. `response.headers` is the
   initial metadata, and `response.status` is always 200. An error status
-  can follow chunks, for an error part-way through a stream.
+  can follow chunks, for an error part-way through a stream. An error with
+  no messages is trailers-only, so its metadata goes in `trailers`.
 - A fixture stores nothing about the request.
 
 A wire has one `ok` fixture per mode. A second normal response per wire and

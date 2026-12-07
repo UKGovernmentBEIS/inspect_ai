@@ -728,7 +728,7 @@ class Fixture(_Strict):
                 if wire.grpc
                 else f"{self.wire} is not a gRPC wire: its response has no grpc"
             )
-        metadata = dict(self.response.headers)
+        metadata = list(self.response.headers.items())
         if grpc_payload is not None:
             if self.response.status != 200:
                 raise ValueError("a gRPC response has HTTP status 200")
@@ -736,8 +736,17 @@ class Fixture(_Strict):
                 raise ValueError("a stream payload (chunks) must have mode 'streamed'")
             if grpc_payload.message is not None and self.mode != "non_streamed":
                 raise ValueError("a gRPC message must have mode 'non_streamed'")
-            metadata.update(grpc_payload.trailers)
-        for header, value in metadata.items():
+            if (
+                grpc_payload.message is None
+                and not grpc_payload.chunks
+                and self.response.headers
+            ):
+                raise ValueError(
+                    "a gRPC error with no messages is trailers-only: "
+                    "its metadata goes in trailers, not headers"
+                )
+            metadata += grpc_payload.trailers.items()
+        for header, value in metadata:
             if not value.isascii():
                 raise ValueError(f"header {header!r} has a non-ASCII value")
             if header != header.lower():
