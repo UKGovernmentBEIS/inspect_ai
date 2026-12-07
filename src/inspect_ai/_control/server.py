@@ -258,76 +258,97 @@ def reset_keep_alive() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _peer_checked_http_protocol() -> "type[asyncio.Protocol] | None":
-    """Uvicorn HTTP protocol class enforcing a peer-UID check on AF_UNIX.
+class _ShutdownFlag:
+    """Per-server closed latch shared with protocol instances.
 
-    The SO_PEERCRED / LOCAL_PEERCRED hardening from the security model
-    (design/control-channel.md): a connection whose peer UID differs from
-    this process's effective UID is dropped before a byte of HTTP is parsed.
-    Connection-level rather than per-request because the credential is a
-    property of the connection, and app-wide rather than write-only because
-    the read endpoints share the same trust model as the mutations.
-
-    The check needs the accepted socket, which the ASGI scope doesn't carry
-    for AF_UNIX — hence a protocol subclass (asyncio hands the accepted
-    transport to ``connection_made``) rather than a FastAPI dependency.
-
-    Fails open: when the peer credential cannot be determined (a platform
-    without the API — eg. Windows AF_UNIX — or a failed ``getsockopt``) the
-    connection is allowed. The check is defence-in-depth on top of the
-    0700/0600 filesystem permissions; failing closed would brick the whole
-    control surface on platforms without the API. Returns ``None`` (use
-    uvicorn's stock protocol) when the process has no UID at all (Windows).
+    Deliberately holds no reference to ``ControlServer`` or uvicorn so
+    in-flight ``call_soon`` acceptance callbacks cannot pin the run's
+    context after teardown.
     """
-    if not hasattr(os, "geteuid"):
-        return None
-    own_uid = os.geteuid()
+
+    __slots__ = ("closed",)
+
+    def __init__(self) -> None:
+        self.closed = False
+
+
+def _control_http_protocol(shutdown_flag: _ShutdownFlag) -> "type[asyncio.Protocol]":
+    """Uvicorn HTTP protocol enforcing peer-UID checks and a closed latch.
+
+    Two guards run at the connection layer before any HTTP is parsed:
+
+    1. **Closed latch.** Once teardown forces the server closed, any
+       connection that was already accepted on the same event-loop tick
+       (whose ``connection_made`` fires on the next ``call_soon``) is
+       aborted immediately instead of entering uvicorn's connection set or
+       delivering requests to the shared FastAPI app.
+    2. **SO_PEERCRED / LOCAL_PEERCRED UID check** on AF_UNIX
+       (``design/control-channel.md``): a connection whose peer UID differs
+       from this process's effective UID is dropped before a byte of HTTP is
+       parsed. Fails open when the peer credential cannot be determined (eg.
+       platforms without ``os.geteuid`` / Windows or a failed
+       ``getsockopt``).
+    """
+    own_uid: int | None = os.geteuid() if hasattr(os, "geteuid") else None
 
     # Lazy like the other uvicorn imports — only start() pays the cost.
     from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
-    class PeerCheckedHTTPProtocol(AutoHTTPProtocol):  # type: ignore[misc,valid-type]
-        """AutoHTTPProtocol that drops connections from other UIDs.
+    class ControlHTTPProtocol(AutoHTTPProtocol):  # type: ignore[misc,valid-type]
+        """AutoHTTPProtocol that drops closed-server and foreign-UID peers.
 
-        A rejected connection never reaches the base protocol:
-        ``connection_made`` isn't chained (so it never enters uvicorn's
-        connection set) and the remaining callbacks no-op, since the
-        event loop may still deliver buffered data / EOF / close events
-        between the abort and the actual close.
+        A connection rejected in ``connection_made`` never reaches the base
+        protocol (so it never enters uvicorn's connection set) and the
+        remaining callbacks no-op, since the event loop may still deliver
+        buffered data / EOF / close events between the abort and the actual
+        close. A connection accepted before shutdown whose ``data_received``
+        fires after ``shutdown_flag.closed`` flips is aborted in place while
+        still letting ``connection_lost`` clean up uvicorn's state.
         """
 
-        _peer_rejected = False
+        _rejected = False
 
         def connection_made(self, transport: asyncio.BaseTransport) -> None:
-            sock = transport.get_extra_info("socket")
-            uid = peer_uid(sock) if sock is not None else None
-            if uid is not None and uid != own_uid:
-                self._peer_rejected = True
-                logger.warning(
-                    "Control connection rejected: peer uid %d does not "
-                    "match server uid %d",
-                    uid,
-                    own_uid,
-                )
+            if shutdown_flag.closed:
+                self._rejected = True
                 cast(asyncio.WriteTransport, transport).abort()
                 return
+            if own_uid is not None:
+                sock = transport.get_extra_info("socket")
+                uid = peer_uid(sock) if sock is not None else None
+                if uid is not None and uid != own_uid:
+                    self._rejected = True
+                    logger.warning(
+                        "Control connection rejected: peer uid %d does not "
+                        "match server uid %d",
+                        uid,
+                        own_uid,
+                    )
+                    cast(asyncio.WriteTransport, transport).abort()
+                    return
             super().connection_made(transport)
 
         def data_received(self, data: bytes) -> None:
-            if not self._peer_rejected:
-                super().data_received(data)
+            if self._rejected:
+                return
+            if shutdown_flag.closed:
+                transport = getattr(self, "transport", None)
+                if transport is not None:
+                    cast(asyncio.WriteTransport, transport).abort()
+                return
+            super().data_received(data)
 
         def eof_received(self) -> bool | None:
-            if self._peer_rejected:
+            if self._rejected or shutdown_flag.closed:
                 return False
             result: bool | None = super().eof_received()
             return result
 
         def connection_lost(self, exc: Exception | None) -> None:
-            if not self._peer_rejected:
+            if not self._rejected:
                 super().connection_lost(exc)
 
-    return PeerCheckedHTTPProtocol
+    return ControlHTTPProtocol
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +373,10 @@ _MAX_CONCURRENT_CONNECTIONS = 100
 # those records propagate into the eval's own log capture — so the runaway
 # poller the cap defends against would flood the eval log/console at its
 # request rate. One warning per window is enough to surface the incident.
+# Grace period for uvicorn to drain in-flight requests before stop() forces
+# synchronous teardown of listeners, connections, and tasks.
+_STOP_DRAIN_TIMEOUT = 5.0
+
 _CONCURRENCY_WARNING_WINDOW = 60.0
 
 
@@ -419,12 +444,22 @@ def _prompt_exit_server_class() -> "type[Any]":
     import uvicorn
 
     class PromptExitServer(uvicorn.Server):
-        def __init__(self, config: uvicorn.Config) -> None:
-            self._exit_event = asyncio.Event()
+        def __init__(
+            self,
+            config: uvicorn.Config,
+            *,
+            shutdown_flag: _ShutdownFlag | None = None,
+        ) -> None:
             self._should_exit = False
+            self._waiter: asyncio.Future[None] | None = None
             # start() constructs the server on the eval's running loop
             self._loop = asyncio.get_running_loop()
+            self._shutdown_flag = shutdown_flag or _ShutdownFlag()
             super().__init__(config)
+
+        def _wake(self) -> None:
+            if self._waiter is not None and not self._waiter.done():
+                self._waiter.set_result(None)
 
         @property
         def should_exit(self) -> bool:
@@ -434,27 +469,123 @@ def _prompt_exit_server_class() -> "type[Any]":
         def should_exit(self, value: bool) -> None:
             self._should_exit = value
             if value:
-                # Through the loop's self-pipe rather than Event.set() directly:
+                # Through the loop's self-pipe rather than resolving directly:
                 # uvicorn's signal handler assigns this from a signal context
                 # while the loop may be blocked in select(), and a plain
                 # call_soon wouldn't wake it until the next tick.
                 try:
-                    self._loop.call_soon_threadsafe(self._exit_event.set)
+                    self._loop.call_soon_threadsafe(self._wake)
                 except RuntimeError:  # loop closed — nothing left to wake
-                    self._exit_event.set()
-            else:
-                self._exit_event.clear()
+                    self._wake()
+
+        async def serve(self, sockets: list[socket.socket] | None = None) -> None:
+            try:
+                await super().serve(sockets=sockets)
+            except BaseException:
+                self.force_shutdown(sockets)
+                raise
 
         async def main_loop(self) -> None:
             # on_tick(0) refreshes the default headers (as uvicorn does once
             # a second) and reports should_exit
             while not await self.on_tick(0):
+                if self._should_exit:
+                    break
+                # Await a plain Future with call_later rather than
+                # asyncio.wait_for: on Python 3.11 wait_for can swallow a
+                # cancellation when its inner future resolves on the same
+                # tick, letting serve() fall through into uvicorn's unbounded
+                # graceful shutdown after stop() has already been cancelled.
+                waiter: asyncio.Future[None] = self._loop.create_future()
+                self._waiter = waiter
+
+                def _resolve_waiter(f: asyncio.Future[None] = waiter) -> None:
+                    if not f.done():
+                        f.set_result(None)
+
+                timer = self._loop.call_later(1.0, _resolve_waiter)
                 try:
-                    await asyncio.wait_for(self._exit_event.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
+                    if not self._should_exit:
+                        await waiter
+                finally:
+                    timer.cancel()
+                    if self._waiter is waiter:
+                        self._waiter = None
+
+        def force_shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            """Synchronously tear down listeners, connections, and tasks.
+
+            Runs when ``stop()`` is cancelled or its drain grace period
+            expires and uvicorn's async ``shutdown()`` cannot complete.
+            Synchronous so a subsequent cancellation cannot interrupt it
+            mid-cleanup, and idempotent so both ``serve()``'s exception path
+            and ``ControlServer.stop()``'s ``finally`` can call it safely.
+            """
+            self.should_exit = True
+            self.force_exit = True
+            self._shutdown_flag.closed = True
+
+            # 1. Close any asyncio.Server instances uvicorn recorded.
+            for server in list(getattr(self, "servers", ())):
+                try:
+                    server.close()
+                except Exception:
+                    pass
+            if hasattr(self, "servers"):
+                self.servers.clear()
+
+            # 2. Unregister listening fds from the loop's selector BEFORE
+            #    closing them. If cancellation landed inside
+            #    loop.create_server() before uvicorn appended to self.servers,
+            #    step 1 saw an empty list; removing the reader by fd prevents
+            #    a dead selector entry from shadowing the next server that
+            #    reuses that fd number.
+            for sock in sockets or ():
+                try:
+                    fd = sock.fileno()
+                except OSError:
+                    fd = -1
+                if fd != -1 and hasattr(self._loop, "remove_reader"):
+                    try:
+                        self._loop.remove_reader(fd)
+                    except (NotImplementedError, ValueError, RuntimeError):
+                        pass
+                try:
+                    sock.close()
+                except OSError:
                     pass
 
+            # 3. Cancel every in-flight or queued ASGI request task.
+            for task in list(self.server_state.tasks):
+                task.cancel(msg="Control server force shutdown")
+            self.server_state.tasks.clear()
+
+            # 4. Abort every open connection transport directly.
+            #    connection.shutdown() only clears keep_alive when a request
+            #    is pending/queued, so cancelling its task without aborting
+            #    the transport would leave the client hanging with neither a
+            #    response nor EOF and keep the transport on the loop.
+            for connection in list(self.server_state.connections):
+                keep_alive_task = getattr(connection, "timeout_keep_alive_task", None)
+                if keep_alive_task is not None:
+                    keep_alive_task.cancel()
+                transport = getattr(connection, "transport", None)
+                if transport is not None:
+                    try:
+                        transport.abort()
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        connection.shutdown()
+                    except Exception:
+                        pass
+            self.server_state.connections.clear()
+
         async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            if self.force_exit:
+                self.force_shutdown(sockets)
+                return
             # Mirrors uvicorn.Server.shutdown, except the 100ms settle sleep
             # only runs when there is a connection to settle.
             for server in self.servers:
@@ -486,6 +617,7 @@ def _prompt_exit_server_class() -> "type[Any]":
                     t.cancel(msg="Task cancelled, timeout graceful shutdown exceeded")
             if not self.force_exit:
                 await self.lifespan.shutdown()
+            self._shutdown_flag.closed = True
 
     return PromptExitServer
 
@@ -510,6 +642,7 @@ class ControlServer:
         self._sock: Any = None
         self._uvicorn_server: Any = None
         self._serve_task: asyncio.Task[None] | None = None
+        self._shutdown_flag: _ShutdownFlag | None = None
         # Wakes the keep-alive park when ``POST /release`` clears the intent.
         # A condition (not a one-shot event) so the park can re-check the
         # intent and keep waiting after a keep that follows a release — both
@@ -1803,7 +1936,9 @@ class ControlServer:
         lock_socket_file(socket_path)
 
         app = self._build_app()
-        http_protocol = _peer_checked_http_protocol()
+        shutdown_flag = _ShutdownFlag()
+        self._shutdown_flag = shutdown_flag
+        http_protocol = _control_http_protocol(shutdown_flag)
         _install_concurrency_warning_filter()
         config = uvicorn.Config(
             app,
@@ -1812,9 +1947,13 @@ class ControlServer:
             access_log=False,
             timeout_keep_alive=5,
             limit_concurrency=_MAX_CONCURRENT_CONNECTIONS,
-            http=http_protocol if http_protocol is not None else "auto",
+            http=http_protocol,
+            # The control app has no lifespan handlers; disabling lifespan
+            # avoids spawning a background lifespan task that would hold the
+            # run's ContextVars if serve() is cancelled before shutdown().
+            lifespan="off",
         )
-        server = _prompt_exit_server_class()(config)
+        server = _prompt_exit_server_class()(config, shutdown_flag=shutdown_flag)
         # Note uvicorn captures SIGINT/SIGTERM while serving on the main
         # thread (`Server.capture_signals`): a signal first shuts this server
         # down, then is re-raised for the eval's own handling. With the
@@ -1847,14 +1986,25 @@ class ControlServer:
 
     async def stop(self) -> None:
         """Signal shutdown, await drain, remove discovery files."""
+        forced = False
         try:
             if self._uvicorn_server is not None:
                 self._uvicorn_server.should_exit = True
             if self._serve_task is not None and not self._serve_task.done():
                 try:
-                    await asyncio.wait_for(self._serve_task, timeout=5.0)
+                    await asyncio.wait_for(
+                        self._serve_task, timeout=_STOP_DRAIN_TIMEOUT
+                    )
                 except asyncio.TimeoutError:
-                    # Didn't drain within the grace period — force-cancel and reap.
+                    forced = True
+                    # Didn't drain within the grace period — force-close
+                    # listeners/connections synchronously, then cancel & reap.
+                    if self._uvicorn_server is not None and hasattr(
+                        self._uvicorn_server, "force_shutdown"
+                    ):
+                        self._uvicorn_server.force_shutdown(
+                            [self._sock] if self._sock is not None else None
+                        )
                     self._serve_task.cancel()
                     try:
                         await self._serve_task
@@ -1868,41 +2018,57 @@ class ControlServer:
                         )
                 except asyncio.CancelledError:
                     # The eval's cancel scope is tearing down (eg. a Ctrl-C with
-                    # samples in flight) — `wait_for` cancels and reaps the serve
-                    # task, then propagates the cancellation. This is an expected
+                    # samples in flight) — `wait_for` cancels the serve task
+                    # and propagates the cancellation. This is an expected
                     # teardown, not a server fault, so re-raise it to keep
                     # structured cancellation intact rather than logging a
                     # misleading "did not shut down cleanly" warning. The
-                    # `finally` below still runs, so discovery/socket cleanup
-                    # happens regardless.
+                    # `finally` below runs synchronous force_shutdown so
+                    # listeners, connections, and tasks are torn down before
+                    # stop() returns.
+                    forced = True
                     raise
                 except Exception:
                     # serve() raised (rather than draining cleanly or being
                     # cancelled) instead of shutting down — a genuine unclean
-                    # shutdown. Best-effort teardown: log and fall through to the
-                    # discovery/socket cleanup in `finally` rather than masking
-                    # it silently.
+                    # shutdown. Best-effort teardown: log and fall through to
+                    # forced cleanup in `finally` rather than masking it.
+                    forced = True
                     logger.warning(
                         "Control server did not shut down cleanly", exc_info=True
                     )
         finally:
+            if forced or (self._serve_task is not None and not self._serve_task.done()):
+                if self._uvicorn_server is not None and hasattr(
+                    self._uvicorn_server, "force_shutdown"
+                ):
+                    self._uvicorn_server.force_shutdown(
+                        [self._sock] if self._sock is not None else None
+                    )
+                if self._serve_task is not None and not self._serve_task.done():
+                    self._serve_task.cancel()
+            elif self._shutdown_flag is not None:
+                self._shutdown_flag.closed = True
             if self._discovery_path is not None:
                 try:
                     self._discovery_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            # uvicorn closes the sockets it was handed on shutdown; close
-            # ours too in case serve() was cancelled before it got there
-            # (double close is harmless).
+            # uvicorn closes the sockets it was handed on shutdown (and
+            # force_shutdown removes any lingering selector reader first);
+            # close ours too for partial-start paths (double close is harmless).
             if self._sock is not None:
                 try:
                     self._sock.close()
                 except OSError:
                     pass
+                self._sock = None
             self._unlink_socket()
             # the process-wide app keeps this server after it stops, and the
-            # finished task's context holds the run's ContextVars, such as the
-            # run queue and its logs
+            # serve task + uvicorn server's asyncio.Server instances (Python
+            # 3.15+) hold the run's ContextVars, such as the run queue and its
+            # logs
+            self._uvicorn_server = None
             self._serve_task = None
 
 

@@ -2104,3 +2104,466 @@ def test_control_server_accepts_peer(
             assert response.status_code == 200
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Forced teardown on cancelled / timed-out stop (#6999)
+# ---------------------------------------------------------------------------
+
+
+def _run_on_selector_loop(coro: object) -> None:
+    """Run ``coro`` on a ``SelectorEventLoop`` (compatible with Python 3.11+)."""
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(coro)  # type: ignore[arg-type]
+
+
+async def _start_tcp_control_server(run_id: str) -> tuple[object, int]:
+    """Start a ControlServer over loopback TCP for cross-platform loop tests."""
+    import socket
+
+    import uvicorn
+
+    from inspect_ai._control.server import (
+        ControlServer,
+        _control_http_protocol,
+        _prompt_exit_server_class,
+        _ShutdownFlag,
+    )
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    port = sock.getsockname()[1]
+
+    cs = ControlServer(run_id=run_id)
+    cs._sock = sock
+    app = cs._build_app()
+    flag = _ShutdownFlag()
+    cs._shutdown_flag = flag
+    config = uvicorn.Config(
+        app,
+        log_config=None,
+        log_level="warning",
+        access_log=False,
+        timeout_keep_alive=5,
+        http=_control_http_protocol(flag),
+        lifespan="off",
+    )
+    server = _prompt_exit_server_class()(config, shutdown_flag=flag)
+    cs._uvicorn_server = server
+    cs._serve_task = asyncio.create_task(
+        server.serve(sockets=[sock]), name="inspect-ctl-server"
+    )
+    return cs, port
+
+
+def test_cancelled_stop_tears_down_listener_connections_and_context() -> None:
+    """A cancelled ``stop()`` closes listeners, aborts clients, and frees context.
+
+    Regression for #6999: cancelling ``stop()`` mid-drain left uvicorn's
+    listener registered on the selector, open connections serving requests,
+    and the run's ContextVars pinned on the loop.
+    """
+    import contextvars
+    import gc
+    import socket
+    import weakref
+
+    from inspect_ai._control.server import ControlServer
+
+    run_var: contextvars.ContextVar[object] = contextvars.ContextVar("run_var")
+
+    class _Payload:
+        pass
+
+    async def scenario() -> None:
+        payload: _Payload | None = _Payload()
+        ref = weakref.ref(payload)
+
+        async def first_run(value: object) -> socket.socket:
+            run_var.set(value)
+            server_obj, port = await _start_tcp_control_server("one")
+            server = server_obj
+            assert isinstance(server, ControlServer)
+            loop = asyncio.get_running_loop()
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw.setblocking(False)
+            await loop.sock_connect(raw, ("127.0.0.1", port))
+            await loop.sock_sendall(raw, b"GET /tasks HTTP/1.1\r\nHost: x\r\n\r\n")
+            resp = await asyncio.wait_for(loop.sock_recv(raw, 4096), 2.0)
+            assert resp.startswith(b"HTTP/1.1 200")
+
+            stop_task = asyncio.ensure_future(server.stop())
+            await asyncio.sleep(0)
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+            return raw
+
+        raw = await asyncio.create_task(first_run(payload))
+        try:
+            with contextlib.suppress(ConnectionError):
+                eof = await asyncio.wait_for(
+                    asyncio.get_running_loop().sock_recv(raw, 4096), 1.0
+                )
+                assert eof == b""
+        finally:
+            raw.close()
+
+        payload = None
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gc.collect()
+        assert ref() is None, "run context leaked after cancelled stop()"
+
+        second_obj, port2 = await _start_tcp_control_server("two")
+        assert isinstance(second_obj, ControlServer)
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port2}"
+            ) as client:
+                r = await asyncio.wait_for(client.get("/tasks"), 2.0)
+                assert r.status_code == 200
+        finally:
+            await second_obj.stop()
+
+    _run_on_selector_loop(scenario())
+
+
+def test_cancel_during_startup_unregisters_listener_fd() -> None:
+    """Cancellation inside ``create_server()`` still unregisters the listener fd.
+
+    If cancellation lands after ``loop.create_server()`` registers the reader
+    callback on the selector but before uvicorn appends to ``self.servers``,
+    ``force_shutdown`` must unregister by file descriptor so the selector
+    stays clean and the run context is released.
+    """
+    import contextvars
+    import gc
+    import socket
+    import weakref
+
+    import uvicorn
+
+    from inspect_ai._control.server import (
+        ControlServer,
+        _control_http_protocol,
+        _prompt_exit_server_class,
+        _ShutdownFlag,
+    )
+
+    run_var: contextvars.ContextVar[object] = contextvars.ContextVar("run_var")
+
+    class _Payload:
+        pass
+
+    async def scenario() -> None:
+        from typing import Any
+
+        loop = asyncio.get_running_loop()
+        orig_create_server: Any = loop.create_server
+        intercepted = False
+
+        async def cancel_mid_create_server(*args: Any, **kwargs: Any) -> Any:
+            nonlocal intercepted
+            if not intercepted:
+                intercepted = True
+                # Register the listener reader on the selector, then cancel
+                # before uvicorn receives the asyncio.Server to append.
+                await orig_create_server(*args, **kwargs)
+                raise asyncio.CancelledError()
+            return await orig_create_server(*args, **kwargs)
+
+        payload: _Payload | None = _Payload()
+        ref = weakref.ref(payload)
+
+        async def first_run(value: object) -> None:
+            run_var.set(value)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            cs = ControlServer(run_id="mid-startup")
+            cs._sock = sock
+            flag = _ShutdownFlag()
+            cs._shutdown_flag = flag
+            cfg = uvicorn.Config(
+                cs._build_app(),
+                log_config=None,
+                log_level="warning",
+                access_log=False,
+                http=_control_http_protocol(flag),
+                lifespan="off",
+            )
+            srv = _prompt_exit_server_class()(cfg, shutdown_flag=flag)
+            cs._uvicorn_server = srv
+            setattr(loop, "create_server", cancel_mid_create_server)
+            try:
+                cs._serve_task = asyncio.create_task(srv.serve(sockets=[sock]))
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cs._serve_task
+                assert srv.servers == []
+            finally:
+                setattr(loop, "create_server", orig_create_server)
+                await cs.stop()
+
+        await asyncio.create_task(first_run(payload))
+        payload = None
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gc.collect()
+        assert ref() is None
+
+        second_obj, port2 = await _start_tcp_control_server("after-mid-startup")
+        assert isinstance(second_obj, ControlServer)
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port2}"
+            ) as client:
+                r = await asyncio.wait_for(client.get("/tasks"), 2.0)
+                assert r.status_code == 200
+        finally:
+            await second_obj.stop()
+
+    _run_on_selector_loop(scenario())
+
+
+def test_same_tick_accepted_connection_rejected_after_forced_stop() -> None:
+    """A connection accepted on the same tick as forced stop cannot reach the app."""
+    import socket
+
+    from inspect_ai._control.server import (
+        ControlServer,
+        keep_alive_intent,
+        reset_keep_alive,
+    )
+
+    async def scenario() -> None:
+        reset_keep_alive()
+        try:
+            server_obj, port = await _start_tcp_control_server("same-tick")
+            assert isinstance(server_obj, ControlServer)
+            while not server_obj._uvicorn_server.started:
+                await asyncio.sleep(0.001)
+
+            loop = asyncio.get_running_loop()
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw.setblocking(False)
+            await loop.sock_connect(raw, ("127.0.0.1", port))
+
+            stop_task = asyncio.ensure_future(server_obj.stop())
+            await asyncio.sleep(0)
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+
+            try:
+                await loop.sock_sendall(
+                    raw,
+                    b"POST /keep HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+                )
+                data = await asyncio.wait_for(loop.sock_recv(raw, 4096), 1.0)
+                assert data == b""
+            except (OSError, ConnectionError):
+                pass
+            finally:
+                raw.close()
+
+            await asyncio.sleep(0.02)
+            assert not keep_alive_intent()
+        finally:
+            reset_keep_alive()
+
+    _run_on_selector_loop(scenario())
+
+
+@pytest.mark.parametrize("mode", ["cancel", "timeout"])
+def test_inflight_request_gets_eof_on_forced_stop(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """In-flight requests see EOF (not a hang) on cancelled or timed-out stop."""
+    import contextvars
+    import gc
+    import socket
+    import weakref
+
+    from inspect_ai._control import server as server_mod
+    from inspect_ai._control.server import ControlServer
+
+    run_var: contextvars.ContextVar[object] = contextvars.ContextVar("run_var")
+
+    class _Payload:
+        pass
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        never = asyncio.Event()
+
+        async def _stuck_summaries(started_at: float) -> list[dict[str, object]]:
+            entered.set()
+            await never.wait()
+            return []
+
+        monkeypatch.setattr(server_mod, "current_eval_summaries", _stuck_summaries)
+        if mode == "timeout":
+            monkeypatch.setattr(server_mod, "_STOP_DRAIN_TIMEOUT", 0.05)
+
+        payload: _Payload | None = _Payload()
+        ref = weakref.ref(payload)
+
+        async def run_once(value: object) -> None:
+            run_var.set(value)
+            server_obj, port = await _start_tcp_control_server(f"inflight-{mode}")
+            assert isinstance(server_obj, ControlServer)
+            loop = asyncio.get_running_loop()
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw.setblocking(False)
+            try:
+                await loop.sock_connect(raw, ("127.0.0.1", port))
+                await loop.sock_sendall(raw, b"GET /tasks HTTP/1.1\r\nHost: x\r\n\r\n")
+                await asyncio.wait_for(entered.wait(), 2.0)
+
+                if mode == "cancel":
+                    stop_task = asyncio.ensure_future(server_obj.stop())
+                    await asyncio.sleep(0)
+                    stop_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stop_task
+                else:
+                    await asyncio.wait_for(server_obj.stop(), 2.0)
+
+                with contextlib.suppress(ConnectionError):
+                    data = await asyncio.wait_for(loop.sock_recv(raw, 4096), 1.0)
+                    assert data == b""
+            finally:
+                raw.close()
+
+        await asyncio.create_task(run_once(payload))
+        payload = None
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gc.collect()
+        assert ref() is None
+
+    _run_on_selector_loop(scenario())
+
+
+def test_should_exit_and_cancel_same_tick_exits_promptly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Setting ``should_exit`` and cancelling on the same tick never hangs.
+
+    Regression for the Python 3.11 ``asyncio.wait_for`` cancellation-swallowing
+    bug in ``PromptExitServer.main_loop``: when ``should_exit`` wakes the loop
+    on the same tick the serve task is cancelled, the task must cancel and
+    force-close instead of falling into uvicorn's unbounded graceful shutdown.
+    """
+    import socket
+
+    from inspect_ai._control import server as server_mod
+    from inspect_ai._control.server import ControlServer
+
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        never = asyncio.Event()
+
+        async def _stuck_summaries(started_at: float) -> list[dict[str, object]]:
+            entered.set()
+            await never.wait()
+            return []
+
+        monkeypatch.setattr(server_mod, "current_eval_summaries", _stuck_summaries)
+        server_obj, port = await _start_tcp_control_server("same-tick-exit-cancel")
+        assert isinstance(server_obj, ControlServer)
+        while not server_obj._uvicorn_server.started:
+            await asyncio.sleep(0.001)
+
+        loop = asyncio.get_running_loop()
+        raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw.setblocking(False)
+        try:
+            await loop.sock_connect(raw, ("127.0.0.1", port))
+            await loop.sock_sendall(raw, b"GET /tasks HTTP/1.1\r\nHost: x\r\n\r\n")
+            await asyncio.wait_for(entered.wait(), 2.0)
+
+            assert server_obj._serve_task is not None
+            server_obj._uvicorn_server.should_exit = True
+            server_obj._serve_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(server_obj._serve_task, 1.0)
+        finally:
+            raw.close()
+            await server_obj.stop()
+
+    _run_on_selector_loop(scenario())
+
+
+def test_uds_cancelled_stop_allows_second_control_server(
+    short_data_dir: Path,
+) -> None:
+    """End-to-end AF_UNIX regression for #6999."""
+    import contextvars
+    import gc
+    import socket
+    import weakref
+
+    from inspect_ai._control.server import ControlServer, reset_keep_alive
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("AF_UNIX not available on this platform")
+
+    run_var: contextvars.ContextVar[object] = contextvars.ContextVar("run_var")
+
+    class _Payload:
+        pass
+
+    async def scenario() -> None:
+        payload: _Payload | None = _Payload()
+        ref = weakref.ref(payload)
+
+        async def first_run(value: object) -> httpx.AsyncClient:
+            run_var.set(value)
+            server = ControlServer(run_id="one")
+            await server.start()
+            assert server.socket_path is not None
+            client = httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(server.socket_path)),
+                base_url="http://localhost",
+            )
+            r = await asyncio.wait_for(client.get("/tasks"), 3.0)
+            assert r.status_code == 200
+
+            stop_task = asyncio.ensure_future(server.stop())
+            await asyncio.sleep(0)
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+            return client
+
+        client = await asyncio.create_task(first_run(payload))
+        try:
+            with pytest.raises((httpx.TransportError, OSError)):
+                await asyncio.wait_for(client.get("/tasks"), 3.0)
+        finally:
+            await client.aclose()
+
+        payload = None
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gc.collect()
+        assert ref() is None
+
+        reset_keep_alive()
+        second = ControlServer(run_id="two")
+        await second.start()
+        try:
+            assert second.socket_path is not None
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=str(second.socket_path)),
+                base_url="http://localhost",
+            ) as fresh:
+                r = await asyncio.wait_for(fresh.get("/tasks"), 3.0)
+                assert r.status_code == 200
+        finally:
+            await second.stop()
+
+    asyncio.run(scenario())
