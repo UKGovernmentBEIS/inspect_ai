@@ -2184,17 +2184,26 @@ def test_a_resend_refused_for_an_unpriced_model_under_a_cost_limit_isnt_looked_u
     assert len(waited) == 1
 
 
+# the Anthropic provider returns a 400 and raises a 403
+@pytest.mark.parametrize("pending_status", [400, 403], ids=["returned", "raised"])
 def test_a_resent_reply_without_usage_fails_under_a_cost_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    pending_status: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Person("approve").install(monkeypatch)
     stand_in = ReviewingSidecar(pauses=["tool_result"], turns=[Turn(text="Sunny.")])
 
+    zeroed: list[httpx2.Request] = []
+
     def resend_without_usage(request: httpx2.Request) -> httpx2.Response:
         response = stand_in._handle(request)
-        if len(stand_in.model_calls) < 2 or request not in stand_in.model_calls:
+        if response.status_code == 400 and request in stand_in.model_calls:
+            # the sidecar's "pending review" answer, with the status asked for
+            return httpx2.Response(pending_status, content=response.content)
+        if response.status_code != 200 or request not in stand_in.model_calls:
             return response
-        # the provider's reply to the resend reports usage of zero
+        # the provider's reply to the resend, its only reply, reports usage
+        # of zero
+        zeroed.append(request)
         body = re.sub(
             rb'"(input|output)_tokens": ?\d+', rb'"\1_tokens": 0', response.content
         )
@@ -2235,6 +2244,7 @@ def test_a_resent_reply_without_usage_fails_under_a_cost_limit(
     assert log.samples is not None
     [sample] = log.samples
     assert len(stand_in.model_calls) == 2
+    assert zeroed == stand_in.model_calls[1:]
     assert sample.error is not None
     assert "cost_limit requires usage" in sample.error.message
     assert UnmeteredCallError.__name__ in sample.error.traceback

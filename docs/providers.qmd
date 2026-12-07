@@ -539,7 +539,7 @@ inspect eval arc.py --model deepseek/deepseek-flash
 
 The current DeepSeek models are `deepseek-flash` (DeepSeek-V4.1-Flash, which also accepts image input) and `deepseek-v4-pro`. Both think by default. Use `--reasoning-effort` to control thinking (`none` disables it entirely) — see [Reasoning Effort](reasoning.qmd#reasoning-effort) for details. While thinking is enabled the API rejects forced tool choice, so the `deepseek` provider submits forced tool choices as `"auto"` (disable thinking to force tool use).
 
-The `deepseek` provider streams only when the caller passes an `on_stream` callback to `generate()`. Pass `-M stream=false` to never stream.
+The `deepseek` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
 The `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` model names were retired on September 10th, 2026: requests using them are served by V4.1 Flash (`deepseek-flash`) at Flash pricing, so logs dated after that point reflect V4.1 Flash. The legacy `deepseek-chat` and `deepseek-reasoner` model names were retired on July 24th, 2026.
 
@@ -562,7 +562,7 @@ inspect eval arc.py --model moonshot/kimi-k3
 
 Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. K3's thinking effort accepts `low`, `high`, and `max` (the default): `none` and `minimal` are submitted as `low`, `medium` as `high`, and `xhigh` as `max`. K3 always reasons, so `none` uses the lowest effort rather than the default.
 
-The `moonshot` provider streams only when the caller passes an `on_stream` callback to `generate()`. Pass `-M stream=false` to never stream.
+The `moonshot` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
 The following environment variables are supported by the Moonshot AI provider
 
@@ -944,7 +944,7 @@ inspect eval arc.py --model fireworks/accounts/fireworks/models/kimi-k3
 
 For the `fireworks` provider, you can enable [Tool Emulation](#tool-emulation-openai) using the `emulate_tools` custom model arg (`-M`). Other custom model args are forwarded to the constructor of the `AsyncOpenAI` class.
 
-The `fireworks` provider streams requests whose `max_tokens` is above 16,000, and requests whose caller passes an `on_stream` callback to `generate()`. It takes no `stream` model arg, so to avoid streaming, set `--max-tokens` to 16,000 or less and don't pass `on_stream`.
+The `fireworks` provider streams requests whose `max_tokens` is above 16,000, and requests whose caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, set `--max-tokens` to 16,000 or less, don't pass `on_stream` and leave `stream_idle_timeout` unset.
 
 ### Prompt Caching {#fireworks-prompt-caching}
 
@@ -973,7 +973,7 @@ inspect eval arc.py --model sambanova/DeepSeek-V1-0324
 
 For the `sambanova` provider, you can enable [Tool Emulation](#tool-emulation-openai) using the `emulate_tools` custom model arg (`-M`). Other custom model args are forwarded to the constructor of the `AsyncOpenAI` class.
 
-The `sambanova` provider streams only when the caller passes an `on_stream` callback to `generate()`. It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream`.
+The `sambanova` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
 
 The following environment variables are supported by the SambaNova provider
 
@@ -996,7 +996,7 @@ Specify the model id exactly as it appears in Cloudflare's [model catalog](https
 
 For the `cloudflare` provider, custom model args (`-M`) are included as fields in the post body of the chat request.
 
-The `cloudflare` provider streams only when the caller passes an `on_stream` callback to `generate()`. Pass `-M stream=false` to never stream.
+The `cloudflare` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
 ### Prompt Caching {#cloudflare-prompt-caching}
 
@@ -1035,7 +1035,7 @@ Perplexity models search the web only when you pass the [`web_search()`](tools-s
 
 When the model searches or fetches a page, the results are recorded in `ModelOutput.metadata["search_results"]` or `ModelOutput.metadata["fetch_url_results"]` and attached as `UrlCitation`s to the assistant message. The number of searches, which Perplexity bills per search, is recorded in `ModelOutput.metadata["num_search_queries"]`.
 
-The `perplexity` provider streams only when the caller passes an `on_stream` callback to `generate()`. Pass `-M stream=false` to never stream.
+The `perplexity` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
 ## Hugging Face {#hugging-face}
 
@@ -1228,7 +1228,7 @@ You can also access models from ModelScope rather than Hugging Face, see the [vL
 
 vLLM is generally much faster than the Hugging Face provider as the library is designed entirely for inference speed whereas the Hugging Face library is more general purpose.
 
-The `vllm` provider streams only when the caller passes an `on_stream` callback to `generate()`. It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream`.
+The `vllm` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
 
 ### Multiple Servers
 
@@ -1478,7 +1478,7 @@ inspect eval arc.py --model sglang/meta-llama/Meta-Llama-3-8B-Instruct
 
 For the `sglang` provider, custom model args (-M) are forwarded to the sglang [CLI](https://docs.sglang.ai/advanced_features/server_arguments.html).
 
-The `sglang` provider streams only when the caller passes an `on_stream` callback to `generate()`. It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream`.
+The `sglang` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
 
 The following environment variables are supported by the SGLang provider:
 
@@ -1614,7 +1614,7 @@ Note that you should be sure that Ollama is running on your system before using 
 
 You can enable [Tool Emulation](#tool-emulation-openai) for Ollama models using the `emulate_tools` custom model arg (`-M`).
 
-The `ollama` provider streams only when the caller passes an `on_stream` callback to `generate()`. It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream`.
+The `ollama` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
 
 The following environment variables are supported by the Ollma provider
 
@@ -1633,7 +1633,7 @@ inspect eval arc.py --model llama-cpp-python/llama3
 
 Note that you should be sure that the [llama-cpp-python server](https://llama-cpp-python.readthedocs.io/en/latest/server/) is running on your system before using it with Inspect.
 
-The `llama-cpp-python` provider streams only when the caller passes an `on_stream` callback to `generate()`. It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream`.
+The `llama-cpp-python` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
 
 The following environment variables are supported by the llama-cpp-python provider
 
@@ -1780,7 +1780,7 @@ For the `openrouter` provider, the following custom model args (`-M`) are suppor
 
 In addition, [Tool Emulation](#tool-emulation-openai) is available for models that don't yet support tool calling in their API.
 
-The `openrouter` provider streams only when the caller passes an `on_stream` callback to `generate()`. Pass `-M stream=false` to never stream.
+The `openrouter` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
 For `openrouter/anthropic/*` models, Anthropic [prompt caching](https://docs.claude.com/en/docs/build-with-claude/prompt-caching) is enabled by default: per-block `cache_control` markers are inserted on the last system block, the last tool definition, and the last two non-system text blocks of the conversation (a rolling pair of history breakpoints, so later turns can read the history cached by earlier ones). The markers are accepted by OpenRouter across Anthropic-direct, Bedrock, and Vertex routing. Cache writes returned upstream are surfaced as `ModelUsage.input_tokens_cache_write`. Pass `--cache-prompt=false` (or set `cache_prompt=False` in `GenerateConfig`) to disable. Single-turn evaluations that never re-issue the same prefix pay a premium on the whole prompt (Anthropic charges ~1.25× for cache writes) with no offsetting cache reads — disable caching for those workloads.
 

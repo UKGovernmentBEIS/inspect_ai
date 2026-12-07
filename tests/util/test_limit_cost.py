@@ -1,4 +1,5 @@
 import contextlib
+import os
 from pathlib import Path
 from typing import Any, Generator
 
@@ -10,6 +11,7 @@ from inspect_ai import Task, eval
 from inspect_ai.agent import Agent, AgentState, agent, run
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleLimitEvent
+from inspect_ai.log._samples import _active_model_event
 from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -17,12 +19,15 @@ from inspect_ai.model import (
     GenerateConfig,
     ModelOutput,
     ModelUsage,
+    StreamEvent,
+    StreamTextEvent,
     get_model,
 )
 from inspect_ai.model._model import Model
 from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
 from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers import mockllm
+from inspect_ai.model._stream import report_model_stream_delta
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._limit import (
     LimitExceededError,
@@ -718,8 +723,12 @@ async def test_unpriced_refusal_is_not_retried(
     assert calls == []
 
 
-def _unreported_model(calls: list[list[ChatMessage]], rejection: bool = False) -> Model:
-    """A model whose replies report usage of zero, and record each call."""
+def _unreported_model(
+    calls: list[list[ChatMessage]],
+    rejection: bool = False,
+    usage: ModelUsage | None = ModelUsage(),
+) -> Model:
+    """A model whose replies report `usage` (zero by default), and record each call."""
 
     def outputs(
         input: list[ChatMessage],
@@ -733,19 +742,23 @@ def _unreported_model(calls: list[list[ChatMessage]], rejection: bool = False) -
             "too long" if rejection else "hello",
             stop_reason="model_length" if rejection else "stop",
         )
-        output.usage = ModelUsage()
+        output.usage = usage
         output._rejection = rejection
         return output
 
     return get_model("mockllm/model", custom_outputs=outputs)
 
 
+@pytest.mark.parametrize("usage", [None, ModelUsage()], ids=["none", "zeros"])
 async def test_reply_without_usage_fails_under_cost_limit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, usage: ModelUsage | None
 ) -> None:
     monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    if usage is None:
+        # mockllm fills in usage a reply lacks
+        monkeypatch.setattr(mockllm.MockLLM, "_ensure_default_usage", _keep_usage)
     calls: list[list[ChatMessage]] = []
-    model = _unreported_model(calls)
+    model = _unreported_model(calls, usage=usage)
     # a provider that would retry any error
     monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
     transcript = Transcript()
@@ -776,6 +789,44 @@ async def test_reply_without_usage_fails_under_cost_limit(
         assert event.call is not None
         assert event.call.response == {"content": "hello"}
         assert event.pending is None
+
+
+async def _keep_usage(*args: Any) -> None:
+    pass
+
+
+async def test_streamed_reply_without_usage_drops_its_partial_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    published: list[str] = []
+    generate = mockllm.MockLLM.generate
+
+    async def streamed(self: mockllm.MockLLM, **kwargs: Any) -> Any:
+        await report_model_stream_delta(StreamTextEvent(text="hel"))
+        event = _active_model_event.get()
+        assert isinstance(event, ModelEvent)
+        published.append(event.output.completion)
+        return await generate(self, **kwargs)
+
+    async def on_stream(event: StreamEvent) -> None:
+        pass
+
+    monkeypatch.setattr(mockllm.MockLLM, "generate", streamed)
+    model = _unreported_model([])
+    transcript = Transcript()
+    init_transcript(transcript)
+
+    with priced_models({"model": 1.0}), cost_limit(1.0):
+        with pytest.raises(UnmeteredCallError):
+            await model.generate("", on_stream=on_stream)
+
+    # the partial output was published, then dropped with the failed reply
+    assert published == ["hel"]
+    [event] = [e for e in transcript.events if isinstance(e, ModelEvent)]
+    assert event.output.completion == ""
+    assert event.pending is None
+    assert event.error == _UNREPORTED_USAGE_MESSAGE
+    assert event.call is not None
 
 
 async def test_rejection_without_usage_returned_under_cost_limit() -> None:
@@ -865,6 +916,43 @@ async def test_native_compaction_with_usage_charged_under_cost_limit(
         await model.compact([ChatMessageUser(content="hi")], [])
 
     assert limit.usage == pytest.approx(2.0)
+
+
+def _live(key: str) -> list[pytest.MarkDecorator]:
+    return [
+        pytest.mark.api,
+        pytest.mark.skipif(os.environ.get(key) is None, reason=f"needs {key}"),
+    ]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["unstreamed", "streamed"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("anthropic/claude-haiku-4-5", marks=_live("ANTHROPIC_API_KEY")),
+        pytest.param("google/gemini-3.1-flash-lite", marks=_live("GOOGLE_API_KEY")),
+        # chat completions, then responses
+        pytest.param("openai/gpt-4o-mini", marks=_live("OPENAI_API_KEY")),
+        pytest.param("openai/gpt-6-luna", marks=_live("OPENAI_API_KEY")),
+    ],
+)
+async def test_live_reply_is_charged_under_cost_limit(
+    model: str, streamed: bool
+) -> None:
+    streams: list[StreamEvent] = []
+
+    async def on_stream(event: StreamEvent) -> None:
+        streams.append(event)
+
+    with priced_models({model: 1.0}), cost_limit(1.0) as limit:
+        output = await get_model(model).generate(
+            "Reply with one short sentence about the sea.",
+            on_stream=on_stream if streamed else None,
+        )
+
+    assert output.completion
+    assert bool(streams) == streamed
+    assert limit.usage > 0
 
 
 def _consume_cost(amount: float) -> None:

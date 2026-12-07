@@ -4798,7 +4798,11 @@ def test_a_refusal_of_an_unpriced_model_under_a_cost_limit_is_not_recovered() ->
     assert _registered(stand_in, "request_result") == []
 
 
-def test_a_sidecars_refusal_without_billed_usage_goes_on_under_a_cost_limit() -> None:
+# the Anthropic provider raises a 403 and returns a 400 (see `_RAISED` below)
+@pytest.mark.parametrize("status", [403, 400], ids=["raised", "returned"])
+def test_a_sidecars_refusal_without_billed_usage_goes_on_under_a_cost_limit(
+    status: int,
+) -> None:
     # the refusal output is the sidecar's, not a provider reply, so a cost
     # limit does not require usage of it
     withheld = {
@@ -4808,7 +4812,7 @@ def test_a_sidecars_refusal_without_billed_usage_goes_on_under_a_cost_limit() ->
     }
     stand_in = StandInSidecar(
         turns=[
-            Turn(status=400, judgment={"outcome": "reject", "withheld": withheld}),
+            Turn(status=status, judgment={"outcome": "reject", "withheld": withheld}),
             Turn(text="I can't look that up."),
         ]
     )
