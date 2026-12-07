@@ -1863,7 +1863,13 @@ class Model:
                         event.output = ModelOutput(
                             model=str(self), usage=billed, time=elapsed
                         )
-                    complete(ex, calls[-1] if calls else None)
+                    call = calls[-1] if calls else None
+                    if call is not None:
+                        # a billed failure has the provider's response, which
+                        # alone doesn't mark the call failed; error calls are
+                        # logged whatever `log_model_api` keeps
+                        call.error = True
+                    complete(ex, call)
                     if billed is not None:
                         await record_usage(billed, elapsed)
                     raise

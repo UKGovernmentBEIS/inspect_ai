@@ -15,6 +15,7 @@ from test_helpers.utils import (
 
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope
+from inspect_ai._util.constants import DEFAULT_LOG_MODEL_API_CALLS
 from inspect_ai._util.content import ContentData, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.event import CompactionEvent, Event, ModelEvent
@@ -739,20 +740,26 @@ async def test_anthropic_unsupported_model_raises_not_implemented() -> None:
 
 
 def _anthropic_model(
-    content: list[dict[str, Any]], requests: list[dict[str, Any]]
+    content: list[dict[str, Any]],
+    requests: list[dict[str, Any]],
+    preceded_by: Sequence[list[dict[str, Any]]] = (),
 ) -> Model:
-    """An Anthropic model whose every response holds `content` (100 in, 10 out)."""
+    """An Anthropic model whose responses hold `content` (100 in, 10 out).
+
+    The first responses hold the contents of `preceded_by`, in order.
+    """
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         if request.url.path.endswith("/count_tokens"):
             return httpx2.Response(200, json={"input_tokens": 100}, request=request)
         requests.append(json.loads(request.content))
+        n = len(requests) - 1
         body = {
             "id": "msg_1",
             "type": "message",
             "role": "assistant",
             "model": "claude-sonnet-4-6",
-            "content": content,
+            "content": preceded_by[n] if n < len(preceded_by) else content,
             "stop_reason": "end_turn",
             "stop_sequence": None,
             "usage": {"input_tokens": 100, "output_tokens": 10},
@@ -825,6 +832,47 @@ async def test_anthropic_compaction_not_applied_records_its_usage(
     response = cast(dict[str, Any], event.call.response)
     assert response["usage"]["input_tokens"] == 100
     assert limit.usage == usage.total_tokens
+
+
+@pytest.mark.parametrize("logging", ["errors-only", "allowance-used"])
+@pytest.mark.parametrize(
+    "content,error",
+    [
+        ([{"type": "text", "text": "Ordinary response"}], "did not trigger"),
+        ([{"type": "compaction", "content": None}], "failed to compact"),
+    ],
+)
+async def test_anthropic_compaction_not_applied_keeps_its_call(
+    content: list[dict[str, Any]], error: str, logging: str
+) -> None:
+    """A billed response holding no usable compaction is logged as an error call.
+
+    Its request and response are kept with errors-only logging
+    (`log_model_api=False`) and after the default allowance of logged calls
+    is used up (here by successful compactions).
+    """
+    compacted = [{"type": "compaction", "content": "Summary."}]
+    succeeded = 0 if logging == "errors-only" else DEFAULT_LOG_MODEL_API_CALLS
+    model = _anthropic_model(content, [], preceded_by=[compacted] * succeeded)
+    init_transcript(
+        Transcript(log_model_api=False if logging == "errors-only" else None)
+    )
+    async with model:
+        for _ in range(succeeded):
+            await model.compact([ChatMessageUser(content="Hello")], [])
+        with pytest.raises(NotImplementedError, match=error):
+            await model.compact([ChatMessageUser(content="Hello")], [])
+
+    *ok, failed = _model_events(transcript().events)
+    assert len(ok) == succeeded
+    assert all(e.error is None and e.call is not None for e in ok)
+    assert failed.error is not None and error in failed.error
+    assert failed.call is not None and failed.call.error
+    request = cast(dict[str, Any], failed.call.request)
+    assert request["extra_body"]["context_management"]
+    response = cast(dict[str, Any], failed.call.response)
+    assert [c["type"] for c in response["content"]] == [c["type"] for c in content]
+    assert response["usage"]["input_tokens"] == 100
 
 
 async def test_anthropic_auto_fallback_counts_both_calls_once() -> None:

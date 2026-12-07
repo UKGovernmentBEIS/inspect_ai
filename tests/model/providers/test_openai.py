@@ -501,6 +501,64 @@ async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
         assert failed.metadata["model_events"] == [event.uuid]
 
 
+@pytest.mark.parametrize("logging", ["errors-only", "allowance-used"])
+async def test_openai_compaction_without_a_compaction_item_keeps_its_call(
+    logging: str,
+) -> None:
+    """A billed compact response with no compaction item is logged as an error call.
+
+    Its request and response are kept with errors-only logging
+    (`log_model_api=False`) and after the default allowance of logged calls
+    is used up (here by successful compactions).
+    """
+    from inspect_ai._util.constants import DEFAULT_LOG_MODEL_API_CALLS
+
+    succeeded = 0 if logging == "errors-only" else DEFAULT_LOG_MODEL_API_CALLS
+    compact_requests = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal compact_requests
+        assert request.url.path == "/v1/responses/compact"
+        compact_requests += 1
+        item = {"id": "cmp_1", "type": "compaction", "encrypted_content": "enc"}
+        body = {
+            "id": "resp_compact",
+            "object": "response.compaction",
+            "created_at": 0,
+            "output": [item] if compact_requests <= succeeded else [],
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110},
+        }
+        return httpx2.Response(200, json=body, request=request)
+
+    init_transcript(
+        Transcript(log_model_api=False if logging == "errors-only" else None)
+    )
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(respond))
+    async with get_model(
+        "openai/test",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        for _ in range(succeeded):
+            await model.compact([ChatMessageUser(content="hello")], [])
+        with pytest.raises(ValueError, match="No ResponseCompactionItem"):
+            await model.compact([ChatMessageUser(content="hello")], [])
+
+    *ok, failed = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert len(ok) == succeeded
+    assert all(e.error is None and e.call is not None for e in ok)
+    assert failed.error is not None and "No ResponseCompactionItem" in failed.error
+    assert failed.call is not None and failed.call.error
+    assert failed.call.request["input"]
+    response = cast(dict[str, Any], failed.call.response)
+    assert response["id"] == "resp_compact"
+    assert response["output"] == []
+    assert response["usage"]["total_tokens"] == 110
+
+
 @pytest.mark.anyio
 @skip_if_no_openai
 async def test_openai_api() -> None:
