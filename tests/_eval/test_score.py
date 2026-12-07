@@ -2224,3 +2224,331 @@ def test_score_log_with_redacted_credentials(tmp_path: pathlib.Path) -> None:
         log, _model_calling_scorer(), action="append", model=get_model("mockllm/model")
     )
     assert scored.status == "success"
+
+
+def test_score_records_grader_model_usage(tmp_path: pathlib.Path) -> None:
+    """score() records LLM grader usage on sample, ScoreEvent, and log.stats."""
+    from inspect_ai import eval
+    from inspect_ai.model import Model, ModelUsage, get_model
+    from inspect_ai.scorer import model_graded_qa
+
+    def _make_model(name: str, completion: str, tokens: int) -> Model:
+        out = ModelOutput.from_content(name, completion)
+        out.usage = ModelUsage(
+            input_tokens=tokens // 2,
+            output_tokens=tokens - tokens // 2,
+            total_tokens=tokens,
+        )
+        return get_model(name, memoize=False, custom_outputs=[out] * 4)
+
+    dataset = [Sample(input="2+2?", target="4")]
+    graded = eval(
+        Task(
+            dataset=dataset,
+            scorer=model_graded_qa(
+                model=_make_model("mockllm/grader", "GRADE: C", 100)
+            ),
+        ),
+        model=_make_model("mockllm/solver", "4", 30),
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+    assert graded.samples is not None
+    expected_tokens = {
+        k: v.total_tokens for k, v in graded.samples[0].model_usage.items()
+    }
+    assert expected_tokens == {"mockllm/solver": 30, "mockllm/grader": 100}
+
+    # Keep plain.samples lazy before score(plain, ...) to exercise LazyList.__deepcopy__
+    plain = eval(
+        Task(dataset=dataset),
+        model=_make_model("mockllm/solver", "4", 30),
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+    assert {k: v.total_tokens for k, v in plain.stats.model_usage.items()} == {
+        "mockllm/solver": 30
+    }
+
+    rescored = score(
+        plain,
+        model_graded_qa(model=_make_model("mockllm/grader", "GRADE: C", 100)),
+        display="none",
+    )
+
+    # copy=True leaves the input log unmutated
+    assert plain.samples is not None
+    assert "mockllm/grader" not in plain.samples[0].model_usage
+    assert "mockllm/grader" not in plain.stats.model_usage
+
+    assert rescored.samples is not None
+    sample = rescored.samples[0]
+    assert {k: v.total_tokens for k, v in sample.model_usage.items()} == expected_tokens
+    assert {
+        k: v.total_tokens for k, v in rescored.stats.model_usage.items()
+    } == expected_tokens
+
+    score_events = [e for e in sample.events if isinstance(e, ScoreEvent)]
+    assert len(score_events) == 1
+    assert score_events[0].model_usage == sample.model_usage
+
+    # Same model used by both solver and default grader adds rescoring tokens once
+    same_model_rescored = score(
+        plain,
+        model_graded_qa(),
+        model=_make_model("mockllm/solver", "GRADE: C", 50),
+        display="none",
+        copy=False,
+    )
+    assert same_model_rescored is plain
+    assert plain.samples[0].model_usage["mockllm/solver"].total_tokens == 80
+    assert plain.stats.model_usage["mockllm/solver"].total_tokens == 80
+
+
+@pytest.mark.parametrize("action", ["overwrite", "append"])
+async def test_score_async_records_multi_sample_role_and_multi_scorer_usage(
+    tmp_path: pathlib.Path, action: ScoreAction
+) -> None:
+    """Multi-sample rescoring keeps sample usage isolated and sums into log.stats."""
+    from inspect_ai.model import Model, ModelUsage, get_model
+    from inspect_ai.scorer import exact
+
+    def _make_model(name: str, input_toks: int, output_toks: int) -> Model:
+        out = ModelOutput.from_content(name, "4")
+        out.usage = ModelUsage(
+            input_tokens=input_toks,
+            output_tokens=output_toks,
+            total_tokens=input_toks + output_toks,
+            total_cost=0.01,
+        )
+        return get_model(name, memoize=False, custom_outputs=[out] * 4)
+
+    @scorer(metrics=[accuracy()])
+    def _role_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            res = await get_model(role="judge").generate("Judge this")
+            return Score(value=1.0 if res.completion == "4" else 0.0)
+
+        return score
+
+    @scorer(metrics=[accuracy()])
+    def _model_scorer(grader_model: Model) -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            res = await grader_model.generate("Double check")
+            return Score(value=1.0 if res.completion == "4" else 0.0)
+
+        return score
+
+    @scorer(metrics=[accuracy()])
+    def _skip_scorer(grader_model: Model) -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score | None:
+            await grader_model.generate("Decline to score")
+            return None
+
+        return score
+
+    dataset = [
+        Sample(id="s1", input="2+2?", target="4"),
+        Sample(id="s2", input="1+3?", target="4"),
+    ]
+    plain = (
+        await eval_async(
+            Task(dataset=dataset, scorer=exact()),
+            model=_make_model("mockllm/solver", 10, 5),
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    judge_model = _make_model("mockllm/judge", 60, 40)
+    checker_model = _make_model("mockllm/checker", 15, 10)
+    skip_model = _make_model("mockllm/skip-grader", 5, 5)
+    rescored = await score_async(
+        log=plain,
+        scorers=[
+            _role_scorer(),
+            _model_scorer(checker_model),
+            _skip_scorer(skip_model),
+        ],
+        model_roles={"judge": judge_model},
+        action=action,
+        display="none",
+    )
+
+    assert rescored.samples is not None
+    assert len(rescored.samples) == 2
+    for sample in rescored.samples:
+        assert sample.model_usage["mockllm/solver"].total_tokens == 15
+        assert sample.model_usage["mockllm/judge"].total_tokens == 100
+        assert sample.model_usage["mockllm/checker"].total_tokens == 25
+        assert sample.model_usage["mockllm/skip-grader"].total_tokens == 10
+        assert sample.role_usage["judge"].total_tokens == 100
+
+        new_score_events = [e for e in sample.events if isinstance(e, ScoreEvent)][-2:]
+        assert new_score_events[0].model_usage is not None
+        assert "mockllm/judge" in new_score_events[0].model_usage
+        assert "mockllm/checker" not in new_score_events[0].model_usage
+        assert new_score_events[0].role_usage is not None
+        assert new_score_events[0].role_usage["judge"].total_tokens == 100
+
+        assert new_score_events[1].model_usage is not None
+        assert new_score_events[1].model_usage["mockllm/checker"].total_tokens == 25
+        assert "mockllm/skip-grader" not in new_score_events[1].model_usage
+        assert new_score_events[1].role_usage == sample.role_usage
+
+    assert rescored.stats.model_usage["mockllm/solver"].total_tokens == 30
+    assert rescored.stats.model_usage["mockllm/judge"].total_tokens == 200
+    assert rescored.stats.model_usage["mockllm/checker"].total_tokens == 50
+    assert rescored.stats.model_usage["mockllm/skip-grader"].total_tokens == 20
+    assert rescored.stats.role_usage["judge"].total_tokens == 200
+
+
+async def test_score_cli_stream_persists_grader_usage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Streaming CLI score path writes updated sample and stats usage to disk."""
+    from inspect_ai._cli import score as score_cli
+    from inspect_ai.model import ModelUsage, get_model
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    plain = (
+        await eval_async(
+            Task(dataset=[Sample(id="s1", input="2+2?", target="4")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    out_path = str(tmp_path / "stream_out.eval")
+    await score_cli.score(
+        log_dir=str(tmp_path),
+        log_file=plain.location,
+        scorer="model_graded_qa",
+        s=("model=mockllm/stream-grader",),
+        metric=None,
+        overwrite=True,
+        action="overwrite",
+        log_level=None,
+        output_file=out_path,
+        model=None,
+        stream=True,
+    )
+    streamed = await read_eval_log_async(out_path)
+    assert streamed.samples is not None
+    assert streamed.samples[0].model_usage["mockllm/model"].total_tokens > 0
+    assert streamed.samples[0].model_usage["mockllm/stream-grader"].total_tokens > 0
+    assert (
+        streamed.stats.model_usage["mockllm/stream-grader"].total_tokens
+        == streamed.samples[0].model_usage["mockllm/stream-grader"].total_tokens
+    )
+
+    grader_out = ModelOutput.from_content("mockllm/stream-grader", "GRADE: C")
+    grader_out.usage = ModelUsage(input_tokens=40, output_tokens=20, total_tokens=60)
+    grader = get_model(
+        "mockllm/stream-grader", memoize=False, custom_outputs=[grader_out]
+    )
+
+    @scorer(metrics=[accuracy()])
+    def _stream_judge() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            res = await get_model(role="judge").generate("Grade")
+            return Score(value=1.0 if "C" in res.completion else 0.0)
+
+        return score
+
+    scored = await score_async(
+        log=plain,
+        scorers=[_stream_judge()],
+        model_roles={"judge": grader},
+        action="overwrite",
+        display="none",
+    )
+    roundtrip_path = str(tmp_path / "scored.eval")
+    await write_eval_log_async(scored, roundtrip_path)
+    reloaded = await read_eval_log_async(roundtrip_path)
+    assert reloaded.samples is not None
+    assert reloaded.samples[0].model_usage["mockllm/stream-grader"].total_tokens == 60
+    assert reloaded.samples[0].role_usage["judge"].total_tokens == 60
+    assert reloaded.stats.model_usage["mockllm/stream-grader"].total_tokens == 60
+    assert reloaded.stats.role_usage["judge"].total_tokens == 60
+
+
+async def test_score_resets_usage_context_vars_on_scorer_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Direct _run_score_task failure restores outer usage and fallback context vars."""
+    from inspect_ai._eval.score import _run_score_task
+    from inspect_ai.model import ModelUsage, get_model
+    from inspect_ai.model._model import (
+        model_usage,
+        model_usage_context_var,
+        role_usage,
+        role_usage_context_var,
+        sample_model_fallbacks,
+        sample_model_fallbacks_context_var,
+        sample_model_usage,
+        sample_model_usage_context_var,
+        sample_role_usage,
+        sample_role_usage_context_var,
+    )
+    from inspect_ai.model._model_output import ModelFallback
+
+    grader_out = ModelOutput.from_content("mockllm/failing-grader", "fail")
+    grader_out.usage = ModelUsage(input_tokens=20, output_tokens=10, total_tokens=30)
+    grader = get_model(
+        "mockllm/failing-grader", memoize=False, custom_outputs=[grader_out]
+    )
+
+    @scorer(metrics=[accuracy()])
+    def _failing_role_scorer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            await get_model(role="judge").generate("Grade")
+            raise RuntimeError("scorer failed mid-call")
+
+        return score
+
+    plain = (
+        await eval_async(
+            Task(dataset=[Sample(id="s1", input="q", target="a")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert plain.samples is not None
+    sample = plain.samples[0]
+
+    sentinel_usage = {
+        "outer/model": ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)
+    }
+    sentinel_role = {
+        "outer_role": ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)
+    }
+    sentinel_fallbacks = {("outer/a", "outer/b"): 2}
+    t_mu = model_usage_context_var.set(dict(sentinel_usage))
+    t_ru = role_usage_context_var.set(dict(sentinel_role))
+    t_smu = sample_model_usage_context_var.set(dict(sentinel_usage))
+    t_sru = sample_role_usage_context_var.set(dict(sentinel_role))
+    t_smf = sample_model_fallbacks_context_var.set(dict(sentinel_fallbacks))
+    try:
+        with pytest.raises(RuntimeError, match="scorer failed mid-call"):
+            await _run_score_task(
+                log_header=plain,
+                sample=sample,
+                scorers=[_failing_role_scorer()],
+                model=get_model("mockllm/model"),
+                model_roles={"judge": grader},
+                action="overwrite",
+            )
+        assert model_usage() == sentinel_usage
+        assert role_usage() == sentinel_role
+        assert sample_model_usage() == sentinel_usage
+        assert sample_role_usage() == sentinel_role
+        assert sample_model_fallbacks() == [
+            ModelFallback(model="outer/a", fallback_model="outer/b", count=2)
+        ]
+    finally:
+        sample_model_fallbacks_context_var.reset(t_smf)
+        sample_role_usage_context_var.reset(t_sru)
+        sample_model_usage_context_var.reset(t_smu)
+        role_usage_context_var.reset(t_ru)
+        model_usage_context_var.reset(t_mu)

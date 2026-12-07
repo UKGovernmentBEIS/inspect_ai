@@ -69,12 +69,27 @@ from inspect_ai.log._condense import (
     resolve_sample_attachments,
 )
 from inspect_ai.log._headline import headline_metric_ref, resolve_headline_metric
-from inspect_ai.log._log import EvalMetricDefinition, EvalSample, EvalScorer
+from inspect_ai.log._log import EvalMetricDefinition, EvalSample, EvalScorer, EvalStats
 from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
-from inspect_ai.model._model import Model, ModelRoles, get_model
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    model_usage,
+    model_usage_context_var,
+    role_usage,
+    role_usage_context_var,
+    sample_model_fallbacks,
+    sample_model_fallbacks_context_var,
+    sample_model_usage,
+    sample_model_usage_context_var,
+    sample_role_usage,
+    sample_role_usage_context_var,
+    set_model_usage,
+)
 from inspect_ai.model._model_config import model_roles_config_to_model_roles
 from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.scorer import Metric, Scorer, Target
@@ -445,6 +460,7 @@ async def score_async(
                     active_roles,
                     action,
                     score_names=score_names,
+                    stats=log.stats,
                 )
 
             assert sample.scores is not None
@@ -625,123 +641,172 @@ async def _run_score_task(
     model_roles: dict[str, Model | list[Model]],
     action: ScoreAction,
     score_names: list[str] | None = None,
+    *,
+    stats: EvalStats | None = None,
 ) -> Tuple[dict[str, SampleScore], list[str]]:
-    state, target, resolved_sample = task_state_from_sample(
-        sample,
-        model=model,
-        model_name=log_header.eval.model,
-        model_roles=model_roles,
-        append_scores=action == "append",
+    # Isolate eval- and sample-level usage/fallback accumulators for this call
+    # before task_state_from_sample() initializes task context, so concurrent
+    # samples and direct _run_score_task() callers neither leak nor clobber outer
+    # accumulators (and init_model_usage/init_role_usage stay scoped here).
+    mu_token = model_usage_context_var.set({})
+    ru_token = role_usage_context_var.set({})
+    smu_token = sample_model_usage_context_var.set(
+        {k: v.model_copy() for k, v in sample.model_usage.items()}
     )
-
-    if state.scores is None:
-        state.scores = {}
-    existing_score_names = [*state.scores]
-    if score_names is not None:
-        taken = [name for name in score_names if name in existing_score_names]
-        if taken:
-            raise ValueError(
-                f"Score names already on sample {state.sample_id}: "
-                f"{', '.join(taken)}. Choose other names or use action='overwrite'."
-            )
-
-    results: dict[str, SampleScore] = {}
-    scorer_names: list[str] = []
-
-    # A sample whose monitor state a sentinel sidecar kept, and whose copy of
-    # it failed when the sample was saved, runs no scorer: no copy is possible
-    # now, and a scorer would read defaults as nothing flagged. Its scores and
-    # events are still updated as the action says, so an overwrite leaves it
-    # with none, as the metrics count it.
-    from inspect_ai._sentinel._sidecar._state import monitor_state_missing
-
-    missing = monitor_state_missing(state.store)
-    not_scored = (
-        None
-        if missing is None
-        else f"The sample isn't scored, as its monitor state wasn't copied from the sentinel sidecar: {missing}."
+    sru_token = sample_role_usage_context_var.set(
+        {k: v.model_copy() for k, v in sample.role_usage.items()}
     )
-    if not_scored is not None:
-        for i, scorer in enumerate(scorers):
-            scorer_names.append(
-                score_names[i]
-                if score_names is not None
-                else unique_scorer_name(
-                    scorer, list({*existing_score_names, *scorer_names})
-                )
-            )
-
-    async with span(name=SCORERS_SPAN_NAME):
-        if not_scored is not None:
-            # said in the scorers' span, where the scores would be, which an
-            # overwrite replaces and an append adds to; the warning is recorded
-            # in the transcript too, so it is said here as well
-            logger.warning(f"Sample {sample.id} (epoch {sample.epoch}): {not_scored}")
-            transcript()._event(
-                InfoEvent(source="sentinel_sidecar", data={"not_scored": not_scored})
-            )
-        for i, scorer in enumerate(scorers if not_scored is None else []):
-            scorer_name = (
-                score_names[i]
-                if score_names is not None
-                else unique_scorer_name(scorer, list({*existing_score_names, *results}))
-            )
-            scorer_names.append(scorer_name)
-            async with span(name=scorer_name, type=SCORER_SPAN_TYPE):
-                with sentinel_scope("scorer", final=True):
-                    score_result = await scorer(state, target)
-                if scorer_name in state.scores:
-                    raise RuntimeError(
-                        f"Scorer {scorer_name} has modified state.scores"
-                    )
-                if score_result is not None:
-                    state.scores[scorer_name] = score_result
-
-                    transcript()._event(
-                        ScoreEvent(
-                            score=score_result,
-                            target=target.target,
-                            scorer=scorer_name,
-                            scorer_args=registry_params(scorer)
-                            if has_registry_params(scorer)
-                            else None,
-                            model_usage=resolved_sample.model_usage or None,
-                            role_usage=resolved_sample.role_usage or None,
-                        )
-                    )
-
-                    results[scorer_name] = SampleScore(
-                        score=score_result,
-                        sample_id=state.sample_id,
-                        sample_metadata=state.metadata,
-                        scorer=registry_unqualified_name(scorer),
-                    )
-
-    # slice off only the newly added events. They are raw except for model
-    # calls (scoring keeps error calls), which the scoring transcript condensed
-    # into its own attachments; bring both to the state of the sample they join
-    scoring_transcript = transcript()
-    new_events = list(scoring_transcript.events[len(resolved_sample.events) :])
-    if attachment_state(sample) == "full":
-        new_events = resolve_event_calls(new_events, scoring_transcript.attachments)
-    else:
-        attachments = dict(sample.attachments)
-        if attachment_state(sample) == "condensed":
-            new_events = escape_literal_event_refs(new_events, attachments)
-        call_refs = attachment_refs_from_object(new_events)
-        attachments.update(
-            (hash, value)
-            for hash, value in scoring_transcript.attachments.items()
-            if hash in call_refs
+    smf_token = sample_model_fallbacks_context_var.set(
+        {(f.model, f.fallback_model): f.count for f in (sample.model_fallbacks or [])}
+    )
+    try:
+        state, target, resolved_sample = task_state_from_sample(
+            sample,
+            model=model,
+            model_name=log_header.eval.model,
+            model_roles=model_roles,
+            append_scores=action == "append",
         )
-        sample.attachments = attachments
 
-    sample.scores = _get_updated_scores(sample, results, action=action)
-    sample.events = _get_updated_events(sample, new_events, action=action)
+        if state.scores is None:
+            state.scores = {}
+        existing_score_names = [*state.scores]
+        if score_names is not None:
+            taken = [name for name in score_names if name in existing_score_names]
+            if taken:
+                raise ValueError(
+                    f"Score names already on sample {state.sample_id}: "
+                    f"{', '.join(taken)}. Choose other names or use action='overwrite'."
+                )
 
-    # return the actual sample scorers and scorer names that
-    # were used to generate this set of scores
-    return results, scorer_names
+        results: dict[str, SampleScore] = {}
+        scorer_names: list[str] = []
+
+        # A sample whose monitor state a sentinel sidecar kept, and whose copy of
+        # it failed when the sample was saved, runs no scorer: no copy is possible
+        # now, and a scorer would read defaults as nothing flagged. Its scores and
+        # events are still updated as the action says, so an overwrite leaves it
+        # with none, as the metrics count it.
+        from inspect_ai._sentinel._sidecar._state import monitor_state_missing
+
+        missing = monitor_state_missing(state.store)
+        not_scored = (
+            None
+            if missing is None
+            else f"The sample isn't scored, as its monitor state wasn't copied from the sentinel sidecar: {missing}."
+        )
+        if not_scored is not None:
+            for i, scorer in enumerate(scorers):
+                scorer_names.append(
+                    score_names[i]
+                    if score_names is not None
+                    else unique_scorer_name(
+                        scorer, list({*existing_score_names, *scorer_names})
+                    )
+                )
+
+        async with span(name=SCORERS_SPAN_NAME):
+            if not_scored is not None:
+                # said in the scorers' span, where the scores would be, which an
+                # overwrite replaces and an append adds to; the warning is recorded
+                # in the transcript too, so it is said here as well
+                logger.warning(
+                    f"Sample {sample.id} (epoch {sample.epoch}): {not_scored}"
+                )
+                transcript()._event(
+                    InfoEvent(
+                        source="sentinel_sidecar", data={"not_scored": not_scored}
+                    )
+                )
+            for i, scorer in enumerate(scorers if not_scored is None else []):
+                scorer_name = (
+                    score_names[i]
+                    if score_names is not None
+                    else unique_scorer_name(
+                        scorer, list({*existing_score_names, *results})
+                    )
+                )
+                scorer_names.append(scorer_name)
+                async with span(name=scorer_name, type=SCORER_SPAN_TYPE):
+                    with sentinel_scope("scorer", final=True):
+                        score_result = await scorer(state, target)
+                    if scorer_name in state.scores:
+                        raise RuntimeError(
+                            f"Scorer {scorer_name} has modified state.scores"
+                        )
+                    if score_result is not None:
+                        state.scores[scorer_name] = score_result
+
+                        transcript()._event(
+                            ScoreEvent(
+                                score=score_result,
+                                target=target.target,
+                                scorer=scorer_name,
+                                scorer_args=registry_params(scorer)
+                                if has_registry_params(scorer)
+                                else None,
+                                model_usage={
+                                    k: v.model_copy()
+                                    for k, v in sample_model_usage().items()
+                                }
+                                or None,
+                                role_usage={
+                                    k: v.model_copy()
+                                    for k, v in sample_role_usage().items()
+                                }
+                                or None,
+                            )
+                        )
+
+                        results[scorer_name] = SampleScore(
+                            score=score_result,
+                            sample_id=state.sample_id,
+                            sample_metadata=state.metadata,
+                            scorer=registry_unqualified_name(scorer),
+                        )
+
+        sample.model_usage = {
+            k: v.model_copy() for k, v in sample_model_usage().items()
+        }
+        sample.role_usage = {k: v.model_copy() for k, v in sample_role_usage().items()}
+        sample.model_fallbacks = sample_model_fallbacks() or None
+        if stats is not None:
+            for model_name, usage in model_usage().items():
+                set_model_usage(model_name, usage, stats.model_usage)
+            for role_name, usage in role_usage().items():
+                set_model_usage(role_name, usage, stats.role_usage)
+
+        # slice off only the newly added events. They are raw except for model
+        # calls (scoring keeps error calls), which the scoring transcript condensed
+        # into its own attachments; bring both to the state of the sample they join
+        scoring_transcript = transcript()
+        new_events = list(scoring_transcript.events[len(resolved_sample.events) :])
+        if attachment_state(sample) == "full":
+            new_events = resolve_event_calls(new_events, scoring_transcript.attachments)
+        else:
+            attachments = dict(sample.attachments)
+            if attachment_state(sample) == "condensed":
+                new_events = escape_literal_event_refs(new_events, attachments)
+            call_refs = attachment_refs_from_object(new_events)
+            attachments.update(
+                (hash, value)
+                for hash, value in scoring_transcript.attachments.items()
+                if hash in call_refs
+            )
+            sample.attachments = attachments
+
+        sample.scores = _get_updated_scores(sample, results, action=action)
+        sample.events = _get_updated_events(sample, new_events, action=action)
+
+        # return the actual sample scorers and scorer names that
+        # were used to generate this set of scores
+        return results, scorer_names
+    finally:
+        sample_model_fallbacks_context_var.reset(smf_token)
+        sample_role_usage_context_var.reset(sru_token)
+        sample_model_usage_context_var.reset(smu_token)
+        role_usage_context_var.reset(ru_token)
+        model_usage_context_var.reset(mu_token)
 
 
 TRUST_LOG_OPT_IN = (
