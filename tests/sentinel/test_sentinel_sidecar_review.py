@@ -2615,6 +2615,29 @@ def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
     assert len(stand_in.model_calls) == 2
 
 
+def test_a_providers_error_cut_off_on_every_fetch_is_fetched_a_limited_number_of_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Person("approve").install(monkeypatch)
+    # Every fetch of the provider's 403 ends before its whole body, as when a
+    # proxy sends a `content-length` the body never reaches.
+    stand_in = ReviewingSidecar(
+        pauses=["tool_result"],
+        turns=[Turn(status=403)],
+        error_hidden_by_pending_review=True,
+        error_cut_off=MAX_ERROR_FETCHES + 1,
+        error_cut_off_quietly=True,
+    )
+
+    sample = _sample(_run(stand_in, solver=generate(), fail_on_error=False))
+
+    # Inspect fetches the error `MAX_ERROR_FETCHES` times, then gives up, and
+    # the sample fails. The provider is not called again.
+    assert len(stand_in.judged_reply_requests) == MAX_ERROR_FETCHES
+    assert sample.error is not None and "403" in sample.error.message
+    assert len(stand_in.model_calls) == 2
+
+
 def test_the_sidecars_own_refusal_is_never_used_as_the_providers_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
