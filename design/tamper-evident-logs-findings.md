@@ -173,7 +173,7 @@ The failure policy has one rule for a sample's records and one exception:
   exists and the checker reports nothing.
 
 A rescore's failed write raises from `score_async`, so the rescore stops
-with no closing record and is listed as `stopped`.
+with no closing record and is listed as `stopped`, not `inconclusive`.
 
 An event that the sample buffer cannot insert does not reach the store. The
 transcript logs the error and the sample goes on, and the checker then
@@ -485,12 +485,12 @@ The store tests run each of these end to end against moto and check them with
   `retry_on_error`, the failed attempt has no closing record and is listed
   as `stopped`.
 - `task_retry_attempts`, `eval_retry`, and a retry of a retry
-  (`test_task_retry_attempts_has_no_findings`, `test_eval_retry_has_no_findings`). The
+  (`test_supported_setup_has_no_findings`, `test_eval_retry_has_no_findings`). The
   tests assert each eval's `logged` list.
 - `eval_set` retries with and without `retry_cleanup`, narrower retries by
   `sample_id` or epochs, a limited dynamic feed, a pruned prior record, and
   an admission copy that fails or is cancelled
-  (`test_eval_set_retry_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`,
+  (`test_supported_setup_has_no_findings`, `test_eval_set_retry_without_cleanup_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`,
   `test_eval_set_limited_feed_retry_has_no_findings`,
   `test_eval_set_retry_pruned_sample_not_copied`,
   `test_eval_set_limited_feed_retry_interrupted_copy_has_no_findings`).
@@ -515,7 +515,7 @@ not yet known whether the path gives a finding.
 
 | Path | Code | Honest run gives | Test |
 |---|---|---|---|
-| Each supported setup (plain, host tools, sandbox tools, `sandbox_agent_bridge()` with no bridged tools, `retry_on_error`, `eval_retry`, `eval_set` retry, rescore append and overwrite) | see [Supported setups](#supported-setups) | nothing; `retry_on_error` lists the failed attempt as `stopped` | `test_supported_setup_has_no_findings`, `test_agent_eval_has_no_findings` |
+| Each supported setup (plain, host tools, sandbox tools, `sandbox_agent_bridge()` with no bridged tools, `retry_on_error`, `task_retry_attempts`, `eval_retry`, `eval_set` retry, rescore append and overwrite) | see [Supported setups](#supported-setups) | nothing; `retry_on_error` lists the failed attempt as `stopped` | `test_supported_setup_has_no_findings`, `test_agent_eval_has_no_findings` |
 | Deep content (sample or score metadata nested about 200 deep, logged whole) | `_eval/task/run.py`, `_tamper_evident/_tamper_check.py` | nothing | `test_deep_metadata_has_no_findings` |
 | Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | `event_mismatch`; with sample or score metadata about 251 deep, an eval error (the closing record cannot be written) | none |
 | Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_tamper_check.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off gives no finding | none: one manual run (MockLLM, 60 tool calls; 234 gives no finding) |
@@ -525,8 +525,8 @@ not yet known whether the path gives a finding.
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
 | Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `unstored_sample` (and the eval `stopped`) when it stays | `test_eval_retry_of_crashed_log` |
 | `eval_retry` | `_eval/eval.py:1349` | nothing | `test_eval_retry_has_no_findings` |
-| `task_retry_attempts` | `_eval/task/` | nothing | `test_task_retry_attempts_has_no_findings` |
-| `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_eval_set_retry_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`, `test_eval_set_limited_feed_retry_has_no_findings` |
+| `task_retry_attempts` | `_eval/task/` | nothing | `test_supported_setup_has_no_findings` |
+| `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_supported_setup_has_no_findings`, `test_eval_set_retry_without_cleanup_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`, `test_eval_set_limited_feed_retry_has_no_findings` |
 | Rescore with the store | `_eval/score.py:259` | nothing | `test_rescore_has_no_findings`, `test_eval_retry_of_rescored_log_has_no_findings`, `tests/_cli/test_score.py` |
 | Rescore without the store | `_eval/score.py:259` | `event_mismatch` (the new scorers span) | `test_rescore_without_store_has_findings` |
 | `inspect log exclude`, `inspect log zero`, `edit_score()` and `write_eval_log` | `_cli/log.py:567`, `_cli/log.py:630`, `log/_disposition.py`, `log/_score.py:13` | `event_mismatch` (the score edit event) per changed sample | `test_log_change_after_run` |
@@ -939,5 +939,4 @@ pytest tests/log/test_tamper_evident_store.py tests/log/test_tamper_evident_stor
 pytest --runslow -k bridge tests/log/test_tamper_evident_store.py  # needs Docker
 INSPECT_ASYNC_BACKEND=trio pytest tests/log/test_tamper_evident_store.py
 pytest tests/log/test_tamper_evident_store.py tests/log/test_tamper_evident_store_contract.py --runtrio
-pytest tests/agent/test_bridge_approval.py -k tamper_evident_store
 ```
