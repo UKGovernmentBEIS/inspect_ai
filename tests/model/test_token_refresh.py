@@ -557,6 +557,7 @@ async def test_a_key_that_expires_during_a_long_backoff_is_replaced_in_time(
         assert now < 12 * 3600, "still retrying after 12 hours"
 
     monkeypatch.setattr("inspect_ai.model._retry._sleep", sleep)
+    monkeypatch.delenv("EXPIRING_KEY", raising=False)
     for entry in ("hooks:expiring_key", "modelapi:expiring_key"):
         monkeypatch.setitem(_registry, entry, None)  # removed on teardown
     hooks("expiring_key", description="keys that expire")(Keys)
