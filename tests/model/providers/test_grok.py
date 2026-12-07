@@ -160,40 +160,31 @@ def test_grok_service_tier_requires_sdk_support(monkeypatch) -> None:
         GrokAPI(model_name="grok-4.6", api_key="test-key", service_tier="priority")
 
 
-class _AlarmTimeout(Exception):
-    """Raised when the smoke test alarm times out."""
-
-    pass
-
-
-def _alarm_handler(_signum: int, _frame: object) -> None:
-    """Signal handler that converts SIGALRM into _AlarmTimeout."""
-    raise _AlarmTimeout
-
-
 @skip_if_no_grok
 def test_grok_batch_submission_smoke() -> None:
-    """Batch submission should not be rejected immediately by Grok provider."""
-    import signal
+    """Batch submission should not be rejected immediately by Grok provider.
 
-    old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-    signal.alarm(4)
-    try:
-        eval(
-            Task(
-                dataset=[Sample(input="What is 2+2?", target="4")],
-                scorer=includes(),
-            ),
-            # grok-3-mini currently rejects this batch endpoint for some keys.
-            model="grok/grok-4-1-fast-non-reasoning",
-            batch=BatchConfig(size=1, send_delay=0, tick=0.1),
-            fail_on_error=True,
-        )
-    except _AlarmTimeout:
-        pass  # submission succeeded, batch just didn't complete
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old_handler)
+    The sample's time limit ends the wait for the batch result. It cancels the
+    wait cooperatively, so it cannot interrupt grpc's own callbacks the way an
+    exception raised from a SIGALRM handler can.
+    """
+    log = eval(
+        Task(
+            dataset=[Sample(input="What is 2+2?", target="4")],
+            scorer=includes(),
+            time_limit=4,
+        ),
+        # grok-3-mini currently rejects this batch endpoint for some keys.
+        model="grok/grok-4-1-fast-non-reasoning",
+        batch=BatchConfig(size=1, send_delay=0, tick=0.1),
+        fail_on_error=True,
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    sample = log.samples[0]
+    # the batch either completed or was still pending at the time limit
+    assert sample.error is None
+    assert sample.limit is None or sample.limit.type == "time"
 
 
 def _make_grok_batcher_and_batch(
