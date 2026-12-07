@@ -121,6 +121,7 @@ from inspect_ai.util._limit import (
     UnmeteredCallError,
     check_limits,
     check_message_limit,
+    check_usage_reported,
     record_model_cost,
     record_model_usage,
     record_turn,
@@ -1328,6 +1329,7 @@ class Model:
                         through_sidecar.mode,
                         prepared.input,
                         config.timeout,
+                        connection,
                     )
                     if through_sidecar is not None
                     else contextlib.nullcontext()
@@ -1726,7 +1728,8 @@ class Model:
         Delegates to the model provider's native compaction API when available.
         Automatically tracks token usage and enforces token and cost limits.
         Once a token, cost or turn limit has been reached, the call is refused
-        before it reaches the provider. Compaction counts no turn.
+        before it reaches the provider. Compaction counts no turn. Under a
+        cost limit, compaction whose provider reports no usage fails.
 
         Each attempt is recorded as a `ModelEvent` with `origin="compaction"`
         (inside a scorer, approver or other region whose origin is fixed, the
@@ -1854,6 +1857,9 @@ class Model:
                         compacted, usage = await self.api.compact(
                             messages, tools, config, instructions
                         )
+                        # a reply without usage under a cost limit fails the
+                        # attempt, as in generate()
+                        check_usage_reported(self, usage)
                 except Exception as ex:
                     elapsed = sample_clock() - time_start
                     billed = (
@@ -2265,6 +2271,11 @@ class Model:
             # The error that the latest `send_again` raised, if it raised one.
             # It replaces the first send's error as the attempt's error.
             sent_again_error: Exception | None = None
+            # What the latest `send_again` returned: the provider's reply to a
+            # paused call, where a sidecar's refusal output is not one.
+            sent_again_result: list[
+                ModelOutput | tuple[ModelOutput | Exception, ModelCall]
+            ] = []
 
             async def send_again() -> (
                 ModelOutput | tuple[ModelOutput | Exception, ModelCall]
@@ -2275,6 +2286,7 @@ class Model:
                 # earlier send's error.
                 nonlocal sent_again_error
                 sent_again_error = None
+                sent_again_result.clear()
                 # An operator's hard pause holds this send, as it holds an
                 # attempt's first send, because a person may answer while the
                 # pause is in effect.
@@ -2287,12 +2299,15 @@ class Model:
                     # has already ended if the provider returned its error
                     # without raising it.
                     with contextlib.ExitStack() as resend_scope:
-                        return await send(
-                            resend_scope,
-                            anyio.CancelScope()
-                            if stream_idle_timeout is not None
-                            else None,
-                        )
+                        sent_again_result[:] = [
+                            await send(
+                                resend_scope,
+                                anyio.CancelScope()
+                                if stream_idle_timeout is not None
+                                else None,
+                            )
+                        ]
+                        return sent_again_result[0]
                 except Exception as ex:
                     sent_again_error = ex
                     raise
@@ -2301,6 +2316,8 @@ class Model:
                     # this send
                     attempts.last_attempt = (time_start, sample_clock())
 
+            # whether the output is the provider's reply, not a sidecar's
+            from_provider = True
             with (
                 trace_action(logger, "Model", f"generate ({str(self)})"),
                 contextlib.ExitStack() as attempt_scope,
@@ -2351,6 +2368,7 @@ class Model:
                         raise
                     stream_observer.discard_partial_output()
                     result = refused
+                    from_provider = _is_sent_again(refused, sent_again_result)
                 except anyio.get_cancelled_exc_class():
                     # Cancellation is a BaseException, so the handler above
                     # misses it — but the event must not stay pending forever
@@ -2405,6 +2423,7 @@ class Model:
                 )
                 if refused is not None:
                     stream_observer.discard_partial_output()
+                    from_provider = _is_sent_again(refused, sent_again_result)
                     if isinstance(refused, tuple):
                         # The paused call's result, with the `ModelCall` of
                         # the send that returned it. The attempt ends when
@@ -2441,6 +2460,14 @@ class Model:
                     status_code=status_code_of(output),
                     provider_message=str(output),
                 ) from output
+
+            if from_provider:
+                try:
+                    check_usage_reported(self, output.usage, output._rejection)
+                except UnmeteredCallError as ex:
+                    stream_observer.discard_partial_output()
+                    complete(ex, call)
+                    raise
 
             output = derive_recorded_functions(output)
 
@@ -2543,7 +2570,8 @@ class Model:
         return model_output, event
 
     def should_retry(self, ex: BaseException) -> bool:
-        # refused before its request was sent, and refused again on a retry
+        # a call a cost limit cannot meter: refused before dispatch, or a
+        # reply without usage
         if isinstance(ex, UnmeteredCallError):
             return False
         # `str(self)` requires registry info, which a hand-constructed
@@ -3098,6 +3126,14 @@ async def _refused_or_complete(
         if isinstance(event, ModelEvent) and event.pending:
             complete_with_error()
         raise
+
+
+def _is_sent_again(
+    refused: ModelOutput | tuple[ModelOutput | Exception, ModelCall],
+    sent_again_result: list[ModelOutput | tuple[ModelOutput | Exception, ModelCall]],
+) -> bool:
+    """Whether a sidecar's result for a failed attempt is the provider's reply to a resend of a paused call, rather than a refusal output the sidecar produced."""
+    return bool(sent_again_result) and refused is sent_again_result[0]
 
 
 def _bridged() -> bool:

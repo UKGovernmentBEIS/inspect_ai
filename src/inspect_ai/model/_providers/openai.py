@@ -37,15 +37,17 @@ from .._model import CompactionResponseUnusable, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import ModelOutput, ModelUsage, ServedModelUsage
 from .._openai import (
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
     is_latest_model,
-    is_o_series_model,
     openai_classify_retry,
     openai_media_filter,
     openai_should_retry,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._openai_responses import (
@@ -738,7 +740,7 @@ class OpenAIAPI(ModelAPI):
         """Model name used for looking up model input tokens (context window)."""
         # codename/predeployment models alias to the current frontier so the
         # context window / token accounting match (bump when a newer frontier
-        # ships). Mirrors Anthropic's is_claude_latest() aliasing.
+        # ships). The Anthropic provider does the same for an unlisted release.
         if self.is_latest():
             return FRONTIER_MODELS["openai"]
         return super().input_tokens_name()

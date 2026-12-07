@@ -66,10 +66,17 @@ Running earlier wastes builds if review rounds change the injectable source.
    won't write it.
 2. **Get a checkout of the PR's head branch** (a git worktree is ideal;
    `gh pr checkout <N>` for a fork PR) at the PR's current head commit — the
-   wizard refuses to run otherwise. Offer to set this up.
+   wizard refuses to run otherwise. Offer to set this up. The local branch
+   name must equal the PR's head branch name: the wizard finds the PR with
+   `gh pr list --head <branch>` and pushes with a bare `git push`. A worktree
+   branch with a different name (for example, one with an added suffix)
+   stops the wizard at its first stage.
 3. **Run the wizard** from that checkout's repo root:
    `scripts/release-sandbox-tools.sh --auto` (add `--dry-run` to get the CI
-   build without publishing anything). The wizard itself checks
+   build without publishing anything; a dry run leaves `SHA256SUMS` modified
+   in the working tree, so restore it with
+   `git checkout -- src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS`).
+   The wizard itself checks
    preconditions (branch, PR approval, head commit, version bump, and that
    merging upstream main as of its last fetch leaves the build inputs
    unchanged), dispatches
@@ -82,7 +89,9 @@ Running earlier wastes builds if review rounds change the injectable source.
    same commit is reused, so stopping and re-running (or dry-run then real
    run) is cheap. If the build fails on a flake, re-run the wizard, which
    dispatches a new build; don't use GitHub's re-run buttons, since only a
-   run that succeeded on its first attempt counts.
+   run that succeeded on its first attempt counts. To read what the
+   approver reads (the publish run's `check` job summary) from a shell, use
+   the `check` job's log; RELEASING.md step 5 gives the commands.
 4. **Confirm CI goes green.** The digest push triggers a fresh run; watch
    `slow-tool-tests-release` pass. If the wizard ended without pushing the
    digests (its closing summary lists the commit as still to do), commit the
