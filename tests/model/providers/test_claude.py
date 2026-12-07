@@ -68,6 +68,11 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-4-opus-20250514", ClaudeModel("opus", 4, 0)),
         ("claude-4.5-sonnet", ClaudeModel("sonnet", 4, 5)),
         ("claude-4-5-haiku", ClaudeModel("haiku", 4, 5)),
+        # any capitalization, as in an Azure deployment name
+        ("Claude-4-0-Sonnet-2411", ClaudeModel("sonnet", 4, 0)),
+        ("Claude-Opus-4-8", ClaudeModel("opus", 4, 8)),
+        # a Claude 3 alias with no line after the version
+        ("claude-3-7-20250219", ClaudeModel(None, 3, 7)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
         ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
@@ -78,10 +83,11 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-fable-5-2-claude-code-5", ClaudeModel("fable", 5, 2)),
         ("claude-code-1-claude-code-2", ClaudeModel("code", 2, 0)),
         ("claude-opus-4-5-pool-claude-opus-4.8", ClaudeModel("opus", 4, 8)),
-        # a version this table lists no release for
-        ("claude-3-6-sonnet", ClaudeModel(None, 3, 6)),
+        # a version-first token with no known line doesn't hide a release
+        ("claude-opus-5-5-claude-4-pool", ClaudeModel("opus", 5, 5)),
         # not a release name
         ("claude-mythos-preview", None),
+        ("claude-3-6-sonnet", None),
         ("claude-opus-4x", None),
         ("some-other-model", None),
     ],

@@ -251,6 +251,7 @@ from ._claude import (
     is_thinking,
     parse_claude_model,
     resolve_thinking,
+    standard_claude_name,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -1959,6 +1960,16 @@ class AnthropicAPI(ModelAPI):
             name = strip_bedrock_cross_region(name)
         return f"anthropic/{name}"
 
+    @override
+    def model_family(self) -> str:
+        """The family name in the form the Claude API writes it.
+
+        Every check of the name in this provider reads this, so a dotted or
+        version-first name (see `standard_claude_name`) is one release to all
+        of them.
+        """
+        return standard_claude_name(super().model_family())
+
     def input_tokens_name(self) -> str:
         """Model name used for looking up model input tokens."""
         from inspect_ai.model._model_info import _get_model_info_direct
@@ -1980,7 +1991,8 @@ class AnthropicAPI(ModelAPI):
             # database below.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         else:
-            return super().input_tokens_name()
+            # the model database lists names as the Claude API writes them
+            return standard_claude_name(super().input_tokens_name())
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
