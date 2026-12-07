@@ -1,4 +1,7 @@
-"""MCP stdio server that lists its tools over several pages (mcp 2.x low-level API)."""
+"""MCP stdio server that lists its tools over several pages (mcp 2.x low-level API).
+
+The second page's cursor is an empty string, which is a valid cursor.
+"""
 
 import importlib
 from typing import Any
@@ -8,8 +11,8 @@ from mcp import types
 from mcp.server.stdio import stdio_server
 
 PAGES: dict[str | None, tuple[list[str], str | None]] = {
-    None: (["search", "fetch"], "page-2"),
-    "page-2": (["delete"], "page-3"),
+    None: (["search", "fetch"], ""),
+    "": (["delete"], "page-3"),
     "page-3": (["rename"], None),
 }
 

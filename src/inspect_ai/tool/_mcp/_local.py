@@ -263,11 +263,13 @@ class MCPServerLocalSession(MCPServer):
             cursor: str | None = None
             while True:
                 result = await session.list_tools(
-                    params=PaginatedRequestParams(cursor=cursor) if cursor else None
+                    params=PaginatedRequestParams(cursor=cursor)
+                    if cursor is not None
+                    else None
                 )
                 tools.extend(result.tools)
                 cursor = result_next_cursor(result)
-                if not cursor:
+                if cursor is None:
                     return tools
                 if cursor in seen_cursors:
                     raise RuntimeError(

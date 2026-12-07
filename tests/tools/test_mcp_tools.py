@@ -159,7 +159,11 @@ def _local_session(name: str) -> Any:
     ("pages", "expected_tools", "expected_cursors"),
     [
         ({None: (["a", "b"], None)}, ["a", "b"], [None]),
-        ({None: (["a"], "")}, ["a"], [None]),
+        (
+            {None: (["a"], ""), "": (["b"], "c2"), "c2": (["c"], None)},
+            ["a", "b", "c"],
+            [None, "", "c2"],
+        ),
         (
             {None: (["a"], "c1"), "c1": ([], "c2"), "c2": (["b"], None)},
             ["a", "b"],
@@ -180,11 +184,14 @@ async def test_mcp_list_tools_requests_each_cursor_once(
 
 
 @skip_if_no_mcp_package
-async def test_mcp_list_tools_stops_on_repeated_cursor() -> None:
-    session = _PagedSession({None: (["a"], "c1"), "c1": (["b"], "c1")})
-    with pytest.raises(RuntimeError, match="repeated the tools/list cursor 'c1'"):
+@pytest.mark.parametrize("cursor", ["c1", ""])
+async def test_mcp_list_tools_stops_on_repeated_cursor(cursor: str) -> None:
+    session = _PagedSession({None: (["a"], cursor), cursor: (["b"], cursor)})
+    with pytest.raises(
+        RuntimeError, match=f"repeated the tools/list cursor {cursor!r}"
+    ):
         await _local_session("looping")._list_tools(cast(Any, session))
-    assert session.cursors == [None, "c1"]
+    assert session.cursors == [None, cursor]
 
 
 def _flatten_exc(exc: BaseException) -> list[BaseException]:
