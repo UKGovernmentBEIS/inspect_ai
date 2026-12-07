@@ -149,7 +149,7 @@ class ResticIncrementalStrategy(SandboxSnapshotStrategy):
         )
         # `restore` sends the whole repo into the sandbox, where root can
         # read the password from a restic process's environment
-        if ctx.from_source:
+        if ctx.purge_discarded:
             await prune_unreferenced_data(host_restic, ctx.storage_dir, ctx.secret)
 
     async def _host_restic(self) -> Path:

@@ -216,8 +216,11 @@ Supporting types:
   owned entirely by the strategy — the core never reads inside it);
   the per-sample secret (today's restic password, reusable as a
   generic capture secret); whether this attempt is a resume
-  (`resuming`); the resolved `AsyncFilesystem`; trace/log helpers.
-  Frozen per (sandbox, attempt); constructed by the core.
+  (`resuming`); whether `discard_orphans` also deletes the stored data
+  that only the dropped snapshots reference (`purge_discarded`, set
+  only by the checkpoint source seed, §4.5); the resolved
+  `AsyncFilesystem`; trace/log helpers. Frozen per (sandbox, attempt);
+  constructed by the core.
 - **`CommittedSnapshot`** — `(checkpoint_id, details)` pairs from the
   committed checkpoint files that survive the retention policy (§4.4),
   so `apply_retention` never has to re-derive commit state.
@@ -346,6 +349,14 @@ internal ordering). Consequences for a strategy:
 - Retained snapshots are durable at this attempt's destination before
   any agent work runs, by construction: the startup copy put them
   there.
+- A checkpoint source (`CheckpointConfig.source`) seeds one sample's
+  dirs from a checkpoint of another eval's sample through
+  `_source_seed`, also before the new log is first written. The seed
+  copies the source sample dir into a host-local work dir, cut at the
+  chosen checkpoint, and trims the host repo and each storage area
+  there (`discard_orphans` with `purge_discarded`) before they reach the
+  destination, so hydration still never writes prior state: it restores
+  a seeded dir as it restores a retry's copy.
 
 ### 4.6 Security requirements (Protocol docstring, normative)
 
@@ -830,8 +841,10 @@ blocks it.
 to `apply_retention`: periodically start a fresh repo generation
 (`.../gen-K/`), take one full backup into it, and delete the previous
 generation wholesale once a checkpoint committed against the new one —
-reclaiming space without ever running `restic prune` (whose pack-file
-rewrites the ship-once egress protocol cannot tolerate). Pure
+reclaiming space without running `restic prune` (whose pack-file
+rewrites the ship-once egress protocol cannot tolerate) on any repo the
+protocol ships. The one prune, the checkpoint source seed's (§4.5),
+runs in its private work dir before any ship-once state exists. Pure
 implementation work inside one strategy; no interface change, which is
 itself a test that the Phase 1 boundary was drawn correctly.
 

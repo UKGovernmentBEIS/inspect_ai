@@ -7,7 +7,6 @@ import io
 import logging
 import os
 import shutil
-import tempfile
 import time
 import uuid
 from contextlib import AbstractAsyncContextManager, contextmanager, suppress
@@ -1626,9 +1625,8 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         An s3 → s3 pair copies server-side (single `CopyObject` — capped
         at 5GB per object by S3, well above any file this codebase
         copies; restic pack files top out at 128MiB). A local
-        destination's parent directory must already exist. A non-s3
-        remote (gs://, az://, ...) to s3 copy spools through a temporary
-        file. Only a remote to non-s3 remote copy buffers the file
+        destination's parent directory must already exist. Pairs
+        involving a non-s3 remote (gs://, az://, ...) buffer the file
         through memory — never `to_thread` over fsspec's own event-loop
         thread (deadlock hazard; see AGENTS.md), and fine for the file
         sizes above.
@@ -1669,16 +1667,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         elif src_local:
             with open(local_path(source), "rb") as f:
                 await self.write_file_streaming(destination, f)
-        elif dst_s3:
-            # non-s3 remote -> s3: spool through a temp file, not memory
-            with tempfile.TemporaryDirectory() as spool:
-                spooled = os.path.join(spool, "spool")
-                await self.get_file(source, spooled)
-                with open(spooled, "rb") as f:
-                    await self.write_file_streaming(destination, f)
         else:
-            # a non-s3 remote is the destination: buffer through memory
-            # using the per-scheme read/write paths
+            # a non-s3 remote is involved on at least one side: buffer
+            # through memory using the per-scheme read/write paths
             await self.write_file(destination, await self.read_file(source))
 
     async def delete_file(self, filename: str) -> None:

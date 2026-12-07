@@ -34,6 +34,19 @@ def create_strategy(config: SnapshotStrategyConfig) -> SandboxSnapshotStrategy:
     raise ValueError(f"unknown snapshot strategy config: {config!r}")
 
 
+def create_strategy_named(name: str) -> SandboxSnapshotStrategy:
+    """Construct a strategy instance from its recorded name.
+
+    Raises:
+        ValueError: ``name`` is not in ``KNOWN_STRATEGY_NAMES``.
+    """
+    if name == STRATEGY_RESTIC:
+        return ResticIncrementalStrategy()
+    if name == STRATEGY_ARCHIVE:
+        return ArchiveStrategy()
+    raise ValueError(f"unknown snapshot strategy {name!r}")
+
+
 def strategy_storage_subpath(strategy_name: str, sandbox_name: str) -> str:
     """Storage-area subpath under the sample root for one (sandbox, strategy).
 

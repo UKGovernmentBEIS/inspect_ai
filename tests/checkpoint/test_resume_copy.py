@@ -7,16 +7,20 @@ failed copy means no log and the next retry falls back — which is why
 these tests only assert copy behavior. The s3 legs of the underlying
 copy helpers are covered in ``test_fs_copy_s3.py``.
 
-``copy_source_payload`` copies one sample's checkpoints dir in another
-eval into this eval's checkpoints dir once per epoch, leaving out the
-checkpoint files above the chosen checkpoint, and gives each copy a
-``source.json`` record of where it came from. Resume detection reads
-that record to tell a resume from the source from a retry.
+``_source_seed.seed_from_source`` copies one sample's checkpoints dir in
+another eval into this eval's checkpoints dir once per epoch, leaving
+out the checkpoint files above the chosen checkpoint, and gives each
+copy a ``source.json`` record of where it came from. Resume detection
+reads that record to tell a resume from the source from a retry. The
+payloads here are placeholder files, not restic repos, so the seed's
+trim is stubbed out except in the tests of its refusals; the e2e tests
+in ``test_checkpoint_source_e2e.py`` cover it on real repos.
 """
 
 from __future__ import annotations
 
 import importlib
+import shutil
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -25,11 +29,14 @@ from typing import Any
 
 import anyio
 import pytest
+from test_helpers.utils import skip_if_trio
 
 import inspect_ai.util._checkpoint._resume_copy as resume_copy
+import inspect_ai.util._checkpoint._source_seed as _source_seed
 from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.util import CheckpointSource
+from inspect_ai.util._checkpoint._layout import staging_dir
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     read_source_record,
@@ -40,9 +47,11 @@ from inspect_ai.util._checkpoint._layout.schemas import (
     CheckpointSourceRecord,
     SnapshotDetails,
 )
-from inspect_ai.util._checkpoint._resume_copy import (
-    copy_resume_payloads,
-    copy_source_payload,
+from inspect_ai.util._checkpoint._layout.staging_dir import sample_staging_dir
+from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
+from inspect_ai.util._checkpoint._source_seed import (
+    seed_from_source,
+    trim_to_committed,
 )
 from inspect_ai.util._checkpoint.resume import resolve_resume_checkpoint
 
@@ -51,6 +60,22 @@ S3_BUCKET = "s3://test-bucket"
 _MemoryFileSystem: Any = importlib.import_module(
     "fsspec.implementations.memory"
 ).MemoryFileSystem
+
+
+@pytest.fixture(autouse=True)
+def _no_trim(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def skip(sample_root: str) -> None:
+        return None
+
+    monkeypatch.setattr(_source_seed, "trim_to_committed", skip)
+
+
+@pytest.fixture(autouse=True)
+def _staging_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Staging dirs under this test's tmp dir, not the cache dir parallel tests share."""
+    monkeypatch.setattr(
+        staging_dir, "inspect_cache_dir", lambda subdir: tmp_path / "cache" / subdir
+    )
 
 
 def _checkpoint_json(checkpoint_id: int) -> str:
@@ -262,10 +287,11 @@ async def test_copies_to_every_epoch_cut_at_checkpoint(tmp_path: Path) -> None:
     source_dir = _build_source(tmp_path)
     dest = str(tmp_path / "new.checkpoints")
 
-    resolved = await copy_source_payload(
+    resolved = await seed_from_source(
         source=_src(tmp_path, checkpoint_id=3),
         destination_eval_dir=dest,
         epochs=[1, 2, 3],
+        log_location=str(tmp_path / "new.eval"),
     )
 
     assert resolved == 3
@@ -292,8 +318,11 @@ async def test_latest_when_checkpoint_id_omitted(tmp_path: Path) -> None:
     _build_source(tmp_path)
     dest = str(tmp_path / "new.checkpoints")
 
-    resolved = await copy_source_payload(
-        source=_src(tmp_path), destination_eval_dir=dest, epochs=[1]
+    resolved = await seed_from_source(
+        source=_src(tmp_path),
+        destination_eval_dir=dest,
+        epochs=[1],
+        log_location=str(tmp_path / "new.eval"),
     )
 
     assert resolved == 5
@@ -309,8 +338,11 @@ async def test_latest_skips_a_torn_newest_checkpoint(tmp_path: Path) -> None:
     (source_dir / "ckpt-00005.json").write_text("{")
     dest = str(tmp_path / "new.checkpoints")
 
-    resolved = await copy_source_payload(
-        source=_src(tmp_path), destination_eval_dir=dest, epochs=[1]
+    resolved = await seed_from_source(
+        source=_src(tmp_path),
+        destination_eval_dir=dest,
+        epochs=[1],
+        log_location=str(tmp_path / "new.eval"),
     )
 
     assert resolved == 4
@@ -325,10 +357,11 @@ async def test_missing_checkpoint_id_raises(tmp_path: Path) -> None:
     dest = tmp_path / "new.checkpoints"
 
     with pytest.raises(ValueError, match=r"checkpoint 9 not found in .*s1__1"):
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path, checkpoint_id=9),
             destination_eval_dir=str(dest),
             epochs=[1],
+            log_location=str(tmp_path / "new.eval"),
         )
     assert not dest.exists()
 
@@ -338,10 +371,11 @@ async def test_torn_checkpoint_file_raises(tmp_path: Path) -> None:
     (source_dir / "ckpt-00003.json").write_text("{")
 
     with pytest.raises(ValueError, match=r"checkpoint 3 in .*s1__1 does not parse"):
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path, checkpoint_id=3),
             destination_eval_dir=str(tmp_path / "new.checkpoints"),
             epochs=[1],
+            log_location=str(tmp_path / "new.eval"),
         )
 
 
@@ -349,10 +383,11 @@ async def test_source_with_no_committed_checkpoint_raises(tmp_path: Path) -> Non
     _build_source(tmp_path, checkpoint_ids=[])
 
     with pytest.raises(ValueError, match=r"no committed checkpoint in .*s1__1"):
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path),
             destination_eval_dir=str(tmp_path / "new.checkpoints"),
             epochs=[1],
+            log_location=str(tmp_path / "new.eval"),
         )
 
 
@@ -360,10 +395,11 @@ async def test_missing_source_epoch_raises(tmp_path: Path) -> None:
     _build_source(tmp_path)
 
     with pytest.raises(ValueError, match=r"src\.checkpoints/s1__2"):
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path, epoch=2),
             destination_eval_dir=str(tmp_path / "new.checkpoints"),
             epochs=[1],
+            log_location=str(tmp_path / "new.eval"),
         )
 
 
@@ -371,10 +407,11 @@ async def test_source_is_unchanged(tmp_path: Path) -> None:
     _build_source(tmp_path)
     before = _files(tmp_path / "logs")
 
-    await copy_source_payload(
+    await seed_from_source(
         source=_src(tmp_path, checkpoint_id=3),
         destination_eval_dir=str(tmp_path / "new.checkpoints"),
         epochs=[1, 2],
+        log_location=str(tmp_path / "new.eval"),
     )
 
     assert _files(tmp_path / "logs") == before
@@ -386,10 +423,11 @@ async def test_destination_equal_to_the_source_is_refused(tmp_path: Path) -> Non
     before = _files(tmp_path / "logs")
 
     with pytest.raises(ValueError, match=r"own checkpoints dir .*src\.checkpoints"):
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path, checkpoint_id=3),
             destination_eval_dir=str(source_eval_dir),
             epochs=[1, 2],
+            log_location=str(tmp_path / "new.eval"),
         )
 
     assert _files(tmp_path / "logs") == before
@@ -407,7 +445,12 @@ async def test_source_record_of_the_source_is_not_inherited(tmp_path: Path) -> N
     dest = str(tmp_path / "new.checkpoints")
     source = _src(tmp_path, checkpoint_id=3)
 
-    await copy_source_payload(source=source, destination_eval_dir=dest, epochs=[1])
+    await seed_from_source(
+        source=source,
+        destination_eval_dir=dest,
+        epochs=[1],
+        log_location=str(tmp_path / "new.eval"),
+    )
 
     assert await read_source_record(
         sample_checkpoints_dir(dest, "s1", 1)
@@ -424,14 +467,18 @@ async def test_failed_copy_leaves_no_destination_dir(tmp_path: Path) -> None:
     # a directory where a payload file must land makes that file's copy fail
     (d / "restic" / "host" / "config").mkdir(parents=True)
 
+    log_location = str(tmp_path / "new.eval")
+
     with pytest.raises(OSError):
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path, checkpoint_id=3),
             destination_eval_dir=str(dest),
             epochs=[1, 2, 3],
+            log_location=log_location,
         )
 
     assert list(dest.iterdir()) == []
+    assert not Path(sample_staging_dir(log_location, "s1", 1)).exists()
 
 
 async def test_failed_copy_to_s3_leaves_no_object(
@@ -440,6 +487,7 @@ async def test_failed_copy_to_s3_leaves_no_object(
     """A later epoch's server-side copy failing removes every epoch's objects."""
     _build_source(tmp_path)
     dest = f"{S3_BUCKET}/{tmp_path.name}.checkpoints"
+    log_location = str(tmp_path / "new.eval")
 
     def fail_epoch_3(request: Any, **kwargs: Any) -> None:
         if "/s1__3/" in request.url:
@@ -453,13 +501,15 @@ async def test_failed_copy_to_s3_leaves_no_object(
         )
         client.meta.events.register("before-send.s3.CopyObject", fail_epoch_3)
         with pytest.raises(RuntimeError, match="injected"):
-            await copy_source_payload(
+            await seed_from_source(
                 source=_src(tmp_path, checkpoint_id=3),
                 destination_eval_dir=dest,
                 epochs=[1, 2, 3],
+                log_location=log_location,
             )
 
         assert [uri async for uri in fs.iter_files(dest, recursive=True)] == []
+    assert not Path(sample_staging_dir(log_location, "s1", 1)).exists()
 
 
 class _CountingMemoryFileSystem(_MemoryFileSystem):
@@ -532,14 +582,71 @@ async def test_a_copy_stopped_part_way_has_no_source_record(
                 scope.cancel()
 
         counting_fs.on_read = cancel_on_the_first_payload_read
-        await copy_source_payload(
-            source=source, destination_eval_dir=str(dest), epochs=[1, 2]
+        await seed_from_source(
+            source=source,
+            destination_eval_dir=str(dest),
+            epochs=[1, 2],
+            log_location=str(tmp_path / "new.eval"),
         )
 
     assert scope.cancelled_caught
     d = Path(sample_checkpoints_dir(str(dest), "s1", 1))
     assert d.is_dir()
     assert not (d / "source.json").exists()
+
+
+async def test_a_seed_into_s3_stopped_part_way_leaves_no_staging_dir(
+    tmp_path: Path, counting_fs: type[_CountingMemoryFileSystem], mock_s3: None
+) -> None:
+    source, _ = _remote_source(tmp_path, counting_fs)
+    log_location = f"{S3_BUCKET}/{tmp_path.name}.eval"
+    staging = Path(sample_staging_dir(log_location, "s1", 1))
+    staged: list[bool] = []
+
+    with anyio.CancelScope() as scope:
+
+        def cancel_on_the_first_payload_read(path: str) -> None:
+            if not path.endswith("/ckpt-00003.json"):
+                staged.append(staging.is_dir())
+                scope.cancel()
+
+        counting_fs.on_read = cancel_on_the_first_payload_read
+        await seed_from_source(
+            source=source,
+            destination_eval_dir=f"{S3_BUCKET}/{tmp_path.name}.checkpoints",
+            epochs=[1, 2],
+            log_location=log_location,
+        )
+
+    assert scope.cancelled_caught
+    # the copy was reading into the staging dir when it stopped
+    assert staged and all(staged)
+    assert not staging.exists()
+
+
+@skip_if_trio
+async def test_remote_source_into_s3_goes_through_the_work_dir(
+    tmp_path: Path,
+    counting_fs: type[_CountingMemoryFileSystem],
+    mock_s3: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, _ = _remote_source(tmp_path, counting_fs)
+    read_file = AsyncFilesystem.read_file
+
+    async def no_repo_reads(self: AsyncFilesystem, filename: str) -> bytes:
+        assert not (filename.startswith("countmem://") and "/restic/" in filename)
+        return await read_file(self, filename)
+
+    monkeypatch.setattr(AsyncFilesystem, "read_file", no_repo_reads)
+    log_location = "s3://test-bucket/logs/new.eval"
+    await seed_from_source(
+        source=source,
+        destination_eval_dir="s3://test-bucket/logs/new.checkpoints",
+        epochs=[1, 2],
+        log_location=log_location,
+    )
+    assert not Path(sample_staging_dir(log_location, "s1", 1)).exists()
 
 
 async def test_epochs_read_the_source_once(
@@ -556,8 +663,11 @@ async def test_epochs_read_the_source_once(
     }
 
     async with AsyncFilesystem() as fs:
-        await copy_source_payload(
-            source=source, destination_eval_dir=dest, epochs=[1, 2, 3]
+        await seed_from_source(
+            source=source,
+            destination_eval_dir=dest,
+            epochs=[1, 2, 3],
+            log_location=str(tmp_path / "new.eval"),
         )
         copies = []
         for epoch in (1, 2, 3):
@@ -582,10 +692,11 @@ async def test_sample_id_needing_encoding(tmp_path: Path) -> None:
     _build_source(tmp_path, segment=f"{sample_dir_segment('a/b')}__1")
     dest = str(tmp_path / "new.checkpoints")
 
-    await copy_source_payload(
+    await seed_from_source(
         source=_src(tmp_path, sample_id="a/b", checkpoint_id=3),
         destination_eval_dir=dest,
         epochs=[1],
+        log_location=str(tmp_path / "new.eval"),
     )
 
     d = Path(sample_checkpoints_dir(dest, "a/b", 1))
@@ -605,10 +716,11 @@ async def test_local_source_to_s3_destination(tmp_path: Path, mock_s3: None) -> 
     }
 
     async with AsyncFilesystem() as fs:
-        await copy_source_payload(
+        await seed_from_source(
             source=_src(tmp_path, checkpoint_id=3),
             destination_eval_dir=dest,
             epochs=[1, 2],
+            log_location=str(tmp_path / "new.eval"),
         )
 
         for epoch in (1, 2):
@@ -626,8 +738,11 @@ async def _seeded_eval_dir(tmp_path: Path) -> str:
     """This eval's checkpoints dir after seeding s1 epoch 1 from checkpoint 3."""
     _build_source(tmp_path)
     dest = str(tmp_path / "new.checkpoints")
-    await copy_source_payload(
-        source=_src(tmp_path, checkpoint_id=3), destination_eval_dir=dest, epochs=[1]
+    await seed_from_source(
+        source=_src(tmp_path, checkpoint_id=3),
+        destination_eval_dir=dest,
+        epochs=[1],
+        log_location=str(tmp_path / "new.eval"),
     )
     return dest
 
@@ -653,3 +768,35 @@ async def test_resume_origin_is_retry_without_a_record(tmp_path: Path) -> None:
     (Path(sample_checkpoints_dir(dest, "s1", 1)) / "source.json").unlink()
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
     assert resume is not None and resume.origin == "retry"
+    assert resume.source is None
+
+
+async def test_trim_refuses_a_dir_with_no_committed_checkpoint(
+    tmp_path: Path,
+) -> None:
+    source_dir = _build_source(tmp_path, checkpoint_ids=[])
+
+    with pytest.raises(ValueError, match=r"no committed checkpoint in .*s1__1"):
+        await trim_to_committed(str(source_dir))
+
+
+async def test_trim_refuses_a_dir_with_no_host_repo(tmp_path: Path) -> None:
+    source_dir = _build_source(tmp_path)
+    shutil.rmtree(source_dir / "restic" / "host")
+
+    with pytest.raises(ValueError, match=r"no host restic repo in .*s1__1"):
+        await trim_to_committed(str(source_dir))
+
+
+async def test_trim_refuses_an_unknown_strategy(tmp_path: Path) -> None:
+    source_dir = _build_source(tmp_path, checkpoint_ids=[])
+    checkpoint = Checkpoint.model_validate_json(_checkpoint_json(1))
+    checkpoint.sandboxes = {
+        "default": SnapshotDetails.model_validate(
+            dict(snapshot_id="s", size_bytes=1, duration_ms=1, strategy="nope")
+        )
+    }
+    (source_dir / "ckpt-00001.json").write_text(checkpoint.model_dump_json())
+
+    with pytest.raises(ValueError, match=r"'nope'.* in .*s1__1"):
+        await trim_to_committed(str(source_dir))

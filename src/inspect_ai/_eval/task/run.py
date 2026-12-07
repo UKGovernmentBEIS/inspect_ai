@@ -194,10 +194,8 @@ from inspect_ai.util._checkpoint._layout import (
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
 )
-from inspect_ai.util._checkpoint._resume_copy import (
-    copy_resume_payloads,
-    copy_source_payload,
-)
+from inspect_ai.util._checkpoint._resume_copy import copy_resume_payloads
+from inspect_ai.util._checkpoint._source_seed import seed_from_source
 from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
 from inspect_ai.util._checkpoint.config import (
@@ -1355,10 +1353,11 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         and (sample_source is None or not sample_source.prior_checkpoints_dir)
     ):
         try:
-            await copy_source_payload(
+            await seed_from_source(
                 source=checkpoint_source,
                 destination_eval_dir=eval_checkpoints_dir,
                 epochs=range(1, epochs + 1),
+                log_location=location,
             )
         except Exception as ex:
             raise RuntimeError(

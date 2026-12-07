@@ -17,9 +17,7 @@ events/attachments/store into the live framework state. Restore never
 writes anything a future retry needs — by the time a sample starts,
 its dir already holds the payload (the startup copy replicated every
 sample dir from the retried attempt), and resume detection never
-resolves anything but the sample's own dir. The exception is the first
-restore of a dir copied from a checkpoint source: it prunes the copied
-repos, and a remote destination is updated to match.
+resolves anything but the sample's own dir.
 
 Sample-root selection:
 
@@ -74,7 +72,7 @@ from inspect_ai.util._sandbox.context import (
 )
 from inspect_ai.util._span import current_span_id
 
-from ._host_egress import _safe_order, host_egress, seed_manifest
+from ._host_egress import seed_manifest
 from ._layout import host_context
 from ._layout._paths import sample_dir_segment
 from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
@@ -94,7 +92,7 @@ from ._layout.staging_dir import (
     host_repo_dir,
     is_remote_destination,
 )
-from ._repo_ops import drop_orphan_snapshots, prune_unreferenced_data
+from ._repo_ops import drop_orphan_snapshots
 from ._restore_scope import (
     RestoreRoots,
     enforce_home_owner,
@@ -337,10 +335,6 @@ async def hydrate(
     committed_checkpoints: list[Checkpoint] = []
     latest_checkpoint: Checkpoint | None = None
     latest_committed_id: int | None = None
-    # A dir copied from a checkpoint source still holds the data of the
-    # source's checkpoints after the chosen one; the first restore from it
-    # deletes that data (see ``SnapshotContext.from_source``).
-    from_source = resume_checkpoint is not None and resume_checkpoint.origin == "source"
     if resume_checkpoint:
         committed_checkpoints = await scan_committed_checkpoints(sample_root)
         # Resume detection parsed a committed checkpoint in this directory.
@@ -413,7 +407,6 @@ async def hydrate(
                 secret=restic_config.restic_password,
                 resuming=resume_checkpoint is not None,
                 max_snapshot_bytes=config.max_sandbox_snapshot_bytes,
-                from_source=from_source,
             ),
             paths=paths,
         )
@@ -428,7 +421,6 @@ async def hydrate(
             sample_root=sample_root,
             context_dir=sample_context_dir,
             latest_committed_id=latest_committed_id,
-            prune=from_source,
             action=action,
         )
 
@@ -452,18 +444,10 @@ async def hydrate(
         # manifest entry for it may survive.
         staging_root = Path(sample_staging)
         kept = [rel for rel in downloaded if (staging_root / rel).exists()]
-        seed_manifest(sample_staging, kept)
-        if from_source:
-            # The prunes repacked into new packs and indexes: they reach
-            # the destination before the files they replace are deleted
-            # there, so it holds a whole repo at every step.
-            await host_egress(
-                staging_dir=sample_staging, destination_dir=new_sample_checkpoints_dir
-            )
         async_fs = get_async_filesystem()
-        # reverse upload order: no index outlives the packs it lists
-        for rel in reversed(_safe_order(list(set(downloaded) - set(kept)))):
+        for rel in set(downloaded) - set(kept):
             await async_fs.delete_file(f"{new_sample_checkpoints_dir}/{rel}")
+        seed_manifest(sample_staging, kept)
 
     trace_message(
         logger, "Checkpoint", f"{verb} complete: sample={sample_id} epoch={epoch}"
@@ -491,7 +475,6 @@ async def _hydrate_host(
     sample_root: str,
     context_dir: str,
     latest_committed_id: int | None,
-    prune: bool,
     action: str,
 ) -> _HostHydrationResult:
     if resume is None:
@@ -505,8 +488,6 @@ async def _hydrate_host(
         await drop_orphan_snapshots(
             host_restic, host_repo, restic_password, latest_committed_id
         )
-    if prune:
-        await prune_unreferenced_data(host_restic, host_repo, restic_password)
     with trace_action(logger, action, "host restore"):
         await restore_repo(
             host_restic,

@@ -11,7 +11,7 @@ checkpoints dir under the eval checkpoints dir. The dir holds:
   ``sandboxes/<name>/`` (per-sandbox restic repos).
 - ``context/`` — restic backup source (host context JSON files).
 - ``source.json`` — the source record, only in a dir seeded from a
-  checkpoint source (see ``_resume_copy.copy_source_payload``).
+  checkpoint source (see ``_source_seed.seed_from_source``).
 
 The optional ``_<retry>`` suffix on the dir name is omitted until
 ``ActiveSample`` exposes the attempt index — see the TODO at the

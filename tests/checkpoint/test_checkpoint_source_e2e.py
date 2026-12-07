@@ -5,7 +5,8 @@ A ``react()`` agent counts with a host-side tool, one call per turn, under
 assistant turns. No sandbox: the host restic repo is the only snapshot,
 except in the Docker test of what a sourced sample's sandbox can reach.
 Each test starts a new eval from one of those checkpoints through
-``CheckpointConfig(source=CheckpointSource(...))``.
+``CheckpointConfig(source=CheckpointSource(...))``, except the test of the
+seed itself, which calls ``seed_from_source`` directly.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from checkpoint.transcript_store_cache import (
 )
 from inspect_ai import Task, eval, eval_retry, task, task_with
 from inspect_ai._util import asyncfiles
+from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.file import file, filesystem
 from inspect_ai.agent import as_solver, react
 from inspect_ai.dataset import Sample
@@ -88,6 +90,7 @@ from inspect_ai.util._checkpoint._layout.schemas import (
     ResticConfig,
 )
 from inspect_ai.util._checkpoint._sandbox_restic.repo import _SANDBOX_RESTIC_DIR
+from inspect_ai.util._checkpoint._source_seed import seed_from_source
 from inspect_ai.util._restic import resolve_restic
 
 MODEL = "mockllm/model"
@@ -267,6 +270,15 @@ def _assert_whole_and_pruned(
         run(copy, "recover")
         snapshots = json.loads(run(copy, "snapshots", "--json"))
     assert not [s for s in snapshots if "recovered" in (s.get("tags") or [])]
+
+
+def _download(record: str, to: Path) -> None:
+    """Copy every object under the S3 dir ``record`` into the local dir ``to``."""
+    fs = filesystem(record)
+    for uri in fs.fs.find(record):
+        rel = uri.split(f"{asyncfiles.s3_bucket_and_key(record)[1]}/", 1)[1]
+        (to / rel).parent.mkdir(parents=True, exist_ok=True)
+        fs.fs.get_file(uri, str(to / rel))
 
 
 @pytest.fixture(scope="module")
@@ -684,13 +696,13 @@ def test_source_into_a_remote_log_dir(
 
 
 @pytest.mark.slow
-def test_restore_from_a_source_prunes_the_remote_copy(
+def test_a_sourced_eval_on_s3_holds_no_later_data(
     first_log: EvalLog, mock_s3: None, unshared_async_fs: None, tmp_path: Path
 ) -> None:
-    """The prune reaches S3 whole, without the source's later data.
+    """The seeded copy on S3 is whole, without the source's later data.
 
     The first tool call fails before any checkpoint fires, so the
-    destination is as the restore left it.
+    destination is as the seed and the restore left it.
     """
     assert first_log.location is not None
     config = _source(first_log.location, sample_id=1, checkpoint_id=2)
@@ -706,12 +718,43 @@ def test_restore_from_a_source_prunes_the_remote_copy(
     assert error is not None and "count failed on call 1" in error.message
     record = _sample_dir(log)
     sample_dir = tmp_path / "sample"
-    fs = filesystem(record)
-    for uri in fs.fs.find(record):
-        rel = uri.split(f"{asyncfiles.s3_bucket_and_key(record)[1]}/", 1)[1]
-        (sample_dir / rel).parent.mkdir(parents=True, exist_ok=True)
-        fs.fs.get_file(uri, str(sample_dir / rel))
+    _download(record, sample_dir)
     _assert_whole_and_pruned(sample_dir, "restic/host", _password(record), tmp_path)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("remote", [False, True])
+async def test_seed_leaves_every_epoch_whole_and_pruned(
+    first_log: EvalLog, tmp_path: Path, remote: bool, request: pytest.FixtureRequest
+) -> None:
+    if remote:
+        if current_async_backend() == "trio":
+            pytest.skip("S3 through moto does not run under trio")
+        request.getfixturevalue("mock_s3")
+    root = f"s3://test-bucket/{tmp_path.name}" if remote else str(tmp_path)
+    dest = f"{root}/new.checkpoints"
+    assert first_log.location is not None
+    chosen = await seed_from_source(
+        source=CheckpointSource(log=first_log.location, sample_id=1, checkpoint_id=2),
+        destination_eval_dir=dest,
+        epochs=[1, 2],
+        log_location=f"{root}/new.eval",
+    )
+    assert chosen == 2
+    for epoch in (1, 2):
+        record = sample_checkpoints_dir(dest, 1, epoch)
+        local = Path(record)
+        if remote:
+            local = tmp_path / f"epoch-{epoch}"
+            _download(record, local)
+        # in a worker thread: it runs restic with `anyio.run`
+        await anyio.to_thread.run_sync(
+            _assert_whole_and_pruned,
+            local,
+            "restic/host",
+            _password(record),
+            tmp_path,
+        )
 
 
 @pytest.mark.slow
@@ -739,6 +782,12 @@ def test_retry_of_a_sourced_eval_ignores_the_source(
     # its own checkpoint 4, not the source's checkpoint 3
     assert _first_call_assistant_turns(sample) == 4
     assert _first_tool_result(sample) == "resume origin: retry"
+    _assert_whole_and_pruned(
+        Path(_sample_dir(retried)),
+        "restic/host",
+        _password(_sample_dir(retried)),
+        tmp_path,
+    )
 
 
 @pytest.mark.slow
