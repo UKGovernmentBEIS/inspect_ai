@@ -186,13 +186,13 @@ async def _refuse_once_failed() -> None:
     running monitors or recording another failure. Nothing is awaited until a
     failure is kept.
 
-    Only the solve is refused. What runs in the sample after it (scoring
-    and end hooks, task cleanup) is checked as for a sample with no failure:
-    the failure is already the sample's error, and that work releases what
-    the sample holds.
+    Only the solve is refused, from the attempt's start to its end. What the
+    sample runs before it (init hooks) and after it (scoring and end hooks,
+    task cleanup), or when it never starts, is checked as for a sample with
+    no failure: that work releases what the sample holds.
     """
     active = sample_active()
-    if active is None or active.solve_has_ended:
+    if active is None or active.started is None or active.solve_has_ended:
         return
     failure = active.sentinel_failure
     if isinstance(failure, SentinelFailure):

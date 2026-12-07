@@ -2345,6 +2345,45 @@ def test_end_hooks_run_their_tools_after_a_sentinel_failure() -> None:
     assert finished == ["attempt_end", "sample_end"]
 
 
+def test_the_end_hook_runs_its_tools_when_the_sample_never_starts() -> None:
+    from inspect_ai._util.registry import _registry
+    from inspect_ai.hooks import Hooks, SampleEnd, SampleInit, hooks
+
+    checks: list[str] = []
+    released: list[str] = []
+    finished: list[bool] = []
+
+    @hooks(name="d3_init_fails_a_check", description="a failed check, then cleanup")
+    class InitFailsACheck(Hooks):
+        async def on_sample_init(self, data: SampleInit) -> None:
+            await execute_tools([counted_call("at_init", 1, 2)], [counted_addition([])])
+
+        async def on_sample_end(self, data: SampleEnd) -> None:
+            await execute_tools(
+                [counted_call("at_end", 3, 4)], [counted_addition(released)]
+            )
+            finished.append(True)
+
+    try:
+        task = Task(
+            # the setup script fails, so the attempt never starts
+            dataset=[Sample(input="What is 1 + 1?", target="2", setup="exit 1")],
+            solver=d3_generates_once(),
+            sandbox="local",
+            sentinel=[d3_fails_once(checks)],
+        )
+        log = eval(task, model="mockllm/model")[0]
+    finally:
+        _registry.pop("hooks:d3_init_fails_a_check", None)
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "sentinel denied" not in sample.error.message
+    assert checks == ["counted_addition", "counted_addition"]
+    assert released == ["3+4"]
+    assert finished == [True]
+
+
 def test_a_sentinel_failure_in_an_attempt_start_hook_cancels_the_attempt() -> None:
     from inspect_ai._util.registry import _registry
     from inspect_ai.hooks import Hooks, SampleAttemptStart, hooks
