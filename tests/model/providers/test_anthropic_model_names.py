@@ -13,22 +13,22 @@ from inspect_ai.model._providers._claude import (
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 
 
-def _release(model_name: str) -> tuple[int, int | None] | None:
-    """The (major, minor) of the listed release a name reads as, or None.
-
-    None for a name the capability table lists no release for: the provider
-    then assumes a row (see `ClaudeCapabilities.unlisted`).
-    """
+def _check_release(model_name: str, major: int, minor: int | None = None) -> None:
+    """`model_name` reads as the listed release `major`.`minor` (any minor if None)."""
     model = parse_claude_model(model_name)
+    assert model is not None and model.major == major
+    if minor is not None:
+        assert model.minor == minor
     caps = claude_capabilities(model)
-    provider_caps = AnthropicAPI(
-        model_name=model_name, api_key="test-key"
-    ).claude_capabilities()
-    if model is None or caps is None or caps.unlisted:
-        assert provider_caps.unlisted
-        return None
-    assert provider_caps is caps
-    return (model.major, model.minor)
+    assert caps is not None and not caps.unknown_release
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.claude_capabilities() is caps
+
+
+def _check_unknown_release(model_name: str) -> None:
+    """The table lists no release for `model_name`, so the provider assumes a row."""
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.claude_capabilities().unknown_release
 
 
 # ── Claude 3 (Haiku) ─────────────────────────────────────────────────────────
@@ -46,7 +46,7 @@ def _release(model_name: str) -> tuple[int, int | None] | None:
     ],
 )
 def test_claude_3_haiku(model_name: str) -> None:
-    assert _release(model_name) == (3, 0)
+    _check_release(model_name, 3, 0)
 
 
 # ── Claude 3.5 ────────────────────────────────────────────────────────────────
@@ -62,7 +62,7 @@ def test_claude_3_haiku(model_name: str) -> None:
     ],
 )
 def test_claude_3_5(model_name: str) -> None:
-    assert _release(model_name) == (3, 5)
+    _check_release(model_name, 3, 5)
 
 
 # ── Claude 3.7 ────────────────────────────────────────────────────────────────
@@ -75,7 +75,7 @@ def test_claude_3_5(model_name: str) -> None:
     ],
 )
 def test_claude_3_7(model_name: str) -> None:
-    assert _release(model_name) == (3, 7)
+    _check_release(model_name, 3, 7)
 
 
 # ── Claude 4.0 Sonnet ────────────────────────────────────────────────────────
@@ -97,7 +97,7 @@ def test_claude_3_7(model_name: str) -> None:
     ],
 )
 def test_claude_4_0_sonnet(model_name: str) -> None:
-    assert _release(model_name) == (4, 0)
+    _check_release(model_name, 4, 0)
 
 
 # ── Claude 4.0 Opus ──────────────────────────────────────────────────────────
@@ -119,7 +119,7 @@ def test_claude_4_0_sonnet(model_name: str) -> None:
     ],
 )
 def test_claude_4_0_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 0)
+    _check_release(model_name, 4, 0)
 
 
 # ── Claude 4.1 Opus ──────────────────────────────────────────────────────────
@@ -139,7 +139,7 @@ def test_claude_4_0_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_1_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 1)
+    _check_release(model_name, 4, 1)
 
 
 # ── Claude 4.5 Sonnet ────────────────────────────────────────────────────────
@@ -159,7 +159,7 @@ def test_claude_4_1_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_5_sonnet(model_name: str) -> None:
-    assert _release(model_name) == (4, 5)
+    _check_release(model_name, 4, 5)
 
 
 # ── Claude 4.5 Opus ──────────────────────────────────────────────────────────
@@ -179,7 +179,7 @@ def test_claude_4_5_sonnet(model_name: str) -> None:
     ],
 )
 def test_claude_4_5_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 5)
+    _check_release(model_name, 4, 5)
 
 
 # ── Claude 4.5 Haiku ─────────────────────────────────────────────────────────
@@ -199,7 +199,7 @@ def test_claude_4_5_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_5_haiku(model_name: str) -> None:
-    assert _release(model_name) == (4, 5)
+    _check_release(model_name, 4, 5)
 
 
 # ── Claude 4.6 Sonnet ────────────────────────────────────────────────────────
@@ -215,7 +215,7 @@ def test_claude_4_5_haiku(model_name: str) -> None:
     ],
 )
 def test_claude_4_6_sonnet(model_name: str) -> None:
-    assert _release(model_name) == (4, 6)
+    _check_release(model_name, 4, 6)
 
 
 # ── Claude 4.6 Opus ──────────────────────────────────────────────────────────
@@ -231,7 +231,7 @@ def test_claude_4_6_sonnet(model_name: str) -> None:
     ],
 )
 def test_claude_4_6_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 6)
+    _check_release(model_name, 4, 6)
 
 
 # ── Future models (no listed release) ─────────────────────────────────────────
@@ -275,8 +275,7 @@ def test_claude_4_6_opus(model_name: str) -> None:
     ],
 )
 def test_claude_5(model_name: str) -> None:
-    release = _release(model_name)
-    assert release is not None and release[0] == 5
+    _check_release(model_name, 5)
 
 
 # ── Future major versions (newer than Claude 5) ──────────────────────────────
@@ -291,7 +290,7 @@ def test_claude_5(model_name: str) -> None:
     ],
 )
 def test_future_major_version(model_name: str) -> None:
-    assert _release(model_name) is None
+    _check_unknown_release(model_name)
 
 
 @pytest.mark.parametrize(
@@ -305,7 +304,7 @@ def test_future_major_version(model_name: str) -> None:
 def test_future_4_minor_version(model_name: str) -> None:
     model = parse_claude_model(model_name)
     assert model is not None and model.major == 4
-    assert _release(model_name) is None
+    _check_unknown_release(model_name)
 
 
 @pytest.mark.parametrize(
@@ -318,7 +317,7 @@ def test_future_4_minor_version(model_name: str) -> None:
 def test_future_4_minor_version_opus(model_name: str) -> None:
     model = parse_claude_model(model_name)
     assert model is not None and model.major == 4
-    assert _release(model_name) is None
+    _check_unknown_release(model_name)
 
 
 # ── Claude 4.7 Opus ──────────────────────────────────────────────────────────
@@ -336,7 +335,7 @@ def test_future_4_minor_version_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_7_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 7)
+    _check_release(model_name, 4, 7)
 
 
 # ── Claude 4.8 Opus ──────────────────────────────────────────────────────────
@@ -356,7 +355,7 @@ def test_claude_4_7_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_8_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 8)
+    _check_release(model_name, 4, 8)
 
 
 # ── Claude 4.7 hypothetical non-opus variants ────────────────────────────────
@@ -372,7 +371,7 @@ def test_claude_4_8_opus(model_name: str) -> None:
     ],
 )
 def test_claude_4_7_non_opus(model_name: str) -> None:
-    assert _release(model_name) == (4, 7)
+    _check_release(model_name, 4, 7)
 
 
 @pytest.mark.parametrize(
@@ -384,4 +383,4 @@ def test_claude_4_7_non_opus(model_name: str) -> None:
     ],
 )
 def test_unknown_model(model_name: str) -> None:
-    assert _release(model_name) is None
+    _check_unknown_release(model_name)

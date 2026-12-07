@@ -2693,7 +2693,7 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     model = parse_claude_model(api.model_family())
     assert model is not None and model.major == 5
     caps = api.claude_capabilities()
-    assert caps.unlisted is False
+    assert caps.unknown_release is False
     assert isinstance(caps.thinking, AdaptiveOnly)
     assert caps.context_1m and caps.web_search_filtering
     assert caps.mid_conversation_system
@@ -5419,10 +5419,14 @@ def _text_editor_tool() -> ToolInfo:
         ("claude-3-7-sonnet-20250219", "text_editor_20250124"),
         ("claude-3-5-sonnet-20241022", "text_editor_20241022"),
         ("claude-sonnet-4-5", "text_editor_20250728"),
+        ("claude-opus-4-20250514", "text_editor_20250728"),
+        ("claude-opus-4-1", "text_editor_20250728"),
+        ("claude-opus-4-5", "text_editor_20250728"),
         ("claude-opus-4-8", "text_editor_20250728"),
         ("claude-opus-5", "text_editor_20250728"),
         # a release the provider doesn't list gets the newest version
         ("claude-saga-6", "text_editor_20250728"),
+        ("some-other-model", "text_editor_20250728"),
         # these two have no native text editor
         ("claude-3-opus-20240229", None),
         ("claude-3-5-haiku-20241022", None),

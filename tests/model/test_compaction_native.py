@@ -98,13 +98,20 @@ def test_add_edit_compaction_sets_high_trigger_1m_context_direct() -> None:
         ("claude-sonnet-4-5", 190_000),
         ("claude-haiku-4-5-20251001", 190_000),
         ("claude-sonnet-4-6", 990_000),
+        ("claude-opus-4-6", 990_000),
+        ("claude-opus-4-7", 990_000),
+        ("claude-opus-4-8", 990_000),
+        ("claude-sonnet-5", 990_000),
         ("claude-opus-5", 990_000),
         # a release the provider doesn't list is assumed to have it
+        ("claude-sonnet-4-9", 990_000),
+        ("claude-opus-4-9", 990_000),
         ("claude-saga-6", 990_000),
+        ("some-other-model", 990_000),
     ],
 )
 async def test_replayed_compaction_trigger_follows_context_window(
-    model_name: str, expected_trigger: int
+    model_name: str, expected_trigger: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A history with a compaction block is sent with a trigger just under the model's window."""
     from typing import Any
@@ -119,7 +126,7 @@ async def test_replayed_compaction_trigger_follows_context_window(
         raise Captured(request)
 
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    api._perform_request_and_continuations = capture  # type: ignore[method-assign]
+    monkeypatch.setattr(api, "_perform_request_and_continuations", capture)
     compacted = ChatMessageAssistant(
         content=[
             ContentData(

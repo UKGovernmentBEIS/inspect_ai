@@ -481,7 +481,10 @@ async def test_explicit_allowed_callers_live() -> None:
         ("claude-sonnet-4-6", {"web_search_20260209", "web_fetch_20260209"}),
         ("claude-opus-5", {"web_search_20260209", "web_fetch_20260209"}),
         # a release the provider doesn't list is assumed to take it
+        ("claude-sonnet-4-9", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-opus-4-9", {"web_search_20260209", "web_fetch_20260209"}),
         ("claude-saga-6", {"web_search_20260209", "web_fetch_20260209"}),
+        ("some-other-model", {"web_search_20260209", "web_fetch_20260209"}),
         # Vertex doesn't offer dynamic filtering
         ("vertex/claude-sonnet-4-6", {"web_search_20250305", "web_fetch_20250910"}),
         # no native web search

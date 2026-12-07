@@ -917,7 +917,7 @@ class TestGetModelInputTokens:
 
         Claude 5 detection matches any ``claude-*-5``, so a tier-named
         ``claude-opus-5-0`` or a new codename ``claude-saga-5`` is classified as
-        Claude 5 (is_claude_5) even though it is not in the database. The
+        Claude 5 even though it is not in the database. The
         input_tokens_name() fallback must still resolve such names to 1M rather
         than missing the database lookup entirely.
         """

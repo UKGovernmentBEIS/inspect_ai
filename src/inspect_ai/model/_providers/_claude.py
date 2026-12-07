@@ -72,8 +72,8 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
     `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
 
-    It reads a name as the `is_claude_*` name predicates it replaced did,
-    including where those were loose. A Claude 4 minor is one digit matched
+    It reads a name as the `AnthropicAPI.is_claude_*` methods it replaced
+    did, including where those were loose. A Claude 4 minor is one digit matched
     as a prefix, so `4-10` reads as 4.1. A Claude 4 version followed by
     anything but a dash or a date, such as the dotted `claude-sonnet-4.5`, is
     not placed.
@@ -243,8 +243,13 @@ class ClaudeCapabilities:
     mid_conversation_system: bool = False
     """Whether the model takes a `system` message after the first turn."""
 
-    unlisted: bool = False
-    """Whether the row is an assumption about a release this table doesn't list."""
+    unknown_release: bool = False
+    """Whether the provider treats the model as a new release it knows nothing of.
+
+    Set for a 4.x minor this table doesn't list and for a name that is no
+    Claude 3, 4 or 5 release. A Claude 5 line this table doesn't list is a
+    known generation and is not marked.
+    """
 
 
 _COMPUTER_2025_01 = ComputerUse("computer_20250124")
@@ -306,8 +311,10 @@ _CLAUDE_4_8 = replace(
 _OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # a 4.x minor this table doesn't list is assumed to bind thinking blocks, as
 # the newest releases do
-_CLAUDE_4_UNLISTED = replace(_CLAUDE_4_8, binding=ThinkingBinding(), unlisted=True)
-_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unlisted=True)
+_CLAUDE_4_UNLISTED = replace(
+    _CLAUDE_4_8, binding=ThinkingBinding(), unknown_release=True
+)
+_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release=True)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
@@ -383,7 +390,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     context_1m=True,
     web_search_filtering=True,
     mid_conversation_system=True,
-    unlisted=True,
+    unknown_release=True,
 )
 """What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
 

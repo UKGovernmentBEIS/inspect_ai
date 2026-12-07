@@ -1965,7 +1965,7 @@ class AnthropicAPI(ModelAPI):
 
         if "context-1m-2025-08-07" in self.betas:
             return "anthropic/claude-opus-4-6"  # 1MM
-        elif self.claude_capabilities().unlisted:
+        elif self.claude_capabilities().unknown_release:
             # Unknown future version: assume the current 1M frontier.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         elif (
