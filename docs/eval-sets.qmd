@@ -297,7 +297,7 @@ eval_set(["security", "persuasion"], log_dir="logs-suite-42")
 ```
 
 ::: {.callout-note}
-Task files from all of the directories are loaded into one Python process, and Python imports a module name only once per process. If two task directories each have their own helper module with the same name (for example `utils.py`, imported as `import utils`), tasks loaded later use the helper from the directory loaded first. To avoid this, give the helpers distinct names, put them in packages with distinct names, or run the directories separately. The same applies to `inspect eval` with task files from more than one directory.
+Task files from all of the directories are loaded into one Python process, and Python imports a module name only once per process. If two task directories each have their own helper module with the same name (for example `utils.py`, imported as `import utils`), every task uses the helper from the directory that imported it first. To avoid this, give the helpers distinct names, put them in packages with distinct names, or run each directory in its own Python process (for example, a separate `inspect eval-set` command). The same applies to `inspect eval` with task files from more than one directory.
 :::
 
 ## Listing and Filtering
