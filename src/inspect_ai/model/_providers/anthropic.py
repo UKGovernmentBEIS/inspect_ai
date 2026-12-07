@@ -17,6 +17,7 @@ from typing import (
     Tuple,
     TypeGuard,
     Union,
+    assert_never,
     cast,
 )
 
@@ -83,6 +84,9 @@ from anthropic.types import (
     WebSearchToolResultError,
 )
 from anthropic.types.beta import (
+    BetaAdvisorTool20260301Param,
+    BetaAdvisorToolResultBlock,
+    BetaAdvisorToolResultBlockParam,
     BetaBashCodeExecutionResultBlockParam,
     BetaBashCodeExecutionToolResultBlock,
     BetaBashCodeExecutionToolResultBlockParam,
@@ -181,6 +185,7 @@ from inspect_ai.tool._mcp._remote import (
     redact_anthropic_sdk_debug_log,
 )
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
+from inspect_ai.tool._tools._web_search._web_search import EXTERNAL_PROVIDERS
 from inspect_ai.util._json import (
     JSON_SCHEMA_EXTENDED_FIELDS,
     json_schema_dump,
@@ -216,8 +221,8 @@ from .._providers._anthropic_citations import (
     to_anthropic_citation,
     to_inspect_citation,
 )
-from .._reasoning import effort_to_reasoning_tokens
 from .._stream import (
+    NoStreamDataError,
     StreamReasoningEvent,
     StreamTextEvent,
     StreamToolCallEvent,
@@ -227,10 +232,23 @@ from .._stream import (
     report_model_stream_start,
 )
 from ._anthropic_batch import AnthropicBatcher
-from ._anthropic_max_tokens import (
-    ANTHROPIC_HIGH_EFFORT_MAX_TOKENS,
-    ANTHROPIC_MAX_TOKENS,
-    anthropic_effort_max_tokens,
+from ._claude import (
+    UNPLACED_CLAUDE_4,
+    UNRECOGNIZED_CLAUDE,
+    Adaptive,
+    AdaptiveOnly,
+    Budget,
+    ClaudeCapabilities,
+    Effort,
+    Off,
+    Thinking,
+    Unset,
+    accepted_effort,
+    claude_capabilities,
+    default_max_tokens,
+    is_thinking,
+    parse_claude_model,
+    resolve_thinking,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -239,7 +257,6 @@ from .util import (
     forced_tool_choice_degraded_metadata,
     is_claude_4_0_model,
     is_claude_fable_5_1_model,
-    is_claude_fable_5_2_model,
     is_claude_haiku_5_5_model,
     is_claude_opus_5_5_model,
     is_claude_sonnet_5_5_model,
@@ -968,7 +985,7 @@ class AnthropicAPI(ModelAPI):
                         )
                         resolved_choice = "auto"
                     tool_choice_degraded = resolved_choice != tool_choice
-                    if not self.is_using_extended_thinking(config):
+                    if not isinstance(self.thinking(config), Budget):
                         request["tool_choice"] = message_tool_choice(
                             resolved_choice, config
                         )
@@ -987,8 +1004,9 @@ class AnthropicAPI(ModelAPI):
                     betas.append("mcp-client-2025-04-04")
 
                 # beta param for interleaved thinking
-                if self.is_using_thinking(config) and (
-                    self.is_claude_4() or self.is_claude_5() or self.is_claude_latest()
+                if (
+                    is_thinking(self.thinking(config))
+                    and self.claude_capabilities().interleaved_thinking
                 ):
                     betas.append("interleaved-thinking-2025-05-14")
 
@@ -1026,6 +1044,10 @@ class AnthropicAPI(ModelAPI):
                     for tool in tools_param
                 ):
                     betas.append("web-fetch-2025-09-10")
+                # replayed advisor blocks need the beta
+                if _input_has_advisor(input):
+                    _check_no_pending_advisor_call(input)
+                    betas.append(ADVISOR_BETA)
 
                 # extra_body
                 if len(extra_body) > 0 or self.extra_body is not None:
@@ -1173,6 +1195,7 @@ class AnthropicAPI(ModelAPI):
         # Check for content requiring beta opt-ins before conversion
         has_compaction = _messages_contain_compaction(input)
         has_fallback = _input_has_fallback(input)
+        has_advisor = _input_has_advisor(input)
 
         # Convert to Anthropic message format
         messages = [await message_param(m) for m in input]
@@ -1215,6 +1238,8 @@ class AnthropicAPI(ModelAPI):
             }
         if has_fallback:
             betas.append(FALLBACK_BETA)
+        if has_advisor:
+            betas.append(ADVISOR_BETA)
         if betas:
             headers["anthropic-beta"] = self._beta_header_value(betas)
         if headers:
@@ -1481,7 +1506,10 @@ class AnthropicAPI(ModelAPI):
         # Fail fast with an actionable error that names `reasoning_tokens` and
         # points to `reasoning_effort`, rather than letting the request 400 with
         # a message about `budget_tokens` the caller never set.
-        if config.reasoning_tokens is not None and self.is_claude_4_7_or_later():
+        caps = self.claude_capabilities()
+        if config.reasoning_tokens is not None and isinstance(
+            caps.thinking, AdaptiveOnly
+        ):
             raise PrerequisiteError(
                 _REASONING_TOKENS_UNSUPPORTED_ERROR.format(
                     model=self.service_model_name()
@@ -1508,77 +1536,43 @@ class AnthropicAPI(ModelAPI):
             if value is not None:
                 warn_once(logger, _SAMPLING_PARAM_WARNING.format(parameter=parameter))
 
-        # effort
+        # effort (the effort adaptive thinking runs at replaces it below)
+        effort: Effort | None = accepted_effort(caps, config.effort)
         if config.effort is not None:
             betas.append("effort-2025-11-24")
-            effort = config.effort
-            if effort == "max" and not (self.is_claude_frontier()):
-                effort = "high"
-            if effort == "xhigh" and not self.is_claude_4_7_or_later():
-                effort = "high"
-            params["output_config"] = OutputConfigParam(effort=effort)  # type: ignore[typeddict-item] # (no support for 'xhigh' in sdk yet)
 
-        # some thinking-only stuff
-        if self.is_using_thinking(config):
-            reasoning_effort = self.effort_from_reasoning_effort(config)
-            if reasoning_effort is not None:
-                thinking: dict[str, Any] = dict(type="adaptive", display="summarized")
-                # reasoning_effort takes precedence over effort
-                params["output_config"] = OutputConfigParam(effort=reasoning_effort)  # type: ignore[typeddict-item]  # (no support for 'xhigh' in sdk yet)
-            else:
-                # pre-4.6 Claude: extended thinking with an explicit budget.
-                # bridged_reasoning_tokens prefers reasoning_tokens, falling
-                # back to a fixed-table translation of reasoning_effort.
-                thinking = dict(
-                    type="enabled",
-                    budget_tokens=self.bridged_reasoning_tokens(config),
-                    display="summarized",
+        thinking = resolve_thinking(caps, config)
+        match thinking:
+            case Adaptive(effort=adaptive):
+                params["thinking"] = {"type": "adaptive"} | self._thinking_display(
+                    betas
                 )
+                effort = adaptive
+            case Budget(tokens=tokens):
+                params["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": tokens,
+                } | self._thinking_display(betas)
+            case Off(type=off_type, max_effort=max_effort):
+                params["thinking"] = {"type": off_type}
+                if max_effort is not None and effort in ("xhigh", "max"):
+                    warn_once(
+                        logger,
+                        _DISABLED_THINKING_EFFORT_WARNING.format(
+                            model=self.service_model_name()
+                        ),
+                    )
+                    effort = max_effort
+            case Unset():
+                pass
+            case _:
+                assert_never(thinking)
 
-            # set thinking (remove 'display' for full-thinking). the beta may
-            # arrive via per-request betas or as a client default header.
-            full_thinking_beta = "dev-full-thinking-2025-05-14"
-            if (
-                full_thinking_beta in betas
-                or full_thinking_beta in self._client_default_betas()
-            ):
-                thinking.pop("display", None)
-            params["thinking"] = thinking
+        if is_thinking(thinking) and max_tokens > 8192:
+            betas.append("output-128k-2025-02-19")
 
-            if max_tokens > 8192:
-                betas.append("output-128k-2025-02-19")
-
-        elif config.reasoning_effort == "none" and self._supports_disabling_thinking():
-            # Claude 4.7+ (incl. Sonnet 5, Opus 5, Haiku 5.5) run adaptive thinking by
-            # default, so `reasoning_effort="none"` must explicitly disable it.
-            # Pre-4.7 models default to no thinking, so omitting the field
-            # already suffices. Sonnet 5.5 rejects `disabled` and names
-            # `between_tools` (no up-front thinking) as its lowest setting.
-            params["thinking"] = {
-                "type": "between_tools"
-                if self.is_claude_sonnet_5_5_or_later()
-                else "disabled"
-            }
-            # Opus 5, Sonnet 5.5, and Haiku 5.5 return a 400 for turned-off
-            # thinking combined with effort above `high` (Opus 4.8 and Sonnet 5
-            # accept the combination).
-            output_config = params.get("output_config")
-            if (
-                (
-                    self.is_claude_opus_5()
-                    or self.is_claude_sonnet_5_5_or_later()
-                    or self.is_claude_haiku_5_5_or_later()
-                )
-                and isinstance(output_config, dict)
-                and output_config.get("effort") in ("xhigh", "max")
-            ):
-                warn_once(
-                    logger,
-                    _DISABLED_THINKING_EFFORT_WARNING.format(
-                        model=self.service_model_name()
-                    ),
-                )
-                params["output_config"] = OutputConfigParam(effort="high")
+        if effort is not None:
+            params["output_config"] = OutputConfigParam(effort=effort)
 
         # config that applies to all models
         if config.stop_seqs is not None:
@@ -1610,9 +1604,7 @@ class AnthropicAPI(ModelAPI):
                     "fallback_models is not supported with the Anthropic "
                     "Batches API and will be ignored.",
                 )
-            elif self.is_claude_haiku_5_5_or_later():
-                # Haiku 5.5 publishes no allowed_fallback_models and rejects
-                # the `fallbacks` param with a 400
+            elif caps.fallback is None:
                 warn_once(
                     logger,
                     f"fallback_models is not supported by the model "
@@ -1636,110 +1628,45 @@ class AnthropicAPI(ModelAPI):
         # return config
         return params, extra_body, headers, betas
 
+    def claude_capabilities(self) -> ClaudeCapabilities:
+        """What the configured model supports.
+
+        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
+        models work without a package update. A Claude 4 name whose version
+        can't be read gets `UNPLACED_CLAUDE_4`.
+        """
+        caps = claude_capabilities(parse_claude_model(self.model_family()))
+        if caps is not None:
+            return caps
+        return UNPLACED_CLAUDE_4 if self.is_claude_4() else UNRECOGNIZED_CLAUDE
+
+    def thinking(self, config: GenerateConfig) -> Thinking:
+        """What `config` asks of the configured model's thinking."""
+        return resolve_thinking(self.claude_capabilities(), config)
+
+    def _thinking_display(self, betas: list[str]) -> dict[str, str]:
+        """The `display` field of a thinking config.
+
+        Summarized, unless the full-thinking beta is on. The beta may arrive
+        via per-request betas or as a client default header.
+        """
+        full_thinking_beta = "dev-full-thinking-2025-05-14"
+        if (
+            full_thinking_beta in betas
+            or full_thinking_beta in self._client_default_betas()
+        ):
+            return {}
+        return {"display": "summarized"}
+
     @override
     def max_tokens(self) -> int | None:
-        # Anthropic requires you to explicitly specify max_tokens (most others
-        # set it to the maximum allowable output tokens for the model).
-        # Claude 4 models currently have maxes of 32k (Opus 4 and 4.1) or
-        # 64k (Sonnet 4 and 4.5 and Haiku 4.5). Claude 3.0 maxes at 4k and
-        # Claude 3.5 at 8k (3.7 Sonnet can go all the way to 128k since we
-        # automatically include the header that enables that features).
-        # Therefore, we use 4k as the default for Claude 3 and 3.5 and
-        # 32,000 as the default for everything else.
-        if self.is_claude_3() or self.is_claude_3_5():
-            return 4096
-        else:
-            return ANTHROPIC_MAX_TOKENS
+        # Anthropic requires max_tokens (most others default to the model's
+        # maximum output)
+        return self.claude_capabilities().max_tokens
 
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
-        max_tokens = cast(int, self.max_tokens())
-        if self.is_thinking_model():
-            reasoning_effort = self.effort_from_reasoning_effort(config)
-            if reasoning_effort is not None:
-                # xhigh/max sized to reach the migration-guide floor of 64k
-                # on top of the 32k base for thinking models.
-                max_tokens = max_tokens + anthropic_effort_max_tokens(reasoning_effort)
-            else:
-                # pre-4.6 path: size for explicit reasoning_tokens, or for
-                # the bridged effort->tokens translation when only effort is set.
-                bridged = self.bridged_reasoning_tokens(config)
-                if bridged is not None:
-                    max_tokens = max_tokens + bridged
-
-        # migration-guide floor: xhigh/max effort wants ≥64k max_tokens
-        # (model caps below will still clamp on older models)
-        if config.effort in ("xhigh", "max"):
-            max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
-
-        # apply caps after bumping for reasoning
-        if self.is_claude_frontier() and self.is_claude_4_opus():
-            # Opus 4.6+ (and future 4.x minor opus versions)
-            max_tokens = min(max_tokens, 128000)
-        elif self.is_claude_5() or (self.is_claude_latest() and not self.is_claude_4()):
-            # Claude 5+ and future major versions: assume opus-class limits
-            max_tokens = min(max_tokens, 128000)
-        elif self.is_claude_4_5() or self.is_claude_frontier():
-            # All other 4.5 / 4.6+ non-opus models (incl. future 4.x minor versions)
-            max_tokens = min(max_tokens, 64000)
-        elif self.is_claude_4_opus():
-            max_tokens = min(max_tokens, 32000)
-        elif self.is_claude_3_7():
-            max_tokens = min(max_tokens, 128000)
-        else:
-            max_tokens = min(max_tokens, 64000)
-
-        return max_tokens
-
-    def is_using_thinking(self, config: GenerateConfig) -> bool:
-        return self.is_thinking_model() and (
-            (self.bridged_reasoning_tokens(config) is not None)
-            or (self.effort_from_reasoning_effort(config) is not None)
-        )
-
-    def is_using_extended_thinking(self, config: GenerateConfig) -> bool:
-        """Whether the request uses extended thinking (`budget_tokens`).
-
-        Pre-4.6 Claude, and 4.6 with `reasoning_tokens` but no
-        `reasoning_effort`, use extended thinking; otherwise thinking is
-        adaptive (`effort`). Matches the `thinking` type chosen in
-        `completion_config`.
-        """
-        return (
-            self.is_using_thinking(config)
-            and self.effort_from_reasoning_effort(config) is None
-        )
-
-    def _supports_disabling_thinking(self) -> bool:
-        """Whether `reasoning_effort="none"` should send a thinking-off config.
-
-        Claude 4.7+ (Opus 4.7/4.8, Sonnet 5, Opus 5, Haiku 5.5) run adaptive
-        thinking by default and accept `disabled` to turn it off (on Opus 5 and
-        Haiku 5.5 only at effort `high` or below — see completion_config).
-        Sonnet 5.5 rejects `disabled`
-        but accepts `between_tools`, which turns off up-front thinking.
-        Fable/Mythos 5 and Opus 5.5 always think and reject `disabled` (400),
-        so `"none"` leaves thinking on for them (the field is omitted).
-        """
-        if not self.is_claude_4_7_or_later():
-            # pre-4.7 models default to no thinking, so `"none"` is honored by
-            # simply omitting the `thinking` field
-            return False
-        if not self.is_claude_5():
-            # Opus 4.7 / 4.8 (and future 4.x minors)
-            return True
-        if self.is_claude_opus_5_5_or_later():
-            # unlike Opus 5, Opus 5.5 can't disable thinking at any effort
-            return False
-        # Claude 5: only tier-named models accept `disabled`. Fable/Mythos also
-        # always think but reject `disabled` (400) — as do unknown codename
-        # Claude 5 models, which are assumed to follow Fable rather than the
-        # tier-named (opus/sonnet) models and Haiku 5.5.
-        return (
-            self.is_claude_sonnet_5()
-            or self.is_claude_opus_5()
-            or self.is_claude_haiku_5_5_or_later()
-        )
+        return default_max_tokens(self.claude_capabilities(), config)
 
     def apply_thinking_block_binding(
         self, request: dict[str, Any], betas: list[str]
@@ -1815,36 +1742,12 @@ class AnthropicAPI(ModelAPI):
             return "auto"
         return tool_choice
 
-    def bridged_reasoning_tokens(self, config: GenerateConfig) -> int | None:
-        """Effective `budget_tokens` for pre-4.6 Claude (uses extended thinking).
-
-        Explicit `reasoning_tokens` wins; otherwise `reasoning_effort` is
-        translated via the shared fixed-table bridge. Frontier Claude uses
-        adaptive thinking with `effort` and ignores this path (returns None).
-
-        Note: `reasoning_tokens` on Claude 4.7+ (incl. Claude 5) is rejected up
-        front in `completion_config` (those models removed `budget_tokens`), so
-        this method is never reached with `reasoning_tokens` set on them.
-        """
-        if config.reasoning_tokens is not None:
-            return config.reasoning_tokens
-        if (
-            not self.is_claude_frontier()
-            and config.reasoning_effort is not None
-            and config.reasoning_effort != "none"
-        ):
-            return effort_to_reasoning_tokens(config.reasoning_effort)
-        return None
-
     # see https://github.com/anthropics/anthropic-sdk-python?tab=readme-ov-file#long-requests
     def auto_streaming(self, config: GenerateConfig) -> bool:
-        return self.is_using_thinking(config) or (
+        return is_thinking(self.thinking(config)) or (
             config.max_tokens is not None
             and config.max_tokens >= AUTO_STREAMING_MAX_TOKENS
         )
-
-    def is_thinking_model(self) -> bool:
-        return not self.is_claude_3() and not self.is_claude_3_5()
 
     def is_claude_3(self) -> bool:
         return re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
@@ -1879,28 +1782,15 @@ class AnthropicAPI(ModelAPI):
     def is_claude_5(self) -> bool:
         return _is_claude_5(self.model_family())
 
-    def is_claude_4_opus(self) -> bool:
-        return self.is_claude_4() and "opus" in self.model_family()
-
-    def is_claude_sonnet_5(self) -> bool:
-        return self.is_claude_5() and "sonnet" in self.model_family()
-
-    def is_claude_opus_5(self) -> bool:
-        return self.is_claude_5() and "opus" in self.model_family()
-
     def is_claude_fable_5_1_or_later(self) -> bool:
         return is_claude_fable_5_1_model(self.model_family())
 
-    def is_claude_fable_5_2_or_later(self) -> bool:
-        """Fable 5.2 or a later Fable 5 point release (a subset of 5.1-or-later)."""
-        return is_claude_fable_5_2_model(self.model_family())
-
     def is_claude_opus_5_5_or_later(self) -> bool:
-        """Opus 5.5 or a later point release (a subset of is_claude_opus_5)."""
+        """Opus 5.5 or a later Opus 5 point release."""
         return is_claude_opus_5_5_model(self.model_family())
 
     def is_claude_sonnet_5_5_or_later(self) -> bool:
-        """Sonnet 5.5 or a later point release (a subset of is_claude_sonnet_5)."""
+        """Sonnet 5.5 or a later Sonnet 5 point release."""
         return is_claude_sonnet_5_5_model(self.model_family())
 
     def is_claude_haiku_5_5_or_later(self) -> bool:
@@ -1911,32 +1801,16 @@ class AnthropicAPI(ModelAPI):
         """Whether the computer tool is declared as Anthropic's computer toolset.
 
         Auto mode (no `computer_toolset` model arg) uses the toolset where the
-        legacy `computer_20251124` tool is rejected (Opus 5.5, Sonnet 5.5, and
-        Haiku 5.5 on the Claude API and Vertex; Fable 5.2 everywhere but
-        Bedrock) and, where the platform offers
-        it, for Fable/Mythos 5.x and other Claude 5 models treated like them. Every other model keeps the
-        legacy tool, matching prior behavior; so do Fable/Mythos on Bedrock,
-        and Fable before 5.2 and Mythos on Foundry, which offer only the
-        legacy tool.
+        platform offers it, for a model that defaults to it or rejects the
+        legacy `computer_20251124` tool there (see `ComputerUse.toolset`).
+        Every other model keeps the legacy tool, and so does every model on a
+        platform that doesn't offer the toolset.
         """
         if self.computer_toolset is not None:
             return self.computer_toolset
-        return self.computer_toolset_required() or (
-            self.computer_toolset_preferred() and self.computer_toolset_available()
-        )
-
-    def computer_toolset_preferred(self) -> bool:
-        """Whether the toolset is the default computer use path where offered.
-
-        Fable/Mythos 5.x (and any other Claude 5 model not known to follow
-        the Sonnet/Opus 5 or Haiku 5.5 rules) default to the toolset, which is GA for them on the Claude API and
-        Vertex; they also accept the legacy tool, so `computer_toolset=false`
-        and platforms without the toolset fall back to it.
-        """
-        return self.is_claude_5() and not (
-            self.is_claude_sonnet_5()
-            or self.is_claude_opus_5()
-            or self.is_claude_haiku_5_5_or_later()
+        return (
+            self.claude_capabilities().computer.toolset in ("default", "only")
+            and self.computer_toolset_available()
         )
 
     def computer_toolset_available(self) -> bool:
@@ -1951,24 +1825,21 @@ class AnthropicAPI(ModelAPI):
         """
         if self.is_bedrock():
             return False
-        return not self.is_azure() or self.is_claude_fable_5_2_or_later()
+        return (
+            not self.is_azure()
+            or self.claude_capabilities().computer.toolset_on_foundry
+        )
 
     def computer_toolset_required(self) -> bool:
         """Whether the legacy computer tool is rejected for this model/platform.
 
-        Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API and Vertex
-        reject `computer_20251124`; Bedrock and Foundry keep accepting it there.
-        Fable 5.2 rejects it on every platform except Bedrock. Every other
-        model listed for the legacy tool (Fable 5/5.1 and Mythos included)
-        still accepts it.
+        A model that takes only the toolset rejects the legacy tool wherever
+        the platform offers the toolset, and keeps accepting it elsewhere.
         """
-        if self.is_claude_fable_5_2_or_later():
-            return not self.is_bedrock()
         return (
-            self.is_claude_opus_5_5_or_later()
-            or self.is_claude_sonnet_5_5_or_later()
-            or self.is_claude_haiku_5_5_or_later()
-        ) and self.computer_toolset_available()
+            self.claude_capabilities().computer.toolset == "only"
+            and self.computer_toolset_available()
+        )
 
     def _is_claude_4_x(self, x: int) -> bool:
         return (
@@ -2006,15 +1877,6 @@ class AnthropicAPI(ModelAPI):
         return (
             self.is_claude_4_6()
             or self.is_claude_4_7()
-            or self.is_claude_4_8()
-            or self.is_claude_5()
-            or self.is_claude_latest()
-        )
-
-    # some features (e.g. xhigh effort) require 4.7 or any future minor version
-    def is_claude_4_7_or_later(self) -> bool:
-        return (
-            self.is_claude_4_7()
             or self.is_claude_4_8()
             or self.is_claude_5()
             or self.is_claude_latest()
@@ -2536,6 +2398,11 @@ class AnthropicAPI(ModelAPI):
     def tool_params_for_tool_info(
         self, tool: ToolInfo, config: GenerateConfig
     ) -> Sequence["ToolParamDef"]:
+        if _ADVISOR_TOOL_OPTION in (tool.options or {}):
+            raise PrerequisiteError(
+                "Anthropic's advisor tool (advisor_20260301) is not supported by "
+                "Inspect's Anthropic provider."
+            )
         # Use a native tool implementation when available. Otherwise, use the
         # standard tool implementation
         return self.maybe_native_tool_params(tool, config) or [
@@ -2592,7 +2459,8 @@ class AnthropicAPI(ModelAPI):
     ):
         # check for compatible 'computer' tool
         if is_computer_tool_info(tool):
-            if self.is_claude_3_5():
+            computer = self.claude_capabilities().computer
+            if computer.tool is None:
                 warn_once(
                     logger,
                     "Use of Anthropic's native computer use support is not enabled in Claude 3.5. Please use 3.7 or later to leverage the native support.",
@@ -2608,10 +2476,7 @@ class AnthropicAPI(ModelAPI):
                         f"'{self.service_model_name()}' on this platform. Remove "
                         "computer_toolset=true to use the legacy computer tool."
                     )
-                # the toolset is documented for Opus 4.8, Sonnet 5/5.5, Opus 5/5.5,
-                # Haiku 5.5 and Fable/Mythos 5.x (so a forced opt-in on older
-                # models errors)
-                if not self.is_claude_4_8_or_later():
+                if computer.toolset is None:
                     raise PrerequisiteError(
                         f"Anthropic's computer toolset (computer_toolset_20260801) is "
                         f"not supported by the model '{self.service_model_name()}'. "
@@ -2643,13 +2508,7 @@ class AnthropicAPI(ModelAPI):
             #
             # TODO: enhance this code to calculate the dimensions based on the scaled screen
             # size used by the container.
-            # computer_20251124 is supported by Claude Opus 5, Sonnet 5,
-            # Opus 4.6/4.7/4.8, Sonnet 4.6, and Opus 4.5 (and by Opus, Sonnet,
-            # and Haiku 5.5 on Bedrock and Foundry, where the toolset is not
-            # offered)
-            if self.is_claude_frontier() or (
-                self.is_claude_4_5() and self.is_claude_4_opus()
-            ):
+            if computer.tool == "computer_20251124":
                 return BetaToolComputerUse20251124Param(
                     type="computer_20251124",
                     name="computer",
@@ -2733,12 +2592,24 @@ class AnthropicAPI(ModelAPI):
             and "anthropic" in tool.options
             and (_supports_web_search(self.model_family()) or self.is_claude_frontier())
         ):
+            # Bedrock rejects the web search and web fetch tools with a 400
+            if self.is_bedrock():
+                if not any(name in tool.options for name in EXTERNAL_PROVIDERS):
+                    raise PrerequisiteError(
+                        "Anthropic's native web search is not available on "
+                        "Bedrock. Give web_search() an external provider to "
+                        "use there, e.g. web_search(['anthropic', 'tavily'])."
+                    )
+                warn_once(
+                    logger,
+                    "Anthropic's native web search is not available on Bedrock. "
+                    "The web_search tool will use its external search provider.",
+                )
+                return None
             # do we support dynamic filtering? (claude 4.6 and later; not
-            # available on vertex or bedrock)
+            # available on vertex)
             # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering
-            web_search_filtering = self.is_claude_frontier() and not (
-                self.is_vertex() or self.is_bedrock()
-            )
+            web_search_filtering = self.is_claude_frontier() and not self.is_vertex()
             return _web_search_tool_params(
                 tool.options["anthropic"], web_search_filtering
             )
@@ -2787,30 +2658,6 @@ class AnthropicAPI(ModelAPI):
                 )
             else:
                 return None
-        else:
-            return None
-
-    def effort_from_reasoning_effort(
-        self, config: GenerateConfig
-    ) -> Literal["max", "high", "medium", "low", "xhigh"] | None:
-        # claude 4.6 supports reasoning effort via type: "adaptive"
-        if (
-            config.reasoning_effort is not None
-            and config.reasoning_effort != "none"
-            and (self.is_claude_frontier())
-        ):
-            match config.reasoning_effort:
-                case "low" | "minimal":
-                    return "low"
-                case "medium":
-                    return "medium"
-                case "high":
-                    return "high"
-                case "xhigh":
-                    return "xhigh" if self.is_claude_4_7_or_later() else "high"
-                case "max":
-                    return "max"
-
         else:
             return None
 
@@ -2986,6 +2833,7 @@ ToolParamDef = (
     | BetaCodeExecutionTool20250825Param
     | BetaWebFetchTool20250910Param
     | BetaWebFetchTool20260209Param
+    | BetaAdvisorTool20260301Param
 )
 
 
@@ -3063,6 +2911,29 @@ def is_code_execution_tool(
     param: ToolParamDef,
 ) -> TypeGuard[BetaCodeExecutionTool20250825Param]:
     return param.get("name") == "code_execution" and not is_tool_param(param)
+
+
+ADVISOR_TOOL_TYPE = "advisor_20260301"
+ADVISOR_BETA = "advisor-tool-2026-03-01"
+_ADVISOR_TOOL_OPTION = "anthropic_advisor"
+
+
+def is_advisor_tool(param: ToolParamDef) -> TypeGuard[BetaAdvisorTool20260301Param]:
+    return param.get("type") == ADVISOR_TOOL_TYPE
+
+
+def advisor_tool_info(param: BetaAdvisorTool20260301Param) -> ToolInfo:
+    """A client's advisor tool declaration, for callers that read declarations.
+
+    The declaration is kept as written in `options`. Inspect does not run the
+    advisor: the agent bridges refuse it, and the provider raises if it is
+    asked to send it.
+    """
+    return ToolInfo(
+        name="advisor",
+        description="Anthropic advisor server tool.",
+        options={_ADVISOR_TOOL_OPTION: dict(param)},
+    )
 
 
 # Block types the API rejects `cache_control` on ("Extra inputs are not
@@ -3143,6 +3014,7 @@ def add_cache_control(
     | BetaCodeExecutionTool20250825Param
     | BetaWebFetchTool20250910Param
     | BetaWebFetchTool20260209Param
+    | BetaAdvisorTool20260301Param
     | dict[str, Any],
     ttl: Literal["5m", "1h"] | None = None,
 ) -> None:
@@ -3760,6 +3632,7 @@ MessageBlock = Union[
     | CodeExecutionToolResultBlock
     | BetaWebFetchToolResultBlock
     | BetaFallbackBlock
+    | BetaAdvisorToolResultBlock
 ]
 
 MessageBlockParam = Union[
@@ -3780,6 +3653,7 @@ MessageBlockParam = Union[
     | CodeExecutionToolResultBlockParam
     | BetaWebFetchToolResultBlockParam
     | BetaFallbackBlockParam
+    | BetaAdvisorToolResultBlockParam
 ]
 
 
@@ -3855,6 +3729,8 @@ async def assistant_message_blocks(
             blocks.append(BetaWebFetchToolResultBlock.model_validate(block_param))
         elif block_param["type"] == "compaction":
             blocks.append(BetaCompactionBlock.model_validate(block_param))
+        elif block_param["type"] == "advisor_tool_result":
+            blocks.append(BetaAdvisorToolResultBlock.model_validate(block_param))
         elif block_param["type"] == "fallback":
             # BetaFallbackBlock requires a server-side refusal `trigger` (added in
             # anthropic 0.110.0); inspect only round-trips `from`/`to`, so
@@ -4901,9 +4777,13 @@ def content_and_tool_calls_from_assistant_content_blocks(
         | BetaWebFetchToolResultBlock
         | BetaFallbackBlock
         | ContentBlock
+        | ContentData
     ] = []
     for block in content_blocks_input:
-        if isinstance(block, dict):
+        advisor_block = _advisor_block(block)
+        if advisor_block is not None:
+            content_blocks.append(_content_data_for_advisor(advisor_block))
+        elif isinstance(block, dict):
             # server_tool_use blocks may come back without a 'caller' field
             # (e.g., from message history in multi-turn conversations).
             # BetaServerToolUseBlock requires 'caller', so add a default.
@@ -4957,7 +4837,9 @@ def content_and_tool_calls_from_assistant_content_blocks(
             content_block, (ThinkingBlock, RedactedThinkingBlock, ToolUseBlock)
         ):
             continue
-        if content_block.type == "mcp_tool_use":  # type: ignore[comparison-overlap]
+        if isinstance(content_block, ContentData):
+            content.append(content_block)
+        elif content_block.type == "mcp_tool_use":  # type: ignore[comparison-overlap]
             tool_use_block = BetaMCPToolUseBlock.model_validate(
                 content_block.model_dump()
             )
@@ -5442,6 +5324,101 @@ def _content_data_for_fallback(block: Any) -> ContentData:
     )
 
 
+def _advisor_block(block: Any) -> dict[str, Any] | None:
+    """The block as a dict when it is one of the advisor tool's blocks.
+
+    The advisor's call (`server_tool_use` named `advisor`) and its result
+    (`advisor_tool_result`) are kept verbatim: the redacted result carries
+    encrypted advice that the API requires back unchanged.
+    """
+    if isinstance(block, dict):
+        block_type, name = block.get("type"), block.get("name")
+    else:
+        block_type, name = getattr(block, "type", None), getattr(block, "name", None)
+    if block_type == "advisor_tool_result" or (
+        block_type == "server_tool_use" and name == "advisor"
+    ):
+        advisor_block = (
+            deepcopy(dict(block))
+            if isinstance(block, dict)
+            else block.model_dump(mode="json", exclude_none=True)
+        )
+        # its blocks would replay ahead of the code execution block that
+        # issued them, which the API rejects
+        caller = advisor_block.get("caller")
+        if isinstance(caller, dict) and caller.get("type") != "direct":
+            raise RuntimeError(
+                f"An advisor call made by {caller.get('type')} is not supported: "
+                "Inspect replays advisor calls only when the model makes them "
+                "directly."
+            )
+        # the provider places its own cache marks
+        advisor_block.pop("cache_control", None)
+        # validated, but kept as given (the encrypted advice is opaque)
+        if block_type == "advisor_tool_result":
+            BetaAdvisorToolResultBlock.model_validate(advisor_block)
+        else:
+            BetaServerToolUseBlock.model_validate(
+                {"caller": {"type": "direct"}, **advisor_block}
+            )
+        return advisor_block
+    return None
+
+
+def _content_data_for_advisor(block: dict[str, Any]) -> ContentData:
+    return ContentData(
+        data={"advisor_metadata": {"type": "anthropic_advisor", "block": block}}
+    )
+
+
+def _advisor_from_content(content: Content) -> dict[str, Any] | None:
+    if isinstance(content, ContentData):
+        meta = content.data.get("advisor_metadata", None)
+        if isinstance(meta, dict) and meta.get("type") == "anthropic_advisor":
+            block = meta.get("block")
+            if isinstance(block, dict):
+                return block
+    return None
+
+
+def _check_no_pending_advisor_call(input: list[ChatMessage]) -> None:
+    """Refuse history holding an advisor call with no result.
+
+    The API resumes a pending advisor call only with the advisor tool
+    declared, and Inspect doesn't send that declaration.
+    """
+    blocks = [
+        block
+        for m in input
+        if isinstance(m, ChatMessageAssistant) and not isinstance(m.content, str)
+        for c in m.content
+        if (block := _advisor_from_content(c)) is not None
+    ]
+    answered = {
+        b.get("tool_use_id") for b in blocks if b["type"] == "advisor_tool_result"
+    }
+    pending = [
+        b["id"]
+        for b in blocks
+        if b["type"] == "server_tool_use" and b["id"] not in answered
+    ]
+    if pending:
+        raise PrerequisiteError(
+            f"The input holds an advisor call with no result ({', '.join(pending)}). "
+            "Inspect doesn't send the advisor tool, so the call can't be resumed: "
+            "remove the incomplete assistant turn."
+        )
+
+
+def _input_has_advisor(input: list[ChatMessage]) -> bool:
+    return any(
+        _advisor_from_content(c) is not None
+        for m in input
+        if isinstance(m, ChatMessageAssistant) and not isinstance(m.content, str)
+        for c in m.content
+    )
+
+
 def _fallback_from_content_data(
     content: ContentData,
 ) -> BetaFallbackBlockParam | None:
@@ -5485,11 +5462,9 @@ def _warn_refusal_without_fallback(
     """Suggest fallback_models when a rescuable classifier refusal occurs.
 
     Fires only when fallback could actually have been used: fallback_models
-    not configured, first-party non-batch API, and a Claude 5+ requested model
-    (the `fallbacks` param is only accepted for models publishing
-    allowed_fallback_models -- Opus 4.7/4.8 emit the same refusal stop_details
-    but cannot fall back, and Haiku 5.5 publishes an empty list and rejects
-    the param).
+    not configured, first-party non-batch API, and a requested model that
+    accepts the `fallbacks` param (Opus 4.7/4.8 emit the same refusal
+    stop_details but cannot fall back).
     """
     if config.fallback_models:
         return
@@ -5497,9 +5472,8 @@ def _warn_refusal_without_fallback(
         return
     if normalized_batch_config(config.batch):
         return
-    if not (api.is_claude_5() or api.is_claude_latest()):
-        return
-    if api.is_claude_haiku_5_5_or_later():
+    fallback = api.claude_capabilities().fallback
+    if fallback is None:
         return
     # classifier refusal (stop_details.type == "refusal") distinguishes
     # rescuable safety-classifier declines from other content_filter stops
@@ -5510,13 +5484,13 @@ def _warn_refusal_without_fallback(
     if details is None or details.type != "refusal":
         return
     category = f" (category: {details.category})" if details.category else ""
+    example = f" (e.g. --fallback-models {fallback.target})" if fallback.target else ""
     warn_once(
         logger,
         f"{output.model} declined this request with a safety classifier "
         f"refusal{category}. Such requests can usually be served by a "
-        "fallback model — set the fallback_models generate config "
-        "(e.g. --fallback-models claude-opus-4-8) to retry refused "
-        "requests automatically. Learn more at "
+        f"fallback model — set the fallback_models generate config{example} "
+        "to retry refused requests automatically. Learn more at "
         "https://inspect.aisi.org.uk/fallbacks.html.",
     )
 
@@ -5626,6 +5600,9 @@ async def _capture_compaction_from_stream(
         A tuple of (message, compaction_content) where message is the final
         message snapshot with compaction blocks fixed up, and compaction_content
         is the raw content captured from compaction_delta events (or None).
+
+    Raises:
+        NoStreamDataError: The stream ended without delivering any events.
     """
     compaction_content: str | None = None
     container: Container | None = None
@@ -5636,8 +5613,10 @@ async def _capture_compaction_from_stream(
 
     report_model_stream_start()
 
+    saw_event = False
     # Iterate through all streaming events to capture compaction_delta content
     async for event in stream:
+        saw_event = True
         # WORKAROUND for an Anthropic python SDK bug: the non-beta stream
         # accumulator drops `message_delta.container`, so the final snapshot
         # always reports container=None even though the wire delivered the id
@@ -5695,6 +5674,13 @@ async def _capture_compaction_from_stream(
             )
         else:
             report_model_stream_progress()
+
+    if not saw_event:
+        # the SDK's snapshot would fail on a bare assert; raise the retryable
+        # error the other providers raise for a 200 stream with no data
+        raise NoStreamDataError(
+            "Streaming response ended without delivering any events."
+        )
 
     # Get the final message snapshot
     message = stream.current_message_snapshot
@@ -6068,6 +6054,10 @@ async def message_block_params(
         fallback_param = _fallback_from_content_data(content)
         if fallback_param:
             return [fallback_param]
+        advisor_block = _advisor_from_content(content)
+        if advisor_block is not None:
+            # a copy: the request may add cache_control to the block
+            return [cast(MessageBlockParam, deepcopy(advisor_block))]
         raise RuntimeError(f"Unexpected data block: {content.data}")
 
     else:
@@ -6214,6 +6204,7 @@ def pad_tool_messages_for_token_counting(
 _SERVER_TOOL_RESULT_TOOL_NAMES: dict[
     str,
     Literal[
+        "advisor",
         "web_search",
         "web_fetch",
         "code_execution",
@@ -6226,6 +6217,7 @@ _SERVER_TOOL_RESULT_TOOL_NAMES: dict[
     "code_execution_tool_result": "code_execution",
     "bash_code_execution_tool_result": "bash_code_execution",
     "text_editor_code_execution_tool_result": "text_editor_code_execution",
+    "advisor_tool_result": "advisor",
 }
 
 
@@ -6290,7 +6282,7 @@ def pad_server_tool_blocks_for_token_counting(
                 elif block["tool_use_id"] not in seen_use_ids:
                     seen_use_ids.add(block["tool_use_id"])
                     changed = True
-                    placeholder = ServerToolUseBlockParam(
+                    placeholder = BetaServerToolUseBlockParam(
                         type="server_tool_use",
                         id=block["tool_use_id"],
                         name=_SERVER_TOOL_RESULT_TOOL_NAMES[block["type"]],

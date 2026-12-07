@@ -45,6 +45,7 @@ from inspect_ai.scorer import (
     max_score,
     mean_score,
     median_score,
+    min_score,
     mode_score,
     score_reducer,
     scorer,
@@ -60,6 +61,7 @@ median_reducer = median_score()
 mode_reducer = mode_score()
 majority_reducer = majority_score()
 max_reducer = max_score()
+min_reducer = min_score()
 at_least_3_reducer = at_least(3)
 at_least_4_reducer = at_least(4)
 at_least_5_reducer = at_least(5, 3)
@@ -93,6 +95,7 @@ def test_all_nan_simple_reducers() -> None:
     assert _is_nan(median_reducer(simple_scores).value)
     assert _is_nan(mode_reducer(simple_scores).value)
     assert _is_nan(max_reducer(simple_scores).value)
+    assert _is_nan(min_reducer(simple_scores).value)
     assert _is_nan(at_least_3_reducer(simple_scores).value)
     assert _is_nan(pass_at_2_no_threshhold(simple_scores).value)
     assert _is_nan(pass_at_3_threshhold(simple_scores).value)
@@ -113,6 +116,7 @@ def test_empty_simple_reducers() -> None:
     assert _is_nan(median_reducer(empty_scores).value)
     assert _is_nan(mode_reducer(empty_scores).value)
     assert _is_nan(max_reducer(empty_scores).value)
+    assert _is_nan(min_reducer(empty_scores).value)
     assert _is_nan(at_least_3_reducer(empty_scores).value)
     assert _is_nan(pass_at_2_no_threshhold(empty_scores).value)
     assert _is_nan(pass_at_3_threshhold(empty_scores).value)
@@ -150,6 +154,8 @@ def test_all_nan_list_reducers() -> None:
     assert_list_nan(reduced)
     reduced = max_reducer(list_scores).value
     assert_list_nan(reduced)
+    reduced = min_reducer(list_scores).value
+    assert_list_nan(reduced)
     reduced = at_least_3_reducer(list_scores).value
     assert_list_nan(reduced)
     reduced = pass_at_2_no_threshhold(list_scores).value
@@ -180,6 +186,7 @@ def test_list_reducers_mismatched_lengths_raise() -> None:
             median_reducer,
             mode_reducer,
             max_reducer,
+            min_reducer,
             at_least_3_reducer,
             pass_at_2_no_threshhold,
             pass_k_2_no_threshold,
@@ -209,6 +216,7 @@ def test_dict_reducers_mismatched_keys_raise() -> None:
             median_reducer,
             mode_reducer,
             max_reducer,
+            min_reducer,
             at_least_3_reducer,
             pass_at_2_no_threshhold,
             pass_k_2_no_threshold,
@@ -235,6 +243,7 @@ def test_nan_root_list_reducers() -> None:
     assert median_reducer(list_scores).value == [1, 2]
     assert mode_reducer(list_scores).value == [1, 2]
     assert max_reducer(list_scores).value == [4, 3]
+    assert min_reducer(list_scores).value == [1, 1]
     assert at_least_3_reducer(list_scores).value == [1, 1]
     assert pass_at_2_no_threshhold(list_scores).value == [1, 1]
     assert pass_k_2_no_threshold(list_scores).value == [1, 1]
@@ -253,6 +262,7 @@ def test_all_nan_root_list_reducers() -> None:
     assert _is_nan(median_reducer(list_scores).value)
     assert _is_nan(mode_reducer(list_scores).value)
     assert _is_nan(max_reducer(list_scores).value)
+    assert _is_nan(min_reducer(list_scores).value)
     assert _is_nan(at_least_3_reducer(list_scores).value)
     assert _is_nan(pass_at_2_no_threshhold(list_scores).value)
     assert _is_nan(pass_k_2_no_threshold(list_scores).value)
@@ -288,6 +298,8 @@ def test_all_nan_dict_reducers() -> None:
     assert_dict_nan(reduced)
     reduced = max_reducer(dict_scores).value
     assert_dict_nan(reduced)
+    reduced = min_reducer(dict_scores).value
+    assert_dict_nan(reduced)
     reduced = at_least_3_reducer(dict_scores).value
     assert_dict_nan(reduced)
     reduced = pass_at_2_no_threshhold(dict_scores).value
@@ -314,6 +326,7 @@ def test_nan_root_dict_reducers() -> None:
     assert median_reducer(dict_scores).value == {"coolness": 3, "spiciness": 1}
     assert mode_reducer(dict_scores).value == {"coolness": 5, "spiciness": 1}
     assert max_reducer(dict_scores).value == {"coolness": 5, "spiciness": 21}
+    assert min_reducer(dict_scores).value == {"coolness": 1, "spiciness": 1}
     assert at_least_3_reducer(dict_scores).value == {"coolness": 1, "spiciness": 1}
     assert at_least_4_reducer(dict_scores).value == {"coolness": 1, "spiciness": 1}
     assert at_least_5_reducer(dict_scores).value == {"coolness": 0, "spiciness": 0}
@@ -334,6 +347,7 @@ def test_all_nan_root_dict_reducers() -> None:
     assert _is_nan(median_reducer(scores).value)
     assert _is_nan(mode_reducer(scores).value)
     assert _is_nan(max_reducer(scores).value)
+    assert _is_nan(min_reducer(scores).value)
     assert _is_nan(at_least_3_reducer(scores).value)
     assert _is_nan(pass_at_2_no_threshhold(scores).value)
     assert _is_nan(pass_k_2_no_threshold(scores).value)
@@ -351,6 +365,7 @@ def test_nan_root_first_score_dict_reducers() -> None:
 
     assert avg_reducer(dict_scores).value == {"coolness": 3, "spiciness": 1}
     assert max_reducer(dict_scores).value == {"coolness": 4, "spiciness": 1}
+    assert min_reducer(dict_scores).value == {"coolness": 2, "spiciness": 1}
 
 
 def test_dict_reducer_value_to_float_applied_once() -> None:
@@ -402,16 +417,17 @@ _NONE_REDUCTION_REDUCERS: dict[str, ScoreReducer] = {
     "mode": mode_score(),
     "majority": majority_score(),
     "max": max_score(),
+    "min": min_score(),
     "at_least_1": at_least(1),
 }
 _NONE_REDUCTION_CASES: list[tuple[list[float | int | None], list[Any]]] = [
-    # epochs           mean  median pass@1 pass^1 mode  majority max   at_least_1
-    ([1, None], [1, 1, 1, 1, 1, _NAN, 1, 1]),
-    ([0, None], [0, 0, 0, 0, 0, _NAN, 0, 0]),
-    ([None, None], [None] * 8),
-    ([1, None, None], [1, 1, 1, 1, 1, _NAN, 1, 1]),
-    ([-1, None], [-1, -1, 0, 0, -1, _NAN, -1, 0]),
-    ([_NAN, None], [_NAN] * 8),
+    # epochs           mean  median pass@1 pass^1 mode  majority max   min   at_least_1
+    ([1, None], [1, 1, 1, 1, 1, _NAN, 1, 1, 1]),
+    ([0, None], [0, 0, 0, 0, 0, _NAN, 0, 0, 0]),
+    ([None, None], [None] * 9),
+    ([1, None, None], [1, 1, 1, 1, 1, _NAN, 1, 1, 1]),
+    ([-1, None], [-1, -1, 0, 0, -1, _NAN, -1, -1, 0]),
+    ([_NAN, None], [_NAN] * 9),
 ]
 
 
@@ -537,6 +553,7 @@ def test_reducer_preserve_metadata() -> None:
         median_reducer,
         mode_reducer,
         max_reducer,
+        min_reducer,
         at_least_3_reducer,
         pass_at_2_no_threshhold,
         pass_k_2_no_threshold,
@@ -589,6 +606,7 @@ def test_reducer_preserve_reason_all_nan() -> None:
         median_reducer,
         mode_reducer,
         max_reducer,
+        min_reducer,
         at_least_3_reducer,
         pass_at_2_no_threshhold,
         pass_k_2_no_threshold,
@@ -754,6 +772,27 @@ def test_max_reducer_dict_per_key_nan_order_independent() -> None:
     # all-NaN per key falls back to NaN for that key
     all_nan = [Score(value={"x": float("nan")}), Score(value={"x": float("nan")})]
     reduced = max_reducer(all_nan).value
+    assert isinstance(reduced, dict) and _is_nan(reduced["x"])
+
+
+def test_min_reducer_dict_per_key_nan_order_independent() -> None:
+    # Mirrors test_max_reducer_dict_per_key_nan_order_independent: min_score's
+    # dict/list paths must filter NaN via _is_reducible just as max_score's
+    # do, so the per-key minimum does not depend on epoch order.
+    nan_first = [Score(value={"x": float("nan")}), Score(value={"x": 1.0})]
+    one_first = [Score(value={"x": 1.0}), Score(value={"x": float("nan")})]
+    assert min_reducer(nan_first).value == {"x": 1.0}
+    assert min_reducer(one_first).value == {"x": 1.0}
+
+    # list path
+    nan_first_l = [Score(value=[float("nan")]), Score(value=[1.0])]
+    one_first_l = [Score(value=[1.0]), Score(value=[float("nan")])]
+    assert min_reducer(nan_first_l).value == [1.0]
+    assert min_reducer(one_first_l).value == [1.0]
+
+    # all-NaN per key falls back to NaN for that key
+    all_nan = [Score(value={"x": float("nan")}), Score(value={"x": float("nan")})]
+    reduced = min_reducer(all_nan).value
     assert isinstance(reduced, dict) and _is_nan(reduced["x"])
 
 
@@ -1031,6 +1070,7 @@ def test_score_append_rejects_different_reducer_before_scoring(
         (["mean"], mean_score(), 1 / 3),
         (["at_least_2"], at_least(2), 0),
         (["mean", "max"], [mean_score(), max_score()], 1 / 3),
+        (["min"], min_score(), 0),
     ],
 )
 def test_score_append_matching_reducers_survive_recompute(
@@ -1115,6 +1155,7 @@ def _test_simple_reducers_impl(include_nan: bool = False) -> None:
     assert median_reducer(simple_scores).value == 2
     assert mode_reducer(simple_scores).value == 0
     assert max_reducer(simple_scores).value == 8
+    assert min_reducer(simple_scores).value == 0
     assert at_least_3_reducer(simple_scores).value == 1
     assert at_least_4_reducer(simple_scores).value == 0
     assert pass_at_2_no_threshhold(simple_scores).value == 0.8
@@ -1145,6 +1186,7 @@ def _test_list_reducers_impl(include_nan: bool = False) -> None:
     assert median_reducer(list_scores).value == [1, 2]
     assert mode_reducer(list_scores).value == [1, 2]
     assert max_reducer(list_scores).value == [4, 3]
+    assert min_reducer(list_scores).value == [1, 1]
     assert at_least_3_reducer(list_scores).value == [1, 1]
     assert at_least_4_reducer(list_scores).value == [1, 1]
     assert pass_at_2_no_threshhold(list_scores).value == [1, 1]
@@ -1168,6 +1210,7 @@ def _test_dict_reducers_impl(include_nan: bool = False) -> None:
     assert median_reducer(dict_scores).value == {"coolness": 3, "spiciness": 1}
     assert mode_reducer(dict_scores).value == {"coolness": 5, "spiciness": 1}
     assert max_reducer(dict_scores).value == {"coolness": 5, "spiciness": 21}
+    assert min_reducer(dict_scores).value == {"coolness": 1, "spiciness": 1}
     assert at_least_3_reducer(dict_scores).value == {"coolness": 1, "spiciness": 1}
     assert at_least_4_reducer(dict_scores).value == {"coolness": 1, "spiciness": 1}
     assert at_least_5_reducer(dict_scores).value == {"coolness": 0, "spiciness": 0}
@@ -1357,8 +1400,8 @@ def test_reduce_scores_excluded_epoch_sample_metadata_matches_removal() -> None:
 
 @pytest.mark.parametrize(
     "reducer",
-    [avg_reducer, median_reducer, max_reducer, mode_reducer],
-    ids=["mean", "median", "max", "mode"],
+    [avg_reducer, median_reducer, max_reducer, min_reducer, mode_reducer],
+    ids=["mean", "median", "max", "min", "mode"],
 )
 def test_reduce_scores_excluded_epoch_matches_kept_only(
     reducer: ScoreReducer,

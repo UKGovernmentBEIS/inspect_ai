@@ -17,6 +17,7 @@ from inspect_ai.model._model_output import ModelUsage
 
 if TYPE_CHECKING:
     from inspect_ai.model._chat_message import ChatMessage
+    from inspect_ai.model._model import ConnectionSlot
 
     from .._config import SentinelProxy
     from ._lookup import Looked
@@ -202,9 +203,12 @@ class ReceivedCall:
         mode: "SentinelProxy" = "auto",
         history: "list[ChatMessage] | None" = None,
         timeout: int | None = None,
+        connection: "ConnectionSlot | None" = None,
     ) -> None:
         self.sidecar = sidecar
         """The sidecar the call goes through, which `request_result` asks."""
+        self.connection = connection
+        """The model's connection slot the call holds, which it gives up while a person decides, so that the person's wait doesn't keep another sample from calling the model."""
         self.registration = registration
         """The attempt's registration of the call's sample at the sidecar, which each request of the call makes sure of as it is sent."""
         self.timeout = timeout
@@ -224,6 +228,11 @@ class ReceivedCall:
         """
         self.registration_time = 0.0
         """Seconds the call's requests took to make sure of the sample's registration at the sidecar, as each was sent.
+
+        It is not the model call's time, so the call's `timeout` doesn't count it.
+        """
+        self.connection_wait = 0.0
+        """Seconds the call waited to take its connection slot again after a person decided, while other calls held the model's connections.
 
         It is not the model call's time, so the call's `timeout` doesn't count it.
         """
@@ -421,6 +430,7 @@ def receiving_call(
     mode: "SentinelProxy" = "auto",
     history: "list[ChatMessage] | None" = None,
     timeout: int | None = None,
+    connection: "ConnectionSlot | None" = None,
 ) -> Iterator[ReceivedCall]:
     """Keep what is learned of an agent call through a sidecar, for the providers to report its request id into.
 
@@ -432,8 +442,9 @@ def receiving_call(
         history: The conversation the call is sent with. Inspect shows it to a
             person who is asked about the call.
         timeout: The call's `timeout`, in seconds, or None for no limit.
+        connection: The model's connection slot the call holds.
     """
-    received = ReceivedCall(sidecar, registration, mode, history, timeout)
+    received = ReceivedCall(sidecar, registration, mode, history, timeout, connection)
     token = _received.set(received)
     try:
         yield received
@@ -553,14 +564,14 @@ def _body_digest(request: Any) -> bytes:
 def time_apart_from_the_call() -> float:
     """Seconds of the current agent call that weren't the model call's own, which the call's `timeout` doesn't count.
 
-    The time people took to answer questions about the call, and the time its requests took to make sure of the sample's registration at the sidecar. It is zero outside a call through a sidecar.
+    The time people took to answer questions about the call, the time its requests took to make sure of the sample's registration at the sidecar, and the time it waited to take its connection slot again after a person decided. It is zero outside a call through a sidecar.
     """
     received = _received.get()
     return _time_apart(received) if received is not None else 0.0
 
 
 def _time_apart(received: ReceivedCall) -> float:
-    return received.person_time + received.registration_time
+    return received.person_time + received.registration_time + received.connection_wait
 
 
 def timeout_left(received: ReceivedCall) -> float | None:

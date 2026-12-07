@@ -183,6 +183,17 @@ def parse_cli_config(
     return cli_config
 
 
+def parse_model_role_bindings(
+    model_roles: tuple[str, ...] | None,
+) -> dict[str, Any]:
+    try:
+        return parse_cli_args(model_roles, force_str=False)
+    except Exception as e:
+        raise ValueError(
+            "Could not parse model role arguments. Should be key-value pairs or valid YAML/JSON."
+        ) from e
+
+
 def parse_model_role_cli_args(
     model_roles: tuple[str, ...] | None,
 ) -> ModelRoles:
@@ -201,12 +212,7 @@ def parse_model_role_cli_args(
         ("grader={model: mockllm/model, temperature: 0.5}",) -> {'grader': <Model>}
         ('grader={"model": "mockllm/model", "temperature": 0.5}',) -> {'grader': <Model>}
     """
-    try:
-        parsed_args = parse_cli_args(model_roles, force_str=False)
-    except Exception as e:
-        raise ValueError(
-            "Could not parse model role arguments. Should be key-value pairs or valid YAML/JSON."
-        ) from e
+    parsed_args = parse_model_role_bindings(model_roles)
 
     def resolve_role_value(role_name: str, params: Any) -> str | Model:
         # if value is a dict, create a model instance

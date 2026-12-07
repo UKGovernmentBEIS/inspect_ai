@@ -75,6 +75,7 @@ from .util import (
     int_bool_or_str_retry_flag_callback,
     int_or_bool_flag_callback,
     parse_cli_config,
+    parse_model_role_bindings,
     parse_model_role_cli_args,
     parse_model_spec_cli_args,
     parse_sandbox,
@@ -147,7 +148,7 @@ MAX_RETRIES_HELP = (
 TIMEOUT_HELP = "Model API request timeout in seconds (defaults to no timeout)"
 ATTEMPT_TIMEOUT_HELP = "Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."
 STREAM_IDLE_TIMEOUT_HELP = "Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries). Setting it requests streaming; it has no effect on calls that do not stream."
-CACHE_HELP = "Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify an explicit duration (e.g. (e.g. 1h, 3d, 6M) to set the expiration explicitly (durations can be expressed as s, m, h, D, W, M, or Y). Alternatively, pass the file path to a YAML or JSON config file with a full `CachePolicy` configuration."
+CACHE_HELP = "Policy for caching of model generations. Specify --cache to cache with 7 day expiration (7D). Specify a duration (e.g. 1h, 3D, 6M) to set the expiration. Supported units are s, m, h, D, W, M, and Y. Alternatively, pass the path to a YAML or JSON file containing a `CachePolicy` configuration."
 BATCH_HELP = "Batch requests together to reduce API calls when using a model that supports batching (by default, no batching). Specify --batch to batch with default configuration,  specify a batch size e.g. `--batch=1000` to configure batches of 1000 requests, or pass the file path to a YAML or JSON config file with batch configuration."
 CHECKPOINT_HELP = "Periodically checkpoint sample state so the eval can be resumed via `inspect eval retry`. Specify --checkpoint for the default (every 500k tokens), --checkpoint=token:N{k,m,b} / time:N{s,m,h,d} / turn:N / manual for a shorthand trigger, or pass a YAML/JSON file path for a full CheckpointConfig."
 INCOMPLETE_ACTION_HELP = "Disposition applied when recovering a crashed log, for samples that were in progress at crash: 'retry' (default) re-runs them; 'error' resolves them as operator terminations — if that leaves every expected sample final, the recovered log finalizes with status 'success' and is not re-run."
@@ -1107,10 +1108,23 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
         # unset. Common-options env vars (INSPECT_LOG_LEVEL, INSPECT_LOG_DIR,
         # ...) are never cleared — they describe how the run is
         # logged/displayed, not what is run.
+        run_params: dict[str, Any] = {}
         if params.get("run_config"):
             from click.core import ParameterSource
 
-            run_params = parse_run_config(params["run_config"])
+            run_params = parse_run_config(
+                params["run_config"],
+                cache_overridden=(
+                    params.get("cache") is not None
+                    and ctx.get_parameter_source("cache") == ParameterSource.COMMANDLINE
+                ),
+                model_role_overrides=(
+                    params["model_role"]
+                    if ctx.get_parameter_source("model_role")
+                    == ParameterSource.COMMANDLINE
+                    else ()
+                ),
+            )
 
             # Map Click parameter name -> the cli_params key it ultimately
             # produces in eval_exec. Most are identity; these are the
@@ -1141,7 +1155,7 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
                 value = params.get(name)
                 params[name] = () if isinstance(value, tuple) else None
 
-        _eval_command_impl(**params)
+        _eval_command_impl(run_params=run_params, **params)
 
 
 @contextlib.contextmanager
@@ -1194,6 +1208,7 @@ def _json_prerequisite_errors_to_stderr(json_output: bool) -> Iterator[None]:
 
 
 def _eval_command_impl(
+    run_params: dict[str, Any],
     tasks: tuple[str, ...] | None,
     solver: str | None,
     model: str | None,
@@ -1342,6 +1357,7 @@ def _eval_command_impl(
         model_config=model_config,
         model_spec=model_spec,
         run_config=run_config,
+        run_params=run_params,
         model_role=model_role,
         t=t,
         task_config=task_config,
@@ -1908,10 +1924,54 @@ class RunConfigInput(BaseModel):
         return params
 
 
-def parse_run_config(config: str) -> dict[str, Any]:
+def _without_model_cache(model: Any) -> Any:
+    # Copy nested mappings so YAML aliases in other roles keep their policies.
+    if isinstance(model, dict) and isinstance(config := model.get("config"), dict):
+        return {
+            **model,
+            "config": {key: value for key, value in config.items() if key != "cache"},
+        }
+    return model
+
+
+def parse_run_config(
+    config: str,
+    *,
+    cache_overridden: bool = False,
+    model_role_overrides: tuple[str, ...] = (),
+) -> dict[str, Any]:
     from jsonschema import Draft7Validator
 
     config_dict = resolve_args(config)
+    generate_config = config_dict.get("generate_config")
+    # Match to_params(): a top-level cache value overrides the model's cache,
+    # including false, while null falls back to the model's policy.
+    if "model" in config_dict and (
+        cache_overridden
+        or (
+            isinstance(generate_config, dict)
+            and generate_config.get("cache") is not None
+        )
+    ):
+        config_dict["model"] = _without_model_cache(config_dict["model"])
+    if cache_overridden and isinstance(generate_config, dict):
+        config_dict["generate_config"] = {
+            key: value for key, value in generate_config.items() if key != "cache"
+        }
+
+    model_roles = config_dict.get("model_roles")
+    if model_role_overrides and isinstance(model_roles, dict):
+        roles = model_roles.copy()
+        overridden_roles = parse_model_role_bindings(model_role_overrides).keys()
+        for role in overridden_roles & roles.keys():
+            binding = roles[role]
+            roles[role] = (
+                [_without_model_cache(model) for model in binding]
+                if isinstance(binding, list)
+                else _without_model_cache(binding)
+            )
+        config_dict["model_roles"] = roles
+
     try:
         run_config = RunConfigInput.model_validate(config_dict)
     except ValidationError as ex:
@@ -2130,6 +2190,7 @@ def eval_exec(
     embed_viewer: bool = False,
     log_dir_allow_dirty: bool | None = None,
     eval_set_id: str | None = None,
+    run_params: dict[str, Any] | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> bool:
     if run_config and is_eval_set:
@@ -2139,7 +2200,7 @@ def eval_exec(
     if run_config and solver_config:
         raise PrerequisiteError("--run-config cannot be used with --solver-config.")
 
-    run_params = parse_run_config(run_config) if run_config else {}
+    run_params = run_params or {}
 
     # parse task, solver, and model args
     task_args = parse_cli_config(t, task_config)

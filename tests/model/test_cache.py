@@ -66,6 +66,14 @@ from inspect_ai.solver import Generate, TaskState, generate, solver
 from inspect_ai.tool import ToolCall, ToolInfo, ToolParam, ToolParams
 
 
+def test_cache_policy_reads_invalid_expiry_from_older_log() -> None:
+    policy = CachePolicy.model_validate(
+        {"expiry": "3d"}, context=get_deserializing_context()
+    )
+
+    assert policy.expiry == "3d"
+
+
 async def test_cache_separates_model_args(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -720,6 +728,23 @@ def test_cache_entry_from_before_input_context_tokens(
     assert [e.cache for e in events] == ["read"]
     assert events[0].output.input_context_tokens is None
     assert output_input_context_tokens(events[0].output) == 5
+
+
+def test_cache_stores_rejection_without_its_label(cache_root: Path) -> None:
+    """A labelled rejection is cached as an unlabelled output is; a hit has no label."""
+    entry = _entry("mockllm/model")
+    output = ModelOutput.from_content(
+        model="m", content="prompt is too long", stop_reason="model_length"
+    )
+    output._rejection = True
+
+    assert cache_store(entry=entry, output=output) is True
+    # the label is cleared on the comparison copy only
+    assert output._rejection is True
+    fetched = cache_fetch(entry)
+    assert fetched is not None
+    assert fetched._rejection is False
+    assert fetched.completion == "prompt is too long"
 
 
 def test_cache_trace_omits_key_components(

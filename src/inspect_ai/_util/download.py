@@ -31,7 +31,12 @@ from tenacity import (
 )
 
 from inspect_ai._util.error import pip_dependency_error
-from inspect_ai._util.httpx import httpx_should_retry, log_httpx_retry_attempt
+from inspect_ai._util.httpx import (
+    httpx_raise_for_status,
+    httpx_should_retry,
+    log_httpx_retry_attempt,
+)
+from inspect_ai._util.url import url_for_display
 
 _CHUNK_SIZE = 1 << 20  # 1 MiB
 
@@ -79,19 +84,20 @@ def download(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = _partial_path(dest)
+    shown_url = url_for_display(url)
 
     @retry(
         wait=wait_exponential_jitter(),
         stop=stop_after_attempt(5) | stop_after_delay(60),
         retry=retry_if_exception(_should_retry),
-        before_sleep=log_httpx_retry_attempt(f"download {url}"),
+        before_sleep=log_httpx_retry_attempt(f"download {shown_url}"),
     )
     def _stream_to_tmp() -> str:
         hasher = hashlib.sha256()
         with httpx.stream(
             "GET", url, headers=headers, follow_redirects=True, timeout=timeout
         ) as response:
-            response.raise_for_status()
+            httpx_raise_for_status(response)
             with open(tmp, "wb") as f:
                 for chunk in response.iter_bytes(_CHUNK_SIZE):
                     f.write(chunk)
@@ -102,7 +108,7 @@ def download(
         actual = _stream_to_tmp()
         if actual != sha256:
             raise ValueError(
-                f"Checksum mismatch for {url}: expected {sha256}, got {actual}"
+                f"Checksum mismatch for {shown_url}: expected {sha256}, got {actual}"
             )
         os.replace(tmp, dest)
     finally:

@@ -1690,6 +1690,7 @@ def openai_refusal_model_output(
         or code == "content_filter"  # seems to happen on azure
         or code == "bio_policy"
         or code == "cyber_policy"  # seems to happen for 5.4
+        or error_type == "content_filter"  # moonshot (type, numeric code)
         or (error_type == "invalid_request_error" and "blocked" in message)
     ):
         stop_reason = "content_filter"
