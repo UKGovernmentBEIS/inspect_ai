@@ -197,36 +197,80 @@ applied to a model the caller names.
 ## What a checkpoint costs
 
 A branch can only start where a checkpoint was taken, so branching invites
-`TurnInterval(every=1)`. Measured on one machine, with a sandbox capturing
-five small files:
+`TurnInterval(every=1)`. These numbers come from a benchmark that changes the
+sandbox and checkpoints with no model involved, two runs per row on one
+8-core machine with Docker (load average 1.3 to 2.8), capturing `/work`:
 
-| Sandbox strategy | Time per checkpoint |
-|---|---|
-| `ResticSnapshots` (the default) | about 3.1 s |
-| `ArchiveSnapshots` | 0.94 s |
+- **tiny:** five small files.
+- **source:** a copy of the Python standard library's source, thousands of
+  small files (8.6 MB compressed).
+- **bigfile:** one 256 MB file of random bytes.
 
-The data is negligible in both. With restic the time is a fixed cost: each
-restic command takes 0.5 to 0.7 s to open its repository (key derivation; a
-repository created with `--insecure-no-password` opens no faster), and a
-checkpoint runs about five of them in sequence for a sandbox. They are the
-backup in the sandbox and, on the host, the snapshot listings before and
-after the copy-out and the two commands of `list_changed_files`. The host
-backup runs in parallel with these, and is what remains for the archive
-strategy.
+Each run takes five checkpoints: the initial files, two small changes, a
+moderate change (5% of the files or bytes), and a full rewrite. Cells are the
+median time the agent waited for the checkpoint, and the sandbox data the
+checkpoint added.
 
-In the restic runs the checkpoints took about twice as long as the model
-calls. Options, none of which this prototype implements:
+| Workload | Strategy | Initial | Small change | Moderate | Rewrite | Folder after 5 |
+|---|---|---|---|---|---|---|
+| tiny | restic | 2.9 s | 3.4 s | 3.4 s | 3.4 s | < 1 MB |
+| tiny | archive | 0.9 s | 0.9 s | 0.8 s | 0.8 s | < 1 MB |
+| source | restic | 4.1 s / 9.1 MB | 3.9 s / 0 MB | 3.9 s / 0.2 MB | 5.4 s / 4.3 MB | 14 MB |
+| source | archive | 1.4 s / 8.6 MB | 1.4 s / 8.6 MB | 1.4 s / 8.6 MB | 1.4 s / 8.6 MB | 52 MB |
+| bigfile | restic | 11.1 s / 269 MB | 3.7 s / 1-2 MB | 4.4 s / 16 MB | 11.9 s / 269 MB | 556 MB |
+| bigfile | archive | 14.8 s / 269 MB | 16.3 s / 270 MB | 18.0 s / 271 MB | 18.3 s / 271 MB | 1,621 MB |
 
-- Use the archive strategy when the captured paths are small.
+Branching from checkpoint 2 or 4:
+
+| Workload | Strategy | Branch, start to finish | Restore | Branch's checkpoint folder |
+|---|---|---|---|---|
+| tiny | restic | 10.5 s | 0.7 s | < 1 MB |
+| tiny | archive | 7.3 s | 0.9 s | < 1 MB |
+| source | restic | 10.6 s | 0.9 s | 14 MB |
+| source | archive | 7.9 s | 0.7 s | 35 MB |
+| bigfile | restic | 26.4 s | 8.3 s | 556 MB |
+| bigfile | archive | 70.6 s | 3.9 s | 1,079 MB |
+
+"Start to finish" is the whole `eval_branch()` call, including loading the
+task and starting the sandbox; "restore" is how much longer the branched
+sample took to reach its agent than a fresh sample of the same task.
+
+What this shows:
+
+- **Restic has a fixed cost of about 3 s per checkpoint**, whatever changed.
+  Each restic command spends 0.5 to 0.7 s opening its repository (key
+  derivation; a repository without a password opens no faster), and a
+  checkpoint runs about five in sequence for a sandbox: the backup in the
+  sandbox, and on the host the snapshot listings before and after the
+  copy-out and the two commands of `list_changed_files`. Beyond that it
+  stores only what changed: 0 to 16 MB per checkpoint here, until a full
+  rewrite.
+- **Archive costs time and space in proportion to the captured files,** at
+  every checkpoint. It is the faster choice for small sandboxes (under a
+  second here) and the slower one for large ones (16 to 18 s for 256 MB,
+  with three times the storage).
+- **A branch copies its parent's whole checkpoint folder.** For restic that
+  includes the snapshots after the branch point (the bigfile branch folder
+  equals the parent's); archive drops the later archives on restore. The
+  copy and a fresh sandbox, not the restore, dominate a branch's start-up
+  time except for large captures.
+
+In the oversight example (40 runs, several at a time on the same machine,
+a checkpoint every turn), checkpoints took about half of each run's time:
+a median of 134 s of 287 s. Options, none of which this change implements:
+
 - Take the changed-file list from the backup's own output, or make it
-  optional. It is two of the five commands.
+  optional. It is two of the five restic commands.
 - Merge the two snapshot listings around the copy-out.
 - Take the snapshot while the model generates its next reply. The sandbox
   does not change during a generate, so the snapshot only has to finish
   before the next tool call.
+- Have a branch copy only the snapshots it can restore (restic), or link
+  rather than copy files on a local filesystem.
 
-A large sandbox will weigh these differently, and will make the branch copy
-and the restore matter, which they do not at this size.
+The benchmark (`design/checkpoint-perf/`) is on the same branch as the
+example. Its limits: one machine, local Docker and a local checkpoint
+folder (S3 not measured), synthetic files, two runs per row.
 
 ## Validation
 
