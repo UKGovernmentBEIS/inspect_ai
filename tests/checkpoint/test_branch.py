@@ -10,13 +10,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from pydantic import JsonValue
 
 from inspect_ai import Task
+from inspect_ai._cli.eval import checkpoint_tool_calls
 from inspect_ai._eval.loader import resolve_previous_task
 from inspect_ai._eval.task import PreviousTask
 from inspect_ai._eval.task.resolved import ResolvedTask
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
+from inspect_ai.event import Event, ToolEvent
+from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import (
     EvalBranch,
     EvalConfig,
@@ -27,6 +31,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.model import Model, ModelUsage, get_model
 from inspect_ai.util import CheckpointConfig
+from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 
 MODEL = "openrouter/anthropic/claude-sonnet-5"
 OTHER_MODEL = "openrouter/deepseek/deepseek-v3.2"
@@ -141,3 +146,37 @@ def test_branch_model_outranks_the_task_model(tmp_path: Path) -> None:
     resolved = _resolve(_parent_log(tmp_path), task=task, branch=BRANCH, model=other)
 
     assert resolved.model is other
+
+
+def test_checkpoint_tool_calls_lists_the_calls_each_checkpoint_followed() -> None:
+    def checkpoint(checkpoint_id: int) -> CheckpointEvent:
+        return CheckpointEvent.from_details(
+            Checkpoint(
+                checkpoint_id=checkpoint_id,
+                trigger="turn",
+                turn=checkpoint_id,
+                created_at=datetime.now(timezone.utc),
+                duration_ms=1,
+                size_bytes=1,
+                host=SnapshotDetails(snapshot_id="s", size_bytes=1, duration_ms=1),
+            )
+        )
+
+    def call(function: str, **arguments: JsonValue) -> ToolEvent:
+        return ToolEvent(id=function, function=function, arguments=dict(arguments))
+
+    events: list[Event] = [
+        call("bash", cmd="cat   README.md\nls"),
+        checkpoint(1),
+        call("bash", cmd="x" * 100),
+        call("submit"),
+        checkpoint(2),
+        checkpoint(3),
+    ]
+
+    calls = checkpoint_tool_calls(events)
+
+    assert calls[1] == ["bash: cat README.md ls"]
+    assert calls[2][0] == "bash: " + "x" * 69 + "…"
+    assert calls[2][1] == "submit"
+    assert calls[3] == []

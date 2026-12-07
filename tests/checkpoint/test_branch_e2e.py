@@ -274,7 +274,9 @@ def test_retry_of_a_failed_branch_holds_its_message_once(
     )
     failed = _branch(parent, 2, tmp_path, message=MESSAGE)
     assert failed.log.status == "error"
-    assert len(_checkpoint_ids(failed.sample)) == 2 + steps_before_failure
+    # a turn without a tool call also commits a checkpoint, so a real model
+    # can commit more than the steps it recorded before the failure
+    assert len(_checkpoint_ids(failed.sample)) >= 2 + steps_before_failure
 
     monkeypatch.delenv(FAIL_AT_STEP_ENV)
     [retried_log] = eval_retry(

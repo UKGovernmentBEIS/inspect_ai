@@ -3,7 +3,7 @@ import functools
 import json
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Literal, TextIO, cast
 
 import click
@@ -52,8 +52,14 @@ from inspect_ai._util.generate_config_args import (
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
+from inspect_ai.event import Event, ToolEvent
+from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import IncompleteAction
-from inspect_ai.log._file import log_file_info, read_eval_log_sample_summaries
+from inspect_ai.log._file import (
+    log_file_info,
+    read_eval_log_sample,
+    read_eval_log_sample_summaries,
+)
 from inspect_ai.log._log import EvalConfig, EvalLog
 from inspect_ai.model import GenerateConfig, GenerateConfigArgs, Model
 from inspect_ai.model._generate_config import (  # noqa: F811
@@ -3128,6 +3134,30 @@ def eval_branch_command(
     )
 
 
+def checkpoint_tool_calls(events: Sequence[Event]) -> dict[int, list[str]]:
+    """The tool calls each checkpoint followed, by checkpoint id.
+
+    A checkpoint's calls are those made since the checkpoint before it, each
+    summarised as the tool name and its first argument, shortened to a line.
+    """
+    calls: dict[int, list[str]] = {}
+    pending: list[str] = []
+    for event in events:
+        if isinstance(event, ToolEvent):
+            argument = next(iter(event.arguments.values()), "")
+            text = " ".join(str(argument).split())
+            if len(text) > _TOOL_CALL_WIDTH:
+                text = text[: _TOOL_CALL_WIDTH - 1] + "…"
+            pending.append(f"{event.function}: {text}" if text else event.function)
+        elif isinstance(event, CheckpointEvent):
+            calls[event.checkpoint_id] = pending
+            pending = []
+    return calls
+
+
+_TOOL_CALL_WIDTH = 70
+
+
 def _print_branch_checkpoints(
     log_file: str,
     sample_id: str | None,
@@ -3145,6 +3175,12 @@ def _print_branch_checkpoints(
         if (selected is None or selected(summary.id))
         and (epoch is None or summary.epoch == epoch)
     ]
+    tool_calls = [
+        checkpoint_tool_calls(
+            read_eval_log_sample(log_file, id, e, resolve_attachments=True).events
+        )
+        for id, e in samples
+    ]
 
     async def scan() -> list[list[Checkpoint]]:
         return [
@@ -3153,16 +3189,19 @@ def _print_branch_checkpoints(
         ]
 
     table = Table(box=box.SQUARE)
-    for column in ("Sample", "Epoch", "Checkpoint", "Trigger", "Created"):
-        table.add_column(column)
-    for (id, e), checkpoints in zip(samples, run_coroutine(with_async_fs(scan)())):
+    for column in ("Sample", "Epoch", "Checkpoint", "Created"):
+        table.add_column(column, no_wrap=True)
+    table.add_column("After", overflow="fold")
+    for (id, e), checkpoints, calls in zip(
+        samples, run_coroutine(with_async_fs(scan)()), tool_calls
+    ):
         for checkpoint_record in checkpoints:
             table.add_row(
                 str(id),
                 str(e),
                 str(checkpoint_record.checkpoint_id),
-                checkpoint_record.trigger,
                 f"{checkpoint_record.created_at:%Y-%m-%d %H:%M:%S}",
+                "\n".join(calls.get(checkpoint_record.checkpoint_id, [])),
             )
     if table.row_count == 0:
         raise PrerequisiteError(
