@@ -15,9 +15,11 @@ class SentinelFailure(Exception):
     sample attempt even if code that catches this exception carries on.
     """
 
-    def __init__(self, error: Exception) -> None:
+    def __init__(self, error: Exception, *, refused: bool = False) -> None:
         super().__init__(str(error))
         self.error = error
+        self.refused = refused
+        """A step refused with the sample's earlier failure (`_refuse_once_failed`), rather than a failure of this step's own check."""
 
 
 def fail_sample(failure: SentinelFailure) -> None:

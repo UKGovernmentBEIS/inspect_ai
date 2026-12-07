@@ -1119,6 +1119,11 @@ async def call_tool(
             if not selected and _changed_in_place(call, shown):
                 raise ToolApprovalError(_CHANGED_IN_PLACE)
         except (SentinelFailure, ToolApprovalError, TerminateSampleError) as ex:
+            if isinstance(ex, SentinelFailure) and ex.refused:
+                # logged without the tool span replay reads as a checked
+                # call's: a check that ran has its own span
+                _log_tool_event(event)
+                raise
             try:
                 await record_pending_tool_event()
             except anyio.get_cancelled_exc_class():

@@ -197,7 +197,7 @@ async def _refuse_once_failed() -> None:
     failure = active.sentinel_failure
     if isinstance(failure, SentinelFailure):
         await checkpoint()
-        raise SentinelFailure(failure.error) from failure.error
+        raise SentinelFailure(failure.error, refused=True) from failure.error
 
 
 @_fails_the_sample(tool_stage=True)

@@ -13147,6 +13147,45 @@ def test_a_failed_check_does_not_wait_on_a_span_id_provider_its_failure_cancelle
     assert len(failed) >= 1
 
 
+@solver
+def r7_shielded_scaffold_retries_a_failed_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+        with anyio.CancelScope(shield=True):
+            for _ in range(2):
+                try:
+                    await execute_tools(state.messages, [tool])
+                except Exception:
+                    pass
+        return state
+
+    return solve
+
+
+def test_a_call_refused_after_a_sentinel_failure_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r7_shielded_scaffold_retries_a_failed_call(),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the retry was refused without its check running: it is logged as a
+    # failed call, and replay rebuilds only the check that ran
+    assert [e.failed for e in sample.events if isinstance(e, ToolEvent)] == [
+        True,
+        True,
+    ]
+    assert len([e for e in sample.events if isinstance(e, SentinelEvent)]) == 1
+    assert [step.stage for step in replayed(log) if step.stage == "tool_call"] == [
+        "tool_call"
+    ]
+
+
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
 def test_native_checks_under_a_span_id_provider_that_yields_beside_a_bridge_replay(
     monkeypatch: pytest.MonkeyPatch,
