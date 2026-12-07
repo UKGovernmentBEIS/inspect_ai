@@ -218,7 +218,8 @@ policy allows `sts:AssumeRoleWithWebIdentity` only from this repo's
 
 The role may only put objects, and only when the put carries an
 `If-None-Match` header. The `Null` condition requires that header, so the role
-cannot overwrite an object. No Get, List, or Delete:
+cannot overwrite an object. No Get, List, Delete, or `s3:PutObjectAcl`: the
+upload sets no object ACL.
 
 ```json
 {
@@ -226,7 +227,7 @@ cannot overwrite an object. No Get, List, or Delete:
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:PutObjectAcl"],
+      "Action": "s3:PutObject",
       "Resource": "arn:aws:s3:::inspect-sandbox-tools/*",
       "Condition": {
         "Null": {
@@ -244,6 +245,22 @@ run proves the condition before it uploads: `upload_to_s3.py
 `inspect-sandbox-tools-no-overwrite-probe` three times. The first put seeds it.
 A put without `If-None-Match` must get 403, and a put with it must get 412. Any
 other result fails the run before a release object is put.
+
+### Bucket policy
+
+Public read comes from the bucket policy, not from object ACLs. Its statement
+`PublicReadSandboxToolsReleases` allows anonymous `s3:GetObject` on release
+objects only, so the no-overwrite probe stays private:
+
+```json
+{
+  "Sid": "PublicReadSandboxToolsReleases",
+  "Effect": "Allow",
+  "Principal": "*",
+  "Action": "s3:GetObject",
+  "Resource": "arn:aws:s3:::inspect-sandbox-tools/inspect-sandbox-tools-*-v*"
+}
+```
 
 ### GitHub environment
 

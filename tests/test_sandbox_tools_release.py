@@ -310,7 +310,7 @@ def _make_binaries(tmp_path: Path, version: int) -> tuple[Path, dict[str, str]]:
 
 
 class _FakeS3:
-    """A public-read bucket and `aws s3api put-object`, keyed by object name."""
+    """A publicly readable bucket and `aws s3api put-object`, keyed by object name."""
 
     def __init__(self, published: dict[str, str]) -> None:
         self.published = dict(published)  # name -> digest; absent means not published
@@ -375,7 +375,8 @@ def test_upload_skips_matching_and_uploads_missing(
         assert cmd[:3] == ["aws", "s3api", "put-object"]
         assert cmd[cmd.index("--bucket") + 1] == "inspect-sandbox-tools"
         assert cmd[cmd.index("--if-none-match") + 1] == "*"
-        assert cmd[cmd.index("--acl") + 1] == "public-read"
+        # Public read comes from the bucket policy, not an object ACL.
+        assert "--acl" not in cmd
 
 
 def test_upload_is_idempotent_when_all_match(
@@ -471,7 +472,7 @@ def test_no_overwrite_check_passes(monkeypatch: pytest.MonkeyPatch, seed: str) -
         "inspect-sandbox-tools-no-overwrite-probe"
     ] * 3
     assert ["--if-none-match" in cmd for cmd in calls] == [True, False, True]
-    # The probe is private: no public-read ACL.
+    # The probe sets no ACL.
     assert all("--acl" not in cmd for cmd in calls)
 
 
