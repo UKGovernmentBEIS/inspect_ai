@@ -117,7 +117,8 @@ def distribute_citations_to_text_parts(
 
     https://github.com/googleapis/python-genai/blob/88db6445255c4fe16b1360571ea04e7ebd811d81/google/genai/types.py#L6090-L6130
 
-    This function redistributes those citations to the individual ContentText
+    The indexes count UTF-8 bytes. This function converts them to character
+    indexes and redistributes the citations to the individual ContentText
     parts they reference, adjusting the indexes to be relative to each part's text.
 
     The global text is constructed by concatenating only ContentText.text values,
@@ -132,6 +133,11 @@ def distribute_citations_to_text_parts(
     """
     if not global_citations:
         return content
+
+    global_text = "".join(
+        part.text for part in content if isinstance(part, ContentText)
+    )
+    global_bytes = global_text.encode("utf-8")
 
     # Build offset mapping: track start/end positions of each ContentText in global text
     text_part_offsets: list[tuple[int, int, int]] = []  # (start, end, content_index)
@@ -153,7 +159,8 @@ def distribute_citations_to_text_parts(
         ):
             continue
 
-        cite_start, cite_end = citation.cited_text
+        cite_start = _char_offset(global_bytes, citation.cited_text[0])
+        cite_end = _char_offset(global_bytes, citation.cited_text[1])
 
         # Find which ContentText part contains this citation
         for part_start, part_end, content_idx in text_part_offsets:
@@ -179,3 +186,16 @@ def distribute_citations_to_text_parts(
                 break
 
     return content
+
+
+def _char_offset(text_bytes: bytes, byte_offset: int) -> int:
+    """Convert a UTF-8 byte offset into a character offset.
+
+    Gemini segment offsets count UTF-8 bytes, while Inspect citation ranges
+    count characters. An offset inside a multi-byte character rounds down to
+    that character's start. An offset past the end stays past the end by the
+    same amount, so out-of-range citations are handled as before.
+    """
+    if byte_offset > len(text_bytes):
+        return len(text_bytes.decode("utf-8")) + byte_offset - len(text_bytes)
+    return len(text_bytes[:byte_offset].decode("utf-8", errors="ignore"))
