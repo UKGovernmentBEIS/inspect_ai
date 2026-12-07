@@ -591,6 +591,7 @@ async def test_concurrent_checks_total_tokens(
         "openai-rate_limit-streamed-rate_limit.slow_down.both-inspect",
         "openai-api-rate_limit-streamed-rate_limit.slow_down.both-inspect",
         "anthropic-rate_limit-streamed-rate_limit.documented.both-inspect",
+        "grok-rate_limit-streamed-rate_limit.resource_exhausted.both-inspect",
     ],
 )
 async def test_player_requests_bypass_configured_proxies(
@@ -601,6 +602,9 @@ async def test_player_requests_bypass_configured_proxies(
         monkeypatch.setenv(name.lower(), "http://127.0.0.1:9")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
+    # gRPC reads its own pair first: an exclusion list without loopback
+    monkeypatch.setenv("grpc_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("no_grpc_proxy", "example.com")
     bypass_proxies(monkeypatch)
     await run(_suite_test(test_id), monkeypatch)
 
