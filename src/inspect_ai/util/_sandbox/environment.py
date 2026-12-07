@@ -582,9 +582,13 @@ class SandboxEnvironment(abc.ABC):
         context in a `ComposeConfig`) arrives as an absolute path.
 
         If a call raises, it gets no `task_cleanup`, so release whatever it
-        allocated before raising. `task_init` can then be called again for
-        the same configuration in the same run (the task's retry, or another
-        task that needs it), and that call either sets it up or raises again.
+        allocated before raising. If the call was for a task's seed samples,
+        the failure ends that task attempt, and `task_init` can be called
+        again for the same configuration in the same run (the task's retry,
+        or another task that needs it). If it was for samples added to a
+        running task, each of those samples gets an ordinary sample error,
+        and `task_init` is not called again for that configuration in the
+        run, including for later tasks' seed samples.
 
         Args:
           task_name: Name of task using the sandbox environment.

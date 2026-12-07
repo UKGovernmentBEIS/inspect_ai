@@ -30,6 +30,7 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
+from inspect_ai._sentinel._stats import restore_sentinel_stats
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.file import write_text_atomic
@@ -150,6 +151,9 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
                 check=self._resume_checkpoint is not None
                 and self._resume_checkpoint.attempt == "resume",
             )
+        elif self._resume_checkpoint is not None:
+            # a checkpoint from before it recorded the sample's runtime
+            restore_sentinel_stats(None, recorded=False)
         restored: ResumeReport | None = None
         if self._resume_checkpoint is not None:
             if self._config.on_resume is not None:

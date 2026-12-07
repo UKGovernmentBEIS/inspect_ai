@@ -115,10 +115,10 @@ Here is a `Task` that defines a `sandbox`:
 ``` python
 Task(
     dataset=dataset,
-    plan([
-        use_tools([read_file(), list_files()])), 
+    solver=[
+        use_tools([read_file(), list_files()]),
         generate()
-    ]),
+    ],
     scorer=match(),
     sandbox="docker"
 )
@@ -433,6 +433,26 @@ x-inspect_docker_sandbox:
 This opt-in is also required for `volumes_from` and volumes with custom names or drivers, driver options, or external storage. It also bypasses the read-only compatibility checks above.
 
 :::
+
+### Project Names
+
+Inspect names each Docker Compose project `inspect-<task>-i<id>`, where `<id>` is random. Docker derives container, network and volume names from the project name, and a process inside the sandbox can read them (for example, through reverse DNS lookups or the mount table). To keep "inspect" and the task name out of these names, set a project prefix in your Compose file:
+
+``` {.yaml filename="compose.yaml"}
+x-inspect_docker_sandbox:
+  project_prefix: ws
+
+services:
+  default:
+    image: ubuntu:24.04
+    command: tail -f /dev/null
+```
+
+Projects are then named `ws-i<id>`, without "inspect" or the task name. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`.
+
+This removes one way an agent can tell it is being evaluated, and is not sufficient on its own to hide that.
+
+`inspect sandbox cleanup docker` recognizes a prefixed project through the Compose file that `docker compose ls` reports for it. For a `ComposeConfig` this is the file Inspect generates, which is recognized by its path even after it is removed. For your own Compose file, keep the `project_prefix` setting in it while the project exists, or cleanup will not find the project.
 
 ## Environment Cleanup
 

@@ -373,10 +373,12 @@ def react(
                                             continue
                                         break
 
-                                    # exit if the submission is successful
+                                    # exit if the submission is successful, or if
+                                    # no scorer returned a score to retry against
                                     answer_scores = await score(state)
                                     if (
-                                        attempts.score_value(answer_scores[0].value)
+                                        not answer_scores
+                                        or attempts.score_value(answer_scores[0].value)
                                         == 1.0
                                     ):
                                         if not handed_off and await after_answer(

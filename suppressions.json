@@ -695,7 +695,7 @@
       "undescribed": 1
     },
     "type: ignore[typeddict-item]": {
-      "count": 3,
+      "count": 1,
       "undescribed": 1
     }
   },
@@ -865,8 +865,8 @@
   },
   "src/inspect_ai/scorer/_reducer/reducer.py": {
     "type: ignore": {
-      "count": 14,
-      "undescribed": 14
+      "count": 7,
+      "undescribed": 7
     },
     "type: ignore[redundant-cast]": {
       "count": 1,
@@ -1098,10 +1098,6 @@
     }
   },
   "tests/_eval/task/test_logger_flush.py": {
-    "type: ignore[arg-type]": {
-      "count": 1,
-      "undescribed": 1
-    },
     "type: ignore[assignment]": {
       "count": 8,
       "undescribed": 8

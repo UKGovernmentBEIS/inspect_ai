@@ -37,6 +37,7 @@ from typing import (
 if TYPE_CHECKING:
     from inspect_ai.approval import ApprovalPolicy
     from inspect_ai.approval._approval import Approval
+    from inspect_ai.event._tool import ToolEvent
     from inspect_ai.review import ReviewPolicy
 
 import anyio
@@ -164,6 +165,18 @@ def repeated_call_ids(calls: Sequence[ToolCall]) -> set[str]:
     return repeated
 
 
+def _publish_completion(result: "ExecuteToolsResult", event: "ToolEvent") -> None:
+    """Publish the results a native execution's earlier `human()` decisions cover (`sentinel_tool_completed`), once the executor has its outcome and has finalised `event`, the call's logged `ToolEvent`: a call that ran, returned a result whose error `completes()` accepts, and whose review returned, unless an operator cancelled it meanwhile."""
+    from inspect_ai._sentinel._dispatch import sentinel_tool_completed
+    from inspect_ai._sentinel._provenance import completes, tool_event_call
+
+    if event.execution_id is None or not completes(event):
+        return
+    message = result.messages[0] if result.messages else None
+    if isinstance(message, ChatMessageTool):
+        sentinel_tool_completed(event.execution_id, tool_event_call(event), message)
+
+
 def _fail_fast_tools(message: ChatMessageAssistant) -> set[str]:
     value = (message.metadata or {}).get(TOOL_CALLS_FAIL_FAST)
     if isinstance(value, list):
@@ -274,6 +287,9 @@ async def _execute_tools_impl(
         tdefs = await tool_defs(tools)
         if watch is not None:
             _report_handoffs(watch, tool_calls, tdefs)
+        # while a sentinel checks the calls, each result names its execution
+        # (`ChatMessageTool.execution_id`)
+        tag_results = checks_tool_calls()
 
         async def call_tool_task(
             call: ToolCall,
@@ -382,6 +398,7 @@ async def _execute_tools_impl(
                 tool_call_id=call.id,
                 function=call.function,
                 error=tool_error,
+                execution_id=event.execution_id if tag_results else None,
             )
             execution_result = ExecuteToolsResult(
                 messages=[tool_message] + messages,
@@ -409,7 +426,9 @@ async def _execute_tools_impl(
                 except Exception as ex:
                     tool_exception = ex
 
-            # yield message and event
+            # yield message and event (`run_one` publishes the execution's
+            # completion once it has the outcome, which a cancellation can't
+            # change from then on)
             item = (execution_result, result_event, tool_exception)
             async with send_stream:
                 try:
@@ -505,6 +524,7 @@ async def _execute_tools_impl(
                         f"Not executed: an earlier {call.function} action in "
                         "this turn failed.",
                     ),
+                    execution_id=event.execution_id if tag_results else None,
                 )
                 skipped_event = ToolEvent(
                     id=call.id,
@@ -530,7 +550,7 @@ async def _execute_tools_impl(
                     failed=None,
                     message_id=tool_message.id,
                 )
-                transcript()._event(event)
+                _log_tool_event(event)
                 transcript().info(
                     f"Tool call '{call.function}' was not executed because an "
                     "earlier call to it in this turn failed."
@@ -573,6 +593,9 @@ async def _execute_tools_impl(
                         message_id=result.messages[0].id,
                         agent_span_id=result_event.agent_span_id,
                     )
+                    # replay reads this to publish no sentinel record for the
+                    # execution, as live publishes none
+                    event.review_cancelled = True
                     transcript()._event_updated(event)
                     transcript().info(
                         f"Review of tool call '{call.function}' ({call.id}) was "
@@ -627,7 +650,12 @@ async def _execute_tools_impl(
                         async with receive_stream:
                             item = await receive_stream.receive()
                             record_result(item)
-                            call_exception = item[2]
+                            result, _, call_exception = item
+                            # from the logged event, which keeps a cancel an
+                            # operator's transport stamped on it while the
+                            # tool ran (`_set_result`), as replay reads it
+                            if call_exception is None and tag_results:
+                                _publish_completion(result, event)
 
                             # An unhandled exception captured by call_tool_task
                             # needs to be re-raised here so the surrounding
@@ -673,6 +701,7 @@ async def _execute_tools_impl(
                         error=ToolCallError(
                             "timeout", "Command timed out before completing."
                         ),
+                        execution_id=event.execution_id if tag_results else None,
                     )
                     op_result_event = ToolEvent(
                         id=call.id,
@@ -708,7 +737,7 @@ async def _execute_tools_impl(
                     # subscribers via _process_event, so we do one or
                     # the other — never both).
                     if event not in transcript().events:
-                        transcript()._event(event)
+                        _log_tool_event(event)
                     else:
                         transcript()._event_updated(event)
                     transcript().info(
@@ -793,6 +822,7 @@ async def _execute_tools_impl(
                             "Tool call cancelled because a parallel sibling "
                             "tool call raised an exception.",
                         ),
+                        execution_id=event.execution_id if tag_results else None,
                     )
                     cancellation_event = ToolEvent(
                         id=call.id,
@@ -826,7 +856,7 @@ async def _execute_tools_impl(
                     # notify subscribers via _process_event, so we do
                     # one or the other — never both).
                     if event not in transcript().events:
-                        transcript()._event(event)
+                        _log_tool_event(event)
                     else:
                         transcript()._event_updated(event)
                 else:
@@ -894,6 +924,23 @@ def _report_handoffs(
             watch.called = True
 
 
+def _log_tool_event(event: "ToolEvent") -> None:
+    """Log a native call's `ToolEvent` for the first time.
+
+    While a sentinel checks tool calls, a logged execution is an attempt at its call (`sentinel_tool_attempted`), whatever its outcome, so replay finds every attempt live counted. A call whose approver raised is not logged here, so it is no attempt.
+    """
+    from inspect_ai._sentinel._scope import current_origin
+    from inspect_ai.log._transcript import transcript
+
+    # where the call runs, which decides whether it is checked (replay reads it)
+    event.origin = current_origin()
+    transcript()._event(event)
+    if event.execution_id is not None and checks_tool_calls():
+        from inspect_ai._sentinel._dispatch import sentinel_tool_attempted
+
+        sentinel_tool_attempted(event.execution_id, event.id, event.call_message_id)
+
+
 async def call_tool(
     tools: list[ToolDef],
     message: str,
@@ -905,7 +952,6 @@ async def call_tool(
 ) -> CalledTool:
     from inspect_ai.agent._handoff import AgentTool
     from inspect_ai.event._tool import ToolEvent
-    from inspect_ai.log._transcript import transcript
 
     # dodge circular import
     assert isinstance(event, ToolEvent)
@@ -915,7 +961,7 @@ async def call_tool(
     # means that if we throw early we need to do the enclosure when raising.
     async def record_pending_tool_event() -> None:
         async with span(name=call.function, type="tool"):
-            transcript()._event(event)
+            _log_tool_event(event)
 
     async def record_tool_parsing_error(error: str) -> Exception:
         await record_pending_tool_event()
@@ -1101,7 +1147,7 @@ async def call_tool(
         if isinstance(tool_def.tool, AgentTool):
             async with span(tool_def.tool.name, type="handoff"):
                 async with span(name=call.function, type="tool"):
-                    transcript()._event(event)
+                    _log_tool_event(event)
                     if on_execute is not None:
                         on_execute(call)
                     handoff_result = await agent_handoff(
@@ -1112,7 +1158,7 @@ async def call_tool(
         # normal tool call
         else:
             async with span(name=call.function, type="tool"):
-                transcript()._event(event)
+                _log_tool_event(event)
                 if on_execute is not None:
                     on_execute(call)
                 with sentinel_scope("tool"):

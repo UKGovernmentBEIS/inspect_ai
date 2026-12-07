@@ -760,3 +760,20 @@ async def fail_in_a_group_with_handled_context(outer_cause: bool) -> None:
         outer.__cause__ = ValueError("outer cause")
         with unwrap_exception_group():
             raise outer
+
+
+@contextlib.contextmanager
+def preserve_process_display_type() -> Generator[None, None, None]:
+    """Restore the process display type that an in-process CLI run sets.
+
+    The CLI records its --display (``--json`` forces "none") as the default
+    for later eval calls in the process, so a CLI run in one test would
+    otherwise decide the display of a bare eval in a later one.
+    """
+    from inspect_ai.util import _display
+
+    saved = _display._process_display_type
+    try:
+        yield
+    finally:
+        _display._process_display_type = saved

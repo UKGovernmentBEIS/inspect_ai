@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -123,6 +124,7 @@ if TYPE_CHECKING:
         Context,
         Decision,
         Escalations,
+        Failed,
         Monitor,
         MonitorGroup,
         Observation,
@@ -146,6 +148,7 @@ else:
         Context,
         Decision,
         Escalations,
+        Failed,
         Monitor,
         MonitorGroup,
         Observation,
@@ -4380,6 +4383,77 @@ def test_bypassed_and_superseded_layers_are_recorded() -> None:
         ("p", None, call.id, "decision", "bypassed", None, None),
         ("p", "f", call.id, "decision", "superseded", "reject", "lost"),
     ]
+
+
+class RunnerTimes(NamedTuple):
+    """As inspect_sentinel's runner passes a record's times."""
+
+    timestamp: datetime
+    completed: datetime
+    working_time: float
+
+
+@pytest.mark.parametrize(
+    ("kind", "timed"),
+    [
+        ("record", True),
+        ("observation", True),
+        ("failed", True),
+        ("cancelled", True),
+        ("bypassed", True),
+        ("superseded", True),
+        # as an inspect_sentinel whose runner doesn't time the functions calls it
+        ("record", False),
+    ],
+)
+def test_an_event_has_the_times_the_runner_passes_with_its_record(
+    kind: str, timed: bool
+) -> None:
+    from inspect_ai._sentinel._dispatch import _host_context, _Recorder
+
+    init_transcript(Transcript())
+    call = addition_call()
+    step = BeforeToolCall(
+        conversation="c",
+        message="",
+        message_id="m1",
+        call=call,
+        view=ToolCallView(),
+        input=[],
+        agent_messages=[],
+    )
+    recorder = _Recorder(call.id)
+    # what makes the runner pass the times
+    assert recorder.takes_times
+    context = replace(_host_context(recorder).context, path="p")
+    started = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    times = RunnerTimes(started, started + timedelta(seconds=5), 2.0)
+    passed: dict[str, Any] = {"times": times} if timed else {}
+    decision = Reported(name="n", path="p", function="f", report=Decision.reject("no"))
+    if kind == "record":
+        recorder.record(context, "factory", step, decision, **passed)
+    elif kind == "observation":
+        observed = Reported(
+            name="n", path="p", function="f", report=Observation.score(0.5)
+        )
+        recorder.record(context, "factory", step, observed, **passed)
+    elif kind == "failed":
+        failure = Failed(name="n", path="p", function="f", error=RuntimeError("no"))
+        recorder.failed(context, "factory", step, failure, **passed)
+    elif kind == "cancelled":
+        recorder.cancelled(context, "factory", step, "n", **passed)
+    elif kind == "bypassed":
+        recorder.bypassed(context, "factory", step, "n", **passed)
+    else:
+        recorder.superseded(context, "factory", step, decision, **passed)
+
+    [event] = [e for e in transcript().events if isinstance(e, SentinelEvent)]
+    if timed:
+        # the wait for a person the runner left out is not put back
+        assert (event.timestamp, event.completed, event.working_time) == times
+    else:
+        assert event.completed is None
+        assert event.working_time is None
 
 
 @pytest.mark.parametrize(("action", "kept"), [("reject", 0), ("terminate", 1)])
