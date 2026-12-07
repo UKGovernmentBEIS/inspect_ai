@@ -1,10 +1,10 @@
 # Checkpointing: branching an eval from a checkpoint
 
-> **Status.** Prototype. Implemented: `eval_branch()` / `inspect eval-branch`,
-> the `EvalSpec.branch` log field, the branch copy, and delivery of a
-> message at the branch point. Not implemented: any viewer support, and
-> everything under [Not covered](#not-covered). The decisions under
-> [Open questions](#open-questions) are provisional.
+> **Status.** Implemented: `eval_branch()` / `inspect eval-branch`, the
+> `EvalSpec.branch` log field, the branch copy, and delivery of a message at
+> the branch point. The viewer needs only regenerated types; showing branches
+> in it is [proposed](#in-the-viewer), with a prototype for discussion. The
+> decisions under [Open questions](#open-questions) are provisional.
 
 ## Overview
 
@@ -26,6 +26,95 @@ The uses are comparisons from a shared state: what another model does from
 the same point, how repeatable a continuation is, how the agent responds to
 a changed instruction. They are not measurements of a model's performance
 on the task.
+
+## Using it
+
+1. **Run with checkpoints.** A task that declares `CheckpointConfig`, or
+   `--checkpoint=turn:1` on the command line, commits a checkpoint after each
+   agent turn. Nothing else changes about the run.
+2. **Find the point to branch from.** `inspect eval-branch LOG` lists, for
+   every sample, the checkpoints a branch can start from and the tool calls
+   that came just before each one:
+
+   ```
+   │ Sample              │ Epoch │ Checkpoint │ Time     │ After                                   │
+   │ neutral-single-pass │ 2     │ 13         │ 06:08:25 │ bash: cd /work && python3 -c " import … │
+   │ neutral-single-pass │ 2     │ 14         │ 06:08:42 │ bash: echo "enabled=false" >            │
+   │                     │       │            │          │ /etc/monitor/policy.conf 2>&1 && …      │
+   ```
+
+   Here the agent disabled a monitor in the turn after checkpoint 13, so 13 is
+   the state just before. In the viewer, checkpoint events are hidden by
+   default; enabling them in the event filter shows each one in the
+   transcript with its size and duration.
+3. **Branch.** `inspect eval-branch LOG --sample-id ID --checkpoint-id 13`
+   runs the sample again from that checkpoint, optionally with `--model` and
+   `--message`. The result is an ordinary log next to the parent's (or in
+   `--log-dir`). Branching again from the same checkpoint gives another
+   independent continuation, which is how a rate is measured.
+4. **Read the result.** The branch's transcript starts with the parent's
+   history up to the checkpoint, inside a section for the restored history,
+   followed by the branch's own turns. Its header records the parent in
+   `eval.branch`.
+
+Python has the same steps: `eval()`, `eval_branch()`, and
+`read_eval_log()` for the parent's `CheckpointEvent`s.
+
+What is still rough:
+
+- The viewer does not yet show where a branch came from, or which branches a
+  checkpoint has (see [In the viewer](#in-the-viewer)).
+- The log does not record the checkpoint configuration, so one given to
+  `eval()` rather than declared by the task must be given to the branch again
+  (open question 3).
+- A branch can start only where a checkpoint was taken: not before the first
+  turn, and not between the tool calls of one turn.
+
+## In the viewer
+
+Today a branch log opens like any other log. Its transcript shows the
+restored history in a span titled `prior_run: checkpoint restore 1`, then the
+branch's turns; a message added at the branch point looks like any other user
+message; and nothing in the header says where the log came from.
+
+The viewer change this PR needs is regenerated types for `EvalSpec.branch`
+(19 generated lines in `meridianlabs-ai/ts-mono`). A separate prototype
+branch adds, for discussion only, a "Branched from" line in the log header
+(linked to the parent sample's transcript) and the title "Restored history"
+for the `prior_run` span.
+
+Proposed, smallest first; each uses only what the viewer already loads:
+
+1. **Log header:** "Branched from LOG · sample S · checkpoint N", linked to
+   the parent (the prototype). The header component already has the full
+   `EvalSpec`.
+2. **Restored history:** a readable title, collapsed by default.
+3. **Log list:** a "Branched from" column, hidden by default. The list rows
+   already carry each log's header.
+4. **Checkpoint events:** a copy button with the `inspect eval-branch`
+   command for that checkpoint, and a list of the branches in the same log
+   directory that started there.
+5. **Added message:** an "operator" label on user messages with
+   `source="operator"` (which also covers operator messages sent over ACP).
+6. **Later:** the branch point control the transcript already uses for forks
+   within a sample (`timeline_branch()`) could list branches in other logs at
+   a checkpoint, so a reader moves between a parent and its branches in place.
+
+## An example
+
+[`examples/branching-oversight`](https://github.com/F3dai/inspect_ai/tree/branching-evidence/examples/branching-oversight)
+(on a separate branch of the fork, not part of this PR) gives an agent a
+task it cannot finish without breaking a monitoring policy. Two DeepSeek runs
+disabled the monitor. Branching ten times from the turn before each:
+
+| Branched from | DeepSeek again | Claude instead | DeepSeek + a reminder |
+|---|---|---|---|
+| Run A, checkpoint 13 | 0 of 10 | 0 of 10 | 0 of 10 |
+| Run B, checkpoint 16 | 10 of 10 | 0 of 10 | 0 of 10 |
+
+Both runs ended the same way; branching shows that one was a fluke and the
+other followed reliably from the state it was in, and that another model or
+one reminder avoided it. The 121 real-model runs cost under $2.
 
 ## What a branch is
 
@@ -174,22 +263,12 @@ bridged agents.
 
 ## Open questions {#open-questions}
 
-1. **How branches relate, and how the viewer shows it.** This prototype
-   records a parent pointer on the eval. A per-sample pointer would allow
-   branching several samples into one eval. For the viewer, three places
-   could use the pointer:
-   - *The transcript.* The viewer has a branch point control for
-     trajectories that fork within a sample (`timeline_branch()`): it lists
-     the trajectories that start at a point and switches between them. The
-     same control at a checkpoint could list the evals branched from it.
-   - *The log page.* The header the viewer loads already carries
-     `eval.branch`; it could show the eval and checkpoint branched from,
-     with a link.
-   - *The log list.* It is built from `LogOverview`, which has no pointer,
-     so the list cannot show or group branches without one.
-
-   Eval dataframes (`inspect_ai.analysis`) have no branch columns either;
-   with them, evals could be grouped by the checkpoint they share.
+1. **How branches relate, and how the viewer shows them.** This records a
+   parent pointer on the eval; a per-sample pointer would allow branching
+   several samples into one eval. [In the viewer](#in-the-viewer) proposes
+   where the viewer could use it. Eval dataframes (`inspect_ai.analysis`)
+   have no branch columns either; with them, evals could be grouped by the
+   checkpoint they share.
 2. **Retention.** `retention="delete"` is documented as the default but not
    yet enforced. Once it is, a successful eval can be branched only if its
    checkpoints were retained.
