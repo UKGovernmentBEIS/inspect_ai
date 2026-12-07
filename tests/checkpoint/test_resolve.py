@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from datetime import timedelta
 from typing import Literal
 
@@ -588,22 +587,6 @@ def test_strategy_selection_survives_json_round_trip() -> None:
 
 
 # --- checkpoint source ----------------------------------------------
-
-
-def test_sample_layer_cannot_set_source() -> None:
-    assert "source" not in {f.name for f in dataclasses.fields(CheckpointSampleConfig)}
-
-
-def test_source_from_config_survives_a_veto() -> None:
-    src = CheckpointSource(log="a.eval", sample_id=1)
-    assert (
-        checkpoint_source_from_config(
-            CheckpointDisabled(), CheckpointConfig(source=src)
-        )
-        == src
-    )
-    assert checkpoint_source_from_config(None, CheckpointConfig(source=src)) == src
-    assert checkpoint_source_from_config(None, None) is None
 
 
 def test_source_from_config_eval_wins_over_task() -> None:

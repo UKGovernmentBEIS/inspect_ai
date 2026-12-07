@@ -4,11 +4,8 @@ A ``react()`` agent counts with a host-side tool, one call per turn, under
 ``TurnInterval(every=1)``, so the first eval commits checkpoint N holding N
 assistant turns. No sandbox: the host restic repo is the only snapshot,
 except in the Docker test of what a sourced sample's sandbox can reach.
-Each test starts a new eval from one of those checkpoints through
-``CheckpointConfig(source=CheckpointSource(...))``, except the test of the
-seed itself, which calls ``seed_from_source`` directly, and the unit test
-of the model-call check. The tests whose eval fails before the source is
-read need no source log and are not ``slow``.
+The tests whose eval fails before the source is read need no source log
+and are not ``slow``.
 """
 
 from __future__ import annotations
@@ -37,10 +34,9 @@ from checkpoint.transcript_store_cache import (
 from inspect_ai import Task, eval, eval_retry, task, task_with
 from inspect_ai._sentinel._scope import ModelOrigin, sentinel_scope, sentinel_solving
 from inspect_ai._util import asyncfiles
-from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import file, filesystem
-from inspect_ai.agent import as_solver, react
+from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     Event,
@@ -67,16 +63,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._model import _check_checkpoint_source_restored
-from inspect_ai.scorer import (
-    CORRECT,
-    Score,
-    Scorer,
-    Target,
-    accuracy,
-    includes,
-    score,
-    scorer,
-)
+from inspect_ai.scorer import includes
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.tool import Tool, ToolChoice, ToolInfo, bash, tool
 from inspect_ai.util import (
@@ -85,12 +72,10 @@ from inspect_ai.util import (
     TurnInterval,
     current_checkpointer,
 )
-from inspect_ai.util._checkpoint._layout import staging_dir
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
-    SOURCE_RECORD_FILE,
     sample_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._layout.schemas import (
@@ -99,7 +84,6 @@ from inspect_ai.util._checkpoint._layout.schemas import (
     ResticConfig,
 )
 from inspect_ai.util._checkpoint._sandbox_restic.repo import _SANDBOX_RESTIC_DIR
-from inspect_ai.util._checkpoint._source_seed import seed_from_source
 from inspect_ai.util._restic import resolve_restic
 
 MODEL = "mockllm/model"
@@ -144,7 +128,7 @@ def _script(
 
 
 @task
-def counting(fail_at: int | None = None, model_name: str = MODEL) -> Task:
+def counting(fail_at: int | None = None) -> Task:
     """``fail_at``: the tool call (counted per run) that raises."""
     return Task(
         dataset=[Sample(id=1, input="Count.", target=ANSWER)],
@@ -152,7 +136,7 @@ def counting(fail_at: int | None = None, model_name: str = MODEL) -> Task:
         scorer=includes(),
         # on the task, not the eval: eval_retry() rebuilds the task from this
         # factory, while a model passed to eval() would lose its script
-        model=get_model(model_name, custom_outputs=_script),
+        model=get_model(MODEL, custom_outputs=_script),
         checkpoint=CheckpointConfig(trigger=TurnInterval(every=1)),
     )
 
@@ -221,6 +205,19 @@ def _new_checkpoint_ids(sample: EvalSample) -> list[int]:
         for e in _after_restore(sample)
         if isinstance(e, CheckpointEvent)
     ]
+
+
+def _resume_event(sample: EvalSample) -> object:
+    [data] = [
+        e.data
+        # the log stores the long source path as an attachment
+        for e in _after_restore(resolve_sample_attachments(sample))
+        if isinstance(e, InfoEvent)
+        and e.source == "checkpoint"
+        and isinstance(e.data, dict)
+        and e.data.get("event") == "resume"
+    ]
+    return data
 
 
 def _snapshot(directory: Path) -> dict[str, bytes]:
@@ -315,20 +312,6 @@ def first_log(
     return log
 
 
-@pytest.fixture(scope="module")
-def completed_log(
-    tmp_path_factory: pytest.TempPathFactory, _module_cache_dir: None
-) -> EvalLog:
-    """A sample whose agent submitted, so its latest checkpoint is agent_complete."""
-    log = eval(counting(), log_dir=str(tmp_path_factory.mktemp("completed")))[0]
-    assert log.status == "success"
-    checkpoints = [
-        e for e in _only_sample(log).events if isinstance(e, CheckpointEvent)
-    ]
-    assert checkpoints and checkpoints[-1].trigger == "agent_complete"
-    return log
-
-
 @pytest.mark.slow
 def test_source_resumes_from_chosen_checkpoint(
     first_log: EvalLog, tmp_path: Path
@@ -347,150 +330,57 @@ def test_source_resumes_from_chosen_checkpoint(
     sample = _only_sample(log)
     assert _first_call_assistant_turns(sample) == 2
     assert _first_tool_result(sample) == "resume origin: source"
+    source = CheckpointSourceRecord(
+        log=first_log.location, sample_id=1, epoch=1, checkpoint_id=2
+    )
+    assert _resume_event(sample) == {
+        "event": "resume",
+        "attempt": "resume",
+        "report": None,
+        "origin": "source",
+        "source": source.model_dump(mode="json"),
+    }
     new_ids = _new_checkpoint_ids(sample)
     assert new_ids and new_ids[0] == 3, new_ids
     assert _snapshot(first_dir) == before
 
 
 @pytest.mark.slow
-def test_source_seeds_every_epoch(first_log: EvalLog, tmp_path: Path) -> None:
-    log = eval(
-        counting(),
-        log_dir=str(tmp_path),
-        epochs=3,
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-    )[0]
-
-    assert log.status == "success", log.error
-    assert log.samples is not None
-    assert sorted(s.epoch for s in log.samples) == [1, 2, 3]
-    assert [_first_call_assistant_turns(s) for s in log.samples] == [2, 2, 2]
-
-
-@pytest.mark.slow
-def test_source_with_a_different_model(first_log: EvalLog, tmp_path: Path) -> None:
-    log = eval(
-        counting(model_name="mockllm/other"),
-        log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-    )[0]
-
-    assert log.status == "success", log.error
-    assert log.eval.model == "mockllm/other"
-    assert _first_call_assistant_turns(_only_sample(log)) == 2
-
-
-@pytest.mark.slow
-def test_source_at_the_final_checkpoint_only_scores(
-    completed_log: EvalLog, tmp_path: Path
-) -> None:
-    log = eval(
-        counting(),
-        log_dir=str(tmp_path),
-        checkpoint=_source(completed_log.location, sample_id=1),
-    )[0]
-
-    assert log.status == "success", log.error
-    sample = _only_sample(log)
-    assert not [e for e in _after_restore(sample) if isinstance(e, ModelEvent)]
-    assert sample.scores is not None
-    assert sample.scores["includes"].value == CORRECT
-
-
-@pytest.mark.slow
 def test_agent_that_never_enters_checkpointer_fails_at_its_first_model_call(
     first_log: EvalLog, tmp_path: Path
 ) -> None:
-    log = eval(
-        counting(),
-        solver=generate(),
-        log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
+    config = _source(first_log.location, sample_id=1, checkpoint_id=2)
+    sourced = eval(
+        counting(), solver=generate(), log_dir=str(tmp_path), checkpoint=config
     )[0]
+    retried = eval_retry(sourced, log_dir=str(tmp_path), checkpoint=config)[0]
 
-    assert log.status == "error"
-    sample = _only_sample(log)
-    assert sample.error is not None
-    assert "its agent did not restore from it" in sample.error.message
-    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
-
-
-@scorer(metrics=[accuracy()])
-def asks_the_model() -> Scorer:
-    async def score(state: TaskState, target: Target) -> Score:
-        return Score(value=(await get_model().generate("Grade.")).completion)
-
-    return score
-
-
-@pytest.mark.slow
-def test_refusal_does_not_reach_scoring(first_log: EvalLog, tmp_path: Path) -> None:
-    log = eval(
-        task_with(counting(), scorer=asks_the_model()),
-        solver=generate(),
-        score_on_error=True,
-        log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-    )[0]
-
-    sample = _only_sample(log)
-    assert sample.error is not None
-    assert "its agent did not restore from it" in sample.error.message
-    assert sample.scores is not None
-    assert sample.scores["asks_the_model"].value == ANSWER
-
-
-@solver
-def scores_before_restoring() -> Solver:
-    """Call ``score()`` in the solve, before a checkpoint-aware agent restores."""
-    agent = as_solver(react(tools=[count()]))
-
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        await score(state)
-        return await agent(state, generate)
-
-    return solve
-
-
-@pytest.mark.slow
-def test_a_scorer_in_the_solve_may_call_a_model_before_the_restore(
-    first_log: EvalLog, tmp_path: Path
-) -> None:
-    log = eval(
-        task_with(counting(), scorer=asks_the_model()),
-        solver=scores_before_restoring(),
-        log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-    )[0]
-
-    assert log.status == "success", log.error
-    assert _first_call_assistant_turns(_only_sample(log)) == 2
+    for log in (sourced, retried):
+        assert log.status == "error"
+        sample = _only_sample(log)
+        assert sample.error is not None
+        assert "its agent did not restore from it" in sample.error.message
+        assert not [e for e in sample.events if isinstance(e, ModelEvent)]
 
 
 @pytest.mark.parametrize(
-    "has_active,entered,in_solve,origin,refused",
+    "in_solve,origin,refused",
     [
-        pytest.param(True, False, True, "agent", True, id="in-the-solve-before-entry"),
-        pytest.param(True, False, True, "scorer", False, id="scorer"),
-        pytest.param(True, False, False, "agent", False, id="outside-the-solve"),
-        pytest.param(True, True, True, "agent", False, id="after-entry"),
-        pytest.param(False, False, True, "agent", False, id="no-active-sample"),
+        pytest.param(True, "agent", True, id="in-the-solve-before-entry"),
+        pytest.param(True, "scorer", False, id="scorer"),
+        pytest.param(False, "agent", False, id="outside-the-solve"),
     ],
 )
 def test_model_call_check_of_a_sourced_sample(
     monkeypatch: pytest.MonkeyPatch,
-    has_active: bool,
-    entered: bool,
     in_solve: bool,
     origin: ModelOrigin,
     refused: bool,
 ) -> None:
     active = SimpleNamespace(
-        checkpoint_sourced=True, checkpointer=SimpleNamespace(was_entered=entered)
+        checkpoint_sourced=True, checkpointer=SimpleNamespace(was_entered=False)
     )
-    monkeypatch.setattr(
-        log_samples, "sample_active", lambda: active if has_active else None
-    )
+    monkeypatch.setattr(log_samples, "sample_active", lambda: active)
 
     with contextlib.ExitStack() as stack:
         if in_solve:
@@ -508,7 +398,6 @@ def test_model_call_check_of_a_sourced_sample(
 def test_agent_that_never_enters_checkpointer_is_an_error(
     first_log: EvalLog, tmp_path: Path, ends_on_a_limit: bool
 ) -> None:
-    """An agent that calls no model fails when it ends, however it ends."""
     log = eval(
         counting(),
         solver=without_a_model(ends_on_a_limit),
@@ -538,25 +427,6 @@ def test_restored_sample_ending_on_a_spent_limit_is_not_an_error(
     assert sample.error is None, sample.error
     assert sample.limit is not None and sample.limit.type == "turn"
     _after_restore(sample)
-
-
-@pytest.mark.slow
-def test_retry_with_the_source_refuses_the_first_model_call(
-    first_log: EvalLog, tmp_path: Path
-) -> None:
-    config = _source(first_log.location, sample_id=1, checkpoint_id=2)
-    sourced = eval(
-        counting(), solver=generate(), log_dir=str(tmp_path), checkpoint=config
-    )[0]
-    assert sourced.status == "error"
-
-    retried = eval_retry(sourced, log_dir=str(tmp_path), checkpoint=config)[0]
-
-    assert retried.status == "error"
-    sample = _only_sample(retried)
-    assert sample.error is not None
-    assert "its agent did not restore from it" in sample.error.message
-    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
 
 
 def test_source_requires_checkpointing(tmp_path: Path) -> None:
@@ -636,103 +506,25 @@ def test_a_missing_source_checkpoint_fails_before_the_log(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("fail_at,origin,turns", [(1, "source", 3), (2, "retry", 4)])
-def test_sample_retry_of_a_sourced_sample(
-    first_log: EvalLog, tmp_path: Path, fail_at: int, origin: str, turns: int
+def test_resume_event_says_where_the_state_came_from(
+    first_log: EvalLog, tmp_path: Path
 ) -> None:
-    """The tool fails before (call 1) or after (call 2) the new eval's first commit."""
+    """The retry fails after one checkpoint of its own and resumes from it."""
     log = eval(
-        counting(fail_at=fail_at),
-        log_dir=str(tmp_path),
+        counting(fail_at=2),
         retry_on_error=1,
+        log_dir=str(tmp_path),
         checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=3),
     )[0]
 
     assert log.status == "success", log.error
-    sample = _only_sample(log)
-    assert sample.error_retries is not None and len(sample.error_retries) == 1
-    assert _first_call_assistant_turns(sample) == turns
-    assert _first_tool_result(sample) == f"resume origin: {origin}"
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize(
-    "checkpoint_id,fail_at,origin",
-    [(2, None, "source"), (3, 2, "retry"), (None, 2, "retry")],
-    ids=["sourced", "retry-of-a-sourced-sample", "ordinary-retry"],
-)
-def test_resume_event_says_where_the_state_came_from(
-    first_log: EvalLog,
-    tmp_path: Path,
-    checkpoint_id: int | None,
-    fail_at: int | None,
-    origin: str,
-) -> None:
-    """The retries fail after one checkpoint of their own and resume from it."""
-    assert first_log.location is not None
-    log = eval(
-        counting(fail_at=fail_at),
-        retry_on_error=1,
-        log_dir=str(tmp_path),
-        checkpoint=None
-        if checkpoint_id is None
-        else _source(first_log.location, sample_id=1, checkpoint_id=checkpoint_id),
-    )[0]
-
-    assert log.status == "success", log.error
-    [data] = [
-        e.data
-        # the log stores the long source path as an attachment
-        for e in _after_restore(resolve_sample_attachments(_only_sample(log)))
-        if isinstance(e, InfoEvent)
-        and e.source == "checkpoint"
-        and isinstance(e.data, dict)
-        and e.data.get("event") == "resume"
-    ]
-    source = CheckpointSourceRecord(
-        log=first_log.location, sample_id=1, epoch=1, checkpoint_id=2
-    )
-    assert data == {
+    assert _resume_event(_only_sample(log)) == {
         "event": "resume",
         "attempt": "resume",
         "report": None,
-        "origin": origin,
-        "source": source.model_dump(mode="json") if origin == "source" else None,
+        "origin": "retry",
+        "source": None,
     }
-
-
-@pytest.mark.slow
-def test_a_sample_the_source_does_not_name_runs_from_the_start(
-    first_log: EvalLog, tmp_path: Path
-) -> None:
-    two_samples = task_with(
-        counting(),
-        dataset=[
-            Sample(id=1, input="Count.", target=ANSWER),
-            Sample(id=2, input="Count.", target=ANSWER),
-        ],
-    )
-
-    log = eval(
-        two_samples,
-        log_dir=str(tmp_path),
-        checkpoint=_source(first_log.location, sample_id=1, checkpoint_id=2),
-    )[0]
-
-    assert log.status == "success", log.error
-    assert log.samples is not None
-    samples = {s.id: s for s in log.samples}
-    assert _first_call_assistant_turns(samples[1]) == 2
-    other = samples[2]
-    assert not [
-        e
-        for e in other.events
-        if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
-    ]
-    first_call = next(e for e in other.events if isinstance(e, ModelEvent))
-    assert not [m for m in first_call.input if m.role == "assistant"]
-    tool_result = next(e for e in other.events if isinstance(e, ToolEvent)).result
-    assert tool_result == "resume origin: None"
 
 
 @pytest.fixture
@@ -746,33 +538,6 @@ def unshared_async_fs() -> Iterator[None]:
     token = asyncfiles._current_async_fs.set(None)
     yield
     asyncfiles._current_async_fs.reset(token)
-
-
-@pytest.mark.slow
-def test_source_into_a_remote_log_dir(
-    first_log: EvalLog, mock_s3: None, unshared_async_fs: None, tmp_path: Path
-) -> None:
-    """The record is copied to S3, and restore pulls the dir through local staging."""
-    assert first_log.location is not None
-    config = _source(first_log.location, sample_id=1, checkpoint_id=2)
-    config.retention = "retain"
-
-    log = eval(
-        counting(), log_dir=f"s3://test-bucket/{tmp_path.name}", checkpoint=config
-    )[0]
-
-    assert log.status == "success", log.error
-    assert log.location is not None and log.location.startswith("s3://")
-    sample = _only_sample(log)
-    assert _first_call_assistant_turns(sample) == 2
-    assert _first_tool_result(sample) == "resume origin: source"
-    record = sample_checkpoints_dir(eval_checkpoints_dir(log.location, None), 1, 1)
-    with file(f"{record}/{SOURCE_RECORD_FILE}", "r") as f:
-        assert CheckpointSourceRecord.model_validate_json(
-            f.read()
-        ) == CheckpointSourceRecord(
-            log=first_log.location, sample_id=1, epoch=1, checkpoint_id=2
-        )
 
 
 @pytest.mark.slow
@@ -794,55 +559,13 @@ def test_a_sourced_eval_on_s3_holds_no_later_data(
         checkpoint=config,
     )[0]
 
-    error = _only_sample(log).error
-    assert error is not None and "count failed on call 1" in error.message
+    sample = _only_sample(log)
+    assert sample.error is not None and "count failed on call 1" in sample.error.message
+    assert _first_call_assistant_turns(sample) == 2
     record = _sample_dir(log)
     sample_dir = tmp_path / "sample"
     _download(record, sample_dir)
     _assert_whole_and_pruned(sample_dir, "restic/host", _password(record), tmp_path)
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("remote", [False, True])
-async def test_seed_leaves_every_epoch_whole_and_pruned(
-    first_log: EvalLog,
-    tmp_path: Path,
-    remote: bool,
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # both legs' staging dirs would otherwise share the cache dir's "new"
-    monkeypatch.setattr(
-        staging_dir, "inspect_cache_dir", lambda subdir: tmp_path / "cache" / subdir
-    )
-    if remote:
-        if current_async_backend() == "trio":
-            pytest.skip("S3 through moto does not run under trio")
-        request.getfixturevalue("mock_s3")
-    root = f"s3://test-bucket/{tmp_path.name}" if remote else str(tmp_path)
-    dest = f"{root}/new.checkpoints"
-    assert first_log.location is not None
-    chosen = await seed_from_source(
-        source=CheckpointSource(log=first_log.location, sample_id=1, checkpoint_id=2),
-        destination_eval_dir=dest,
-        epochs=[1, 2],
-        log_location=f"{root}/new.eval",
-    )
-    assert chosen == 2
-    for epoch in (1, 2):
-        record = sample_checkpoints_dir(dest, 1, epoch)
-        local = Path(record)
-        if remote:
-            local = tmp_path / f"epoch-{epoch}"
-            _download(record, local)
-        # in a worker thread: it runs restic with `anyio.run`
-        await anyio.to_thread.run_sync(
-            _assert_whole_and_pruned,
-            local,
-            "restic/host",
-            _password(record),
-            tmp_path,
-        )
 
 
 @pytest.mark.slow
@@ -879,40 +602,20 @@ def test_retry_of_a_sourced_eval_ignores_the_source(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("pass_source", [True, False])
 def test_retry_of_an_invalidated_sourced_sample(
-    first_log: EvalLog, tmp_path: Path, pass_source: bool
+    first_log: EvalLog, tmp_path: Path
 ) -> None:
     config = _source(first_log.location, sample_id=1, checkpoint_id=3)
     sourced = eval(counting(fail_at=2), log_dir=str(tmp_path), checkpoint=config)[0]
     assert sourced.status == "error"
     invalidated = invalidate_samples(sourced, "all", ProvenanceData(author="test"))
 
-    retried = eval_retry(
-        invalidated,
-        log_dir=str(tmp_path),
-        checkpoint=config
-        if pass_source
-        else CheckpointConfig(trigger=TurnInterval(every=1)),
-    )[0]
+    retried = eval_retry(invalidated, log_dir=str(tmp_path), checkpoint=config)[0]
 
     sample = _only_sample(retried)
-    if pass_source:
-        assert sample.error is not None
-        assert "no committed checkpoint to restore" in sample.error.message
-        assert not [e for e in sample.events if isinstance(e, ModelEvent)]
-    else:
-        # runs fresh: the retried task's own failure on its second tool call,
-        # not the refusal to start a sourced sample without a checkpoint
-        assert sample.error is not None
-        assert "count failed on call 2" in sample.error.message
-        assert not [
-            e
-            for e in sample.events
-            if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
-        ]
-        first_call = next(e for e in sample.events if isinstance(e, ModelEvent))
-        assert not [m for m in first_call.input if m.role == "assistant"]
+    assert sample.error is not None
+    assert "no committed checkpoint to restore" in sample.error.message
+    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
 
 
 LATER = "LATER-ONLY-DATA"

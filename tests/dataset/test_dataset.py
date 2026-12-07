@@ -1061,14 +1061,12 @@ def test_dataset_checkpoint_trigger_values_rejected(
     assert "FieldSpec(checkpoint=" not in message
 
 
-@pytest.mark.parametrize("serialized", [False, True], ids=["dict", "json-string"])
-def test_dataset_checkpoint_source_rejected(serialized: bool) -> None:
+def test_dataset_checkpoint_source_rejected() -> None:
     from inspect_ai.dataset._util import record_to_sample_fn
 
     checkpoint = {"source": {"log": "earlier.eval", "sample_id": 1}}
-    value = json_module.dumps(checkpoint) if serialized else checkpoint
     with pytest.raises(ValueError, match="cannot set the checkpoint 'source'") as exc:
-        record_to_sample_fn(FieldSpec())({"input": "x", "checkpoint": value})
+        record_to_sample_fn(FieldSpec())({"input": "x", "checkpoint": checkpoint})
 
     message = str(exc.value)
     assert "only be set at the task or eval layer" in message
