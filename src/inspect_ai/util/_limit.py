@@ -29,11 +29,13 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import Self, override
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.working import SampleTiming, sample_timing, sample_wait
 
 if TYPE_CHECKING:
     # These imports are used as type hints only - prevent circular imports.
+    from inspect_ai.model._model import Model
     from inspect_ai.model._model_output import ModelUsage
     from inspect_ai.solver._task_state import TaskState
 
@@ -274,9 +276,12 @@ def apply_limits(
     """
     Apply a list of limits within a context manager.
 
-    Optionally catches any `LimitExceededError` raised by the applied limits, while
-    allowing other limit errors from any other scope (e.g. the Sample level) to
-    propagate.
+    Optionally catches a `LimitExceededError` raised by the applied limits or by
+    limits entered inside the scope, while allowing other limit errors (e.g. the
+    Sample's) to propagate.
+
+    When the block ends normally, the token, cost and turn limits in `limits`
+    are checked, and those that are exceeded raise as if raised in the block.
 
     Yields a `LimitScope` object which can be used once the context manager is closed
     to determine which, if any, limits were exceeded.
@@ -284,8 +289,9 @@ def apply_limits(
     Args:
       limits: List of limits to apply while the context manager is open. Should a
         limit be exceeded, a `LimitExceededError` is raised.
-      catch_errors: If True, catch any `LimitExceededError` raised by the applied
-        limits. Callers can determine whether any limits were exceeded by checking the
+      catch_errors: If True, catch a limit error (or an exception group of limit
+        errors) whose limits were all applied here or entered inside the scope.
+        Callers can determine whether any limits were exceeded by checking the
         limit_error property of the `LimitScope` object yielded by this function. If
         False, all `LimitExceededError` exceptions will be allowed to propagate.
     """
@@ -298,13 +304,46 @@ def apply_limits(
             for limit in limits:
                 stack.enter_context(limit)
             yield limit_scope
-    except LimitExceededError as e:
-        # If it was not one of the limits we applied.
-        if e.source is None or e.source not in limits:
+            check_limits_at_exit(limits)
+    except Exception as e:
+        error = _covered_limit_error(e, limits, limit_scope._marker)
+        if error is None:
             raise
-        limit_scope.limit_error = e
+        limit_scope.limit_error = error
         if not catch_errors:
             raise
+
+
+def _covered_limit_error(
+    error: BaseException, limits: Sequence[Limit], marker: object | None
+) -> LimitExceededError | None:
+    """The combined error of `error`'s limits when the scope covers all of them.
+
+    `error` is covered when every leaf of it is a `LimitExceededError` and
+    every limit in it is one of `limits` or was entered inside the scope with
+    `marker`. A limit with no source is never covered.
+    """
+    if not isinstance(error, (LimitExceededError, BaseExceptionGroup)):
+        return None
+    leaves = _limit_error_leaves(error)
+    if not leaves or len(leaves) != _leaf_count(error):
+        return None
+    for leaf in leaves:
+        for member in leaf.limits:
+            source = member.source
+            if source is None:
+                return None
+            if not any(source is limit for limit in limits) and (
+                marker is None or not entered_inside(source, marker)
+            ):
+                return None
+    return combined_limit_error(error)
+
+
+def _leaf_count(error: BaseException) -> int:
+    if isinstance(error, BaseExceptionGroup):
+        return sum(_leaf_count(e) for e in error.exceptions)
+    return 1
 
 
 class LimitScope:
@@ -909,6 +948,84 @@ def suspend_cost_limit() -> AbstractContextManager[None]:
     return cost_limit_tree.suspended()
 
 
+class UnmeteredCallError(PrerequisiteError):
+    """A model call under a cost limit that the limit cannot meter.
+
+    Raised before dispatch for a call to a model with no cost data of its
+    own, so nothing is spent, and for a provider reply without reported
+    usage (see `check_usage_reported()`). It is not a `LimitExceededError`:
+    no limit owner catches it, nothing is marked, and it is never retried as
+    a model attempt. When it reaches the sample runner the sample fails with
+    it.
+    """
+
+
+def under_cost_limit() -> bool:
+    """Whether a model call made here is under a cost limit.
+
+    True when cost is not suspended (see `suspend_cost_limit()`) and an
+    active cost limit has a budget (a limit that is not `None`).
+    """
+    if cost_limit_tree.is_suspended():
+        return False
+    node = cost_limit_tree.get()
+    while node is not None:
+        if node.limit is not None:
+            return True
+        node = node.parent
+    return False
+
+
+def usage_reported(usage: ModelUsage | None) -> bool:
+    """Whether `usage` is reported, so that a cost limit can meter it.
+
+    Usage is reported when it is present and at least one of its input,
+    output, total, cache-read or cache-write counts is above zero.
+    `reasoning_tokens` is part of output and `total_cost` is computed by
+    Inspect, so neither is read.
+    """
+    if usage is None:
+        return False
+    counts = (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+        usage.input_tokens_cache_read,
+        usage.input_tokens_cache_write,
+    )
+    return any(count is not None and count > 0 for count in counts)
+
+
+def check_usage_reported(
+    model: Model, usage: ModelUsage | None, rejection: bool = False
+) -> None:
+    """Refuse a provider reply without reported usage under a cost limit.
+
+    Args:
+        model: The model that was called.
+        usage: The usage the provider returned for the whole call.
+        rejection: Whether the reply is a rejection: an output the provider
+            converted from an error it received before any output or usage.
+            A rejection is exempt.
+
+    Raises:
+        UnmeteredCallError: If the call is under a cost limit (see
+            `under_cost_limit()`), is not a rejection, and `usage` is not
+            reported (see `usage_reported()`).
+    """
+    if rejection or usage_reported(usage) or not under_cost_limit():
+        return
+    raise UnmeteredCallError(
+        "cost_limit requires usage for every model call made under it. "
+        f"The provider returned a response from '{model}' without usage, so "
+        "its cost is unknown. If the model streams its responses, its provider "
+        "may not report usage for streams; turn streaming off with "
+        "-M streaming=false (-M stream=false for OpenAI-compatible providers "
+        "and SageMaker) where the provider accepts it, or see the cost limit "
+        "documentation for providers that do not."
+    )
+
+
 def message_limit(limit: int | None) -> _MessageLimit:
     """Limits the number of messages in a conversation.
 
@@ -1042,6 +1159,25 @@ def check_limits_at_exit(limits: Sequence[Limit]) -> None:
         and not _tree_of(limit).is_suspended()
     ]
     _raise_reached(nodes, raise_for_equal=False)
+
+
+def check_sample_limits_at_exit() -> None:
+    """Check the sample's token, cost and turn limits as its solvers end.
+
+    Reads each limit from the root of its tree, as `sample_limits()` does,
+    and raises those that are exceeded (see `check_limits_at_exit()`).
+    """
+    check_limits_at_exit(
+        [
+            root
+            for root in (
+                _tree_root(token_limit_tree),
+                _tree_root(cost_limit_tree),
+                _tree_root(turn_limit_tree),
+            )
+            if root is not None
+        ]
+    )
 
 
 def _root_to_leaf(node: TNode | None) -> list[TNode]:

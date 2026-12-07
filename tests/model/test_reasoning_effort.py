@@ -26,6 +26,7 @@ from google.genai.types import ThinkingLevel
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._providers._claude import Adaptive, Budget, Unset
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.google import GoogleGenAIAPI
 from inspect_ai.model._providers.openrouter import OpenRouterAPI
@@ -109,13 +110,10 @@ def test_anthropic_effort_bridge_pre_4_6(effort, expected_budget):
     Should use the fixed-table translation for budget_tokens.
     """
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
-    # bridged value should equal the table
-    assert (
-        api.bridged_reasoning_tokens(GenerateConfig(reasoning_effort=effort))
-        == expected_budget
+    # the effort becomes a budget even though reasoning_tokens is unset
+    assert api.thinking(GenerateConfig(reasoning_effort=effort)) == Budget(
+        expected_budget
     )
-    # and is_using_thinking should now fire even though reasoning_tokens is unset
-    assert api.is_using_thinking(GenerateConfig(reasoning_effort=effort))
     # the budget should flow into the thinking param
     params, _extra_body, _headers, _betas = api.completion_config(
         GenerateConfig(reasoning_effort=effort, max_tokens=64000)
@@ -126,28 +124,26 @@ def test_anthropic_effort_bridge_pre_4_6(effort, expected_budget):
 
 def test_anthropic_effort_none_does_not_trigger_thinking():
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
-    assert not api.is_using_thinking(GenerateConfig(reasoning_effort="none"))
-    assert api.bridged_reasoning_tokens(GenerateConfig(reasoning_effort="none")) is None
+    assert api.thinking(GenerateConfig(reasoning_effort="none")) == Unset()
 
 
 def test_anthropic_explicit_reasoning_tokens_wins_over_effort():
     api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
     cfg = GenerateConfig(reasoning_effort="high", reasoning_tokens=2048)
-    assert api.bridged_reasoning_tokens(cfg) == 2048
+    assert api.thinking(cfg) == Budget(2048)
 
 
 def test_anthropic_frontier_does_not_use_bridge():
     """Claude 4.6 / 4.7 use adaptive thinking with effort, not budget_tokens."""
     api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
-    # bridged_reasoning_tokens returns None for frontier (adaptive path)
-    assert api.bridged_reasoning_tokens(GenerateConfig(reasoning_effort="high")) is None
+    assert api.thinking(GenerateConfig(reasoning_effort="high")) == Adaptive("high")
 
 
 def test_anthropic_claude_4_6_still_honors_reasoning_tokens():
     """Claude 4.6 still accepts `budget_tokens` (deprecated), so honor it."""
     api = AnthropicAPI(model_name="claude-opus-4-6", api_key="test-key")
     cfg = GenerateConfig(reasoning_tokens=2048)
-    assert api.bridged_reasoning_tokens(cfg) == 2048
+    assert api.thinking(cfg) == Budget(2048)
 
 
 @pytest.mark.parametrize(

@@ -162,29 +162,9 @@ def is_claude_fable_5_1_model(model_name: str) -> bool:
     thinking blocks to their originating conversation prefix; Mythos 5.1 does
     not ("Claude Mythos 5.1 doesn't run this check") but accepts the
     drop_block opt-in. The 5.1 behaviors are assumed to persist in later
-    point releases (see `is_claude_fable_5_2_model` for 5.2's changes).
+    point releases.
     """
     return _CLAUDE_FABLE_5_POINT_RELEASE.search(model_name) is not None
-
-
-# Fable 5.2 and later point releases, with the same exclusions as
-# _CLAUDE_FABLE_5_POINT_RELEASE (base release, 1M-context and date suffixes).
-# Mythos 5.2 is documented alike but is not matched until verified live; for
-# these behaviors it keeps the Mythos 5.1 handling.
-_CLAUDE_FABLE_5_2_OR_LATER = re.compile(
-    r"claude-fable-5[-.](?:[2-9]|[1-9]\d)(?![0-9A-Za-z])"
-)
-
-
-def is_claude_fable_5_2_model(model_name: str) -> bool:
-    """Fable 5.2 or a later Fable 5 point release.
-
-    On top of the 5.1 behaviors, Fable 5.2 rejects the `computer_20251124`
-    tool on every platform except Bedrock. This is assumed to persist in
-    later point releases.
-    https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
-    """
-    return _CLAUDE_FABLE_5_2_OR_LATER.search(model_name) is not None
 
 
 # Opus 5.5 and later point releases (5-5, 5.5, 5-6, ..., 5-99) but not the base
@@ -224,23 +204,6 @@ def is_claude_sonnet_5_5_model(model_name: str) -> bool:
     point releases.
     """
     return _CLAUDE_SONNET_5_5_OR_LATER.search(model_name) is not None
-
-
-# Haiku 5.5 and later point releases, with the same exclusions as Opus above
-_CLAUDE_HAIKU_5_5_OR_LATER = re.compile(
-    r"claude-haiku-5[-.](?:[5-9]|[1-9]\d)(?![0-9A-Za-z])"
-)
-
-
-def is_claude_haiku_5_5_model(model_name: str) -> bool:
-    """Haiku 5.5 or a later Haiku 5 point release.
-
-    Haiku 5.5 binds thinking blocks to the conversation prefix and rejects
-    `computer_20251124` on the Claude API and Vertex, as Sonnet 5.5 does, but
-    accepts forced tool choice and `disabled` thinking (at effort `high` or
-    below). These behaviors are assumed to persist in later point releases.
-    """
-    return _CLAUDE_HAIKU_5_5_OR_LATER.search(model_name) is not None
 
 
 def rejects_forced_tool_choice(model_name: str) -> bool:

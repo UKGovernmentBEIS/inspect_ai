@@ -1,4 +1,5 @@
 import textwrap
+import time
 
 import pytest
 from test_helpers.utils import simple_task_state
@@ -142,3 +143,143 @@ async def test_line_multiple_matches():
     result = await scorer(state, Target(["0.1"]))
 
     assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output,expected_answer",
+    [
+        # The answer need not sit on the line that holds ANSWER:.
+        ("ANSWER:\n\n42\n", "42"),
+        # The last ANSWER: still wins.
+        ("ANSWER: a\nANSWER: b", "b"),
+        ("the answer: not this one\n\nANSWER: 0.1\n", "0.1"),
+        # Whitespace between ANSWER and the colon, which is the other
+        # quantifier this change made possessive.
+        ("ANSWER \t: 42", "42"),
+        # Whitespace past the answer's own newline is outside the capture.
+        ("ANSWER: 42\n" + " " * 50_000, "42"),
+        ("ANSWER: 42\n" + " \t" * 50_000, "42"),
+    ],
+)
+async def test_line_capture_is_unchanged(model_output: str, expected_answer: str):
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target([expected_answer]))
+
+    assert result is not None
+    assert result.answer == expected_answer
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+async def test_line_keeps_trailing_whitespace_inside_the_capture():
+    # Whitespace on the answer's own line stays in the capture, so this scores
+    # INCORRECT against "42". That is #5595 and it is deliberately unchanged
+    # here; pinning it keeps a later fix for it a deliberate choice rather
+    # than a side effect of this one.
+    scorer = answer("line")
+    state = simple_task_state(model_output="ANSWER: 42" + " " * 50_000 + "\n")
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.answer == "42" + " " * 50_000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "ANSWER: ",
+        "ANSWER:\t",
+        "ANSWER:   \n",
+        "ANSWER: 42\nANSWER: ",
+        # \r and a non-breaking space are the two realistic ones: a CRLF
+        # completion with nothing after the colon, and whitespace a model
+        # emits routinely. Both are whitespace that is not a newline.
+        "ANSWER:\r\n",
+        "ANSWER:\xa0",
+        # A bare newline after the colon never matched, before or after.
+        "ANSWER:\n",
+    ],
+)
+async def test_line_whitespace_only_answer_is_a_format_violation(model_output: str):
+    # The pattern used to reach a one-character whitespace answer by
+    # backtracking whenever the text after ANSWER: was entirely whitespace and
+    # held at least one whitespace character other than a newline, so all but
+    # the last of these scored INCORRECT with that one character as the answer
+    # and no reason. Nothing after ANSWER: is an instruction-following
+    # failure, which is what the letter and word patterns already report for
+    # the same completion.
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.reason == "invalid_response_format"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "ANSWER:" + " " * 2_000 + "\nx\ny",
+        "ANSWER:" + " \t" * 1_000 + "\nx\ny",
+        # A run after a real answer was quadratic rather than cubic on the old
+        # pattern, so this row needs a larger n to exceed the budget at all.
+        "ANSWER: 42" + " " * 16_000 + "\nx\ny",
+    ],
+)
+async def test_line_does_not_backtrack_on_a_long_whitespace_run(model_output: str):
+    # ANSWER_PATTERN_LINE used to split a run of n whitespace characters
+    # between its leading \s*, its capture and its trailing \s*, with \Z
+    # failing at the end of every split: 8x per doubling, a measured 19s at
+    # n=2000. re.search runs inside the async score, so it stalled the event
+    # loop for every sample.
+    #
+    # Keep these sizes where they are. The budget below is measured rather
+    # than enforced -- a cancel scope cannot interrupt a blocking regex, since
+    # it reaches no checkpoint -- so on a regression this test has to FAIL
+    # rather than hang. Each row was checked to exceed the budget on the old
+    # pattern and to stay well inside it here: roughly 20s, 20s and 4.3s
+    # there against well under a millisecond each here. Raising n would
+    # turn that failure into a wedged worker, since the first two rows are
+    # cubic in the run length (n=50,000 extrapolates to about 84 hours).
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    start = time.perf_counter()
+    result = await scorer(state, Target(["42"]))
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0, f"took {elapsed:.3f}s; the pattern is backtracking"
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.reason == "invalid_response_format"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output,expected_answer",
+    [
+        ("ANSWER:" + "\n" * 50_000 + "x\ny", None),
+        ("ANSWER: a\n" * 10_000 + "42\nmore", None),
+        ("ANSWER: a\n" * 10_000 + "ANSWER: 42", "42"),
+    ],
+)
+async def test_line_handles_very_long_completions(
+    model_output: str, expected_answer: str | None
+):
+    # Not perf cases -- the old pattern was already fast on these. They pin
+    # match and no-match on completions far longer than the other tests use.
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    if expected_answer is None:
+        assert result.text == INCORRECT
+    else:
+        assert result.answer == expected_answer
+        assert result.text == CORRECT

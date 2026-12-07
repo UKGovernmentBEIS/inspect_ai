@@ -1,3 +1,4 @@
+import json
 import types
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -31,7 +32,18 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model._internal import content_internal_tag
+from inspect_ai.model._providers._claude import (
+    Adaptive,
+    AdaptiveOnly,
+    Budget,
+    parse_claude_model,
+)
 from inspect_ai.model._providers.anthropic import AnthropicAPI, _content_list
+from inspect_ai.model._providers.util import (
+    is_claude_fable_5_1_model,
+    is_claude_opus_5_5_model,
+    is_claude_sonnet_5_5_model,
+)
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
 
 
@@ -554,6 +566,26 @@ def test_anthropic_full_thinking_beta_via_client_default_header() -> None:
     config = GenerateConfig(max_tokens=64, reasoning_effort="high")
     params, _extra_body, _headers, _betas = api.completion_config(config)
     assert "display" not in params["thinking"]
+
+
+@pytest.mark.parametrize("reasoning_effort", [None, "none"])
+def test_anthropic_client_default_betas_unread_without_thinking(
+    reasoning_effort: Literal["none"] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that sends no thinking config does not read the client's default betas.
+
+    A client can hold a header value that isn't a string there (the SDK's
+    `omit` removes a header), which the lookup cannot split.
+    """
+    api = AnthropicAPI(model_name="claude-opus-4-7", api_key="test-key")
+
+    def unread() -> list[str]:
+        raise AssertionError("client default betas were read")
+
+    monkeypatch.setattr(api, "_client_default_betas", unread)
+    config = GenerateConfig(max_tokens=64, reasoning_effort=reasoning_effort)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params.get("thinking", {}).get("type") != "adaptive"
 
 
 @skip_if_no_anthropic
@@ -1503,6 +1535,8 @@ async def test_anthropic_continuation_error_keeps_earlier_usage(kind: str) -> No
     assert output.usage.input_tokens_cache_read == 1000 + 2000
     assert output.usage.reasoning_tokens == 1 + 2
     assert output.input_context_tokens == 10 + 100 + 1000
+    # earlier requests returned messages, so the converted error is no rejection
+    assert not output._rejection
 
 
 @pytest.mark.parametrize("kind", list(_HANDLED_ERROR_STOP_REASONS))
@@ -1530,6 +1564,451 @@ async def test_anthropic_initial_request_error_reports_no_usage(kind: str) -> No
     assert output.stop_reason == _HANDLED_ERROR_STOP_REASONS[kind]
     assert output.usage is None
     assert output.input_context_tokens is None
+    assert output._rejection
+
+
+def _sse_stream(events: list[dict[str, Any]]) -> bytes:
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
+
+
+_STREAMED_OK_EVENTS: list[dict[str, Any]] = [
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        },
+    },
+    {
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": {"type": "text", "text": ""},
+    },
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "ok"},
+    },
+    {"type": "content_block_stop", "index": 0},
+    {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 2},
+    },
+    {"type": "message_stop"},
+]
+
+
+@pytest.mark.anyio
+async def test_anthropic_empty_stream_is_retried() -> None:
+    """A 200 event stream with no events is retried rather than failing the sample."""
+    import httpx2
+    from tenacity import RetryError
+
+    from inspect_ai.model._stream import NoStreamDataError
+
+    bodies = [b"", _sse_stream(_STREAMED_OK_EVENTS)]
+    requests: list[httpx2.Request] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    model = get_model(
+        "anthropic/claude-sonnet-4-6",
+        api_key="test-key",
+        base_url="https://example.com",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+        memoize=False,
+    )
+
+    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert output.completion == "ok"
+    assert len(requests) == 2
+
+    # with retries exhausted the attempt's error is NoStreamDataError
+    requests.clear()
+    bodies = [b""]
+    with pytest.raises(RetryError) as exc_info:
+        await model.generate("hello", config=GenerateConfig(max_retries=0))
+    assert isinstance(exc_info.value.last_attempt.exception(), NoStreamDataError)
+    assert len(requests) == 1
+
+
+_STREAM_ERRORS: dict[str, tuple[str, str, str]] = {
+    # error type, message, the stop reason generate() converts it to
+    "content_filter": (
+        "invalid_request_error",
+        "Output blocked by content filtering policy",
+        "content_filter",
+    ),
+    "too_large": ("request_too_large", "Request too large", "model_length"),
+}
+
+_COMPACTION_ITERATIONS = [
+    {
+        "type": "compaction",
+        "input_tokens": 7,
+        "output_tokens": 3,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    },
+    {
+        "type": "message",
+        "input_tokens": 4,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    },
+]
+
+
+def _stream_error_event(kind: str) -> dict[str, Any]:
+    error_type, message, _ = _STREAM_ERRORS[kind]
+    return {"type": "error", "error": {"type": error_type, "message": message}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", list(_STREAM_ERRORS))
+@pytest.mark.parametrize(
+    ("delivered", "rejection", "usage"),
+    [
+        # the error is the stream's first event: nothing came before it
+        (0, True, None),
+        # message_start reported usage but no output
+        (1, False, (5, 1)),
+        # a content block started and streamed text
+        (3, False, (5, 1)),
+        # message_delta reported the output so far
+        (5, False, (5, 2)),
+    ],
+)
+async def test_anthropic_stream_error_carries_usage_and_label(
+    kind: str, delivered: int, rejection: bool, usage: tuple[int, int] | None
+) -> None:
+    """A converted stream error carries the usage reported before it.
+
+    It is a rejection only when no output and no usage arrived before it.
+    """
+    import httpx2
+
+    sse = _sse_stream(_STREAMED_OK_EVENTS[:delivered] + [_stream_error_event(kind)])
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == _STREAM_ERRORS[kind][2]
+    assert output._rejection == rejection
+    if usage is None:
+        assert output.usage is None
+        assert output.input_context_tokens is None
+    else:
+        assert output.usage is not None
+        assert (output.usage.input_tokens, output.usage.output_tokens) == usage
+        assert output.usage.total_tokens == sum(usage)
+        assert output.input_context_tokens == usage[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("delivered", "rejection"),
+    [
+        # message_start reported no usage
+        (1, True),
+        # a content block was announced
+        (2, False),
+        # a content block streamed text
+        (3, False),
+    ],
+)
+async def test_anthropic_zero_usage_stream_error_label(
+    delivered: int, rejection: bool
+) -> None:
+    """A stream error with zero usage is a rejection only when no output arrived."""
+    import httpx2
+
+    message_start = {
+        **_STREAMED_OK_EVENTS[0],
+        "message": {
+            **_STREAMED_OK_EVENTS[0]["message"],
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    }
+    sse = _sse_stream(
+        [message_start, *_STREAMED_OK_EVENTS[1:delivered]]
+        + [_stream_error_event("content_filter")]
+    )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output.usage is not None
+    assert output.usage.total_tokens == 0
+    assert output._rejection == rejection
+
+
+@pytest.mark.anyio
+async def test_anthropic_stream_error_sums_reported_iterations() -> None:
+    """A stream error after compaction iterations carries their summed usage."""
+    import httpx2
+
+    message_delta = {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 2, "iterations": _COMPACTION_ITERATIONS},
+    }
+    sse = _sse_stream(
+        _STREAMED_OK_EVENTS[:4] + [message_delta, _stream_error_event("too_large")]
+    )
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.usage is not None
+    assert output.usage.input_tokens == 7 + 4
+    assert output.usage.output_tokens == 3 + 2
+    # the first iteration read the request's input
+    assert output.input_context_tokens == 7
+
+
+@pytest.mark.anyio
+async def test_anthropic_azure_stream_error_priced_at_serving_model() -> None:
+    """A converted Azure stream error is priced at the model the deployment serves.
+
+    A Foundry model name is a deployment name, so the usage is priced at the
+    model the stream named.
+    """
+    import httpx2
+
+    from inspect_ai.model._model_output import ServedModelUsage
+
+    sse = _sse_stream(_STREAMED_OK_EVENTS[:3] + [_stream_error_event("content_filter")])
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=sse
+        )
+
+    api = AnthropicAPI(
+        model_name="azure/my-claude",
+        base_url="https://fake.services.ai.azure.com/anthropic",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output.usage is not None
+    assert api.served_model_usage(output) == [
+        ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage)
+    ]
+
+
+@pytest.mark.anyio
+async def test_anthropic_azure_chain_error_keeps_earlier_model() -> None:
+    """A failed continuation with zero usage keeps the earlier usage at its own model.
+
+    The underlying model of an Azure deployment can change between requests:
+    each request's usage is priced at the model that served it. A request
+    with no usage costs nothing, so its model needs no cost data.
+    """
+    import httpx2
+
+    from inspect_ai.model import ModelCost, ModelInfo, get_model, set_model_cost
+    from inspect_ai.model._model import record_and_check_model_usage
+    from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
+    from inspect_ai.model._model_output import ServedModelUsage
+
+    pause = [
+        *_STREAMED_OK_EVENTS[:4],
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "pause_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    ]
+    zero_usage_start = {
+        **_STREAMED_OK_EVENTS[0],
+        "message": {
+            **_STREAMED_OK_EVENTS[0]["message"],
+            "model": "claude-opus-4-8",
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    }
+    bodies = [
+        _sse_stream(pause),
+        _sse_stream([zero_usage_start, _stream_error_event("content_filter")]),
+    ]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    def cost(rate: float) -> ModelCost:
+        return ModelCost(
+            input=rate, output=rate, input_cache_write=rate, input_cache_read=rate
+        )
+
+    # the deployment and the head's model are priced; the zero-usage tail's
+    # model (claude-opus-4-8) has no cost data
+    set_model_info("anthropic/azure/my-claude", ModelInfo(cost=cost(25.0)))
+    set_model_cost("anthropic/claude-sonnet-4-6", cost(5.0))
+    try:
+        model = get_model(
+            "anthropic/azure/my-claude",
+            base_url="https://fake.services.ai.azure.com/anthropic",
+            api_key="test-key",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+            streaming=True,
+        )
+        output, _ = await model.api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(max_tokens=64),
+        )
+
+        assert len(requests) == 2
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert not output._rejection
+        assert output.usage is not None
+        assert (output.usage.input_tokens, output.usage.output_tokens) == (5, 2)
+        assert model.api.served_model_usage(output) == [
+            ServedModelUsage("anthropic/claude-sonnet-4-6", output.usage)
+        ]
+        record_and_check_model_usage(model, output.usage, output=output)
+        assert output.usage.total_cost == pytest.approx(7 * 5.0 / 1e6)
+    finally:
+        clear_model_info_cache()
+
+
+@pytest.mark.anyio
+async def test_anthropic_stream_error_adds_to_chain_usage() -> None:
+    """A continuation's stream error adds its usage to the earlier requests'."""
+    import httpx2
+
+    pause = [
+        *_STREAMED_OK_EVENTS[:4],
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "pause_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    ]
+    bodies = [
+        _sse_stream(pause),
+        _sse_stream(_STREAMED_OK_EVENTS[:3] + [_stream_error_event("content_filter")]),
+    ]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    api = AnthropicAPI(
+        model_name="claude-sonnet-4-6",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        streaming=True,
+    )
+    output, _ = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(max_tokens=64),
+    )
+
+    assert len(requests) == 2
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert not output._rejection
+    assert output.usage is not None
+    assert output.usage.input_tokens == 5 + 5
+    assert output.usage.output_tokens == 2 + 1
+    # the context size is the head request's input
+    assert output.input_context_tokens == 5
 
 
 @pytest.mark.anyio
@@ -1796,6 +2275,9 @@ async def test_anthropic_prompt_caching_changing_suffix() -> None:
         ("claude-opus-4-5", "max", "high"),
         ("claude-opus-4-6", "max", "max"),
         ("claude-opus-4-7", "max", "max"),
+        # a name that is no known release is assumed to accept both
+        ("claude-saga-6", "xhigh", "xhigh"),
+        ("claude-saga-6", "max", "max"),
         # baseline values pass through on every supported model
         ("claude-opus-4-5", "low", "low"),
         ("claude-opus-4-6", "medium", "medium"),
@@ -1831,18 +2313,20 @@ def test_anthropic_effort_downgrade(
 def test_anthropic_reasoning_effort_downgrade(
     model_name: str, requested: str, expected: str
 ) -> None:
-    """`effort_from_reasoning_effort` mirrors the `effort` downgrade rules for xhigh."""
+    """Adaptive thinking follows the `effort` downgrade rules for xhigh."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(reasoning_effort=requested)  # type: ignore[arg-type]
-    assert api.effort_from_reasoning_effort(config) == expected
+    thinking = api.thinking(config)
+    assert isinstance(thinking, Adaptive)
+    assert thinking.effort == expected
 
 
 def test_anthropic_reasoning_effort_returns_none_for_old_models() -> None:
-    """Models older than 4.6 should not get any reasoning_effort mapping."""
+    """Models older than 4.6 think with a budget, not at an effort."""
     api = AnthropicAPI(model_name="claude-opus-4-5", api_key="test-key")
     for value in ["low", "medium", "high", "xhigh", "max"]:
         config = GenerateConfig(reasoning_effort=value)  # type: ignore[arg-type]
-        assert api.effort_from_reasoning_effort(config) is None
+        assert isinstance(api.thinking(config), Budget)
 
 
 # ---------------------------------------------------------------------------
@@ -2205,7 +2689,7 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     assert api.is_claude_5() is True
     assert api.is_claude_latest() is False
     assert api.is_claude_frontier() is True
-    assert api.is_claude_4_7_or_later() is True
+    assert isinstance(api.claude_capabilities().thinking, AdaptiveOnly)
     assert api.is_claude_4_8_or_later() is True
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)
@@ -2265,6 +2749,7 @@ def test_anthropic_claude_5_computer_use_toolset(model_name: str) -> None:
         # Older 4.x → computer_20250124
         ("claude-sonnet-4-5", "computer_20250124"),
         ("claude-haiku-4-5", "computer_20250124"),
+        ("claude-opus-4-1", "computer_20250124"),
     ],
 )
 def test_anthropic_computer_use_tool_version(
@@ -2328,11 +2813,9 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
         ("claude-fable-5-20260609", False),
     ],
 )
-def test_anthropic_is_claude_fable_5_1_or_later(
-    model_name: str, expected: bool
-) -> None:
+def test_is_claude_fable_5_1_model(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_fable_5_1_or_later() is expected
+    assert is_claude_fable_5_1_model(api.model_family()) is expected
 
 
 @pytest.mark.parametrize(
@@ -2359,11 +2842,11 @@ def test_anthropic_is_claude_fable_5_1_or_later(
         ("claude-fable-5-20261109", False),
     ],
 )
-def test_anthropic_is_claude_fable_5_2_or_later(
+def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
     model_name: str, expected: bool
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_fable_5_2_or_later() is expected
+    assert api.claude_capabilities().computer.toolset_on_foundry is expected
 
 
 @pytest.mark.parametrize(
@@ -2390,14 +2873,13 @@ def test_anthropic_is_claude_fable_5_2_or_later(
         ("claude-opus-5-20260922", False),
     ],
 )
-def test_anthropic_is_claude_opus_5_5_or_later(model_name: str, expected: bool) -> None:
+def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_opus_5_5_or_later() is expected
+    assert is_claude_opus_5_5_model(api.model_family()) is expected
     if expected:
-        # 5.5 is still an Opus 5 / Claude 5 model for the shared gates
-        assert api.is_claude_opus_5() is True
+        # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
-        assert api.is_claude_fable_5_1_or_later() is False
+        assert is_claude_fable_5_1_model(api.model_family()) is False
 
 
 @pytest.mark.parametrize(
@@ -2424,16 +2906,13 @@ def test_anthropic_is_claude_opus_5_5_or_later(model_name: str, expected: bool) 
         ("claude-sonnet-5-20260629", False),
     ],
 )
-def test_anthropic_is_claude_sonnet_5_5_or_later(
-    model_name: str, expected: bool
-) -> None:
+def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_sonnet_5_5_or_later() is expected
+    assert is_claude_sonnet_5_5_model(api.model_family()) is expected
     if expected:
-        # 5.5 is still a Sonnet 5 / Claude 5 model for the shared gates
-        assert api.is_claude_sonnet_5() is True
+        # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
-        assert api.is_claude_opus_5_5_or_later() is False
+        assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
 @pytest.mark.parametrize(
@@ -2458,16 +2937,17 @@ def test_anthropic_is_claude_sonnet_5_5_or_later(
         ("claude-haiku-5-20261007", False),
     ],
 )
-def test_anthropic_is_claude_haiku_5_5_or_later(
-    model_name: str, expected: bool
-) -> None:
+def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert api.is_claude_haiku_5_5_or_later() is expected
+    model = parse_claude_model(api.model_family())
+    assert model is not None
+    is_haiku_5_5 = (model.line, model.major) == ("haiku", 5) and (model.minor or 0) >= 5
+    assert is_haiku_5_5 is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
         assert api.is_claude_5() is True
-        assert api.is_claude_sonnet_5_5_or_later() is False
-        assert api.is_claude_opus_5_5_or_later() is False
+        assert is_claude_sonnet_5_5_model(api.model_family()) is False
+        assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
 @pytest.mark.parametrize(
@@ -2585,6 +3065,9 @@ def test_anthropic_fable_5_1_binding_applies_without_thinking_blocks() -> None:
         "claude-saga",
         "claude-opus-6",
         "claude-opus-4-9",
+        "claude-sonnet-4-9",
+        # a Claude 4 name whose version can't be read
+        "claude-opus-4.8",
     ],
 )
 def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) -> None:
@@ -2607,7 +3090,9 @@ def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) ->
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-opus-5-1",
+        "claude-haiku-5",
         "claude-opus-4-8",
+        "claude-sonnet-4-8",
         "claude-sonnet-4",
         "claude-opus-4",
         "claude-2.1",
@@ -4761,3 +5246,140 @@ async def test_anthropic_output_records_message_id_as_response_id() -> None:
     )
 
     assert output.response_id == "msg_response"
+
+
+# --- request decisions by model: defaults, betas, streaming, name reading ----
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-3-haiku-20240307", 4096),
+        ("claude-3-5-sonnet-20241022", 4096),
+        ("claude-3-7-sonnet-20250219", 32000),
+        ("claude-sonnet-4-6", 32000),
+        ("claude-fable-5", 32000),
+    ],
+)
+def test_anthropic_default_max_tokens(model_name: str, expected: int) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    assert api.max_tokens() == expected
+    assert api.max_tokens_for_config(GenerateConfig()) == expected
+
+
+def test_anthropic_unrecognized_name_gets_128k_output_ceiling() -> None:
+    api = AnthropicAPI(model_name="claude-saga-6", api_key="test-key")
+    config = GenerateConfig(reasoning_tokens=200_000)
+    assert api.max_tokens_for_config(config) == 128_000
+
+
+@pytest.mark.parametrize(
+    "model_name", ["claude-3-7-sonnet-20250219", "claude-sonnet-4-1-20250805"]
+)
+def test_anthropic_budget_only_models_send_reasoning_effort_as_budget(
+    model_name: str,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(reasoning_effort="high", max_tokens=64000)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {
+        "type": "enabled",
+        "budget_tokens": 16000,
+        "display": "summarized",
+    }
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (GenerateConfig(reasoning_effort="high", max_tokens=16000), True),
+        (GenerateConfig(reasoning_effort="high", max_tokens=8192), False),
+        (GenerateConfig(max_tokens=16000), False),
+    ],
+)
+def test_anthropic_output_128k_beta_needs_thinking_and_room(
+    config: GenerateConfig, expected: bool
+) -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    _params, _extra_body, _headers, betas = api.completion_config(config)
+    assert ("output-128k-2025-02-19" in betas) is expected
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (GenerateConfig(reasoning_effort="high", max_tokens=1000), True),
+        (GenerateConfig(max_tokens=1000), False),
+        (GenerateConfig(max_tokens=8192), True),
+    ],
+)
+def test_anthropic_auto_streaming(config: GenerateConfig, expected: bool) -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    assert api.auto_streaming(config) is expected
+
+
+class _RequestCaptured(Exception):
+    def __init__(self, request: dict[str, Any]) -> None:
+        self.request = request
+
+
+async def _generate_request(
+    api: AnthropicAPI, config: GenerateConfig, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    """The request `generate()` builds, captured before it is sent."""
+
+    async def capture(request: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        raise _RequestCaptured(request)
+
+    monkeypatch.setattr(api, "_perform_request_and_continuations", capture)
+    with pytest.raises(_RequestCaptured) as captured:
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=config,
+        )
+    return captured.value.request
+
+
+@pytest.mark.parametrize(
+    "model_name,config,expected",
+    [
+        ("claude-sonnet-4-5", GenerateConfig(reasoning_tokens=2048), True),
+        ("claude-opus-4-8", GenerateConfig(reasoning_effort="high"), True),
+        # the beta is for Claude 4 and later
+        ("claude-3-7-sonnet-20250219", GenerateConfig(reasoning_tokens=2048), False),
+        ("claude-sonnet-4-5", GenerateConfig(), False),
+    ],
+)
+async def test_anthropic_interleaved_thinking_beta(
+    model_name: str,
+    config: GenerateConfig,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    request = await _generate_request(
+        api, config.merge(GenerateConfig(max_tokens=4096)), monkeypatch
+    )
+    betas = request["extra_headers"].get("anthropic-beta", "")
+    assert ("interleaved-thinking-2025-05-14" in betas) is expected
+
+
+def test_anthropic_reads_model_after_a_claude_like_prefix() -> None:
+    """A deployment prefix that looks like a Claude name does not hide the model."""
+    api = AnthropicAPI(model_name="claude-code-1.claude-opus-5", api_key="test-key")
+    config = GenerateConfig(reasoning_effort="none", effort="xhigh", max_tokens=64)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    # Opus 5: thinking can be disabled, at effort `high` or below
+    assert params["thinking"] == {"type": "disabled"}
+    assert params["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("model_name", ["claude-sonnet-5-20260101", "claude-opus-5-5m"])
+def test_anthropic_claude_5_suffix_is_not_a_point_release(model_name: str) -> None:
+    """A date or a context-window suffix leaves the base release: Sonnet 5, Opus 5."""
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(reasoning_effort="none", max_tokens=64)
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["thinking"] == {"type": "disabled"}

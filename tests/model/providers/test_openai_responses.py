@@ -501,8 +501,9 @@ async def _generate_responses_with_mock(
     config: GenerateConfig = GenerateConfig(),
     background: bool | None = None,
     capture_request: dict | None = None,
+    create_error: Exception | None = None,
 ):
-    """Run generate_responses() against a mocked client returning mock_response."""
+    """Run generate_responses() against a mocked client returning mock_response (or raising create_error)."""
     from unittest.mock import AsyncMock, MagicMock
 
     from openai._types import NOT_GIVEN
@@ -512,7 +513,9 @@ async def _generate_responses_with_mock(
 
     client = MagicMock()
     client.responses = MagicMock()
-    client.responses.create = AsyncMock(return_value=mock_response)
+    client.responses.create = AsyncMock(
+        return_value=mock_response, side_effect=create_error
+    )
 
     http_hooks = MagicMock(spec=HttpxHooks)
     http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
@@ -618,6 +621,102 @@ async def test_responses_api_terminal_bio_policy_converts() -> None:
     assert "biological risk" in output.completion
     assert output.response_id == "resp_test"
     assert model_call.error is True
+
+
+@pytest.mark.parametrize(
+    "has_output,has_usage,background",
+    [
+        pytest.param(False, False, False, id="nothing"),
+        pytest.param(False, False, True, id="nothing-background"),
+        pytest.param(True, False, False, id="output"),
+        pytest.param(False, True, False, id="usage"),
+        pytest.param(True, True, True, id="output-and-usage-background"),
+    ],
+)
+async def test_responses_api_terminal_error_rejection_and_usage(
+    has_output: bool, has_usage: bool, background: bool
+) -> None:
+    """A terminal response error carries the response's usage, and is a rejection only without output or usage."""
+    from openai.types.responses import (
+        Response,
+        ResponseError,
+        ResponseOutputMessage,
+        ResponseOutputText,
+        ResponseUsage,
+    )
+
+    blocked_response = Response.model_construct(
+        id="resp_test",
+        created_at=0.0,
+        # the served model differs from the requested one
+        model="gpt-4o-2024-08-06",
+        object="response",
+        output=[
+            ResponseOutputMessage(
+                id="msg_1",
+                content=[
+                    ResponseOutputText(annotations=[], text="par", type="output_text")
+                ],
+                role="assistant",
+                status="incomplete",
+                type="message",
+            )
+        ]
+        if has_output
+        else [],
+        tools=[],
+        usage=ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if has_usage
+        else None,
+        error=ResponseError.model_construct(
+            code="content_policy_violation",
+            message="Your prompt was blocked by our content policy.",
+        ),
+        status="failed",
+    )
+    output, _ = await _generate_responses_with_mock(
+        blocked_response, background=background
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (not has_output and not has_usage)
+    if has_usage:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        # recovered usage names the model that served it
+        assert output.model == "gpt-4o-2024-08-06"
+    else:
+        assert output.usage is None
+        assert output.model == "gpt-4o"
+
+
+async def test_responses_api_bad_request_is_rejection() -> None:
+    """A converted status error is a rejection."""
+    import httpx2
+    from openai import BadRequestError
+
+    error = BadRequestError(
+        message="blocked",
+        response=httpx2.Response(
+            status_code=400, request=httpx2.Request("POST", "https://example.com")
+        ),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            code="content_policy_violation",
+        ),
+    )
+    output, _ = await _generate_responses_with_mock(None, create_error=error)
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is True
 
 
 async def test_responses_api_metadata_surfaced():
@@ -3020,13 +3119,18 @@ async def test_responses_streaming_converts_mid_stream_safeguard_block() -> None
     assert model_call.error is True
 
 
-async def test_responses_streaming_converts_error_event_safeguard_block() -> None:
+@pytest.mark.parametrize("before_error", [None, "text_delta", "reasoning_item"])
+async def test_responses_streaming_converts_error_event_safeguard_block(
+    before_error: str | None,
+) -> None:
     """A safeguard block delivered as a ResponseErrorEvent becomes content_filter.
 
     Error events with the documented responses shape are yielded by the SDK as
     `ResponseErrorEvent` (rather than raised as `APIError`) and re-raised by
     inspect as `OpenAIResponseError`; recognized block codes must convert the
-    same way as the non-streaming 400 path.
+    same way as the non-streaming 400 path. The output is a rejection only
+    when no output (a delta, or an announced item even without text) came
+    before the error.
     """
     from unittest.mock import MagicMock
 
@@ -3035,12 +3139,16 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
         Response,
         ResponseCreatedEvent,
         ResponseErrorEvent,
+        ResponseInProgressEvent,
+        ResponseOutputItemAddedEvent,
+        ResponseReasoningItem,
+        ResponseTextDeltaEvent,
     )
 
     from inspect_ai.model._providers.openai_responses import generate_responses
     from inspect_ai.model._providers.util.hooks import HttpxHooks
 
-    events = [
+    events: list[Any] = [
         ResponseCreatedEvent(
             type="response.created",
             response=Response.model_construct(
@@ -3062,6 +3170,35 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
             sequence_number=1,
         ),
     ]
+    in_progress = ResponseInProgressEvent.model_construct(
+        type="response.in_progress",
+        response=events[0].response,
+        sequence_number=0,
+    )
+    if before_error == "text_delta":
+        events.insert(
+            1,
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=0,
+                type="response.output_text.delta",
+            ),
+        )
+    elif before_error == "reasoning_item":
+        events.insert(
+            1,
+            ResponseOutputItemAddedEvent(
+                item=ResponseReasoningItem(id="rs_1", summary=[], type="reasoning"),
+                output_index=0,
+                sequence_number=0,
+                type="response.output_item.added",
+            ),
+        )
+    events.insert(1, in_progress)
 
     class _FakeStream:
         async def __aenter__(self) -> "_FakeStream":
@@ -3118,6 +3255,162 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
     assert "blocked" in output.completion
     assert output.response_id == "resp_stream_blocked"
     assert model_call.error is True
+    assert output._rejection is (before_error is None)
+
+
+async def _generate_responses_from_events(events: list[Any]) -> Any:
+    """Run a streamed generate_responses() whose stream yields `events`."""
+    from unittest.mock import MagicMock
+
+    from openai._types import NOT_GIVEN
+
+    from inspect_ai.model._providers.openai_responses import generate_responses
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    class _FakeStream:
+        async def __aenter__(self) -> "_FakeStream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for event in events:
+                    yield event
+
+            return gen()
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            return _FakeStream()
+
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+    model_info = MagicMock()
+    model_info.is_o_series.return_value = False
+    model_info.is_gpt.return_value = True
+    model_info.is_gpt_5.return_value = False
+
+    client: Any = SimpleNamespace(responses=_FakeResponses())
+    return await generate_responses(
+        client=client,
+        http_hooks=http_hooks,
+        model_name="gpt-5",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        background=None,
+        service_tier=None,
+        prompt_cache_key=NOT_GIVEN,
+        prompt_cache_retention=NOT_GIVEN,
+        safety_identifier=NOT_GIVEN,
+        responses_store=None,
+        synthesize_phase=False,
+        model_info=model_info,
+        batcher=None,
+        streaming=True,
+    )
+
+
+@pytest.mark.parametrize("before_failed", ["bookkeeping", "text_delta", "usage"])
+async def test_responses_streaming_failed_response_rejection_and_usage(
+    before_failed: str,
+) -> None:
+    """A stream ending in `response.failed` keeps the output seen before it, and carries the failed response's usage and serving model."""
+    from openai.types.responses import (
+        Response,
+        ResponseCreatedEvent,
+        ResponseError,
+        ResponseFailedEvent,
+        ResponseInProgressEvent,
+        ResponseQueuedEvent,
+        ResponseTextDeltaEvent,
+        ResponseUsage,
+    )
+
+    def response(status: str, **fields: Any) -> Response:
+        values: dict[str, Any] = dict(
+            id="resp_failed",
+            created_at=0.0,
+            model="gpt-5",
+            object="response",
+            output=[],
+            tools=[],
+            status=status,
+        )
+        return Response.model_construct(**(values | fields))
+
+    events: list[Any] = [
+        ResponseCreatedEvent.model_construct(
+            type="response.created", response=response("queued"), sequence_number=0
+        ),
+        ResponseQueuedEvent.model_construct(
+            type="response.queued", response=response("queued"), sequence_number=1
+        ),
+        ResponseInProgressEvent.model_construct(
+            type="response.in_progress",
+            response=response("in_progress"),
+            sequence_number=2,
+        ),
+    ]
+    if before_failed == "text_delta":
+        events.append(
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=3,
+                type="response.output_text.delta",
+            )
+        )
+    usage = (
+        ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if before_failed == "usage"
+        else None
+    )
+    # the failed response has no output items, and usage only in one case
+    events.append(
+        ResponseFailedEvent.model_construct(
+            type="response.failed",
+            response=response(
+                "failed",
+                usage=usage,
+                error=ResponseError.model_construct(
+                    code="content_policy_violation",
+                    message="Your prompt was blocked by our content policy.",
+                ),
+                **({"model": "gpt-5-2025-08-07"} if usage is not None else {}),
+            ),
+            sequence_number=4,
+        )
+    )
+
+    result = await _generate_responses_from_events(events)
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (before_failed == "bookkeeping")
+    if usage is None:
+        assert output.usage is None
+        assert output.model == "gpt-5"
+    else:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        assert output.model == "gpt-5-2025-08-07"
 
 
 @pytest.mark.parametrize(
