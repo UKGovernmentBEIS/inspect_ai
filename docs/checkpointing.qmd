@@ -106,6 +106,8 @@ Listing a log's checkpoints shows, for each one, the tool calls that came just b
 
 In the log viewer, checkpoint events are hidden by default; enable them in the transcript's event filter to see each checkpoint where it was taken.
 
+![A transcript with checkpoint events shown: checkpoint 16, the agent's next turn (which changes a monitor's policy file), and checkpoint 17, which lists that file among the sandbox files it captured. Checkpoint 16 is the place to branch from to re-run that turn.](images/checkpoint-branch-point.png){.border .lightbox}
+
 Branching several times from the same checkpoint shows how often a continuation recurs from that state, which a single transcript cannot show.
 
 Or from Python:
@@ -121,6 +123,8 @@ log = eval_branch(
     message="Try a different approach.",
 )
 ```
+
+![A branch's transcript: the history restored from the checkpoint is grouped under "checkpoint restore 1" in the outline, followed by the message added at the branch point and the agent's new turns.](images/checkpoint-branch-transcript.png){.border .lightbox}
 
 The sample is restored to the checkpoint as described above for recovery, and then the agent runs. The eval that was branched from is not modified, so it can be branched any number of times, and a branch can itself be branched. A branch's log records the checkpoint it came from in `eval.branch`.
 
