@@ -50,6 +50,43 @@ def test_prepare_log_viewer():
     check_log_viewer(df, {"tests/analysis": "https://logs.example.com"}, "/test_logs/")
 
 
+def test_prepare_log_viewer_windows_paths():
+    import pandas as pd
+
+    df = pd.DataFrame(
+        {
+            "log": [
+                "C:/logs/sub/run1.eval",
+                "C:\\logs\\sub\\run2.eval",
+            ]
+        }
+    )
+
+    # a mapping key with backslashes (as passed on Windows) matches both
+    # slash styles in the log column, including nested subdirectories
+    out = prepare(df, log_viewer("eval", {"C:\\logs": "https://logs.example.com"}))
+    assert out["log_viewer"].to_list() == [
+        "https://logs.example.com/#/logs/sub/run1.eval",
+        "https://logs.example.com/#/logs/sub/run2.eval",
+    ]
+
+    # a mapping key with forward slashes matches backslash log paths too
+    out = prepare(df, log_viewer("eval", {"C:/logs": "https://logs.example.com"}))
+    assert out["log_viewer"].to_list() == [
+        "https://logs.example.com/#/logs/sub/run1.eval",
+        "https://logs.example.com/#/logs/sub/run2.eval",
+    ]
+
+    # remote URLs are left untouched
+    df_s3 = pd.DataFrame({"log": ["s3://bucket/logs/run1.eval"]})
+    out = prepare(
+        df_s3, log_viewer("eval", {"s3://bucket/logs": "https://logs.example.com"})
+    )
+    assert out["log_viewer"].to_list() == [
+        "https://logs.example.com/#/logs/run1.eval"
+    ]
+
+
 def test_score_to_float():
     df = samples_df(LOGS_DIR / "2025-05-12T20-27-36-04-00_browser.json")
     df = prepare(df, score_to_float(["score_includes"]))
