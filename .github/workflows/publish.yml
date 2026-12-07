@@ -20,6 +20,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Posts the "awaiting approval" ping once the build passes, deep-linking to
+  # this run, whose publish job waits on the pypi environment. The shared
+  # action does nothing while SLACK_APPROVALS_WEBHOOK_URL is unset.
+  notify-approval:
+    name: Request approval in Slack
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: meridianlabs-ai/actions/slack-approval-ping@54daa6f9f06da8dbc33d2b2b0efe70014a79c369 # main, 2026-11-02
+        with:
+          webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
+          approvers: "jjallaire dragonstyle epatey"
+          message: ":rocket: *${{ github.repository }}* ${{ github.ref_name }} — PyPI publish *awaiting approval*."
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   # Builds without id-token so the build never holds publish credentials; the
   # publish job only uploads the verified artifacts.
   build:
@@ -34,7 +51,7 @@ jobs:
           # full history and tags for setuptools_scm and the main-ancestry
           # check; blob:none skips historical file contents. The submodule
           # is not built, but setuptools_scm records its file list in the
-          # sdist, as it does for a local release.
+          # sdist.
           fetch-depth: 0
           filter: "blob:none"
           submodules: true

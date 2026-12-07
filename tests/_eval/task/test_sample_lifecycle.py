@@ -300,10 +300,11 @@ def test_progress_ticks_one_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert harness.calls == [("progress", 1)]
 
 
-def retry(message: str) -> _SampleRetry:
+def retry(message: str, sample_started: bool = False) -> _SampleRetry:
     return _SampleRetry(
         error=EvalRetryError(message=message, traceback="", traceback_ansi=""),
         sample_uuid="uuid-1",
+        sample_started=sample_started,
     )
 
 
@@ -323,6 +324,21 @@ def test_sample_attempt_budget_derives_from_errors() -> None:
     attempt = attempt.advance(retry("second failure"))
     assert attempt.retries_remaining == 0
     assert [e.message for e in attempt.errors] == ["first failure", "second failure"]
+
+
+def test_sample_attempt_sample_started_is_sticky() -> None:
+    attempt = SampleAttempt(retry_limit=3)
+    assert not attempt.sample_started
+
+    # an attempt that failed before it started leaves sample start pending
+    attempt = attempt.advance(retry("init failure"))
+    assert not attempt.sample_started
+
+    attempt = attempt.advance(retry("solver failure", sample_started=True))
+    assert attempt.sample_started
+
+    attempt = attempt.advance(retry("later failure"))
+    assert attempt.sample_started
 
 
 def test_sample_attempt_advance_does_not_mutate() -> None:

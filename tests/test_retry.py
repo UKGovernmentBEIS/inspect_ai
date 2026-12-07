@@ -20,6 +20,7 @@ from inspect_ai import (
     task,
     task_with,
 )
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     ProvenanceData,
@@ -30,11 +31,20 @@ from inspect_ai.log import (
     retryable_eval_logs,
     write_eval_log,
 )
-from inspect_ai.model import GenerateConfig, get_model
+from inspect_ai.model import GenerateConfig, Model, get_model
 from inspect_ai.model._model_info import clear_model_info_cache
 from inspect_ai.model._providers.mockllm import MockLLM
-from inspect_ai.scorer import exact
-from inspect_ai.solver import Generate, TaskState, generate, solver
+from inspect_ai.scorer import (
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    exact,
+    grouped,
+    scorer,
+    stderr,
+)
+from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.util import (
     ExecResult,
     SandboxEnvironment,
@@ -130,6 +140,80 @@ def mytask():
     return Task(name="custom-task-name", solver=[])
 
 
+_RELABEL_FAIL_FLAG = "INSPECT_TEST_RELABEL_FAIL_FLAG"
+
+
+@solver
+def relabel_category_fail_once() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        flag = Path(os.environ[_RELABEL_FAIL_FLAG])
+        if state.sample_id == 4 and not flag.exists():
+            flag.touch()
+            raise RuntimeError("fail sample 4 on the first run")
+        state.metadata["category"] = "relabelled"
+        return state
+
+    return solve
+
+
+@scorer(metrics=[grouped(accuracy(), "category"), stderr(cluster="category")])
+def correct_for_odd_ids() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C" if state.sample_id in (1, 3) else "I")
+
+    return score
+
+
+@task
+def relabelled_category_task() -> Task:
+    return Task(
+        dataset=[
+            Sample(id=id, input="a", metadata={"category": category})
+            for id, category in [(1, "x"), (2, "y"), (3, "x"), (4, "y")]
+        ],
+        solver=relabel_category_fail_once(),
+        scorer=correct_for_odd_ids(),
+    )
+
+
+def test_eval_retry_reused_samples_match_a_fresh_run_when_a_solver_changes_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Samples reused by a retry give metrics the final metadata, as a fresh run does."""
+    flag = tmp_path / "failed_once"
+    monkeypatch.setenv(_RELABEL_FAIL_FLAG, str(flag))
+    flag.touch()
+    fresh = eval(
+        relabelled_category_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "fresh"),
+    )[0]
+    flag.unlink()
+    log = eval(
+        relabelled_category_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        fail_on_error=False,
+    )[0]
+    assert log.samples is not None
+    assert len([s for s in log.samples if s.error is None]) == 3
+
+    retried = eval_retry(log, log_dir=str(tmp_path / "logs"))[0]
+    assert retried.status == "success"
+    assert retried.results is not None
+    assert fresh.results is not None
+    metrics = retried.results.scores[0].metrics
+    assert {k: m.value for k, m in metrics.items()} == {
+        k: m.value for k, m in fresh.results.scores[0].metrics.items()
+    }
+    # grouped by the solver's category: one cluster, so the stderr is 0
+    assert {k: m.value for k, m in metrics.items()} == {
+        "relabelled": 0.5,
+        "all": 0.5,
+        "stderr": 0.0,
+    }
+
+
 def test_eval_retry_with_task_name():
     log = eval(mytask())[0]
     log = eval_retry(log)[0]
@@ -144,6 +228,111 @@ def test_eval_retry_keeps_logged_sandbox_override():
     retried = eval_retry(log)[0]
 
     assert retried.eval.sandbox == SandboxEnvironmentSpec("local")
+
+
+@pytest.mark.parametrize("credentials_of", ["model", "role", "eval"])
+def test_eval_retry_refuses_redacted_credentials(
+    tmp_path: Path, credentials_of: str
+) -> None:
+    header = {"Authorization": "Bearer secret"}
+    with_credentials = get_model(
+        "mockllm/model",
+        base_url="https://user:secret@model-test.invalid/v1",
+        config=GenerateConfig(extra_headers=header),
+        default_headers={"X-Api-Key": "secret", "X-Team": "evals"},
+    )
+    without = get_model("mockllm/model")
+    log = eval(
+        failing_task_deterministic([True]),
+        model=with_credentials if credentials_of == "model" else without,
+        model_roles={
+            "grader": with_credentials if credentials_of == "role" else without
+        },
+        extra_headers=header if credentials_of == "eval" else None,
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+
+    # the log does not record the credentials, so a retry cannot send them
+    with pytest.raises(PrerequisiteError) as ex:
+        eval_retry(log.location, log_dir=str(tmp_path))
+    message = str(ex.value.message)
+    assert "extra_headers.Authorization" in message
+    if credentials_of != "eval":
+        assert "base_url" in message
+        assert "model_args.default_headers.X-Api-Key" in message
+    assert "X-Team" not in message and "secret" not in message
+
+    # it is refused before a log is started or a sample runs
+    assert len(list_eval_logs(str(tmp_path))) == 1
+
+
+@solver
+def _asks_helper(helper: Model):
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if os.environ.get("HELPER_OUTAGE"):
+            raise RuntimeError("outage")
+        await helper.generate("Say hello")
+        return state
+
+    return solve
+
+
+@task
+def _task_with_helper(helper: Model, mask: str) -> Task:
+    return Task(
+        dataset=[Sample(input=f"Replace names with {mask}", target="hello")],
+        solver=_asks_helper(helper),
+    )
+
+
+@pytest.mark.parametrize("credential", [True, False])
+def test_eval_retry_with_model_argument(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: bool
+) -> None:
+    monkeypatch.setenv("HELPER_OUTAGE", "1")
+    model_args: dict[str, Any] = {"auth_token": "secret"} if credential else {}
+    helper = get_model("mockllm/helper", **model_args)
+    log = eval(
+        _task_with_helper(helper, mask="<redacted>"),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+
+    # the model is created from the log, which does not record its credentials:
+    # it refuses its first request. An argument that is not a credential is
+    # replayed as it was, whatever its text.
+    monkeypatch.delenv("HELPER_OUTAGE")
+    retried = eval_retry(log.location, log_dir=str(tmp_path))[0]
+    if credential:
+        assert retried.status == "error" and retried.error is not None
+        assert "model_args.auth_token" in retried.error.message
+        assert "secret" not in retried.error.message
+    else:
+        assert retried.status == "success"
+
+
+def test_eval_retry_of_older_log_redacts_model_argument(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HELPER_OUTAGE", "1")
+    log = eval(
+        _task_with_helper(get_model("mockllm/helper", auth_token="SECRET"), mask="x"),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format="json",
+    )[0]
+    monkeypatch.delenv("HELPER_OUTAGE")
+
+    # a log written before credentials were redacted records the credential
+    # of a model passed as an argument, and a retry replays that argument
+    older = tmp_path / "older.json"
+    older.write_text(Path(log.location).read_text().replace("<redacted>", "SECRET"))
+
+    retried = eval_retry(str(older), log_dir=str(tmp_path / "retried"))[0]
+    assert retried.status == "success"
+    assert "SECRET" not in Path(retried.location).read_text()
 
 
 @task

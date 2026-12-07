@@ -62,11 +62,13 @@ from inspect_ai.model import (
     ModelCost,
     ModelInfo,
     ModelOutput,
+    ModelUsage,
+    StopReason,
     get_model,
     set_model_info,
 )
 from inspect_ai.model._call_tools import get_tools_info
-from inspect_ai.model._model import RetryDecision
+from inspect_ai.model._model import RetryDecision, compute_model_cost
 from inspect_ai.model._model_info import (
     MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
@@ -461,6 +463,16 @@ def test_model_info_fetch_skipped(model_info_stub: ModelInfoStub) -> None:
     assert _stub_provider(model_info_stub, model_info=False)._deployments is None
     placeholder = _stub_provider(model_info_stub, api_key=MODEL_INFO_LOOKUP_API_KEY)
     assert placeholder._deployments is None
+    # headers read back from an eval log, which records them redacted
+    from_log = _stub_provider(
+        model_info_stub, default_headers={"x-gateway-token": "<redacted>"}
+    )
+    assert from_log._deployments is None
+    from_log = _stub_provider(
+        model_info_stub,
+        base_url=model_info_stub.url.replace("//", "//<redacted>@", 1),
+    )
+    assert from_log._deployments is None
     assert model_info_stub.requests == []
 
 
@@ -1447,6 +1459,164 @@ async def test_litellm_proxy_streams_thinking_blocks() -> None:
     assert message.model_extra.get("provider_specific_fields") == {}
     assert getattr(message, "reasoning_content") == "Let me think."
     assert message.content == "Answer."
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_thinking_block_before_stream_error_is_not_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thinking block is output, though the thinking-block wrapper removes it before the stream helper sees the chunk."""
+    block = dict(
+        message="Your prompt was blocked by our content policy.",
+        type="invalid_request_error",
+        code="content_policy_violation",
+    )
+    error = APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "http://localhost:4000/v1"),
+        body=block,
+    )
+    chunks = [
+        _chunk(
+            {
+                "role": "assistant",
+                "reasoning_content": "",
+                "thinking_blocks": [REDACTED],
+                "provider_specific_fields": {"thinking_blocks": [REDACTED]},
+            }
+        )
+    ]
+
+    class _Stream:
+        async def __aenter__(self) -> "_Stream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for chunk in chunks:
+                    yield chunk
+                raise error
+
+            return gen()
+
+    api = _provider()
+
+    async def create(**kwargs: Any) -> _Stream:
+        assert kwargs.get("stream") is True
+        return _Stream()
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    result = await api.generate(
+        [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+    )
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is False
+
+
+def _one_hour_cache_write_chunk() -> Any:
+    """A usage chunk reporting 2,000 cache-write tokens written with a 1-hour TTL."""
+    from openai.types.chat import ChatCompletionChunk
+
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "claude",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 2100,
+                "completion_tokens": 5,
+                "total_tokens": 2105,
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 2000,
+                    "cache_creation_token_details": {
+                        "ephemeral_5m_input_tokens": 0,
+                        "ephemeral_1h_input_tokens": 2000,
+                    },
+                },
+            },
+        }
+    )
+
+
+def _content_policy_stream_error() -> APIError:
+    return APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "http://localhost:4000/v1"),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            type="invalid_request_error",
+            code="content_policy_violation",
+        ),
+    )
+
+
+class _ChunkStream:
+    """A stream of chunks that raises `error` (if any) after them."""
+
+    def __init__(self, chunks: list[Any], error: Exception | None) -> None:
+        self._chunks = chunks
+        self._error = error
+
+    async def __aenter__(self) -> "_ChunkStream":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    def __aiter__(self) -> Any:
+        async def gen() -> Any:
+            for chunk in self._chunks:
+                yield chunk
+            if self._error is not None:
+                raise self._error
+
+        return gen()
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage carried to a converted stream error is priced at the cache-write TTL it reports, as a completed stream's is."""
+    usage_chunk = _one_hour_cache_write_chunk()
+    error = _content_policy_stream_error()
+    content = _chunk({"role": "assistant", "content": "par"})
+    streams = [
+        _ChunkStream([content, _chunk({}, finish_reason="stop"), usage_chunk], None),
+        _ChunkStream([content, usage_chunk], error),
+    ]
+    api = _alias_provider("claude-metis")
+
+    async def create(**kwargs: Any) -> _ChunkStream:
+        assert kwargs.get("stream") is True
+        return streams.pop(0)
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    cost = ModelCost(input=3, output=15, input_cache_write=3.75, input_cache_read=0.3)
+    billed: list[tuple[str | None, float]] = []
+    for stop_reason in ("stop", "content_filter"):
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == stop_reason
+        assert output.usage is not None
+        assert output.usage.input_tokens_cache_write == 2000
+        ttl = api.cache_write_ttl()
+        billed.append((ttl, compute_model_cost(cost, output.usage, ttl)))
+    assert billed[0][0] == "1h"
+    assert billed[1] == billed[0]
 
 
 # Upstream model resolution -----------------------------------------------------
@@ -3380,6 +3550,57 @@ async def test_reasoning_tokens_warns(monkeypatch: pytest.MonkeyPatch) -> None:
         )
     assert len(warnings) == 1
     assert "so it is ignored" in warnings[0]
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "before,stop_reason,rejection_kept",
+    [
+        (None, "content_filter", True),
+        # an attempt with a choice or reported usage is output
+        ("metered", "content_filter", False),
+        ("choice", "content_filter", False),
+        # an attempt with neither (older LiteLLM's choices=[]) is not
+        ("empty", "content_filter", True),
+        ("empty", "model_length", True),
+    ],
+)
+async def test_gemini_rejection_label_only_without_earlier_output(
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    stop_reason: StopReason,
+    rejection_kept: bool,
+) -> None:
+    """A final rejection keeps its label unless a malformed-function-call attempt before it delivered output or usage."""
+    rejection = ModelOutput.from_content("gemini", "blocked", stop_reason=stop_reason)
+    rejection._rejection = True
+    usage = ModelUsage(input_tokens=100, output_tokens=7, total_tokens=107)
+    earlier = {
+        "metered": ModelOutput.from_content("gemini", "", stop_reason="stop"),
+        "choice": ModelOutput.from_content("gemini", "", stop_reason="stop"),
+        "empty": ModelOutput(model="gemini"),
+    }
+    if before == "metered":
+        earlier["metered"].usage = usage
+    outputs = [rejection] if before is None else [earlier[before], rejection]
+
+    async def generate(self: Any, *args: Any) -> ModelOutput:
+        return outputs.pop(0)
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _alias_provider("gemini-3-pro-preview")
+    assert api._vendor == "google"
+    output = await api.generate(
+        [ChatMessageUser(content="Weather in Paris?")],
+        [ToolInfo(name="get_weather", description="Get the weather.")],
+        "auto",
+        GenerateConfig(),
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == stop_reason
+    assert outputs == []
+    assert output._rejection is rejection_kept
+    assert output.usage == (usage if before == "metered" else None)
 
 
 @skip_if_no_openai_package

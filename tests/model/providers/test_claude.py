@@ -1,0 +1,327 @@
+"""Claude model facts and the thinking decision, as tables."""
+
+from pathlib import Path
+
+import pytest
+
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.model import GenerateConfig as Config
+from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
+from inspect_ai.model._providers._claude import (
+    Adaptive,
+    AdaptiveOnly,
+    Budget,
+    ClaudeModel,
+    NoThinking,
+    Off,
+    OptInThinking,
+    Thinking,
+    ThinkingSupport,
+    Unset,
+    claude_capabilities,
+    default_max_tokens,
+    parse_claude_model,
+    resolve_thinking,
+)
+from inspect_ai.model._providers.anthropic import AnthropicAPI
+from inspect_ai.model._providers.bedrock import BedrockAPI
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        # Claude 3 names put the version first
+        ("claude-3-haiku-20240307", ClaudeModel(None, 3, 0)),
+        ("claude-3-5-sonnet-latest", ClaudeModel(None, 3, 5)),
+        ("anthropic.claude-3-7-sonnet-20250219-v1:0", ClaudeModel(None, 3, 7)),
+        # base releases: bare, dated (API, Bedrock, Vertex) and -0
+        ("claude-sonnet-4", ClaudeModel("sonnet", 4, 0)),
+        ("claude-opus-4-20250514", ClaudeModel("opus", 4, 0)),
+        ("us.anthropic.claude-opus-4-20250514-v1:0", ClaudeModel("opus", 4, 0)),
+        ("claude-opus-4@20250514", ClaudeModel("opus", 4, 0)),
+        ("claude-sonnet-4-0", ClaudeModel("sonnet", 4, 0)),
+        ("claude-fable-5", ClaudeModel("fable", 5, 0)),
+        ("claude-sonnet-5-20260101", ClaudeModel("sonnet", 5, 0)),
+        # minor versions
+        ("claude-opus-4-1-20250805", ClaudeModel("opus", 4, 1)),
+        ("claude-haiku-4-5@20251001", ClaudeModel("haiku", 4, 5)),
+        ("anthropic.claude-opus-4-6-v1", ClaudeModel("opus", 4, 6)),
+        ("claude-opus-4-9", ClaudeModel("opus", 4, 9)),
+        ("global.anthropic.claude-opus-5-5-20260922-v1:0", ClaudeModel("opus", 5, 5)),
+        ("claude-fable-5.2", ClaudeModel("fable", 5, 2)),
+        ("claude-opus-6-0", ClaudeModel("opus", 6, 0)),
+        # a suffix that is neither a minor version nor a date
+        ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
+        ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
+        # read as the name predicates this replaced read it: a 4.x minor is a
+        # one-digit prefix, and a dotted 4.x version is not placed
+        ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
+        # the last Claude token is the model
+        ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
+        ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
+        ("claude-opus-5-pool/claude-3-5-sonnet", ClaudeModel(None, 3, 5)),
+        ("claude-3-claude-3-5-sonnet", ClaudeModel(None, 3, 5)),
+        # ... with a known line
+        ("claude-fable-5-2-claude-code-1", ClaudeModel("fable", 5, 2)),
+        ("claude-fable-5-2-claude-code-5", ClaudeModel("fable", 5, 2)),
+        ("claude-code-1-claude-code-2", ClaudeModel("code", 2, 0)),
+        ("claude-opus-4-5-pool-claude-opus-4.8", None),
+        ("claude-sonnet-4.5", None),
+        # not a release name
+        ("claude-mythos-preview", None),
+        ("claude-3-6-sonnet", None),
+        ("some-other-model", None),
+    ],
+)
+def test_parse_claude_model(name: str, expected: ClaudeModel | None) -> None:
+    assert parse_claude_model(name) == expected
+
+
+_OFF = AdaptiveOnly(Off("disabled"))
+_OFF_TO_HIGH = AdaptiveOnly(Off("disabled", "high"))
+_ALWAYS = AdaptiveOnly(off=None)
+
+
+@pytest.mark.parametrize(
+    "name,thinking,top_effort,max_output_tokens",
+    [
+        ("claude-3-haiku-20240307", NoThinking(), "high", 64_000),
+        ("claude-3-5-sonnet-20241022", NoThinking(), "high", 64_000),
+        ("claude-3-7-sonnet-20250219", OptInThinking(), "high", 128_000),
+        ("claude-sonnet-4-20250514", OptInThinking(), "high", 64_000),
+        ("claude-opus-4-20250514", OptInThinking(), "high", 32_000),
+        ("claude-opus-4-1", OptInThinking(), "high", 32_000),
+        ("claude-opus-4-5", OptInThinking(), "high", 64_000),
+        ("claude-haiku-4-5", OptInThinking(), "high", 64_000),
+        ("claude-sonnet-4-6", OptInThinking(adaptive=True), "max", 64_000),
+        ("claude-opus-4-6", OptInThinking(adaptive=True), "max", 128_000),
+        ("claude-opus-4-7", _OFF, "xhigh+max", 128_000),
+        ("claude-opus-4-8", _OFF, "xhigh+max", 128_000),
+        # a 4.x minor or alias not listed keeps the newest 4.x capabilities
+        ("claude-sonnet-4-9", _OFF, "xhigh+max", 64_000),
+        ("claude-opus-4-latest", _OFF, "xhigh+max", 128_000),
+        ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
+        (
+            "claude-sonnet-5-5",
+            AdaptiveOnly(Off("between_tools", "high")),
+            "xhigh+max",
+            128_000,
+        ),
+        ("claude-opus-5", _OFF_TO_HIGH, "xhigh+max", 128_000),
+        ("claude-opus-5-5", _ALWAYS, "xhigh+max", 128_000),
+        ("claude-opus-5-6", _ALWAYS, "xhigh+max", 128_000),
+        ("claude-haiku-5-5", _OFF_TO_HIGH, "xhigh+max", 128_000),
+        ("claude-fable-5", _ALWAYS, "xhigh+max", 128_000),
+        ("claude-mythos-5-2", _ALWAYS, "xhigh+max", 128_000),
+        # an unknown Claude 5 codename follows Fable, not the tier-named models
+        ("claude-saga-5", _ALWAYS, "xhigh+max", 128_000),
+    ],
+)
+def test_claude_capabilities(
+    name: str, thinking: ThinkingSupport, top_effort: str, max_output_tokens: int
+) -> None:
+    caps = claude_capabilities(parse_claude_model(name))
+    assert caps is not None
+    assert caps.thinking == thinking
+    assert (
+        caps.top_efforts
+        == {
+            "high": set(),
+            "max": {"max"},
+            "xhigh+max": {"xhigh", "max"},
+        }[top_effort]
+    )
+    assert caps.max_output_tokens == max_output_tokens
+
+
+@pytest.mark.parametrize(
+    "name,fallbacks",
+    [
+        ("claude-3-7-sonnet-20250219", False),
+        ("claude-opus-4-5", False),
+        ("claude-opus-4-8", False),
+        ("claude-sonnet-4-9", False),
+        ("claude-sonnet-5", False),
+        ("claude-sonnet-5-5", True),
+        ("claude-opus-5", True),
+        ("claude-opus-5-5", True),
+        ("claude-haiku-5", True),
+        ("claude-haiku-5-5", False),
+        ("claude-haiku-5-6", False),
+        ("claude-fable-5-2", True),
+        ("claude-saga-5", True),
+    ],
+)
+def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
+    caps = claude_capabilities(parse_claude_model(name))
+    assert caps is not None
+    assert (caps.fallback is not None) is fallbacks
+
+
+@pytest.mark.parametrize(
+    "name", ["claude-opus-6", "claude-mythos-preview", "claude-v2", "gpt-oss"]
+)
+def test_unplaced_names_have_no_capabilities(name: str) -> None:
+    assert claude_capabilities(parse_claude_model(name)) is None
+
+
+@pytest.mark.parametrize(
+    "name,config,expected",
+    [
+        # no thinking mode: nothing is sent whatever the config asks
+        ("claude-3-5-sonnet-20241022", Config(reasoning_effort="high"), Unset()),
+        ("claude-3-5-sonnet-20241022", Config(reasoning_tokens=4096), Unset()),
+        # budget only: effort becomes a token budget, explicit tokens win
+        ("claude-sonnet-4-5", Config(), Unset()),
+        ("claude-sonnet-4-5", Config(reasoning_effort="none"), Unset()),
+        ("claude-sonnet-4-5", Config(reasoning_effort="minimal"), Budget(2048)),
+        ("claude-sonnet-4-5", Config(reasoning_effort="high"), Budget(16000)),
+        ("claude-sonnet-4-5", Config(reasoning_tokens=4096), Budget(4096)),
+        (
+            "claude-sonnet-4-5",
+            Config(reasoning_effort="high", reasoning_tokens=4096),
+            Budget(4096),
+        ),
+        # budget or adaptive: effort wins over tokens, xhigh is lowered
+        ("claude-opus-4-6", Config(reasoning_effort="minimal"), Adaptive("low")),
+        ("claude-opus-4-6", Config(reasoning_effort="xhigh"), Adaptive("high")),
+        ("claude-opus-4-6", Config(reasoning_effort="max"), Adaptive("max")),
+        ("claude-opus-4-6", Config(reasoning_tokens=4096), Budget(4096)),
+        (
+            "claude-opus-4-6",
+            Config(reasoning_effort="low", reasoning_tokens=4096),
+            Adaptive("low"),
+        ),
+        ("claude-opus-4-6", Config(reasoning_effort="none"), Unset()),
+        # adaptive only: `none` turns thinking off where the model allows it
+        ("claude-opus-4-8", Config(), Unset()),
+        ("claude-opus-4-8", Config(reasoning_effort="xhigh"), Adaptive("xhigh")),
+        ("claude-opus-4-8", Config(reasoning_effort="none"), Off("disabled")),
+        ("claude-opus-5", Config(reasoning_effort="none"), Off("disabled", "high")),
+        (
+            "claude-sonnet-5-5",
+            Config(reasoning_effort="none"),
+            Off("between_tools", "high"),
+        ),
+        ("claude-opus-5-5", Config(reasoning_effort="none"), Unset()),
+        ("claude-fable-5-2", Config(reasoning_effort="none"), Unset()),
+        # a budget the model rejects still resolves: providers decide what to do
+        ("claude-opus-4-8", Config(reasoning_tokens=4096), Budget(4096)),
+    ],
+)
+def test_resolve_thinking(name: str, config: Config, expected: Thinking) -> None:
+    caps = claude_capabilities(parse_claude_model(name))
+    assert caps is not None
+    assert resolve_thinking(caps, config) == expected
+
+
+@pytest.mark.parametrize(
+    "name,config,expected",
+    [
+        ("claude-3-5-sonnet-20241022", Config(), 4096),
+        ("claude-sonnet-4-5", Config(), 32_000),
+        ("claude-sonnet-4-5", Config(reasoning_tokens=10_000), 42_000),
+        ("claude-sonnet-4-5", Config(reasoning_effort="high"), 48_000),
+        ("claude-opus-4-1", Config(reasoning_effort="high"), 32_000),
+        ("claude-opus-4-8", Config(reasoning_effort="low"), 36_096),
+        ("claude-opus-4-8", Config(reasoning_effort="none"), 32_000),
+        ("claude-opus-4-8", Config(effort="xhigh"), 64_000),
+        ("claude-opus-4-8", Config(reasoning_effort="max", effort="max"), 64_000),
+        ("claude-opus-4-5", Config(reasoning_tokens=60_000), 64_000),
+        ("claude-opus-5-5", Config(reasoning_tokens=120_000), 128_000),
+    ],
+)
+def test_default_max_tokens(name: str, config: Config, expected: int) -> None:
+    caps = claude_capabilities(parse_claude_model(name))
+    assert caps is not None
+    assert default_max_tokens(caps, config) == expected
+
+
+def _database_names() -> list[tuple[str, bool]]:
+    """Every Claude id and alias in the model database, with its `reasoning` flag."""
+    data = Path(__file__).parents[3] / "src/inspect_ai/model/_model_data/anthropic.yml"
+    models = load_organizations_from_yaml(data)["anthropic"].models
+    return [
+        (name, bool(model.reasoning))
+        for key, model in models.items()
+        for name in [key]
+        + [
+            name
+            for version, definition in (model.versions or {}).items()
+            for name in [version, *(definition.aliases or [])]
+        ]
+    ]
+
+
+@pytest.mark.parametrize("name,reasoning", _database_names())
+def test_capabilities_agree_with_model_database(name: str, reasoning: bool) -> None:
+    caps = claude_capabilities(parse_claude_model(name))
+    if caps is not None and reasoning:
+        assert not isinstance(caps.thinking, NoThinking)
+
+
+def _bedrock(model_name: str) -> BedrockAPI:
+    api = BedrockAPI.__new__(BedrockAPI)
+    api.model_name = model_name
+    return api
+
+
+@pytest.mark.parametrize(
+    "name,config,native,bedrock",
+    [
+        # `none` does not turn thinking off on Bedrock
+        (
+            "claude-opus-4-8",
+            Config(reasoning_effort="none"),
+            Off("disabled"),
+            Unset(),
+        ),
+        # a rejected budget: the native provider raises, Bedrock thinks adaptively
+        ("claude-opus-4-8", Config(reasoning_tokens=4096), None, Adaptive("high")),
+        (
+            "claude-opus-4-8",
+            Config(reasoning_tokens=4096, effort="max"),
+            None,
+            Adaptive("max"),
+        ),
+        # an unplaced Claude name: adaptive on the native provider, budget-only on Bedrock
+        ("claude-opus-6", Config(reasoning_effort="high"), Adaptive("high"), Unset()),
+        ("claude-opus-6", Config(reasoning_tokens=4096), None, Budget(4096)),
+    ],
+)
+def test_bedrock_thinking_differs_from_native(
+    name: str,
+    config: Config,
+    native: Thinking | None,
+    bedrock: Thinking,
+) -> None:
+    api = AnthropicAPI(model_name=name, api_key="test-key")
+    if native is None:
+        with pytest.raises(PrerequisiteError, match="reasoning_tokens"):
+            api.completion_config(config.merge(Config(max_tokens=1)))
+    else:
+        assert api.thinking(config) == native
+
+    bedrock_api = _bedrock(f"anthropic.{name}")
+    caps = bedrock_api.claude_capabilities()
+    assert caps is not None
+    assert bedrock_api.claude_thinking(caps, config) == bedrock
+
+
+@pytest.mark.parametrize("effort", ["hgh", ""])
+def test_unvalidated_effort_is_sent_unchanged(effort: str) -> None:
+    """An `effort` that bypassed validation reaches the API, which rejects it.
+
+    Only `xhigh` and `max` are lowered to `high`.
+    """
+    config = Config(max_tokens=1, reasoning_tokens=4096).model_copy(
+        update={"effort": effort}
+    )
+
+    api = AnthropicAPI(model_name="claude-opus-4-6", api_key="test-key")
+    params, _extra_body, _headers, _betas = api.completion_config(config)
+    assert params["output_config"] == {"effort": effort}
+
+    # on a model that rejects the budget, Bedrock thinks adaptively at the effort
+    fields = _bedrock("anthropic.claude-opus-4-8").reasoning_config(config)
+    assert fields["output_config"] == {"effort": effort}

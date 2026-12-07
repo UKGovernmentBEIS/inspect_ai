@@ -36,7 +36,12 @@ from inspect_ai.model import (
     ModelOutput,
     ModelUsage,
 )
-from inspect_ai.model._model_config import ModelConfig
+from inspect_ai.model._generate_config import GenerateConfigForLog
+from inspect_ai.model._model_config import (
+    ModelArgsForLog,
+    ModelConfig,
+    base_url_for_log,
+)
 from inspect_ai.review._policy import ReviewPolicyConfig
 from inspect_ai.scorer import Score
 from inspect_ai.util._concurrency import LimitChangeReason
@@ -812,7 +817,7 @@ class EvalPlan(BaseModel):
     finish: EvalPlanStep | None = Field(default=None)
     """Step to always run at the end."""
 
-    config: GenerateConfig = Field(default=GenerateConfig())
+    config: GenerateConfigForLog = Field(default=GenerateConfig())
     """Generation config."""
 
 
@@ -1057,6 +1062,9 @@ class EvalScorer(BaseModel):
     name: str
     """Scorer name"""
 
+    score_name: str | None = Field(default=None)
+    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `score()`, or the name generated for it when appended to a log that records names."""
+
     options: dict[str, Any] | None = Field(default=None)
     """Scorer arguments"""
 
@@ -1208,13 +1216,13 @@ class EvalSpec(BaseModel):
     model: str
     """Model used for eval."""
 
-    model_generate_config: GenerateConfig = Field(default_factory=GenerateConfig)
+    model_generate_config: GenerateConfigForLog = Field(default_factory=GenerateConfig)
     """Generate config specified for model instance."""
 
     model_base_url: str | None = Field(default=None)
     """Optional override of model base url"""
 
-    model_args: dict[str, Any] = Field(default_factory=dict)
+    model_args: ModelArgsForLog = Field(default_factory=dict)
     """Model specific arguments."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
@@ -1256,6 +1264,10 @@ class EvalSpec(BaseModel):
 
     # allow field model_args
     model_config = ConfigDict(protected_namespaces=())
+
+    @field_serializer("model_base_url")
+    def _serialize_model_base_url(self, model_base_url: str | None) -> str | None:
+        return base_url_for_log(model_base_url)
 
     def model_post_init(self, __context: Any) -> None:
         # check if deserializing

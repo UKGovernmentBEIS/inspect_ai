@@ -186,6 +186,8 @@ def chosen_decision(
     If the prompt closed without one of the offered choices, the answer fails
     closed: `reject` if it was offered, otherwise `terminate`.
     """
+    if approval_cancelled(approval):
+        return "reject" if "reject" in offered else "terminate", approval.explanation
     if approval.decision in offered:
         return approval.decision, approval.explanation
     # the reason says the person did not choose, since later steps read
@@ -296,7 +298,7 @@ async def _ask_with(
             approval = await approve(
                 prompt.message, prompt.call, prompt.view, conversation
             )
-        if approval.decision in offered:
+        if person_answered(approval, offered):
             status = "completed"
         return approval
     finally:

@@ -187,7 +187,8 @@ from inspect_ai.model._model_output import (
     TopLogprob,
     collect_stop_details,
 )
-from inspect_ai.model._openai import is_gpt_5_model
+from inspect_ai.model._openai_models import is_gpt_5_model
+from inspect_ai.model._tool_search_policy import apply_tool_search_tools_policy
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool, mcp_server_config
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice
@@ -405,12 +406,7 @@ async def _openai_input_item_from_chat_message(
         )
     elif message.role == "tool":
         # recover the original call (by call_id) to replay the matching output item
-        call_id = message.tool_call_id or str(message.function)
-        responses_tool_call = (
-            assistant_internal().tool_calls.get(call_id)
-            if from_call is None or call_id not in from_call
-            else None
-        )
+        responses_tool_call = _cached_call_for_result(message, from_call)
         if (
             responses_tool_call is not None
             and responses_tool_call["type"] == "tool_search_call"
@@ -470,6 +466,7 @@ def tool_search_output_tools(message: ChatMessageTool) -> list[Any]:
     replayed to the model carries. Anything else that reasons about what the
     model was told by a tool-search result (the agent bridge's grant resolution)
     must go through this same function so it cannot disagree with the wire.
+    The encoder then applies a policy set with `tool_search_tools_policy`.
     """
     content = message.content
     tools_json = (
@@ -506,7 +503,7 @@ def _tool_search_output_param_from_tool_message(
     return ResponseToolSearchOutputItemParamParam(
         type="tool_search_output",
         call_id=call_id,
-        tools=tool_search_output_tools(message),
+        tools=apply_tool_search_tools_policy(tool_search_output_tools(message)),
         execution=execution,
         status="completed",
     )
@@ -1990,6 +1987,60 @@ def _maybe_native_tool_param(
     )
 
 
+def _cached_call_replay(
+    call: ToolCall, from_call: set[str] | None
+) -> dict[str, Any] | None:
+    """The cached item `call` replays as (`_replayed_item`), noting in `from_call` if none.
+
+    A call with a cached item that cannot replay for it is added to
+    `from_call`; any other call is removed from it.
+    """
+    cached = assistant_internal().tool_calls.get(call.id, None)
+    replayed = (
+        _replayed_item(cast(dict[str, Any], cached), call)
+        if cached is not None
+        else None
+    )
+    if from_call is not None:
+        if replayed is None and cached is not None:
+            from_call.add(call.id)
+        else:
+            from_call.discard(call.id)
+    return replayed
+
+
+def _cached_call_for_result(
+    message: ChatMessageTool, from_call: set[str] | None
+) -> Any | None:
+    """The cached item of the call `message` answers, as its result replays against it."""
+    call_id = message.tool_call_id or str(message.function)
+    return (
+        assistant_internal().tool_calls.get(call_id)
+        if from_call is None or call_id not in from_call
+        else None
+    )
+
+
+def tool_search_results(messages: Sequence[ChatMessage]) -> list[ChatMessageTool]:
+    """The tool messages that `openai_responses_inputs` replays as `tool_search_output` items.
+
+    Uses the encoder's own classification of each result, so anything that
+    reasons about what the model was told by a tool search result agrees with
+    the wire.
+    """
+    from_call: set[str] = set()
+    results: list[ChatMessageTool] = []
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            for call in message.tool_calls or []:
+                _cached_call_replay(call, from_call)
+        elif isinstance(message, ChatMessageTool):
+            cached = _cached_call_for_result(message, from_call)
+            if cached is not None and cached["type"] == "tool_search_call":
+                results.append(message)
+    return results
+
+
 def _tool_call_items_from_assistant_message(
     message: ChatMessageAssistant,
     swap_todo_write: bool = False,
@@ -2008,17 +2059,7 @@ def _tool_call_items_from_assistant_message(
     for call in message.tool_calls or []:
         # see if we have it in assistant_internal (computer/custom/tool_search are
         # cached at parse time, and the bridge seeds tool_search calls on replay)
-        cached = assistant_internal().tool_calls.get(call.id, None)
-        replayed = (
-            _replayed_item(cast(dict[str, Any], cached), call)
-            if cached is not None
-            else None
-        )
-        if from_call is not None:
-            if replayed is None and cached is not None:
-                from_call.add(call.id)
-            else:
-                from_call.discard(call.id)
+        replayed = _cached_call_replay(call, from_call)
         if replayed is not None:
             tool_calls.append(cast(ResponseInputItemParam, replayed))
         else:

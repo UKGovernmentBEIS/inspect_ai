@@ -11,8 +11,10 @@ the same way. The first tests check that a call with no sidecar is unchanged.
 """
 
 import asyncio
+import contextlib
 import json
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -30,6 +32,7 @@ from test_helpers.stand_in_sidecar import (
     StandInSidecar,
     Turn,
 )
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
@@ -47,6 +50,7 @@ from inspect_ai._sentinel._sidecar._received import (
     receiving_call,
     request_id_to_reuse,
     route_fetch_to_sidecar,
+    timeout_left,
 )
 from inspect_ai._sentinel._sidecar._review import (
     FAILED_TRY_HEADER,
@@ -77,11 +81,16 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
+from inspect_ai.model._model import ConnectionSlot
+from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
+from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, ToolCall, ToolCallContent, ToolCallView, tool
 from inspect_ai.tool._tool_call import substitute_tool_call_content
+from inspect_ai.util._concurrency import ResizableLimiter
+from inspect_ai.util._limit import UnmeteredCallError, cost_limit
 
 _LOOKED_UP: list[str] = []
 
@@ -1128,6 +1137,54 @@ def test_the_judged_reply_of_an_approved_call_is_fetched_on_the_same_model_event
     assert stand_in.cancelled == []
 
 
+def test_the_judged_reply_of_an_unpriced_model_is_fetched_once_a_budget_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meter = cost_limit(None)
+
+    async def budget_set() -> None:
+        # the meter the call started under gets a budget while the person decides
+        meter.limit = 1.0
+
+    Person("approve", meanwhile=budget_set).install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO])
+
+    @solver
+    def generate_once_under_a_cost_meter() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with meter:
+                return await generate(state, tool_calls="none")
+
+        return solve
+
+    # in the model database, without cost data
+    set_model_info("anthropic/claude-haiku-4-5", ModelInfo())
+    try:
+        sample = _sample(
+            _run(
+                stand_in,
+                solver=[use_tools(weather()), generate_once_under_a_cost_meter()],
+            )
+        )
+    finally:
+        clear_model_info_cache()
+
+    # fetching the reply the sidecar holds calls no provider, so it is not
+    # refused for price: the reply is the call's result, and its usage is
+    # counted once
+    assert sample.error is None
+    [_sent] = stand_in.model_calls
+    [_fetched] = stand_in.judged_reply_requests
+    [event] = _model_events(sample)
+    assert event.error is None
+    assert [c.function for c in event.output.message.tool_calls or []] == ["weather"]
+    assert event.output.usage is not None
+    assert (
+        sample.model_usage[str(_model(stand_in))].input_tokens
+        == event.output.usage.input_tokens
+    )
+
+
 def test_a_judged_reply_keeps_its_response_ids_and_its_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1810,6 +1867,255 @@ def test_an_answer_at_a_generate_stage_that_came_too_late_says_what_it_was_about
 # --- a call paused at its request ---------------------------------------------
 
 
+@dataclass
+class _WatchingSidecar(ReviewingSidecar):
+    """A reviewing stand-in that says when model calls under two `x-irid`s have reached it.
+
+    With `hold_until_cancelled`, it holds every model call after the first
+    until Inspect has cancelled a paused call at the sidecar.
+    """
+
+    hold_until_cancelled: bool = False
+    irids: list[str] = field(default_factory=list)
+    _events: dict[str, anyio.Event] = field(default_factory=dict)
+
+    def event(self, name: str) -> anyio.Event:
+        # made on first use, in the eval's event loop
+        if name not in self._events:
+            self._events[name] = anyio.Event()
+        return self._events[name]
+
+    async def _handle_async(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.path in _MODEL_ROUTES:
+            irid = request.headers.get("x-irid", "")
+            if irid not in self.irids:
+                self.irids.append(irid)
+            if len(self.irids) >= 2:
+                self.event("arrived").set()
+            if self.hold_until_cancelled and irid != self.irids[0]:
+                await self.event("cancelled").wait()
+        response = await super()._handle_async(request)
+        if request.url.path == ENDPOINT and self.cancelled:
+            self.event("cancelled").set()
+        return response
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai-api"])
+def test_a_call_a_person_is_deciding_leaves_its_connection_to_other_samples(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One connection to the model, and two samples running. The first
+    # sample's call is paused for a person, who answers only once the second
+    # sample has called the model. A paused call holding the connection would
+    # keep the second sample waiting until the person gave up.
+    stand_in = _WatchingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn(), Turn()])
+
+    async def other_sample_called() -> None:
+        with anyio.fail_after(10):
+            await stand_in.event("arrived").wait()
+
+    person = Person("approve", meanwhile=other_sample_called)
+    person.install(monkeypatch)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?") for _ in range(2)],
+        solver=[use_tools(weather()), generate()],
+        # a watchdog, so a slot that is never given back fails the test
+        time_limit=60,
+    )
+
+    [log] = inspect_eval(
+        task,
+        model=_model(stand_in, provider),
+        display="none",
+        sentinel_proxy="auto",
+        max_connections=1,
+        max_samples=2,
+    )
+
+    assert log.status == "success", log.error
+    assert log.samples is not None and len(log.samples) == 2
+    assert all(sample.error is None and sample.limit is None for sample in log.samples)
+    # the person answered, rather than giving up waiting, so the call ran
+    assert len(person.asked) == 1
+    assert _LOOKED_UP == ["Oslo"]
+
+
+def test_a_sample_ended_while_a_person_decides_doesnt_wait_for_a_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One connection, three samples, two running at once. The first sample's
+    # call is paused for a person. Once the second sample has the connection,
+    # the first sample is ended while the person decides. The stand-in holds
+    # the second sample's call until the paused call is cancelled at the
+    # sidecar, so ending the first sample mustn't wait for the connection the
+    # second holds. The third sample gets the connection after both.
+    stand_in = _WatchingSidecar(
+        pauses=["tool_call"],
+        turns=[_OSLO, Turn(text="Done."), Turn(text="Done.")],
+        hold_until_cancelled=True,
+    )
+
+    async def end_the_sample() -> None:
+        with anyio.fail_after(10):
+            await stand_in.event("arrived").wait()
+        active = sample_active()
+        assert active is not None
+        active.interrupt("cancel")
+        await anyio.sleep_forever()
+
+    person = Person("approve", meanwhile=end_the_sample)
+    person.install(monkeypatch)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?") for _ in range(3)],
+        solver=[use_tools(weather()), generate()],
+        # a watchdog, so a call that waits for the connection fails the test
+        time_limit=60,
+    )
+
+    [log] = inspect_eval(
+        task,
+        model=_model(stand_in),
+        display="none",
+        sentinel_proxy="auto",
+        max_connections=1,
+        max_samples=2,
+    )
+
+    assert log.status == "success", log.error
+    assert log.samples is not None and len(log.samples) == 3
+    assert all(sample.limit is None for sample in log.samples)
+    assert len(person.asked) == 1
+    assert stand_in.cancelled == [stand_in.irids[0]]
+    # the reviewed sample was cancelled, and the other two finished
+    [ended] = [sample for sample in log.samples if sample.error is not None]
+    done = [sample for sample in log.samples if sample.error is None]
+    assert [sample.output.completion for sample in done] == ["Done.", "Done."]
+    assert ended.output.completion != "Done."
+    assert _LOOKED_UP == []
+
+
+def test_a_review_that_fails_while_a_person_decides_holds_the_connection_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The question list is lost on every try, so the lookup finds the call
+    # still awaiting review on each pass, and the review fails once Inspect
+    # stops asking. The call gives up its connection slot for the whole wait,
+    # takes it again once, as the lookup fails, and holds it when the error
+    # leaves the lookup, so a retry would be sent holding it.
+    monkeypatch.setattr(lookup_module, "LOOKUP_RETRY_PAUSE", 0.01)
+    Person("approve").install(monkeypatch)
+    taken_again: list[bool] = []
+    held_after: list[bool] = []
+    take_slot_again = review_module._take_slot_again
+
+    async def counted(received: ReceivedCall, slot: ConnectionSlot) -> None:
+        await take_slot_again(received, slot)
+        taken_again.append(slot.held)
+
+    request_result = lookup_module._request_result
+
+    async def watched(received: ReceivedCall, replied: bool) -> Any:
+        try:
+            return await request_result(received, replied)
+        except Exception:
+            assert received.connection is not None
+            held_after.append(received.connection.held)
+            raise
+
+    monkeypatch.setattr(review_module, "_take_slot_again", counted)
+    monkeypatch.setattr(lookup_module, "_request_result", watched)
+    stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO], questions_lost=100)
+
+    log = _run(stand_in, solver=generate(), fail_on_error=False, time_limit=60)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None and sample.limit is None
+    assert "couldn't be asked for the questions" in sample.error.message
+    assert taken_again == [True]
+    assert held_after == [True]
+
+
+@skip_if_trio
+async def test_a_review_cancelled_by_asyncio_doesnt_wait_for_the_connection() -> None:
+    # asyncio's `Task.cancel()` cancels once, so a cancelled review that took
+    # its connection slot again would wait for whoever holds it. Here that
+    # holder waits for the review to end.
+    limiter = ResizableLimiter(1)
+    slot = ConnectionSlot(limiter)
+    in_review = anyio.Event()
+    sibling_holds = anyio.Event()
+    review_ended = anyio.Event()
+
+    async def review() -> None:
+        # the review's own task takes the slot, as the model call's does
+        await slot.acquire()
+        try:
+            async with review_module.connection_freed(ReceivedCall(connection=slot)):
+                in_review.set()
+                await anyio.sleep_forever()
+        finally:
+            review_ended.set()
+
+    async def sibling() -> None:
+        async with limiter:
+            sibling_holds.set()
+            await review_ended.wait()
+
+    task = asyncio.ensure_future(review())
+    try:
+        with anyio.fail_after(5):
+            await in_review.wait()
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(sibling)
+                await sibling_holds.wait()
+                task.cancel()
+                await review_ended.wait()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not slot.held
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_the_wait_to_take_the_connection_again_isnt_the_calls_time() -> None:
+    # The call's `timeout` counts its own time, and not the time it waited for
+    # another call to give back the model's one connection after a person
+    # decided.
+    limiter = ResizableLimiter(1)
+    slot = ConnectionSlot(limiter)
+    await slot.acquire()
+    received = ReceivedCall(connection=slot, timeout=60)
+    received.began = time.monotonic()
+    sibling_holds = anyio.Event()
+    decided = anyio.Event()
+
+    async def sibling() -> None:
+        async with limiter:
+            sibling_holds.set()
+            await decided.wait()
+            await anyio.sleep(0.5)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            async with review_module.connection_freed(received):
+                tasks.start_soon(sibling)
+                await sibling_holds.wait()
+                decided.set()
+
+    assert slot.held
+    assert received.connection_wait >= 0.5
+    waited = time.monotonic() - received.began
+    left = timeout_left(received)
+    assert left is not None
+    assert left == pytest.approx(60 - waited + received.connection_wait, abs=0.05)
+    await slot.release()
+
+
 def test_a_call_paused_at_its_request_is_resent_for_the_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1828,6 +2134,120 @@ def test_a_call_paused_at_its_request_is_resent_for_the_provider(
     assert event.error is None
     assert event.output.message.text == "Sunny."
     assert sample.output.completion == "Sunny."
+
+
+def test_a_resend_refused_for_an_unpriced_model_under_a_cost_limit_isnt_looked_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meter = cost_limit(None)
+
+    async def budget_set() -> None:
+        # the meter the call started under gets a budget while the person decides
+        meter.limit = 1.0
+
+    Person("approve", meanwhile=budget_set).install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_result"], turns=[Turn(text="Sunny.")])
+
+    @solver
+    def generate_under_a_cost_meter() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with meter:
+                return await generate(state)
+
+        return solve
+
+    # in the model database, without cost data
+    set_model_info("anthropic/claude-haiku-4-5", ModelInfo())
+    try:
+        log = _run(stand_in, solver=generate_under_a_cost_meter())
+    finally:
+        clear_model_info_cache()
+
+    assert log.samples is not None
+    [sample] = log.samples
+    # the resend is refused before it is sent, and the refusal is the sample's
+    # error
+    assert sample.error is not None
+    assert "No cost data for 'anthropic/claude-haiku-4-5'" in sample.error.message
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    [_paused] = stand_in.model_calls
+    answered = next(
+        i for i, c in enumerate(stand_in.calls) if c["method"] == "answer_question"
+    )
+    # after the person's answer, one lookup said to resend; none followed the
+    # resend's refusal (the call's cleanup asks once more, without waiting)
+    waited = [
+        c
+        for c in stand_in.calls[answered + 1 :]
+        if c["method"] == "request_result" and c["params"]["wait"]
+    ]
+    assert len(waited) == 1
+
+
+# the Anthropic provider returns a 400 and raises a 403
+@pytest.mark.parametrize("pending_status", [400, 403], ids=["returned", "raised"])
+def test_a_resent_reply_without_usage_fails_under_a_cost_limit(
+    pending_status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Person("approve").install(monkeypatch)
+    stand_in = ReviewingSidecar(pauses=["tool_result"], turns=[Turn(text="Sunny.")])
+
+    zeroed: list[httpx2.Request] = []
+
+    def resend_without_usage(request: httpx2.Request) -> httpx2.Response:
+        response = stand_in._handle(request)
+        if response.status_code == 400 and request in stand_in.model_calls:
+            # the sidecar's "pending review" answer, with the status asked for
+            return httpx2.Response(pending_status, content=response.content)
+        if response.status_code != 200 or request not in stand_in.model_calls:
+            return response
+        # the provider's reply to the resend, its only reply, reports usage
+        # of zero
+        zeroed.append(request)
+        body = re.sub(
+            rb'"(input|output)_tokens": ?\d+', rb'"\1_tokens": 0', response.content
+        )
+        return httpx2.Response(
+            response.status_code,
+            headers={"content-type": response.headers["content-type"]},
+            content=body,
+        )
+
+    model = get_model(
+        "anthropic/claude-haiku-4-5",
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(resend_without_usage)
+        ),
+    )
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=generate(),
+        cost_limit=100.0,
+    )
+    set_model_info(
+        "anthropic/claude-haiku-4-5",
+        ModelInfo(
+            cost=ModelCost(
+                input=1.0, output=5.0, input_cache_write=1.25, input_cache_read=0.1
+            )
+        ),
+    )
+    try:
+        [log] = inspect_eval(task, model=model, display="none", sentinel_proxy="auto")
+    finally:
+        clear_model_info_cache()
+
+    # the resend's reply is the provider's, so the cost limit requires its usage
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 2
+    assert zeroed == stand_in.model_calls[1:]
+    assert sample.error is not None
+    assert "cost_limit requires usage" in sample.error.message
+    assert UnmeteredCallError.__name__ in sample.error.traceback
 
 
 def test_a_person_is_shown_a_request_and_an_approved_request_is_sent_on(
