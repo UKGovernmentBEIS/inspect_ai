@@ -39,30 +39,35 @@ class ClaudeModel(NamedTuple):
 # a dot between the digits of a version: claude-sonnet-4.5, claude-3.5-sonnet
 _DOTTED_VERSION = re.compile(r"(?<=[0-9])\.(?=[0-9])")
 # a Claude 4 version before the line: claude-4-sonnet, claude-4-5-sonnet
-_VERSION_FIRST_4 = re.compile(r"claude-(4(?:-[0-9])?)-([a-z]+)")
+_VERSION_FIRST_4 = re.compile(r"claude-4(?:-([0-9]))?-(opus|sonnet|haiku)")
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
 _CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
 _CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
-# a Claude 4 base release: a date (-20250514, @20250514), a context-window
-# suffix (-1m) or nothing after the major
-_CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|-[0-9]+m(?![0-9A-Za-z])|(?![-.\w])")
+# a Claude 4 base release: a date (-20250514, @20250514) or nothing after the major
+_CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
+# a Claude 4 minor: -5, -10, or -5 with a deployment label run on (-5prod)
+_CLAUDE_4_MINOR = re.compile(r"-([0-9]{1,2})(?![0-9])")
 # a point release: -1 or -10, but not a date (-20260101) or a context-window
 # suffix (-1m)
 _POINT_RELEASE = re.compile(r"-([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
 
 
 def standard_claude_name(name: str) -> str:
-    """`name` in the form the Claude API writes it.
+    """`name` in lowercase, with its version dashed and after the line.
 
-    Lowercase, with the version dashed and after the line. Gateways and
-    deployments also write `claude-sonnet-4.5`, `claude-4-sonnet` and
-    `Claude-4-0-Sonnet`. A Claude 3 name keeps its version first, as the API
-    has it. For reading what a name refers to, never for the name sent.
+    That is how the Claude API writes current ids. Gateways and deployments
+    also write `claude-sonnet-4.5`, `claude-4-sonnet` and `Claude-4-0-Sonnet`.
+    A version-first name states its whole version, so `claude-4-sonnet`
+    becomes `claude-sonnet-4-0` and a suffix after it is not read as a minor.
+    A Claude 3 name keeps its version first, as the API has it. For reading
+    what a name refers to, never for the name sent.
     """
     name = _DOTTED_VERSION.sub("-", name.lower())
-    return _VERSION_FIRST_4.sub(r"claude-\2-\1", name)
+    return _VERSION_FIRST_4.sub(
+        lambda match: f"claude-{match.group(2)}-4-{match.group(1) or 0}", name
+    )
 
 
 def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
@@ -70,13 +75,16 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
     if token.re is _CLAUDE_3:
         return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
     line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
-    point = _POINT_RELEASE.match(rest)
-    if point:
-        return ClaudeModel(line, major, int(point.group(1)))
-    if major == 4 and not _CLAUDE_4_BASE.match(rest):
+    if major == 4:
+        if _CLAUDE_4_BASE.match(rest):
+            return ClaudeModel(line, 4, 0)
+        minor = _CLAUDE_4_MINOR.match(rest)
+        if minor:
+            return ClaudeModel(line, 4, int(minor.group(1)))
         # a suffix that is no version (`-latest`), or no release name at all
         return ClaudeModel(line, 4, None) if rest.startswith("-") else None
-    return ClaudeModel(line, major, 0)
+    point = _POINT_RELEASE.match(rest)
+    return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
 
 def parse_claude_model(name: str) -> ClaudeModel | None:

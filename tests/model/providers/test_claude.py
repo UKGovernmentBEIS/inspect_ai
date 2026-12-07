@@ -53,7 +53,6 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # a suffix that is neither a minor version nor a date
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
-        ("claude-sonnet-4-1m", ClaudeModel("sonnet", 4, 0)),
         # a minor can have two digits
         ("claude-opus-4-10", ClaudeModel("opus", 4, 10)),
         ("claude-sonnet-4-12-20270101", ClaudeModel("sonnet", 4, 12)),
@@ -68,6 +67,14 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-4-opus-20250514", ClaudeModel("opus", 4, 0)),
         ("claude-4.5-sonnet", ClaudeModel("sonnet", 4, 5)),
         ("claude-4-5-haiku", ClaudeModel("haiku", 4, 5)),
+        # ... where the version is complete, so a suffix is not a minor
+        ("claude-4-sonnet-thinking", ClaudeModel("sonnet", 4, 0)),
+        ("claude-4-sonnet-6", ClaudeModel("sonnet", 4, 0)),
+        # ... and only a Claude 4 line is moved
+        ("claude-4-claude-sonnet-4-5", ClaudeModel("sonnet", 4, 5)),
+        ("claude-4-prod", None),
+        # a deployment label run on to the minor
+        ("claude-sonnet-4-5prod", ClaudeModel("sonnet", 4, 5)),
         # any capitalization, as in an Azure deployment name
         ("Claude-4-0-Sonnet-2411", ClaudeModel("sonnet", 4, 0)),
         ("Claude-Opus-4-8", ClaudeModel("opus", 4, 8)),

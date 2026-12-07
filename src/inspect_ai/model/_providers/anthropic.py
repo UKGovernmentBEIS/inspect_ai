@@ -1904,7 +1904,7 @@ class AnthropicAPI(ModelAPI):
         # the endpoint rejects role:"system" in messages with
         # "role 'system' is not supported on this model" (verified 2026-06-10
         # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.service_model_name():
+        if "mythos-preview" in self.model_family():
             return False
         return self.claude_capabilities().mid_conversation_system
 
@@ -1962,11 +1962,11 @@ class AnthropicAPI(ModelAPI):
 
     @override
     def model_family(self) -> str:
-        """The family name in the form the Claude API writes it.
+        """The family name with its version dashed and after the line.
 
-        Every check of the name in this provider reads this, so a dotted or
-        version-first name (see `standard_claude_name`) is one release to all
-        of them.
+        The capability checks in this provider read this, so a dotted or
+        version-first name (see `standard_claude_name`) is one release to
+        the parser and to the checks that match name prefixes.
         """
         return standard_claude_name(super().model_family())
 
