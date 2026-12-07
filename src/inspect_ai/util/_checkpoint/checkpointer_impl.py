@@ -171,8 +171,6 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
                 restored = resolve_resume_report(
                     await self._config.on_resume(state, self._resume_checkpoint.attempt)
                 )
-            # where the restored state came from: this sample's own
-            # checkpoint, or (with its record) a checkpoint source
             source = (
                 self._resume_checkpoint.source
                 if self._resume_checkpoint.origin == "source"

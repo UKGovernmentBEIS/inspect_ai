@@ -50,7 +50,6 @@ _M = TypeVar("_M", bound=BaseModel)
 _CHECKPOINT_FILE_RE = re.compile(r"ckpt-([0-9]+)\.json")
 
 SOURCE_RECORD_FILE = "source.json"
-"""The source record's name, at the top level of a sample checkpoints dir."""
 
 
 def checkpoint_file_id(name: str) -> int | None:
@@ -220,7 +219,6 @@ async def read_source_record(
 async def write_source_record(
     sample_checkpoints_dir: str, record: CheckpointSourceRecord
 ) -> None:
-    """Write the sample dir's source record (``source.json``)."""
     await _write_model_json(f"{sample_checkpoints_dir}/{SOURCE_RECORD_FILE}", record)
 
 

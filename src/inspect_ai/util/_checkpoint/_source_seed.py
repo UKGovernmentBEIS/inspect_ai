@@ -75,11 +75,8 @@ async def seed_from_source(
     Copies the source sample's checkpoints dir, cut at the chosen
     checkpoint and trimmed, into this eval's dir for the same sample id
     and each of ``epochs``. The checkpoint files above the chosen one
-    and the source's own source record are left out. The source is read
-    once, into the work dir; the other epochs' dirs are copied from the
-    first epoch's dir within the destination. Each copy gets a record of
-    this source, written after every payload, so a dir holding a record
-    holds the whole payload. The source is only read. A destination dir
+    and the source's own source record are left out. Each copy gets a
+    record of this source. The source is only read. A destination dir
     that already exists is removed first, so each holds exactly the
     trimmed copy. If the seed fails, the destination dirs are removed
     (best effort) before the error propagates; a cancelled seed leaves
@@ -154,7 +151,9 @@ async def seed_from_source(
             await copy_payload_files(source_dir, work, include=up_to_the_checkpoint)
             await trim_to_committed(work, checkpoint_id)
             await copy_payload_files(work, first)
+            # from the first epoch's dir, so the source is read once
             await tg_collect([partial(copy_first_to, d) for d in destination_dirs[1:]])
+            # after every payload: a dir holding a record holds the whole payload
             for d in destination_dirs:
                 await write_source_record(d, record)
         except Exception:
@@ -180,9 +179,7 @@ async def trim_to_committed(sample_root: str, checkpoint_id: int) -> None:
 
     Forgets the host snapshots tagged above ``checkpoint_id`` and every
     sandbox snapshot no committed checkpoint records, then deletes the
-    data only those snapshots referenced. The seed runs it on its work
-    dir, after leaving out the checkpoint files above the chosen
-    checkpoint, ``checkpoint_id``.
+    data only those snapshots referenced.
 
     Raises:
         ValueError: ``sample_root`` holds no committed checkpoint or no

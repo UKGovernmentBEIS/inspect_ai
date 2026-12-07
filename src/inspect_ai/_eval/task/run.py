@@ -1347,7 +1347,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 f"{sample_source.prior_checkpoints_dir}): {ex}"
             ) from ex
 
-    # a checkpoint source seeds the source sample's dirs from another eval,
     # also before `log_start`. A retry's own checkpoints (copied above)
     # supersede the source, so it is not re-seeded
     if (
@@ -1926,7 +1925,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         or checkpoint_sourced
                     ):
                         # non-clean prior (errored, cancelled, or absent from
-                        # the log), or a checkpoint source seeded the dir:
+                        # the log), or the sample was given a checkpoint source:
                         # resume from a checkpoint in this attempt's
                         # own dir when one exists, else carry the prior
                         # errors and run fresh from an empty dir. An
