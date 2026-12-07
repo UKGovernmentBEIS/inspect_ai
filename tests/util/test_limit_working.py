@@ -7,7 +7,7 @@ import random
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Literal, overload
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import anyio
 import pytest
@@ -42,7 +42,7 @@ from inspect_ai.agent._bridge.sandbox.service import call_tool
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._model import ModelAPI, get_model
+from inspect_ai.model._model import Model, ModelAPI, get_model
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
 from inspect_ai.model._registry import modelapi
@@ -1007,6 +1007,85 @@ async def test_late_wait_withdraws_completed_operation(
         assert scope.usage == working
 
 
+@pytest.mark.parametrize("retry_again", [False, True])
+@pytest.mark.parametrize("reports_request_time", [False, True])
+async def test_credential_refresh_is_not_provider_time(
+    sample_clock: _MockTime,
+    reports_request_time: bool,
+    retry_again: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sibling = _Task()
+
+    class ClockAPI(ModelAPI):
+        refreshed = False
+        transient_failure = False
+
+        def is_auth_failure(self, ex: Exception) -> bool:
+            return isinstance(ex, PermissionError)
+
+        def should_retry(self, ex: Exception) -> bool:
+            return self.is_auth_failure(ex) or isinstance(ex, TimeoutError)
+
+        async def refresh_credentials(self) -> None:
+            # While another task waits, refresh must not look like an active
+            # provider request to the live working-limit monitor.
+            with working_limit(5):
+                wait = sibling.wait()
+                try:
+                    sample_clock.advance(10)
+                    check_working_limit()
+                finally:
+                    wait.close()
+            sample_clock.advance(20)
+            self.refreshed = True
+
+        async def generate(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput | tuple[ModelOutput, ModelCall]:
+            if not self.refreshed:
+                raise PermissionError("expired credential")
+            if retry_again and not self.transient_failure:
+                self.transient_failure = True
+                sample_clock.advance(1)
+                raise TimeoutError("provider timed out")
+            output = ModelOutput.from_content(self.model_name, "ok")
+            output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+            if reports_request_time:
+                sample_clock.advance(3)  # provider SDK retry overhead
+            sample_clock.advance(2)
+            if reports_request_time:
+                return output, ModelCall.create({}, {}, time=2)
+            return output
+
+    @modelapi(name="working_clock")
+    def working_clock() -> type[ModelAPI]:
+        return ClockAPI
+
+    usage_hook = AsyncMock()
+    monkeypatch.setattr("inspect_ai.hooks._hooks.emit_model_usage", usage_hook)
+    try:
+        model = get_model(
+            "working_clock/m", config=GenerateConfig(max_retries=2), memoize=False
+        )
+        output = await model.generate("hello")
+    finally:
+        del _registry["modelapi:working_clock"]
+
+    assert output.time == 2
+    usage_hook.assert_awaited_once_with(
+        model_name=str(model), usage=output.usage, call_duration=2
+    )
+    assert sample_waiting_time() == 10 + (3 if reports_request_time else 0) + (
+        1 if retry_again else 0
+    )
+    assert sample_working_time() == 22
+
+
 async def test_sdk_retry_wait_keeps_finished_sibling_work(
     sample_clock: _MockTime,
 ) -> None:
@@ -1237,7 +1316,7 @@ async def test_retry_wait_withdraws_closed_ancestors_own_work(
 
     checks = 0
 
-    def check_limits_before_dispatch() -> None:
+    def check_limits_before_dispatch(model: Model | None = None) -> None:
         nonlocal checks
         checks += 1
         if checks == 1:
@@ -1484,8 +1563,7 @@ async def test_bridged_agent_launch_is_not_known_work(
             result: dict[str, object] = {"pid": 42}
             if json.loads(input)["method"] == "exec_remote_poll":
                 await self.release.wait()
-                result = {"state": "completed", "exit_code": 0, "seq": 0}
-                result.update(stdout="", stderr="")
+                result = {"state": "completed", "exit_code": 0, "chunks": []}
             response = {"jsonrpc": "2.0", "result": result, "id": 1}
             return ExecResult(
                 success=True, returncode=0, stdout=json.dumps(response), stderr=""
@@ -1531,14 +1609,20 @@ async def test_bridged_agent_launch_is_not_known_work(
         await anyio.sleep_forever()
 
     class Process:
+        """A model proxy process that runs until killed and emits nothing."""
+
+        def __init__(self) -> None:
+            self._killed = anyio.Event()
+
         def __aiter__(self) -> Process:
             return self
 
         async def __anext__(self) -> Any:
-            await anyio.sleep_forever()
+            await self._killed.wait()
+            raise StopAsyncIteration
 
         async def kill(self) -> None:
-            pass
+            self._killed.set()
 
     class BridgeSandbox:
         _tools_user = None

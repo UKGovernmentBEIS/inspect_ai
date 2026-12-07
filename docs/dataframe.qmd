@@ -162,7 +162,7 @@ If you need to read full samples, events, or messages and the read is taking lon
 
 ``` python
 from inspect_ai.analysis import (
-    SampleMessages, SampleSummary samples_df, events_df
+    SampleMessages, SampleSummary, samples_df, events_df
 )
 
 # we need to read full sample messages so we parallelize
@@ -421,6 +421,7 @@ if len(errors) > 0:
 | `EvalConfiguration` | Epochs, approval, sample limits, etc. |
 | `EvalResults` | Status, errors, samples completed, headline metric (see [`headline_metric`](metrics.qmd#headline-metric) to control which metric that is). |
 | `EvalScores` | All scores and metrics broken into separate columns. |
+| `EvalSentinelStats` | What each sentinel did, added up over the samples whose stats are complete, as JSON keyed by sentinel. Not read by default: use `EvalColumns + EvalSentinelStats`. |
 
 The `eval_id` field is automatically included in all eval data frames. Additionally, a `log` field which includes the URI of the log file read from is included.
 
@@ -528,6 +529,19 @@ from inspect_ai.analysis import (
 samples_df(
     logs="logs", 
     columns = SampleSummary + SampleScores
+)
+```
+
+To read what each sentinel did over the sample, add the `SampleSentinelStats` column group. Its `sentinel_stats` column is JSON, keyed by sentinel, and is read from the summary, so reading it from a `.eval` log doesn't load the sample. An entry whose `complete` is false doesn't cover the whole sample, and `incomplete_reason` says why: its counts, or their absence, aren't zeros.
+
+``` python
+from inspect_ai.analysis import (
+    SampleSentinelStats, SampleSummary, samples_df
+)
+
+samples = samples_df(
+    logs="logs",
+    columns = SampleSummary + SampleSentinelStats
 )
 ```
 
@@ -696,6 +710,7 @@ Because events are so heterogeneous, there is no default `columns` specification
 | `EventTiming` | Start and end times (both clock time and working time; see [Working Limit](setting-limits.qmd#working-limit)) |
 | `ModelEventColumns` | Read data from model events. |
 | `ToolEventColumns` | Read data from tool events. |
+| `SentinelEventColumns` | Read data from sentinel events: which monitor or protocol reported, at which step and stage, its status and action, and, for a sentinel outside the eval, its `remote` fields. |
 
 The `eval_id`, `sample_id`, and `event_id` fields are automatically included in all event data frames. Additionally, a `log` field which includes the URI of the log file read from is included.
 
@@ -726,6 +741,21 @@ model_events = events_df(
 ```
 
 Note that for tool events we also include the `EvalModel` column group as model information is not directly embedded in tool events (whereas it is within model events).
+
+To read what each sentinel reported, with the times it took:
+
+``` python
+def sentinel_event_filter(event: Event) -> bool:
+    return event.event == "sentinel"
+
+sentinel_events = events_df(
+    logs="logs",
+    columns=EventTiming + SentinelEventColumns,
+    filter=sentinel_event_filter
+)
+```
+
+A sentinel event's `timestamp` is when its monitor or protocol started only where `completed` has a value, so compute a duration only for those events. The `sentinel_event_suspicion` column is a string where any report read has scores for several dimensions, which are JSON.
 
 ### Custom
 

@@ -1,7 +1,10 @@
 import gc
+import io
+import json
 import tempfile
 import weakref
 from pathlib import Path
+from typing import Any, Callable
 
 import pandas as pd
 import pytest
@@ -612,6 +615,20 @@ def test_samples_df_eval_log():
     assert len(df) == 3
 
 
+@pytest.mark.parametrize("reader", [samples_df, messages_df, events_df])
+def test_sample_readers_do_not_reread_location_from_stream_content(
+    reader: Callable[..., Any],
+) -> None:
+    """A header read from a stream has no location for a reader to re-read."""
+    with open(SECURITY_GUIDE_LOG, "rb") as f:
+        content = {**json.load(f), "location": str(SECURITY_GUIDE_LOG)}
+    log = read_eval_log(io.BytesIO(json.dumps(content).encode()), header_only=True)
+
+    assert log.location == ""
+    with pytest.raises(ValueError, match="No recorder for location"):
+        reader(log)
+
+
 def test_samples_df_multiple_eval_logs():
     logs = list_eval_logs(str(LOGS_DIR))
     logs = [read_eval_log(log) for log in logs]
@@ -697,6 +714,20 @@ def test_score_details_includes_reason() -> None:
     assert details["match_answer"] == "foo"
     # None-safety: absent reason produces no column entry
     assert "other_reason" not in details
+
+
+def test_resolve_logs_directory_leaves_out_excluded_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    filename = "2026-01-01T00-00-00_task_id.eval"
+    for subdir in ["", "artifacts/sample"]:
+        (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
+        (tmp_path / subdir / filename).touch()
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts")
+
+    listed = [log.name for log in list_eval_logs(str(tmp_path))]
+    assert len(listed) == 1
+    assert resolve_logs(str(tmp_path)) == listed
 
 
 def test_dataframe_functions_empty_list(

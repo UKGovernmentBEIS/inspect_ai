@@ -19,6 +19,7 @@ from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
     ModelOutput,
+    ModelUsage,
     ResponseSchema,
     RetryDecision,
     get_model,
@@ -518,6 +519,191 @@ async def test_groq_mid_stream_context_length_error_converts(
             type="invalid_request_error",
             code="context_length_exceeded",
         )
+    finally:
+        await api.aclose()
+
+
+_CONTEXT_LENGTH_ERROR = dict(
+    message="Please reduce the length of the messages or completion.",
+    type="invalid_request_error",
+    code="context_length_exceeded",
+)
+
+_USAGE_CHUNK = _groq_chunk(
+    dict(
+        choices=[],
+        usage=dict(prompt_tokens=10, completion_tokens=3, total_tokens=13),
+    )
+)
+
+_ZERO_USAGE_CHUNK = _groq_chunk(
+    dict(
+        choices=[],
+        usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+    )
+)
+
+_ANNOTATION_CHUNK = _groq_chunk(
+    dict(
+        choices=[
+            dict(
+                index=0,
+                delta=dict(
+                    annotations=[
+                        dict(
+                            type="document_citation",
+                            document_citation=dict(
+                                document_id="doc-1", start_index=0, end_index=3
+                            ),
+                        )
+                    ]
+                ),
+                finish_reason=None,
+            )
+        ]
+    )
+)
+
+_ROLE_CHUNK = _groq_chunk(
+    dict(choices=[dict(index=0, delta=dict(role="assistant"), finish_reason=None)])
+)
+
+_FINISH_CHUNK = _groq_chunk(
+    dict(choices=[dict(index=0, delta=dict(), finish_reason="stop")])
+)
+
+
+def _delta_chunk(**delta: Any) -> ChatCompletionChunk:
+    return _groq_chunk(dict(choices=[dict(index=0, delta=delta, finish_reason=None)]))
+
+
+_REASONING_CHUNK = _delta_chunk(reasoning="hmm")
+_TOOL_CALL_CHUNK = _delta_chunk(
+    tool_calls=[
+        dict(
+            index=0,
+            type="function",
+            id="call_1",
+            function=dict(name="bash", arguments="{}"),
+        )
+    ]
+)
+# a compound model's server-side tool run (explicit streaming)
+_EXECUTED_TOOL_CHUNK = _delta_chunk(
+    executed_tools=[dict(index=0, type="search", arguments="{}")]
+)
+
+_USAGE = ModelUsage(input_tokens=10, output_tokens=3, total_tokens=13)
+_ZERO_USAGE = ModelUsage(input_tokens=0, output_tokens=0, total_tokens=0)
+
+
+async def test_groq_stream_without_delta_annotations() -> None:
+    """A stream from a Groq SDK whose ChoiceDelta has no `annotations` field."""
+    role_chunk = _groq_chunk(
+        dict(choices=[dict(index=0, delta=dict(role="assistant"), finish_reason=None)])
+    )
+    # Groq SDK 0.28.0 (the supported minimum) has no ChoiceDelta.annotations
+    delta = role_chunk.choices[0].delta
+    delta.__dict__.pop("annotations", None)
+    with pytest.raises(AttributeError):
+        _ = delta.annotations
+
+    completion = await groq_completion_from_stream(
+        _chunk_iter([role_chunk, _PARTIAL_CHUNK, _USAGE_CHUNK])
+    )
+
+    assert completion.choices[0].message.content == "par"
+    assert completion.usage is not None and completion.usage.total_tokens == 13
+
+
+@pytest.mark.parametrize(
+    ("chunks", "rejection", "usage"),
+    [
+        # the error comes first: a rejection
+        ([], True, None),
+        # a chunk with only the role announces the message, which is not output
+        ([_ROLE_CHUNK], True, None),
+        # a finish reason alone is not output
+        ([_ROLE_CHUNK, _FINISH_CHUNK], True, None),
+        # usage of zero is not reported usage
+        ([_ZERO_USAGE_CHUNK], True, _ZERO_USAGE),
+        # output without usage came first
+        ([_PARTIAL_CHUNK], False, None),
+        # reasoning, tool calls, executed tools and annotations are output
+        ([_REASONING_CHUNK], False, None),
+        ([_TOOL_CALL_CHUNK], False, None),
+        ([_EXECUTED_TOOL_CHUNK], False, None),
+        ([_ANNOTATION_CHUNK], False, None),
+        # usage came first: it is carried, and the output is metered by it
+        ([_USAGE_CHUNK], False, _USAGE),
+        # a later all-zero usage update does not erase reported usage
+        ([_USAGE_CHUNK, _ZERO_USAGE_CHUNK], False, _USAGE),
+        # output, then usage, then a chunk without usage: the usage is kept
+        ([_PARTIAL_CHUNK, _USAGE_CHUNK, _ROLE_CHUNK], False, _USAGE),
+    ],
+)
+async def test_groq_mid_stream_converted_error_settles_output(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[ChatCompletionChunk],
+    rejection: bool,
+    usage: ModelUsage | None,
+) -> None:
+    """A converted stream error is a rejection only when nothing came before it."""
+    api = _groq_api(streaming=True)
+    error = _mid_stream_error(_CONTEXT_LENGTH_ERROR)
+    try:
+        output, _ = await _generate_streamed(
+            api, _ErroringChunkStream(chunks, error), monkeypatch
+        )
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "model_length"
+        assert output._rejection is rejection
+        assert output.usage == usage
+    finally:
+        await api.aclose()
+
+
+async def test_groq_stream_keeps_latest_reported_usage() -> None:
+    """A later report replaces earlier usage; a later all-zero update does not."""
+    later_usage = _groq_chunk(
+        dict(
+            choices=[],
+            usage=dict(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+    )
+    completion = await groq_completion_from_stream(
+        _chunk_iter([_PARTIAL_CHUNK, _USAGE_CHUNK, later_usage, _ZERO_USAGE_CHUNK])
+    )
+
+    assert completion.usage is not None
+    assert completion.usage.total_tokens == 15
+
+
+async def test_groq_status_error_converted_is_a_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _groq_api(streaming=False)
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+
+    async def fake_create(**kwargs: Any) -> Any:
+        raise APIStatusError(
+            message="Error code: 400",
+            response=httpx.Response(status_code=400, request=request),
+            body=dict(error=_CONTEXT_LENGTH_ERROR),
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+    try:
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "model_length"
+        assert output._rejection is True
+        assert output.usage is None
     finally:
         await api.aclose()
 

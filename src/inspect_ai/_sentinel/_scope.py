@@ -25,6 +25,10 @@ ModelOrigin = Literal[
 `"utility"` is a bridged request's call that its agent classified as utility (`set_agent_bridge_context()`): not an agent turn, but checked by sentinels as one (`is_checked_turn()`).
 """
 
+# the name of an agent bridge's tool-stage check span (type `sentinel`), which
+# replay never assigns to a native call
+BRIDGE_CHECK_SPAN = "sentinel_bridge"
+
 
 class _Scope(NamedTuple):
     origin: ModelOrigin

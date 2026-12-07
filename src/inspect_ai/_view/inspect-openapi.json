@@ -2,7 +2,7 @@
   "components": {
     "schemas": {
       "AdaptiveConcurrency": {
-        "description": "Bounds and tuning for an adaptive concurrency controller.\n\nBasic fields (`min`, `start`, `max`) bound the range the controller will\nscale within. Advanced fields (`cooldown_seconds`, `decrease_factor`,\n`scale_up_percent`) tune the response curve and have sensible defaults\nfor typical evaluation workloads \u2014 see the parallelism docs for guidance.\nAccepts a string shorthand (\"min-max\" or \"min-start-max\") for use in CLI\nflags and config files; advanced fields are Python-only.",
+        "description": "Bounds and tuning for an adaptive concurrency controller.\n\nBasic fields (`min`, `start`, `max`) bound the range the controller will\nscale within. Advanced fields (`cooldown_seconds`, `decrease_factor`,\n`scale_up_percent`) tune the response curve and have sensible defaults\nfor typical evaluation workloads — see the parallelism docs for guidance.\nAccepts a string shorthand (\"min-max\" or \"min-start-max\") for use in CLI\nflags and config files; advanced fields are Python-only.",
         "properties": {
           "cooldown_seconds": {
             "default": 15.0,
@@ -375,7 +375,7 @@
         "type": "object"
       },
       "ArchiveSnapshots": {
-        "description": "One complete compressed tar archive per checkpoint.\n\nCaptures with tools already present in effectively every image\n(tar, dd, sha256sum, zstd or gzip) \u2014 nothing is injected into the\nsandbox. Each checkpoint's archive is self-contained, so restore\nreads a single file. Best choice when restic injection is\nimpractical, or when the captured data is dominated by large,\nhigh-entropy, frequently-rewritten files where incremental backup\nstores roughly the full dataset again at every checkpoint anyway.\n\nUnlike restic (which encrypts its repository with a per-sample\npassword), archives are written unencrypted: checkpoint data \u2014\nincluding any credentials or keys the agent wrote into captured\npaths \u2014 lands in the checkpoint storage location (possibly S3) as\nplaintext tar archives.",
+        "description": "One complete compressed tar archive per checkpoint.\n\nCaptures with tools already present in effectively every image\n(tar, dd, sha256sum, zstd or gzip) — nothing is injected into the\nsandbox. Each checkpoint's archive is self-contained, so restore\nreads a single file. Best choice when restic injection is\nimpractical, or when the captured data is dominated by large,\nhigh-entropy, frequently-rewritten files where incremental backup\nstores roughly the full dataset again at every checkpoint anyway.\n\nUnlike restic (which encrypts its repository with a per-sample\npassword), archives are written unencrypted: checkpoint data —\nincluding any credentials or keys the agent wrote into captured\npaths — lands in the checkpoint storage location (possibly S3) as\nplaintext tar archives.",
         "properties": {
           "name": {
             "const": "archive",
@@ -1007,6 +1007,17 @@
               }
             ]
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "function": {
             "anyOf": [
               {
@@ -1193,7 +1204,7 @@
       },
       "CheckpointEvent": {
         "additionalProperties": true,
-        "description": "A successful checkpoint commit.\n\nEmitted by the checkpointer immediately after the per-checkpoint\nfile JSON is written \u2014 see working.md \u00a78a. Carries the full\ncheckpoint payload flattened into top-level fields (via multiple\ninheritance from :class:`Checkpoint`), so a consumer of\n``transcript().events`` (or the ``.eval`` log) reads\n``event.checkpoint_id`` / ``event.trigger`` / ``event.host`` etc.\ndirectly \u2014 same data as someone reading\n``<sample>/ckpt-NNNNN.json`` from disk.",
+        "description": "A successful checkpoint commit.\n\nEmitted by the checkpointer immediately after the per-checkpoint\nfile JSON is written — see working.md §8a. Carries the full\ncheckpoint payload flattened into top-level fields (via multiple\ninheritance from :class:`Checkpoint`), so a consumer of\n``transcript().events`` (or the ``.eval`` log) reads\n``event.checkpoint_id`` / ``event.trigger`` / ``event.host`` etc.\ndirectly — same data as someone reading\n``<sample>/ckpt-NNNNN.json`` from disk.",
         "properties": {
           "checkpoint_id": {
             "title": "Checkpoint Id",
@@ -1330,7 +1341,7 @@
         "type": "object"
       },
       "CheckpointSampleConfig": {
-        "description": "Checkpoint configuration fields that may be set at the sample layer.\n\nThese fields can be specified on ``Sample(checkpoint=...)`` and are\nalso accepted at the task and eval layers (where they participate in\nthe per-field merge \u2014 precedence: eval > sample > task). Capture\nconfiguration \u2014 what to snapshot and with which strategy \u2014 is a\nproperty of the sample's workload, so it lives here.\n\nExcluded from the sample layer: ``checkpoints_location`` and\n``retention``. These are eval-wide storage-policy concerns that the\nsample layer must not influence; they live only on\n:class:`CheckpointConfig`, the subclass used at the task and eval\nlayers.",
+        "description": "Checkpoint configuration fields that may be set at the sample layer.\n\nThese fields can be specified on ``Sample(checkpoint=...)`` and are\nalso accepted at the task and eval layers (where they participate in\nthe per-field merge — precedence: eval > sample > task). Capture\nconfiguration — what to snapshot and with which strategy — is a\nproperty of the sample's workload, so it lives here.\n\nExcluded from the sample layer: ``checkpoints_location`` and\n``retention``. These are eval-wide storage-policy concerns that the\nsample layer must not influence; they live only on\n:class:`CheckpointConfig`, the subclass used at the task and eval\nlayers.",
         "properties": {
           "max_consecutive_failures": {
             "anyOf": [
@@ -2543,6 +2554,25 @@
         "title": "CostInterval",
         "type": "object"
       },
+      "CoveredMessage": {
+        "description": "The tool result message a person's `human()` decision at an agent bridge's check was published as covering (`SentinelEvent.covered_message`).\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "observed": {
+            "title": "Observed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "digest",
+          "observed"
+        ],
+        "title": "CoveredMessage",
+        "type": "object"
+      },
       "DocumentCitation": {
         "description": "A citation that refers to a page range in a document.",
         "properties": {
@@ -3186,6 +3216,22 @@
                 "type": "null"
               }
             ]
+          },
+          "sentinel_proxy": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "required",
+                  "off"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentinel Proxy"
           },
           "time_limit": {
             "anyOf": [
@@ -3907,7 +3953,7 @@
         "type": "object"
       },
       "EvalSample": {
-        "description": "Sample from evaluation task.",
+        "description": "Sample from evaluation task.\n\nA sample remembers whether its attachment references have been resolved:\n`resolve_sample_attachments()` (and reading a log with\n`resolve_attachments`) marks the sample it returns, and writing a log\nuses the mark to tell literal text that begins with `attachment://` or\n`tc://` from a reference. The mark is not serialized. A sample without\nit (built by hand, or passed through `model_dump()` and\n`model_validate()`) is taken to hold references, as read from a log\nwithout resolving attachments.",
         "properties": {
           "attachments": {
             "additionalProperties": {
@@ -4273,6 +4319,20 @@
               }
             ],
             "title": "Scores"
+          },
+          "sentinel_stats": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/SentinelStats"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentinel Stats"
           },
           "setup": {
             "anyOf": [
@@ -4855,6 +4915,20 @@
             ],
             "title": "Scores"
           },
+          "sentinel_stats": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/SentinelStats"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentinel Stats"
+          },
           "started_at": {
             "anyOf": [
               {
@@ -5125,6 +5199,17 @@
               }
             ],
             "title": "Options"
+          },
+          "score_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Score Name"
           }
         },
         "required": [
@@ -5305,14 +5390,6 @@
             "title": "Samples",
             "type": "integer"
           },
-          "selected": {
-            "title": "Selected",
-            "type": "integer"
-          },
-          "selection_digest": {
-            "title": "Selection Digest",
-            "type": "string"
-          },
           "shard": {
             "title": "Shard",
             "type": "string"
@@ -5349,8 +5426,6 @@
           "log",
           "status",
           "samples",
-          "selected",
-          "selection_digest",
           "started_at",
           "completed_at",
           "model_usage",
@@ -5780,6 +5855,20 @@
             },
             "title": "Role Usage",
             "type": "object"
+          },
+          "sentinel_stats": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/SentinelEvalStats"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sentinel Stats"
           },
           "started_at": {
             "anyOf": [
@@ -6655,7 +6744,7 @@
         "type": "object"
       },
       "HeadlineMetric": {
-        "description": "Reference to the headline metric of an eval.\n\nThe headline metric is the single number that best summarises an eval (e.g.\nfor a leaderboard or log listing). Set fields narrow ``EvalResults.scores``\nin turn; unset ones resolve by convention. A ``metric`` on its own selects\nthe first score *carrying* that metric, so ``HeadlineMetric(metric=\"accuracy\")``\nskips scores that don't report one. With no ``metric``, the first metric of\nthe first remaining score is used \u2014 the default when nothing is declared.\n\nFields are matched literally. ``Task(headline_metric=...)`` additionally\naccepts a ``\"<scorer>.<score>\"`` shorthand string, which is split into these\nfields before it reaches the model \u2014 scorer names may themselves contain a\ndot (``@scorer(name=\"judge.v2\")``), so the shorthand is only applied where\nit is unambiguously requested.",
+        "description": "Reference to the headline metric of an eval.\n\nThe headline metric is the single number that best summarises an eval (e.g.\nfor a leaderboard or log listing). Set fields narrow ``EvalResults.scores``\nin turn; unset ones resolve by convention. A ``metric`` on its own selects\nthe first score *carrying* that metric, so ``HeadlineMetric(metric=\"accuracy\")``\nskips scores that don't report one. With no ``metric``, the first metric of\nthe first remaining score is used — the default when nothing is declared.\n\nFields are matched literally. ``Task(headline_metric=...)`` additionally\naccepts a ``\"<scorer>.<score>\"`` shorthand string, which is split into these\nfields before it reaches the model — scorer names may themselves contain a\ndot (``@scorer(name=\"judge.v2\")``), so the shorthand is only applied where\nit is unambiguously requested.",
         "properties": {
           "metric": {
             "anyOf": [
@@ -6988,7 +7077,7 @@
         "type": "object"
       },
       "InterruptEvent": {
-        "description": "Records that an agent's turn or sample was cut short.\n\nEmitted in three cases:\n\n- ``source=\"user_cancel\"`` \u2014 an ACP client (e.g. an editor or TUI)\n  called ``session/cancel`` while a turn was in flight.\n- ``source=\"limit\"`` \u2014 a sample-level limit (tokens, time, cost,\n  messages) tripped during execution.\n- ``source=\"system\"`` \u2014 the eval is shutting down for an external\n  reason and is cancelling active samples.\n\nThe ``interrupted`` field records what was running at the moment\nthe cancel reached the cancel scope. ``interrupted_tool_call_id``\nand ``interrupted_model_event_id`` give cross-references when\napplicable so downstream consumers can correlate this event with\nthe in-flight ``ToolEvent`` or ``ModelEvent``.",
+        "description": "Records that an agent's turn or sample was cut short.\n\nEmitted in three cases:\n\n- ``source=\"user_cancel\"`` — an ACP client (e.g. an editor or TUI)\n  called ``session/cancel`` while a turn was in flight.\n- ``source=\"limit\"`` — a sample-level limit (tokens, time, cost,\n  messages) tripped during execution.\n- ``source=\"system\"`` — the eval is shutting down for an external\n  reason and is cancelling active samples.\n\nThe ``interrupted`` field records what was running at the moment\nthe cancel reached the cancel scope. ``interrupted_tool_call_id``\nand ``interrupted_model_event_id`` give cross-references when\napplicable so downstream consumers can correlate this event with\nthe in-flight ``ToolEvent`` or ``ModelEvent``.",
         "properties": {
           "event": {
             "const": "interrupt",
@@ -7897,7 +7986,7 @@
         "type": "object"
       },
       "Manual": {
-        "description": "No-op trigger spec.\n\nThe engine's ``tick()`` always returns ``None`` for this spec \u2014\nfires happen only through explicit ``cp.checkpoint()`` calls.",
+        "description": "No-op trigger spec.\n\nThe engine's ``tick()`` always returns ``None`` for this spec —\nfires happen only through explicit ``cp.checkpoint()`` calls.",
         "properties": {},
         "title": "Manual",
         "type": "object"
@@ -8129,6 +8218,20 @@
       "ModelEvent": {
         "description": "Call to a language model.",
         "properties": {
+          "agent_tool_call_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Tool Call Ids"
+          },
           "cache": {
             "anyOf": [
               {
@@ -8956,6 +9059,17 @@
             "default": "review",
             "title": "Event",
             "type": "string"
+          },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
           },
           "explanation": {
             "anyOf": [
@@ -10035,7 +10149,7 @@
         "type": "object"
       },
       "ScoreColorScale": {
-        "description": "A numeric `score_color_scales` entry with an explicit value range.\n\nBy default the viewer anchors a named palette at the descriptor's\nauto-detected min/max, which is the *observed* range across the\nlog's samples. When the score has a known *conceptual* range \u2014\ne.g. an alignment-judge dimension that's always graded 1..10 \u2014\npin it via `min`/`max` so middling values don't get paint-clamped\nto the extremes when the observed data happens to cluster at one\nend. Either bound can be omitted to fall back to the descriptor's\ndetection for that side.",
+        "description": "A numeric `score_color_scales` entry with an explicit value range.\n\nBy default the viewer anchors a named palette at the descriptor's\nauto-detected min/max, which is the *observed* range across the\nlog's samples. When the score has a known *conceptual* range —\ne.g. an alignment-judge dimension that's always graded 1..10 —\npin it via `min`/`max` so middling values don't get paint-clamped\nto the extremes when the observed data happens to cluster at one\nend. Either bound can be omitted to fall back to the descriptor's\ndetection for that side.",
         "properties": {
           "max": {
             "anyOf": [
@@ -10615,6 +10729,94 @@
         "title": "SentinelEntry",
         "type": "object"
       },
+      "SentinelEvalStats": {
+        "description": "A sentinel's stats added up over an eval's samples whose stats are complete: only the fields that add up.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "actions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "proceed",
+                    "modify",
+                    "reject",
+                    "terminate",
+                    "escalate"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actions"
+          },
+          "human_reviews": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SentinelHumanReviewCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "incomplete_samples": {
+            "default": 0,
+            "title": "Incomplete Samples",
+            "type": "integer"
+          },
+          "model_calls": {
+            "default": 0,
+            "title": "Model Calls",
+            "type": "integer"
+          },
+          "samples": {
+            "default": 0,
+            "title": "Samples",
+            "type": "integer"
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/SentinelStepCounts"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "model_input",
+                    "model_output",
+                    "tool_call",
+                    "tool_result"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          },
+          "unrecorded_calls": {
+            "default": 0,
+            "title": "Unrecorded Calls",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model_calls",
+          "unrecorded_calls",
+          "samples",
+          "incomplete_samples"
+        ],
+        "title": "SentinelEvalStats",
+        "type": "object"
+      },
       "SentinelEvent": {
         "description": "Report from a sentinel monitor or protocol about one step.\n\nA report's metadata is recorded in the event's `metadata` field.\n\nExperimental: not yet a stable API; may change without notice.",
         "properties": {
@@ -10641,9 +10843,41 @@
             "title": "Audit",
             "type": "boolean"
           },
+          "call_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Digest"
+          },
+          "completed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed"
+          },
           "conversation": {
             "title": "Conversation",
             "type": "string"
+          },
+          "covered_message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoveredMessage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "error": {
             "anyOf": [
@@ -10755,12 +10989,44 @@
             ],
             "title": "Pending"
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
           "references": {
             "items": {
               "$ref": "#/components/schemas/Reference"
             },
             "title": "References",
             "type": "array"
+          },
+          "remote": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SentinelRemote"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Digest"
           },
           "span_id": {
             "anyOf": [
@@ -10784,15 +11050,23 @@
             "type": "string"
           },
           "status": {
-            "enum": [
-              "reported",
-              "cancelled",
-              "bypassed",
-              "superseded",
-              "error"
+            "anyOf": [
+              {
+                "enum": [
+                  "reported",
+                  "cancelled",
+                  "bypassed",
+                  "superseded",
+                  "error",
+                  "unjudged"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
             ],
-            "title": "Status",
-            "type": "string"
+            "title": "Status"
           },
           "step_id": {
             "title": "Step Id",
@@ -10834,6 +11108,17 @@
           "working_start": {
             "title": "Working Start",
             "type": "number"
+          },
+          "working_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Working Time"
           }
         },
         "required": [
@@ -10853,9 +11138,403 @@
         "title": "SentinelEvent",
         "type": "object"
       },
+      "SentinelHumanReviewCounts": {
+        "description": "Questions a sentinel's `human()` asked a person, and how they ended.\n\nOnly reviews a sentinel's `human()` asked for. Approvals by `inspect_ai.approval` approvers and reviews by `inspect_ai.review` reviewers are not counted here.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "answered": {
+            "default": 0,
+            "title": "Answered",
+            "type": "integer"
+          },
+          "cancelled": {
+            "default": 0,
+            "title": "Cancelled",
+            "type": "integer"
+          },
+          "timed_out": {
+            "default": 0,
+            "title": "Timed Out",
+            "type": "integer"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "answered",
+          "timed_out",
+          "cancelled"
+        ],
+        "title": "SentinelHumanReviewCounts",
+        "type": "object"
+      },
+      "SentinelRemote": {
+        "description": "Where a report from a sentinel running outside the eval came from: the model's proxy Inspect reached it through, and the agent's model call it judged.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "human_reviews": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SentinelRemoteHumanReview"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Human Reviews"
+          },
+          "models": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SentinelRemoteModel"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Models"
+          },
+          "proxy_url": {
+            "title": "Proxy Url",
+            "type": "string"
+          },
+          "reply_received": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reply Received"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "request_received": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Received"
+          },
+          "trimmed": {
+            "default": false,
+            "title": "Trimmed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "proxy_url",
+          "trimmed"
+        ],
+        "title": "SentinelRemote",
+        "type": "object"
+      },
+      "SentinelRemoteHumanReview": {
+        "description": "A question a remote sentinel's `human()` asked a person about a step, and how it ended.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "answered": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answered"
+          },
+          "asked": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asked"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "resolution": {
+            "anyOf": [
+              {
+                "enum": [
+                  "answered",
+                  "timed_out",
+                  "cancelled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "SentinelRemoteHumanReview",
+        "type": "object"
+      },
+      "SentinelRemoteModel": {
+        "description": "A model a remote sentinel's monitors and protocols called while judging a step.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "SentinelRemoteModel",
+        "type": "object"
+      },
+      "SentinelRemoteStats": {
+        "description": "What only a remote sentinel's stats have: how Inspect reached it, and the model calls Inspect sent through it.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "model_calls": {
+            "default": 0,
+            "title": "Model Calls",
+            "type": "integer"
+          },
+          "proxy_url": {
+            "title": "Proxy Url",
+            "type": "string"
+          },
+          "release": {
+            "anyOf": [
+              {
+                "enum": [
+                  "whole",
+                  "early"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Release"
+          },
+          "results_withheld": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Results Withheld"
+          },
+          "unrecorded_calls": {
+            "default": 0,
+            "title": "Unrecorded Calls",
+            "type": "integer"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proxy_url",
+          "version",
+          "release",
+          "model_calls",
+          "unrecorded_calls"
+        ],
+        "title": "SentinelRemoteStats",
+        "type": "object"
+      },
+      "SentinelStats": {
+        "description": "What a sentinel did over a sample, filled the same way whether it ran inside Inspect or outside the eval.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "actions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "proceed",
+                    "modify",
+                    "reject",
+                    "terminate",
+                    "escalate"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actions"
+          },
+          "complete": {
+            "default": true,
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "human_reviews": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SentinelHumanReviewCounts"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "incomplete_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incomplete Reason"
+          },
+          "remote": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SentinelRemoteStats"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "steps": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/SentinelStepCounts"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "model_input",
+                    "model_output",
+                    "tool_call",
+                    "tool_result"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Steps"
+          }
+        },
+        "required": [
+          "complete"
+        ],
+        "title": "SentinelStats",
+        "type": "object"
+      },
+      "SentinelStepCounts": {
+        "description": "Steps a sentinel saw at one stage, and whether each was judged.\n\nExperimental: not yet a stable API; may change without notice.",
+        "properties": {
+          "judged": {
+            "default": 0,
+            "title": "Judged",
+            "type": "integer"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "unjudged": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Unjudged",
+            "type": "object"
+          }
+        },
+        "required": [
+          "total",
+          "judged",
+          "unjudged"
+        ],
+        "title": "SentinelStepCounts",
+        "type": "object"
+      },
       "SnapshotDetails": {
         "additionalProperties": true,
-        "description": "Per-backup stats captured in the checkpoint file.\n\nOne per repo (host repo + one per active sandbox repo). Values come\nfrom restic's backup summary \u2014 see :class:`ResticBackupSummary`.",
+        "description": "Per-backup stats captured in the checkpoint file.\n\nOne per repo (host repo + one per active sandbox repo). Values come\nfrom restic's backup summary — see :class:`ResticBackupSummary`.",
         "properties": {
           "additional_files": {
             "anyOf": [
@@ -11283,7 +11962,7 @@
         "type": "object"
       },
       "StopDetails": {
-        "description": "Additional detail about why a model stopped generating (e.g. a content refusal).\n\n`categories` is the canonical list (always iterable; a single-category provider\nappears as one entry). `category` and `explanation` are a convenience high-level\nsummary derived from the same data \u2014 `category` is the primary category and\n`explanation` is human-readable (synthesized from `categories` when the provider\nsupplies no text). Read either way; both describe the same stop.",
+        "description": "Additional detail about why a model stopped generating (e.g. a content refusal).\n\n`categories` is the canonical list (always iterable; a single-category provider\nappears as one entry). `category` and `explanation` are a convenience high-level\nsummary derived from the same data — `category` is the primary category and\n`explanation` is human-readable (synthesized from `categories` when the provider\nsupplies no text). Read either way; both describe the same stop.",
         "properties": {
           "categories": {
             "items": {
@@ -11966,7 +12645,7 @@
         "type": "object"
       },
       "Timeline": {
-        "description": "A named timeline view over a transcript.\n\nMultiple timelines allow different interpretations of the same event\nstream \u2014 e.g. a default agent-centric view alongside an alternative\ngrouping or filtered view.",
+        "description": "A named timeline view over a transcript.\n\nMultiple timelines allow different interpretations of the same event\nstream — e.g. a default agent-centric view alongside an alternative\ngrouping or filtered view.",
         "properties": {
           "description": {
             "title": "Description",
@@ -12010,7 +12689,7 @@
         "type": "object"
       },
       "TimelineSpan": {
-        "description": "A span of execution \u2014 agent, scorer, tool, or root.",
+        "description": "A span of execution — agent, scorer, tool, or root.",
         "properties": {
           "agent_result": {
             "anyOf": [
@@ -12378,6 +13057,17 @@
             "title": "Events",
             "type": "array"
           },
+          "execution_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Execution Id"
+          },
           "failed": {
             "anyOf": [
               {
@@ -12419,6 +13109,17 @@
               }
             ],
             "title": "Metadata"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
           },
           "pending": {
             "anyOf": [
@@ -12484,6 +13185,17 @@
               }
             ],
             "title": "Result"
+          },
+          "review_cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Cancelled"
           },
           "span_id": {
             "anyOf": [
@@ -12593,7 +13305,7 @@
         "type": "object"
       },
       "ToolInfo": {
-        "description": "Specification of a tool (JSON Schema compatible)\n\nIf you are implementing a ModelAPI, most LLM libraries can\nbe passed this object (dumped to a dict) directly as a function\nspecification. For example, in the OpenAI provider:\n\n```python\nChatCompletionToolParam(\n    type=\"function\",\n    function=tool.model_dump(exclude_none=True),\n)\n```\n\nIn some cases the field names don't match up exactly. In that case\ncall `model_dump()` on the `parameters` field. For example, in the\nAnthropic provider:\n\n```python\nToolParam(\n    name=tool.name,\n    description=tool.description,\n    input_schema=tool.parameters.model_dump(exclude_none=True),\n)\n```",
+        "description": "Specification of a tool (JSON Schema compatible)\n\nIf you are implementing a ModelAPI, most LLM libraries can\nbe passed this object (dumped to a dict) directly as a function\nspecification. For example, in the OpenAI provider:\n\n```python\nChatCompletionToolParam(\n    type=\"function\",\n    function=tool.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nIn some cases the field names don't match up exactly. In that case\ncall `model_dump()` on the `parameters` field. For example, in the\nAnthropic provider:\n\n```python\nToolParam(\n    name=tool.name,\n    description=tool.description,\n    input_schema=tool.parameters.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nDump in JSON mode, as shown, so parameter defaults such as an `Enum`\nmember are converted to JSON values.",
         "properties": {
           "description": {
             "title": "Description",
@@ -12708,7 +13420,7 @@
         "type": "object"
       },
       "TurnInterval": {
-        "description": "Fire after every ``every`` agent turns of work.\n\nThe very first ``tick()`` call marks the boundary *before* turn 1\nhas run \u2014 agents place ``cp.tick()`` at the top of their loop, so\nthe opening tick stands between \"no turn yet\" and \"turn 1.\" That\nboundary is informational and doesn't count toward the threshold;\notherwise ``every=1`` would fire an empty checkpoint on the\nopening tick.",
+        "description": "Fire after every ``every`` agent turns of work.\n\nThe very first ``tick()`` call marks the boundary *before* turn 1\nhas run — agents place ``cp.tick()`` at the top of their loop, so\nthe opening tick stands between \"no turn yet\" and \"turn 1.\" That\nboundary is informational and doesn't count toward the threshold;\notherwise ``every=1`` would fire an empty checkpoint on the\nopening tick.",
         "properties": {
           "every": {
             "title": "Every",

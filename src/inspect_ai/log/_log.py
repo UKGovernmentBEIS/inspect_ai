@@ -15,7 +15,7 @@ from pydantic import (
 from shortuuid import uuid
 from typing_extensions import TypedDict
 
-from inspect_ai._sentinel._config import SentinelConfig
+from inspect_ai._sentinel._config import SentinelConfig, SentinelProxy
 from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.dateutil import UtcDatetimeStr
 from inspect_ai._util.error import EvalError, exception_message
@@ -36,7 +36,12 @@ from inspect_ai.model import (
     ModelOutput,
     ModelUsage,
 )
-from inspect_ai.model._model_config import ModelConfig
+from inspect_ai.model._generate_config import GenerateConfigForLog
+from inspect_ai.model._model_config import (
+    ModelArgsForLog,
+    ModelConfig,
+    base_url_for_log,
+)
 from inspect_ai.review._policy import ReviewPolicyConfig
 from inspect_ai.scorer import Score
 from inspect_ai.util._concurrency import LimitChangeReason
@@ -47,6 +52,7 @@ from inspect_ai.util._store_model import SMT
 from inspect_ai.viewer import ViewerConfig
 
 from ..event._event import DiscriminatedEvent
+from ._sentinel_stats import SentinelEvalStats, SentinelStats
 from ._util import thin_input, thin_metadata, thin_target, thin_text
 
 logger = getLogger(__name__)
@@ -123,6 +129,12 @@ class EvalConfig(BaseModel):
     """Sentinel monitors and protocols, as the configuration that rebuilds them.
 
     One entry (a lone monitor or protocol, which is the root itself), a list of entries, or a mapping of instance names to entries. Logs load without `inspect_sentinel` installed.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    sentinel_proxy: SentinelProxy | None = Field(default=None)
+    """Whether to look for a sentinel sidecar behind each model's proxy: `off` (the default when not set) never looks, `auto` uses one it finds, and `required` fails a task unless one is found.
 
     Experimental: not yet a stable API; may change without notice.
     """
@@ -334,6 +346,12 @@ class EvalSampleSummary(BaseModel):
     model_fallbacks: list[ModelFallback] | None = Field(default=None)
     """Model fallbacks that occurred during the sample (None if no fallbacks)."""
 
+    sentinel_stats: dict[str, SentinelStats] | None = Field(default=None)
+    """What each sentinel did over the sample, keyed by the sentinel's name.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     started_at: UtcDatetimeStr | None = Field(default=None)
     """Time sample started."""
 
@@ -447,7 +465,17 @@ class EvalRetryError(BaseModel):
 
 
 class EvalSample(BaseModel):
-    """Sample from evaluation task."""
+    """Sample from evaluation task.
+
+    A sample remembers whether its attachment references have been resolved:
+    `resolve_sample_attachments()` (and reading a log with
+    `resolve_attachments`) marks the sample it returns, and writing a log
+    uses the mark to tell literal text that begins with `attachment://` or
+    `tc://` from a reference. The mark is not serialized. A sample without
+    it (built by hand, or passed through `model_dump()` and
+    `model_validate()`) is taken to hold references, as read from a log
+    without resolving attachments.
+    """
 
     id: int | str
     """Unique id for sample."""
@@ -547,6 +575,12 @@ class EvalSample(BaseModel):
     subagents, and scorers alike), aggregated by (model, fallback_model).
     """
 
+    sentinel_stats: dict[str, SentinelStats] | None = Field(default=None)
+    """What each sentinel did over the sample, keyed by the sentinel's name.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
     started_at: UtcDatetimeStr | None = Field(default=None)
     """Time sample started."""
 
@@ -610,6 +644,13 @@ class EvalSample(BaseModel):
     time_limit: int | None = Field(default=None)
     """Time limit ceiling in seconds the sample ran under (None when no limit); reflects mid-run (`inspect ctl config`) retunes."""
 
+    _attachment_state: Literal["condensed", "core", "full"] = PrivateAttr(
+        default="condensed"
+    )
+    """How far attachment references have been resolved: "condensed" (not
+    at all), "core" (all but `ModelEvent.call` and the call pool) or "full".
+    Set by `resolve_sample_attachments()`; read when condensing."""
+
     def summary(self) -> EvalSampleSummary:
         """Summary of sample.
 
@@ -634,6 +675,7 @@ class EvalSample(BaseModel):
             model_usage=self.model_usage,
             role_usage=self.role_usage,
             model_fallbacks=self.model_fallbacks,
+            sentinel_stats=self.sentinel_stats,
             started_at=self.started_at,
             completed_at=self.completed_at,
             total_time=self.total_time,
@@ -775,7 +817,7 @@ class EvalPlan(BaseModel):
     finish: EvalPlanStep | None = Field(default=None)
     """Step to always run at the end."""
 
-    config: GenerateConfig = Field(default=GenerateConfig())
+    config: GenerateConfigForLog = Field(default=GenerateConfig())
     """Generation config."""
 
 
@@ -1020,6 +1062,9 @@ class EvalScorer(BaseModel):
     name: str
     """Scorer name"""
 
+    score_name: str | None = Field(default=None)
+    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `score()`, or the name generated for it when appended to a log that records names."""
+
     options: dict[str, Any] | None = Field(default=None)
     """Scorer arguments"""
 
@@ -1069,12 +1114,6 @@ class EvalShardEntry(BaseModel):
 
     samples: int
     """Number of `(id, epoch)` records the current attempt held when read (all merged)."""
-
-    selected: int
-    """Number of distinct ids in the current attempt's selection (its `eval.dataset.sample_ids`)."""
-
-    selection_digest: str
-    """SHA-256 (hex) of the current attempt's selection."""
 
     started_at: UtcDatetimeStr | Literal[""] = Field(default_factory=str)
     """`stats.started_at` of the current attempt."""
@@ -1177,13 +1216,13 @@ class EvalSpec(BaseModel):
     model: str
     """Model used for eval."""
 
-    model_generate_config: GenerateConfig = Field(default_factory=GenerateConfig)
+    model_generate_config: GenerateConfigForLog = Field(default_factory=GenerateConfig)
     """Generate config specified for model instance."""
 
     model_base_url: str | None = Field(default=None)
     """Optional override of model base url"""
 
-    model_args: dict[str, Any] = Field(default_factory=dict)
+    model_args: ModelArgsForLog = Field(default_factory=dict)
     """Model specific arguments."""
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
@@ -1225,6 +1264,10 @@ class EvalSpec(BaseModel):
 
     # allow field model_args
     model_config = ConfigDict(protected_namespaces=())
+
+    @field_serializer("model_base_url")
+    def _serialize_model_base_url(self, model_base_url: str | None) -> str | None:
+        return base_url_for_log(model_base_url)
 
     def model_post_init(self, __context: Any) -> None:
         # check if deserializing
@@ -1317,6 +1360,12 @@ class EvalStats(BaseModel):
 
     connection_limit_history: list[ConnectionLimitChange] = Field(default_factory=list)
     """History of adaptive-connections controller scale changes (empty unless `adaptive_connections` was enabled)."""
+
+    sentinel_stats: dict[str, SentinelEvalStats] | None = Field(default=None)
+    """What each sentinel did over the eval, keyed by the sentinel's name: its samples' stats added up, where they are complete.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
 
     # allow field model_usage
     model_config = ConfigDict(protected_namespaces=())
