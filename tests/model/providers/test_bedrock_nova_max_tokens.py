@@ -416,7 +416,7 @@ async def test_nova_generate_request(
         ("amazon.nova-pro-v1:0", {}, None, 2048, 60),
         ("us.anthropic.claude-sonnet-4-6", {}, None, 32_000, 3600),
         # GPT reasons by default, so it gets no limit and a longer wait too
-        ("us.openai.gpt-5.6-sol", {}, None, None, 900),
+        ("us.openai.gpt-5.6-sol", {}, None, None, 1800),
         ("global.openai.gpt-6.2-sol", {"read_timeout": 30}, 4096, 4096, 30),
         # opaque profile ids identified as Ergo after the model is created
         ("custom-ergo-profile", {}, None, None, 900),

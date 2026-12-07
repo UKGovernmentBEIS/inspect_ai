@@ -661,7 +661,7 @@ async def test_bedrock_forced_tool_choice_wiring(
 # field, so one might expect the second request of a tool loop to fail with
 # thinking actually enabled. Live runs show it works; these tests pin that.
 
-from test_helpers.utils import skip_if_no_bedrock, skip_if_trio  # noqa: E402
+from test_helpers.utils import skip_if_no_bedrock  # noqa: E402
 
 from inspect_ai.model import ChatMessageTool, ChatMessageUser, get_model  # noqa: E402
 from inspect_ai.tool import ToolChoice, ToolInfo  # noqa: E402
@@ -1098,7 +1098,7 @@ async def test_bedrock_gpt_reasoning_effort_accepted(
     """Converse accepts what the provider sends at the edges of each model's range."""
     model = get_model(
         f"bedrock/{model_name}",
-        config=GenerateConfig(reasoning_effort=effort, max_tokens=2000),
+        config=GenerateConfig(reasoning_effort=effort),
     )
     output = await model.generate("Reply with the single word: ok")
     assert output.completion
