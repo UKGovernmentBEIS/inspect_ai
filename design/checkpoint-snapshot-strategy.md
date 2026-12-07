@@ -352,11 +352,13 @@ internal ordering). Consequences for a strategy:
 - A checkpoint source (`CheckpointConfig.source`) seeds one sample's
   dirs from a checkpoint of another eval's sample through
   `_source_seed`, also before the new log is first written. The seed
-  copies the source sample dir into a host-local work dir, cut at the
-  chosen checkpoint, and trims the host repo and each storage area
-  there (`discard_orphans` with `purge_discarded`) before they reach the
-  destination, so hydration still never writes prior state: it restores
-  a seeded dir as it restores a retry's copy.
+  copies the source sample dir into a host-local work dir (the first
+  epoch's staging dir, whatever the destination), cut at the chosen
+  checkpoint, and trims the host repo and each storage area there
+  (`discard_orphans` with `purge_discarded`) before anything is copied
+  to the destination. A destination dir only ever receives trimmed
+  data, and hydration still never writes prior state: it restores a
+  seeded dir as it restores a retry's copy.
 
 ### 4.6 Security requirements (Protocol docstring, normative)
 

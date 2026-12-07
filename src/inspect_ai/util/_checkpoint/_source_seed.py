@@ -3,20 +3,20 @@
 ``seed_from_source`` starts one sample of a new eval from a checkpoint
 of a sample in another eval's log (a ``CheckpointSource``). At task
 start, before the new log is first written, it copies the source sample
-dir into a host-local work dir without the checkpoint files above the
-chosen checkpoint, trims the repos there to what the remaining
-checkpoints record (``trim_to_committed``), and copies the trimmed dir
-to every epoch's sample dir with a source record (``source.json``). The
-ordinary resume path then restores it like a retry's copy.
+dir into a host-local work dir (the first epoch's staging dir) without
+the checkpoint files above the chosen checkpoint, trims the repos there
+to what the remaining checkpoints record (``trim_to_committed``), and
+copies the trimmed dir to every epoch's sample dir with a source record
+(``source.json``). The ordinary resume path then restores it like a
+retry's copy.
 
-The trim deletes the data of the source's later checkpoints, which no
-sample of the new eval may read: the restore sends a sandbox's whole
-repo into the sandbox, where root can read the repo password. The trim
-rewrites packs (``restic prune``), which is safe here and nowhere else:
-the work dir is a private copy that no sandbox has received and no
-egress manifest covers. For a remote destination the work dir is the
-first epoch's staging dir, so the later data never reaches the
-destination; for a local one it is the first epoch's sample dir.
+A destination dir only ever receives trimmed data. The trim deletes the
+data of the source's later checkpoints, which no sample of the new eval
+may read: the restore sends a sandbox's whole repo into the sandbox,
+where root can read the repo password. The trim rewrites packs
+(``restic prune``), which is safe here and nowhere else: the work dir is
+a private copy that no sandbox has received and no egress manifest
+covers.
 """
 
 from __future__ import annotations
@@ -49,7 +49,6 @@ from ._layout.staging_dir import (
     clear_sample_staging_dir,
     ensure_sample_staging_dir,
     host_repo_dir,
-    is_remote_destination,
 )
 from ._repo_ops import drop_orphan_snapshots, prune_unreferenced_data
 from ._resume_copy import _STARTUP_COPY_CONCURRENCY, copy_payload_files
@@ -119,7 +118,6 @@ async def seed_from_source(
         for epoch in epochs
     ]
     first = destination_dirs[0]
-    staged = is_remote_destination(first)
     limiter = anyio.CapacityLimiter(_STARTUP_COPY_CONCURRENCY)
 
     def up_to_the_checkpoint(rel: str) -> bool:
@@ -138,20 +136,14 @@ async def seed_from_source(
         f"{source_dir} at checkpoint {checkpoint_id} -> {destination_eval_dir}",
     ):
         try:
-            if staged:
-                # restic cannot run against S3; a crashed run may have left files
-                await clear_sample_staging_dir(
-                    log_location, source.sample_id, epochs[0]
-                )
-                work = await ensure_sample_staging_dir(
-                    log_location, source.sample_id, epochs[0]
-                )
-            else:
-                work = first
+            # a crashed run may have left files here
+            await clear_sample_staging_dir(log_location, source.sample_id, epochs[0])
+            work = await ensure_sample_staging_dir(
+                log_location, source.sample_id, epochs[0]
+            )
             await copy_payload_files(source_dir, work, include=up_to_the_checkpoint)
             await trim_to_committed(work)
-            if staged:
-                await copy_payload_files(work, first)
+            await copy_payload_files(work, first)
             await tg_collect([partial(copy_first_to, d) for d in destination_dirs[1:]])
             for d in destination_dirs:
                 await write_source_record(d, record)
@@ -159,11 +151,10 @@ async def seed_from_source(
             await _remove_dirs(destination_dirs)
             raise
         finally:
-            if staged:
-                with anyio.CancelScope(shield=True):
-                    await clear_sample_staging_dir(
-                        log_location, source.sample_id, epochs[0]
-                    )
+            with anyio.CancelScope(shield=True):
+                await clear_sample_staging_dir(
+                    log_location, source.sample_id, epochs[0]
+                )
     return checkpoint_id
 
 

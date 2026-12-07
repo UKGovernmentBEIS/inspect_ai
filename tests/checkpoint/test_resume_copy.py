@@ -565,14 +565,96 @@ def _remote_source(
 
 
 async def test_a_copy_stopped_part_way_has_no_source_record(
-    tmp_path: Path, counting_fs: type[_CountingMemoryFileSystem]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The record is written after the payload, so a partial dir never holds one.
 
     A cancelled copy is not cleaned up, so its partial dir stays.
     """
+    _build_source(tmp_path)
+    dest = tmp_path / "new.checkpoints"
+    d = Path(sample_checkpoints_dir(str(dest), "s1", 1))
+    copy_data = resume_copy._copy_payload_data
+
+    with anyio.CancelScope() as scope:
+
+        async def stop_part_way_into_the_first_epoch(
+            source_dir: str, destination_dir: str, rels: list[str]
+        ) -> None:
+            if Path(destination_dir) == d:
+                await copy_data(source_dir, destination_dir, rels[:1])
+                scope.cancel()
+                await anyio.lowlevel.checkpoint()
+            await copy_data(source_dir, destination_dir, rels)
+
+        monkeypatch.setattr(
+            resume_copy, "_copy_payload_data", stop_part_way_into_the_first_epoch
+        )
+        await seed_from_source(
+            source=_src(tmp_path, checkpoint_id=3),
+            destination_eval_dir=str(dest),
+            epochs=[1, 2],
+            log_location=str(tmp_path / "new.eval"),
+        )
+
+    assert scope.cancelled_caught
+    assert d.is_dir()
+    assert not (d / "source.json").exists()
+
+
+async def test_a_local_destination_gets_nothing_before_the_trim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _build_source(tmp_path)
+    dest = str(tmp_path / "new.checkpoints")
+    log_location = str(tmp_path / "new.eval")
+    first = Path(sample_checkpoints_dir(dest, "s1", 1))
+    trimmed: list[tuple[str, bool]] = []
+
+    async def record_the_destination(sample_root: str) -> None:
+        trimmed.append((sample_root, first.exists()))
+
+    monkeypatch.setattr(_source_seed, "trim_to_committed", record_the_destination)
+    await seed_from_source(
+        source=_src(tmp_path, checkpoint_id=3),
+        destination_eval_dir=dest,
+        epochs=[1, 2],
+        log_location=log_location,
+    )
+
+    assert trimmed == [(sample_staging_dir(log_location, "s1", 1), False)]
+    assert (first / "ckpt-00003.json").exists()
+
+
+async def test_a_failed_trim_leaves_no_destination_or_staging_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _build_source(tmp_path)
+    dest = tmp_path / "new.checkpoints"
+    log_location = str(tmp_path / "new.eval")
+
+    async def fail(sample_root: str) -> None:
+        raise ValueError("injected trim failure")
+
+    monkeypatch.setattr(_source_seed, "trim_to_committed", fail)
+    with pytest.raises(ValueError, match="injected trim failure"):
+        await seed_from_source(
+            source=_src(tmp_path, checkpoint_id=3),
+            destination_eval_dir=str(dest),
+            epochs=[1, 2],
+            log_location=log_location,
+        )
+
+    assert not dest.exists()
+    assert not Path(sample_staging_dir(log_location, "s1", 1)).exists()
+
+
+async def test_a_seed_into_a_local_dir_stopped_part_way_leaves_nothing(
+    tmp_path: Path, counting_fs: type[_CountingMemoryFileSystem]
+) -> None:
     source, _ = _remote_source(tmp_path, counting_fs)
     dest = tmp_path / "new.checkpoints"
+    log_location = str(tmp_path / "new.eval")
 
     with anyio.CancelScope() as scope:
 
@@ -586,13 +668,12 @@ async def test_a_copy_stopped_part_way_has_no_source_record(
             source=source,
             destination_eval_dir=str(dest),
             epochs=[1, 2],
-            log_location=str(tmp_path / "new.eval"),
+            log_location=log_location,
         )
 
     assert scope.cancelled_caught
-    d = Path(sample_checkpoints_dir(str(dest), "s1", 1))
-    assert d.is_dir()
-    assert not (d / "source.json").exists()
+    assert not dest.exists()
+    assert not Path(sample_staging_dir(log_location, "s1", 1)).exists()
 
 
 async def test_a_seed_into_s3_stopped_part_way_leaves_no_staging_dir(

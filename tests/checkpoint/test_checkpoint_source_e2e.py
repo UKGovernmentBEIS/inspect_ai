@@ -77,6 +77,7 @@ from inspect_ai.util import (
     TurnInterval,
     current_checkpointer,
 )
+from inspect_ai.util._checkpoint._layout import staging_dir
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir,
 )
@@ -725,8 +726,16 @@ def test_a_sourced_eval_on_s3_holds_no_later_data(
 @pytest.mark.slow
 @pytest.mark.parametrize("remote", [False, True])
 async def test_seed_leaves_every_epoch_whole_and_pruned(
-    first_log: EvalLog, tmp_path: Path, remote: bool, request: pytest.FixtureRequest
+    first_log: EvalLog,
+    tmp_path: Path,
+    remote: bool,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # both legs' staging dirs would otherwise share the cache dir's "new"
+    monkeypatch.setattr(
+        staging_dir, "inspect_cache_dir", lambda subdir: tmp_path / "cache" / subdir
+    )
     if remote:
         if current_async_backend() == "trio":
             pytest.skip("S3 through moto does not run under trio")
