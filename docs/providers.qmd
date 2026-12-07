@@ -676,6 +676,21 @@ For Claude, the `bedrock` provider uses the same default `max_tokens` as the `an
 
 For OpenAI GPT models (GPT-5.4 and later), which reason by default, the `bedrock` provider sends no output limit, as the `openai` provider does; set `--max-tokens` to cap output and cost. Their read timeout defaults to 1,800 seconds (`-M read_timeout=<seconds>` to change it). The Converse API rejects `temperature`, `top_p` and `stop_seqs` for these models, and rejects or ignores `top_k`, so the `bedrock` provider sends none of them and logs a warning when one is set.
 
+For other model families, the default `max_tokens` on the `bedrock` provider is:
+
+| Family | Default |
+|---|---|
+| OpenAI GPT-OSS | 64,000 |
+| Amazon Nova 2 | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
+| Other Amazon Nova models | 10,000 |
+| Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
+| Llama 4, Mistral Large, Mistral 7B | 8,192 |
+| Mixtral | 4,096 |
+| Writer Palmyra X4, X5 | 8,192 |
+| Any other family | no limit sent |
+
+When no limit is sent, Bedrock applies its own default for the model, which is not always the model's maximum: it was 8,192 tokens for DeepSeek V3.2, which accepts 163,840. Set `--max-tokens` if a model stops early with `stop_reason="max_tokens"`. Requests to these families wait up to 900 seconds for a response (`-M read_timeout=<seconds>` to change it).
+
 ### Amazon Ergo {#amazon-ergo-on-bedrock}
 
 [Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html) is served only through cross-Region inference profiles, so use `global.amazon.ergo-1.0` or `us.amazon.ergo-1.0`:
