@@ -227,7 +227,7 @@ async def sandbox_agent_bridge(
             (see ``ModelResponseFilter``). Return ``None`` to pass through;
             return a ``ModelOutput`` to replace the response.
     """
-    if bridged_tools and sample_record_writer() is not None:
+    if sample_record_writer() is not None:
         check_supported(bridged_tools=bridged_tools)
 
     # instance id for this bridge

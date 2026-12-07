@@ -1,60 +1,75 @@
 """The setups the tamper-evident store supports, and the one check that refuses the rest."""
 
-from typing import Any, Callable, NamedTuple
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Literal
 
 from inspect_ai._util.error import PrerequisiteError
+
+if TYPE_CHECKING:
+    from inspect_ai._sentinel._config import SentinelProxy, Sentinels
+    from inspect_ai.tool._mcp._tools_bridge import BridgedToolsSpec
+    from inspect_ai.util._checkpoint.config import ResolvedCheckpointConfig
 
 SUPPORTED_SETUPS_DOCS = (
     "https://inspect.aisi.org.uk/tamper-evident-logs.html#supported-setups"
 )
 
 
-class _Rule(NamedTuple):
-    supported: Callable[[Any], bool]
-    requirement: str
-
-
-_RULES: dict[str, _Rule] = {
-    "log_format": _Rule(lambda v: v == "eval", 'log_format "eval"'),
-    "log_samples": _Rule(lambda v: v is not False, "log_samples on"),
-    "log_realtime": _Rule(lambda v: v is not False, "log_realtime on"),
-    "checkpoint": _Rule(lambda v: v is None, "no checkpointing (eval or task)"),
-    "sample_checkpoint": _Rule(lambda v: v is None, "no Sample(checkpoint=...)"),
-    "sentinel": _Rule(lambda v: not v, "no sentinel"),
-    "sentinel_proxy": _Rule(lambda v: v in (None, "off"), 'sentinel_proxy "off"'),
-    "bridged_tools": _Rule(
-        lambda v: not v, "no bridged_tools in sandbox_agent_bridge()"
-    ),
-    "rescore_files": _Rule(
-        lambda v: all(str(f).endswith(".eval") for f in v),
-        "a .eval file to rescore and to write",
-    ),
-}
-"""Each setting the store depends on, with the values it supports.
-
-Settings not listed here do not change what a sample logs or how it runs, so
-any value is supported.
-"""
-
-
-def check_supported(**settings: Any) -> None:
+def check_supported(
+    *,
+    log_format: Literal["eval", "json"] = "eval",
+    log_samples: bool | None = True,
+    log_realtime: bool | None = True,
+    checkpoint: "ResolvedCheckpointConfig | None" = None,
+    sentinel: "Sentinels | None" = None,
+    sentinel_proxy: "SentinelProxy | None" = "off",
+    bridged_tools: "Sequence[BridgedToolsSpec] | None" = None,
+    rescore_file: str | None = None,
+) -> None:
     """Refuse a setup the tamper-evident store does not support.
 
-    Called with the settings known at each point: eval start, rescore start,
-    a `sandbox_agent_bridge()` start and a sample start (where a sample's own
-    checkpoint config is known). Call it only when the store is on.
+    Each argument defaults to a supported value, so a caller passes only the
+    settings known where it runs: eval start, an added task's resolution,
+    rescore start and a `sandbox_agent_bridge()` start. Settings not listed
+    here do not change what a sample logs or how it runs, so any value is
+    supported. Call it only when the store is on.
 
     Args:
-       **settings: Settings by name (a key of `_RULES`), with their values.
+       log_format: The eval's log format.
+       log_samples: The eval's `log_samples` (None is on).
+       log_realtime: The eval's `log_realtime` (None is on).
+       checkpoint: The task's checkpoint config, merged with the eval's.
+       sentinel: The eval's or the task's sentinel.
+       sentinel_proxy: The eval's `sentinel_proxy` (None is off).
+       bridged_tools: A `sandbox_agent_bridge()`'s `bridged_tools`.
+       rescore_file: A `.eval` file that a rescore reads or writes.
 
     Raises:
        PrerequisiteError: One or more settings have a value the store does not
           support. The message names each and links the supported setups.
     """
+    requirements = [
+        ("log_format", log_format == "eval", 'log_format "eval"'),
+        ("log_samples", log_samples is not False, "log_samples on"),
+        ("log_realtime", log_realtime is not False, "log_realtime on"),
+        ("checkpoint", checkpoint is None, "no checkpointing (eval or task)"),
+        ("sentinel", not sentinel, "no sentinel"),
+        ("sentinel_proxy", sentinel_proxy in (None, "off"), 'sentinel_proxy "off"'),
+        (
+            "bridged_tools",
+            not bridged_tools,
+            "no bridged_tools in sandbox_agent_bridge()",
+        ),
+        (
+            "rescore_file",
+            rescore_file is None or rescore_file.endswith(".eval"),
+            "a .eval file to rescore and to write",
+        ),
+    ]
     unsupported = [
-        f"{name} (requires {_RULES[name].requirement})"
-        for name, value in settings.items()
-        if not _RULES[name].supported(value)
+        f"{name} (requires {requirement})"
+        for name, supported, requirement in requirements
+        if not supported
     ]
     if unsupported:
         raise PrerequisiteError(

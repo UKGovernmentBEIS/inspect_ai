@@ -90,20 +90,21 @@ the docs table. It runs at four points, each with the settings known there:
 
 - Eval start, in `_eval_async_inner`, before any sample runs or any store
   write: `log_format` (`.eval` only), `log_samples` and `log_realtime` (the
-  records come from the sample buffer), the checkpoint config merged for each
-  task, `sentinel` and `sentinel_proxy`.
+  records come from the sample buffer), `sentinel` and `sentinel_proxy`, and
+  for each task its merged checkpoint config and its `sentinel`
+  (`_check_task_supported`).
+- A task that a `TaskSource` adds, when it resolves
+  (`_resolve_enqueued_tasks`): the same `_check_task_supported`.
 - Rescore start (`score_async`, and the output file in `inspect score`): the
   input and output must be `.eval` files.
 - A `sandbox_agent_bridge()` start with `bridged_tools` and the store on.
-- A sample start (`_task_run_sample_attempt`): the sample's merged checkpoint
-  config and its own `Sample(checkpoint=...)`, and the checkpoint config of a
-  task that a `TaskSource` adds after eval start.
+
+`Sample(checkpoint=...)` is not checked: it cannot turn checkpointing on.
 
 The refused setups are the ones that an honest run cannot pass: a `.json` log
 is not read by the checker, a resumed sample's restored state is not
 checked, and bridged host tools and the sentinel update events after a
-boundary stored them (`late_event_version`). The sentinel on a task that a
-`TaskSource` adds after eval start is not refused.
+boundary stored them (`late_event_version`).
 
 ### Start
 

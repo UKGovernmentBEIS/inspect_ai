@@ -155,7 +155,6 @@ from inspect_ai.log._samples import (
 )
 from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
 from inspect_ai.log._tamper_evident import init_sample_record_writer
-from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -3051,21 +3050,6 @@ async def _task_run_sample_attempt(
         if sample_id is None:
             raise ValueError("sample must have id to run")
 
-        # resolve checkpoint config across all three levels with
-        # precedence eval > sample > task (per-field merge — see
-        # `merge_checkpoint_configs`).
-        resolved_checkpoint = merge_checkpoint_configs(
-            checkpoint,
-            sample.checkpoint,
-            eval_checkpoint,
-            on_checkpoint=task.on_checkpoint,
-            on_resume=task.on_resume,
-        )
-
-        if logger and logger.tamper_evident:
-            check_supported(
-                checkpoint=resolved_checkpoint, sample_checkpoint=sample.checkpoint
-            )
         sample_record_writer = (
             logger.tamper_evident.sample_writer(
                 logger.buffer_db, sample_id, state.epoch, attempt.number
@@ -3132,6 +3116,17 @@ async def _task_run_sample_attempt(
             )
             if sandbox or sample.sandbox is not None
             else contextlib.nullcontext()
+        )
+
+        # resolve checkpoint config across all three levels with
+        # precedence eval > sample > task (per-field merge — see
+        # `merge_checkpoint_configs`).
+        resolved_checkpoint = merge_checkpoint_configs(
+            checkpoint,
+            sample.checkpoint,
+            eval_checkpoint,
+            on_checkpoint=task.on_checkpoint,
+            on_resume=task.on_resume,
         )
 
         # set once this attempt has counted toward fail_on_error

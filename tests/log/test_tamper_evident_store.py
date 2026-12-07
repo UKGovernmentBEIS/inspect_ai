@@ -47,6 +47,7 @@ from test_helpers.utils import is_docker_installed
 from inspect_ai import (
     SampleSource,
     Task,
+    TaskSource,
     eval,
     eval_async,
     eval_retry,
@@ -167,7 +168,6 @@ from inspect_ai.scorer._scorer import unique_scorer_name
 from inspect_ai.solver import Generate, Solver, TaskState, empty_attempt, solver
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, bash
 from inspect_ai.util import sandbox
-from inspect_ai.util._checkpoint.config import CheckpointSampleConfig
 
 # ---------------------------------------------------------------- fixtures
 
@@ -737,18 +737,29 @@ def count_runs(runs: list[str], bridged_tools: bool = False) -> Solver:
     return solve
 
 
+def _store_versions(store: MotoStore) -> list[str]:
+    listing = store.client(store.admin).list_object_versions(
+        Bucket=BUCKET, Prefix=store.prefix
+    )
+    return sorted(
+        f"{v['Key']}@{v['VersionId']}"
+        for v in [*listing.get("Versions", []), *listing.get("DeleteMarkers", [])]
+    )
+
+
 @pytest.mark.parametrize(
-    "setting,eval_args,task_args,sample_args",
+    "setting,eval_args,task_args,rescore",
     [
-        ("log_format", {"log_format": "json"}, {}, {}),
-        ("log_samples", {"log_samples": False}, {}, {}),
-        ("log_realtime", {"log_realtime": False}, {}, {}),
-        ("checkpoint", {"checkpoint": True}, {}, {}),
-        ("checkpoint", {}, {"checkpoint": True}, {}),
-        ("sample_checkpoint", {}, {}, {"checkpoint": CheckpointSampleConfig()}),
-        ("sentinel", {}, {}, {}),
-        ("sentinel_proxy", {"sentinel_proxy": "auto"}, {}, {}),
-        ("bridged_tools", {}, {}, {}),
+        ("log_format", {"log_format": "json"}, {}, None),
+        ("log_samples", {"log_samples": False}, {}, None),
+        ("log_realtime", {"log_realtime": False}, {}, None),
+        ("checkpoint", {"checkpoint": True}, {}, None),
+        ("checkpoint", {}, {"checkpoint": True}, None),
+        ("sentinel", {}, {}, None),
+        ("sentinel_proxy", {"sentinel_proxy": "auto"}, {}, None),
+        ("bridged_tools", {}, {}, None),
+        ("rescore_file", {}, {}, "json_input"),
+        ("rescore_file", {}, {}, "json_output"),
     ],
     ids=[
         "log_format",
@@ -756,10 +767,11 @@ def count_runs(runs: list[str], bridged_tools: bool = False) -> Solver:
         "log_realtime",
         "eval_checkpoint",
         "task_checkpoint",
-        "sample_checkpoint",
         "sentinel",
         "sentinel_proxy",
         "bridged_tools",
+        "rescore_json_input",
+        "rescore_json_output",
     ],
 )
 def test_unsupported_setup_refused(
@@ -769,15 +781,44 @@ def test_unsupported_setup_refused(
     setting: str,
     eval_args: dict[str, Any],
     task_args: dict[str, Any],
-    sample_args: dict[str, Any],
+    rescore: Literal["json_input", "json_output"] | None,
 ) -> None:
     """Each setup outside the supported list is refused with the one error, before it runs.
 
     Settings known at eval start are refused before any sample runs or the
-    store is written. A sample's own checkpoint config and a bridge's bridged
-    tools are known only when the sample starts or the bridge does, and fail
-    the sample before it runs (the default fail_on_error stops the eval).
+    store is written. A bridge's bridged tools are known only when the bridge
+    starts, and fail the sample before it runs (the default fail_on_error
+    stops the eval). A rescore of a .json file, or to one, is refused before
+    it writes the file or the store.
     """
+    log_dir = tmp_path / "logs"
+    message = f"The tamper-evident store does not support this setup: {setting} "
+    if rescore is not None:
+        json_input = rescore == "json_input"
+        (log,) = eval(
+            Task(dataset=[Sample(id="s0", input="x", target="x")]),
+            model="mockllm/model",
+            log_dir=str(log_dir),
+            display="none",
+            log_format="json" if json_input else "eval",
+            tamper_evident_store=None if json_input else evalhost_env.url,
+        )
+        files = sorted(log_dir.iterdir())
+        versions = _store_versions(evalhost_env)
+        output = log_dir / ("rescored.eval" if json_input else "rescored.json")
+        result = CliRunner().invoke(
+            score_cli_command,
+            [
+                *[log.location, "--scorer", "match", "--output-file", str(output)],
+                *["--tamper-evident-store", evalhost_env.url],
+            ],
+        )
+        assert isinstance(result.exception, PrerequisiteError), result.output
+        assert message in str(result.exception)
+        assert sorted(log_dir.iterdir()) == files
+        assert _store_versions(evalhost_env) == versions
+        return
+
     if setting == "sentinel":
         request.getfixturevalue("fake_sentinel")
         from sentinel.test_sentinel_human import h_ask
@@ -785,12 +826,10 @@ def test_unsupported_setup_refused(
         eval_args = {"sentinel": [h_ask("tool_call", ["approve"], times=1)]}
 
     runs: list[str] = []
-    log_dir = tmp_path / "logs"
-    message = f"The tamper-evident store does not support this setup: {setting} "
     run = partial(
         eval,
         Task(
-            dataset=[Sample(id="s0", input="x", target="x", **sample_args)],
+            dataset=[Sample(id="s0", input="x", target="x")],
             solver=count_runs(runs, bridged_tools=setting == "bridged_tools"),
             **task_args,
         ),
@@ -801,7 +840,7 @@ def test_unsupported_setup_refused(
         tamper_evident_store=evalhost_env.url,
         **eval_args,
     )
-    if setting in ("sample_checkpoint", "bridged_tools"):
+    if setting == "bridged_tools":
         (log,) = run()
         assert log.status == "error"
         assert log.error and message in log.error.message, log.error
@@ -810,11 +849,8 @@ def test_unsupported_setup_refused(
         with pytest.raises(PrerequisiteError, match=re.escape(message)):
             run()
         assert runs == []
-        assert list(log_dir.glob("*.eval")) == []
-        listing = evalhost_env.client(evalhost_env.admin).list_object_versions(
-            Bucket=BUCKET, Prefix=evalhost_env.prefix
-        )
-        assert "Versions" not in listing and "DeleteMarkers" not in listing
+        assert [*log_dir.glob("*.eval"), *log_dir.glob("*.json")] == []
+        assert _store_versions(evalhost_env) == []
 
 
 def test_agent_eval_has_no_findings(
@@ -4549,3 +4585,59 @@ def _events_completed_in_later_record(
                 kind, seq = first_pending.pop(key)
                 spans.append((kind, seq, r.seq))
     return spans
+
+
+class _AddsTask(TaskSource):
+    """A plain seed task, then one added task built by ``added``."""
+
+    def __init__(self, added: Callable[[], Task]) -> None:
+        self.added = added
+        self.done = False
+
+    def initial_tasks(self) -> list[Task]:
+        return [Task(dataset=[Sample(id="s0", input="x", target="x")], name="seed")]
+
+    async def next_tasks(self) -> list[Task] | None:
+        if self.done:
+            return None
+        self.done = True
+        return [self.added()]
+
+
+@pytest.mark.parametrize("setting", ["checkpoint", "sentinel"])
+def test_unsupported_added_task_refused(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    setting: str,
+) -> None:
+    """A task that a TaskSource adds while the eval runs is refused as a task at eval start is."""
+    if setting == "sentinel":
+        request.getfixturevalue("fake_sentinel")
+        from sentinel.test_sentinel_human import h_ask
+
+        task_args: dict[str, Any] = {
+            "sentinel": [h_ask("tool_call", ["approve"], times=1)]
+        }
+    else:
+        task_args = {"checkpoint": True}
+    runs: list[str] = []
+    source = _AddsTask(
+        lambda: Task(
+            dataset=[Sample(id="a0", input="x", target="x")],
+            solver=count_runs(runs),
+            name="added",
+            **task_args,
+        )
+    )
+    message = f"The tamper-evident store does not support this setup: {setting} "
+    with pytest.raises(PrerequisiteError, match=re.escape(message)):
+        eval(
+            source,
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            display="none",
+            tamper_evident_store=evalhost_env.url,
+        )
+    assert runs == []
+    assert tamper_check(evalhost_env, tmp_path).findings == []

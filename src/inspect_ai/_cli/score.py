@@ -246,7 +246,7 @@ async def score(
         log_file, output_file=output_file, overwrite=overwrite
     )
     if tamper_evident_store is not None:
-        check_supported(rescore_files=[output_file])
+        check_supported(rescore_file=output_file)
     write_recorder = create_recorder_for_location(output_file, log_dir)
 
     read_sample = None

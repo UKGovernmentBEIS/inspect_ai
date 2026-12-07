@@ -319,7 +319,7 @@ async def score_async(
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
     if tamper_evident_store is not None:
-        check_supported(rescore_files=[log.location])
+        check_supported(rescore_file=log.location)
     nonce = rescore_nonce() if tamper_evident_store is not None else None
 
     # Resolve scorers and their score names once, before any sample is scored.

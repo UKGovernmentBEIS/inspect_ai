@@ -239,7 +239,7 @@ The `eval_set()` function and `inspect eval-set` command take the same option, a
 
 ### Supported Setups
 
-The store supports the setups in this table. Inspect refuses any other setup with one error that names each setting outside the table. It checks the settings it knows at eval start before any sample runs and before it writes to the store. It checks the others when a sample starts, or when a `sandbox_agent_bridge()` starts, and the error then fails that sample. Settings that the table does not name (the model, limits, epochs and so on) do not change what a sample logs, and any value works.
+The store supports the setups in this table. Inspect refuses any other setup with one error that names each setting outside the table. It checks the settings it knows at eval start before any sample runs and before it writes to the store. It checks a task that a `TaskSource` adds during the eval before that task runs. It checks `bridged_tools` when a `sandbox_agent_bridge()` starts, and the error then fails that sample. Settings that the table does not name (the model, limits, epochs and so on) do not change what a sample logs, and any value works.
 
 | Setting | Supported | Refused |
 |------------------------|------------------------------------|------------------------------------|
@@ -249,7 +249,7 @@ The store supports the setups in this table. Inspect refuses any other setup wit
 | Tools | Tools on the host or in a sandbox, called through `execute_tools()` (for example by `react()`) | |
 | Sandboxed agents | `sandbox_agent_bridge()` with no `bridged_tools` | `sandbox_agent_bridge(bridged_tools=...)` |
 | Retries | `retry_on_error`, `task_retry_attempts`, `eval_retry()` and `eval_set()` retries | |
-| Checkpoints | No checkpointing | Any checkpoint config: `checkpoint` on the eval or the task, or `Sample(checkpoint=...)` |
+| Checkpoints | No checkpointing | `checkpoint` on the eval or the task |
 | Sentinel | No sentinel | `sentinel` on the eval or the task, and `sentinel_proxy` other than `"off"` |
 | Rescoring | `inspect score` and `score()` with the store location, with `append` or `overwrite`, from and to a `.eval` file | `inspect score` from or to a `.json` file, and `score()` of a log read from a `.json` file |
 
