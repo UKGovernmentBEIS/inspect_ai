@@ -19,6 +19,7 @@ from mcp.types import (
     CallToolResult,
     EmbeddedResource,
     ImageContent,
+    PaginatedRequestParams,
     ResourceLink,
     TextContent,
     TextResourceContents,
@@ -43,6 +44,7 @@ from ._compat import (
     McpError,
     read_timeout_arg,
     result_is_error,
+    result_next_cursor,
     streamablehttp_client,
     tool_input_schema,
 )
@@ -254,8 +256,25 @@ class MCPServerLocalSession(MCPServer):
         ]
 
     async def _list_tools(self, session: ClientSession) -> list[MCPTool]:
+        """List every tool, following `tools/list` pagination to the last page."""
         with trace_action(logger, "MCPServer", f"list_tools {self._name}"):
-            return (await session.list_tools()).tools
+            tools: list[MCPTool] = []
+            seen_cursors: set[str] = set()
+            cursor: str | None = None
+            while True:
+                result = await session.list_tools(
+                    params=PaginatedRequestParams(cursor=cursor) if cursor else None
+                )
+                tools.extend(result.tools)
+                cursor = result_next_cursor(result)
+                if not cursor:
+                    return tools
+                if cursor in seen_cursors:
+                    raise RuntimeError(
+                        f"MCP server '{self._name}' repeated the tools/list "
+                        f"cursor {cursor!r}, so its tool list cannot be read."
+                    )
+                seen_cursors.add(cursor)
 
     def _tool_def_from_mcp_tool(self, mcp_tool: MCPTool) -> ToolDef:
         async def execute(**kwargs: Any) -> ToolResult:
