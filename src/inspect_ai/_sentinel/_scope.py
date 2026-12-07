@@ -48,6 +48,27 @@ def solving() -> bool:
     return _solving.get()
 
 
+_task_cleanup: ContextVar[bool] = ContextVar("sentinel_task_cleanup", default=False)
+
+
+@contextmanager
+def sentinel_task_cleanup() -> Iterator[None]:
+    """The task's cleanup, which runs after the sample attempt has ended.
+
+    Its checked steps are not refused with a sentinel failure that ended the
+    attempt (`in_task_cleanup`).
+    """
+    token = _task_cleanup.set(True)
+    try:
+        yield
+    finally:
+        _task_cleanup.reset(token)
+
+
+def in_task_cleanup() -> bool:
+    return _task_cleanup.get()
+
+
 @contextmanager
 def sentinel_scope(origin: ModelOrigin, *, final: bool = False) -> Iterator[None]:
     token = enter_scope(origin, final=final)

@@ -2271,6 +2271,43 @@ def test_a_sample_failed_by_a_caught_sentinel_failure_is_still_scored() -> None:
     assert sample.scores and sample.scores["d3_asks_a_model"].value == "C"
 
 
+@pytest.mark.parametrize("failed", ["generate", "tool call"])
+def test_task_cleanup_runs_its_tools_after_a_sentinel_failure(failed: str) -> None:
+    checks: list[str] = []
+    released: list[str] = []
+    finished: list[bool] = []
+
+    async def release(state: TaskState) -> None:
+        await execute_tools(
+            [counted_call("release", 1, 2)], [counted_addition(released)]
+        )
+        finished.append(True)
+
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=(
+            d3_generates_once()
+            if failed == "generate"
+            else d3_catches_the_sub_agent(
+                counted_helper([], "react"), [], "returns", []
+            )
+        ),
+        cleanup=release,
+        sentinel=[d3_fails_a_turn() if failed == "generate" else d3_fails_once(checks)],
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # cleanup runs after the attempt: its tool call is not refused with the
+    # sample's failure, and the sentinel checks it as it does any other
+    assert released == ["1+2"]
+    assert finished == [True]
+    if failed == "tool call":
+        assert checks == ["counted_addition", "counted_addition"]
+
+
 def test_a_scaffold_that_catches_nothing_from_the_sentinel_is_unaffected() -> None:
     executed: list[str] = []
     agent_calls: list[list[ChatMessage]] = []

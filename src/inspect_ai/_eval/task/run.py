@@ -51,7 +51,11 @@ from inspect_ai._display.core.display import TaskCancel, TaskDisplayMetric
 from inspect_ai._eval.task.scan import Scanners
 from inspect_ai._sentinel._config import SentinelProxy, SentinelRoot
 from inspect_ai._sentinel._context import SentinelFailure
-from inspect_ai._sentinel._scope import sentinel_scope, sentinel_solving
+from inspect_ai._sentinel._scope import (
+    sentinel_scope,
+    sentinel_solving,
+    sentinel_task_cleanup,
+)
 from inspect_ai._sentinel._sidecar._call import end_sidecar_sample
 from inspect_ai._sentinel._sidecar._endpoint import Sidecar
 from inspect_ai._sentinel._sidecar._state import (
@@ -3840,7 +3844,8 @@ async def _task_run_sample_attempt(
                             if cleanup is not None:
                                 with anyio.CancelScope(shield=True):
                                     try:
-                                        await cleanup(state)
+                                        with sentinel_task_cleanup():
+                                            await cleanup(state)
                                     except Exception as ex:
                                         py_logger.warning(
                                             f"Exception occurred during task cleanup: {ex}",
