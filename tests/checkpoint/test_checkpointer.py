@@ -1867,7 +1867,11 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
 
 
 async def test_resume_over_limit_raises(tmp_path: Path) -> None:
-    """Normal resume calls check() after restore and raises when already over limit."""
+    """Normal resume calls check() after restore and raises when already over limit.
+
+    The resume event is still recorded, after the limit's own event.
+    """
+    from inspect_ai.event._sample_limit import SampleLimitEvent
     from inspect_ai.model._model_output import ModelUsage
     from inspect_ai.util._limit import (
         LimitExceededError,
@@ -1890,6 +1894,8 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
         epoch=0,
         resume_checkpoint=ResumeCheckpoint(attempt="resume"),
     )
+    recorded = Transcript()
+    init_transcript(recorded)
     with (
         token_limit(10),
         patch(
@@ -1900,6 +1906,12 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
     ):
         await setup.__aenter__()
     assert exc_info.value.type == "token"
+    limit, resume = [
+        e for e in recorded.events if isinstance(e, (SampleLimitEvent, InfoEvent))
+    ]
+    assert isinstance(limit, SampleLimitEvent) and limit.type == "token"
+    assert isinstance(resume, InfoEvent)
+    assert resume.data == {"event": "resume", "attempt": "resume", "report": None}
     setup.close()
 
 

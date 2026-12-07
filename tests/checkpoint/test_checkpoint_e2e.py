@@ -31,9 +31,9 @@ both sandbox snapshot strategies — the default ``restic-incremental``
 and ``archive`` — so the full kill/resume cycle (capture, adopt,
 restore, strategy pin round-trip) runs end-to-end against each.
 
-Requires Docker: the sandbox backup path runs Linux tooling inside the
-sandbox (an injected restic binary, or tar + compressor for the archive
-strategy), which only works with a Linux container
+The sandbox tests require Docker: the sandbox backup path runs Linux
+tooling inside the sandbox (an injected restic binary, or tar + compressor
+for the archive strategy), which only works with a Linux container
 (``detect_sandbox_os`` rejects non-Linux hosts).
 """
 
@@ -88,6 +88,7 @@ from inspect_ai.event import (
     Event,
     InfoEvent,
     ModelEvent,
+    SampleLimitEvent,
     SpanBeginEvent,
     SpanEndEvent,
     ToolEvent,
@@ -1055,12 +1056,24 @@ def test_resume_over_a_lowered_limit_still_writes_the_resume_event(
     sample = log.samples[0]
     assert sample.error is None, sample.error
     assert sample.limit is not None and sample.limit.type == "token"
+    events = sample.events
     resumes = [
-        e.data
-        for e in sample.events
+        i
+        for i, e in enumerate(events)
         if isinstance(e, InfoEvent)
         and e.source == "checkpoint"
         and isinstance(e.data, dict)
         and e.data.get("event") == "resume"
     ]
-    assert len(resumes) == 1 and resumes[0]["attempt"] == "resume"
+    assert len(resumes) == 1
+    resume_at = resumes[0]
+    resume = events[resume_at]
+    assert isinstance(resume, InfoEvent)
+    assert resume.data == {"event": "resume", "attempt": "resume", "report": None}
+    limits = [
+        i
+        for i, e in enumerate(events)
+        if isinstance(e, SampleLimitEvent) and e.type == "token"
+    ]
+    assert limits and limits[0] < resume_at
+    assert not any(isinstance(e, ModelEvent) for e in events[resume_at + 1 :])
