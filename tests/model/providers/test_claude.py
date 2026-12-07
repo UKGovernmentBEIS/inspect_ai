@@ -53,7 +53,7 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # a suffix that is neither a minor version nor a date
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
-        # read as the is_claude_* predicates read it: a 4.x minor is a
+        # read as the name predicates this replaced read it: a 4.x minor is a
         # one-digit prefix, and a dotted 4.x version is not placed
         ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
         # the last Claude token is the model

@@ -72,13 +72,13 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     (`claude-opus-4-5-20251101`, `claude-sonnet-4-6`,
     `us.anthropic.claude-opus-4-5-20251101-v1:0`, `claude-opus-4-5@20251101`).
 
-    It reads a name as the `is_claude_*` predicates do, which the providers
-    still use for other decisions, including where those are loose. A Claude
-    4 minor is one digit matched as a prefix, so `4-10` reads as 4.1. A Claude
-    4 version followed by anything but a dash or a date, such as the dotted
-    `claude-sonnet-4.5`, is not placed.
+    It reads a name as the `AnthropicAPI.is_claude_*` methods it replaced
+    did, including where those were loose. A Claude 4 minor is one digit matched
+    as a prefix, so `4-10` reads as 4.1. A Claude 4 version followed by
+    anything but a dash or a date, such as the dotted `claude-sonnet-4.5`, is
+    not placed.
 
-    Those predicates match substrings anywhere in a name. This reads one
+    Those predicates matched substrings anywhere in a name. This reads one
     token and takes the line from it: the last with a known line, since a
     deployment name can hold another Claude-like token
     (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
@@ -229,6 +229,28 @@ class ClaudeCapabilities:
     binding: ThinkingBinding | None = None
     """Set if the provider opts the release into thinking-block binding controls."""
 
+    text_editor: Literal[
+        "text_editor_20250124", "text_editor_20241022", "text_editor_20250728"
+    ] = "text_editor_20250728"
+    """The version of the text editor tool the model takes."""
+
+    context_1m: bool = False
+    """Whether the model's context window is 1M tokens."""
+
+    web_search_filtering: bool = False
+    """Whether the model takes the web search and web fetch tools with dynamic filtering."""
+
+    mid_conversation_system: bool = False
+    """Whether the model takes a `system` message after the first turn."""
+
+    unknown_release: bool = False
+    """Whether the provider treats the model as a new release it knows nothing of.
+
+    Set for a 4.x minor this table doesn't list and for a name that is no
+    Claude 3, 4 or 5 release. A Claude 5 line this table doesn't list is a
+    known generation and is not marked.
+    """
+
 
 _COMPUTER_2025_01 = ComputerUse("computer_20250124")
 _COMPUTER_2025_11 = ComputerUse("computer_20251124")
@@ -239,16 +261,23 @@ _TOOLSET_ONLY = replace(_COMPUTER_2025_11, toolset="only")
 # the ceiling is above these models' real output limits (4k and 8k) and is
 # reached only through the 64k floor for `xhigh`/`max` effort
 _CLAUDE_3_0 = ClaudeCapabilities(
-    NoThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01, max_tokens=4096
+    NoThinking(),
+    max_output_tokens=64_000,
+    computer=_COMPUTER_2025_01,
+    max_tokens=4096,
+    text_editor="text_editor_20250124",
 )
 # native computer use is not enabled for 3.5
-_CLAUDE_3_5 = replace(_CLAUDE_3_0, computer=ComputerUse(tool=None))
+_CLAUDE_3_5 = replace(
+    _CLAUDE_3_0, computer=ComputerUse(tool=None), text_editor="text_editor_20241022"
+)
 # 3.7 Sonnet reaches 128k with the output-128k beta, which thinking requests send
 _CLAUDE_3_7 = ClaudeCapabilities(
     OptInThinking(),
     max_output_tokens=128_000,
     computer=_COMPUTER_2025_01,
     interleaved_thinking=False,
+    text_editor="text_editor_20250124",
 )
 CLAUDE_4 = ClaudeCapabilities(
     OptInThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01
@@ -257,12 +286,15 @@ CLAUDE_4 = ClaudeCapabilities(
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
 # Opus 4.5 was the first to take the `computer_20251124` tool
 _OPUS_4_5 = replace(CLAUDE_4, computer=_COMPUTER_2025_11)
-# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget
+# 4.6 added adaptive thinking and the `max` effort, and still accepts a budget.
+# It also brought the 1M context window and web search with dynamic filtering.
 _CLAUDE_4_6 = replace(
     CLAUDE_4,
     thinking=OptInThinking(adaptive=True),
     top_efforts=frozenset({"max"}),
     computer=_COMPUTER_2025_11,
+    context_1m=True,
+    web_search_filtering=True,
 )
 _OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
 # 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
@@ -272,13 +304,17 @@ _CLAUDE_4_7 = replace(
     top_efforts=frozenset({"xhigh", "max"}),
 )
 _OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
-# 4.8 added the computer toolset
-_CLAUDE_4_8 = replace(_CLAUDE_4_7, computer=_TOOLSET_ACCEPTED)
+# 4.8 added the computer toolset and mid-conversation system messages
+_CLAUDE_4_8 = replace(
+    _CLAUDE_4_7, computer=_TOOLSET_ACCEPTED, mid_conversation_system=True
+)
 _OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # a 4.x minor this table doesn't list is assumed to bind thinking blocks, as
 # the newest releases do
-_CLAUDE_4_UNLISTED = replace(_CLAUDE_4_8, binding=ThinkingBinding())
-_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding())
+_CLAUDE_4_UNLISTED = replace(
+    _CLAUDE_4_8, binding=ThinkingBinding(), unknown_release=True
+)
+_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release=True)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
@@ -351,6 +387,10 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     top_efforts=frozenset({"xhigh", "max"}),
     fallback=Fallback(),
     binding=ThinkingBinding(),
+    context_1m=True,
+    web_search_filtering=True,
+    mid_conversation_system=True,
+    unknown_release=True,
 )
 """What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
 
