@@ -6,6 +6,7 @@ from typing import Any, Sequence, cast
 import anyio
 import httpx2
 import pytest
+from test_helpers.compaction import CompactRetryError, patch_compact
 from test_helpers.utils import skip_if_no_anthropic, skip_if_no_openai
 
 from inspect_ai import Task, eval
@@ -230,53 +231,6 @@ async def test_compact_refused_once_a_limit_is_reached(
 # --- ModelEvent recording for native compaction ---
 
 
-class _CompactRetryError(Exception):
-    pass
-
-
-def _compacted(n: int) -> list[ChatMessage]:
-    """A provider's compacted context: its artifact plus a prompt it adds itself."""
-    return [
-        ChatMessageAssistant(
-            content=[ContentData(data={"compaction": n})], source="generate"
-        ),
-        ChatMessageUser(content="Please continue working."),
-    ]
-
-
-def _patch_compact(
-    monkeypatch: pytest.MonkeyPatch,
-    usages: list[ModelUsage | None],
-    fail: list[Exception] | None = None,
-) -> list[int]:
-    """Patch `MockLLM.compact` to raise `fail` in turn, then return `usages` in turn."""
-    calls: list[int] = []
-    failures = list(fail or [])
-    successes = list(usages)
-
-    async def compact(
-        self: MockLLM,
-        input: list[ChatMessage],
-        tools: list[ToolInfo],
-        config: GenerateConfig,
-        instructions: str | None = None,
-    ) -> tuple[list[ChatMessage], ModelUsage | None]:
-        calls.append(len(calls))
-        if failures:
-            raise failures.pop(0)
-        return _compacted(len(calls)), successes.pop(0)
-
-    async def short_sleep(seconds: float) -> None:
-        pass
-
-    monkeypatch.setattr(MockLLM, "compact", compact)
-    monkeypatch.setattr(
-        MockLLM, "should_retry", lambda self, ex: isinstance(ex, _CompactRetryError)
-    )
-    monkeypatch.setattr("inspect_ai.model._retry._sleep", short_sleep)
-    return calls
-
-
 def _model_events(events: Sequence[Event]) -> list[ModelEvent]:
     return [e for e in events if isinstance(e, ModelEvent)]
 
@@ -285,7 +239,7 @@ def test_native_compaction_records_a_model_event_per_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each compaction logs one ModelEvent; model events sum to the sample's usage."""
-    _patch_compact(
+    patch_compact(
         monkeypatch,
         [
             ModelUsage(input_tokens=100, output_tokens=10, total_tokens=110),
@@ -348,10 +302,10 @@ async def test_native_compaction_retry_records_each_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A retried compaction logs a failed and a completed event, and counts usage once."""
-    calls = _patch_compact(
+    calls = patch_compact(
         monkeypatch,
         [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
-        fail=[_CompactRetryError("rate limited")],
+        fail=[CompactRetryError("rate limited")],
     )
     init_transcript(Transcript())
     with token_limit(1000) as limit:
@@ -376,7 +330,7 @@ async def test_native_compaction_failure_records_error_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A compaction that fails without a retry logs its event with the error."""
-    _patch_compact(monkeypatch, [], fail=[RuntimeError("provider failed")])
+    patch_compact(monkeypatch, [], fail=[RuntimeError("provider failed")])
     init_transcript(Transcript())
     model = get_model("mockllm/model")
     with pytest.raises(RuntimeError, match="provider failed"):
@@ -463,10 +417,10 @@ async def test_compaction_event_links_its_model_events(
 ) -> None:
     """The CompactionEvent lists every attempt's ModelEvent, failed ones included."""
     usage = ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)
-    _patch_compact(
+    patch_compact(
         monkeypatch,
         [usage],
-        fail=[_CompactRetryError("rate limited")] if retried else [],
+        fail=[CompactRetryError("rate limited")] if retried else [],
     )
     init_transcript(Transcript())
     model = get_model("mockllm/model")
@@ -489,7 +443,7 @@ async def test_auto_fallback_compaction_event_links_native_and_summary_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A fallback links the failed native attempt and the summary's generate."""
-    _patch_compact(monkeypatch, [], fail=[NotImplementedError("no native here")])
+    patch_compact(monkeypatch, [], fail=[NotImplementedError("no native here")])
     init_transcript(Transcript())
     model = get_model("mockllm/model")
     handler = compaction(CompactionAuto(threshold=1_000_000), prefix=[], model=model)
@@ -515,7 +469,7 @@ async def test_auto_falls_back_on_an_unusable_native_response(
     The error is a `ValueError` (as from OpenAI), not a `NotImplementedError`.
     """
     usage = ModelUsage(input_tokens=8, output_tokens=2, total_tokens=10)
-    _patch_compact(
+    patch_compact(
         monkeypatch,
         [],
         fail=[CompactionResponseUnusable("no compaction item", usage)],
@@ -542,7 +496,7 @@ async def test_failed_compaction_logs_a_compaction_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A compaction that fails outright is logged, then the error propagates."""
-    _patch_compact(monkeypatch, [], fail=[RuntimeError("provider failed")])
+    patch_compact(monkeypatch, [], fail=[RuntimeError("provider failed")])
     init_transcript(Transcript())
     model = get_model("mockllm/model")
     handler = compaction(CompactionNative(threshold=1_000_000), prefix=[], model=model)
@@ -574,7 +528,7 @@ async def test_failure_after_the_strategy_leaves_the_handler_unchanged(
     The native call succeeded, but the handler's input, processed messages and
     token baseline stay as they were, so the next call behaves as before.
     """
-    _patch_compact(
+    patch_compact(
         monkeypatch, [ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)]
     )
     init_transcript(Transcript())
@@ -642,7 +596,7 @@ async def test_compaction_in_a_final_scope_keeps_the_scope_origin(
     as the conversation and the output.
     """
     usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
-    _patch_compact(
+    patch_compact(
         monkeypatch,
         [usage],
         fail=[CompactionNotApplied("nothing compacted", usage)] if fails else None,
@@ -697,11 +651,11 @@ async def test_live_acp_shows_no_assistant_message_for_compaction(
     usage = ModelUsage(input_tokens=8, output_tokens=2, total_tokens=10)
     failures: dict[str, list[Exception] | None] = {
         "compacted": None,
-        "retried": [_CompactRetryError("overloaded")],
+        "retried": [CompactRetryError("overloaded")],
         "not-applied": [CompactionNotApplied("nothing compacted", usage)],
     }
     fail = failures[outcome]
-    _patch_compact(monkeypatch, [usage], fail=fail)
+    patch_compact(monkeypatch, [usage], fail=fail)
     init_transcript(Transcript())
     mapper = ReplayTranscriptor("session")
     state = SessionState()
