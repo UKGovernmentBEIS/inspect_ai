@@ -82,6 +82,7 @@ from inspect_ai.model._model_output import usage_input_tokens
 from inspect_ai.model._openai import messages_from_openai, openai_chat_choices
 from inspect_ai.model._providers import google as google_provider
 from inspect_ai.model._providers._google_citations import (
+    _char_offset,
     distribute_citations_to_text_parts,
 )
 from inspect_ai.model._providers.google import (
@@ -758,6 +759,41 @@ def test_citations_in_cjk_text_are_kept():
     candidate = _web_grounded_candidate("".join(sentences), sentences)
 
     assert _cited_spans(candidate) == sentences
+
+
+@pytest.mark.parametrize(
+    "byte_offset,char_offset",
+    [
+        (0, 0),
+        (1, 1),  # start of "é"
+        (2, 1),  # inside "é": rounds down to its start
+        (3, 2),  # start of the 4-byte emoji
+        (5, 2),  # inside the emoji
+        (7, 3),  # start of "中"
+        (10, 4),  # start of "z"
+        (11, 5),  # end of text
+        (13, 7),  # past the end by 2: stays past the end by 2
+        (-2, -2),  # negative: unchanged, so the citation is dropped
+    ],
+)
+def test_char_offset(byte_offset: int, char_offset: int) -> None:
+    """UTF-8 byte offsets map to character offsets in 1 to 4 byte characters."""
+    assert _char_offset("aé😀中z".encode("utf-8"), byte_offset) == char_offset
+
+
+def test_distribute_citations_after_non_ascii_reasoning():
+    """Non-ASCII reasoning text is not counted in the byte offsets."""
+    content = [
+        ContentText(text="Intro. "),
+        ContentReasoning(reasoning="Überlegung und Schlüsse"),
+        ContentText(text="Paris is the capital."),
+    ]
+    citations = [UrlCitation(url="https://example.com", cited_text=(7, 12))]
+
+    result = distribute_citations_to_text_parts(content, citations)
+
+    assert isinstance(result[2], ContentText) and result[2].citations is not None
+    assert result[2].citations[0].cited_text == (0, 5)
 
 
 def test_distribute_citations_with_reasoning():

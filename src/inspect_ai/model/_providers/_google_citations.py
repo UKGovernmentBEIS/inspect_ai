@@ -194,8 +194,11 @@ def _char_offset(text_bytes: bytes, byte_offset: int) -> int:
     Gemini segment offsets count UTF-8 bytes, while Inspect citation ranges
     count characters. An offset inside a multi-byte character rounds down to
     that character's start. An offset past the end stays past the end by the
-    same amount, so out-of-range citations are handled as before.
+    same amount, and a negative offset is returned unchanged, so out-of-range
+    citations are handled as before.
     """
+    if byte_offset < 0:
+        return byte_offset
     if byte_offset > len(text_bytes):
         return len(text_bytes.decode("utf-8")) + byte_offset - len(text_bytes)
     return len(text_bytes[:byte_offset].decode("utf-8", errors="ignore"))
