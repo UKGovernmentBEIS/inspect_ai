@@ -30,7 +30,14 @@ from inspect_ai.tool import (
 from inspect_ai.tool._tool import tool_result_content
 from inspect_ai.tool._tool_call import ToolCall, ToolCallError
 from inspect_ai.tool._tool_def import ToolDef
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import (
+    Limit,
+    LimitExceededError,
+    cost_limit,
+    message_limit,
+    time_limit,
+    token_limit,
+)
 from inspect_ai.util._sandbox import (
     SandboxTimeoutError,
     SandboxTimeoutReason,
@@ -1217,3 +1224,110 @@ async def test_native_parallel_calls_keep_a_termination(terminate_first: bool) -
                 [ChatMessageAssistant(content=[], tool_calls=calls)], [tool_def]
             )
         assert isinstance(excinfo.value, TerminateSampleError)
+
+
+# --- Limit ownership ---------------------------------------------------------
+
+
+def _exceeded(
+    type: Literal["message", "token", "cost"], limit: Limit
+) -> LimitExceededError:
+    """The error `limit` raises when exceeded (with no event or check)."""
+    assert limit.limit is not None
+    return LimitExceededError(
+        type, value=limit.limit + 1, limit=limit.limit, source=limit
+    )
+
+
+def _inner_token_limit(limit: int = 10) -> Limit:
+    """A token limit entered (and exited) by the caller, inside the tool call."""
+    with token_limit(limit) as inner:
+        pass
+    return inner
+
+
+async def test_native_group_with_a_foreign_limit_propagates_combined() -> None:
+    """A group of the tool's own token limit and an enclosing cost limit leaves the tool.
+
+    The call does not own the cost limit, so the error is not mapped: their
+    combined error propagates, and its event records a failed call.
+    """
+    with cost_limit(1.0) as outer:
+        raised, event = await _execute_grouped_raising(
+            _grouped_tool(
+                lambda: [
+                    _exceeded("token", _inner_token_limit()),
+                    _exceeded("cost", outer),
+                ]
+            )
+        )
+    assert isinstance(raised, LimitExceededError)
+    assert [error.source for error in raised.limits][0] is outer
+    assert [error.type for error in raised.limits] == ["cost", "token"]
+    assert event.failed is True and event.error is None
+
+
+async def test_native_group_with_a_message_limit_and_a_foreign_limit_propagates() -> (
+    None
+):
+    """A message limit does not let a tool keep a foreign budget's error."""
+    with message_limit(10) as messages, cost_limit(1.0) as outer:
+        raised, _ = await _execute_grouped_raising(
+            _grouped_tool(
+                lambda: [_exceeded("message", messages), _exceeded("cost", outer)]
+            )
+        )
+    assert isinstance(raised, LimitExceededError)
+    assert [error.source for error in raised.limits] == [messages, outer]
+
+
+async def test_native_group_owned_by_the_call_is_the_limit_tool_error() -> None:
+    """Message limits and limits entered in the call are its own.
+
+    The reply names the combined error's primary limit, the earliest entered.
+    """
+    with message_limit(10) as messages:
+        message, event = await _execute_grouped(
+            _grouped_tool(
+                lambda: [
+                    _exceeded("token", _inner_token_limit()),
+                    _exceeded("message", messages),
+                ]
+            )
+        )
+        assert message.error == ToolCallError(
+            "limit", "The tool exceeded its message limit of 10."
+        )
+        assert event.failed is None
+
+        only_message, _ = await _execute_grouped(
+            _grouped_tool(lambda: [_exceeded("message", messages), ToolError("retry")])
+        )
+        assert only_message.error == message.error
+
+    def nested() -> list[Exception]:
+        with token_limit(100) as outer:
+            inner = _inner_token_limit(10)
+        return [_exceeded("token", inner), _exceeded("token", outer)]
+
+    message, _ = await _execute_grouped(_grouped_tool(nested))
+    assert message.error == ToolCallError(
+        "limit", "The tool exceeded its token limit of 100."
+    )
+
+
+async def test_native_time_limit_entered_in_the_call_is_the_limit_tool_error() -> None:
+    async def execute() -> str:
+        """Run out of time.
+
+        Returns:
+            Never returns.
+        """
+        with time_limit(0.01):
+            await anyio.sleep(10)
+        return "done"
+
+    tool = ToolDef(execute, name="grouped", description="Wait.", parameters={})
+    message, _ = await _execute_grouped(tool.as_tool())
+    assert message.error is not None and message.error.type == "limit"
+    assert message.error.message.startswith("The tool exceeded its time limit")

@@ -49,7 +49,12 @@ from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.tool._tool import ToolParsingError
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.util import sandbox
-from inspect_ai.util._limit import LimitExceededError, UnmeteredCallError
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    UnmeteredCallError,
+    message_limit,
+    turn_limit,
+)
 from inspect_ai.util._sandbox.environment import SandboxUnavailableError
 from inspect_ai.util._sandbox.limits import OutputLimitExceededError
 
@@ -1607,7 +1612,9 @@ async def test_bridged_tool_fatal_group_member_is_not_mapped_from_its_context(
     for _ in range(20):
         with pytest.raises(ExceptionGroup) as excinfo:
             await fail_in_a_group_with_handled_context(outer_cause)
-        outcome = _raised(excinfo.value, "srv_tool", None)
+        outcome = _raised(
+            excinfo.value, "srv_tool", None, _bridge_with_tools([]), object()
+        )
         assert outcome.error is None
         assert outcome.fatal is excinfo.value.exceptions[0]
 
@@ -1824,6 +1831,43 @@ async def test_bridged_group_of_expected_errors_replies_as_today(
         )
         assert active.limit_exceeded.call_count == 0
         assert bridge._failure is None
+
+
+async def test_bridged_limit_the_call_does_not_own_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn limit entered outside the host tool is kept beside a message limit.
+
+    The scaffold gets the same tool error text either way, from the combined
+    error's primary limit, the message limit entered first. A message limit
+    alone is the call's own, so nothing is kept.
+    """
+    with message_limit(10) as messages, turn_limit(5) as turns:
+        message_error = LimitExceededError(
+            "message", value=11, limit=10, source=messages
+        )
+        turn_error = LimitExceededError("turn", value=6, limit=5, source=turns)
+        reply, active, bridge = await _serve_grouped(
+            monkeypatch, _grouped_host_tool(lambda: [message_error, turn_error])
+        )
+        assert reply == (
+            "Error calling method call_tool: The tool exceeded its message limit of 10."
+        )
+        assert bridge.generation_limit is not None
+        assert bridge.generation_limit.limits == [message_error, turn_error]
+        assert active.limit_exceeded.call_count == 0
+        # a limit already kept is kept once
+        kept = bridge.generation_limit
+        bridge.keep_limits(turn_error)
+        assert bridge.generation_limit is kept
+
+        reply, _, bridge = await _serve_grouped(
+            monkeypatch, _grouped_host_tool(lambda: [message_error])
+        )
+        assert reply == (
+            "Error calling method call_tool: The tool exceeded its message limit of 10."
+        )
+        assert bridge.generation_limit is None
 
 
 async def test_bridged_nested_group_with_fatal_leaf_fails_the_sample(
