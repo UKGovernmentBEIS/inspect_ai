@@ -278,10 +278,6 @@ async def delete_sample_checkpoints_dir(
     interrupted delete leaves at most an older checkpoint behind. The
     host-local staging dir a remote destination stages through is
     cleared too, so fresh provisioning starts from nothing on both sides.
-
-    A source record is kept: a sourced sample must never run fresh, and
-    the record left behind is copied into every later retry, which finds
-    the sample sourced from it.
     """
     await clear_sample_staging_dir(log_location, sample_id, epoch)
     target = sample_checkpoints_dir(eval_dir, sample_id, epoch)
@@ -295,16 +291,7 @@ async def delete_sample_checkpoints_dir(
                 reverse=True,
             ):
                 checkpoint_file.unlink(missing_ok=True)
-            if not (root / SOURCE_RECORD_FILE).exists():
-                shutil.rmtree(root)
-                return
-            for child in root.iterdir():
-                if child.name == SOURCE_RECORD_FILE:
-                    continue
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child)
-                else:
-                    child.unlink()
+            shutil.rmtree(root)
 
         try:
             await anyio.to_thread.run_sync(rmtree_checkpoints_first)
@@ -320,7 +307,6 @@ async def delete_sample_checkpoints_dir(
         files = []
     bucket, key = s3_bucket_and_key(target)
     prefix_len = len(f"s3://{bucket}/{key}".rstrip("/")) + 1
-    files = [uri for uri in files if uri[prefix_len:] != SOURCE_RECORD_FILE]
     # top-level checkpoint files first (the anchored name pattern rejects
     # any nested path), newest first
     files.sort(

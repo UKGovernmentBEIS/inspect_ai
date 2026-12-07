@@ -52,11 +52,6 @@ class ResumeCheckpoint:
     """The sample's source record, when its checkpoints dir holds one (it
     was seeded from a checkpoint source), whatever was committed since."""
 
-    @property
-    def sourced(self) -> bool:
-        """The sample's checkpoints dir was seeded from a checkpoint source."""
-        return self.source is not None
-
 
 class Checkpointer(Protocol):
     """The session yielded by ``async with checkpointer() as cp:``.

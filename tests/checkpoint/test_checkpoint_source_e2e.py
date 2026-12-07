@@ -482,7 +482,7 @@ def test_restored_sample_ending_on_a_spent_limit_is_not_an_error(
 
 
 @pytest.mark.slow
-def test_retry_without_the_source_still_requires_entering_checkpointer(
+def test_retry_with_the_source_refuses_the_first_model_call(
     first_log: EvalLog, tmp_path: Path
 ) -> None:
     config = _source(first_log.location, sample_id=1, checkpoint_id=2)
@@ -491,11 +491,13 @@ def test_retry_without_the_source_still_requires_entering_checkpointer(
     )[0]
     assert sourced.status == "error"
 
-    retried = eval_retry(sourced, log_dir=str(tmp_path))[0]
+    retried = eval_retry(sourced, log_dir=str(tmp_path), checkpoint=config)[0]
 
     assert retried.status == "error"
-    error = _only_sample(retried).error
-    assert error is not None and "its agent did not restore from it" in error.message
+    sample = _only_sample(retried)
+    assert sample.error is not None
+    assert "its agent did not restore from it" in sample.error.message
+    assert not [e for e in sample.events if isinstance(e, ModelEvent)]
 
 
 @pytest.mark.slow
@@ -740,9 +742,9 @@ def test_retry_of_a_sourced_eval_ignores_the_source(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("retry_with_source", [True, False])
-def test_invalidated_sourced_sample_fails_instead_of_starting_fresh(
-    first_log: EvalLog, tmp_path: Path, retry_with_source: bool
+@pytest.mark.parametrize("pass_source", [True, False])
+def test_retry_of_an_invalidated_sourced_sample(
+    first_log: EvalLog, tmp_path: Path, pass_source: bool
 ) -> None:
     config = _source(first_log.location, sample_id=1, checkpoint_id=3)
     sourced = eval(counting(fail_at=2), log_dir=str(tmp_path), checkpoint=config)[0]
@@ -752,17 +754,28 @@ def test_invalidated_sourced_sample_fails_instead_of_starting_fresh(
     retried = eval_retry(
         invalidated,
         log_dir=str(tmp_path),
-        checkpoint=config if retry_with_source else None,
+        checkpoint=config
+        if pass_source
+        else CheckpointConfig(trigger=TurnInterval(every=1)),
     )[0]
-    # the first retry deleted the payload; a retry of its log, without the
-    # source, must still find the sample sourced
-    retried_again = eval_retry(retried, log_dir=str(tmp_path))[0]
 
-    for log in (retried, retried_again):
-        sample = _only_sample(log)
+    sample = _only_sample(retried)
+    if pass_source:
         assert sample.error is not None
         assert "no committed checkpoint to restore" in sample.error.message
         assert not [e for e in sample.events if isinstance(e, ModelEvent)]
+    else:
+        # runs fresh: the retried task's own failure on its second tool call,
+        # not the refusal to start a sourced sample without a checkpoint
+        assert sample.error is not None
+        assert "count failed on call 2" in sample.error.message
+        assert not [
+            e
+            for e in sample.events
+            if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+        ]
+        first_call = next(e for e in sample.events if isinstance(e, ModelEvent))
+        assert not [m for m in first_call.input if m.role == "assistant"]
 
 
 LATER = "LATER-ONLY-DATA"

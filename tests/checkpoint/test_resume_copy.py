@@ -635,7 +635,7 @@ async def _seeded_eval_dir(tmp_path: Path) -> str:
 async def test_resume_origin_is_source_right_after_seeding(tmp_path: Path) -> None:
     dest = await _seeded_eval_dir(tmp_path)
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
-    assert resume is not None and resume.origin == "source" and resume.sourced
+    assert resume is not None and resume.origin == "source"
 
 
 async def test_resume_origin_is_retry_once_a_checkpoint_follows(
@@ -645,11 +645,11 @@ async def test_resume_origin_is_retry_once_a_checkpoint_follows(
     d = Path(sample_checkpoints_dir(dest, "s1", 1))
     (d / "ckpt-00004.json").write_text(_checkpoint_json(4))
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
-    assert resume is not None and resume.origin == "retry" and resume.sourced
+    assert resume is not None and resume.origin == "retry"
 
 
 async def test_resume_origin_is_retry_without_a_record(tmp_path: Path) -> None:
     dest = await _seeded_eval_dir(tmp_path)
     (Path(sample_checkpoints_dir(dest, "s1", 1)) / "source.json").unlink()
     resume = await resolve_resume_checkpoint(dest, "s1", 1)
-    assert resume is not None and resume.origin == "retry" and not resume.sourced
+    assert resume is not None and resume.origin == "retry"

@@ -193,8 +193,6 @@ from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint._layout import (
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
-    read_source_record,
-    sample_checkpoints_dir,
 )
 from inspect_ai.util._checkpoint._resume_copy import (
     copy_resume_payloads,
@@ -1811,9 +1809,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                     )
 
                     resume_checkpoint: ResumeCheckpoint | None = None
-                    # also set below when the sample's own dir holds a source
-                    # record, so a retry that no longer passes the source
-                    # keeps the guarantees
                     checkpoint_sourced = (
                         checkpoint_source is not None
                         and sample_id == checkpoint_source.sample_id
@@ -1943,25 +1938,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                     resume_checkpoint = await resolve_resume_checkpoint(
                                         eval_checkpoints_dir, sample_id, epoch
                                     )
-                                if resume_checkpoint is not None:
-                                    checkpoint_sourced = (
-                                        checkpoint_sourced or resume_checkpoint.sourced
-                                    )
                             if resume_checkpoint is None:
                                 async with checkpoint_probe_limit:
-                                    # the delete keeps the record, so a later
-                                    # retry of this sample finds it here too
-                                    if not checkpoint_sourced:
-                                        checkpoint_sourced = (
-                                            await read_source_record(
-                                                sample_checkpoints_dir(
-                                                    eval_checkpoints_dir,
-                                                    sample_id,
-                                                    epoch,
-                                                )
-                                            )
-                                            is not None
-                                        )
                                     await delete_sample_checkpoints_dir(
                                         eval_checkpoints_dir,
                                         sample_id,
