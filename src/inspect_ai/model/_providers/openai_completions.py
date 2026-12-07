@@ -196,7 +196,9 @@ def completion_params_completions(
             )
             del params["temperature"]
 
-    if reasons_at_effort(openai_api, config.reasoning_effort):
+    if openai_api.has_reasoning_options() and reasons_at_effort(
+        openai_api, config.reasoning_effort
+    ):
         for param in ("top_p", "logprobs", "top_logprobs"):
             if params.pop(param, None) is not None:
                 warn_once(
@@ -214,7 +216,7 @@ def completion_params_completions(
     ):
         del params["reasoning_effort"]
 
-    # OpenAI's Chat Completions API takes `max` effort for no model, and
+    # OpenAI's Chat Completions API does not take `max` effort for any model.
     # Bedrock's takes it from GPT-5.6.
     if params.get("reasoning_effort") == "max":
         model_takes_max = openai_api.supports_max_reasoning_effort()

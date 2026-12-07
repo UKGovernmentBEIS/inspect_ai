@@ -221,7 +221,6 @@ async def test_openai_temperature_dropped_for_default_reasoning_models(
     assert output.completion
 
 
-@skip_if_no_openai
 def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
     """The Chat Completions request params the `openai` provider builds."""
     from inspect_ai.model._providers.openai import OpenAIAPI
@@ -245,6 +244,9 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         ("gpt-5.5", "none", True),
         ("gpt-6.2-sol", "low", False),
         ("o3", None, False),
+        # `-chat` models have no reasoning options
+        ("gpt-5-chat-latest", None, True),
+        ("gpt-5.2-chat-latest", "medium", True),
         ("bedrock/gpt-5.6-sol", None, False),
     ],
 )
@@ -272,7 +274,7 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
 @pytest.mark.parametrize(
     "model_name,effort,sent,warns",
     [
-        # OpenAI's Chat Completions API takes `max` for no model
+        # OpenAI's Chat Completions API does not take `max` for any model
         ("gpt-5.4", "max", "xhigh", False),
         ("gpt-5.6-sol", "max", "xhigh", True),
         ("gpt-6.2-sol", "max", "xhigh", True),
@@ -318,6 +320,7 @@ async def test_chat_completions_max_reasoning_effort_live() -> None:
     assert output.completion
 
 
+@skip_if_no_openai
 def test_openai_verbosity() -> None:
     log = eval(
         Task(dataset=[Sample(input="Please tell a story about toys.")]),
