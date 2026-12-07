@@ -2041,6 +2041,9 @@ async def test_grpc_capture_stores_what_the_server_sent(
 ) -> None:
     monkeypatch.setenv("XAI_API_KEY", "test-key")
     served = load_fixture(GROK_FIXTURES / f"{served_name}.json")
+    # only model_length sends a long prompt; the other cases keep the default
+    # size, which gRPC's 4 MB message limit would refuse if they sent it
+    context_tokens = 10 if served.case == "model_length" else 1_100_000
     async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(served)]) as player:
         base_url = player.base_url
         path = await anyio.to_thread.run_sync(
@@ -2049,7 +2052,7 @@ async def test_grpc_capture_stores_what_the_server_sent(
                 served.case,
                 served.modes[0],
                 base_url=base_url,
-                context_tokens=10,
+                context_tokens=context_tokens,
                 directory=tmp_path,
                 today=date(2026, 12, 7),
             )

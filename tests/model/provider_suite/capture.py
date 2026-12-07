@@ -41,7 +41,7 @@ BAD_TEMPERATURE = 5.0
 
 
 def _messages(case: str, context_tokens: int) -> list[dict[str, str]]:
-    if case == "ok":
+    if case in ("ok", "bad_request"):
         return [{"role": "user", "content": PROMPT}]
     if case == "max_tokens":
         return [{"role": "user", "content": MAX_TOKENS_PROMPT}]
