@@ -2171,9 +2171,13 @@ def test_fastapi_only_dir_access_policy() -> None:
     assert not asyncio.run(policy.can_read(None, "unsupported://dir/file.eval"))  # type: ignore[arg-type]
 
 
+def _request() -> Request:
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+
+
 def _only_dir_policy_allows(policy: Any, file: Path) -> list[bool]:
     return [
-        asyncio.run(check(None, file.as_uri()))
+        asyncio.run(check(_request(), file.as_uri()))
         for check in (policy.can_read, policy.can_delete, policy.can_write)
     ]
 
@@ -2197,13 +2201,13 @@ def test_fastapi_only_dir_access_policy_rejects_symlinks_out_of_dir(
     assert not any(_only_dir_policy_allows(policy, logs / "alias" / "secret.txt"))
     assert not any(_only_dir_policy_allows(policy, logs / "alias" / "new.eval"))
     assert not any(_only_dir_policy_allows(policy, logs / "link.eval"))
-    assert not asyncio.run(policy.can_list(None, (logs / "alias").as_uri()))  # type: ignore[arg-type]
+    assert not asyncio.run(policy.can_list(_request(), (logs / "alias").as_uri()))
 
     # real files, files not yet written, and symlinks that stay inside the dir
     assert all(_only_dir_policy_allows(policy, logs / "sub" / "run.eval"))
     assert all(_only_dir_policy_allows(policy, logs / "sub" / "new.eval"))
     assert all(_only_dir_policy_allows(policy, logs / "inside" / "run.eval"))
-    assert asyncio.run(policy.can_list(None, str(logs)))  # type: ignore[arg-type]
+    assert asyncio.run(policy.can_list(_request(), str(logs)))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
@@ -2276,9 +2280,9 @@ def test_fastapi_only_dir_access_policy_rejects_wrapped_local_paths(
                 policy.can_write,
                 policy.can_list,
             ):
-                assert not asyncio.run(check(None, file)), file  # type: ignore[arg-type]
+                assert not asyncio.run(check(_request(), file)), file
 
-    assert asyncio.run(policy.can_read(None, f"file://{logs}/run.eval"))  # type: ignore[arg-type]
+    assert asyncio.run(policy.can_read(_request(), f"file://{logs}/run.eval"))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
