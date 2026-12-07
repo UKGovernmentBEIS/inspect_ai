@@ -19,7 +19,7 @@ class SentinelFailure(Exception):
         super().__init__(str(error))
         self.error = error
         self.refused = refused
-        """A step refused with the sample's earlier failure (`_refuse_once_failed`), rather than a failure of this step's own check."""
+        """A step refused with the sample's earlier failure before its monitors ran (`_refuse_once_failed`)."""
 
 
 def fail_sample(failure: SentinelFailure) -> None:

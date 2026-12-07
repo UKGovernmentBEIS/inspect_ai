@@ -162,7 +162,7 @@ def _fails_the_sample(
     def decorate(stage: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
         @wraps(stage)
         async def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-            await _refuse_once_failed()
+            await _refuse_once_failed(checked=False)
             try:
                 result = await stage(*args, **kwargs)
             except SentinelFailure as ex:
@@ -170,7 +170,7 @@ def _fails_the_sample(
                 if not tool_stage or kwargs.get("bridge", False):
                     await checkpoint()
                 raise
-            await _refuse_once_failed()
+            await _refuse_once_failed(checked=True)
             return result
 
         return dispatch
@@ -178,7 +178,7 @@ def _fails_the_sample(
     return decorate
 
 
-async def _refuse_once_failed() -> None:
+async def _refuse_once_failed(*, checked: bool) -> None:
     """Refuse a stage once the sample has failed (`fail_sample`).
 
     The sample's cancellation is let through first. Where it can't be, in a
@@ -190,6 +190,11 @@ async def _refuse_once_failed() -> None:
     sample runs before it (init hooks) and after it (scoring and end hooks,
     task cleanup), or when it never starts, is checked as for a sample with
     no failure: that work releases what the sample holds.
+
+    Args:
+        checked: The stage's monitors ran before this refusal. A stage refused
+            before they ran is marked (`SentinelFailure.refused`), so its call
+            is not logged as a checked one.
     """
     active = sample_active()
     if active is None or active.started is None or active.solve_has_ended:
@@ -197,7 +202,7 @@ async def _refuse_once_failed() -> None:
     failure = active.sentinel_failure
     if isinstance(failure, SentinelFailure):
         await checkpoint()
-        raise SentinelFailure(failure.error, refused=True) from failure.error
+        raise SentinelFailure(failure.error, refused=not checked) from failure.error
 
 
 @_fails_the_sample(tool_stage=True)

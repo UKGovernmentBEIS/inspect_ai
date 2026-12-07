@@ -2825,6 +2825,18 @@ def test_a_shielded_check_that_passes_after_a_concurrent_failure_does_not_author
     assert [type(ex) for ex in caught] == [SentinelFailure, SentinelFailure]
     assert agent_calls == []
     assert executed == []
+    if held == "tool call":
+        # the held call's check ran, so it is logged in a tool span as a
+        # checked call is, which replay reads (its check recorded no event)
+        assert log.samples
+        events = log.samples[0].events
+        opened = [
+            events[index - 1]
+            for index, e in enumerate(events)
+            if isinstance(e, ToolEvent)
+        ]
+        assert len(opened) == 2
+        assert all(isinstance(e, SpanBeginEvent) and e.type == "tool" for e in opened)
 
 
 @protocol
