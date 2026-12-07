@@ -4,8 +4,12 @@ from jsonpath_ng import JSONPath  # type: ignore
 
 from inspect_ai.log._log import EvalSample, EvalSampleSummary
 
-from ..columns import JsonLike
+from ..columns import JsonLike, parse
 from ..extract import auto_id, messages_as_str
+from ..validate import iter_tokens, jsonpath_in_schema, resolved_schema
+
+_SUMMARY_SCHEMA = resolved_schema(EvalSampleSummary)
+_FULL_SCHEMA = resolved_schema(EvalSample)
 
 
 def sample_input_as_str(sample: EvalSample) -> str:
@@ -32,26 +36,12 @@ def sample_path_requires_full(
 ) -> bool:
     if callable(path):
         return False
-    else:
-        path = str(path)
-        return any(
-            [
-                path.startswith(prefix)
-                for prefix in [
-                    "choices",
-                    "sandbox",
-                    "files",
-                    "setup",
-                    "messages",
-                    "output",
-                    "store",
-                    "events",
-                    "uuid",
-                    "error_retries",
-                    "attachments",
-                ]
-            ]
-        )
+    expr = path if isinstance(path, JSONPath) else parse(path)
+    if next(iter_tokens(expr), None) == "choices":
+        return True
+    return not jsonpath_in_schema(expr, _SUMMARY_SCHEMA) and jsonpath_in_schema(
+        expr, _FULL_SCHEMA
+    )
 
 
 def auto_sample_id(eval_id: str, sample: EvalSample | EvalSampleSummary) -> str:
