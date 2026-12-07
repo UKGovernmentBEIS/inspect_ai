@@ -82,9 +82,7 @@ def test_prepare_log_viewer_windows_paths():
     out = prepare(
         df_s3, log_viewer("eval", {"s3://bucket/logs": "https://logs.example.com"})
     )
-    assert out["log_viewer"].to_list() == [
-        "https://logs.example.com/#/logs/run1.eval"
-    ]
+    assert out["log_viewer"].to_list() == ["https://logs.example.com/#/logs/run1.eval"]
 
 
 def test_score_to_float():
