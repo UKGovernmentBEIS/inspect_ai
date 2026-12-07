@@ -35,10 +35,20 @@ from inspect_ai.log import (
     write_eval_log_async,
 )
 from inspect_ai.log._edit import ProvenanceData
-from inspect_ai.log._file import read_eval_log, read_eval_log_async
+from inspect_ai.log._file import (
+    read_eval_log,
+    read_eval_log_async,
+    read_eval_log_sample_summaries,
+)
 from inspect_ai.log._score import edit_score
 from inspect_ai.log._transcript import init_transcript
-from inspect_ai.model import ChatCompletionChoice, GenerateConfig, ModelOutput
+from inspect_ai.model import (
+    ChatCompletionChoice,
+    GenerateConfig,
+    Model,
+    ModelOutput,
+    ModelUsage,
+)
 from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
@@ -576,7 +586,7 @@ async def test_score_preserves_model_usage_in_score_event():
     # Run the scoring
     from inspect_ai.model._model import get_model
 
-    results, _ = await _run_score_task(
+    scoring = await _run_score_task(
         log_header=log_header,
         sample=sample,
         scorers=[simple_scorer(threshold=0.75)],
@@ -591,6 +601,8 @@ async def test_score_preserves_model_usage_in_score_event():
     assert score_events[0].model_usage == sample_model_usage
     assert score_events[0].scorer == "simple_scorer"
     assert score_events[0].scorer_args == {"threshold": 0.75}
+    assert list(scoring.scores) == ["simple_scorer"]
+    assert scoring.usage.model_usage == {} and scoring.usage.role_usage == {}
 
 
 @pytest.mark.anyio
@@ -2224,3 +2236,297 @@ def test_score_log_with_redacted_credentials(tmp_path: pathlib.Path) -> None:
         log, _model_calling_scorer(), action="append", model=get_model("mockllm/model")
     )
     assert scored.status == "success"
+
+
+GRADER = "mockllm/grader"
+
+
+def _grader(total_tokens: int = 100) -> Model:
+    """A mock grader whose every reply reports `total_tokens` of usage."""
+    from inspect_ai.model import get_model
+
+    def output(*_: Any) -> ModelOutput:
+        reply = ModelOutput.from_content(GRADER, "GRADE: C")
+        reply.usage = ModelUsage(
+            input_tokens=total_tokens - 40, output_tokens=40, total_tokens=total_tokens
+        )
+        return reply
+
+    return get_model(GRADER, custom_outputs=output)
+
+
+def _tokens(usage: dict[str, ModelUsage] | None) -> dict[str, int]:
+    return {name: u.total_tokens for name, u in (usage or {}).items()}
+
+
+def _score_events(sample: EvalSample) -> list[ScoreEvent]:
+    return [e for e in sample.events if isinstance(e, ScoreEvent)]
+
+
+def _usage_eval(tmp_path: pathlib.Path, **kwargs: Any) -> EvalLog:
+    from inspect_ai import eval as inspect_eval
+
+    return inspect_eval(
+        Task(dataset=[Sample(input="2+2?", target="4")], **kwargs),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_rescore_records_grader_usage(
+    tmp_path: pathlib.Path, action: ScoreAction
+) -> None:
+    from inspect_ai.scorer import model_graded_qa
+
+    graded = _usage_eval(tmp_path, scorer=model_graded_qa(model=_grader()))
+    plain = _usage_eval(tmp_path)
+    assert plain.samples is not None and graded.samples is not None
+    solved = _tokens(plain.samples[0].model_usage)
+    assert list(solved) == ["mockllm/model"]
+
+    rescored = score(plain, model_graded_qa(model=_grader()), action=action)
+
+    # the sample, its score event and the log's stats count the grader's
+    # tokens on top of the solver's, as scoring in eval() does
+    assert rescored.samples is not None
+    sample = rescored.samples[0]
+    expected = {**solved, GRADER: 100}
+    assert _tokens(graded.samples[0].model_usage) == expected
+    assert _tokens(sample.model_usage) == expected
+    assert _tokens(_score_events(sample)[-1].model_usage) == expected
+    assert _tokens(rescored.stats.model_usage) == expected
+    assert _tokens(graded.stats.model_usage) == expected
+    # the passed log is not changed
+    assert _tokens(plain.samples[0].model_usage) == solved
+    assert _tokens(plain.stats.model_usage) == solved
+
+
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+def test_rescore_adds_to_usage_already_spent_grading(
+    tmp_path: pathlib.Path, action: ScoreAction
+) -> None:
+    from inspect_ai.scorer import model_graded_qa
+
+    graded = _usage_eval(tmp_path, scorer=model_graded_qa(model=_grader()))
+    assert graded.samples is not None
+    solved = _tokens(graded.samples[0].model_usage)["mockllm/model"]
+
+    once = score(graded, model_graded_qa(model=_grader(30)), action=action)
+    twice = score(once, model_graded_qa(model=_grader(30)), action=action)
+
+    # usage is spend: an overwrite drops scores, not the tokens spent on them
+    assert twice.samples is not None
+    sample = twice.samples[0]
+    expected = {"mockllm/model": solved, GRADER: 160}
+    assert _tokens(sample.model_usage) == expected
+    assert _tokens(twice.stats.model_usage) == expected
+    # each score event has the usage at the time of its score
+    event_usage = [_tokens(e.model_usage)[GRADER] for e in _score_events(sample)]
+    assert sorted(event_usage) == ([100, 130, 160] if action == "append" else [160])
+
+
+def test_rescore_without_model_calls_leaves_usage_unchanged(
+    tmp_path: pathlib.Path,
+) -> None:
+    from inspect_ai.scorer import model_graded_qa
+
+    # a log graded by a model bound to a role has usage by model and by role
+    log = _usage_eval(
+        tmp_path, scorer=model_graded_qa(), model_roles={"grader": _grader()}
+    )
+    log = read_eval_log(log.location)
+    assert log.samples is not None
+    assert list(log.samples[0].role_usage) == ["grader"]
+
+    rescored = score(log, match(), action="append")
+
+    assert rescored.samples is not None
+    sample, before = rescored.samples[0], log.samples[0]
+    assert sample.model_usage == before.model_usage
+    assert sample.role_usage == before.role_usage
+    assert rescored.stats.model_usage == log.stats.model_usage
+    assert rescored.stats.role_usage == log.stats.role_usage
+    assert _score_events(sample)[-1].model_usage == before.model_usage
+    assert _score_events(sample)[-1].role_usage == before.role_usage
+
+
+@pytest.mark.parametrize("bound", ["model_role", "get_model_role"])
+def test_rescore_records_role_usage_of_grader_bound_to_a_role(
+    tmp_path: pathlib.Path, bound: str
+) -> None:
+    from inspect_ai.model import get_model
+    from inspect_ai.scorer import model_graded_qa
+
+    @scorer(metrics=[accuracy()])
+    def role_grader() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            output = await get_model(role="grader").generate(state.input_text)
+            return Score(value=output.completion)
+
+        return score
+
+    graders = {"grader": _grader()}
+    scorer_ = model_graded_qa(model_role="grader") if bound == "model_role" else None
+    in_eval = _usage_eval(
+        tmp_path, scorer=scorer_ or role_grader(), model_roles=graders
+    )
+    plain = _usage_eval(tmp_path)
+
+    rescored = score(plain, scorer_ or role_grader(), model_roles=graders)
+
+    assert rescored.samples is not None and in_eval.samples is not None
+    sample = rescored.samples[0]
+    assert _tokens(sample.role_usage) == {"grader": 100}
+    assert _tokens(sample.role_usage) == _tokens(in_eval.samples[0].role_usage)
+    assert _tokens(_score_events(sample)[-1].role_usage) == {"grader": 100}
+    assert _tokens(rescored.stats.role_usage) == {"grader": 100}
+    assert _tokens(rescored.stats.role_usage) == _tokens(in_eval.stats.role_usage)
+    assert _tokens(sample.model_usage)[GRADER] == 100
+
+
+def _usage_log(stored: list[dict[str, int]]) -> EvalLog:
+    """A log whose samples record the given total tokens by model."""
+    from inspect_ai.log._log import (
+        EvalConfig,
+        EvalDataset,
+        EvalPlan,
+        EvalSpec,
+        EvalStats,
+    )
+
+    samples = [
+        EvalSample(
+            id=i,
+            epoch=1,
+            input=f"sample {i}",
+            target="C",
+            messages=[ChatMessageUser(content=f"sample {i}")],
+            output=ModelOutput.from_content("mockllm/model", "answer"),
+            model_usage={
+                name: ModelUsage(total_tokens=tokens) for name, tokens in usage.items()
+            },
+        )
+        for i, usage in enumerate(stored)
+    ]
+    stats: dict[str, ModelUsage] = {}
+    for usage in stored:
+        for name, tokens in usage.items():
+            stats[name] = stats.get(name, ModelUsage()) + ModelUsage(
+                total_tokens=tokens
+            )
+    return EvalLog(
+        version=2,
+        status="success",
+        eval=EvalSpec(
+            created="2025-01-01T00:00:00Z",
+            task="test_task",
+            task_id="test",
+            run_id="test-run",
+            dataset=EvalDataset(),
+            model="mockllm/model",
+            config=EvalConfig(),
+        ),
+        plan=EvalPlan(name="test", config=GenerateConfig()),
+        stats=EvalStats(model_usage=stats),
+        samples=samples,
+    )
+
+
+@scorer(metrics=[accuracy()])
+def _grading_scorer(grader: Model) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=(await grader.generate(state.input_text)).completion)
+
+    return score
+
+
+async def test_rescore_sample_with_no_usage_records_only_grader_usage() -> None:
+    log = _usage_log([{}])
+
+    scored = await score_async(log, _grading_scorer(_grader()))
+
+    assert scored.samples is not None
+    sample = scored.samples[0]
+    assert _tokens(sample.model_usage) == {GRADER: 100}
+    assert sample.role_usage == {}
+    assert _tokens(_score_events(sample)[0].model_usage) == {GRADER: 100}
+    assert _tokens(scored.stats.model_usage) == {GRADER: 100}
+    assert scored.stats.role_usage == {}
+
+
+async def test_rescore_usage_of_concurrent_samples_is_kept_apart() -> None:
+    from inspect_ai.model import get_model
+
+    stored = [{"mockllm/model": 1}, {"mockllm/model": 2}, {"mockllm/model": 3}]
+    all_grading = anyio.Event()
+    grading: list[str] = []
+
+    async def output(input: list[Any], *_: Any) -> ModelOutput:
+        # each sample's grader call waits until every sample has seeded its
+        # usage and called the grader, then reports 10x the sample's number
+        sample = int(input[-1].text.split()[-1])
+        grading.append(input[-1].text)
+        if len(grading) == len(stored):
+            all_grading.set()
+        await all_grading.wait()
+        reply = ModelOutput.from_content(GRADER, "C")
+        reply.usage = ModelUsage(total_tokens=10 * (sample + 1))
+        return reply
+
+    grader = get_model(GRADER, custom_outputs=output)
+    with anyio.fail_after(30):
+        scored = await score_async(_usage_log(stored), _grading_scorer(grader))
+
+    assert scored.samples is not None
+    assert len(grading) == 3
+    for i, sample in enumerate(scored.samples):
+        expected = {"mockllm/model": i + 1, GRADER: 10 * (i + 1)}
+        assert _tokens(sample.model_usage) == expected
+        assert _tokens(_score_events(sample)[0].model_usage) == expected
+    assert _tokens(scored.stats.model_usage) == {"mockllm/model": 6, GRADER: 60}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_score_command_persists_grader_usage(
+    tmp_path: pathlib.Path, stream: bool, fresh_display: None
+) -> None:
+    from click.testing import CliRunner
+
+    from inspect_ai import eval as inspect_eval
+    from inspect_ai._cli.score import score_command
+
+    log = inspect_eval(
+        Task(dataset=[Sample(input=f"{i}+{i}?", target=str(2 * i)) for i in range(3)]),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log.samples is not None
+    output = tmp_path / "scored.eval"
+    args = [log.location, "--scorer", "model_graded_qa", "--action", "append"]
+    args += ["--model-role", f"grader={GRADER}", "--output-file", str(output)]
+    result = CliRunner().invoke(
+        score_command, [*args, "--display", "none", *(["--stream"] if stream else [])]
+    )
+    assert result.exit_code == 0, result.output
+
+    scored = read_eval_log(str(output))
+    assert scored.samples is not None
+    graded: list[int] = []
+    solved_by_id = {s.id: _tokens(s.model_usage) for s in log.samples}
+    assert len(scored.samples) == len(solved_by_id)
+    for sample in scored.samples:
+        tokens = _tokens(sample.model_usage)
+        graded.append(tokens.pop(GRADER))
+        assert graded[-1] > 0
+        assert tokens == solved_by_id[sample.id]
+        assert _tokens(sample.role_usage) == {"grader": graded[-1]}
+    summaries = read_eval_log_sample_summaries(str(output))
+    assert {(s.id, s.epoch): _tokens(s.model_usage) for s in summaries} == {
+        (s.id, s.epoch): _tokens(s.model_usage) for s in scored.samples
+    }
+    solved = _tokens(log.stats.model_usage)
+    assert _tokens(scored.stats.model_usage) == {**solved, GRADER: sum(graded)}
+    assert _tokens(scored.stats.role_usage) == {"grader": sum(graded)}

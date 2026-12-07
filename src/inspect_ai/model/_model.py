@@ -4076,8 +4076,8 @@ def init_model_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None
         model_usage_context_var.set({})
 
 
-def init_sample_model_usage() -> None:
-    sample_model_usage_context_var.set({})
+def init_sample_model_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:
+    sample_model_usage_context_var.set({} if initial_usage is None else initial_usage)
 
 
 def init_sample_model_data() -> None:
@@ -4098,8 +4098,8 @@ def init_role_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:
         role_usage_context_var.set({})
 
 
-def init_sample_role_usage() -> None:
-    sample_role_usage_context_var.set({})
+def init_sample_role_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:
+    sample_role_usage_context_var.set({} if initial_usage is None else initial_usage)
 
 
 _dispatch_guard: ContextVar[Callable[[], None] | None] = ContextVar(

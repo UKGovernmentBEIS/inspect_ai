@@ -91,6 +91,10 @@ inspect score ./logs/2024-02-23_task_gpt-4_TUhnCn473c6.eval --scorer custom_scor
 
 With `--action overwrite`, the log's task-level metrics are rebuilt and applied to the new scores, before any sample is scored. When you score with your own scorer (`--scorer`, or the `score()` function) they are rebuilt without importing the log's task file, and metric options that would create a model or an object other than a metric or reducer are refused. If the log's metrics can't be rebuilt this way, scoring fails with an error naming the metric. Pass `--metric` (or `metrics` to `score()`) to use your own metrics instead. When you rescore with the log's own scorers (no `--scorer`), the log's metrics are rebuilt as recorded.
 
+### Model Usage
+
+When a scorer calls a model while rescoring (with `inspect score` or the `score()` function), for example a model grader, the tokens it uses are added to each sample's model usage (and role usage, for a model bound to a role), to the usage its score events record, and to the log's total usage, as they are when scoring during an eval. Recorded usage is not removed: rescoring a log again, or with `--action overwrite`, adds the new usage to what the log already records.
+
 ## Score Function
 
 You can also use the `score()` function in your Python code to score evaluation logs. For example, if you are exploring the performance of different scorers, you might find it more useful to call the `score()` function using varying scorers or scorer options. For example:

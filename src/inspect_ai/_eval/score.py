@@ -16,7 +16,6 @@ from typing import (
     Literal,
     NamedTuple,
     Sequence,
-    Tuple,
     cast,
 )
 
@@ -74,8 +73,20 @@ from inspect_ai.log._resolve import rebind_sample_timelines
 from inspect_ai.log._score import _find_scorers_span
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
-from inspect_ai.model._model import Model, ModelRoles, get_model
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    init_model_usage,
+    init_role_usage,
+    init_sample_model_usage,
+    init_sample_role_usage,
+    sample_model_usage,
+    sample_role_usage,
+    set_model_usage,
+)
 from inspect_ai.model._model_config import model_roles_config_to_model_roles
+from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.scorer import Metric, Scorer, Target
 from inspect_ai.scorer._metric import SampleScore, Score
@@ -417,6 +428,7 @@ async def score_async(
     with display_manager().progress(total=total_samples) as p:
         scorer_names: list[str] | None = None
         scores: list[dict[str, SampleScore] | None] = [None] * total_samples
+        scoring_usage: list[ScoringUsage | None] = [None] * total_samples
         # tally the per-sample error state as we go so an overwrite can restate
         # completed_samples exactly rather than falling back to len(scores)
         sample_completed: list[bool] = [False] * total_samples
@@ -437,7 +449,7 @@ async def score_async(
                 # We need to capture the the full sample score here
                 # since the sample score carries the scorer name that generated
                 # it (so using sample.scores directly isn't enough)
-                sample_score, names = await _run_score_task(
+                sample_scoring = await _run_score_task(
                     log,
                     sample,
                     resolved_scorers,
@@ -446,9 +458,12 @@ async def score_async(
                     action,
                     score_names=score_names,
                 )
+                sample_score = sample_scoring.scores
+                names = sample_scoring.scorer_names
 
             assert sample.scores is not None
             scores[idx_sample] = sample_score
+            scoring_usage[idx_sample] = sample_scoring.usage
             sample_completed[idx_sample] = sample.error is None
             if scorer_names is None:
                 scorer_names = names
@@ -460,6 +475,13 @@ async def score_async(
                 for idx_sample in range(total_samples)
             )
         )
+
+        # the tokens spent scoring were spent on this log, whatever the action
+        for usage in filter(None, scoring_usage):
+            for name, model_usage in usage.model_usage.items():
+                set_model_usage(name, model_usage, log.stats.model_usage)
+            for role, role_usage in usage.role_usage.items():
+                set_model_usage(role, role_usage, log.stats.role_usage)
 
         # resolve the scorer metrics onto the scorers
         resolved_scorers = resolve_scorer_metrics(resolved_scorers, log_metrics) or []
@@ -617,6 +639,45 @@ def task_state_from_sample(
     return SampleTaskState(state=state, target=target, sample=resolved_sample)
 
 
+class ScoringUsage(NamedTuple):
+    """Usage of the model calls made while scoring one sample."""
+
+    model_usage: dict[str, ModelUsage]
+    """Usage by model."""
+
+    role_usage: dict[str, ModelUsage]
+    """Usage by model role."""
+
+
+class SampleScoring(NamedTuple):
+    """The result of scoring one sample of a log."""
+
+    scores: dict[str, SampleScore]
+    """The scores added by this pass, keyed by score name."""
+
+    scorer_names: list[str]
+    """Score names of the scorers run, in order."""
+
+    usage: ScoringUsage
+    """Usage of the scorers' model calls."""
+
+
+def init_scoring_usage(sample: EvalSample) -> ScoringUsage:
+    """Bind the usage accumulators for scoring a logged sample.
+
+    The sample's usage is seeded with what it already recorded, so its score
+    events carry its cumulative usage, as they do when scoring in an eval. The
+    returned usage collects only the scorers' calls (the eval-level usage of
+    this scoring context), to be added to the log's stats.
+    """
+    usage = ScoringUsage(model_usage={}, role_usage={})
+    init_model_usage(usage.model_usage)
+    init_role_usage(usage.role_usage)
+    init_sample_model_usage(dict(sample.model_usage))
+    init_sample_role_usage(dict(sample.role_usage))
+    return usage
+
+
 async def _run_score_task(
     log_header: EvalLog,
     sample: EvalSample,
@@ -625,7 +686,7 @@ async def _run_score_task(
     model_roles: dict[str, Model | list[Model]],
     action: ScoreAction,
     score_names: list[str] | None = None,
-) -> Tuple[dict[str, SampleScore], list[str]]:
+) -> SampleScoring:
     state, target, resolved_sample = task_state_from_sample(
         sample,
         model=model,
@@ -633,6 +694,7 @@ async def _run_score_task(
         model_roles=model_roles,
         append_scores=action == "append",
     )
+    scoring_usage = init_scoring_usage(sample)
 
     if state.scores is None:
         state.scores = {}
@@ -705,8 +767,8 @@ async def _run_score_task(
                             scorer_args=registry_params(scorer)
                             if has_registry_params(scorer)
                             else None,
-                            model_usage=resolved_sample.model_usage or None,
-                            role_usage=resolved_sample.role_usage or None,
+                            model_usage=sample_model_usage() or None,
+                            role_usage=sample_role_usage() or None,
                         )
                     )
 
@@ -738,10 +800,12 @@ async def _run_score_task(
 
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)
+    sample.model_usage = sample_model_usage()
+    sample.role_usage = sample_role_usage()
 
     # return the actual sample scorers and scorer names that
     # were used to generate this set of scores
-    return results, scorer_names
+    return SampleScoring(scores=results, scorer_names=scorer_names, usage=scoring_usage)
 
 
 TRUST_LOG_OPT_IN = (
