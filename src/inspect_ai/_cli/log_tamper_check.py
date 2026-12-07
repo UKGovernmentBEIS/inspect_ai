@@ -82,13 +82,15 @@ def tamper_check_command(
             f"not_logged {key}: Closed, not in the .eval file: the eval stopped "
             "before it logged the sample."
         )
-    for key in report.inconclusive:
+    for key in report.inconclusive_evals:
+        click.echo(
+            f"inconclusive {key}: No eval closing record: the eval stopped, "
+            "or its closing write failed."
+        )
+    for key in report.inconclusive_samples:
         click.echo(
             f"inconclusive {key}: Stopped before completion, or not in the .eval "
             "file of a stopped eval."
-            if "/" in key
-            else f"inconclusive {key}: No eval closing record: the eval stopped, "
-            "or its closing write failed."
         )
     for eval_id, later_ids in report.prior_without_file.items():
         for later_id in later_ids:
@@ -117,12 +119,11 @@ def tamper_check_command(
     )
     if report.findings:
         raise PrerequisiteError(f"{summary}\nEvidence of tampering detected.")
-    samples = sum("/" in key for key in report.inconclusive)
     counts = [
         f"{n} {noun}{'s' if n != 1 else ''}"
         for n, noun in [
-            (len(report.inconclusive) - samples, "eval"),
-            (samples, "sample"),
+            (len(report.inconclusive_evals), "eval"),
+            (len(report.inconclusive_samples), "sample"),
         ]
         if n
     ]

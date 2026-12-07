@@ -708,7 +708,8 @@ def test_supported_setup_failed_write_stops_or_is_inconclusive(
         case "sample":
             eval_id = evals[failure.eval]
             assert not completed
-            assert report.inconclusive == [f"{eval_id}/s0.1"], report
+            assert report.inconclusive_evals == [], report
+            assert report.inconclusive_samples == [f"{eval_id}/s0.1"], report
             log = _eval_log(log_dir, eval_id)
             assert log.status == "error"
             assert log.error and "refused" in log.error.message, log.error
@@ -717,7 +718,8 @@ def test_supported_setup_failed_write_stops_or_is_inconclusive(
         case "eval":
             eval_id = evals[failure.eval]
             assert completed
-            assert report.inconclusive == [eval_id], report
+            assert report.inconclusive_evals == [eval_id], report
+            assert report.inconclusive_samples == [], report
             assert any(
                 r.levelname == "WARNING"
                 and f"refused {eval_id}/{CLOSING}" in r.getMessage()
@@ -725,7 +727,8 @@ def test_supported_setup_failed_write_stops_or_is_inconclusive(
             )
         case "rescore":
             assert not completed
-            assert report.inconclusive == [], report
+            assert report.inconclusive_evals == [], report
+            assert report.inconclusive_samples == [], report
 
 
 @solver
@@ -1247,10 +1250,9 @@ def test_eval_set_retry_settles_stopped_sample(
     )
     assert exited.returncode == 17, exited.stderr
     (crashed_id,) = tamper_check(evalhost_env, log_dir).evals
-    assert tamper_check(evalhost_env, log_dir).inconclusive == [
-        crashed_id,
-        f"{crashed_id}/s1.1",
-    ]
+    report = tamper_check(evalhost_env, log_dir)
+    assert report.inconclusive_evals == [crashed_id]
+    assert report.inconclusive_samples == [f"{crashed_id}/s1.1"]
 
     (tmp_path / "crash").unlink()
     succeeded, _ = eval_set(
@@ -4294,7 +4296,7 @@ def test_failed_write_stops_eval_whatever_fail_on_error(
 
     report = tamper_check(evalhost_env, tmp_path)
     assert report.findings == []
-    assert f"{evals[0]}/s0.1" in report.inconclusive
+    assert f"{evals[0]}/s0.1" in report.inconclusive_samples
 
 
 @pytest.mark.parametrize("cancel_in", ["teardown", "put"])

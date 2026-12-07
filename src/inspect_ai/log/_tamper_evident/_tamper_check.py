@@ -129,12 +129,13 @@ class TamperCheckReport(BaseModel):
     """Closed samples not in the .eval file of a stopped eval (one with no
     eval closing record and a .eval file still "started"): the eval stopped
     before it logged them. Listed, not findings."""
-    inconclusive: list[str] = []
-    """Evals (``<eval-id>``) and samples (``<eval-id>/<sample-id>.<epoch>``)
-    the check cannot settle, unless a later retry of the eval closed them. An
-    eval: no eval closing record (it stopped, or the closing write failed). A
-    sample: stopped before completion (no closed attempt in its eval), or
-    ``not_logged``. Not findings."""
+    inconclusive_evals: list[str] = []
+    """Evals with no eval closing record (they stopped, or the closing write
+    failed) that no later retry of the eval closed. Not findings."""
+    inconclusive_samples: list[str] = []
+    """Samples (``<eval-id>/<sample-id>.<epoch>``) that stopped before
+    completion (no closed attempt in their eval), or are ``not_logged``, that
+    no later retry of the eval closed. Not findings."""
     prior_without_file: dict[str, list[str]] = {}
     """Evals with no .eval file, with the later evals that name each one as
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
@@ -338,23 +339,19 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
         not_logged=[
             key for cs in compared.values() for c in cs for key in c.not_logged
         ],
-        inconclusive=sorted(
-            [
-                *(
-                    eval_id
-                    for eval_id, e in stored.items()
-                    if e.nonce is not None
-                    and e.closing is None
-                    and not _closed_by_retry(
-                        stored, eval_id, lambda later: later.closing is not None
-                    )
-                ),
-                *(
-                    f"{eval_id}/{sample_part}"
-                    for eval_id, sample_part in unsettled
-                    if not _closed_by_retry(stored, eval_id, _closes(sample_part))
-                ),
-            ]
+        inconclusive_evals=sorted(
+            eval_id
+            for eval_id, e in stored.items()
+            if e.nonce is not None
+            and e.closing is None
+            and not _closed_by_retry(
+                stored, eval_id, lambda later: later.closing is not None
+            )
+        ),
+        inconclusive_samples=sorted(
+            f"{eval_id}/{sample_part}"
+            for eval_id, sample_part in unsettled
+            if not _closed_by_retry(stored, eval_id, _closes(sample_part))
         ),
         prior_without_file={
             eval_id: c.named_by
