@@ -74,6 +74,14 @@ def test_claude_47_reasoning_effort_emits_adaptive_output_config():
     }
 
 
+@pytest.mark.parametrize("family", ["anthropic.claude-sonnet-4.5", "claude-4-5-sonnet"])
+def test_bedrock_reads_a_gateway_spelling_of_a_claude_family(family: str) -> None:
+    """A family name as `set_model_info` may register it is the release it names."""
+    api = _make_api(family)
+    config = GenerateConfig(reasoning_effort="high", max_tokens=32_000)
+    assert api.reasoning_config(config)["thinking"]["type"] == "enabled"
+
+
 def test_claude_46_reasoning_effort_emits_adaptive():
     api = _make_api(CLAUDE_46)
     config = GenerateConfig(reasoning_effort="medium")
@@ -215,6 +223,64 @@ def test_gpt_oss_reasoning_effort_clamped_to_low_medium_high(
     """gpt-oss accepts only low/medium/high; 'none' sends nothing (#5933)."""
     api = _make_api(GPT_OSS)
     assert api.reasoning_config(GenerateConfig(reasoning_effort=effort)) == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,expected",
+    [
+        ("us.openai.gpt-5.6-sol", "none", "none"),
+        ("us.openai.gpt-5.6-sol", "low", "low"),
+        ("us.openai.gpt-5.6-sol", "medium", "medium"),
+        ("us.openai.gpt-5.6-sol", "high", "high"),
+        ("us.openai.gpt-5.6-sol", "xhigh", "xhigh"),
+        ("us.openai.gpt-5.6-sol", "max", "max"),
+        # Converse rejects `minimal` for every GPT model it serves
+        ("us.openai.gpt-5.6-sol", "minimal", "low"),
+        # `max` arrived with GPT-5.6
+        ("us.openai.gpt-5.5", "max", "xhigh"),
+        ("us.openai.gpt-5.4", "max", "xhigh"),
+        ("global.openai.gpt-6.2-sol", "max", "max"),
+        ("us.openai.gpt-6-luna", "none", "none"),
+    ],
+)
+def test_gpt_reasoning_effort_sent_as_reasoning_effort(
+    model_name: str,
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    expected: str,
+) -> None:
+    api = _make_api(model_name)
+    config = GenerateConfig(reasoning_effort=effort)
+    assert api.reasoning_config(config) == {"reasoning": {"effort": expected}}
+
+
+def test_gpt_reasoning_effort_unset_sends_nothing() -> None:
+    assert _make_api("us.openai.gpt-5.6-sol").reasoning_config(GenerateConfig()) == {}
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "us.openai.gpt-6-astra",
+        "us.openai.gpt-6.1-sol",
+        "us.openai.gpt-6.2-astra",
+        "global.openai.gpt-6.2-sol",
+    ],
+)
+def test_gpt_that_always_reasons_ignores_none_with_warning(
+    model_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """These models reject `none`, so it is not sent."""
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.bedrock.warn_once",
+        lambda _logger, message: warnings.append(message),
+    )
+    api = _make_api(model_name)
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="none")) == {}
+    assert len(warnings) == 1 and model_name in warnings[0]
+    assert api.reasoning_config(GenerateConfig(reasoning_effort="low")) == {
+        "reasoning": {"effort": "low"}
+    }
 
 
 # --- reasoning_effort + reasoning_tokens precedence -----------------------
@@ -1002,3 +1068,45 @@ async def test_claude_sampling_params_dropped_when_rejected(
     inference = await _inference_config(model, config.merge(sampling))
     assert ("temperature" in inference) is sampling_sent
     assert ("topP" in inference) is sampling_sent
+
+
+@pytest.mark.anyio
+@skip_if_trio
+@skip_if_no_bedrock
+async def test_bedrock_gpt_reasoning_effort_none_turns_reasoning_off() -> None:
+    """Converse reads the field: this problem takes over 1,000 output tokens at the default effort."""
+    model = get_model(
+        "bedrock/us.openai.gpt-5.6-sol",
+        config=GenerateConfig(reasoning_effort="none"),
+    )
+    output = await model.generate(
+        "Count the ordered triples (a, b, c) of positive integers with a < b < c, "
+        "a + b + c = 60, gcd(a, b, c) = 1 and abc divisible by 7. "
+        "Reply with only the number."
+    )
+    assert output.usage is not None and output.usage.output_tokens < 100
+
+
+@pytest.mark.anyio
+@skip_if_trio
+@skip_if_no_bedrock
+@pytest.mark.parametrize(
+    "model_name,effort",
+    [
+        ("us.openai.gpt-5.6-sol", "none"),
+        ("us.openai.gpt-5.6-sol", "minimal"),
+        ("us.openai.gpt-5.6-sol", "max"),
+        ("us.openai.gpt-5.4", "max"),
+        ("us.openai.gpt-6.2-sol", "none"),
+    ],
+)
+async def test_bedrock_gpt_reasoning_effort_accepted(
+    model_name: str, effort: Literal["none", "minimal", "max"]
+) -> None:
+    """Converse accepts what the provider sends at the edges of each model's range."""
+    model = get_model(
+        f"bedrock/{model_name}",
+        config=GenerateConfig(reasoning_effort=effort),
+    )
+    output = await model.generate("Reply with the single word: ok")
+    assert output.completion
