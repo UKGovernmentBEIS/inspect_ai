@@ -234,6 +234,12 @@ class ReviewingSidecar(StandInSidecar):
     The headers arrive, including the sidecar's `x-sentinel-failed-try`. The
     connection fails before the whole body does.
     """
+    error_cut_off_quietly: bool = False
+    """Whether a cut-off error's body ends without a connection error.
+
+    Some SDKs, such as anthropic's since 2.18, report a cut-off error response
+    this way: the error for its status, with the part of the body that arrived.
+    """
     pending_reviews_lost: int = 0
     """How many "pending review" answers are lost with their connection, from the first.
 
@@ -528,7 +534,9 @@ class ReviewingSidecar(StandInSidecar):
             if self.error_cut_off > 0:
                 self.error_cut_off -= 1
                 return httpx2.Response(
-                    failed.status_code, headers=failed.headers, stream=_CutOff()
+                    failed.status_code,
+                    headers=failed.headers,
+                    stream=_CutOff(quietly=self.error_cut_off_quietly),
                 )
             return failed
         if (
@@ -841,10 +849,15 @@ class ReviewingSidecar(StandInSidecar):
 
 
 class _CutOff(httpx2.AsyncByteStream):
-    # a response body whose connection fails part way through
+    # a response body whose connection fails part way through, raising a
+    # connection error or, `quietly`, just ending
+    def __init__(self, quietly: bool = False) -> None:
+        self._quietly = quietly
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
         yield b'{"type": "err'
-        raise httpx2.ReadError("The connection was lost.")
+        if not self._quietly:
+            raise httpx2.ReadError("The connection was lost.")
 
 
 _AT_THE_REPLY = ("tool_call", "model_output")
@@ -2568,8 +2581,11 @@ def test_the_sidecars_own_refusal_read_as_a_reply_is_not_used_as_the_result(
     assert event.output.stop_reason != "model_length"
 
 
+@pytest.mark.parametrize(
+    "quietly", [False, True], ids=["connection_error", "short_body"]
+)
 def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, quietly: bool
 ) -> None:
     Person("approve").install(monkeypatch)
     # The provider answers the resend with a 403. Inspect's first fetch of
@@ -2580,6 +2596,7 @@ def test_a_fetch_of_the_providers_error_that_fails_part_way_is_tried_again(
         turns=[Turn(status=403)],
         error_hidden_by_pending_review=True,
         error_cut_off=1,
+        error_cut_off_quietly=quietly,
     )
 
     sample = _sample(

@@ -442,9 +442,28 @@ def _failed_try_number(error: BaseException) -> int | None:
     # on the error's response gives the number. None for anything else: the
     # sidecar's own refusal, or an error with no complete response, such as a
     # connection that failed part way.
-    return _failed_try_number_in(
-        getattr(getattr(error, "response", None), "headers", None)
-    )
+    response = getattr(error, "response", None)
+    if _body_was_cut_off(response):
+        return None
+    return _failed_try_number_in(getattr(response, "headers", None))
+
+
+def _body_was_cut_off(response: Any) -> bool:
+    # Whether fewer bytes of the body arrived than the response's
+    # `content-length`. Some SDKs, such as anthropic's since 2.18, raise an
+    # error response whose connection failed with the part of the body that
+    # arrived, and its headers, including the sidecar's, are complete. False
+    # if the response gives no length.
+    try:
+        length = int(response.headers["content-length"])
+        # Bytes as they arrived, before decoding, as `content-length` counts
+        # them. A response made with its whole body counts none, so its body
+        # is measured instead.
+        received = response.num_bytes_downloaded or len(response.content)
+        return isinstance(received, int) and received < length
+    except (KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        # no response, no length, or a body never read (`ResponseNotRead`)
+        return False
 
 
 def _failed_try_number_in(headers: Any) -> int | None:
