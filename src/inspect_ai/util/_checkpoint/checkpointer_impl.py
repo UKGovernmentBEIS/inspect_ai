@@ -181,7 +181,7 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
                     },
                 )
             )
-            # only a resume checks limits, so `spent` is never left unraised
+            # only a resume checks limits, so `spent` is never set outside this branch
             if spent is not None:
                 raise spent
         self._cached = _EnteredCheckpointer(

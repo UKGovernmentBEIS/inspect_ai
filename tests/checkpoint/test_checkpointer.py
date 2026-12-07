@@ -1888,7 +1888,7 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
 
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
     hydration.host.sample_runtime = payload
-    on_resume = AsyncMock()
+    on_resume = AsyncMock(return_value=None)
     setup = _CheckpointerSetup(
         config=ResolvedCheckpointConfig(
             trigger=TurnInterval(every=1), on_resume=on_resume
@@ -1906,6 +1906,10 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
             "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
             return_value=hydration,
         ),
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
         pytest.raises(LimitExceededError) as exc_info,
     ):
         await setup.__aenter__()
@@ -1916,7 +1920,7 @@ async def test_resume_over_limit_raises(tmp_path: Path) -> None:
     assert isinstance(limit, SampleLimitEvent) and limit.type == "token"
     assert isinstance(resume, InfoEvent) and resume.source == "checkpoint"
     assert resume.data == {"event": "resume", "attempt": "resume", "report": None}
-    on_resume.assert_not_awaited()
+    on_resume.assert_not_called()
     setup.close()
 
 
