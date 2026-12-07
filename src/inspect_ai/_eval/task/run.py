@@ -3722,19 +3722,11 @@ async def _task_run_sample_attempt(
                             # timeout during scoring will result in an ordinary sample error
                             with create_time_limit(scoring_time_limit):
                                 # score on success, or when score_on_error is on
-                                # for the final attempt (no retries left, not
-                                # cancelled); never after a failed store write,
-                                # also one the solver caught
-                                if not (
-                                    sample_record_writer is not None
-                                    and sample_record_writer.failed
-                                ) and (
-                                    failure is None
-                                    or (
-                                        score_on_error
-                                        and attempt.retries_remaining == 0
-                                        and isinstance(failure, _AttemptError)
-                                    )
+                                # for the final attempt (no retries left, not cancelled)
+                                if failure is None or (
+                                    score_on_error
+                                    and attempt.retries_remaining == 0
+                                    and isinstance(failure, _AttemptError)
                                 ):
                                     # once, even when the copy fails the sample
                                     monitor_state_copied = True
@@ -3873,21 +3865,11 @@ async def _task_run_sample_attempt(
             # TaskSource) once the completion block below has exited (see there)
             source_sample: EvalSample | None = None
 
-            # drain sample events for both completion and retry paths (before
-            # the tamper-evident store's shield below, so the store adds no shield
-            # to on_sample_event hooks; an attempt already ended by a cancel
-            # shields them, as without the store)
+            # complete the sample if there is no error or if there is no retry_on_error in play
             with anyio.CancelScope(shield=isinstance(failure, _AttemptCancel)):
+                # drain sample events for both completion and retry paths
                 await drain_sample_events()
 
-            # complete the sample if there is no error or if there is no retry_on_error in play
-            # (with the tamper-evident store on, also when the eval is cancelled,
-            # until the sample is logged: a sample stopped after its closing
-            # record and before it is logged gives a retry a tamper-check finding)
-            with anyio.CancelScope(
-                shield=isinstance(failure, _AttemptCancel)
-                or sample_record_writer is not None
-            ) as completion_scope:
                 outcome: _AttemptOutcome = _attempt_outcome(
                     failure=failure,
                     handled_interrupt=handled_interrupt,
@@ -3996,7 +3978,6 @@ async def _task_run_sample_attempt(
                         # a boundary in a scanner or hook below would add a
                         # record after the closing record
                         init_sample_record_writer(None)
-                        completion_scope.shield = isinstance(failure, _AttemptCancel)
                         await scan_eval_sample(
                             eval_sample,
                             scanner,

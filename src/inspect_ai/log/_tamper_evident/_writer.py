@@ -188,15 +188,11 @@ class SampleRecordWriter:
             rows=rows,
         )
         try:
-            # shielded: a cancel already pending would otherwise stop the put
-            # before it starts, after its sequence number was taken, and the
-            # cancelled sample could not then write its closing record
-            with anyio.CancelScope(shield=True):
-                await put(
-                    self._eval.store,
-                    self._ref.key(self._eval.eval_id, str(seq)),
-                    _body(record),
-                )
+            await put(
+                self._eval.store,
+                self._ref.key(self._eval.eval_id, str(seq)),
+                _body(record),
+            )
         except BaseException as ex:
             self._failure = self._failure or TamperEvidentStoreError(
                 f"An earlier write to the tamper-evident store failed for this sample: {ex}"

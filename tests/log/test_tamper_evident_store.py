@@ -145,7 +145,6 @@ from inspect_ai.log._tamper_evident._tamper_check import (
 from inspect_ai.log._tamper_evident._writer import (
     RESCORE_NONCE_ENV,
     EvalRecordWriter,
-    store_boundary,
 )
 from inspect_ai.model import (
     ChatMessage,
@@ -1365,9 +1364,8 @@ def test_retry_stops_reused_sample_not_logged(
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
     assert result.not_logged() == [f"{retry_id}/s1.1"], result.output
-    assert result.listed("inconclusive") == [retry_id, f"{retry_id}/s1.1"], (
-        result.output
-    )
+    assert result.stopped() == [retry_id], result.output
+    assert result.listed("inconclusive") == [f"{retry_id}/s1.1"], result.output
     assert (
         "No evidence of tampering, but 1 eval and 1 sample inconclusive."
         in result.output
@@ -1377,7 +1375,7 @@ def test_retry_stops_reused_sample_not_logged(
 def test_eval_set_retry_settles_stopped_sample(
     evalhost_env: MotoStore, tmp_path: Path, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """s1 writes a record and the host dies: the eval and s1 are inconclusive until eval_set's retry closes them."""
+    """s1 writes a record and the host dies: eval_set's retry closes s1, and the crashed eval stays inconclusive."""
     task_file = tmp_path / "crash_task.py"
     task_file.write_text(
         CRASH_TASK.replace(
@@ -1426,9 +1424,9 @@ def test_eval_set_retry_settles_stopped_sample(
     result = tamper_check_cli(evalhost_env, log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
-    assert f"{crashed_id}/s1.1/1" in result.stopped(), result.output
+    assert [crashed_id, f"{crashed_id}/s1.1/1"] == result.stopped(), result.output
     assert result.listed("inconclusive") == [], result.output
-    assert "\nNo evidence of tampering.\n" in result.output
+    assert "\nNo evidence of tampering, but 1 eval inconclusive.\n" in result.output
 
 
 @solver
@@ -1469,30 +1467,26 @@ def cancel_in_close_task(fail: str) -> Task:
     )
 
 
-@pytest.mark.parametrize("gated", ["2", CLOSING])
 def test_eval_retry_after_cancel_in_close_has_no_findings(
     evalhost_env: MotoStore,
     tmp_path: Path,
     tamper_check_cli: TamperCheckCli,
     monkeypatch: pytest.MonkeyPatch,
-    gated: str,
 ) -> None:
-    """s1 fails while s0, scored, writes its last record or its closing record.
+    """s1 fails while s0, scored, writes its closing record.
 
     That put finishes only after the eval's failure has cancelled s2, so the
-    cancellation reaches s0 after it, as when S3 is slow: before s0's closing
-    record, or before s0 is logged. It still cancels s0's sample end hook,
-    once s0 is logged. Then eval_retry.
+    cancellation reaches s0 after it, as when S3 is slow: s0 is not logged,
+    and the eval closing record does not list it, so it is `not_logged`, not
+    `missing_sample`. Then eval_retry runs s0 again.
     """
     monkeypatch.setitem(cancel_gates, "s0_closing", threading.Event())
     monkeypatch.setitem(cancel_gates, "s2_waiting", threading.Event())
     monkeypatch.setitem(cancel_gates, "cancelled", threading.Event())
-    monkeypatch.setitem(cancel_gates, "s0_hook", threading.Event())
-    monkeypatch.setitem(cancel_gates, "hook_timed_out", threading.Event())
     write = S3Store.write
 
     def gated_write(self: S3Store, key: str, body: bytes) -> None:
-        if key.endswith(f"/s0.1/1/{gated}"):
+        if key.endswith(f"/s0.1/1/{CLOSING}"):
             cancel_gates["s0_closing"].set()
             assert cancel_gates["cancelled"].wait(timeout=30)
         write(self, key, body)
@@ -1500,20 +1494,17 @@ def test_eval_retry_after_cancel_in_close_has_no_findings(
     monkeypatch.setattr(S3Store, "write", gated_write)
     fail = tmp_path / "fail.json"
     fail.write_text("true")
-    hooks("stuck_sample_end", "Waits in s0's sample end hook.")(StuckSampleEndHook)
-    try:
-        log = eval(
-            cancel_in_close_task(str(fail)),
-            model="mockllm/model",
-            log_dir=str(tmp_path),
-            display="none",
-            max_samples=3,
-            tamper_evident_store=evalhost_env.url,
-        )[0]
-    finally:
-        del _registry["hooks:stuck_sample_end"]
+    log = eval(
+        cancel_in_close_task(str(fail)),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        max_samples=3,
+        tamper_evident_store=evalhost_env.url,
+    )[0]
     assert log.status == "error"
-    assert not cancel_gates["hook_timed_out"].is_set()
+    assert all(s.id != "s0" for s in log.samples or [])
+    first_id = log.eval.eval_id
 
     fail.write_text("false")
     log = eval_retry(
@@ -1527,7 +1518,9 @@ def test_eval_retry_after_cancel_in_close_has_no_findings(
     result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
-    assert "2 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
+    assert result.not_logged() == [f"{first_id}/s0.1/1"], result.output
+    assert result.listed("inconclusive") == [], result.output
+    assert "2 eval(s), 5 sample(s) compared, 0 finding(s)." in result.output
 
 
 @solver
@@ -1694,101 +1687,6 @@ def test_model_call_in_sample_end_hook_has_no_findings(
     result = tamper_check_cli(evalhost_env, tmp_path)
     assert result.exit_code == 0, result.output
     assert result.findings() == []
-
-
-@solver
-def boundary_after_cancel(path: str, first: bool) -> Solver:
-    """While the file holds true, s0 writes at a boundary with a cancel pending.
-
-    s0 waits in a worker thread until the eval's failure (s1) has cancelled
-    s2 (s1 raises only once s2 waits), then writes before (`first`) or after
-    its generate. The cancel reaches s0 at its next checkpoint, which is in
-    that write.
-    """
-
-    async def s0_boundary_after_cancel() -> None:
-        cancel_gates["s0_waiting"].set()
-        assert await anyio.to_thread.run_sync(cancel_gates["cancelled"].wait, 30)
-        await store_boundary()
-
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
-        failing = json.loads(Path(path).read_text())
-        if failing and first and state.sample_id == "s0":
-            await s0_boundary_after_cancel()
-        state = await generate(state)
-        if failing:
-            if state.sample_id == "s0":
-                await s0_boundary_after_cancel()
-            if state.sample_id == "s1":
-                assert await anyio.to_thread.run_sync(
-                    cancel_gates["s0_waiting"].wait, 30
-                )
-                assert await anyio.to_thread.run_sync(
-                    cancel_gates["s2_waiting"].wait, 30
-                )
-                raise RuntimeError("attempt fails")
-            if state.sample_id == "s2":
-                try:
-                    cancel_gates["s2_waiting"].set()
-                    await anyio.sleep_forever()
-                finally:
-                    cancel_gates["cancelled"].set()
-        return state
-
-    return solve
-
-
-@task
-def boundary_after_cancel_task(fail: str, first: bool) -> Task:
-    return Task(
-        dataset=[Sample(id=f"s{i}", input="hi", target="Default") for i in range(3)],
-        solver=boundary_after_cancel(fail, first),
-        scorer=includes(),
-    )
-
-
-@pytest.mark.parametrize("first", [True, False])
-def test_eval_retry_after_cancel_at_boundary_has_no_findings(
-    evalhost_env: MotoStore,
-    tmp_path: Path,
-    tamper_check_cli: TamperCheckCli,
-    monkeypatch: pytest.MonkeyPatch,
-    first: bool,
-) -> None:
-    """s1 fails, and s0 starts its first or a later record with the cancel pending.
-
-    The record is still written, so s0, cancelled, writes its closing record.
-    Then eval_retry.
-    """
-    monkeypatch.setitem(cancel_gates, "s0_waiting", threading.Event())
-    monkeypatch.setitem(cancel_gates, "s2_waiting", threading.Event())
-    monkeypatch.setitem(cancel_gates, "cancelled", threading.Event())
-    fail = tmp_path / "fail.json"
-    fail.write_text("true")
-    log = eval(
-        boundary_after_cancel_task(str(fail), first),
-        model="mockllm/model",
-        log_dir=str(tmp_path),
-        display="none",
-        max_samples=3,
-        tamper_evident_store=evalhost_env.url,
-    )[0]
-    assert log.status == "error"
-    assert log.error and "attempt fails" in log.error.message, log.error
-
-    fail.write_text("false")
-    log = eval_retry(
-        log,
-        log_dir=str(tmp_path),
-        display="none",
-        tamper_evident_store=evalhost_env.url,
-    )[0]
-    assert log.status == "success", log.error
-
-    result = tamper_check_cli(evalhost_env, tmp_path)
-    assert result.exit_code == 0, result.output
-    assert result.findings() == []
-    assert "2 eval(s), 6 sample(s) compared, 0 finding(s)." in result.output
 
 
 class StuckScoringHook(Hooks):
@@ -4228,13 +4126,13 @@ def test_remove_middle_record(
 def test_remove_eval_closing(
     clean_run: CleanRun, tamper_check_cli: TamperCheckCli
 ) -> None:
-    """The eval is listed as stopped and is inconclusive, though its samples closed."""
+    """The eval is listed once, as stopped, and is inconclusive, though its samples closed."""
     clean_run.store.remove_version(f"{clean_run.eval_id}/{CLOSING}")
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert result.exit_code == 0, result.output
     assert result.findings() == [], result.output
     assert result.stopped() == [clean_run.eval_id]
-    assert result.listed("inconclusive") == [clean_run.eval_id], result.output
+    assert result.listed("inconclusive") == [], result.output
     assert "\nNo evidence of tampering, but 1 eval inconclusive.\n" in result.output
 
 
@@ -4369,33 +4267,20 @@ def test_store_settings_checked_before_samples(
 
 
 @solver
-def catch_store_failure(then_sleep: bool = False) -> Solver:
-    """Generate, and carry on past a failed store write (with ``then_sleep``, into the time limit)."""
+def catch_store_failure() -> Solver:
+    """Generate, and carry on past a failed store write."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         try:
             return await generate(state)
         except TamperEvidentStoreError:
-            if then_sleep:
-                await anyio.sleep(30)
             return state
 
     return solve
 
 
-@scorer(metrics=[mean()])
-def count_scored(scored: list[str]) -> Scorer:
-    """Record each sample that is scored."""
-
-    async def score(state: TaskState, target: Target) -> Score:
-        scored.append(str(state.sample_id))
-        return Score(value=1)
-
-    return score
-
-
 @pytest.mark.parametrize("fail_on_error", [False, True])
-@pytest.mark.parametrize("agent", ["generate", "catch", "catch_then_time_limit"])
+@pytest.mark.parametrize("agent", ["generate", "catch"])
 def test_failed_write_stops_eval_whatever_fail_on_error(
     evalhost_env: MotoStore,
     tmp_path: Path,
@@ -4403,23 +4288,20 @@ def test_failed_write_stops_eval_whatever_fail_on_error(
     fail_on_error: bool,
     agent: str,
 ) -> None:
-    """A failed write of s0's records stops the eval, and s0 is not scored or logged.
+    """A failed write of s0's records stops the eval, and s0 is not logged.
 
     Whatever fail_on_error and retry_on_error say (one error in two samples
     does not trip False), with score_on_error on, and also when the solver
-    catches the error and returns or then hits its time limit.
+    catches the error and returns.
     """
     evals = refuse_puts(sample_write("1").refuse)
-    scored: list[str] = []
     log = eval(
         Task(
             dataset=[
                 Sample(id=f"s{i}", input="hi", target="Default") for i in range(2)
             ],
-            solver=generate()
-            if agent == "generate"
-            else catch_store_failure(then_sleep=agent == "catch_then_time_limit"),
-            scorer=count_scored(scored),
+            solver=generate() if agent == "generate" else catch_store_failure(),
+            scorer=includes(),
         ),
         model="mockllm/model",
         log_dir=str(tmp_path),
@@ -4427,17 +4309,76 @@ def test_failed_write_stops_eval_whatever_fail_on_error(
         fail_on_error=fail_on_error,
         score_on_error=True,
         retry_on_error=2,
-        time_limit=1 if agent == "catch_then_time_limit" else None,
         tamper_evident_store=evalhost_env.url,
     )[0]
     assert log.status == "error"
     assert log.error and f"refused {evals[0]}/s0.1/1/1" in log.error.message
-    assert "s0" not in scored
     assert all(s.id != "s0" for s in log.samples or [])
 
     report = tamper_check(evalhost_env, tmp_path)
     assert report.findings == []
     assert f"{evals[0]}/s0.1" in report.inconclusive_samples
+
+
+def test_lost_reply_to_closing_put_is_not_logged(
+    evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """s0's closing put reaches the store, but its reply is lost.
+
+    Botocore retries the put and gets 412, so the write fails and s0 is not
+    logged. The eval closing record does not list s0: tamper-check lists it
+    as not_logged and inconclusive, not missing_sample.
+    """
+    other = evalhost_env.client(evalhost_env.evalhost)
+    write = S3Store.write
+    lost: list[str] = []
+
+    def lose_reply(self: S3Store, key: str, body: bytes) -> None:
+        if key.endswith(f"/s0.1/1/{CLOSING}"):
+
+            def first_send_lands(request: Any, **_: Any) -> None:
+                if not lost:
+                    lost.append(key)
+                    other.put_object(
+                        Bucket=BUCKET, Key=self._key(key), Body=body, IfNoneMatch="*"
+                    )
+                    raise ReadTimeoutError(endpoint_url="moto")
+
+            self._client.meta.events.register(
+                "before-send.s3.PutObject", first_send_lands
+            )
+            try:
+                write(self, key, body)
+            finally:
+                self._client.meta.events.unregister(
+                    "before-send.s3.PutObject", first_send_lands
+                )
+        else:
+            write(self, key, body)
+
+    monkeypatch.setattr(S3Store, "write", lose_reply)
+    log = eval(
+        Task(
+            dataset=[Sample(id="s0", input="hi", target="Default")],
+            scorer=includes(),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )[0]
+    eval_id = log.eval.eval_id
+    assert lost == [f"{eval_id}/s0.1/1/{CLOSING}"]
+    assert log.status == "error"
+    assert log.error and "PreconditionFailed" in log.error.message, log.error
+    assert not log.samples
+    assert logged_samples(evalhost_env, eval_id) == []
+
+    report = tamper_check(evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.not_logged == [f"{eval_id}/s0.1/1"], report
+    assert report.inconclusive_samples == [f"{eval_id}/s0.1"], report
+    assert report.inconclusive_evals == [], report
 
 
 @pytest.mark.parametrize("cancel_in", ["teardown", "put"])

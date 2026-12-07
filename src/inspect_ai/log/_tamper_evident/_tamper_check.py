@@ -126,12 +126,14 @@ class TamperCheckReport(BaseModel):
     host stopped writing. Listed, not findings. Their records are still
     checked. A sample in a .eval file still needs a closed attempt."""
     not_logged: list[str] = []
-    """Closed samples not in the .eval file of a stopped eval (one with no
-    eval closing record and a .eval file still "started"): the eval stopped
-    before it logged them. Listed, not findings."""
+    """Closed samples not in the .eval file that the eval closing record does
+    not list as in it (or with no eval closing record): the eval stopped, or
+    the sample failed, after the sample's closing record and before it was
+    logged. Listed, not findings."""
     inconclusive_evals: list[str] = []
     """Evals with no eval closing record (they stopped, or the closing write
-    failed) that no later retry of the eval closed. Not findings."""
+    failed): the eval ids in ``stopped``. A later retry that closes does not
+    settle them. Not findings."""
     inconclusive_samples: list[str] = []
     """Samples (``<eval-id>/<sample-id>.<epoch>``) that stopped before
     completion (no closed attempt in their eval), or are ``not_logged``, that
@@ -345,18 +347,12 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
             n.key for cs in compared.values() for c in cs for n in c.not_logged
         ],
         inconclusive_evals=sorted(
-            eval_id
-            for eval_id, e in stored.items()
-            if e.nonce is not None
-            and e.closing is None
-            and not _closed_by_retry(
-                stored, eval_id, lambda later: later.closing is not None
-            )
+            eval_id for eval_id, e in stored.items() if eval_id in e.stopped
         ),
         inconclusive_samples=sorted(
             f"{eval_id}/{sample_part}"
             for eval_id, sample_part in unsettled
-            if not _closed_by_retry(stored, eval_id, _closes(sample_part))
+            if not _closed_by_retry(stored, eval_id, sample_part)
         ),
         prior_without_file={
             eval_id: c.named_by
@@ -529,7 +525,7 @@ def _read_eval(
 
 
 class _NotLogged(NamedTuple):
-    """A closed sample not in the .eval file of a stopped eval."""
+    """A closed sample not in the .eval file, not listed as in it."""
 
     key: str
     """``<eval-id>/<sample-id>.<epoch>/<attempt>``, as listed."""
@@ -589,14 +585,13 @@ def _compare_eval_file(
             )
         return _Compared(findings, 0, named_by)
 
-    status = read_eval_log(eval_file, header_only=True).status
-
-    # an eval stopped before it finished its .eval file (or its host
-    # stopped writing) may not have logged every sample it closed
+    # a sample closed in the store may stop before it is logged (a cancel,
+    # or a lost reply to its closing put); only one the eval closing record
+    # lists as in the .eval file is missing
     not_logged: list[_NotLogged] = []
 
     def missing_sample(message: str, key: str, sample_part: str) -> None:
-        if stored.closing is None and status == "started":
+        if stored.closing is None or sample_part not in stored.closing.logged:
             not_logged.append(_NotLogged(key, sample_part))
         else:
             finding("missing_sample", message, key)
@@ -745,20 +740,14 @@ def _compare_eval_file(
 
 
 def _closed_by_retry(
-    evals: Mapping[str, _StoredEval],
-    eval_id: str,
-    closed: Callable[[_StoredEval], bool],
+    evals: Mapping[str, _StoredEval], eval_id: str, sample_part: str
 ) -> bool:
-    """Whether a later eval whose prior-eval chain includes ``eval_id`` closed what ``closed`` tests."""
+    """Whether a later eval whose prior-eval chain includes ``eval_id`` closed the sample."""
     return any(
-        closed(e) and eval_id in _prior_evals(evals, e.prior_eval_id)
+        sample_part in e.final_attempts
+        and eval_id in _prior_evals(evals, e.prior_eval_id)
         for e in evals.values()
     )
-
-
-def _closes(sample_part: str) -> Callable[[_StoredEval], bool]:
-    """Whether an eval closed the sample (``<sample-id>.<epoch>``)."""
-    return lambda e: sample_part in e.final_attempts
 
 
 def _rescore_name(eval_id: str, rescore_id: str) -> str:

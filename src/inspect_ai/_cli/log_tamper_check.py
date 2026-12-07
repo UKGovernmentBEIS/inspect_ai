@@ -79,18 +79,12 @@ def tamper_check_command(
         )
     for key in report.not_logged:
         click.echo(
-            f"not_logged {key}: Closed, not in the .eval file: the eval stopped "
-            "before it logged the sample."
-        )
-    for key in report.inconclusive_evals:
-        click.echo(
-            f"inconclusive {key}: No eval closing record: the eval stopped, "
-            "or its closing write failed."
+            f"not_logged {key}: Closed, not in the .eval file: the eval stopped, "
+            "or the sample failed, before the sample was logged."
         )
     for key in report.inconclusive_samples:
         click.echo(
-            f"inconclusive {key}: Stopped before completion, or not in the .eval "
-            "file of a stopped eval."
+            f"inconclusive {key}: Stopped before completion, or closed and not logged."
         )
     for eval_id, later_ids in report.prior_without_file.items():
         for later_id in later_ids:

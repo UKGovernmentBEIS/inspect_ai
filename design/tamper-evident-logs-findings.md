@@ -171,14 +171,21 @@ The failure policy has one rule for a sample's records and one exception:
   error leaves the sample task, so the eval stops whatever `fail_on_error`
   and `score_on_error` say, also when a solver caught the error. The error
   handler in `_task_run_sample_attempt` gives an attempt whose writer failed
-  no retry and no score (`SampleRecordWriter.failed`), also when the solver
-  raised another error in its place, as a bridged agent does with the error
-  reply of its model request. Without this, a retry would end the attempt
-  without `close()`.
+  no retry (`SampleRecordWriter.failed`), also when the solver raised
+  another error in its place. Without this, a retry would end the attempt
+  without `close()`. A sample whose solver caught the error, or raised
+  another error in its place, may be scored, but it is never logged. A
+  bridged agent is the usual case: `sandbox_agent_bridge()` turns the store
+  error into an error reply to the agent CLI.
+- When a sample's closing put reaches S3 and its response is lost, the
+  retried put gets a 412 and the write fails. The closing record exists and
+  the sample is not logged, so the checker lists it as `not_logged` and
+  inconclusive (`test_lost_reply_to_closing_put_is_not_logged`).
 - The eval closing record is written after the `.eval` file is finished, so
   when its write cannot be confirmed, `TaskLogger.log_finish` logs a warning
   with the eval id and the error, and keeps the eval's status. The checker
-  lists the eval as `stopped` and inconclusive if the record is absent. After
+  lists the eval as `stopped` and inconclusive if the record is absent,
+  also after a retry of the eval closes. After
   a lost response (the put reached S3 and the retry got a 412), the record
   exists and the checker reports nothing.
 
@@ -198,32 +205,13 @@ botocore 1.43.117 and changes with its retry behavior.
 
 ### Cancellation
 
-With the store on, two shields keep an honest cancelled run free of findings:
-
-- `SampleRecordWriter._put` shields each put. Without it, a pending cancel
-  can stop a put after its sequence number was taken, and the sample is then
-  logged with no closing record (`unstored_sample` in
-  `test_eval_retry_after_cancel_at_boundary_has_no_findings`).
-- In `_task_run_sample_attempt` (`run.py`), `completion_scope` shields the
-  sample's completion through its closing record and its log write. Without
-  it, a sample cancelled after its closing record and before it is logged
-  gives `missing_sample` in the retry
-  (`test_eval_retry_after_cancel_in_close_has_no_findings[closing]`). The
-  sample's `on_sample_event` hooks are drained before the shield, and the
-  shield drops after the sample is logged, so the store adds no shield to
-  hooks, scanners or sidecar teardown
-  (`test_eval_retry_after_cancel_in_sample_event_hook_has_no_findings`). The
-  drain waits up to 5 s for the event emitter, then runs the hooks of any
-  events still queued. A sample cancelled during the drain stops before its
-  closing record, as a sample cancelled before scoring does. As without the
-  store, when the attempt already ended in a cancel (`_AttemptCancel`, for
-  example from another sample's error), the drain is shielded, so its
-  queued event hooks run to completion, and terminal hooks and scanners
-  keep their existing shields for unsuccessful outcomes.
-
-Each shield was removed in a copy of the tree to confirm the failure it
-prevents. The cost is that an eval stopped during an S3 outage waits while
-botocore retries these writes.
+A cancel can stop a sample at any point, as without the store. A sample
+stopped before its closing record is listed as `stopped`. A sample stopped
+after its closing record and before it is logged is `not_logged`: the eval
+closing record does not list it
+(`test_eval_retry_after_cancel_in_close_has_no_findings`). A put already in
+its worker thread finishes before the cancel is delivered, so an eval
+stopped during an S3 outage waits while botocore retries that put.
 
 ### End
 
@@ -321,8 +309,9 @@ id:
   checker reads samples by their canonical names.
   Also a sample member whose own `id` and `epoch` differ, as JSON, from
   the stored attempt's (the member is found by its name).
-- `missing_sample`: a closed sample, or a sample in the eval closing
-  record's `logged` list, that is not in the `.eval` file.
+- `missing_sample`: a sample in the eval closing record's `logged` list
+  that is not in the `.eval` file. A closed sample that is not in the
+  `.eval` file and not in the list is `not_logged`, not a finding.
 - `event_mismatch`: the sample's events against the records, after the
   rescores the sample names, with a unified diff of the first event that
   differs.
@@ -360,9 +349,9 @@ Every record under the prefix is checked, whether or not its attempt or
 eval closed. Every sample in a `.eval` file must match a closed attempt of
 its own eval or, if it has none, of the nearest earlier eval along the
 prior-eval chain that closed it, after each rescore it names. The
-comparison covers the sample's events only. Every closed
-sample, and every sample in the eval closing record's `logged` list, must be
-in the `.eval` file, unless the eval stopped before it finished the file.
+comparison covers the sample's events only. Every sample in the eval
+closing record's `logged` list must be in the `.eval` file. A closed sample
+that is not in the `.eval` file and not in the list is `not_logged`.
 When the eval has a closing record, every sample in the `.eval` file must be
 in its `logged` list. The checker does not compare the sample summaries,
 the sample `scores` field, or the eval's status, stats and results with the
@@ -370,7 +359,8 @@ closing records. An
 attempt, eval or rescore with no closing record is listed as `stopped`, not
 reported as a finding. A sample with a stopped attempt and no closed
 attempt in its eval, or a `not_logged` sample, is listed as `inconclusive`,
-unless a later eval whose prior-eval chain includes its eval closed it.
+unless a later eval whose prior-eval chain includes its eval closed it. An
+eval with no closing record is inconclusive, also after a retry closes.
 
 ## Design decisions
 
@@ -414,7 +404,11 @@ unless a later eval whose prior-eval chain includes its eval closed it.
    process cannot skip a closing record and then edit the sample's confirmed
    events in its copy. A sample with a stopped attempt and no closed
    attempt in its eval, and a `not_logged` sample, make the result
-   inconclusive, not a finding (Eric and Charles, Dec-4).
+   inconclusive, not a finding (Eric and Charles, Dec-4). A closed sample
+   that is not in the `.eval` file and not in the eval closing record's
+   `logged` list is `not_logged`, also when the eval has a closing record,
+   and an eval with no closing record stays inconclusive after a retry
+   closes (Eric, Dec-7).
 10. **A retry names one prior eval.** Every sample that one eval copies
     comes from the same earlier eval, so the start record's
     `prior_eval_id` is enough. The checker follows the chain of start
@@ -533,7 +527,7 @@ not yet known whether the path gives a finding.
 | Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_tamper_check.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off gives no finding | none: one manual run (MockLLM, 60 tool calls; 234 gives no finding) |
 | Failed store write, at each boundary of each supported setup | `_tamper_evident/_writer.py`, `_eval/task/run.py` | nothing: the eval stops and the sample is inconclusive; for the eval closing record, the eval is inconclusive; a rescore stops | `test_supported_setup_failed_write_stops_or_is_inconclusive`, `test_failed_write_stops_eval_whatever_fail_on_error` |
 | Unsupported setup (`log_format="json"`, `log_samples` or `log_realtime` off, checkpoints, sentinel, bridged tools) | `log/_tamper_evident/_supported.py` | refused with one error | `test_unsupported_setup_refused` |
-| Cancel (control, during the eval closing write, while a hook waits, at a boundary) | `_control/cancel.py:211` | nothing; lists `stopped` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
+| Cancel (control, during the eval closing write, while a hook waits, during a sample closing write) | `_control/cancel.py:211` | nothing; lists `stopped` or `not_logged` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
 | Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `unstored_sample` (and the eval `stopped`) when it stays | `test_eval_retry_of_crashed_log` |
 | `eval_retry` | `_eval/eval.py:1349` | nothing | `test_eval_retry_has_no_findings` |
@@ -577,9 +571,9 @@ these cases. This section has the full text.
 
 ### Lost samples and closing records
 
-- **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the checker reports `unstored_sample`. A sample with a closed attempt must be in the `.eval` file, or the checker reports `missing_sample`. Each attempt and eval with no closing record is also listed as `stopped`, and the checker still checks every record that it wrote.
+- **Lost samples.** Each sample attempt writes a closing record at its end, and each eval writes one after it finishes its `.eval` file. A sample in the `.eval` file must have an attempt with a closing record, or the checker reports `unstored_sample`. A sample in the eval closing record's `logged` list must be in the `.eval` file, or the checker reports `missing_sample`. A closed sample that is not in the `.eval` file and not in the list is `not_logged`. Each attempt and eval with no closing record is also listed as `stopped`, and the checker still checks every record that it wrote.
 
-- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is not logged and the eval stops with status `error` (see [Failures](#failures)). Its eval closing record is written, and the checker lists the attempt as `stopped` and the sample as inconclusive, with no finding. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) is listed as `stopped` and inconclusive.
+- **Honest runs with a missing closing record.** A sample stops writing without a closing record when its write to the store fails. The sample is not logged and the eval stops with status `error` (see [Failures](#failures)). Its eval closing record is written, and the checker lists the attempt as `stopped` and the sample as inconclusive, with no finding. If the failed write was the closing put and the record reached S3 (a lost response), the sample is `not_logged` and inconclusive. An eval that finishes its `.eval` file and then cannot write its eval closing record (for example during an S3 outage) is listed as `stopped` and inconclusive.
 
 - **Recovered logs of a crashed eval.** `eval_retry`, an `eval_set` retry and `inspect log recover` all call `recover_eval_log`, which writes `<name>-recovered.eval` from the sample buffer, with the crashed eval's id, and writes nothing to the store. The crashed eval wrote no eval closing record, and no closing record for the samples that were running when it crashed. So the recovered file gives `unstored_sample` for each of those samples, and the crashed eval is listed as `stopped`. These findings are accurate: the file was finished outside the store's closing path. The file stays when `inspect log recover` writes it, when an `eval_retry` fails (status `error`), when `incomplete_action="error"` makes it the final log (status `success`), and after an `eval_set` retry with `retry_cleanup=False`. An `eval_retry` that succeeds removes it. So does the final sweep of `eval_set` with `retry_cleanup` (the default), whether its retry succeeds or fails. The log directory then gives no finding (`test_eval_retry_of_crashed_log`).
 
@@ -597,15 +591,15 @@ The line means that the store has no closing record for the attempt or the eval.
 
 - **What a `stopped` line means.** How to interpret a stopped attempt or eval is an open question. It can come from an honest cancel or crash, but a compromised host can also stop writing to hide what a sample did. The checker lists it and does not decide. The same applies to a `not_logged` line.
 
-### Samples not logged by an eval that stopped
+### Samples not logged
 
-- **Samples deleted from the `.eval` file of an eval that stopped.** Inspect writes samples to the `.eval` file in groups of several samples (the `log_buffer` option), not one at a time. So when an honest eval host dies, the store usually has closed samples that are not in the file. When an eval has no closing record and its `.eval` file has the status `started`, the checker lists each closed sample that is not in the file as `not_logged`. So if someone deletes samples from the `.eval` file of such an eval, the checker shows a `not_logged` line for each sample, not a finding. A sample that such an eval copied from an earlier eval's log shows no line at all, because only the eval closing record lists those samples. An eval with no closing record, no closed sample attempt and no `.eval` file is listed only as `stopped`. An eval with a closed sample attempt and no `.eval` file is a `missing_eval_file` finding, because an honest eval writes its `.eval` file before any sample runs.
+- **Samples deleted from the `.eval` file and not in the eval closing record.** Inspect writes samples to the `.eval` file in groups of several samples (the `log_buffer` option), not one at a time. So when an honest eval host dies, the store usually has closed samples that are not in the file. A cancel, or a failed closing write whose record reached S3, also leaves a closed sample out of the file. The checker lists each closed sample that is not in the file, and not in the eval closing record's `logged` list, as `not_logged`. So if someone deletes such a sample from the `.eval` file, the checker shows a `not_logged` line, not a finding. For an eval with no closing record, a sample that the eval copied from an earlier eval's log shows no line at all, because only the eval closing record lists those samples. An eval with no closing record, no closed sample attempt and no `.eval` file is listed only as `stopped`. An eval with a closed sample attempt and no `.eval` file is a `missing_eval_file` finding, because an honest eval writes its `.eval` file before any sample runs.
 
 ```
-not_logged LdM2ww.../s0.1/1: Closed, not in the .eval file: the eval stopped before it logged the sample.
+not_logged LdM2ww.../s0.1/1: Closed, not in the .eval file: the eval stopped, or the sample failed, before the sample was logged.
 ```
 
-The line means that the sample attempt wrote its closing record, and the eval stopped before the sample was in its `.eval` file. The eval has no closing record, and its `.eval` file has the status `started`.
+The line means that the sample attempt wrote its closing record, and the sample is not in the `.eval` file. The eval has no closing record, or its closing record does not list the sample.
 
 ### Evals with no `.eval` file that a later eval names
 
