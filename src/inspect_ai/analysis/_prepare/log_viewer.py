@@ -1,7 +1,8 @@
 import os
+from pathlib import Path
 from typing import Literal
 
-from inspect_ai._util.file import absolute_file_path
+from inspect_ai._util.file import absolute_file_path, url_protocol
 from inspect_ai.analysis._prepare.operation import Operation
 
 
@@ -102,8 +103,16 @@ def log_viewer(
 
 
 def _normalize_file_path(file: str) -> str:
-    file = os.path.expanduser(file)
-    return absolute_file_path(file)
+    """Normalize a log path or log dir so the two can be prefix-matched.
+
+    Local paths are converted to forward slashes, so a Windows path written
+    with backslashes matches the forward-slash paths that `evals_df()` reports,
+    and the part after the mapped directory forms a valid URL fragment.
+    """
+    file = absolute_file_path(os.path.expanduser(file))
+    if url_protocol(file) is None:
+        file = Path(file).as_posix()
+    return file
 
 
 def _normalize_log_dir(dir: str) -> str:

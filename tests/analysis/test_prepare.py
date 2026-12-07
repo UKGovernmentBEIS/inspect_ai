@@ -1,5 +1,8 @@
+import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from inspect_ai.analysis import (
     evals_df,
@@ -48,6 +51,37 @@ def test_prepare_log_viewer():
         "/test_logs/",
     )
     check_log_viewer(df, {"tests/analysis": "https://logs.example.com"}, "/test_logs/")
+    check_log_viewer(df, {str(LOGS_DIR): "https://logs.example.com"})
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows path separators")
+@pytest.mark.parametrize(
+    "log,log_dir",
+    [
+        (r"E:\logs\sub\run1.eval", r"E:\logs"),
+        (r"E:\logs\sub\run1.eval", "E:/logs"),
+        ("E:/logs/sub/run1.eval", r"E:\logs"),
+        ("E:/logs/sub/run1.eval", "E:\\logs\\"),
+    ],
+)
+def test_prepare_log_viewer_windows_paths(log: str, log_dir: str):
+    import pandas as pd
+
+    df = prepare(
+        pd.DataFrame({"log": [log]}),
+        log_viewer("eval", {log_dir: "https://example.com"}),
+    )
+    assert df["log_viewer"].to_list() == ["https://example.com/#/logs/sub/run1.eval"]
+
+
+def test_prepare_log_viewer_s3_path():
+    import pandas as pd
+
+    df = prepare(
+        pd.DataFrame({"log": ["s3://bucket/logs/sub/run1.eval"]}),
+        log_viewer("eval", {"s3://bucket/logs": "https://example.com"}),
+    )
+    assert df["log_viewer"].to_list() == ["https://example.com/#/logs/sub/run1.eval"]
 
 
 def test_score_to_float():
