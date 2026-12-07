@@ -40,7 +40,7 @@ def tamper_check_command(
 
     Also checks the tamper-evident store's settings and records. Prints one of
     three results: no evidence of tampering; no evidence of tampering, but some
-    samples inconclusive (stopped before completion); or evidence of tampering
+    evals or samples inconclusive (stopped before completion); or evidence of tampering
     detected, which exits non-zero. Only each sample's events and which samples
     the .eval files have are checked (see the output). No evidence of tampering
     does not show that the run was honest: records written after a compromise
@@ -86,6 +86,9 @@ def tamper_check_command(
         click.echo(
             f"inconclusive {key}: Stopped before completion, or not in the .eval "
             "file of a stopped eval."
+            if "/" in key
+            else f"inconclusive {key}: No eval closing record: the eval stopped, "
+            "or its closing write failed."
         )
     for eval_id, later_ids in report.prior_without_file.items():
         for later_id in later_ids:
@@ -114,11 +117,18 @@ def tamper_check_command(
     )
     if report.findings:
         raise PrerequisiteError(f"{summary}\nEvidence of tampering detected.")
-    inconclusive = len(report.inconclusive)
+    samples = sum("/" in key for key in report.inconclusive)
+    counts = [
+        f"{n} {noun}{'s' if n != 1 else ''}"
+        for n, noun in [
+            (len(report.inconclusive) - samples, "eval"),
+            (samples, "sample"),
+        ]
+        if n
+    ]
     verdict = (
-        f"No evidence of tampering, but {inconclusive} "
-        f"sample{'s' if inconclusive != 1 else ''} inconclusive."
-        if inconclusive
+        f"No evidence of tampering, but {' and '.join(counts)} inconclusive."
+        if counts
         else "No evidence of tampering."
     )
     click.echo(f"{summary}\n{verdict}\n{CHECKED}")

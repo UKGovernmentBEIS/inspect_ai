@@ -56,7 +56,6 @@ from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleLimitEvent
 from inspect_ai.log import EvalSample
-from inspect_ai.log._tamper_evident import TamperEvidentStoreError
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
@@ -773,10 +772,6 @@ def _refusal() -> ModelRefusalError:
         pytest.param(
             lambda: UnmeteredCallError("No cost data for 'mockllm/model'."),
             id="unmetered_call",
-        ),
-        pytest.param(
-            lambda: TamperEvidentStoreError("The store refused the write."),
-            id="tamper_evident_store",
         ),
     ],
 )

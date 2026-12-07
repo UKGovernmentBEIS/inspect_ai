@@ -154,10 +154,7 @@ from inspect_ai.log._samples import (
     active_sample,
 )
 from inspect_ai.log._sentinel_stats import SentinelStats, eval_sentinel_stats
-from inspect_ai.log._tamper_evident import (
-    TamperEvidentStoreError,
-    init_sample_record_writer,
-)
+from inspect_ai.log._tamper_evident import init_sample_record_writer
 from inspect_ai.log._transcript import (
     DEFAULT_RESIDENT_TAIL,
     Transcript,
@@ -3144,8 +3141,9 @@ async def _task_run_sample_attempt(
             if isinstance(inner, SentinelFailure):
                 ex = decisive_sentinel_exception(inner.error)
 
-            # a failed tamper-evident store write stops the eval: no retry, no score
-            if isinstance(inner, TamperEvidentStoreError):
+            # a failed tamper-evident store write stops the eval: no retry, no
+            # score (also when the solver raised a different error in its place)
+            if sample_record_writer is not None and sample_record_writer.failed:
                 attempt = replace(attempt, retry_limit=len(attempt.errors))
                 score_on_error = False
 

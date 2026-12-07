@@ -130,10 +130,11 @@ class TamperCheckReport(BaseModel):
     eval closing record and a .eval file still "started"): the eval stopped
     before it logged them. Listed, not findings."""
     inconclusive: list[str] = []
-    """Samples (``<eval-id>/<sample-id>.<epoch>``) the check cannot settle:
-    stopped before completion (no closed attempt in their eval), or
-    ``not_logged``, unless a later retry of the eval closed the sample. Not
-    findings."""
+    """Evals (``<eval-id>``) and samples (``<eval-id>/<sample-id>.<epoch>``)
+    the check cannot settle, unless a later retry of the eval closed them. An
+    eval: no eval closing record (it stopped, or the closing write failed). A
+    sample: stopped before completion (no closed attempt in its eval), or
+    ``not_logged``. Not findings."""
     prior_without_file: dict[str, list[str]] = {}
     """Evals with no .eval file, with the later evals that name each one as
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
@@ -338,9 +339,22 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
             key for cs in compared.values() for c in cs for key in c.not_logged
         ],
         inconclusive=sorted(
-            f"{eval_id}/{sample_part}"
-            for eval_id, sample_part in unsettled
-            if not _closed_by_retry(stored, eval_id, sample_part)
+            [
+                *(
+                    eval_id
+                    for eval_id, e in stored.items()
+                    if e.nonce is not None
+                    and e.closing is None
+                    and not _closed_by_retry(
+                        stored, eval_id, lambda later: later.closing is not None
+                    )
+                ),
+                *(
+                    f"{eval_id}/{sample_part}"
+                    for eval_id, sample_part in unsettled
+                    if not _closed_by_retry(stored, eval_id, _closes(sample_part))
+                ),
+            ]
         ),
         prior_without_file={
             eval_id: c.named_by
@@ -730,14 +744,20 @@ def _compare_eval_file(
 
 
 def _closed_by_retry(
-    evals: Mapping[str, _StoredEval], eval_id: str, sample_part: str
+    evals: Mapping[str, _StoredEval],
+    eval_id: str,
+    closed: Callable[[_StoredEval], bool],
 ) -> bool:
-    """Whether a later eval whose prior-eval chain includes ``eval_id`` closed the sample."""
+    """Whether a later eval whose prior-eval chain includes ``eval_id`` closed what ``closed`` tests."""
     return any(
-        sample_part in e.final_attempts
-        and eval_id in _prior_evals(evals, e.prior_eval_id)
+        closed(e) and eval_id in _prior_evals(evals, e.prior_eval_id)
         for e in evals.values()
     )
+
+
+def _closes(sample_part: str) -> Callable[[_StoredEval], bool]:
+    """Whether an eval closed the sample (``<sample-id>.<epoch>``)."""
+    return lambda e: sample_part in e.final_attempts
 
 
 def _rescore_name(eval_id: str, rescore_id: str) -> str:

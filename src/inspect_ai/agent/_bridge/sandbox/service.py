@@ -7,7 +7,6 @@ from pydantic import JsonValue
 
 from inspect_ai._sentinel._scope import solving
 from inspect_ai._sentinel._sidecar._lookup import SAMPLE_FAILURES
-from inspect_ai.log._tamper_evident import TamperEvidentStoreError
 from inspect_ai.model._call_tools import get_tools_info
 from inspect_ai.model._model import (
     ModelRefusalError,
@@ -44,9 +43,8 @@ MODEL_SERVICE = "bridge_model_service"
 _BRIDGE_SAMPLE_FAILURES: tuple[type[Exception], ...] = (
     *SAMPLE_FAILURES,
     UnmeteredCallError,
-    TamperEvidentStoreError,
 )
-"""The errors a bridged generation raises to fail its sample: a sentinel sidecar's (`SAMPLE_FAILURES`), a refused call to an unpriced model under a cost limit, and a failed tamper-evident store write."""
+"""The errors a bridged generation raises to fail its sample: a sentinel sidecar's (`SAMPLE_FAILURES`) and a refused call to an unpriced model under a cost limit."""
 
 
 class GenerateMethod(Protocol):

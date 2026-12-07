@@ -152,6 +152,11 @@ class SampleRecordWriter:
         self._unconfirmed: dict[int, anyio.Event] = {}
         self._failure: Exception | None = None
 
+    @property
+    def failed(self) -> bool:
+        """Whether a write has failed (``close()`` then raises the failure)."""
+        return self._failure is not None
+
     def _raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
@@ -203,11 +208,10 @@ class SampleRecordWriter:
     async def close(self, scores: dict[str, SampleScore]) -> None:
         """Write the last rows and the closing record.
 
-        Writes nothing once a write has failed: the
-        missing closing record shows the attempt was cut short.
+        Raises the failure of an earlier write, even one a solver caught, and
+        writes nothing: the sample is not logged, which stops the eval, and
+        the missing closing record shows the attempt was cut short.
         """
-        if self._failure is not None:
-            return
         await self.write()
         await put(
             self._eval.store,
@@ -339,6 +343,11 @@ _sample_writer: ContextVar[SampleRecordWriter | None] = ContextVar(
 
 def init_sample_record_writer(writer: SampleRecordWriter | None) -> None:
     _sample_writer.set(writer)
+
+
+def sample_record_writer() -> SampleRecordWriter | None:
+    """The current sample's writer (None without a store)."""
+    return _sample_writer.get()
 
 
 async def store_boundary() -> None:

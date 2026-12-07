@@ -1404,7 +1404,7 @@ class TaskLogger:
 
             # after the .eval copy is finished, so a store outage still leaves it.
             # A failure here leaves the finished log as is (`inspect log tamper-check` lists
-            # the eval as stopped if the record is absent); raising would
+            # the eval as inconclusive if the record is absent); raising would
             # re-finish a torn-down recorder.
             if self.tamper_evident is not None:
                 try:
@@ -1414,7 +1414,8 @@ class TaskLogger:
                         "The write of the eval closing record of eval "
                         f"{self.tamper_evident.eval_id} to the tamper-evident store "
                         f"could not be confirmed ({ex}). The log is finished. If the "
-                        "record is absent, `inspect log tamper-check` lists the eval as stopped."
+                        "record is absent, `inspect log tamper-check` lists the eval as "
+                        "inconclusive."
                     )
 
         # return log
