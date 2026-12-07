@@ -148,8 +148,15 @@ class GrpcPlayer:
         self._server = grpc.aio.server()
         self._server.add_generic_rpc_handlers((_Handler(self),))
         self._upstream_port = self._server.add_insecure_port("127.0.0.1:0")
-        await self._server.start()
-        self._relay_server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
+        try:
+            await self._server.start()
+            self._relay_server = await asyncio.start_server(
+                self._accept, "127.0.0.1", 0
+            )
+        except BaseException:
+            # `__aexit__` does not run when entry fails or is cancelled
+            await _finish(self._server.stop(None))
+            raise
         return self
 
     async def __aexit__(

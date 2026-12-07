@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import socket
 from collections.abc import Callable, Iterator
@@ -1342,6 +1343,44 @@ async def test_grpc_player_exit_closes_a_connection_still_reaching_the_server(
         player.check()
     finally:
         client.close()
+
+
+@skip_if_trio
+@pytest.mark.parametrize("failure", ["error", "cancelled"])
+async def test_grpc_player_stops_its_server_when_entry_fails(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay listener that fails or is cancelled at entry still stops the server."""
+    # grpc.aio.server() returns this class; the stubs do not export it
+    server_class: Any = importlib.import_module("grpc.aio._server").Server
+    server_stop = server_class.stop
+    stops: list[object] = []
+    starting = asyncio.Event()
+
+    async def stop(server: Any, grace: float | None) -> None:
+        stops.append(server)
+        await server_stop(server, grace)
+
+    async def start_server(*args: Any, **kwargs: Any) -> Any:
+        starting.set()
+        if failure == "error":
+            raise OSError("no port")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server_class, "stop", stop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+
+    async def enter() -> None:
+        async with GrpcPlayer(WIRES["xai-grpc"], []):
+            pytest.fail("entry succeeded")
+
+    task = asyncio.create_task(enter())
+    await starting.wait()
+    if failure == "cancelled":
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else OSError):
+        await task
+    assert len(stops) == 1
 
 
 @skip_if_trio
