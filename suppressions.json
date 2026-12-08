@@ -1551,18 +1551,6 @@
     "type: ignore[attr-defined]": {
       "count": 2,
       "undescribed": 2
-    },
-    "type: ignore[import-not-found]": {
-      "count": 1,
-      "undescribed": 1
-    },
-    "type: ignore[import-untyped]": {
-      "count": 1,
-      "undescribed": 1
-    },
-    "type: ignore[unused-ignore]": {
-      "count": 1,
-      "undescribed": 1
     }
   },
   "tests/model/providers/test_nnterp.py": {
