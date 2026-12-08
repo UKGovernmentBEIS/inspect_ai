@@ -56,11 +56,13 @@ whose reason names the key you set means that test did not run.
 
 ## LiteLLM proxy
 
-The litellm-proxy tests never pull images. They skip unless
-`ghcr.io/berriai/litellm:main-latest` (override with `LITELLM_PROXY_IMAGE`)
-is present locally, and the key and team alias tests also need
-`postgres:16` (`LITELLM_PROXY_POSTGRES_IMAGE`). Pull them once with
-`docker pull`. The live tests pass the provider keys to the proxy container:
+The litellm-proxy tests never pull images. They skip unless the LiteLLM
+image pinned in `tests/test_helpers/litellm_proxy/compose.yaml` is present
+locally, and the key and team alias tests also need the Postgres image pinned
+there. Pull both with
+`docker compose -f tests/test_helpers/litellm_proxy/compose.yaml pull`, and
+again after the pin changes. `LITELLM_PROXY_IMAGE` and
+`LITELLM_PROXY_POSTGRES_IMAGE` select other images. The live tests pass the provider keys to the proxy container:
 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `GROK_API_KEY`,
 `META_API_KEY`, `MOONSHOT_API_KEY`, `TOGETHER_API_KEY`, and
 `ENABLE_BEDROCK_TESTS` with AWS credentials.
