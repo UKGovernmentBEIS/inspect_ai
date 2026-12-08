@@ -653,7 +653,7 @@ def _web_search_item_action(action: Any) -> Action | None:
 
 
 def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
-    """Record OpenRouter's server tool usage and reported cost in the output metadata.
+    """Record OpenRouter's search count and reported cost in the output metadata.
 
     The reported cost includes per-search fees, which Inspect's cost (priced
     from token rates) does not.
@@ -666,7 +666,9 @@ def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
     if not isinstance(details, dict):
         return
     output.metadata = output.metadata or {}
-    output.metadata["server_tool_use_details"] = details
+    searches = details.get("web_search_requests")
+    if isinstance(searches, int) and not isinstance(searches, bool):
+        output.metadata["num_search_queries"] = searches
     cost = usage.get("cost")
     if isinstance(cost, int | float) and not isinstance(cost, bool):
         output.metadata["openrouter_cost"] = cost

@@ -559,7 +559,7 @@ async def test_server_tool_usage_in_metadata(
         ),
     )
     assert output.metadata is not None
-    assert output.metadata["server_tool_use_details"] == details
+    assert output.metadata["num_search_queries"] == 5
     assert output.metadata["openrouter_cost"] == 0.104846
 
 
@@ -574,7 +574,7 @@ async def test_no_server_tool_usage_without_searches(
         _response([_answer("No search needed.")], usage={"cost": 0.001}),
     )
     assert "openrouter_cost" not in (output.metadata or {})
-    assert "server_tool_use_details" not in (output.metadata or {})
+    assert "num_search_queries" not in (output.metadata or {})
 
 
 @pytest.mark.anyio

@@ -126,7 +126,7 @@ OpenRouter uses the model provider's built-in search when the endpoint serving t
 
 Requests with OpenRouter web search use OpenRouter's Responses API, which returns the searches the model made. Inspect's Anthropic cache breakpoints, and generation options the Responses API does not support (such as `seed`, `stop_seqs`, `frequency_penalty`, `presence_penalty` and `logit_bias`), are not sent with these requests. The model decides whether to search. To make it search when web search is its only tool, set `tool_choice` to `"any"` (`ToolFunction("web_search")` is not supported). OpenRouter web search cannot be combined with the `emulate_tools` model arg; to use emulated tools, pass an external provider (e.g. `web_search("tavily")`).
 
-Inspect's cost, and so `cost_limit`, does not include search fees. For responses that report search usage, OpenRouter's search usage and its reported cost (which does include them) are recorded in the output metadata as `server_tool_use_details` and `openrouter_cost`.
+Inspect's cost, and so `cost_limit`, does not include search fees. For responses that report search usage, the number of searches and OpenRouter's reported cost (which does include them) are recorded in the output metadata as `num_search_queries` and `openrouter_cost`.
 
 Note that when using the "openrouter" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-OpenRouter models.
 
