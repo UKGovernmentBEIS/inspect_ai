@@ -88,6 +88,7 @@ def read_file_service_2() -> Tool:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_docker_compose_multiple_services_write_file():
     dataset = [

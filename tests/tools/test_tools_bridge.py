@@ -266,6 +266,7 @@ async def call_mcp_tools_list(config: MCPServerConfigHTTP) -> dict:
     ["docker", NONROOT_SANDBOX],
 )
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_single_tool_call_returns_correct_result(
     sandbox: str | tuple[str, str],
@@ -311,6 +312,7 @@ def test_single_tool_call_returns_correct_result(
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_single_tool_call_with_nonroot_default_user() -> None:
     """The bridge works in a sandbox whose default user is not root.
@@ -363,6 +365,7 @@ def test_single_tool_call_with_nonroot_default_user() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_multiple_tools_in_single_spec() -> None:
     """Call multiple tools from a single BridgedToolsSpec."""
@@ -409,6 +412,7 @@ def test_multiple_tools_in_single_spec() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_multiple_bridged_tools_specs() -> None:
     """Call tools from multiple BridgedToolsSpec instances."""
@@ -467,6 +471,7 @@ def test_multiple_bridged_tools_specs() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_mcp_tools_list_returns_all_tools():
     """Test that tools/list returns all bridged tools with schemas."""
@@ -504,6 +509,7 @@ def test_mcp_tools_list_returns_all_tools():
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_duplicate_bridged_tools_names_raises_error():
     """Test that duplicate bridged_tools names raise ValueError."""
@@ -538,6 +544,7 @@ def test_duplicate_bridged_tools_names_raises_error():
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_content_returning_tool_serializes_correctly() -> None:
     """Bridged tools returning list[ContentText] must serialize without error.
@@ -580,6 +587,7 @@ def test_content_returning_tool_serializes_correctly() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_image_content_returning_tool_returns_mcp_image_content() -> None:
     call_log: list[dict] = []
@@ -646,6 +654,7 @@ async def post_completions(port: int, body: dict) -> dict:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_rejection_hides_the_call_from_the_agent() -> None:
     """A rejected call must not reach an agent running inside the sandbox.
@@ -714,6 +723,7 @@ def test_sandbox_bridge_rejection_hides_the_call_from_the_agent() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_redirects_unknown_model_to_eval_model() -> None:
     """A model name the eval did not configure is served by the eval's model.
@@ -762,6 +772,7 @@ def test_sandbox_bridge_redirects_unknown_model_to_eval_model() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_forwards_allowed_betas_and_decodes_brotli() -> None:
     """Client headers reach the provider through the in-container proxy.
@@ -862,6 +873,7 @@ def approve_all() -> list:
 
 @pytest.mark.parametrize("approval", [None, approve_all()], ids=["no-policy", "policy"])
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_denies_unproposed_host_tool_call(approval: list | None) -> None:
     """A `tools/call` no model generation proposed is denied, with the reason intact."""
@@ -909,6 +921,7 @@ def test_sandbox_bridge_denies_unproposed_host_tool_call(approval: list | None) 
 
 @pytest.mark.parametrize("approval", [None, approve_all()], ids=["no-policy", "policy"])
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_executes_proposed_host_tool_call_once(
     approval: list | None,
@@ -1008,6 +1021,7 @@ def test_sandbox_bridge_executes_proposed_host_tool_call_once(
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_terminate_ends_the_sample() -> None:
     """`terminate` must reach the sample runner from the sandbox service task.
@@ -1079,6 +1093,7 @@ def test_sandbox_bridge_terminate_ends_the_sample() -> None:
 
 @pytest.mark.parametrize("terminate", [False, True])
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 @pytest.mark.usefixtures("fake_sentinel")
 def test_sandbox_bridge_runs_the_sentinel_for_a_host_tool(terminate: bool) -> None:
@@ -2017,6 +2032,7 @@ async def test_bridged_limit_keeps_a_termination_in_its_history(
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_host_tool_exception_ends_the_sample() -> None:
     """An unexpected host tool exception must reach the sample runner via MCP.
@@ -2210,6 +2226,7 @@ def _assert_terminated_once(log: EvalLog, reason: str) -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_host_tool_terminate_ends_the_sample() -> None:
     """A host tool's `TerminateSampleError` ends the sample as a termination.
@@ -2251,6 +2268,7 @@ def test_sandbox_bridge_host_tool_terminate_ends_the_sample() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_host_tool_error_does_not_end_the_sample() -> None:
     """A `ToolError` from a host tool is tool output for the model, as natively."""
@@ -2278,6 +2296,7 @@ def test_sandbox_bridge_host_tool_error_does_not_end_the_sample() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_host_tool_limit_does_not_end_the_sample() -> None:
     """A limit raised in a host tool is tool output for the model, as natively."""
@@ -2320,6 +2339,7 @@ def test_sandbox_bridge_host_tool_limit_does_not_end_the_sample() -> None:
 
 
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_host_tool_timeout_is_recorded_with_the_native_error() -> None:
     """The scaffold reads the exception's own text; the event has the native wording."""
@@ -2501,6 +2521,7 @@ async def test_bridged_tool_content_result_is_not_truncated() -> None:
 
 @pytest.mark.parametrize("limit", [1024, None], ids=["max_tool_output", "default"])
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_records_the_result_the_scaffold_received(
     limit: int | None,
@@ -2590,6 +2611,7 @@ class PeakPythonMemory:
 
 @pytest.mark.parametrize("char", ["x", "é"], ids=["ascii", "non-ascii"])
 @skip_if_no_docker
+@pytest.mark.usefixtures("docker_exec_path")
 @pytest.mark.slow
 def test_sandbox_bridge_records_a_large_denied_call_within_a_memory_bound(
     char: str,

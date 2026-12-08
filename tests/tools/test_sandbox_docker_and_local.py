@@ -36,8 +36,9 @@ class SandboxConfig:
         requires_docker: skip these cases when Docker isn't installed.
         xfails: check name -> reason, for checks this sandbox can't satisfy.
         skips: check name -> reason, for checks inapplicable to this configuration.
-        docker_exec: value of `INSPECT_DOCKER_EXEC` for the checks, or None to
-            leave the environment as it is.
+        docker_exec: value of `INSPECT_DOCKER_EXEC` for the checks, so the
+            Docker configurations cover both exec paths whatever the shell sets.
+            None for the local sandbox.
     """
 
     id: str
@@ -84,6 +85,7 @@ SANDBOX_CONFIGS = [
         skips={
             "test_read_file_not_allowed": "root can read files without read bits",
         },
+        docker_exec="cli",
     ),
     # A non-root user, so read-only/permission semantics hold.
     SandboxConfig(
@@ -91,6 +93,7 @@ SANDBOX_CONFIGS = [
         env_type=DockerSandboxEnvironment,
         config=_compose("test_sandbox_compose.yaml"),
         requires_docker=True,
+        docker_exec="cli",
     ),
     # Alpine's busybox coreutils differ from GNU, and this broke things in the past.
     SandboxConfig(
@@ -98,6 +101,7 @@ SANDBOX_CONFIGS = [
         env_type=DockerSandboxEnvironment,
         config=_compose("test_sandbox_compose_alpine.yaml"),
         requires_docker=True,
+        docker_exec="cli",
     ),
 ]
 
