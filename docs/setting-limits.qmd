@@ -291,7 +291,7 @@ inspect eval ctf.py --model azureai/<model> \
   -M streaming=true -M stream_options='{"include_usage": true}'
 ```
 
-A cost limit is not a hard cap, so spend can exceed it. Calls already sent when the limit is reached still complete and are charged. Failed attempts (e.g. an error response or a timeout) and calls cancelled in flight record no usage, although the provider may bill them.
+A cost limit is not a hard cap, so spend can exceed it. Calls already sent when the limit is reached still complete and are charged. Failed attempts (e.g. an error response or a timeout) and calls cancelled in flight are not charged when they leave no recorded usage, although the provider may bill them. When a failed call reports usage that Inspect records (e.g. a failed native compaction), that usage counts.
 
 
 ### Custom Limit
@@ -358,7 +358,7 @@ if limit_scope.limit_error:
 
 ### Limit Errors {#limit-errors}
 
-When several token, cost or turn limits raise together (for example, after one model call, or from model calls running at the same time), Inspect raises one `LimitExceededError` for all of them. After a model call, the limits that raise are those the call took past their budgets. Before a call is sent, limits exactly at their budgets raise too. The error's `limits` attribute lists every limit it stands for. Token, cost, turn and message limits come first, earliest entered first. Time and working limits, and errors with no `source`, follow in the order they arrived. For a single limit, `limits` holds just the error itself. The error's other fields (`type`, `value`, `limit`, `message` and `source`) are those of the first limit in `limits`, and so is the limit recorded for the sample in the log.
+When one check finds several token, cost or turn limits to raise, Inspect raises one `LimitExceededError` for all of them. After a model call, the limits that raise are those the call took past their budgets. Before a call is sent, limits exactly at their budgets raise too. Inspect also combines limit errors that reach it together (e.g. from tools running at the same time), but code that keeps only the first error from a task group drops the others. The error's `limits` attribute lists every limit it stands for. Token, cost, turn and message limits come first, earliest entered first. Time and working limits, and errors with no `source`, follow in the order they arrived. For a single limit, `limits` holds just the error itself. The error's other fields (`type`, `value`, `limit`, `message` and `source`) are those of the first limit in `limits`, and so is the limit recorded for the sample in the log.
 
 Since `source` names only the first limit, code that decides whether a limit error belongs to it must check every member of `limits`:
 
@@ -374,7 +374,7 @@ except LimitExceededError as ex:
     ...
 ```
 
-Once a token, cost or turn limit has been reached, every later model call in its scope is refused before it is sent to the provider. If code catches a limit error and carries on, the limit is raised again at the next model call. A response served from the cache is not refused: it adds no token or cost usage, but it counts a turn and raises any limit that is then exceeded.
+Once a token, cost or turn limit has been reached, every later model call in its scope is refused before it is sent to the provider. If code catches a limit error and carries on, the limit is raised again at the next model call. A response served from the cache to a direct model call is not refused: it adds no token or cost usage, but it counts a turn and raises any limit that is then exceeded. A request from an agent running in a sandbox is refused before the cache is checked.
 
 ### Checking Usage
 

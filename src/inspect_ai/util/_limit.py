@@ -783,8 +783,8 @@ def token_limit(
     exceeded, a `LimitExceededError` is raised; when several limits raise
     together, one error lists them all (see `LimitExceededError.limits`). Once
     the limit is reached, every later model call in its scope is refused before
-    it is sent to the provider. A cached response is not refused, but it raises
-    the limit if the limit is already exceeded.
+    it is sent to the provider. A cached response to a direct model call is not
+    refused, but it raises the limit if the limit is already exceeded.
 
     Args:
       limit: The maximum number of tokens that can be used while the context manager is
@@ -886,8 +886,8 @@ def cost_limit(limit: float | None) -> _CostLimit:
     a `LimitExceededError` is raised; when several limits raise together, one
     error lists them all (see `LimitExceededError.limits`). Once the limit is
     reached, every later model call in its scope is refused before it is sent
-    to the provider. A cached response is not refused, but it raises the limit
-    if the limit is already exceeded.
+    to the provider. A cached response to a direct model call is not refused,
+    but it raises the limit if the limit is already exceeded.
 
     Every model sent to a provider under a cost limit needs cost data of its
     own (see `set_model_cost()` and `set_model_info()`), and provider responses
@@ -1099,8 +1099,8 @@ def turn_limit(limit: int | None) -> _TurnLimit:
     exceeds a token or cost limit still counts as a turn. A limit of N allows N
     generations: the next model call in its scope, including `Model.compact()`,
     is refused before it is sent to the provider with a `LimitExceededError`.
-    A cached response is not refused: it counts a turn, and the limit then
-    raises. When several limits raise together, one error lists them all (see
+    A cached response to a direct model call is not refused: it counts a turn,
+    and the limit then raises. When several limits raise together, one error lists them all (see
     `LimitExceededError.limits`).
 
     Args:
