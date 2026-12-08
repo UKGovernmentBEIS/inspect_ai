@@ -2728,7 +2728,7 @@ _MEMORY_TOOL = ToolInfo(
 
 
 @pytest.mark.parametrize(
-    "model_name,service,code_execution,memory",
+    "model_name,service,code_tool,memory_tool",
     [
         ("claude-haiku-4-5", None, True, True),
         ("claude-sonnet-5-5", None, True, True),
@@ -2750,13 +2750,13 @@ _MEMORY_TOOL = ToolInfo(
     ],
 )
 def test_native_code_execution_and_memory_tools(
-    model_name: str, service: str | None, code_execution: bool, memory: bool
+    model_name: str, service: str | None, code_tool: bool, memory_tool: bool
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     api.service = service
     offered = api.code_execution_tool_param(_CODE_EXECUTION_TOOL) is not None
-    assert offered is code_execution
-    assert (api.memory_tool_param(_MEMORY_TOOL) is not None) is memory
+    assert offered is code_tool
+    assert (api.memory_tool_param(_MEMORY_TOOL) is not None) is memory_tool
 
 
 # ---------------------------------------------------------------------------

@@ -288,8 +288,8 @@ class ClaudeCapabilities:
     memory_on_bedrock: bool = False
     """Whether Bedrock takes the memory tool for the model.
 
-    Verified live for 4.6 and later. AWS documents that Sonnet 4.5 and Opus
-    4.1 reject it.
+    Verified live for Sonnet 4.6, Opus 4.6 to 4.8, Sonnet 5, Sonnet 5.5 and
+    Opus 5.5. AWS documents that Sonnet 4.5 and Opus 4.1 reject it.
     """
 
     mid_conversation_system: bool = False
