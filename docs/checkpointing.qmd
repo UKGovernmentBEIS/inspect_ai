@@ -373,7 +373,7 @@ Checkpointing enables restoration of the most important agent context after a cr
 
 - Scoring-only resume does not enforce the budget — When the agent finished and only scoring needs to re-run, the restored usage is reported but the time and working limits are not re-armed, so a sample that spent its budget can still be scored.
 
-- A resume over its budget is scored, not continued — When the usage a normal resume restores already exceeds a limit, the agent gets `cp.attempt == "resume_for_scoring"`: it restores its tracked state and returns without running. The sample then ends on that limit and is scored on the restored state. An agent that keeps running on `"resume_for_scoring"` is not stopped by the spent time or working budget.
+- A resume over its budget is scored, not continued — When the usage a normal resume restores already exceeds a token, cost, turn, working or time limit, the agent gets `cp.attempt == "resume_for_scoring"`: it restores its tracked state and returns without running. The sample then ends on that limit and is scored on the restored state. An agent that keeps running on `"resume_for_scoring"` is not stopped by the spent time or working budget. A `message_limit` lower than the restored conversation is not handled this way: the sample ends on the message limit when the agent assigns the restored messages, and is scored without them.
 
 - Filesystem state only — Anything outside `sandbox_paths` is not captured. In-memory process state inside the sandbox (running daemons, open sockets, RAM) is lost on resume. The agent is responsible for tolerating this.
 
