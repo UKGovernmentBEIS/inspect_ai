@@ -251,9 +251,10 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         ("gpt-5.5", "none", True),
         ("gpt-6.2-sol", "low", False),
         ("o3", None, False),
-        # `-chat` models have no reasoning options
-        ("gpt-5-chat-latest", None, True),
-        ("gpt-5.2-chat-latest", "medium", True),
+        ("gpt-5", None, False),
+        ("gpt-6-sol", "none", True),
+        ("azure/gpt-5.4", "low", False),
+        ("azure/gpt-4o", None, True),
         ("bedrock/gpt-5.6-sol", None, False),
     ],
 )
@@ -266,16 +267,50 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
     with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
         params = _chat_completions_params(
             model_name,
+            temperature=0.5,
             top_p=0.9,
             logprobs=True,
             top_logprobs=2,
             reasoning_effort=effort,
         )
 
-    for param in ("top_p", "logprobs", "top_logprobs"):
+    for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
         assert (param in params) is sent
         warned = any(f"'{param}'" in call.args[1] for call in mock_warn.call_args_list)
         assert warned is not sent
+
+
+@pytest.mark.parametrize(
+    "model_name,effort",
+    [
+        ("gpt-5-chat-latest", None),
+        ("gpt-5.2-chat-latest", "medium"),
+        ("azure/gpt-5.4", None),
+        ("azure/gpt-5.5", "none"),
+    ],
+)
+def test_chat_completions_temperature_left_out_where_not_verified(
+    model_name: str, effort: str | None
+) -> None:
+    """`-chat` models and Azure keep the other sampling params but not `temperature`."""
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        params = _chat_completions_params(
+            model_name,
+            temperature=0.5,
+            top_p=0.9,
+            logprobs=True,
+            top_logprobs=2,
+            reasoning_effort=effort,
+        )
+    assert "temperature" not in params
+    assert ["'temperature'" in call.args[1] for call in mock_warn.call_args_list] == [
+        True
+    ]
+    assert params["top_p"] == 0.9
+    assert params["logprobs"] is True
+    assert params["top_logprobs"] == 2
 
 
 @pytest.mark.parametrize(
@@ -338,6 +373,23 @@ async def test_openai_max_reasoning_effort_on_model_that_tops_out_at_high(
     )
     output = await model.generate([ChatMessageUser(content="Say hello.")])
     assert output.completion
+
+
+@skip_if_no_openai
+def test_chat_completions_sends_temperature_when_not_reasoning() -> None:
+    # gpt-5.4 does not reason unless an effort is set, and then the API
+    # accepts `temperature`
+    log = eval(
+        Task(dataset=[Sample(input="Say hello.")]),
+        model="openai/gpt-5.4",
+        model_args={"responses_api": False},
+        temperature=0.5,
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    assert call.request["temperature"] == 0.5
 
 
 @skip_if_no_openai
