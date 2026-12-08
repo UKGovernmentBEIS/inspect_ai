@@ -180,7 +180,9 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
     `{key: value}` form. File paths are not accepted: the value itself is what
     the eval receives, so a command line reproduces it.
 
-    Error messages never quote the value: `--extra-headers` can carry a token.
+    Error messages never quote any part of the value, keys included:
+    `--extra-headers` can carry a token, and a mistyped mapping can put it in
+    a key (YAML reads `{Authorization:TOKEN}` as one key with a null value).
     """
     parsed: Any = None
     if value.strip():
@@ -189,7 +191,9 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             try:
                 parsed = yaml.safe_load(value)
-            except yaml.YAMLError:
+            except (yaml.YAMLError, ValueError, KeyError):
+                # PyYAML reads a tagged scalar with `int()`, `float()` or a
+                # bool lookup (`!!int x`), whose own errors quote the scalar
                 parsed = None
     if not isinstance(parsed, dict):
         raise click.BadParameter(
@@ -197,24 +201,28 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
             param_hint=option,
         )
     mapping: dict[Any, Any] = parsed
-    for field in mapping:
-        if not isinstance(field, str):
-            raise click.BadParameter(
-                f"key {field!r} is not a string (quote it).", param_hint=option
-            )
+    if not all(isinstance(field, str) for field in mapping):
+        raise click.BadParameter(
+            "every key must be a string (quote a key that is not, "
+            'e.g. \'{"1": "value"}\').',
+            param_hint=option,
+        )
     return mapping
 
 
 def parse_extra_headers(value: str) -> dict[str, str]:
-    """Parse `--extra-headers`, whose values must be strings (as sent on the wire)."""
+    """Parse `--extra-headers`, whose values must be strings (as sent on the wire).
+
+    Like `parse_config_mapping`, errors never quote any part of the value.
+    """
     headers = parse_config_mapping(value, "--extra-headers")
-    for name, header in headers.items():
-        if not isinstance(header, str):
-            raise click.BadParameter(
-                f"the value of header '{name}' must be a string (quote it, "
-                "e.g. '{X-Retry: \"3\"}').",
-                param_hint="--extra-headers",
-            )
+    if not all(isinstance(header, str) for header in headers.values()):
+        raise click.BadParameter(
+            "every header value must be a string (quote a value that is not, "
+            "e.g. '{X-Retry: \"3\"}'; in the YAML form, put a space after "
+            "each colon).",
+            param_hint="--extra-headers",
+        )
     return headers
 
 
