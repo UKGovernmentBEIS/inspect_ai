@@ -291,7 +291,7 @@ inspect eval ctf.py --model azureai/<model> \
   -M streaming=true -M stream_options='{"include_usage": true}'
 ```
 
-A cost limit is not a hard cap, so spend can exceed it. Calls already sent when the limit is reached still complete and are charged. Failed attempts (e.g. an error response or a timeout) and calls cancelled in flight are not charged when they leave no recorded usage, although the provider may bill them. When a failed call reports usage that Inspect records (e.g. a failed native compaction), that usage counts.
+A cost limit is not a hard cap, so spend can exceed it. Calls already sent when the limit is reached may complete and add to the charge, or may be cancelled. Failed attempts (e.g. an error response or a timeout) and calls cancelled in flight are not charged when they leave no recorded usage, although the provider may bill them. When a failed call reports usage that Inspect records (e.g. a failed native compaction), that usage counts.
 
 
 ### Custom Limit

@@ -48,6 +48,6 @@ Note that when limits are exceeded during an agent's execution, the way this is 
     ```
 
 
--   For tool based agents (`handoff()` and `as_tool()`), if one of the agent's own limits is exceeded then a message to that effect is returned to the model but the *sample continues running*. The agent's own limits are those passed to `handoff()` or `as_tool()`, those entered inside the agent, message limits, and limit errors with no `source` (e.g. a [custom limit](setting-limits.qmd#custom-limit)). If the error holds any other limit (e.g. a sample token limit reached inside the agent), it is not returned to the model: it propagates at once to the sample or an enclosing `run()`.
+-   For tool based agents (`handoff()` and `as_tool()`), if one of the agent's own limits is exceeded then a message to that effect is returned to the model but the *sample continues running*. The agent's own limits are those passed to `handoff()` or `as_tool()`, those entered inside the agent, message limits, and limit errors with no `source` (e.g. a [custom limit](setting-limits.qmd#custom-limit)). If the error holds any other limit (e.g. a sample token limit reached inside the agent), it is not returned to the model. It propagates to the nearest enclosing code that owns all of its limits: another tool based agent, `apply_limits()` with `catch_errors=True`, `run()` with limits, or the sample.
 
 A limit error can hold several limits (see [Limit Errors](setting-limits.qmd#limit-errors)).
