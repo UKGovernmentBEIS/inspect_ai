@@ -2,4 +2,4 @@ A "turn" is a single model generation (one call to the model that produces an as
 
 A turn is recorded once per top-level `generate()` call (after retries and fallbacks have resolved, and including cache hits). A generation that exceeds a token or cost limit still counts as a turn. Generations made via `model.compact()` do not count as turns.
 
-A turn limit of N allows N generations. The next model call is refused before it is sent to the provider, with the message "Turn limit reached". This applies to `model.compact()` and to requests from agents running in a sandbox as well. A response served from the cache to a direct model call is not refused: it counts as a turn, and the turn limit then raises. A request from an agent running in a sandbox is refused before the cache is checked.
+A turn limit of N allows N generations. Once it is reached, later model calls in its scope, including `model.compact()`, are refused with the message "Turn limit reached". Calls already in flight, or served from the cache, can take the count past N.

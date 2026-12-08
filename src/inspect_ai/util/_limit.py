@@ -780,11 +780,10 @@ def token_limit(
 
     Each model call records its tokens against every active token limit, then
     the token, cost and turn limits are checked together. When a limit is
-    exceeded, a `LimitExceededError` is raised; when several limits raise
-    together, one error lists them all (see `LimitExceededError.limits`). Once
-    the limit is reached, every later model call in its scope is refused before
-    it is sent to the provider. A cached response to a direct model call is not
-    refused, but it raises the limit if the limit is already exceeded.
+    exceeded, a `LimitExceededError` is raised; several limits can raise as one
+    error (see `LimitExceededError.limits`). Once the limit is reached, later
+    model calls in its scope are refused. Calls already in flight, or served
+    from the cache, can take usage past the limit.
 
     Args:
       limit: The maximum number of tokens that can be used while the context manager is
@@ -883,17 +882,15 @@ def cost_limit(limit: float | None) -> _CostLimit:
 
     Each model call records its cost against every active cost limit, then the
     token, cost and turn limits are checked together. When a limit is exceeded,
-    a `LimitExceededError` is raised; when several limits raise together, one
-    error lists them all (see `LimitExceededError.limits`). Once the limit is
-    reached, every later model call in its scope is refused before it is sent
-    to the provider. A cached response to a direct model call is not refused,
-    but it raises the limit if the limit is already exceeded.
+    a `LimitExceededError` is raised; several limits can raise as one error
+    (see `LimitExceededError.limits`). Once the limit is reached, later model
+    calls in its scope are refused. Calls already in flight, or served from the
+    cache, can take spend past the limit.
 
-    Every model sent to a provider under a cost limit needs cost data of its
-    own (see `set_model_cost()` and `set_model_info()`), and provider responses
-    must report usage, except for rejections returned before any output or
-    usage. Otherwise the call fails the sample. Cache hits and calls made while
-    cost is suspended (see `suspend_cost_limit()`) are exempt.
+    A cost limit can only meter a call to a model with cost data of its own
+    (see `set_model_cost()` and `set_model_info()`) whose provider reports
+    usage. A call it cannot meter fails the sample. Calls made while cost is
+    suspended (see `suspend_cost_limit()`) are not metered.
 
     Args:
       limit: The maximum cost (in dollars) that can be used while the context manager is
@@ -1097,11 +1094,10 @@ def turn_limit(limit: int | None) -> _TurnLimit:
     Each generation records one turn against every active turn limit, then
     the token, cost and turn limits are checked together. A generation that
     exceeds a token or cost limit still counts as a turn. A limit of N allows N
-    generations: the next model call in its scope, including `Model.compact()`,
-    is refused before it is sent to the provider with a `LimitExceededError`.
-    A cached response to a direct model call is not refused: it counts a turn,
-    and the limit then raises. When several limits raise together, one error lists them all (see
-    `LimitExceededError.limits`).
+    generations: once it is reached, later model calls in its scope, including
+    `Model.compact()`, are refused with a `LimitExceededError`. Calls already in
+    flight, or served from the cache, can take the count past N. Several limits
+    can raise as one error (see `LimitExceededError.limits`).
 
     Args:
       limit: The maximum number of turns that can be used while the context
