@@ -50,8 +50,19 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("global.anthropic.claude-opus-5-5-20260922-v1:0", ClaudeModel("opus", 5, 5)),
         ("claude-fable-5.2", ClaudeModel("fable", 5, 2)),
         ("claude-opus-6-0", ClaudeModel("opus", 6, 0)),
-        # a suffix that is neither a minor version nor a date
+        # `-latest` on a Claude 4 name is the newest 4.x, which no row lists
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
+        # any other label after the version leaves the release it names
+        ("claude-sonnet-4-prod", ClaudeModel("sonnet", 4, 0)),
+        ("claude-opus-4-thinking", ClaudeModel("opus", 4, 0)),
+        ("anthropic.claude-sonnet-4-v1:0", ClaudeModel("sonnet", 4, 0)),
+        ("claude-sonnet-4-5-prod", ClaudeModel("sonnet", 4, 5)),
+        ("claude-sonnet-5-prod", ClaudeModel("sonnet", 5, 0)),
+        # a Claude 3 name with no line
+        ("claude-3", ClaudeModel(None, 3, 0)),
+        ("claude-3-5", ClaudeModel(None, 3, 5)),
+        ("claude-3.7", ClaudeModel(None, 3, 7)),
+        ("claude-3-7-prod", ClaudeModel(None, 3, 7)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
         # a minor can have two digits
         ("claude-opus-4-10", ClaudeModel("opus", 4, 10)),

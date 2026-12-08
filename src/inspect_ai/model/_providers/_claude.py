@@ -40,8 +40,9 @@ class ClaudeModel(NamedTuple):
 _DOTTED_VERSION = re.compile(r"(?<=[0-9])\.(?=[0-9])")
 # a Claude 4 version before the line: claude-4-sonnet, claude-4-5-sonnet
 _VERSION_FIRST_4 = re.compile(r"claude-4(?:-([0-9]))?-(opus|sonnet|haiku)")
-# claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
-_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+# claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet, and with no line:
+# claude-3, claude-3-5
+_CLAUDE_3 = re.compile(r"claude-3(?:-([57])(?![0-9])|(?=-[a-z])|(?![-.\w]))")
 _CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
@@ -49,6 +50,8 @@ _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
 _CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
 # a Claude 4 minor: -5, -10, or -5 with a deployment label run on (-5prod)
 _CLAUDE_4_MINOR = re.compile(r"-([0-9]{1,2})(?![0-9])")
+# a label after a Claude 4 major that is no version: -prod, -v1:0
+_CLAUDE_4_LABEL = re.compile(r"-(?!latest)[a-z]")
 # a point release: -1 or -10, but not a date (-20260101) or a context-window
 # suffix (-1m)
 _POINT_RELEASE = re.compile(r"-([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
@@ -81,7 +84,9 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
         minor = _CLAUDE_4_MINOR.match(rest)
         if minor:
             return ClaudeModel(line, 4, int(minor.group(1)))
-        # a suffix that is no version (`-latest`), or no release name at all
+        if _CLAUDE_4_LABEL.match(rest):
+            return ClaudeModel(line, 4, 0)
+        # `-latest`, the newest 4.x, or no release name at all
         return ClaudeModel(line, 4, None) if rest.startswith("-") else None
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
