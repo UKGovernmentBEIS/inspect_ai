@@ -17,7 +17,12 @@ from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
 from inspect_ai._telemetry._context import current_exec_context
-from inspect_ai._telemetry._ids import EXEC_MARKER_ENV, new_exec_marker
+from inspect_ai._telemetry._ids import (
+    EXEC_MARKER_ENV,
+    TRACEPARENT_ENV,
+    new_exec_marker,
+    traceparent,
+)
 from inspect_ai._telemetry._registrations import exec_finished, register_exec
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
@@ -359,6 +364,13 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         # to telemetry.
         marker = new_exec_marker()
         exec_env = {**(env or {}), EXEC_MARKER_ENV: marker}
+        context = current_exec_context()
+        if context.sample_uuid is not None and context.span_id is not None:
+            # A caller's TRACEPARENT is kept, since it may belong to an agent's
+            # own trace.
+            exec_env.setdefault(
+                TRACEPARENT_ENV, traceparent(context.sample_uuid, context.span_id)
+            )
 
         # Forward environment commands to docker compose exec so they
         # will be available to the bash command
@@ -391,7 +403,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         socket_path = await _engine_api_socket()
         register_exec(
             marker,
-            current_exec_context(),
+            context,
             sandbox="docker",
             project=self._project.name,
             service=self._service,

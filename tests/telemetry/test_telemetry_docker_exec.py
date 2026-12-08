@@ -8,6 +8,8 @@ from typing import Any, Literal
 import pytest
 
 from inspect_ai._telemetry import _registrations
+from inspect_ai._telemetry._context import ExecContext
+from inspect_ai._telemetry._ids import traceparent
 from inspect_ai._telemetry._settings import EXEC_REGISTRATIONS_ENV
 from inspect_ai.util import ExecResult, SandboxTimeoutError
 from inspect_ai.util._sandbox.docker import docker as docker_module
@@ -181,3 +183,41 @@ async def test_a_failing_sink_does_not_fail_the_exec(
     monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(tmp_path))
     monkeypatch.setattr(_registrations, "_failed_paths", set())
     assert (await sandbox().exec(["true"])).success
+
+
+def in_sample(monkeypatch: pytest.MonkeyPatch, span_id: str | None) -> None:
+    context = ExecContext(
+        sample_uuid="sample-uuid",
+        eval_id="eval-id",
+        run_id="run-id",
+        epoch=1,
+        span_id=span_id,
+        agent_span_id=None,
+    )
+    monkeypatch.setattr(docker_module, "current_exec_context", lambda: context)
+
+
+async def test_traceparent_has_the_current_span_as_parent(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_sample(monkeypatch, "tool-span")
+    await sandbox().exec(["true"])
+    assert docker.envs[0]["TRACEPARENT"] == traceparent("sample-uuid", "tool-span")
+
+
+async def test_no_traceparent_outside_a_sample_or_span(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await sandbox().exec(["true"])
+    in_sample(monkeypatch, None)
+    await sandbox().exec(["true"])
+    assert ["TRACEPARENT" in env for env in docker.envs] == [False, False]
+
+
+async def test_a_callers_traceparent_is_kept(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_sample(monkeypatch, "tool-span")
+    caller = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
+    await sandbox().exec(["true"], env={"TRACEPARENT": caller})
+    assert docker.envs[0]["TRACEPARENT"] == caller
