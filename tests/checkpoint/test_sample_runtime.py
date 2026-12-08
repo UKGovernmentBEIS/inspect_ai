@@ -378,6 +378,15 @@ async def test_resume_over_time_budget_raises_and_arms_nothing() -> None:
         assert limit.usage == pytest.approx(45.0, abs=0.5)
 
 
+async def test_resume_within_time_budget_has_only_what_is_left() -> None:
+    """A normal resume charges the prior attempt against the deadline."""
+    with pytest.raises(LimitExceededError) as exc_info:
+        with time_limit(30):
+            restore_sample_runtime({"time_elapsed": 29.95}, check=True)
+            await anyio.sleep(1)
+    assert exc_info.value.type == "time"
+
+
 async def test_counted_limit_reported_before_time_cancellation() -> None:
     """Over on both tokens and time, the resume reports the token limit.
 
