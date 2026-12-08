@@ -90,8 +90,10 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-3.0", ClaudeModel(None, 3, 0)),
         ("claude-3-5", ClaudeModel(None, 3, 5)),
         ("claude-3.7", ClaudeModel(None, 3, 7)),
-        # ... which never outranks a token with a line
+        ("claude-3-0-sonnet", ClaudeModel(None, 3, 0)),
+        # ... read only when the name has no other token
         ("claude-opus-4-8-migrated-from-claude-3", ClaudeModel("opus", 4, 8)),
+        ("claude-saga-5-migrated-from-claude-3-5", ClaudeModel("saga", 5, 0)),
         ("claude-fable-5-2-claude-3-5pool", ClaudeModel("fable", 5, 2)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),

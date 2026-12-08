@@ -41,7 +41,7 @@ _DOTTED_VERSION = re.compile(r"(?<=[0-9])\.(?=[0-9])")
 # a Claude 4 version before the line: claude-4-sonnet, claude-4-5-sonnet
 _VERSION_FIRST_4 = re.compile(r"claude-4(?:-([0-9]))?-(opus|sonnet|haiku)")
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
-_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+_CLAUDE_3 = re.compile(r"claude-3-(?:([057])-|(?=[a-zA-Z]))")
 # a Claude 3 name with no line: claude-3, claude-3-5, claude-3-0
 _CLAUDE_3_NO_LINE = re.compile(r"claude-3(?:-([057]))?(?![-.\w])")
 _CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
@@ -110,8 +110,8 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
     word or a second release elsewhere (`opus-pool/claude-sonnet-4`,
     `claude-3-haiku-pool/claude-opus-5`) can therefore be read differently.
-    A Claude 3 token with no line (`claude-3-5`) never outranks one with a
-    line.
+    A Claude 3 token with no line (`claude-3-5`) is read only when the name
+    has no other token.
     """
     name = standard_claude_name(name)
     tokens = sorted(
@@ -124,12 +124,13 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     )
     if not tokens:
         return None
+    lined = [token for token in tokens if token.re is not _CLAUDE_3_NO_LINE]
     known = [
         token
-        for token in tokens
+        for token in lined
         if token.re is _CLAUDE_3 or token.group(1) in _CLAUDE_LINES
     ]
-    return _token_model((known or tokens)[-1], name)
+    return _token_model((known or lined or tokens)[-1], name)
 
 
 # --- what a release supports ------------------------------------------------
