@@ -1,6 +1,6 @@
 import contextlib
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -36,6 +36,8 @@ class SandboxConfig:
         requires_docker: skip these cases when Docker isn't installed.
         xfails: check name -> reason, for checks this sandbox can't satisfy.
         skips: check name -> reason, for checks inapplicable to this configuration.
+        docker_exec: value of `INSPECT_DOCKER_EXEC` for the checks, or None to
+            leave the environment as it is.
     """
 
     id: str
@@ -44,6 +46,7 @@ class SandboxConfig:
     requires_docker: bool
     xfails: dict[str, str] = field(default_factory=dict)
     skips: dict[str, str] = field(default_factory=dict)
+    docker_exec: str | None = None
 
 
 def _compose(name: str) -> str:
@@ -96,6 +99,14 @@ SANDBOX_CONFIGS = [
         config=_compose("test_sandbox_compose_alpine.yaml"),
         requires_docker=True,
     ),
+]
+
+
+# The Docker configurations again, with exec through the Docker Engine API.
+SANDBOX_CONFIGS += [
+    replace(cfg, id=f"{cfg.id}-api", docker_exec="api")
+    for cfg in SANDBOX_CONFIGS
+    if cfg.env_type is DockerSandboxEnvironment
 ]
 
 
@@ -173,7 +184,9 @@ async def _config_and_env(
 
 # Must stay function-scoped: skips and xfails apply to individual checks.
 @pytest.fixture
-def sandbox_env(request, _config_and_env: ConfigAndEnv) -> SandboxEnvironment:
+def sandbox_env(
+    request, monkeypatch: pytest.MonkeyPatch, _config_and_env: ConfigAndEnv
+) -> SandboxEnvironment:
     # Known failures vary per sandbox, so apply them here rather than on the
     # (shared, provider-agnostic) check functions. originalname is the check's
     # function name without the parametrize suffix.
@@ -183,6 +196,8 @@ def sandbox_env(request, _config_and_env: ConfigAndEnv) -> SandboxEnvironment:
     reason = _config_and_env.cfg.xfails.get(request.node.originalname)
     if reason is not None:
         request.node.add_marker(pytest.mark.xfail(reason=reason, strict=True))
+    if _config_and_env.cfg.docker_exec is not None:
+        monkeypatch.setenv("INSPECT_DOCKER_EXEC", _config_and_env.cfg.docker_exec)
 
     return _config_and_env.env
 
