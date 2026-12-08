@@ -394,10 +394,12 @@ list.
 - **Production path.** Every response reaches Inspect through the
   provider's real SDK, Inspect's own client construction and the HTTP or
   gRPC library used in production, with no test seam. Apart from zeroing
-  retry waits and recording retry reports, provider and SDK behaviour
-  follows the production path: the suite wraps `report_http_retry` where
-  `inspect_ai.model._model` and the provider HTTP hooks call it, to record
-  each retry's kind before calling the real function.
+  retry waits and wrapping retry reporting, no provider or SDK code is
+  patched; the `inspect` variant turns SDK retries off only through
+  settings the provider already reads (see "Which layer retries"). The
+  suite wraps `report_http_retry` where `inspect_ai.model._model` and the
+  provider HTTP hooks call it, to record each retry's kind before calling
+  the real function.
 - **Offline.** No keys, no network beyond `127.0.0.1`, no Docker; the suite
   runs in plain `pytest` and so in the existing PR test job.
 - **Complete matrix.** Every cell is covered, a gap, missing or does not
@@ -447,7 +449,7 @@ list.
 
 ## Alternatives considered
 
-- **`httpx.MockTransport` for every provider**, with separate hooks for
+- **An `httpx2.MockTransport` for every provider**, with separate hooks for
   Google and Bedrock. It reaches only the OpenAI, OpenAI-compatible and
   Anthropic transports, and only by replacing the client Inspect builds,
   where some of the analysed bugs were. Google would need its trio-only
