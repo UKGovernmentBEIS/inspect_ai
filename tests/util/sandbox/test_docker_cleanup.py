@@ -818,6 +818,31 @@ async def test_reported_compose_config_project_is_cleaned_up_by_name(
     assert fake_docker.generated_files() == [f"{other_name}.yaml"]
 
 
+async def test_cli_cleanup_ignores_the_labels_override_from_stdin(
+    fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A sample's `up` reads its labels from stdin, which Compose lists as "-"."""
+    config = write_compose_file(tmp_path / "compose.yaml")
+    downed: list[str | None] = []
+
+    async def fake_compose_ls() -> list[Project]:
+        return [
+            Project(
+                Name="inspect-task-iabc", Status="running", ConfigFiles=f"{config},-"
+            )
+        ]
+
+    async def fake_compose_down(project: ComposeProject, quiet: bool = True) -> None:
+        downed.append(project.config)
+
+    monkeypatch.setattr(cleanup_module, "compose_ls", fake_compose_ls)
+    monkeypatch.setattr(cleanup_module, "compose_down", fake_compose_down)
+
+    await DockerSandboxEnvironment.cli_cleanup(None)
+
+    assert downed == [config]
+
+
 async def test_cli_cleanup_removes_orphaned_auto_compose_config(
     fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:

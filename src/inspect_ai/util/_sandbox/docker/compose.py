@@ -78,12 +78,23 @@ async def compose_up(
     # checked, see below)
     up_command.extend(["--wait-timeout", str(timeout + 1)])
 
+    # The labels go in an override file on stdin, which Compose merges with the
+    # project's file. Other commands don't need it, and no file is left behind.
+    labels_override: str | None = None
+    if project.labels and project.config:
+        labels_override = yaml.safe_dump(
+            {"services": {name: {"labels": project.labels} for name in services}}
+        )
+        up_command = ["-f", "-", *up_command]
+
     # Start the environment. Note that we don't check the result because docker will
     # return a non-zero exit code for services that exit (even successfully) when
     # passing the --wait flag (see https://github.com/docker/compose/issues/10596).
     # In practice, we will catch any errors when calling compose_check_running()
     # immediately after we call compose_up().
-    result = await compose_command(up_command, project=project, timeout=timeout)
+    result = await compose_command(
+        up_command, project=project, timeout=timeout, input=labels_override
+    )
     return result
 
 

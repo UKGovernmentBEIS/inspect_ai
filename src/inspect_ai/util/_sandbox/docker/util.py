@@ -38,6 +38,8 @@ class ComposeProject:
     sample_id: int | str | None
     epoch: int | None
     env: dict[str, str] | None
+    labels: dict[str, str] | None
+    """Labels `compose_up` adds to all services' containers."""
 
     @classmethod
     async def create(
@@ -48,6 +50,7 @@ class ComposeProject:
         sample_id: int | str | None = None,
         epoch: int | None = None,
         env: dict[str, str] | None = None,
+        labels: dict[str, str] | None = None,
     ) -> "ComposeProject":
         # resolve config to full path if we have one
         config_path = None
@@ -87,7 +90,9 @@ class ComposeProject:
         ensure_auto_compose_file(config, name)
 
         # return project
-        return ComposeProject(name, config, sample_id=sample_id, epoch=epoch, env=env)
+        return ComposeProject(
+            name, config, sample_id=sample_id, epoch=epoch, env=env, labels=labels
+        )
 
     def __init__(
         self,
@@ -96,12 +101,14 @@ class ComposeProject:
         sample_id: int | str | None,
         epoch: int | None,
         env: dict[str, str] | None,
+        labels: dict[str, str] | None = None,
     ) -> None:
         self.name = name
         self.config = config
         self.sample_id = sample_id
         self.epoch = epoch
         self.env = env
+        self.labels = labels
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ComposeProject):

@@ -314,6 +314,9 @@ async def cli_cleanup(project_name: str | None) -> None:
 
     # if the config files are missing then blank them out so we get auto-compose
     for project in projects:
+        # Compose lists the labels override that `compose_up` reads from stdin as "-".
+        if project.ConfigFiles:
+            project.ConfigFiles = project.ConfigFiles.removesuffix(",-")
         if project.ConfigFiles and not Path(project.ConfigFiles).exists():
             project.ConfigFiles = None
 

@@ -23,6 +23,7 @@ from inspect_ai._telemetry._ids import (
     new_exec_marker,
     traceparent,
 )
+from inspect_ai._telemetry._labels import sample_container_labels
 from inspect_ai._telemetry._registrations import exec_finished, register_exec
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
@@ -235,6 +236,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             sample_id=sample.sample.id if sample is not None else None,
             epoch=sample.epoch if sample is not None else None,
             env=env,
+            labels=sample_container_labels(current_exec_context()) or None,
         )
 
         # note that the project is running
