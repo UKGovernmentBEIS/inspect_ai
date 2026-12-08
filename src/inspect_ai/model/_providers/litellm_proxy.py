@@ -601,13 +601,12 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
     @override
     def max_tokens_for_config(self, config: GenerateConfig) -> int | None:
-        """For Claude, sized as the native provider does for adaptive thinking.
+        """For Claude, sized as the native provider does below `xhigh` effort.
 
         Anthropic requires max_tokens, and LiteLLM sends 4096 when it lacks
-        one for the model. The model's registered output limit caps it. The
-        64k floor keys on `reasoning_effort`, which LiteLLM maps to Anthropic's
-        effort (the native provider keys it on `config.effort`, which this
-        provider does not send).
+        one for the model. The model's registered output limit caps it. At
+        `xhigh`/`max` this provider asks for 64k, where the native provider
+        asks for the model's output limit.
         """
         if not self._is_claude():
             return super().max_tokens_for_config(config)

@@ -2642,11 +2642,12 @@ async def test_anthropic_opus_5_disabled_thinking_effort_clamp_live() -> None:
         ("claude-fable-5-2", 128000),
         ("claude-opus-5-0", 128000),
         ("claude-sonnet-5-0", 128000),
-        # Non-opus 4.5 / 4.6+ (incl. 4.7 and future 4.x minor): 64k
+        # Non-opus 4.6+ (incl. 4.7 and future 4.x minor): 128k
+        ("claude-sonnet-4-6", 128000),
+        ("claude-sonnet-4-7", 128000),
+        ("claude-sonnet-4-8", 128000),
+        # Non-opus 4.5: 64k
         ("claude-sonnet-4-5", 64000),
-        ("claude-sonnet-4-6", 64000),
-        ("claude-sonnet-4-7", 64000),
-        ("claude-sonnet-4-8", 64000),
         ("claude-haiku-4-5", 64000),
         # Opus 4.0 / 4.1: 32k
         ("claude-opus-4-0", 32000),
@@ -3958,7 +3959,7 @@ async def _check_forced_tool_choice_with_reasoning(model_str: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# max_tokens default-bump for xhigh / max effort (migration-guide ≥64k floor)
+# max_tokens default for xhigh / max effort (the model's output limit)
 # ---------------------------------------------------------------------------
 
 
@@ -3969,27 +3970,42 @@ async def _check_forced_tool_choice_with_reasoning(model_str: str) -> None:
         ("claude-opus-4-7", {"reasoning_effort": "low"}, 32000 + 4096),
         ("claude-opus-4-7", {"reasoning_effort": "medium"}, 32000 + 10000),
         ("claude-opus-4-7", {"reasoning_effort": "high"}, 32000 + 16000),
-        # reasoning_effort xhigh / max → 64k via dict bump (migration guide floor)
-        ("claude-opus-4-7", {"reasoning_effort": "xhigh"}, 64000),
-        ("claude-opus-4-7", {"reasoning_effort": "max"}, 64000),
-        # standalone effort xhigh / max → 64k via post-bump floor
-        ("claude-opus-4-7", {"effort": "xhigh"}, 64000),
-        ("claude-opus-4-7", {"effort": "max"}, 64000),
+        # reasoning_effort xhigh / max → the model's 128k output limit
+        ("claude-opus-4-7", {"reasoning_effort": "xhigh"}, 128000),
+        ("claude-opus-4-7", {"reasoning_effort": "max"}, 128000),
+        # standalone effort xhigh / max → the same
+        ("claude-opus-4-7", {"effort": "xhigh"}, 128000),
+        ("claude-opus-4-7", {"effort": "max"}, 128000),
         # standalone effort low/medium/high: no bump (just the 32k base)
         ("claude-opus-4-7", {"effort": "high"}, 32000),
-        # opus-4-0 caps at 32k even when xhigh requested (cap wins over floor)
+        # opus-4-0 has no xhigh: the 64k floor applies, capped at its 32k limit
         ("claude-opus-4-0", {"effort": "xhigh"}, 32000),
-        # sonnet-4-7 (non-opus, 64k cap) with xhigh effort → 64k
-        ("claude-sonnet-4-7", {"effort": "xhigh"}, 64000),
+        # sonnet-4-7 (non-opus) with xhigh effort → 128k
+        ("claude-sonnet-4-7", {"effort": "xhigh"}, 128000),
     ],
 )
-def test_anthropic_max_tokens_xhigh_max_floor(
+def test_anthropic_max_tokens_xhigh_max_effort(
     model_name: str, config_kwargs: dict, expected: int
 ) -> None:
-    """xhigh/max effort should default max_tokens to ≥64k per the migration guide."""
+    """A request at xhigh/max effort defaults max_tokens to the model's output limit."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(**config_kwargs)
     assert api.max_tokens_for_config(config) == expected
+
+
+@skip_if_no_anthropic
+def test_anthropic_max_effort_default_max_tokens_live() -> None:
+    """The API accepts the output limit Inspect asks for at max effort."""
+    log = eval(
+        Task(dataset=[Sample(input="Say hello.")]),
+        model="anthropic/claude-sonnet-4-6",
+        reasoning_effort="max",
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    assert call.request["max_tokens"] == 128000
 
 
 async def test_anthropic_container_replayed_after_client_tool_call() -> None:
