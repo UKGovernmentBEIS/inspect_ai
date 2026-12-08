@@ -341,7 +341,7 @@
   author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
   categories: ["Analysis"]
 
-- name: "[UncensoredLabs Model API](https://github.com/UncensoredLabs/inspect-uncensoredlabs)"
+- name: "[UncensoredLabs Model API](https://github.com/xenxenxen00/inspect-uncensoredlabs)"
   description: |
     Model API provider (`uncensoredlabs/<model>`) for UncensoredLabs' OpenAI-compatible catalog of abliterated and standard open-weight models, with `reasoning_effort` normalization and native `max` effort support.
   author: "[UncensoredLabs](https://uncensoredlabs.dev)"
