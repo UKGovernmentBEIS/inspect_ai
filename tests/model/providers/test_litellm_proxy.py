@@ -347,6 +347,18 @@ KEY_NOT_FOUND = (
 )
 """LiteLLM's /key/info answer for the master key (no key record)."""
 
+UNEXPLAINED_500 = (
+    500,
+    {
+        "error": {
+            "message": "Internal server error from /key/info. Details are in "
+            "the proxy server logs.",
+            "type": "internal_error",
+        }
+    },
+)
+"""LiteLLM's /key/info answer (1.110 and later) for any failure, including the master key on a proxy without a database."""
+
 
 @dataclass
 class ModelInfoStub:
@@ -360,6 +372,8 @@ class ModelInfoStub:
     """Status and body for /key/info."""
     team_info: tuple[int, Any] = KEY_NOT_FOUND
     """Status and body for /team/info."""
+    readiness: tuple[int, Any] = (200, {"status": "healthy", "db": "connected"})
+    """Status and body for /health/readiness."""
 
     def model_info_requests(self) -> list[dict[str, str]]:
         return [r for r in self.requests if r["path"].endswith("/model/info")]
@@ -377,9 +391,14 @@ def model_info_stub(clear_model_info_cache: None) -> Iterator[ModelInfoStub]:
                 stub.release.wait()
                 return
             status, body = stub.status, stub.body
-            if "/key/info" in self.path or "/team/info" in self.path:
-                reply = stub.key_info if "/key/info" in self.path else stub.team_info
-                status, body = reply[0], json.dumps(reply[1]).encode()
+            replies = {
+                "/key/info": stub.key_info,
+                "/team/info": stub.team_info,
+                "/health/readiness": stub.readiness,
+            }
+            for path, reply in replies.items():
+                if path in self.path:
+                    status, body = reply[0], json.dumps(reply[1]).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -640,6 +659,20 @@ def test_no_aliases_is_not_an_error(
 
 
 @skip_if_no_openai_package
+def test_unexplained_key_info_500_without_a_database_is_no_aliases(
+    model_info_stub: ModelInfoStub,
+) -> None:
+    model_info_stub.key_info = UNEXPLAINED_500
+    model_info_stub.readiness = (200, {"status": "healthy", "db": "Not connected"})
+    with pytest.raises(PrerequisiteError) as ex:
+        _key_alias_provider(model_info_stub, "unlisted")
+    assert "not an alias of the API key or its team" in str(ex.value)
+    assert "could not be read" not in str(ex.value)
+    paths = [r["path"] for r in model_info_stub.requests]
+    assert paths == ["/v1/model/info", "/key/info", "/health/readiness"]
+
+
+@skip_if_no_openai_package
 @pytest.mark.parametrize(
     "key_info,team_info,cause",
     [
@@ -653,6 +686,8 @@ def test_no_aliases_is_not_an_error(
         ),
         # a 404 that isn't LiteLLM's "no key record" (e.g. from a gateway)
         ((404, {"detail": "Not Found"}), KEY_NOT_FOUND, "HTTP 404"),
+        # a proxy that has a database and fails
+        (UNEXPLAINED_500, KEY_NOT_FOUND, "HTTP 500: Internal server error"),
     ],
 )
 def test_alias_read_failure_reported(

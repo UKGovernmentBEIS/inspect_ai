@@ -1113,7 +1113,11 @@ verbatim, because the Responses code otherwise requires `store=True` for any
   listed model routes to the alias target, a team alias wins over a key alias
   of the same name, and aliases chain.
 - The master key has no key record (404); a proxy without a database answers
-  500 "Database not connected" (master key) or 400 `no_db_connection`.
+  500 "Database not connected" (master key) or 400 `no_db_connection`. From
+  1.110 the master key's 500 gives no cause, and a proxy whose database
+  fails answers the same 500. `/health/readiness` tells them apart: it
+  reports `db: "Not connected"` only for a proxy configured without a
+  database (probed 2026-12-08 on 1.106, 1.110, 1.113 and `main-latest`).
 
 So the provider fetches the aliases whenever it fetches `/model/info`
 (cached per base URL and key), merges `{**key, **team}`, follows chains with
