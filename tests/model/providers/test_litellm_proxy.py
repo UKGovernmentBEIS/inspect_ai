@@ -3520,14 +3520,39 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
         (GenerateConfig(reasoning_effort="minimal"), 36096),
         (GenerateConfig(reasoning_effort="low"), 36096),
         (GenerateConfig(reasoning_effort="high"), 48000),
-        (GenerateConfig(reasoning_effort="xhigh"), 64000),
-        (GenerateConfig(reasoning_effort="max"), 64000),
+        # the output limit, as on the native provider
+        (GenerateConfig(reasoning_effort="xhigh"), 128000),
+        (GenerateConfig(reasoning_effort="max"), 128000),
         # not sent through the proxy, so no room is made for it
         (GenerateConfig(reasoning_tokens=8000), 32000),
     ],
 )
 def test_claude_max_tokens(config: GenerateConfig, max_tokens: int) -> None:
     assert _alias_provider("claude-metis").max_tokens_for_config(config) == max_tokens
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "alias,effort,max_tokens",
+    [
+        # never above the release's output limit
+        ("claude-opus-4-1", "low", 32000),
+        ("claude-opus-4-1", "max", 32000),
+        ("claude-haiku-4-5", "max", 64000),
+        ("claude-3-5-sonnet-20241022", None, 4096),
+        ("claude-3-5-sonnet-20241022", "high", 4096),
+        # the output limit when the request runs at xhigh or max
+        ("claude-opus-4-8", "max", 128000),
+        ("claude-sonnet-5", "xhigh", 128000),
+        ("claude-opus-4-8", "high", 48000),
+        # Sonnet 4.6 runs xhigh as high
+        ("claude-sonnet-4-6", "xhigh", 48000),
+        ("claude-sonnet-4-6", "max", 128000),
+    ],
+)
+def test_claude_max_tokens_by_release(alias: str, effort: Any, max_tokens: int) -> None:
+    config = GenerateConfig(reasoning_effort=effort)
+    assert _alias_provider(alias).max_tokens_for_config(config) == max_tokens
 
 
 @skip_if_no_openai_package
