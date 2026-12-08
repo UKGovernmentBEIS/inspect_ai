@@ -960,16 +960,9 @@ attempt kind: `_task_run_sample_attempt()` receives the `ResumeCheckpoint`,
 whose `attempt` is `"resume_for_scoring"` for a checkpoint taken when the
 agent completed (`resolve_resume_checkpoint()`). On
 that attempt the runner skips its exit check, as ReAct skips the agent.
-A normal resume whose restore finds a budget already exceeded also hands
-the agent `"resume_for_scoring"`, but only inside the checkpointer: the
-runner's `ResumeCheckpoint` still says `"resume"`, so its exit check is not
-skipped. It is not reached when the held limit escapes the solvers, and it
-runs as on any attempt when a solver catches that limit and returns
-("Checkpoints"). Like every exit check it reads only the token, cost and
-turn roots, so it raises a swallowed held token, cost or turn limit again;
-a swallowed held time or working limit leaves its `SampleLimitEvent` in
-the transcript but, with nothing else deciding the sample, no
-`EvalSample.limit`.
+A normal resume whose restore finds a budget already exceeded is still a
+`"resume"` to the runner, so the exit check runs as on any attempt
+("Checkpoints").
 The `apply_limits()` scope around the agent (`as_solver(react(...))`)
 checks only its own limits, so the restored roots are not checked there
 either. Pre-dispatch checks are unchanged, as today: a call made under a
@@ -1119,9 +1112,10 @@ not caught still ends the sample. Spend stays bounded: work before the
 restore is refused once it reaches the limit, and work after it is refused
 again once the restored value reaches it, so a resume can spend about one
 extra budget at worst, per entry of the checkpointer (decision: Ransom,
-2026-11-18). The entered checkpointer is cached only after the restore,
-the `on_resume` callback and its construction succeed
-(the checkpointer's `__aenter__()`), so a caller that retries a failed entry
+2026-11-18). The entered checkpointer is cached only once the
+`on_resume` callback, the resume event write and its construction have
+completed after the restore, including when the restore raised a limit
+the checkpointer holds (the checkpointer's `__aenter__()`), so a caller that retries a failed entry
 of the same setup restores again and can spend one more `on_resume` (or
 other work before the cache) per retry, which the counters do not keep.
 No caller does this today: ReAct and the inspect_swe CLI agents enter once
@@ -1202,12 +1196,10 @@ any resume:
   the sample before the agent has restored its state. Only the restored
   usage goes unenforced: the resumed attempt's own elapsed and working time
   still count against the time and working limits, so a slow `on_resume`
-  can still be cancelled by them. A live `time_limit` retune after such a
-  restore measures from the restore, not the attempt's start, so it also
-  leaves out the time the attempt spent before the restore. A spent time budget is reported at the restore as a `time`
-  `LimitExceededError` with its `SampleLimitEvent`, not by cancellation.
-  The sample's `working` usage then counts the resumed attempt only;
-  events' `working_start` still includes the earlier attempts.
+  can still be cancelled by them. A spent time budget is reported at the
+  restore as a `time` `LimitExceededError` with its `SampleLimitEvent`, not
+  by cancellation. The sample's `working` usage then counts the resumed
+  attempt only.
 - **The checkpointer holds the error and the agent restores.** The agent
   gets `cp.attempt == "resume_for_scoring"`, so it restores its tracked
   messages and output and returns without running. `on_resume` is called
@@ -1886,8 +1878,8 @@ not merely whether the error survives.
 **Reconcile an escaped limit with node state at its owner.** When a limit
 error reaches `apply_limits()` or the sample runner, compare it with the
 limits that count at that point and report those instead. It
-would close the cases under "What the owner can miss", where only the
-recorded limit differs, but each review of it found another exit
+would close the cases under "What the owner can miss" in which a limit
+error reaches its owner and only the recorded limit differs, but each review of it found another exit
 path to cover (owned errors, descendants' errors, time limits, which have no
 entry number). An error that reaches its owner stands (decision: Ransom,
 2026-11-16).
