@@ -3636,8 +3636,6 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-3-7-sonnet-20250219", False),
         ("claude-3-5-haiku-20241022", False),
         ("claude-3-opus-20240229", False),
-        ("claude-2.1", False),
-        ("claude-instant-1.2", False),
         # dotted versions (e.g. OpenRouter) and version-first names
         ("claude-3.5-sonnet", False),
         ("claude-3.7-sonnet", False),
@@ -3646,8 +3644,19 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-4-sonnet", False),
         ("claude-4-opus", False),
         ("claude-4.5-sonnet", False),
-        ("claude-v2", False),
-        ("claude-sonnet-4-latest", False),
+        ("claude-sonnet-4:beta", False),
+        # a deployment label after the version, and a Claude 3 alias with no line
+        ("claude-sonnet-4-prod", False),
+        ("claude-opus-4-thinking", False),
+        ("claude-3-7", False),
+        # `latest` on a Claude 4 name is the newest 4.x of that line
+        ("claude-sonnet-4-latest", True),
+        ("claude-sonnet-4@latest", True),
+        ("claude-haiku-4-latest", False),
+        # retired models, read as unknown releases like any other unlisted name
+        ("claude-2.1", True),
+        ("claude-instant-1.2", True),
+        ("claude-v2", True),
         ("claude-sonnet-4.6", True),
         ("claude-opus-4.7", True),
         ("claude-opus-5.5", True),
