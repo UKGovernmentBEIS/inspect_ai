@@ -214,7 +214,7 @@ def intercode_ctf():
 ```
 
 ::: callout-important
-The `cost_limit` requires model cost data to be configured via `set_model_cost()` or `--model-cost-config`. A cost limit can only meter calls to a model with cost data of its own, so a call it cannot meter fails. An eval whose task model has no cost data fails before any sample runs; any other model without it (e.g. a subagent's model or a model role) fails the sample. Calls made while cost is suspended (e.g. by tool approvers, tool result reviewers and in-process sentinels) are not metered.
+The `cost_limit` requires model cost data to be configured via `set_model_cost()` or `--model-cost-config`. A cost limit requires cost data for each model a request is sent to. An eval whose task model has none fails before any sample runs; for any other model (e.g. a subagent's model or a model role), sending a request without cost data fails the sample. Calls made while cost is suspended (e.g. by tool approvers, tool result reviewers and in-process sentinels) are not metered.
 :::
 
 #### Model Cost {#model-cost}
@@ -266,7 +266,7 @@ set_model_info("privateorg/routed-model", ModelInfo(cost=ModelCost(
 )))
 ```
 
-Under a cost limit, a router or deployment name (e.g. `openrouter/auto` or an Azure deployment) needs cost data of its own, even though its requests are priced at the rates of the models that served them. Use `set_model_info()` as above for a name not in the model database.
+Under a cost limit, sending a request to a router or deployment name (e.g. `openrouter/auto` or an Azure deployment) requires cost data for that name, even though its requests are priced at the rates of the models that served them. Use `set_model_info()` as above for a name not in the model database.
 
 Additionally, configuring model cost data allows setting sample cost limits:
 
