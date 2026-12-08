@@ -318,25 +318,29 @@ def react(
                                 # a turn that handed off is not asked about its
                                 # submission, which may not be its own
                                 handed_off = handoffs.called
-                                state.messages.extend(messages)
+                                answer = submission(messages)
+                                if answer is None:
+                                    state.messages.extend(messages)
                                 if output:
                                     state.output = output
 
-                                # check for a submission
-                                answer = submission(messages)
                                 if answer is not None:
-                                    # set the output to the answer for scoring
+                                    # Preserve the answer for scoring if appending
+                                    # the tool results exceeds the message limit.
                                     if submit.answer_only:
                                         state.output.completion = answer
                                     else:
                                         state.output.completion = f"{state.output.completion}{submit.answer_delimiter}{answer}".strip()
 
                                     # also populate the message text (as the submit tool will be removed)
-                                    if (
-                                        not submit.keep_in_messages
-                                        and len(state.output.choices) > 0
-                                    ):
-                                        message = state.output.choices[0].message
+                                    message = (
+                                        state.output.message
+                                        if not submit.keep_in_messages
+                                        and state.output.choices
+                                        else None
+                                    )
+                                    answered = None
+                                    if message is not None:
                                         answered = edited_message(
                                             message,
                                             content=f"{message.content}{submit.answer_delimiter}{answer}".strip()
@@ -357,6 +361,9 @@ def react(
                                                 ]
                                             }
                                         )
+
+                                    state.messages.extend(messages)
+                                    if answered is not None:
                                         state.messages = [
                                             answered if m is message else m
                                             for m in state.messages
@@ -373,10 +380,12 @@ def react(
                                             continue
                                         break
 
-                                    # exit if the submission is successful
+                                    # exit if the submission is successful, or if
+                                    # no scorer returned a score to retry against
                                     answer_scores = await score(state)
                                     if (
-                                        attempts.score_value(answer_scores[0].value)
+                                        not answer_scores
+                                        or attempts.score_value(answer_scores[0].value)
                                         == 1.0
                                     ):
                                         if not handed_off and await after_answer(

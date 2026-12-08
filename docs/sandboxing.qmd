@@ -106,6 +106,8 @@ There are two sandbox environments built in to Inspect and six available as exte
 | `openshell` | [inspect-openshell-sandbox](https://pypi.org/project/inspect-openshell-sandbox/) | Yes | [NVIDIA OpenShell](https://github.com/32bitsret/inspect-openshell-sandbox) sandboxes with Landlock filesystem and network policies. |
 | `local` | Built-in | No | Local file system (no sandbox). |
 
+Choose a sandbox for the risk the evaluation carries. The [AISI Engineering Playbook](https://engineering-playbook.aisi.org.uk/isolate.html) calls Docker Compose "a good fit for standard low-risk evaluations where the model isn't actively trying to escape its environment". For higher-risk evaluations, such as those of [adversarial models](agent-bridge.qmd#adversarial-models), use a provider with stronger isolation, for example Kubernetes with gVisor or a VM-based provider. Inspect does not determine which provider is sufficient for a given evaluation. You are responsible for assessing the risk and choosing the isolation and other safeguards the evaluation needs.
+
 The `local` environment always executes as the current effective user. On POSIX systems, `exec(user=...)` accepts that user's name or UID; other identities raise `SandboxUserUnsupportedError` before execution. On other platforms, omit `user`.
 
 Sandbox environment definitions can be bound at the `Sample`, `Task`, or `eval()` level. Binding precedence goes from `eval()`, to `Task` to `Sample`, however sandbox config files defined on the `Sample` always take precedence when the sandbox type for the `Sample` is the same as the enclosing `Task` or `eval()`.
@@ -115,10 +117,10 @@ Here is a `Task` that defines a `sandbox`:
 ``` python
 Task(
     dataset=dataset,
-    plan([
-        use_tools([read_file(), list_files()])), 
+    solver=[
+        use_tools([read_file(), list_files()]),
         generate()
-    ]),
+    ],
     scorer=match(),
     sandbox="docker"
 )
@@ -207,7 +209,21 @@ Docker Compose is checked separately: Inspect requires version 2.21.0 or greater
 
 Inspect's prerequisite checks confirm that Docker supports the features Inspect needs. They do not check whether security updates are installed. You are responsible for using vendor-supported releases and applying security updates to Docker Engine or Docker Desktop, Compose, the container runtime (such as runc), and the Docker host's operating system. This also applies when the Docker host is remote.
 
+Don't count on a non-root container user to contain an adversarial model, as a capable model may get root in its container (see [Adversarial Models](agent-bridge.qmd#adversarial-models)).
+
 If you plan on running evaluations with large numbers of concurrent containers (\> 30) you should also configure Docker's [default address pools](https://straz.to/2021-09-08-docker-address-pools/) to accommodate this.
+
+### Security {#sec-docker-security}
+
+With Docker's default runtime, containers share the Docker host's kernel. An agent that escapes its container may get root on the Docker host: the Linux machine running Docker Engine, or the VM that Docker Desktop runs. Don't rely on Docker Desktop's VM to protect your machine from an escaped agent.
+
+-   **Other containers.** An agent that escapes its container can reach every other container on the same Docker engine. This includes dev containers, which may hold credentials.
+
+-   **Docker Desktop file sharing.** On macOS, Docker Desktop's VM can read and write the folders listed under [File sharing](https://docs.docker.com/desktop/settings-and-maintenance/settings/#file-sharing), which include `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by default. Removing entries limits what an escaped agent can reach, but bind mounts from the removed folders stop working.
+
+-   **Loopback services.** On macOS, a container on Docker Desktop with network access can connect through [`host.docker.internal`](https://docs.docker.com/desktop/features/networking/networking-how-tos/) to services that listen only on your machine's loopback interface. `network_mode: none` blocks this (see [Task Configuration](#task-configuration)). On Linux with Docker Engine, a container on a bridge network can't reach services that listen only on loopback, but it can reach services that listen on all interfaces through the bridge gateway, and `network_mode: host` gives it the host's loopback.
+
+-   **gVisor.** gVisor's `runsc` runtime gives each container its own user-space kernel, which makes escape harder. It needs a Linux host: see [gVisor's Docker guide](https://gvisor.dev/docs/user_guide/quick_start/docker/). To use it in a sandbox, set `runtime: runsc` on the service in your Compose file, or make it the Docker daemon's default runtime. With gVisor's default [root filesystem overlay](https://gvisor.dev/docs/user_guide/filesystem/#filesystem-overlay), Docker can't see changes a running container makes to its root filesystem, so `exec(user=...)` fails for a user created after the container starts.
 
 ### File Access
 
@@ -305,7 +321,7 @@ Or from Python:
 eval("ctf.py", sandbox_prebuilt=True)
 ```
 
-With this option set, task startup verifies images instead of building them. Every service with a `build` section or `x-local: true` must name an `image` that already exists locally, and Inspect's internal images (e.g. for the computer tool) must also be present. Other services use their local image when present, and a failed pull of a missing one is also an error. A missing image results in an error before any samples run. The option can also be set via the `INSPECT_EVAL_SANDBOX_PREBUILT` environment variable.
+With this option set, task startup verifies images instead of building them. Every service with a `build` section or `x-local: true` must name an `image` that already exists locally. Other services use their local image when present, and a failed pull of a missing one is also an error. A missing image results in an error before any samples run. The option can also be set via the `INSPECT_EVAL_SANDBOX_PREBUILT` environment variable.
 
 Inspect injects sandbox tools binaries into sandboxes for some tools. An install built from the sdist (e.g. conda-forge or `pip install --no-binary inspect-ai`) does not bundle them and downloads them at first use. For offline / air-gapped use, run `inspect download sandbox-tools` while online to fetch them ahead of time. The download writes into the `inspect_ai` package directory. For a read-only shared install, a user who can write to that directory should run `inspect download sandbox-tools` once.
 
@@ -417,7 +433,9 @@ Inspect also rejects read-only host mounts if the service's privileges or mount 
 
 These checks only cover mounts; privileged containers, host devices or Docker sockets can still give an agent access to the host.
 
-For writable data, you can copy inputs with [`Sample.files`](#files) or use a [Docker-managed volume](#infrastructure).
+Read-only stops an agent from writing, not from reading: it can read everything in the directory, and what it reads can leave through the model's context, the log or the network. Don't mount your home directory, credential directories (such as `~/.ssh`, `~/.aws` or `~/.config/gcloud`), or a project directory with secrets in it (such as a `.env` file).
+
+[`Sample.files`](#files) copies only the paths you list (directories recursively); keep secrets out of those too. Inspect reads all of a sample's files into memory before copying them, so use it for small inputs. For large inputs, build them into the image or use a read-only mount. For writable data, use `Sample.files` or a [Docker-managed volume](#infrastructure).
 
 ::: {.callout-caution appearance="simple" collapse="true" title="Unsafe host access"}
 
@@ -431,6 +449,26 @@ x-inspect_docker_sandbox:
 This opt-in is also required for `volumes_from` and volumes with custom names or drivers, driver options, or external storage. It also bypasses the read-only compatibility checks above.
 
 :::
+
+### Project Names
+
+Inspect names each Docker Compose project `inspect-<task>-i<id>`, where `<id>` is random. Docker derives container, network and volume names from the project name, and a process inside the sandbox can read them (for example, through reverse DNS lookups or the mount table). To keep "inspect" and the task name out of these names, set a project prefix in your Compose file:
+
+``` {.yaml filename="compose.yaml"}
+x-inspect_docker_sandbox:
+  project_prefix: ws
+
+services:
+  default:
+    image: ubuntu:24.04
+    command: tail -f /dev/null
+```
+
+Projects are then named `ws-i<id>`, without "inspect" or the task name. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`.
+
+This removes one way an agent can tell it is being evaluated, and is not sufficient on its own to hide that.
+
+`inspect sandbox cleanup docker` recognizes a prefixed project through the Compose file that `docker compose ls` reports for it. For a `ComposeConfig` this is the file Inspect generates, which is recognized by its path even after it is removed. For your own Compose file, keep the `project_prefix` setting in it while the project exists, or cleanup will not find the project.
 
 ## Environment Cleanup
 
@@ -455,7 +493,7 @@ eval("ctf.py", sandbox_cleanup = False)
 When you do this, you'll see a list of sandbox containers printed out which includes the ID of each container. You can then use this ID to get a shell inside one of the containers:
 
 ``` bash
-docker exec -it inspect-task-ielnkhh-default-1 bash -l
+docker exec -it inspect-task-iqes2sgrg8tkq5q5w-default-1 bash -l
 ```
 
 When you no longer need the environments, you can clean them up either all at once or individually by project name. The printed list ends with the cleanup command for each environment:
@@ -465,7 +503,7 @@ When you no longer need the environments, you can clean them up either all at on
 inspect sandbox cleanup docker
 
 # cleanup single environment
-inspect sandbox cleanup docker inspect-task-ielnkhh
+inspect sandbox cleanup docker inspect-task-iqes2sgrg8tkq5q5w
 ```
 
 ## Resource Management

@@ -3,6 +3,7 @@ import { n as require_react, r as require_jsx_runtime, t as require_compiler_run
 import { n as AnsiDisplay_module_default, o as clsx, t as ToolButton } from "./ToolButton.js";
 // ../../node_modules/.pnpm/ansi-output@0.0.9/node_modules/ansi-output/dist/ansi-output.js
 var require_ansi_output = /* @__PURE__ */ __commonJSMin(((exports, module) => {
+	var define;
 	(function(factory) {
 		if (typeof module === "object" && typeof module.exports === "object") {
 			var v = factory(__require, exports);
@@ -1201,8 +1202,8 @@ var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_compiler_runtime = require_compiler_runtime();
 var import_ansi_output = require_ansi_output();
 var AnsiDisplayRich_module_default = {
-	container: "_container_f35vk_1",
-	toggle: "_toggle_f35vk_1"
+	container: "_container_1unjd_1",
+	toggle: "_toggle_1unjd_1"
 };
 // ../../packages/react/src/components/AnsiDisplayRich.tsx
 var RichANSIDisplay = (t0) => {

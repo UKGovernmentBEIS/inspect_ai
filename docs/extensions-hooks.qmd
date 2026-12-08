@@ -69,9 +69,9 @@ These events track the lifecycle of individual samples. Note the distinction bet
 | Method | Data | Called |
 |------------------|------------------|-----------------------------------|
 | `on_sample_init` | `SampleInit` | When a sample is scheduled, before its sandbox environments are created. Once per epoch; not called on retries. |
-| `on_sample_start` | `SampleStart` | When a sample is about to start executing. Once per epoch; not called on retries. |
-| `on_sample_attempt_start` | `SampleAttemptStart` | At the beginning of every attempt, including retries (`data.attempt` is 1-based). |
-| `on_sample_attempt_end` | `SampleAttemptEnd` | At the end of every attempt — `data.error` and `data.will_retry` describe the outcome. |
+| `on_sample_start` | `SampleStart` | When a sample is about to start executing, after its sandbox environments are created. Once per epoch, on the first attempt that starts. |
+| `on_sample_attempt_start` | `SampleAttemptStart` | At the beginning of every attempt that starts, including retries (`data.attempt` is 1-based). |
+| `on_sample_attempt_end` | `SampleAttemptEnd` | At the end of every attempt that started — `data.error` and `data.will_retry` describe the outcome. |
 | `on_sample_event` | `SampleEvent` | Each time a sample event (e.g. a `ModelEvent` or `ToolEvent`) is logged. Fires many times per sample. |
 | `on_sample_scoring` | `SampleScoring` | After the solver completes and before scoring begins. |
 | `on_sample_end` | `SampleEnd` | When a sample completes (or errors with no retries remaining). Once per epoch; `data.sample` is the full `EvalSample` (unless every hook [opts out](#skipping-full-sample-materialization)). |
@@ -188,7 +188,9 @@ If the required hooks aren't installed then an appropriate error will occur at s
 
 ## API Key Override {.unlisted}
 
-There is a hook event to optionally override the value of model API key environment variables. The `override_api_key()` hook is called during model initialization and automatically when authentication errors are detected.
+There is a hook event to optionally override the value of model API key environment variables. The `override_api_key()` hook is called during model initialization and, after an authentication error, just before the request is retried.
+
+By default that retry comes 3 to 6 seconds after the first authentication error in a row, and the wait roughly doubles with each further one, up to 10 minutes (a call with `max_retries` keeps its usual backoff, capped at 10 minutes). A hook that fetches a new key in the background can return `None` until the key is ready: it is asked again at the next retry, so the key must outlive that wait.
 
 This could be used to:
 

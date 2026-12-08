@@ -1,5 +1,281 @@
 # Changelog
 
+## [0.3.295](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.294...0.3.295) (2026-12-04)
+
+
+### Breaking Changes
+
+* `eval_retry()` refuses a log whose evaluated model, role model or eval config held a credential in a request header, a model arg or a base URL, because the log no longer records it. This includes a header set by the task's own `config`. Pass the values again when retrying, with `extra_headers`, `model_args` or `model_roles` (added in #6876); a log with a redacted base URL can't be retried.
+
+### Features
+
+* **analysis:** data frame columns for what a sentinel did ([#6893](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6893)) ([777debe](https://github.com/UKGovernmentBEIS/inspect_ai/commit/777debe197c6ea980c25c0e3f4c6371d1248abcd))
+* let score() and score_async() name scores with a dict of scorers ([#5799](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5799)) ([a72f88a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a72f88af094ad9e02596fd8c945700e9b6f5074e))
+
+
+### Bug Fixes
+
+* a display set by one eval call, such as trace mode, no longer carries over to later evals in the process ([#6770](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6770)) ([163e619](https://github.com/UKGovernmentBEIS/inspect_ai/commit/163e619acf1bf3a23f86734bb34689e4c4bd81e8))
+* a failed sandbox setup for a sample added to a running task fails that sample, not the task ([#6872](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6872)) ([2ff7a8c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2ff7a8c68ecfd6a2a440322c58ec8964bbc69b5b))
+* agent bridge withholds ungranted MCP and other provider tools returned by Responses API tool search ([#6916](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6916)) ([d2d5154](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d2d5154e9b6c23c15289ea265d603d66bb528b82))
+* **anthropic:** retry a streamed response that ends with no events instead of failing the sample ([#6953](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6953)) ([a0c624c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a0c624ce07b64f5a1c4b77f79f5a8b33e9c36baa))
+* avoid expired model credentials after retry backoff ([#6863](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6863)) ([a1057c1](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a1057c1b3ade0a1ffe60b9f697da5fb5a4a20dc1))
+* **bedrock:** Amazon Ergo no longer stops before answering with default settings ([#6919](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6919)) ([8c9acc4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8c9acc4c0cffe156eaffe91047bad2a7c85fa883))
+* **bedrock:** structured output works for Amazon Ergo ([#6926](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6926)) ([ae7160a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ae7160aff24b034ea565ec1a9616c227bb439ef1))
+* **bridge:** resolve Responses API item_reference inputs ([#6842](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6842)) ([b086ed0](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b086ed021f1e62c594d8cf6e51d9d235012626a3))
+* cost limits refuse calls to models with no cost data, and role models no longer need a price at start ([#6922](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6922)) ([00db196](https://github.com/UKGovernmentBEIS/inspect_ai/commit/00db196ec08dcd6e2842787d3c4c0aa10c98a978))
+* count usage that Grok, Groq and Bedrock streams report before an error or a final chunk without usage ([#6956](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6956)) ([b80bbd9](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b80bbd92fea8f0b016093f1446d0fd6e2c846d0f))
+* download and sample file errors and retry logs no longer include URL credentials ([#6869](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6869)) ([d9fe108](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d9fe108fb33c7bf46808b4ec600a33ae7e8dbace))
+* **google:** converted errors report the usage billed before them ([#6955](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6955)) ([bcf93bf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bcf93bf4897c3974cb692d1df0d691ea5a4f3bd0))
+* grouped and clustered metrics use the metadata a solver set, so a run, recompute, retry and log recovery report the same results ([#6838](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6838)) ([12d8b03](https://github.com/UKGovernmentBEIS/inspect_ai/commit/12d8b0398e0499c7f4916b86ff252c3f063a593e))
+* hf_dataset() no longer returns a truncated dataset or fails while its cache is being written or after an interrupted save ([#6844](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6844)) ([e105050](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e10505062962ee54966f554ecdffc4642f2fef1a))
+* **hf:** avoid failures when a batched response ends early ([#6855](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6855)) ([870cc34](https://github.com/UKGovernmentBEIS/inspect_ai/commit/870cc3405cba36444b11d291578add43aae4616e))
+* inspect score loads scorers without an inner return annotation ([#6851](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6851)) ([1af0141](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1af0141fed0c554328a989c451de5f4bff674b15))
+* keep credentials in model args and request headers out of eval logs ([#6875](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6875)) ([7351a20](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7351a2091a910e0c593a8c7bb7810b5a712edfc9))
+* limits one model call reaches are all raised, and turn_limit(N) allows N generations ([#6886](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6886)) ([5f2fe52](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5f2fe52d574cc1195ac236f53f49ac5d50fab5fa))
+* match(numeric=True) no longer scores "160%" correct against a "60%" target ([#6835](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6835)) ([0e1bb9a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0e1bb9a65683bf69c74de8ce8a5f8a8697dac6be))
+* **openai:** map a content_filter error type with a numeric code to a refusal ([#6832](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6832)) ([155f8ce](https://github.com/UKGovernmentBEIS/inspect_ai/commit/155f8ce8d69c52bcd58f7694e1701bc61e34cea3))
+* read and replay Anthropic advisor tool blocks; agent bridges refuse the advisor tool ([#6911](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6911)) ([1b9f02d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1b9f02dcfc116eafc7c53b48cd20349230df73f5))
+* reading a zero-byte .eval log on S3 raises "EOCD not found" like an empty local file, not KeyError: 'ContentRange' ([#6867](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6867)) ([68c2069](https://github.com/UKGovernmentBEIS/inspect_ai/commit/68c206998daf8441d243356e0792d1e4cb40b45e))
+* report invalid cache expiry before starting evaluations ([#6848](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6848)) ([e6d8aa3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e6d8aa3b9eaef158aabb24003812e1f9abdee1f1))
+* require an explicit choice at the console approval prompt ([#6932](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6932)) ([c4e2fad](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c4e2fad7a55feac95c012812d441e90f3a62911c))
+* sample start hook fires when a sample's first attempt fails during setup and a retry runs ([#6906](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6906)) ([ca8ec7d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ca8ec7d514b70ff71d39c6b979d9cbf106a67664))
+* treat sample_shuffle=0 as a seed on both the eval and retry paths ([#6388](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6388)) ([0da86e2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0da86e273799ca8ed3bca738e8ad1768ed050a34))
+* TypeError when importing every inspect_ai module ([#6917](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6917)) ([6d38509](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6d38509f69ff304ec8ad35bf50788608f0847bf4))
+* validate human approval decisions against the offered choices ([#6934](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6934)) ([c14748a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c14748aab8fc0848e6eeb14b2376d0b6b825faf2))
+
+## [0.3.294](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.293...0.3.294) (2026-12-01)
+
+
+### Features
+
+* **sentinel:** a sentinel inside Inspect records when each check ran and how long it took ([#6859](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6859)) ([327f1bb](https://github.com/UKGovernmentBEIS/inspect_ai/commit/327f1bb8d538f9c8738106cf09186c09067f4f18))
+* **sentinel:** a sentinel sidecar's times, unjudged stages and totals are in the eval log ([#6881](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6881)) ([f1de9ca](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f1de9cad954c3c84970fc0c08bede08d03953a58))
+
+
+### Bug Fixes
+
+* inspect ctl config --max-connections reaches models that start generating after the retune ([#6874](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6874)) ([2827765](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2827765b65f13834647e5bf30fb3ebb7a03c2276))
+* multi-epoch eval no longer aborts when a metric rejects partial epochs during progress or cancellation ([#6873](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6873)) ([696ee53](https://github.com/UKGovernmentBEIS/inspect_ai/commit/696ee53ba22437f08800f694cfdabd40e6295ac4))
+* retry GitHub's HTTP 618 in download() ([#6883](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6883)) ([eb6fa8c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/eb6fa8c14437b3ed01a3cd1c490ebcbc5c56531e))
+* **sentinel:** show when sidecar approval requests expire ([#6845](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6845)) ([8fa0ab2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8fa0ab2d637a8b965a90e76a9e23130b0f1ed904))
+* support inspect-scout 0.7.0's async-generator _scan_one in eval_set scanners ([#6888](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6888)) ([4932aec](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4932aecd2b7fbca67da538f3c097ab9624181869))
+
+## [0.3.293](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.292...0.3.293) (2026-12-01)
+
+
+### Breaking Changes
+
+* `score(action="append")` now raises `ValueError` when `epochs_reducer` differs in name or parameters from the reducers recorded for existing scores (mean if none was recorded). The order must also match. Omit `epochs_reducer` to use the log's reduction, or use `action="overwrite"` with all the scorers whose results you want to keep.
+* a `None` value under a dictionary score key is no longer counted as `0` by per-key metrics (`metrics={"key": [...]}`) or by the `max`, `mode`, `majority` and `at_least` reducers. It is left out and counted in `unscored_samples`. To keep counting a missing value as `0`, use `aggregate("key", mean(), on_missing="zero")`, or return `0` from the scorer.
+
+### Features
+
+* inspect ctl lists, cancels and drains tasks that have not started ([#6731](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6731)) ([c4cd4cf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c4cd4cf216675f89430dfe0ab7c151f1872f00ca))
+* model cache entries use a JSON format; entries from earlier versions are not reused (`inspect cache prune` removes them) ([#6732](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6732)) ([83561de](https://github.com/UKGovernmentBEIS/inspect_ai/commit/83561dec9facc2074dbc051ced0ac0865e8b73a4))
+* opt-in explicit prompt caching when a base URL is configured ([#6416](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6416)) ([d62f43f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d62f43f913aed9ac78e7539c6a2a86d80fede078))
+* **sandbox:** optional Docker project name prefix that hides "inspect" and the task name ([#6868](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6868)) ([d705d4b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d705d4b16bcdc866b0e1c10bf92262993f497373))
+* **sentinel:** a sentinel inside Inspect counts what it did over each sample and over the eval ([#6821](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6821)) ([b1bc902](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b1bc9028f6fa469e8ce8d9dd6300db3f5f0eb607))
+* **sentinel:** the log viewer shows what a sentinel did, in step cards and Sentinels tabs ([#6824](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6824)) ([9b689be](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9b689be5e1b115bd26a9f7d90def24e187c111d4))
+* **sentinel:** typed log fields for what a sentinel did, and eval retries keep sentinel_proxy ([#6741](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6741)) ([bb7f80c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bb7f80c83b39f7af6705477e553514f2af56f55e))
+* track which tool results human decisions cover live and in replay ([#6792](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6792)) ([dae36e1](https://github.com/UKGovernmentBEIS/inspect_ai/commit/dae36e10eb60beb8489e77baca887bded3951a97))
+* update Fireworks and Together model info ([#6858](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6858)) ([8bbe424](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8bbe4243da6344e3278a25f99c95ca6ada1b2d7a))
+
+
+### Bug Fixes
+
+* `--env NAME=` sets an empty value instead of the string `None` ([#6830](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6830)) ([b889687](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b8896876921fc0f0931423387c907fababd675c3))
+* `inspect ctl --log-dir` treats only digit-named directories in a shards companion as shards and no longer lists logs below them ([#6739](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6739)) ([ef3e957](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ef3e9577fac161823df0c63987a51924320f6071))
+* a `<name>-recovered.eval` beside a shards directory is an ordinary log, not its merged log ([#6751](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6751)) ([a0694fa](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a0694fadca4e1b5dd5944bd79c1aa79ca1beeefb))
+* a None score value under a dictionary key is left out of reducers and per-key metrics instead of counted as 0 ([#6771](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6771)) ([201f804](https://github.com/UKGovernmentBEIS/inspect_ai/commit/201f804a4a7ab5b08efd18a4fbf03e4ce3f28309))
+* a second sample cancel no longer changes how a running sample ends ([#6735](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6735)) ([1febfc6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1febfc6362e490f891e0b06739a4b98d63eec3c4))
+* a shard merge that writes rebuilds from every shard, so it refuses any overlap and matches a fresh merge ([#6740](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6740)) ([75d47f3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/75d47f3fa5b328b778f6f68e8cbc6afe8a00d7ad))
+* **agent-bridge:** Gemini API clients that send snake_case fields, such as LiteLLM, get their tools ([#5893](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5893)) ([58405e1](https://github.com/UKGovernmentBEIS/inspect_ai/commit/58405e14889aa424bf830d3b4093af6ac70432c9))
+* **anthropic:** compaction no longer fails with a 400 when a server tool result arrives the turn after its call ([#6514](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6514)) ([3d1dc93](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3d1dc9344f081f507013b43ca446c9d04f7cc6b4))
+* bridged sentinel no longer checks a tool result again after 1000 tool calls ([#6747](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6747)) ([8e5a177](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8e5a177b37cc5e802bf5fffe2febbcbd7eb9a344))
+* checkpoint resume no longer keeps file modes and extended attributes recorded in the host snapshot ([#6785](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6785)) ([9cca758](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9cca7581ce1698b073275a2eff01dae498e20274))
+* custom-instruction model grading no longer scores non-grade verdicts like "GRADE: Cannot determine" as correct ([#6834](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6834)) ([dd94731](https://github.com/UKGovernmentBEIS/inspect_ai/commit/dd9473188207d444f22b1be367519c5ec38587be))
+* Docker service using image inspect-computer-tool no longer fails at startup with a build error ([#6743](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6743)) ([dc2f204](https://github.com/UKGovernmentBEIS/inspect_ai/commit/dc2f2044dc1c6b31bb0d4c02a842be68caa10e9f))
+* eval_set() no longer leaves the run's active model, generate config and model roles in the caller's context ([#6769](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6769)) ([c8d346f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c8d346f2a53665808ddaf510e40de853ee7653c6))
+* eval() logs stay in memory after the caller drops them ([#6804](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6804)) ([b81fbb2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b81fbb23cb2d80a91169ce64985b05c833c31fef))
+* **google:** convert inline image bytes to a base64 data URI ([#5906](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5906)) ([3c18c03](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3c18c03db2ba08e2281c8e082198710d61ecfabc))
+* grouped and frequency headlines stay consistent across sample orders and recomputation ([#6841](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6841)) ([26517dc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/26517dc836b36b5bb2623874645aad0e784530e1))
+* in-loop scorers' exec_remote() calls run as the sandbox default user, as exec() does ([#6722](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6722)) ([3028970](https://github.com/UKGovernmentBEIS/inspect_ai/commit/302897062b17a1537882002f37446c003d248e54))
+* inspect ctl --log-dir no longer reports a rescored log's reduced sample count as its final total ([#6790](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6790)) ([1434d6b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1434d6b1df1fd814e580d52eaa66ae5a2f63d186))
+* inspect ctl no longer suggests a command built from an argument that holds non-printable characters ([#6759](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6759)) ([01b89cc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/01b89ccf0d00287997246a31b9ee03e35d5e43e3))
+* JSON eval log read from a byte stream returns an empty location ([#6760](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6760)) ([f5b851f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f5b851faa6476fba93f4a18c5e75ce63da6d4f7d))
+* keep shared live log writes inside the run buffer ([#6718](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6718)) ([cab2b87](https://github.com/UKGovernmentBEIS/inspect_ai/commit/cab2b874f5ac05937afc1e80b7316cb5873fad98))
+* local sandbox read_file() applies the size limit to the bytes it reads ([#6823](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6823)) ([98095f6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/98095f670cd9fa4f4e1759ec585d761c630a7b3d))
+* model names that differ only in case no longer share cached responses ([#6839](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6839)) ([3e27864](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3e27864acd4b23c5a3b40de28355c710b824b0aa))
+* mypy errors with agent-client-protocol 1.1.0 tool-call content ([#6795](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6795)) ([a1175d9](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a1175d932c8ddd95f5c59ba52f69edd6c079c354))
+* **openai:** preserve hosted tool search results on replay ([#6837](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6837)) ([1fb2fd0](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1fb2fd014a5f0a46c4586ebd477b6ef43656e977))
+* preserve internal state across multiple assistant text blocks ([#5553](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5553)) ([62e3088](https://github.com/UKGovernmentBEIS/inspect_ai/commit/62e30883cc3c4379d226e4438bed295cf0610c5f))
+* reading a Responses conversation no longer fails on a computer call without pending_safety_checks ([#6716](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6716)) ([5db659c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5db659ca23c33e5daceb014cbdf10fa75884c591))
+* reject conflicting epoch reducers when appending scores ([#6840](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6840)) ([0d03d5d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0d03d5dcb79805f459a378cff4944703ffc8126b))
+* S3 writes no longer check that the bucket exists first ([#6756](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6756)) ([4950318](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4950318d7eedf91a8bdb8429cb2a36833015b316))
+* **scorer:** preserve explicitly cleared score edit fields ([#6310](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6310)) ([ba79e97](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ba79e97280aca125ee6ae1409ab988ed34480a64))
+* secrets in a sentinel proxy's base URL query or fragment no longer reach sidecar errors ([#6793](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6793)) ([311744d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/311744da09749d47efdea151787b9118b9e0448f))
+* **sentinel:** a sample no longer waits on an approval prompt after its sidecar question has closed ([#6734](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6734)) ([c2aab5c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c2aab5cc62f90460f0f48b0ed04bf9e21b2e6f19))
+* **sentinel:** log each sentinel's file references from where it was created, relative to the launch directory ([#6736](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6736)) ([238c910](https://github.com/UKGovernmentBEIS/inspect_ai/commit/238c91045dc11f526d88b35d947927862658826e))
+* subtask raises IndexError for *args functions ([#6828](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6828)) ([141d256](https://github.com/UKGovernmentBEIS/inspect_ai/commit/141d2564f01c1da897f3deb5aec88b7fdc6d7d6e))
+
+## [0.3.292](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.291...0.3.292) (2026-11-23)
+
+
+### Breaking Changes
+
+* `exclude_samples()` and `zero_samples()` now return `None`, and `DispositionResult` is no longer exported. Read the affected samples and scores from the log instead of `result.applied` or `result.unchanged`. `inspect log exclude` and `inspect log zero` no longer accept `--json` and print a summary instead of per-sample lines; update scripts to read the log or the summary.
+* sandbox providers' `task_init`, `task_init_environment` and `task_cleanup` now run in the launch directory instead of the task directory, and a provider other than Docker (or a Docker subclass) whose `task_init_environment` returns variables now fails setup with a `PrerequisiteError`. Put what `task_init` needs in the sandbox config and pass variables to its subprocesses with `subprocess(env=...)`.
+
+### Features
+
+* a Task can set its own max_samples ([#6642](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6642)) ([12e4744](https://github.com/UKGovernmentBEIS/inspect_ai/commit/12e474464770eaed5b031e86a1f523b2f320015f))
+* delete a merged log's shards with `--delete-shards` once the merge is complete ([#6697](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6697)) ([1c60725](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1c607250527fe0389ca39ae914169dd45f2d45d4))
+* **google:** support Gemini 4 Neon ([#6654](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6654)) ([b392aec](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b392aec2a33b535dff7fbe83ba75f4c889d8eaa6))
+* logs record the tool call id a bridged agent received when the bridge gave a call a new id ([#6675](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6675)) ([cf72dbc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/cf72dbc041f9311d12d8e4b0aeef9208bca276ef))
+* **openai:** warn when GPT-6.2 discards replayed reasoning, such as after edit compaction ([#6638](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6638)) ([a195a5e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a195a5ea93c035d9a930a6d555df80104fce75d3))
+* recover_eval_log can finalize crashed logs without a sample buffer, with a chosen status, completion time and log update ([#6652](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6652)) ([71723e9](https://github.com/UKGovernmentBEIS/inspect_ai/commit/71723e97743470b9981068fd95ba102ba0ae228f))
+* **sentinel:** a sentinel sidecar can free a sample's facts once its runs end ([#6648](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6648)) ([91001dc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/91001dca767b1571d4cab3d6c45d6872c400203c))
+* **sentinel:** replay gives a tool call under a reused call id the model call that proposed it, and replays transcripts Scout imports ([#6446](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6446)) ([065db45](https://github.com/UKGovernmentBEIS/inspect_ai/commit/065db459b536dcd4adb8921e7df3408bda4285d4))
+* **sentinel:** replay shows a bridged agent's tool calls and results as the model saw them ([#6624](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6624)) ([9eaf7b7](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9eaf7b7ba884335bdeee119cf8943052ad2d9216))
+* **sentinel:** tool steps carry the assistant message that made the call ([#6598](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6598)) ([9946095](https://github.com/UKGovernmentBEIS/inspect_ai/commit/994609574c100277a359ea5a79c0ce33de9bbb73))
+* update Fireworks and Together model info ([#6710](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6710)) ([da25f0b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/da25f0bf0ad0bd4a6efddb6065ffd33a38da3538))
+* view_image() tool lets models see image files in the sandbox ([#6558](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6558)) ([c3b1469](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c3b14699e2748e41fc0af0fffd48ed1a4f9acff1))
+
+
+### Bug Fixes
+
+* a final retry that fails before it starts no longer leaves the task retry-pending, and an abandoned retry's display row is completed ([#6644](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6644)) ([f8fd975](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f8fd97509eb5bad8076dad18265e0cf238cebcf4))
+* a malformed hash in a shared-buffer manifest can no longer make log recovery open a file outside the buffer ([#6627](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6627)) ([7adfe8c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7adfe8c1806e1485e69a7bd2ed3f9f4342d1ec63))
+* **anthropic:** add Claude Mythos 5.2 to the model database ([#6708](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6708)) ([7ce4393](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7ce43938c47d7d4da5702764c6705743fd4a9242))
+* **anthropic:** Claude Mythos 5.2 requests fail with a thinking block binding 400 after conversation history is edited ([#6684](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6684)) ([bc3a36d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bc3a36d27b00eb8b40542686c4b3bb3789511edf))
+* approval views always show the full tool call ([#6661](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6661)) ([41e258c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/41e258c8ad284c75d05c280111d00f032c8933ab))
+* **bedrock:** Bedrock models named with a cross-region prefix (us., eu., global.) have no model info or context window ([#6709](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6709)) ([e37c3c9](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e37c3c98492e8cbe67448eb63fe23c13caae4430))
+* **bedrock:** send supported reasoning effort to Nova and gpt-oss ([#5943](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5943)) ([a226a2a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a226a2a7e9748f7225b35acc29944e2298a98bda))
+* **bridge:** bridged Google agents keep each tool call's id without a sentinel ([#6635](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6635)) ([371c865](https://github.com/UKGovernmentBEIS/inspect_ai/commit/371c8650f372d35d6e949a5f032e443be84feaa0))
+* classify sandbox timeouts so scorers can tell a command deadline from an unresponsive sandbox ([#6308](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6308)) ([5f2e27d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5f2e27da643a1fc55e70b3086c40eb4cbca08e9e))
+* confine temporary attachment files during crashed-log recovery ([#6626](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6626)) ([23513f1](https://github.com/UKGovernmentBEIS/inspect_ai/commit/23513f11cc3cb72d4a97b5556bb0253c97761a0d))
+* eval sets refuse a log directory that holds unmerged shards ([#6602](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6602)) ([2248258](https://github.com/UKGovernmentBEIS/inspect_ai/commit/224825826459127a37dface748a974a03df39d5a))
+* exec_remote output cut short when a command exits with more than 100 MiB unread ([#6663](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6663)) ([d465ac6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d465ac69c510889099ac7447b7e344edcb9e34f2))
+* **google:** `--seed` now applies to Gemini requests ([#6393](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6393)) ([469c37a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/469c37ab36913321608fab3ea7edf7359fa95a2b))
+* **google:** classify image safety stops as content filters ([#5945](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5945)) ([6e199b8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6e199b8a23a360f50710e818e9361872c17dd748))
+* **google:** count tool prompt tokens as input ([#5944](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5944)) ([9f12871](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9f128719d76a99ac0c9f8abcdc0074c596d175ad))
+* Grok reasoning tokens missing from output_tokens, so output limits and cost undercount ([#6424](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6424)) ([91a27b3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/91a27b3ca052c2693590d86b2baf15f632fc8cad))
+* inspect view bundle and inspect log convert keep files inside the output directory ([#6690](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6690)) ([af1638e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/af1638e6769b6ef1ae774ec2b42e0a93bfc890f4))
+* install_skills() with no user inside a sandbox_identity() scope installs a relative skills directory under the scope's cwd ([#6694](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6694)) ([137cde4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/137cde4578708bdca77d0d8a4e3e7492ea8312ee))
+* live sample buffer, checkpoint resume and log recovery keep text that begins with attachment:// or tc:// as written ([#6670](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6670)) ([1d28d5b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1d28d5b0d69fa6233b6b91d82a24978efe3059f6))
+* match sample ID globs against visible IDs ([#5929](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5929)) ([72c3084](https://github.com/UKGovernmentBEIS/inspect_ai/commit/72c30848ea2b8cace026fecbb012c2234b5915b3))
+* missed sandbox cleanup and LookupError on E2B, Modal and Daytona with several sandbox configurations or an empty SampleSource seed ([#6633](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6633)) ([e131d7c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e131d7c977584387882bd94cc9a555e1785efc1b))
+* model API call payloads in the log keep text that begins with attachment:// or tc:// as written ([#6613](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6613)) ([1bd4e7d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1bd4e7d4e47db3fe70835baaafa14d3cafce30b1))
+* multiple_choice eval hang when a model answers with a long run of spaces ([#6616](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6616)) ([208d172](https://github.com/UKGovernmentBEIS/inspect_ai/commit/208d17273ba6f62ebacfd3bd84b17a620fc6ad6b))
+* **openrouter:** cache conversation history for anthropic models accessed via openrouter ([#6283](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6283)) ([e20c28e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e20c28e994b49459e4404e509d1ff7e24715eb15))
+* preserve reasoning in Google bridge text replies ([#6328](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6328)) ([1dd278a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1dd278a30a57daa79ace9cd158aabf361bbd00c2))
+* reapply sample exclusions, remove disposition results and --json, and summarize log exclude and zero output ([#6631](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6631)) ([eb58676](https://github.com/UKGovernmentBEIS/inspect_ai/commit/eb58676cefa5d281348a76e360556b3620b0be64))
+* replay Codex subagent messages that carry an id through the agent bridge ([#6518](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6518)) ([bb66e24](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bb66e245f466df595cbda6769c9d8b87da255636))
+* sandbox agent bridge's model proxy answers a failed request with an error instead of exiting, and bounds its buffered input and stderr ([#6620](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6620)) ([db05627](https://github.com/UKGovernmentBEIS/inspect_ai/commit/db05627cfc237274cc779ddc43be78584a169494))
+* sandbox setup and samples use the task directory's config files without changing the process directory or environment ([#6634](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6634)) ([ac07a27](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ac07a27f03c15543a790520b7ae5e49f83a5aafc))
+* **sentinel:** replay pairs a bridged agent's tool calls by the ids the agent received ([#6705](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6705)) ([a161f00](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a161f006649d0d9bc8efd02a52870ef9a86940a2))
+* tasks added with enqueue_task() in eval-set selection workers run the real task, not an empty placeholder ([#6643](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6643)) ([ec5d110](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ec5d110b1704a6eb31e2efedec59a12190df80e1))
+* the live viewer shows text that begins with attachment:// or tc:// as written ([#6677](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6677)) ([c574b6b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c574b6bf6674e6d5f6cbb0f95059d7427b23d54b))
+* the log viewer no longer follows HTTP(S) redirects when reading logs ([#6689](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6689)) ([67e6a90](https://github.com/UKGovernmentBEIS/inspect_ai/commit/67e6a90005d05093d9e199ac83ec3beafc808fc7))
+* tool_with() no longer drops viewer or model_input when combined with parallel ([#6588](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6588)) ([28d5c22](https://github.com/UKGovernmentBEIS/inspect_ai/commit/28d5c2202e1726429f90cd08e99daa5878d09c1a)), closes [#5896](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5896)
+
+## [0.3.291](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.290...0.3.291) (2026-11-17)
+
+
+### Features
+
+* count samples of a finished log as failures with an empty-attempt run and inspect log zero ([#6579](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6579)) ([7e056a2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7e056a2ee8060b9a124051152a0f5a5dc8e92a69))
+* eval-set selection workers can run their tasks with empty_attempt() for zero_samples() ([#6605](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6605)) ([2dada81](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2dada8174ba768669ee0561e7c1f393fd3640bd8))
+* exclude samples of a finished log from its metrics, from Python or inspect log exclude ([#6543](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6543)) ([dcb464f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/dcb464f3b795bf68e530c34fc0ef0f8163b81539))
+* **hf:** option to ignore a model repository's generation config, and record template and generation settings in the log ([#6610](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6610)) ([33308b0](https://github.com/UKGovernmentBEIS/inspect_ai/commit/33308b0794f3002814c364e0eb2085bd6dddae73))
+* inspect log merge-shards merges a sharded run's logs from the command line ([#6581](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6581)) ([5387a26](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5387a26f05c78ca3f927e521550f4eaaa00a6aee))
+* **openai:** support GPT-6.2 Astra and GPT-6.2 Sol ([#6614](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6614)) ([25de466](https://github.com/UKGovernmentBEIS/inspect_ai/commit/25de4667cccd18753ac76b06698e0b7d9432d84d))
+* **sentinel:** ask a person about a call when a sentinel sidecar escalates it ([#6519](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6519)) ([b181668](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b1816681f4f4b7e6fb492c555befe1bb724706f0))
+* **sentinel:** ask a person about a model's whole turn when a sentinel sidecar escalates it ([#6596](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6596)) ([d30a177](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d30a1774f822dbd59ed8cff26421fb09cd7cc7ec))
+* **sentinel:** ask a person about a request when a sentinel sidecar escalates it ([#6617](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6617)) ([bcc1d85](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bcc1d85e6a9acdcff23b2ecb190d7fc5d6803752))
+* **sentinel:** human() can ask a person about a request before the model is sent it ([#6615](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6615)) ([b1f6078](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b1f60783be2a277ad6028e1cb2ad8ba2e126547c))
+* **sentinel:** run sentinels for bridged agents ([#5765](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5765)) ([c7f96da](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c7f96dad0abc668b9bfc8d6c324984d17ea1ca8f))
+* update Fireworks and Together model info ([#6426](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6426)) ([ca0ab01](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ca0ab01e5ff4cefd34223a7463b6e245e2bd3808))
+
+
+### Bug Fixes
+
+* a bridged host tool answered with the agent's own timeout is no longer linked as its result ([#6523](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6523)) ([d59b5e2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d59b5e258ff932e6930b9aff9e600845d72f2999))
+* ACP clients show the agent as still working after a turn ends on a limit or error ([#6553](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6553)) ([8c2e11f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8c2e11fc81e1aee489101645a91d549934bd0b7d))
+* an MCP tool called while its local server is still connecting no longer runs ahead of the handshake or fails with it ([#6552](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6552)) ([cf2e2d7](https://github.com/UKGovernmentBEIS/inspect_ai/commit/cf2e2d766de42f6cbf1e440be7690073da73ad0a))
+* Anthropic usage undercounted when a request compacts its context ([#6390](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6390)) ([998f93a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/998f93ab4126d760cdbba16af40cde9d24f50dd4))
+* exclude sentinel, approver and reviewer spend from cost limits; add suspend_cost_limit() and suspend_limits() ([#6517](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6517)) ([bf036e4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bf036e406781d6f17760629d586a88773e2afdc3))
+* exec_remote start whose command closes stdin before reading its input always fails with "Connection lost" instead of sometimes starting with the input dropped ([#6540](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6540)) ([e5dee1c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e5dee1ceb5533b4811b481bf667ced15047f7983))
+* Gemini computer-use calls lose Gemini's intent field and exact coordinates on replay ([#6589](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6589)) ([3f34c35](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3f34c357fd15f8d861974fda47228bd9db509b7f))
+* harden checkpoint snapshot IDs against option injection ([#6580](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6580)) ([b01cb66](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b01cb66f237d66fa648f01097d7fdbea63a76408))
+* install_skills() inside a sandbox identity scope fails for a skill with scripts when the image's working directory is closed to the scope's user ([#6583](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6583)) ([ce19dd3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ce19dd38e490120590c78cbeea0f5e3e8d3ba5f6))
+* model completions in logs from before 0.3.123 read back as text instead of an attachment:// reference ([#6587](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6587)) ([3276a52](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3276a5206c6fd044242fd5fc1ab5cacc8fb712b7))
+* model text that begins with attachment:// or tc:// reads back from the log as written ([#6584](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6584)) ([ab2122c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ab2122c02c53b2bd1a5203597775ac0e25bb8e8f))
+* OpenAI native compaction crashes when a user message contains an image or file ([#6436](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6436)) ([92fa034](https://github.com/UKGovernmentBEIS/inspect_ai/commit/92fa03413a6228b03388559e0a46499b7d743798))
+* reduce probability of Docker sandbox project name collisions ([#6575](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6575)) ([386b487](https://github.com/UKGovernmentBEIS/inspect_ai/commit/386b4874c3397639c4df7a4b2d1206685f510e8b))
+* remote MCP server credentials are no longer written to eval logs ([#6492](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6492)) ([8582920](https://github.com/UKGovernmentBEIS/inspect_ai/commit/85829201b7b40c9f06da145548b3f7f0318b8e84))
+* replay pairs each tool call with its own approvals and sentinel checks when a call id repeats ([#6370](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6370)) ([db7be4e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/db7be4ef6664d3081ae9779a5fccf251cc357126))
+* S3 downloads keep extra chunks in memory on a busy machine ([#6586](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6586)) ([f442184](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f442184d977da21da62d1888e6364e84b8bc06a1))
+* samples_df no longer uses pandas' deprecated drop_duplicates(inplace=True) ([#6383](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6383)) ([a3b8090](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a3b8090965f96f27f51dfdd00bf99d2c42cda5a6))
+* sandbox calls inside a sandbox identity scope default to the scope's working directory ([#6539](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6539)) ([a2e99b2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a2e99b2a04fe2b99cf278257d9a33a40511dd0e2))
+* tools with an `Enum`, `date` or `Path` parameter default failing every model call ([#6458](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6458)) ([f68c610](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f68c610e99f04829045ab8ebe75b2b8bd71dc042))
+
+## [0.3.290](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.289...0.3.290) (2026-11-13)
+
+
+### Features
+
+* active_model_event_id() returns the in-flight model call attempt's event id ([#6529](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6529)) ([c060c20](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c060c201c5681dd09dbe3edb5f01e5947218bfb9))
+* each message keeps one id through the agent bridge and the log, and tool events record the message that proposed them ([#6143](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6143)) ([187d19f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/187d19f65c82f3bc49c1b3d82726e2b4f67bb78f))
+* excluded epochs are left out of epoch reduction, and score reasons gain excluded and zeroed ([#6528](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6528)) ([b4aa05b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b4aa05b85d3698fbae65eaa0beb14e2e8eb9cc2c))
+* **google:** support Gemini 4 Carbon ([#6466](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6466)) ([8c6f22a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8c6f22ad8315fa7f9f8870369ba2e28c47d76886))
+* **google:** support Gemini 4 Hydrogen ([#6547](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6547)) ([d0c2ae1](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d0c2ae1697b3d2189660d5cbe522e9640d773d71))
+* logs of errored or cancelled evals keep their total sample count ([#6476](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6476)) ([5a1654f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5a1654f60e8e96a7425574d395bcff73cf0aa40b))
+* **meta:** support Muse Ember 1.0 and Muse Wonder 1.0 ([#6467](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6467)) ([e95b39b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e95b39b81a659707a321160b22c3f3d073153a22))
+* **mistral:** support Mistral Large 4 ([#6531](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6531)) ([1ac1482](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1ac148207dd8bd2e68691254e8d47b2c2a7d7971))
+* sandbox agent bridge inside a sandbox identity scope serves only the scope's user ([#6270](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6270)) ([9a0b77e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9a0b77e912d464e604e6ea9ad7c7eb2bbcb8331c))
+* **sentinel:** count a sentinel sidecar's judging time as waiting and its judge models' usage in the eval ([#6513](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6513)) ([0152514](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0152514e8d814dad6f41cfc01f2c06f63448f60c))
+* **sentinel:** sign calls to a sentinel sidecar instead of sending the eval's token ([#6444](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6444)) ([9961043](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9961043a82527fac6bbc938a4397692b76f07c5d))
+
+
+### Bug Fixes
+
+* a bridged agent's host tools make no model call after a limit is reached ([#6500](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6500)) ([55e9344](https://github.com/UKGovernmentBEIS/inspect_ai/commit/55e93440737edeba60cfbacd267d0f697419d3bb))
+* a bridged agent's queued requests and native compactions make no model call after a limit is reached ([#6434](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6434)) ([10dc86e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/10dc86e4847f4413637bd3eb554a9430a54e69f4))
+* a large denied sandbox bridge host tool call no longer uses extra memory to check for retries ([#6471](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6471)) ([6a1efac](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6a1efac23e07446fb3cf83df459ac06b20572757))
+* a retry chosen in the cancel dialog no longer re-runs a task cancelled with inspect ctl ([#6457](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6457)) ([40d60b8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/40d60b8e2a75d9dae2f93f85235e7238607c3d8b))
+* a second eval() in the same process ignores a changed display setting ([#6267](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6267)) ([674ac5e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/674ac5e8233538850d1aaf96e6bf2f258a81cf15))
+* ACP approval and ask_user requests stuck on a client that switched sample or rejected the request ([#6487](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6487)) ([acd87bb](https://github.com/UKGovernmentBEIS/inspect_ai/commit/acd87bb65173dd0c6c3a33c51f7dc19e63c0030a))
+* agents wrapped with as_tool or as_solver fail when reused with limits ([#6387](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6387)) ([842a233](https://github.com/UKGovernmentBEIS/inspect_ai/commit/842a2334f6c3ffd03eef0b60e31e348044a16980))
+* an operator cancel during scoring no longer hides a scorer error ([#6455](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6455)) ([4364a56](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4364a566d5e9ae4feda7ae24128e82523fea0973))
+* **anthropic:** long requests no longer retry forever on the 10 minute read timeout ([#6511](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6511)) ([fbb88c6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fbb88c6e834bd2c043ca4d2430472c340a196416))
+* async fsspec reads block the event loop ([#6012](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6012)) ([099d83a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/099d83a155ff055836951ddedfbe77f414284c39))
+* **computer:** type action doesn't use Return for newlines ([#6490](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6490)) ([fba8be6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fba8be67ec1a10a204a536341b2f63fb250b6854))
+* count a sample once toward `fail_on_error` when its `score_on_error` scoring also fails ([#6507](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6507)) ([36294bb](https://github.com/UKGovernmentBEIS/inspect_ai/commit/36294bba53f4d703f1048de2b84e8ee5334c68e9))
+* eval() raises an error instead of silently running a different task registered under the same name ([#6231](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6231)) ([918246a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/918246a85f113e1266e3517c9d1dbc50e8f320ca))
+* keep a host's Rich progress context usable after an eval ([#6409](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6409)) ([95024b3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/95024b3ff5d06f691708f14730911f6e001bcb39))
+* keep the other batch results when one result row fails to parse ([#6217](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6217)) ([36eaa3e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/36eaa3e68e0316ef775b9cf52e29d2cb45fc0cca))
+* list_files() no longer runs a path starting with - as a find action ([#6489](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6489)) ([88eef6a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/88eef6a234f8522dd7c0e5745c6a0e4f2486227e))
+* math() timeouts no longer look like wrong answers in eval logs ([#6384](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6384)) ([16a39eb](https://github.com/UKGovernmentBEIS/inspect_ai/commit/16a39eb9ccfe118ecc945b7371b806c786a2be15))
+* messages_df() keeps messages that several samples share ([#6389](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6389)) ([8abad63](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8abad63fa05d9ceb894d56aee454f829eef1d5df))
+* **moonshot:** honor low and high reasoning effort for Kimi K3 ([#5946](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5946)) ([bc9998c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bc9998ccac23456e206b67205d4e0ba043ebe769))
+* **openai-responses:** preserve content_filter stop reason on partial tool calls ([#6227](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6227)) ([d08cf15](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d08cf1575be01ba0a3e3a160708543d1aecbc8ac))
+* **openai:** computer tool results with no screenshot no longer fail the next request with a 400 ([#6516](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6516)) ([35fa403](https://github.com/UKGovernmentBEIS/inspect_ai/commit/35fa4037047ea6ce5fd5e3d491759c838f33d23b))
+* pick the JSON reader from the URL path, not the whole URL ([#6209](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6209)) ([3391d54](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3391d54fa531ccab8f9cb7d7fa68e880815bc0a1))
+* read digits before a Chinese unit as one number ([#6208](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6208)) ([c8c58d4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c8c58d469ae99ccd87bda69b4ceab82aad493df1))
+* recovered samples keep their store ([#6165](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6165)) ([13149f6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/13149f62d05e0e1acb51ef5dc294541d8a0d7719))
+* score numbers wrapped in full-width punctuation ([#6381](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6381)) ([a82e702](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a82e7026adf766279a5658478c9258e8ca00361f))
+* **sentinel:** a sidecar call that ends a sample on a token, cost or turn limit shows only the model's time ([#6542](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6542)) ([e4435ba](https://github.com/UKGovernmentBEIS/inspect_ai/commit/e4435baa530d05324358bedc3782609c952f9876))
+* stop Hugging Face provider sending two BOS tokens for Gemma and Llama 3 ([#6385](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6385)) ([2ce28a3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2ce28a37c514d2d6188f3f8d4ed672663c3678f0))
+* vLLM and SGLang server API keys are no longer written to logs or startup errors ([#6493](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6493)) ([793f79e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/793f79eaaed4314069f0d14843c7c56ad0b21136))
+* web_search() Google provider no longer logs the API key on connection retry ([#6491](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6491)) ([050c34f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/050c34fd0e3c1c2d69dac96d59507ef9e4997aa7))
+
+
+### Performance Improvements
+
+* copy shard sample members into the merged log without recompressing them ([#6488](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6488)) ([26f6d05](https://github.com/UKGovernmentBEIS/inspect_ai/commit/26f6d05755a65b09164398ed42c8f0f489abdfe5))
+
 ## [0.3.289](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.288...0.3.289) (2026-11-10)
 
 

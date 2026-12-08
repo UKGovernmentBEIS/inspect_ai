@@ -12,7 +12,7 @@ tbl-colwidths: [40,60]
 
 The `web_search()` tool provides models the ability to enhance their context window by performing a search. Web searches are executed using a provider. Providers are split into two categories:
 
--   Internal providers: `"openai"`, `"anthropic"`, `"gemini"`, `"grok"`, `"mistral"`, and `"perplexity"` - these use the model's built-in search capability and do not require separate API keys. These work only for their respective model provider (e.g. the "openai" search provider works only for `openai/*` models).
+-   Internal providers: `"openai"`, `"anthropic"`, `"gemini"`, `"grok"`, `"mistral"`, `"perplexity"`, and `"openrouter"` - these use the model's built-in search capability and do not require separate API keys. These work only for their respective model provider (e.g. the "openai" search provider works only for `openai/*` models).
 
 -   External providers: `"tavily"`, `"exa"`, and `"google"`. These are external services that work with any model and require separate accounts and API keys. Note that "google" is different from "gemini" - "google" refers to Google's Programmable Search Engine service, while "gemini" refers to Google's built-in search capability for Gemini models.
 
@@ -64,11 +64,11 @@ Note that when using the "openai" provider, you should also specify a fallback e
 
 ### Anthropic Options
 
-The `web_search()` tool can use Anthropic's built-in search capability when running on a limited number of Anthropic models (currently "claude-opus-4-20250514", "claude-sonnet-4-20250514", "claude-3-7-sonnet-20250219", "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"). This provider does not require any API keys beyond what's needed for the model itself.
+The `web_search()` tool can use Anthropic's built-in search capability when running on Claude 4 and later models. This provider does not require any API keys beyond what's needed for the model itself. It is not available on Bedrock (`anthropic/bedrock/`). There `web_search()` runs with an external provider, so give it one as well, e.g. `web_search(["anthropic", "tavily"])`.
 
 For more details on Anthropic's web search parameters, see [Anthropic Web Search Documentation](https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool).
 
-On Claude 4.6 and later (except on Bedrock and Vertex), Inspect uses the dynamic filtering tool versions (`web_search_20260209` and `web_fetch_20260209`). Set `type` to `"web_search_20250305"` in the `anthropic` options to use the earlier versions. When `tool_choice` forces `web_search`, Inspect adds `"direct"` to `allowed_callers` unless you set `allowed_callers` yourself.
+On Claude 4.6 and later (except on Vertex), Inspect uses the dynamic filtering tool versions (`web_search_20260209` and `web_fetch_20260209`). Set `type` to `"web_search_20250305"` in the `anthropic` options to use the earlier versions. When `tool_choice` forces `web_search`, Inspect adds `"direct"` to `allowed_callers` unless you set `allowed_callers` yourself.
 
 Note that when using the "anthropic" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Anthropic model.
 
@@ -111,6 +111,24 @@ For all the options, see Perplexity's [Web Search](https://docs.perplexity.ai/do
 The model decides whether to search. To make it search, set `tool_choice` to `"any"` or `ToolFunction("web_search")`.
 
 Note that when using the "perplexity" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-Perplexity models.
+
+### OpenRouter Options
+
+The `web_search()` tool can use OpenRouter's web search server tool when running on `openrouter/*` models. This provider does not require any API keys beyond what's needed for the model itself. The `openrouter` provider options are the parameters of the server tool, such as `engine` and `max_results`. For example:
+
+``` python
+web_search({"openrouter": {"max_results": 5}})
+```
+
+For more details, see [Web Search](https://openrouter.ai/docs/guides/features/server-tools/web-search).
+
+OpenRouter uses the model provider's built-in search when the endpoint serving the request has one, and otherwise its own search engine (Exa by default), which it bills per request. Gemini models use Exa unless `engine` is `"native"`. Endpoints with built-in search list `openrouter:web_search` in their `native_tools` (see `https://openrouter.ai/api/v1/models/<model>/endpoints`). To use only those endpoints, name their providers in the `provider` model arg (by slug, e.g. `-M provider='{"only": ["openai"]}'`). A model with no such endpoint always searches with OpenRouter's engine.
+
+Requests with OpenRouter web search use OpenRouter's Responses API, which returns the searches the model made. Inspect's Anthropic cache breakpoints, and generation options the Responses API does not support (such as `seed`, `stop_seqs`, `frequency_penalty`, `presence_penalty` and `logit_bias`), are not sent with these requests. The model decides whether to search. To make it search when web search is its only tool, set `tool_choice` to `"any"` (`ToolFunction("web_search")` is not supported). OpenRouter web search cannot be combined with the `emulate_tools` model arg; to use emulated tools, pass an external provider (e.g. `web_search("tavily")`).
+
+Inspect's cost, and so `cost_limit`, does not include search fees. For responses that report search usage, the number of searches and OpenRouter's reported cost (which does include them) are recorded in the output metadata as `num_search_queries` and `openrouter_cost`.
+
+Note that when using the "openrouter" provider, you should also specify a fallback external provider (like "tavily", "exa", or "google") if you are also running the evaluation with non-OpenRouter models.
 
 ### Tavily Options
 
@@ -344,7 +362,7 @@ def computer_task():
 To evaluate the task with models tuned for computer use:
 
 ``` bash
-inspect eval computer.py --model anthropic/claude-sonnet-4-6
+inspect eval computer.py --model anthropic/claude-sonnet-5-5
 inspect eval computer.py --model openai/gpt-5.4
 inspect eval computer.py --model google/gemini-3-flash-preview
 ```
@@ -499,7 +517,7 @@ Note that some providers bill separately for code execution, so you should consu
 
 #### Fallback
 
-If you are using a provider that doesn't support code execution then a fallback using the `python()` tool is provided. Additionally, you can optionally disable code execution for a provider with a native implementation and use the `python()` tool instead.
+If you are using a provider that doesn't support code execution then a fallback using the `python()` tool is provided. That includes Claude on Bedrock (`anthropic/bedrock/`), which rejects Anthropic's code execution tool. Additionally, you can optionally disable code execution for a provider with a native implementation and use the `python()` tool instead.
 
 Here are some example configurations:
 
@@ -594,7 +612,7 @@ def intercode_ctf():
 
 Inspect provides three read-only sandbox tools — `read_file()`, `list_files()`, and `grep()` — for agents that need filesystem access without write capabilities. These are the default tools for `research()` and `plan()` subagents in the deep agent system, but are useful in any eval where you want to give a model read-only access.
 
-All three tools require a [Sandbox Environment](sandboxing.qmd) and accept optional `timeout`, `user`, and `sandbox` parameters matching the `bash()` tool.
+These three tools and `view_image()` (below) require a [Sandbox Environment](sandboxing.qmd) and accept optional `timeout`, `user`, and `sandbox` parameters matching the `bash()` tool.
 
 ### read_file
 
@@ -643,6 +661,22 @@ grep(timeout=60)
 ```
 
 The model can specify a `pattern`, `path`, optional `glob` filter (e.g. `"*.py"`), `fixed_strings` flag for literal matching, `extended_regexp` flag for extended regex (ERE), and `output_mode` (`"content"`, `"files_with_matches"`, or `"count"`). Patterns use grep's basic regex (BRE) by default. Results include file paths and line numbers by default.
+
+### view_image
+
+`read_file()` returns text only. To let the model see an image file in the sandbox (for example a plot it generated), use `view_image()`, which returns the file to the model as an image:
+
+``` python
+from inspect_ai.tool import view_image
+
+# default configuration
+view_image()
+
+# with timeout and user
+view_image(timeout=30, user="nobody")
+```
+
+The model specifies a `file_path`. PNG, JPEG, GIF and WebP files are supported; other files return an error to the model. Images are passed to the model as-is, without resizing or decoding, so an image the provider rejects (for example one over its size or pixel limits, or a corrupt file) fails the sample at the next model call. `view_image()` is not one of the default `research()` and `plan()` subagent tools.
 
 ### Task Setup
 
@@ -811,7 +845,7 @@ def swe_bench():
             some test results, call this tool to brainstorm ways to fix the
             failing tests.
         """))
-    ])
+    ]
 
     return Task(
         dataset=read_dataset(),
@@ -819,7 +853,7 @@ def swe_bench():
             system_message("system.txt"),
             use_tools(tools),
             generate(),
-        ),
+        ],
         scorer=includes(),
         sandbox=("docker", "compose.yaml")
     )

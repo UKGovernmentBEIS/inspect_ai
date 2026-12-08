@@ -8,12 +8,14 @@
 	var __hasOwnProp = Object.prototype.hasOwnProperty;
 	var __commonJSMin = (cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod, mod.exports), cb = null), mod.exports);
 	var __copyProps = (to, from, except, desc) => {
-		if (from && typeof from === "object" || typeof from === "function") for (var keys = __getOwnPropNames(from), i = 0, n = keys.length, key; i < n; i++) {
-			key = keys[i];
-			if (!__hasOwnProp.call(to, key) && key !== except) __defProp(to, key, {
-				get: ((k) => from[k]).bind(null, key),
-				enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable
-			});
+		if (from && typeof from === "object" || typeof from === "function") {
+			for (let key of __getOwnPropNames(from)) if (!__hasOwnProp.call(to, key) && key !== except) {
+				desc = __getOwnPropDesc(from, key);
+				__defProp(to, key, {
+					get: desc && desc.get && !desc.configurable ? desc.get : () => from[key],
+					enumerable: !desc || desc.enumerable
+				});
+			}
 		}
 		return to;
 	};
@@ -23,6 +25,7 @@
 	}) : target, mod));
 	// ../../node_modules/.pnpm/json5@2.2.3/node_modules/json5/dist/index.js
 	var require_dist = /* @__PURE__ */ __commonJSMin(((exports, module, this$1) => {
+		var define;
 		(function(global, factory) {
 			typeof exports === "object" && typeof module !== "undefined" ? module.exports = factory() : typeof define === "function" && define.amd ? define(factory) : global.JSON5 = factory();
 		})(this$1, (function() {
@@ -474,7 +477,7 @@
 						case "I":
 							read();
 							literal("nfinity");
-							return newToken("numeric", Infinity);
+							return newToken("numeric", 1e400);
 						case "N":
 							read();
 							literal("aN");
@@ -558,7 +561,7 @@
 						case "I":
 							read();
 							literal("nfinity");
-							return newToken("numeric", sign * Infinity);
+							return newToken("numeric", sign * 1e400);
 						case "N":
 							read();
 							literal("aN");
@@ -1184,7 +1187,7 @@
 		};
 	};
 	const repairWithSentinels = (source, sentinels) => repairNonFiniteJson(source, `"${sentinels.nan}"`, `"${sentinels.inf}"`, `"${sentinels.ninf}"`);
-	const restoreRootSentinel = (value, sentinels) => value === sentinels.nan ? NaN : value === sentinels.inf ? Infinity : value === sentinels.ninf ? -Infinity : value;
+	const restoreRootSentinel = (value, sentinels) => value === sentinels.nan ? NaN : value === sentinels.inf ? 1e400 : value === sentinels.ninf ? -1e400 : value;
 	const kReparseThresholdChars = 1e7;
 	const repairNonFiniteJson = (source, nanToken, infToken, negInfToken) => {
 		const n = source.length;
@@ -1269,8 +1272,7 @@
 			key: null,
 			prev: null
 		}];
-		while (stack.length > 0) {
-			const frame = stack.pop();
+		for (let frame = stack.pop(); frame; frame = stack.pop()) {
 			const node = frame.node;
 			if (typeof node === "string") {
 				if (node === sentinels.nan || node === sentinels.inf || node === sentinels.ninf) {
@@ -1301,7 +1303,7 @@
 	};
 	const replaceSentinelsInPlace = (root, sentinels) => {
 		const isRecord = (v) => typeof v === "object" && v !== null;
-		const restore = (v) => v === sentinels.nan ? NaN : v === sentinels.inf ? Infinity : v === sentinels.ninf ? -Infinity : v;
+		const restore = (v) => v === sentinels.nan ? NaN : v === sentinels.inf ? 1e400 : v === sentinels.ninf ? -1e400 : v;
 		const stack = [root];
 		while (stack.length > 0) {
 			const node = stack.pop();

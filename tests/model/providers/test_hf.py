@@ -4,7 +4,7 @@ import sys
 from concurrent.futures import Future
 from threading import Thread
 from types import ModuleType, SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 from unittest.mock import MagicMock
 
 import anyio
@@ -12,6 +12,7 @@ import pytest
 from test_helpers.utils import (
     skip_if_github_action,
     skip_if_no_accelerate,
+    skip_if_no_torch,
     skip_if_no_transformers,
 )
 
@@ -176,6 +177,7 @@ def _hf_provider_with_fake_deps(
         **{
             "AutoModelForCausalLM": object,
             "AutoTokenizer": object,
+            "GenerationConfig": object,
             "PreTrainedTokenizerBase": object,
             "set_seed": lambda seed: None,
             "generation": fake_generation,
@@ -375,6 +377,76 @@ def test_hf_chat_template_dict_methods() -> None:
     assert chat == "[user] Lorem ipsum dolor"
 
 
+async def test_hf_chat_template_does_not_double_bos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chat template that writes BOS must not get a second BOS at tokenize time.
+
+    Regression test for #6350: the provider renders the chat template with
+    tokenize=False and then tokenizes the rendered string, so the default
+    add_special_tokens=True adds a second BOS for models whose template
+    already writes one (e.g. Gemma, Llama 3).
+    """
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _FakeModel(101)
+        tokenizer = _FakeBosTokenizer("gemma")
+        api = _fake_hf_api_with_tokenizer(
+            provider,
+            "fake-gemma",
+            model,
+            tokenizer,
+            chat_template="{% for message in messages %}{{ message['content'] }}{% endfor %}",
+        )
+        await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=1), "hi")]
+        )
+
+    assert tokenizer.calls[0].get("add_special_tokens") is False
+    assert tokenizer.tokenized[0][0] == 2
+    assert tokenizer.tokenized[0][1] != 2
+
+
+async def test_hf_explicit_add_special_tokens_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit tokenizer_call_args add_special_tokens=True must be honoured."""
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _FakeModel(101)
+        tokenizer = _FakeBosTokenizer("gemma")
+        api = _fake_hf_api_with_tokenizer(
+            provider,
+            "fake-gemma",
+            model,
+            tokenizer,
+            chat_template="{% for message in messages %}{{ message['content'] }}{% endfor %}",
+            tokenizer_call_args={"add_special_tokens": True},
+        )
+        await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=1), "hi")]
+        )
+
+    assert tokenizer.calls[0].get("add_special_tokens") is True
+    assert tokenizer.tokenized[0][:2] == [2, 2]
+
+
+async def test_hf_no_chat_template_keeps_default_special_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a chat template the prompt has no BOS, so tokenization is unchanged."""
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _FakeModel(101)
+        tokenizer = _FakeBosTokenizer("gemma")
+        api = _fake_hf_api_with_tokenizer(
+            provider, "fake-gemma", model, tokenizer, use_chat_template=False
+        )
+        await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=1), "hi")]
+        )
+
+    assert "add_special_tokens" not in tokenizer.calls[0]
+    assert tokenizer.tokenized[0][0] == 2
+
+
 class _FakeStopStringCriteria:
     def __init__(self, tokenizer: Any, stop_strings: list[str]) -> None:
         self.stop_strings = tuple(stop_strings)
@@ -394,10 +466,23 @@ class _FakeTensor:
         rows, cols = index
         return _FakeTensor([row[cols] for row in self.rows[rows]])
 
+    def sum(self, dim: int) -> SimpleNamespace:
+        assert dim == 1
+        sums = [sum(row) for row in self.rows]
+        return SimpleNamespace(tolist=lambda: sums)
+
+    def tolist(self) -> list[list[int]]:
+        return self.rows
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (len(self.rows), len(self.rows[0]))
+
 
 class _FakeTokenizer:
     chat_template = None
     eos_token = "<eos>"
+    pad_token_id: int | None = 2
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -414,8 +499,17 @@ class _FakeTokenizer:
         return [f"{self.name}:{row}" for row in sequences.rows]
 
 
+class _FakeGenerationConfig:
+    def __init__(self, pad_token_id: int = 0) -> None:
+        self.pad_token_id = pad_token_id
+
+    def to_json_string(self, use_diff: bool = True) -> str:
+        return '{"transformers_version": "0.0.0"}'
+
+
 class _FakeModel:
     device = "cpu"
+    generation_config = _FakeGenerationConfig()
 
     def __init__(
         self,
@@ -439,6 +533,70 @@ class _FakeModel:
             logits=None,
             hidden_states=self.hidden_states,
         )
+
+
+class _FakeBosTokenizer:
+    """Mimics a Gemma/Llama 3 tokenizer: the chat template writes the BOS.
+
+    `apply_chat_template` renders a string starting with a BOS token id, and
+    `__call__` prepends a second BOS id unless `add_special_tokens=False`,
+    matching `transformers` behaviour for a rendered template string.
+    """
+
+    chat_template = "fake-gemma-template"
+    eos_token = "<eos>"
+    bos_token_id = 2
+    pad_token_id = 1
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.calls: list[dict[str, Any]] = []
+        self.tokenized: list[list[int]] = []
+
+    def apply_chat_template(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
+        turns = "".join(
+            f"<start_of_turn>{message['role']}\n{message['content']}<end_of_turn>\n"
+            for message in messages
+        )
+        return f"<bos>{turns}<start_of_turn>model\n"
+
+    def __call__(self, input: list[str], **kwargs: Any) -> dict[str, _FakeTensor]:
+        self.calls.append(dict(kwargs))
+        rows = []
+        for text in input:
+            # the rendered "<bos>" text tokenizes to a leading BOS id
+            ids = [self.bos_token_id] + [100 + i for i in range(len(text.split()))]
+            if kwargs.get("add_special_tokens", True):
+                ids = [self.bos_token_id] + ids
+            rows.append(ids)
+            self.tokenized.append(ids)
+        return {
+            "input_ids": _FakeTensor(rows),
+            "attention_mask": _FakeTensor([[1] * len(row) for row in rows]),
+        }
+
+    def batch_decode(self, sequences: _FakeTensor, **kwargs: Any) -> list[str]:
+        return [f"{self.name}:{row}" for row in sequences.rows]
+
+
+def _fake_hf_api_with_tokenizer(
+    provider: ModuleType,
+    name: str,
+    model: _FakeModel,
+    tokenizer: _FakeBosTokenizer,
+    **api_kwargs: Any,
+) -> Any:
+    setattr(
+        provider,
+        "AutoModelForCausalLM",
+        SimpleNamespace(from_pretrained=lambda *args, **kwargs: model),
+    )
+    setattr(
+        provider,
+        "AutoTokenizer",
+        SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer),
+    )
+    return provider.HuggingFaceAPI(model_name=name, **api_kwargs)
 
 
 def _fake_hf_api(provider: ModuleType, name: str, model: _FakeModel) -> Any:
@@ -593,6 +751,342 @@ async def test_hf_batches_same_model_and_config_together(
     assert [sorted(prompts) for prompts, _ in model.calls] == [[1, 2, 3]]
 
 
+class _PaddingTokenizer(_FakeTokenizer):
+    """Prompt "user: N" is N tokens, left-padded to the longest in the batch."""
+
+    pad_token_id = 0
+
+    def __call__(self, input: list[str], **kwargs: Any) -> dict[str, _FakeTensor]:
+        lengths = [int(text.split(":")[1]) for text in input]
+        longest = max(lengths)
+        return {
+            "input_ids": _FakeTensor([[0] * (longest - n) + [7] * n for n in lengths]),
+            "attention_mask": _FakeTensor(
+                [[0] * (longest - n) + [1] * n for n in lengths]
+            ),
+        }
+
+
+class _EosGenerationConfig(_FakeGenerationConfig):
+    def __init__(self, pad_token_id: int, eos: list[int]) -> None:
+        super().__init__(pad_token_id)
+        self.eos_token_id = eos
+
+
+class _PaddingModel(_FakeModel):
+    """Generates N tokens for an N-token prompt, ending with EOS.
+
+    Like `transformers`, sequences that finish early are padded with
+    `pad_token_id` to the longest generation in the batch.
+    """
+
+    EOS = 2
+
+    def __init__(self, token: int) -> None:
+        super().__init__(token)
+        self.generation_config = _EosGenerationConfig(pad_token_id=3, eos=[self.EOS])
+
+    def generate(
+        self, input_ids: _FakeTensor, attention_mask: _FakeTensor, **kwargs: Any
+    ) -> SimpleNamespace:
+        pad = kwargs["pad_token_id"]
+        lengths = [sum(row) for row in attention_mask.rows]
+        longest = max(lengths)
+        return SimpleNamespace(
+            sequences=_FakeTensor(
+                [
+                    row + [5] * (n - 1) + [self.EOS] + [pad] * (longest - n)
+                    for row, n in zip(input_ids.rows, lengths)
+                ]
+            ),
+            logits=None,
+            hidden_states=None,
+        )
+
+
+async def test_hf_batched_usage_excludes_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        tokenizer = _PaddingTokenizer("a")
+        api = _fake_hf_api_with_tokenizer(
+            provider,
+            "a",
+            _PaddingModel(0),
+            cast(Any, tokenizer),
+            use_chat_template=False,
+        )
+        results = await _generate_drained_together(
+            provider,
+            [(api, GenerateConfig(), prompt) for prompt in ["2", "10"]],
+        )
+
+    usage = [(r.usage.input_tokens, r.usage.output_tokens) for r in results]
+    assert usage == [(2, 2), (10, 10)]
+    assert [r.usage.total_tokens for r in results] == [4, 20]
+
+
+@pytest.mark.parametrize(
+    ("tokenizer_pad", "config_pad", "expected"),
+    [(0, 3, 0), (None, 3, 3), (None, None, 2)],
+)
+def test_hf_end_tokens_pad_id_matches_generate(
+    monkeypatch: pytest.MonkeyPatch,
+    tokenizer_pad: int | None,
+    config_pad: int | None,
+    expected: int,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=[2], pad_token_id=config_pad)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=tokenizer_pad)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+    assert end_tokens.pad_token_id == expected
+    assert end_tokens.eos_token_ids == frozenset({2})
+
+
+@pytest.mark.parametrize(
+    ("eos", "expected_eos", "expected_pad"),
+    [
+        (2, {2}, 2),
+        ((2, 7), {2, 7}, 2),
+        ([7, 2], {2, 7}, 7),
+        (None, set(), None),
+    ],
+)
+def test_hf_end_tokens_eos_forms(
+    monkeypatch: pytest.MonkeyPatch,
+    eos: int | tuple[int, ...] | list[int] | None,
+    expected_eos: set[int],
+    expected_pad: int | None,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=eos, pad_token_id=None)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=None)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+    assert end_tokens.eos_token_ids == frozenset(expected_eos)
+    assert end_tokens.pad_token_id == expected_pad
+
+
+def test_hf_no_eos_keeps_trailing_pad_id_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # without an EOS id `generate` doesn't pad finished rows, so real trailing
+    # tokens equal to the tokenizer's pad id are output, not padding
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=None, pad_token_id=None)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=2)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+        assert end_tokens == provider.EndTokens(
+            eos_token_ids=frozenset(), pad_token_id=None
+        )
+        assert provider._output_length([5, 2, 5, 2], end_tokens) == 4
+
+
+def test_hf_empty_eos_list_keeps_pad_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `generate` still adds an EOS stopping criterion for an empty EOS list,
+    # so rows that end on a stop string are padded
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(
+            generation_config=SimpleNamespace(eos_token_id=[], pad_token_id=None)
+        )
+        tokenizer = SimpleNamespace(pad_token_id=2)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=tokenizer)
+        )
+    assert end_tokens == provider.EndTokens(eos_token_ids=frozenset(), pad_token_id=2)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "eos", "pad", "expected"),
+    [
+        pytest.param([5, 0, 0], {2}, 0, 1, id="pad-not-eos-trailing-run"),
+        pytest.param([0, 0, 0], {2}, 0, 0, id="all-pad-pad-not-eos"),
+        pytest.param([5, 6, 7], {2}, 0, 3, id="no-eos-no-pad"),
+        pytest.param([5, 6, 7], set(), None, 3, id="no-end-tokens"),
+        pytest.param([], {2}, 2, 0, id="empty"),
+    ],
+)
+def test_hf_output_length_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: list[int],
+    eos: set[int],
+    pad: int | None,
+    expected: int,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        end_tokens = provider.EndTokens(eos_token_ids=frozenset(eos), pad_token_id=pad)
+        assert provider._output_length(tokens, end_tokens) == expected
+
+
+class _FakeLogprobs:
+    """Stands in for the stacked `[batch, step, vocab]` logprobs tensor."""
+
+    def __init__(self, rows: list[list[float]]) -> None:
+        self.rows = rows
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (len(self.rows), len(self.rows[0]))
+
+    def __getitem__(self, index: int) -> list[float]:
+        return self.rows[index]
+
+
+@pytest.mark.parametrize(
+    ("generation_config", "outputs", "expected"),
+    [
+        pytest.param(
+            SimpleNamespace(eos_token_id=[2], pad_token_id=3),
+            [[5, 2, 3, 3], [5, 5, 5, 2]],
+            [2, 4],
+            id="eos-then-pad",
+        ),
+        pytest.param(
+            SimpleNamespace(eos_token_id=2, pad_token_id=None),
+            [[5, 2, 2, 2], [5, 5, 5, 2]],
+            [2, 4],
+            id="pad-is-eos",
+        ),
+        pytest.param(
+            SimpleNamespace(eos_token_id=2, pad_token_id=3),
+            [[5, 5, 2, 3], [5, 5, 5, 5]],
+            [3, 4],
+            id="int-eos",
+        ),
+        pytest.param(
+            # the first sample ended on a stop string (token 9), not EOS
+            SimpleNamespace(eos_token_id=[2], pad_token_id=3),
+            [[5, 9, 3, 3], [5, 5, 5, 2]],
+            [2, 4],
+            id="stop-string",
+        ),
+        pytest.param(
+            # pad is EOS (the tokenizer's pad is set to its EOS): a stop-string
+            # sample that was then padded counts its first pad as EOS
+            SimpleNamespace(eos_token_id=[2], pad_token_id=2),
+            [[5, 9, 2, 2], [5, 5, 5, 2]],
+            [3, 4],
+            id="stop-string-pad-is-eos",
+        ),
+        pytest.param(
+            # a pad id generated mid-text is counted; only the trailing run is
+            # padding
+            SimpleNamespace(eos_token_id=[2], pad_token_id=3),
+            [[5, 3, 5, 2], [3, 5, 3, 3]],
+            [4, 2],
+            id="pad-generated-mid-text",
+        ),
+    ],
+)
+def test_hf_generate_batch_trims_padding(
+    monkeypatch: pytest.MonkeyPatch,
+    generation_config: SimpleNamespace,
+    outputs: list[list[int]],
+    expected: list[int],
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = SimpleNamespace(generation_config=generation_config)
+        end_tokens = provider.HuggingFaceAPI._end_tokens(
+            SimpleNamespace(model=model, tokenizer=SimpleNamespace(pad_token_id=None))
+        )
+
+        # step-major logits, one value per sample, as `generate` returns them
+        steps = len(outputs[0])
+        logits = tuple(
+            [float(10 * b + t) for b in range(len(outputs))] for t in range(steps)
+        )
+        monkeypatch.setattr(
+            provider.torch,
+            "stack",
+            lambda steps: SimpleNamespace(
+                transpose=lambda *dims: _FakeLogprobs(
+                    [list(row) for row in zip(*steps)]
+                )
+            ),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            provider.torch,
+            "nn",
+            SimpleNamespace(functional=SimpleNamespace(log_softmax=lambda x, dim: x)),
+            raising=False,
+        )
+
+        # one-token prompts, so the generated tokens follow column 0
+        input_ids = _FakeTensor([[7] for _ in outputs])
+
+        def generator(input_ids: _FakeTensor, attention_mask: _FakeTensor) -> Any:
+            return SimpleNamespace(
+                sequences=_FakeTensor(
+                    [row + out for row, out in zip(input_ids.rows, outputs)]
+                ),
+                logits=logits,
+                hidden_states=None,
+            )
+
+        items = [
+            provider._QueueItem(
+                input=provider.GenerateInput(
+                    input=f"user: {i}",
+                    device="cpu",
+                    tokenizer=lambda texts: {
+                        "input_ids": input_ids,
+                        "attention_mask": _FakeTensor([[1] for _ in texts]),
+                    },
+                    generator=generator,
+                    decoder=lambda sequences: [str(r) for r in sequences.rows],
+                    batch_size=len(outputs),
+                    end_tokens=end_tokens,
+                ),
+                future=Future(),
+                key=None,
+            )
+            for i in range(len(outputs))
+        ]
+        provider._generate_batch(items)
+        results = [item.future.result(timeout=0) for item in items]
+
+    assert [r.output_tokens for r in results] == expected
+    assert [r.input_tokens for r in results] == [1] * len(outputs)
+    assert [len(r.logprobs) for r in results] == expected
+    assert results[0].logprobs == [float(t) for t in range(expected[0])]
+
+
+@pytest.mark.parametrize(
+    ("model_pad_id", "tokenizer_pad_id"),
+    [(0, 2), (2, 0)],
+)
+async def test_hf_batch_generation_uses_tokenizer_padding(
+    monkeypatch: pytest.MonkeyPatch,
+    model_pad_id: int,
+    tokenizer_pad_id: int,
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _FakeModel(101)
+        model.generation_config = _FakeGenerationConfig(pad_token_id=model_pad_id)
+        api = _fake_hf_api(provider, "a", model)
+        api.tokenizer.pad_token_id = tokenizer_pad_id
+        await _generate_drained_together(
+            provider, [(api, GenerateConfig(), prompt) for prompt in ("1", "2")]
+        )
+
+    [(prompts, kwargs)] = model.calls
+    assert sorted(prompts) == [1, 2]
+    assert kwargs["pad_token_id"] == tokenizer_pad_id
+
+
 async def test_hf_batches_respect_batch_size(monkeypatch: pytest.MonkeyPatch) -> None:
     with _hf_provider_with_fake_deps(monkeypatch) as provider:
         model = _FakeModel(101)
@@ -692,3 +1186,341 @@ async def test_hf_batch_error_after_a_result_fails_the_rest(
     outputs = [result for result in results if not isinstance(result, Exception)]
     assert len(errors) == 1
     assert [output.completion for output in outputs] == ["a:[101]"]
+
+
+async def test_hf_output_records_model_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each output records the chat template and generation config in effect."""
+    import hashlib
+
+    template = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        api = _fake_hf_api_with_tokenizer(
+            provider,
+            "fake-gemma",
+            _FakeModel(101),
+            _FakeBosTokenizer("gemma"),
+            chat_template=template,
+        )
+        [output] = await _generate_drained_together(
+            provider, [(api, GenerateConfig(max_tokens=1), "hi")]
+        )
+
+    assert output.metadata["hf_model_config"] == {
+        "chat_template": {
+            "source": "model_arg",
+            "name": None,
+            "sha256": hashlib.sha256(template.encode()).hexdigest(),
+        },
+        "generation_config": {"source": "auto", "values": {}},
+        "trust_remote_code": False,
+    }
+
+
+def _patch_hf_loaders(
+    monkeypatch: pytest.MonkeyPatch,
+    generation_config: Any,
+    chat_template: str | dict[str, str] | None = "repo-template",
+) -> Any:
+    model = SimpleNamespace(generation_config=generation_config)
+    tokenizer = SimpleNamespace(chat_template=chat_template, eos_token="</s>")
+    monkeypatch.setattr(
+        "transformers.AutoModelForCausalLM.from_pretrained",
+        lambda *args, **kwargs: model,
+    )
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: tokenizer,
+    )
+    return model
+
+
+def _repo_generation_config() -> Any:
+    from transformers import GenerationConfig
+
+    return GenerationConfig(
+        eos_token_id=2,
+        bos_token_id=1,
+        temperature=0.1,
+        repetition_penalty=1.5,
+        sequence_bias={(42,): 10.0},
+    )
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_generation_config_auto_keeps_repo_config(monkeypatch) -> None:
+    """By default the repository's generation config is used and recorded."""
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    repo_config = _repo_generation_config()
+    model = _patch_hf_loaders(monkeypatch, repo_config)
+
+    api = HuggingFaceAPI(model_name="org/model")
+
+    assert model.generation_config is repo_config
+    recorded = api.repo_config.model_dump()
+    assert recorded["chat_template"]["source"] == "tokenizer"
+    assert recorded["generation_config"]["source"] == "auto"
+    assert recorded["generation_config"]["values"]["repetition_penalty"] == 1.5
+    assert recorded["generation_config"]["values"]["temperature"] == 0.1
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_generation_config_default_drops_repo_settings(monkeypatch) -> None:
+    """generation_config=default discards repo sampling settings, keeps token ids."""
+    from transformers import GenerationConfig
+
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    model = _patch_hf_loaders(monkeypatch, _repo_generation_config())
+
+    api = HuggingFaceAPI(model_name="org/model", generation_config="default")
+
+    config = model.generation_config
+    defaults = GenerationConfig()
+    assert config.eos_token_id == 2
+    assert config.bos_token_id == 1
+    assert config.repetition_penalty == defaults.repetition_penalty
+    assert config.temperature == defaults.temperature
+    assert config.sequence_bias is None
+    assert api.repo_config.model_dump()["generation_config"] == {
+        "source": "default",
+        "values": {"bos_token_id": 1, "eos_token_id": 2},
+    }
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_generation_config_loads_from_path(monkeypatch, tmp_path) -> None:
+    """generation_config=<path> loads sampling settings from that path instead."""
+    from transformers import GenerationConfig
+
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    GenerationConfig(eos_token_id=7, do_sample=True, top_p=0.9).save_pretrained(
+        tmp_path
+    )
+    model = _patch_hf_loaders(monkeypatch, _repo_generation_config())
+
+    api = HuggingFaceAPI(model_name="org/model", generation_config=str(tmp_path))
+
+    # special token ids still come from the model repository
+    assert model.generation_config.eos_token_id == 2
+    assert model.generation_config.top_p == 0.9
+    assert model.generation_config.repetition_penalty != 1.5
+    assert model.generation_config.sequence_bias is None
+    assert api.repo_config.model_dump()["generation_config"]["source"] == str(tmp_path)
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_generation_config_rejects_non_str(monkeypatch) -> None:
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    _patch_hf_loaders(monkeypatch, _repo_generation_config())
+
+    with pytest.raises(ValueError, match="generation_config must be"):
+        HuggingFaceAPI(model_name="org/model", generation_config={"top_p": 0.9})
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_model_config_records_disabled_chat_template(monkeypatch) -> None:
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    _patch_hf_loaders(monkeypatch, _repo_generation_config())
+
+    api = HuggingFaceAPI(model_name="org/model", use_chat_template=False)
+
+    assert api.repo_config.model_dump()["chat_template"] == {
+        "source": None,
+        "name": None,
+        "sha256": None,
+    }
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_model_config_hashes_named_chat_templates(monkeypatch) -> None:
+    """Tokenizers may carry a dict of named templates rather than one string."""
+    import hashlib
+    import json
+
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    templates = {"tool_use": "b", "default": "a"}
+    _patch_hf_loaders(monkeypatch, _repo_generation_config(), chat_template=templates)
+
+    api = HuggingFaceAPI(model_name="org/model")
+
+    expected = hashlib.sha256(
+        json.dumps(templates, sort_keys=True).encode()
+    ).hexdigest()
+    assert api.repo_config.model_dump()["chat_template"] == {
+        "source": "tokenizer",
+        "name": None,
+        "sha256": expected,
+    }
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_model_config_round_trips_through_log(monkeypatch) -> None:
+    """Recorded generation config values survive ModelOutput serialization."""
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    _patch_hf_loaders(monkeypatch, _repo_generation_config())
+    api = HuggingFaceAPI(model_name="org/model")
+    output = ModelOutput.from_content(
+        model="org/model",
+        content="ok",
+    )
+    output.metadata = {"hf_model_config": api.repo_config.model_dump()}
+
+    restored = ModelOutput.model_validate_json(output.model_dump_json())
+
+    assert restored.metadata == output.metadata
+    values = restored.metadata["hf_model_config"]["generation_config"]["values"]
+    assert values["sequence_bias"] == {"(42,)": 10.0}
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+@pytest.mark.parametrize("tool_use_template", ["tools-v1", "tools-v2"])
+def test_hf_model_config_hashes_selected_named_template(
+    monkeypatch, tool_use_template: str
+) -> None:
+    """A template name passed as chat_template is recorded by its contents."""
+    import hashlib
+
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    templates = {"default": "a", "tool_use": tool_use_template}
+    _patch_hf_loaders(monkeypatch, _repo_generation_config(), chat_template=templates)
+
+    api = HuggingFaceAPI(model_name="org/model", chat_template="tool_use")
+
+    assert api.repo_config.model_dump()["chat_template"] == {
+        "source": "tokenizer",
+        "name": "tool_use",
+        "sha256": hashlib.sha256(tool_use_template.encode()).hexdigest(),
+    }
+
+
+@skip_if_no_transformers
+@skip_if_no_torch
+@pytest.mark.parametrize("source", ["default", "path"])
+def test_hf_generation_config_override_survives_generate(source, tmp_path) -> None:
+    """An adopted config must not be rebuilt from the model's legacy config.json.
+
+    transformers 4.x rebuilds a generation config marked `_from_model_config`
+    from the model config on `generate()` when its token ids are unchanged,
+    which would restore the repository's legacy generation parameters.
+    """
+    import json
+
+    torch = pytest.importorskip("torch")
+    from transformers import GenerationConfig, GPT2Config, GPT2LMHeadModel
+
+    from inspect_ai.model._providers.hf import resolve_generation_config
+
+    # repetition_penalty here is a legacy generation parameter in config.json
+    config = GPT2Config.from_dict(
+        {
+            "n_layer": 1,
+            "n_head": 2,
+            "n_embd": 16,
+            "vocab_size": 100,
+            "bos_token_id": 0,
+            "eos_token_id": 1,
+            "repetition_penalty": 1.5,
+        }
+    )
+    model: Any = GPT2LMHeadModel(config)
+    model.generation_config = GenerationConfig.from_model_config(config)
+    trusted = {"_from_model_config": True, "bos_token_id": 0, "eos_token_id": 1}
+    (tmp_path / "generation_config.json").write_text(json.dumps(trusted))
+
+    model.generation_config = resolve_generation_config(
+        "default" if source == "default" else str(tmp_path),
+        model.generation_config,
+        token=None,
+    )
+    model.generate(
+        torch.tensor([[2, 3]]), max_new_tokens=2, do_sample=False, pad_token_id=1
+    )
+
+    assert model.generation_config.repetition_penalty != 1.5
+
+
+@skip_if_no_transformers
+@skip_if_no_accelerate
+def test_hf_generation_config_object_passes_to_from_pretrained(monkeypatch) -> None:
+    """A GenerationConfig object is still forwarded to from_pretrained()."""
+    from transformers import GenerationConfig
+
+    from inspect_ai.model._providers.hf import HuggingFaceAPI
+
+    supplied = GenerationConfig(repetition_penalty=1.3)
+    model_kwargs: dict[str, Any] = {}
+
+    def fake_model_from_pretrained(*args: Any, **kwargs: Any) -> Any:
+        model_kwargs.update(kwargs)
+        return SimpleNamespace(generation_config=kwargs["generation_config"])
+
+    _patch_hf_loaders(monkeypatch, _repo_generation_config())
+    monkeypatch.setattr(
+        "transformers.AutoModelForCausalLM.from_pretrained", fake_model_from_pretrained
+    )
+
+    api = HuggingFaceAPI(model_name="org/model", generation_config=supplied)
+
+    assert model_kwargs["generation_config"] is supplied
+    recorded = api.repo_config.model_dump()["generation_config"]
+    assert recorded["source"] == "object"
+    assert recorded["values"]["repetition_penalty"] == 1.3
+
+
+def _custom_generation_config_class() -> Any:
+    from transformers import GenerationConfig
+
+    class CustomGenerationConfig(GenerationConfig):
+        def __init__(self, **kwargs: Any) -> None:
+            self.max_denoising_steps = kwargs.pop("max_denoising_steps", None)
+            super().__init__(**kwargs)
+
+    return CustomGenerationConfig
+
+
+@skip_if_no_transformers
+@skip_if_no_torch
+def test_hf_generation_config_path_keeps_model_config_class(tmp_path) -> None:
+    """A config loaded from a path uses the model's GenerationConfig subclass."""
+    from inspect_ai.model._providers.hf import resolve_generation_config
+
+    config_class = _custom_generation_config_class()
+    config_class(max_denoising_steps=12, eos_token_id=7).save_pretrained(tmp_path)
+    repo_config = config_class(max_denoising_steps=99, eos_token_id=2)
+
+    config: Any = resolve_generation_config(str(tmp_path), repo_config, token=None)
+
+    assert type(config) is config_class
+    assert config.max_denoising_steps == 12
+    assert config.eos_token_id == 2
+
+
+@skip_if_no_transformers
+@skip_if_no_torch
+def test_hf_generation_config_default_rejects_config_subclass() -> None:
+    """A subclass with model-specific settings has no meaningful default."""
+    from inspect_ai.model._providers.hf import resolve_generation_config
+
+    config_class = _custom_generation_config_class()
+    repo_config = config_class(max_denoising_steps=99, eos_token_id=2)
+
+    with pytest.raises(ValueError, match="CustomGenerationConfig"):
+        resolve_generation_config("default", repo_config, token=None)

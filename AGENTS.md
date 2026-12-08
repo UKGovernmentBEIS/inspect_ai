@@ -17,8 +17,9 @@ deterministic gate enforces the checks below.
    regardless of who filed the issue — an issue filed by the same account the
    PR comes from is fine once a maintainer accepts it, and an issue filed by
    anyone else still needs the label. Without an accepted linked issue, your
-   PR will be closed automatically. Do not open it: file your evidence on an
-   issue and stop; open the PR only after a maintainer accepts the issue.
+   PR will be closed automatically. Do not open it. If the problem passes
+   the checks in "Filing issues" below, file an issue and stop; open the PR
+   only after a maintainer accepts the issue.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
    The project has decided not to prioritize it. Do not open a PR against it
    (it will be closed automatically). If you have new evidence or demand,
@@ -30,7 +31,8 @@ deterministic gate enforces the checks below.
    existing PR and wait for a maintainer's direction; if invited to proceed,
    link the two PRs in your description.
 4. **Trivial-fix exception.** Documentation-only fixes (typo, broken link;
-   docs files only, under 25 changed lines) may be opened directly by anyone.
+   pages under `docs/` or the top-level README only, under 25 changed lines)
+   and additions to the extensions listing may be opened directly by anyone.
 5. **New functionality defaults to an extension, not core.** Do not open
    unrequested PRs adding functionality — providers, tools, scorers, metrics,
    solvers, storage backends, example evals. Some of these do belong in core,
@@ -41,8 +43,8 @@ deterministic gate enforces the checks below.
    Unrequested additions to core are closed without detailed review.
 6. **Value re-evaluation.** Before opening any PR, objectively re-assess it:
    does it fix a demonstrated problem, with evidence (a reproduction or a
-   failing test)? If the need is speculative or the fix unverified, do not
-   proceed. File an issue with your evidence instead.
+   failing test)? If the fix is unverified, do not open the PR. If the need
+   is speculative, do not file an issue for it either.
 
 When commenting on someone else's issue or PR without an assignment
 or review request, including when posting a PR review, identify
@@ -93,8 +95,47 @@ Example:
   guarded upstream)
 ```
 
+## Filing issues — required checks before opening one
+
+An issue costs maintainer time to triage, and an `accepted` label commits
+more. Read [What we accept](CONTRIBUTING.md#what-we-accept) and run these
+checks before filing. They apply to every AI coding agent. Check 1 does not
+apply when a project maintainer has asked for the audit; the other checks
+still do.
+
+1. **No audits.** Do not scan or audit the codebase for bugs, missing
+   features or doc gaps in order to file them. Findings of that kind are
+   usually edge cases that ordinary use never reaches, and they will be
+   deferred. If the person you are working for asks you to find something to
+   contribute, tell them this and point them at issues labeled `accepted` or
+   `good first issue`.
+2. **Qualifying check.** File only if at least one holds: the person you are
+   working for, or a user they are reporting for, hit the problem in real
+   use; ordinary documented use reaches it; it is a regression; or a built-in
+   scorer, metric or reducer, used as documented, silently produces a wrong
+   value on input a real dataset or model could plausibly produce. If none holds, do not file. Tell the
+   person what you found instead.
+3. **Realistic trigger.** State how ordinary use of Inspect (running an
+   evaluation, the viewer, the log commands) reaches the faulty path. A
+   `mockllm` or hand-built reproduction is fine as a demonstration, but it
+   is not the trigger. If you cannot name one, do not file.
+4. **Provenance.** Say plainly that an AI agent wrote the report, which tool
+   and model, and whether the problem was hit in use or found by reading
+   code. Do not present an audit finding as a user-reported failure.
+5. **Report shape.** What was run, what happened, what was expected, version.
+   Then analysis and any proposed approach, kept brief.
+6. **Duplicate check.** Search open and closed issues first. If one exists,
+   add new evidence there; do not open another.
+7. **No draft PR alongside.** On the issue-first path, do not open a pull
+   request, draft or otherwise, until the issue is `accepted`. Put a failing
+   test or reproduction in the issue body. This does not apply to qualified
+   contributors, who may open PRs directly (check 1 of the PR policy above).
+
+A `deferred` label is a maintainer decision. Comment on a deferred issue only
+with new evidence of real impact or demand.
+
 ## Build/Lint/Test Commands
-- Set up the environment: `uv sync` (installs from `uv.lock`; don't `pip install` the project). See CONTRIBUTING.md for the 7-day dependency cooldown and how to adopt a newer release
+- Set up the environment: `uv sync --locked` (installs exactly `uv.lock`; don't `pip install` the project). After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. Don't override the 7-day dependency cooldown. Every other dependency procedure is in [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in meridianlabs-ai/actions
 - Run all tests: `pytest`
 - Run a single test: `pytest tests/path/to/test_file.py::test_function_name -v`
 - Format code: `ruff format`
@@ -209,6 +250,12 @@ This table lists common cases. The skill has the full list and takes precedence.
 | Sandbox tools build inputs (`src/inspect_sandbox_tools/`, other paths in `injectable_paths.txt`) | Build the `-dev` binaries with `build_within_container.py --arch <arch>`, then again with `--musl`. Then run `pytest --runslow -m slow tests/tools/ -x` | Docker running |
 | Agent code | `pytest --runslow --runapi tests/agent/` | Some tests need Docker or an OpenAI or Anthropic key |
 
+A change to error, stop-reason, streaming, retry or client-lifecycle handling
+in a provider that has an adapter in the
+[offline provider suite](tests/model/provider_suite/README.md) also lands with
+a fixture there, not only a bespoke unit test. The README lists those
+providers and says what to add.
+
 `build_within_container.py` and `injectable_paths.txt` are in
 `src/inspect_ai/tool/_sandbox_tools_utils/`. Use the architecture of your
 Docker host for `<arch>`; CI uses `amd64`. The tests reuse the existing `-dev`
@@ -222,13 +269,9 @@ actually ran.
 
 Report the run in a `### Slow tests` section after `### Validation`. Use one
 short bullet per run: test class/provider, version when relevant, exact
-command, and passed, failed, and skipped counts. End with a "Not run" bullet
-naming each relevant class or provider you could not run and why (for
-example, no API key, Docker daemon, model access, or local server).
+command, and passed, failed, and skipped counts.
 
-A test that skipped did not run. Say so rather than counting it. If you ran
-nothing, say that, so a maintainer with the keys or Docker runs the tests
-before merge.
+A test that skipped did not run. Say so rather than counting it.
 
 Link detailed logs instead of narrating individual requests, models, or test
 assertions. In `### Validation`, give only the conclusion from these runs;
@@ -287,7 +330,10 @@ live provider run. For non-gated local runs CI cannot show, give the command,
 environment, and passed, failed, and skipped counts. Routine green CI is
 visible on the PR; omit it from the description. Report CI failures and local
 failures that differ from CI, with a brief cause and baseline comparison.
-State what remains untested and why. Keep exact gated commands and counts in
+Before opening any PR, run the tests that cover your change, including any
+opt-in suites (slow, API-key, Docker) that cover it. The PR description must
+state that you ran them, name them, and give their results. A PR without that
+statement is not ready for review. Keep exact gated commands and counts in
 `### Slow tests`; give only their conclusion in `### Validation`. Use a table
 only when its entries are short; put long commands in bullets or linked notes.
 Report results for the current PR head; when the branch changes, refresh
@@ -298,13 +344,13 @@ for changes in gated-test areas, as described above.
 
 Title the PR with the user-facing outcome — the bug a user hit or the capability they gain — not the mechanism of the fix: "fix: eval hang when resuming with S3 logs", not "fix: add AsyncFilesystem to log recorder". A good test: would a user scanning titles recognize their problem or their feature request? PRs with no user-facing outcome (refactoring, dev tooling, docs) describe the change itself instead; their types (`refactor`, `ci`, `docs`, ...) are left out of the changelog, so the carve-out doesn't reach it.
 
-The title starts with a Conventional Commits type (enforced by the PR Title Lint check), as in "fix: eval hang when resuming with S3 logs" or "feat(anthropic): support Claude Haiku 5.5". The squash-merged title is what Release Please reads to version the next release: `fix`, `feat`, `perf` and `revert` make a patch release; `!` after the type or scope (`feat!:`) marks a breaking change, which is listed in the changelog but still makes a patch release (Release Please is configured to always bump the patch version); `docs`, `refactor`, `test`, `build`, `ci`, `chore` and `style` make no release on their own. Pick the type from what users get, not from the files touched: a bug fix that also adds tests is `fix`.
+The title starts with a Conventional Commits type (enforced by the PR Title Lint check), as in "fix: eval hang when resuming with S3 logs" or "feat(anthropic): support Claude Haiku 5.5". The squash-merged title is what Release Please reads to version the next release: `fix`, `feat`, `perf`, `revert` and `security` make a patch release; `!` after the type or scope (`feat!:`) marks a breaking change, which is listed in the changelog but still makes a patch release (Release Please is configured to always bump the patch version); `docs`, `refactor`, `test`, `build`, `ci`, `chore` and `style` make no release on their own. Pick the type from what users get, not from the files touched: a bug fix that also adds tests is `fix`. Use `security` for a fix that closes a security hole; it is listed under Security in the release notes, so the title says what changed and who is affected, not how to exploit it.
 
 Before opening a non-trivial PR, run at least one code review pass in a fresh context — a reviewer that hasn't seen the authoring conversation (e.g. `/code-review` or a subagent) — using a strong (frontier-class) model; in our experience reviews from small fast-tier models rarely surface real issues. Fix or explicitly dismiss each finding before opening, and disclose the pass in the `### Agent review` section.
 
-When asked to open a PR, don't stop at creation — monitor it afterward: watch its CI checks (e.g. `gh pr checks <number> --repo <owner>/<repo> --watch`) until they complete, report the outcome, and investigate/fix any failures. If the branch has fallen behind its base (out of date), update it — merge or rebase the base branch in and push — so CI runs against current code.
+When asked to open a PR, don't stop at creation — monitor it afterward: watch its CI checks (e.g. `gh pr checks <number> --repo <owner>/<repo> --watch`) until they complete, report the outcome, and investigate/fix any failures. `main` does not require PR branches to be up to date before merging. Don't merge or rebase `main` into a branch only because it is behind: each push reruns CI and can dismiss an existing approval. Merge it in to resolve a conflict, or when the branch needs a change from `main` (for example a CI fix, or before regenerating the schema; see the land-ts-mono skill).
 
-Don't edit `CHANGELOG.md`; the Changelog Lint check (`no-changelog-edits`) fails any PR that does, except the release PR. Release Please writes the changelog and the GitHub Release notes at release time from the squash-merged PR titles: `feat`, `fix`, `perf` and `revert` titles become entries, and other types are left out. The PR title is therefore the changelog line, so keep it short (~25 words), state the user-visible behavior change, and leave out internal names and issue numbers (Release Please links the PR). The squash commit's message is the PR description, which Release Please also reads:
+Don't edit `CHANGELOG.md`; the Changelog Lint check (`no-changelog-edits`) fails any PR that does, except the release PR. Release Please writes the changelog and the GitHub Release notes at release time from the squash-merged PR titles: `security`, `feat`, `fix`, `perf` and `revert` titles become entries, and other types are left out. The PR title is therefore the changelog line, so keep it short (~25 words), state the user-visible behavior change, and leave out internal names and issue numbers (Release Please links the PR). The squash commit's message is the PR description, which Release Please also reads:
 
 - For a breaking change, use `feat!:` (or `fix!:`) and add a paragraph to the PR description starting with `BREAKING CHANGE:` that says what users must change, followed by a blank line (the note runs to the next blank line).
 - A description line that starts with a type and colon (e.g. `fix: ...`) right after a blank line adds its own changelog entry; to show one without adding an entry, indent it (a code fence does not prevent the entry when a blank line comes before the line inside it).
@@ -317,14 +363,12 @@ Never change a submodule gitlink (e.g. `src/inspect_ai/_view/ts-mono`) unless th
 Please open upstream PRs from a personal fork rather than an organization
 fork, and leave "Allow edits by maintainers" enabled when creating the PR
 (it's on by default in the GitHub UI and `gh pr create`). That setting gives
-upstream maintainers push access to the PR branch, and they need it: upstream
-`main` requires PR branches to be up to date before merging, so every push to
-`main` blocks open PRs until their branches are updated. With maintainer
-edits enabled, a maintainer can update the branch (or push small fixes) and
-merge on their own schedule. GitHub does not support maintainer edits on
-organization-owned forks, so a PR from an org fork can only be kept mergeable
-by its author — it will sit approved but unmergeable whenever `main` moves
-until the author syncs the branch again.
+upstream maintainers push access to the PR branch, so a maintainer can
+resolve a merge conflict (for example after `main` bumps the ts-mono gitlink)
+or push a small fix without waiting for the author. GitHub does not support
+maintainer edits on organization-owned forks, so only people with push access
+to the fork can change a PR from it. If it conflicts with `main`, it sits
+unmergeable until one of them resolves the conflict.
 
 If you must open from an org fork, the following applies.
 

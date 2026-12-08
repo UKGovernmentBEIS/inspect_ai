@@ -27,15 +27,22 @@ eval("math.py", model="openai/gpt-6-luna", reasoning_effort="high")
 
 #### OpenAI
 
-| Inspect input                                   | API value                                    |
-|-------------------------------------------------|----------------------------------------------|
-| `none`                                          | reasoning omitted                            |
-| `minimal` / `low` / `medium` / `high` / `xhigh` | identical                                    |
-| `max`                                           | `max` on GPT-5.6+; `xhigh` on earlier models |
+| Inspect input                         | API value                                                             |
+|---------------------------------------|-----------------------------------------------------------------------|
+| `none`                                | reasoning omitted                                                     |
+| `minimal` / `low` / `medium` / `high` | identical                                                             |
+| `xhigh`                               | `xhigh` on GPT-5.2+; `high` on GPT-5, GPT-5.1 and the o-series        |
+| `max`                                 | `max` on GPT-5.6+; otherwise as `xhigh`                               |
+
+An effort above the highest a model accepts is sent as that highest effort. On Azure (`openai/azure`), where a deployment name need not name the model, nothing is lowered below `xhigh`.
+
+The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. The most Inspect sends there is `xhigh`, with a warning for GPT-5.6 and later. That API accepts `xhigh` for the o-series, so `xhigh` is sent unchanged to those models. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged.
 
 GPT-5.5 and later reason at the server default effort when `reasoning_effort` is not set, and in that state the API rejects `temperature`, `top_p`, and `logprobs`. Inspect drops those options with a warning; pass `reasoning_effort="none"` to disable reasoning and have them sent.
 
-GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `none` and `low` through `max` (the API rejects `minimal`) and follow the GPT-5.5+ rules above (they reason at `medium` unless `reasoning_effort` is set). GPT-6 Astra and GPT-6.1 Sol always reason: they accept `low` through `max` only, and the API rejects `none` and `minimal` with an error. They also reject `temperature`, `top_p`, and `logprobs` regardless of effort, so Inspect drops those options with a warning for these models.
+The o-series and GPT-5 (5.0) models always reason, so Inspect drops those options for them at any effort. On the Chat Completions API, Inspect also leaves out `temperature` for `-chat` models and for Azure deployments of GPT-5 and later models, whatever the effort.
+
+GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `none` and `low` through `max` (the API rejects `minimal`) and follow the GPT-5.5+ rules above (they reason at `medium` unless `reasoning_effort` is set). GPT-6 Astra and GPT-6.1 Sol always reason: they accept `low` through `max` only, and the API rejects `none` and `minimal` with an error. They also reject `temperature`, `top_p`, and `logprobs` regardless of effort, so Inspect drops those options with a warning for these models. GPT-6.2 Astra and GPT-6.2 Sol also always reason: the API rejects `none`, and Inspect drops `temperature`, `top_p`, and `logprobs` with a warning regardless of effort.
 
 Note that GPT-5.6 models treat `reasoning_effort` as a ceiling rather than a floor: on prompts the model judges easy it may perform no reasoning at all (producing zero reasoning tokens), even at higher effort levels.
 
@@ -53,6 +60,8 @@ For Fable/Mythos 5.x and Opus 5.5 thinking is **always on** and cannot be disabl
 | `high`            | `high`                                                 |
 | `xhigh`           | `xhigh` on Claude 4.7+ and Claude 5; otherwise `high`  |
 | `max`             | `max`                                                  |
+
+When `max_tokens` is not set, a request that runs at `xhigh` or `max` effort asks for the model's output limit, 128,000 tokens on these models, because thinking at those efforts can use more than half of it. At lower efforts the default is 32,000 tokens plus room for thinking (4,096 at `low`, 10,000 at `medium`, 16,000 at `high`). Set `max_tokens` to cap output and cost.
 
 
 
@@ -72,17 +81,18 @@ Note that you can also pass `reasoning_tokens` explicitly for these models.
 
 #### Google Gemini 3 and later
 
-Gemini 3 Flash 3.0–3.6 and Flash-Lite 3.1–3.5 expose four thinking levels (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). Gemini 3 Pro / Pro 3.1, Gemini 3.7 Flash and later, Gemini 4 Argon, and Gemini 4 Carbon omit `MINIMAL` (the API rejects it), so Inspect maps `minimal` to `LOW` there and logs a warning. The same fail-safe applies to names without a version (rolling aliases such as `gemini-flash-latest`, predeployment codenames) and to versions newer than those listed, until Inspect has confirmed they accept `MINIMAL`.
+Gemini 3 Flash 3.0–3.6 and Flash-Lite 3.1–3.5 expose four thinking levels (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). Gemini 3 Pro / Pro 3.1, Gemini 3.7 Flash and later, and Gemini 4 Argon, Carbon, Hydrogen and Neon omit `MINIMAL` (the API rejects it), so Inspect maps `minimal` to `LOW` there and logs a warning. The same fail-safe applies to names without a version (rolling aliases such as `gemini-flash-latest`, predeployment codenames) and to versions newer than those listed, until Inspect has confirmed they accept `MINIMAL`. Gemini 4 Hydrogen and Neon add an `XHIGH` level, which Inspect sends for `xhigh` and `max`. Argon and Carbon reject `XHIGH`, and Inspect sends `HIGH` to every model it has not confirmed accepts it.
 
 | Inspect input            | API value (Flash ≤ 3.6, Flash-Lite ≤ 3.5) | API value (other Gemini 3+)                |
 |--------------------------|-------------------------------------------|--------------------------------------------|
-| `none`                   | thinking disabled                         | thinking disabled (Pro: stays on, warning) |
+| `none`                   | thinking disabled                         | thinking disabled (Pro, Hydrogen, Neon: stays on, warning) |
 | `minimal`                | `MINIMAL`                                 | `LOW`                                      |
 | `low`                    | `LOW`                                     | `LOW`                                      |
 | `medium`                 | `MEDIUM`                                  | `MEDIUM`                                   |
-| `high` / `xhigh` / `max` | `HIGH`                                    | `HIGH`                                     |
+| `high`                   | `HIGH`                                    | `HIGH`                                     |
+| `xhigh` / `max`          | `HIGH`                                    | `HIGH` (Hydrogen, Neon: `XHIGH`)           |
 
-Pro models cannot disable thinking, so for them `none` leaves thinking on and logs a warning. Inspect also treats Pro names it has not verified (such as a future Gemini 4 Pro) this way.
+Pro models, Gemini 4 Hydrogen and Gemini 4 Neon cannot disable thinking, so for them `none` leaves thinking on and logs a warning. Inspect also treats Pro names it has not verified (such as a future Gemini 4 Pro) this way.
 
 #### Google Gemini 2.5
 
@@ -156,7 +166,7 @@ Inspect forwards `max` unchanged to OpenRouter. Available effort levels vary by 
 
 #### LiteLLM Proxy
 
-Sends the requested value, which LiteLLM maps to the upstream provider's parameter (e.g. adaptive thinking with `output_config.effort` for Claude). When LiteLLM or the upstream model rejects the value, Inspect retries with the strongest effort the model accepts at or below it (otherwise the weakest above it), or with no effort if the model takes none, and warns once. LiteLLM decides which values a model takes from its model map, so for models it doesn't know set `base_model` in the proxy config (see [LiteLLM Proxy](providers.qmd#litellm-proxy-model-info)).
+Sends the requested value, which LiteLLM maps to the upstream provider's parameter (e.g. adaptive thinking with `output_config.effort` for Claude). When LiteLLM or the upstream model rejects the value, Inspect retries with the strongest effort the model accepts at or below it (otherwise the weakest above it), or with no effort if the model takes none, and warns once. LiteLLM decides which values a model takes from its model map, so for models it doesn't know set `base_model` in the proxy config (see [LiteLLM Proxy](providers.qmd#litellm-proxy-model-info)). For Gemini models, Inspect first maps the effort as the native Google provider does, except that `xhigh` and `max` go as `high`, because LiteLLM's Gemini mapping rejects `xhigh`.
 
 #### Groq / Ollama / SageMaker / SambaNova
 
@@ -197,7 +207,14 @@ Effort validity is model-dependent. No Fireworks model accepts `minimal` (→ `l
 
 #### Bedrock
 
-Varies by hosted model family. Claude on Bedrock accepts only `reasoning_tokens` (no effort); Nova uses its own `reasoningConfig.maxReasoningEffort` scale; GPT-OSS passes effort through.
+Varies by hosted model family:
+
+-   Claude 4.6 and later think adaptively at the effort. Claude 3.7 to 4.5 get it as a thinking budget, as in the Anthropic table above. The budget must be less than `max_tokens`, and a request that forces a tool call can't carry one; in either case Inspect sends the request without thinking and logs a warning. `none` sends no thinking setting, so the model's default applies.
+-   Nova uses its own `reasoningConfig.maxReasoningEffort` scale.
+-   GPT-OSS passes effort through.
+-   OpenAI GPT models get it as `reasoning.effort`. `minimal` is sent as `low`, because Converse rejects `minimal`, and `max` is sent as `xhigh` before GPT-5.6. Models that always reason, such as GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra and GPT-6.2 Sol, reject `none`, so it is ignored with a warning.
+-   Amazon Ergo has no effort setting over Converse, so `reasoning_effort` is ignored with a warning (see [Amazon Ergo](providers.qmd#amazon-ergo-on-bedrock)).
+-   For any other family, `reasoning_effort` is ignored with a warning and the model's default applies.
 
 ### Model Defaults
 

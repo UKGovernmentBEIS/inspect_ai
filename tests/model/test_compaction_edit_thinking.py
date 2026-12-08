@@ -51,7 +51,7 @@ async def check_thinking_compaction(
     """Test that thinking blocks can be safely removed from history without errors.
 
     Args:
-        model_name: Model identifier (e.g., "openai/o1", "anthropic/claude-sonnet-4-5")
+        model_name: Model identifier (e.g., "openai/o1", "anthropic/claude-sonnet-4-6")
         config: GenerateConfig with reasoning parameters
         model_args: Additional model args.
     """
@@ -164,11 +164,11 @@ async def check_thinking_compaction(
 @skip_if_no_openai
 @pytest.mark.slow
 async def test_thinking_compaction_openai() -> None:
-    # medium (not low) effort: at low, gpt-5-mini sometimes performs no
-    # reasoning at all on this prompt, leaving nothing to compact
+    # max effort: gpt-6-luna treats effort as a ceiling and skips reasoning on
+    # this prompt at high, leaving nothing to compact
     await check_thinking_compaction(
-        "openai/gpt-5-mini",
-        GenerateConfig(reasoning_effort="medium"),
+        "openai/gpt-6-luna",
+        GenerateConfig(reasoning_effort="max"),
     )
 
 
@@ -188,7 +188,7 @@ async def test_thinking_compaction_openai_gpt_5_6() -> None:
 @pytest.mark.slow
 async def test_thinking_compaction_anthropic() -> None:
     await check_thinking_compaction(
-        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-sonnet-4-6",
         GenerateConfig(reasoning_tokens=2000),
     )
 

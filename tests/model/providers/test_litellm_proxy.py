@@ -62,11 +62,13 @@ from inspect_ai.model import (
     ModelCost,
     ModelInfo,
     ModelOutput,
+    ModelUsage,
+    StopReason,
     get_model,
     set_model_info,
 )
 from inspect_ai.model._call_tools import get_tools_info
-from inspect_ai.model._model import RetryDecision
+from inspect_ai.model._model import RetryDecision, compute_model_cost
 from inspect_ai.model._model_info import (
     MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
@@ -461,6 +463,16 @@ def test_model_info_fetch_skipped(model_info_stub: ModelInfoStub) -> None:
     assert _stub_provider(model_info_stub, model_info=False)._deployments is None
     placeholder = _stub_provider(model_info_stub, api_key=MODEL_INFO_LOOKUP_API_KEY)
     assert placeholder._deployments is None
+    # headers read back from an eval log, which records them redacted
+    from_log = _stub_provider(
+        model_info_stub, default_headers={"x-gateway-token": "<redacted>"}
+    )
+    assert from_log._deployments is None
+    from_log = _stub_provider(
+        model_info_stub,
+        base_url=model_info_stub.url.replace("//", "//<redacted>@", 1),
+    )
+    assert from_log._deployments is None
     assert model_info_stub.requests == []
 
 
@@ -1447,6 +1459,164 @@ async def test_litellm_proxy_streams_thinking_blocks() -> None:
     assert message.model_extra.get("provider_specific_fields") == {}
     assert getattr(message, "reasoning_content") == "Let me think."
     assert message.content == "Answer."
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_thinking_block_before_stream_error_is_not_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thinking block is output, though the thinking-block wrapper removes it before the stream helper sees the chunk."""
+    block = dict(
+        message="Your prompt was blocked by our content policy.",
+        type="invalid_request_error",
+        code="content_policy_violation",
+    )
+    error = APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "http://localhost:4000/v1"),
+        body=block,
+    )
+    chunks = [
+        _chunk(
+            {
+                "role": "assistant",
+                "reasoning_content": "",
+                "thinking_blocks": [REDACTED],
+                "provider_specific_fields": {"thinking_blocks": [REDACTED]},
+            }
+        )
+    ]
+
+    class _Stream:
+        async def __aenter__(self) -> "_Stream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for chunk in chunks:
+                    yield chunk
+                raise error
+
+            return gen()
+
+    api = _provider()
+
+    async def create(**kwargs: Any) -> _Stream:
+        assert kwargs.get("stream") is True
+        return _Stream()
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    result = await api.generate(
+        [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+    )
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is False
+
+
+def _one_hour_cache_write_chunk() -> Any:
+    """A usage chunk reporting 2,000 cache-write tokens written with a 1-hour TTL."""
+    from openai.types.chat import ChatCompletionChunk
+
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "claude",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 2100,
+                "completion_tokens": 5,
+                "total_tokens": 2105,
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 2000,
+                    "cache_creation_token_details": {
+                        "ephemeral_5m_input_tokens": 0,
+                        "ephemeral_1h_input_tokens": 2000,
+                    },
+                },
+            },
+        }
+    )
+
+
+def _content_policy_stream_error() -> APIError:
+    return APIError(
+        message="blocked",
+        request=httpx2.Request("POST", "http://localhost:4000/v1"),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            type="invalid_request_error",
+            code="content_policy_violation",
+        ),
+    )
+
+
+class _ChunkStream:
+    """A stream of chunks that raises `error` (if any) after them."""
+
+    def __init__(self, chunks: list[Any], error: Exception | None) -> None:
+        self._chunks = chunks
+        self._error = error
+
+    async def __aenter__(self) -> "_ChunkStream":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    def __aiter__(self) -> Any:
+        async def gen() -> Any:
+            for chunk in self._chunks:
+                yield chunk
+            if self._error is not None:
+                raise self._error
+
+        return gen()
+
+
+@skip_if_no_openai_package
+async def test_litellm_proxy_recovered_usage_keeps_cache_write_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Usage carried to a converted stream error is priced at the cache-write TTL it reports, as a completed stream's is."""
+    usage_chunk = _one_hour_cache_write_chunk()
+    error = _content_policy_stream_error()
+    content = _chunk({"role": "assistant", "content": "par"})
+    streams = [
+        _ChunkStream([content, _chunk({}, finish_reason="stop"), usage_chunk], None),
+        _ChunkStream([content, usage_chunk], error),
+    ]
+    api = _alias_provider("claude-metis")
+
+    async def create(**kwargs: Any) -> _ChunkStream:
+        assert kwargs.get("stream") is True
+        return streams.pop(0)
+
+    monkeypatch.setattr(api.client.chat.completions, "create", create)
+    cost = ModelCost(input=3, output=15, input_cache_write=3.75, input_cache_read=0.3)
+    billed: list[tuple[str | None, float]] = []
+    for stop_reason in ("stop", "content_filter"):
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")], [], "none", GenerateConfig()
+        )
+        assert isinstance(result, tuple)
+        output = result[0]
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == stop_reason
+        assert output.usage is not None
+        assert output.usage.input_tokens_cache_write == 2000
+        ttl = api.cache_write_ttl()
+        billed.append((ttl, compute_model_cost(cost, output.usage, ttl)))
+    assert billed[0][0] == "1h"
+    assert billed[1] == billed[0]
 
 
 # Upstream model resolution -----------------------------------------------------
@@ -2839,9 +3009,16 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini-3.6-flash", "minimal", "minimal", None),
         ("gemini-3.7-flash", "minimal", "low", None),
         ("gemini-3.7-flash", "none", "none", None),
+        # LiteLLM rejects xhigh, which only Hydrogen and Neon accept natively
+        ("gemini/gemini-4-hydrogen", "xhigh", "high", None),
+        ("gemini/gemini-4-hydrogen", "max", "high", None),
+        ("gemini/gemini-4-neon", "xhigh", "high", None),
+        ("gemini/gemini-4-neon", "max", "high", None),
         # thinking-only models keep thinking
         ("gemini-3-pro-preview", "none", None, None),
         ("gemini-2.5-pro", "none", None, None),
+        ("gemini/gemini-4-hydrogen", "none", None, None),
+        ("gemini/gemini-4-neon", "none", None, None),
         # codenames are the current frontier
         ("gemini/nimbus-preview", "xhigh", "high", None),
         ("gemini/nimbus-preview", "minimal", "low", None),
@@ -3343,6 +3520,7 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
         (GenerateConfig(reasoning_effort="minimal"), 36096),
         (GenerateConfig(reasoning_effort="low"), 36096),
         (GenerateConfig(reasoning_effort="high"), 48000),
+        # a name that is no known release stops at 64k
         (GenerateConfig(reasoning_effort="xhigh"), 64000),
         (GenerateConfig(reasoning_effort="max"), 64000),
         # not sent through the proxy, so no room is made for it
@@ -3351,6 +3529,37 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
 )
 def test_claude_max_tokens(config: GenerateConfig, max_tokens: int) -> None:
     assert _alias_provider("claude-metis").max_tokens_for_config(config) == max_tokens
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "alias,effort,max_tokens",
+    [
+        # never above the release's output limit
+        ("claude-opus-4-1", "low", 32000),
+        ("claude-opus-4-1", "max", 32000),
+        ("claude-haiku-4-5", "max", 64000),
+        # Claude 3 and 3.5 default to 4,096, as on the native provider
+        ("claude-3-5-sonnet-20241022", None, 4096),
+        ("claude-3-5-sonnet-20241022", "high", 4096),
+        # the output limit when the request runs at xhigh or max
+        ("claude-opus-4-8", "max", 128000),
+        ("claude-sonnet-5", "xhigh", 128000),
+        ("claude-opus-4-8", "high", 48000),
+        # Sonnet 4.6 runs xhigh as high
+        ("claude-sonnet-4-6", "xhigh", 48000),
+        ("claude-sonnet-4-6", "max", 128000),
+        # an unlisted Claude 5 line is still Claude 5
+        ("claude-saga-5", "max", 128000),
+        # names that say nothing of the release, or an unlisted 4.x
+        ("claude-prod", "max", 64000),
+        ("claude-opus-4-latest", "max", 64000),
+        ("claude-prod", "high", 48000),
+    ],
+)
+def test_claude_max_tokens_by_release(alias: str, effort: Any, max_tokens: int) -> None:
+    config = GenerateConfig(reasoning_effort=effort)
+    assert _alias_provider(alias).max_tokens_for_config(config) == max_tokens
 
 
 @skip_if_no_openai_package
@@ -3376,10 +3585,107 @@ async def test_reasoning_tokens_warns(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "before,stop_reason,rejection_kept",
+    [
+        (None, "content_filter", True),
+        # an attempt with a choice or reported usage is output
+        ("metered", "content_filter", False),
+        ("choice", "content_filter", False),
+        # an attempt with neither (older LiteLLM's choices=[]) is not
+        ("empty", "content_filter", True),
+        ("empty", "model_length", True),
+    ],
+)
+async def test_gemini_rejection_label_only_without_earlier_output(
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    stop_reason: StopReason,
+    rejection_kept: bool,
+) -> None:
+    """A final rejection keeps its label unless a malformed-function-call attempt before it delivered output or usage."""
+    rejection = ModelOutput.from_content("gemini", "blocked", stop_reason=stop_reason)
+    rejection._rejection = True
+    usage = ModelUsage(input_tokens=100, output_tokens=7, total_tokens=107)
+    earlier = {
+        "metered": ModelOutput.from_content("gemini", "", stop_reason="stop"),
+        "choice": ModelOutput.from_content("gemini", "", stop_reason="stop"),
+        "empty": ModelOutput(model="gemini"),
+    }
+    if before == "metered":
+        earlier["metered"].usage = usage
+    outputs = [rejection] if before is None else [earlier[before], rejection]
+
+    async def generate(self: Any, *args: Any) -> ModelOutput:
+        return outputs.pop(0)
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _alias_provider("gemini-3-pro-preview")
+    assert api._vendor == "google"
+    output = await api.generate(
+        [ChatMessageUser(content="Weather in Paris?")],
+        [ToolInfo(name="get_weather", description="Get the weather.")],
+        "auto",
+        GenerateConfig(),
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == stop_reason
+    assert outputs == []
+    assert output._rejection is rejection_kept
+    assert output.usage == (usage if before == "metered" else None)
+
+
+@skip_if_no_openai_package
 def test_claude_max_tokens_capped_by_output_limit() -> None:
     set_model_info("litellm-proxy/claude-small", ModelInfo(output_tokens=8192))
     api = _alias_provider("claude-small")
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="max")) == 8192
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "rows,max_tokens",
+    [
+        # the proxy's limit for the deployment, though the release allows more
+        ([("anthropic/claude-opus-4-8", 64000)], 64000),
+        ([("bedrock/converse/us.anthropic.claude-sonnet-4-6", 64000)], 64000),
+        # the lowest, since the router can send a request to any deployment
+        (
+            [
+                ("anthropic/claude-opus-4-8", 128000),
+                ("anthropic/claude-opus-4-8", 64000),
+            ],
+            64000,
+        ),
+        ([("anthropic/claude-opus-4-8", 128000)], 128000),
+        ([("anthropic/claude-opus-4-8", None)], 128000),
+    ],
+)
+def test_claude_max_tokens_capped_by_proxy_output_limit(
+    model_info_stub: ModelInfoStub, rows: list[tuple[str, int | None]], max_tokens: int
+) -> None:
+    model_info_stub.body = json.dumps(
+        {
+            "data": [
+                _row("claude", model, max_input_tokens=200000)
+                | (
+                    {
+                        "model_info": {
+                            "max_input_tokens": 200000,
+                            "max_output_tokens": limit,
+                        }
+                    }
+                    if limit
+                    else {}
+                )
+                for model, limit in rows
+            ]
+        }
+    ).encode()
+    api = _stub_provider(model_info_stub, memoize=False)
+    assert (
+        api.max_tokens_for_config(GenerateConfig(reasoning_effort="max")) == max_tokens
+    )
 
 
 @skip_if_no_openai_package
@@ -3408,8 +3714,6 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-3-7-sonnet-20250219", False),
         ("claude-3-5-haiku-20241022", False),
         ("claude-3-opus-20240229", False),
-        ("claude-2.1", False),
-        ("claude-instant-1.2", False),
         # dotted versions (e.g. OpenRouter) and version-first names
         ("claude-3.5-sonnet", False),
         ("claude-3.7-sonnet", False),
@@ -3418,8 +3722,19 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-4-sonnet", False),
         ("claude-4-opus", False),
         ("claude-4.5-sonnet", False),
-        ("claude-v2", False),
-        ("claude-sonnet-4-latest", False),
+        ("claude-sonnet-4:beta", False),
+        # a deployment label after the version, and a Claude 3 alias with no line
+        ("claude-sonnet-4-prod", False),
+        ("claude-opus-4-thinking", False),
+        ("claude-3-7", False),
+        # `latest` on a Claude 4 name is the newest 4.x of that line
+        ("claude-sonnet-4-latest", True),
+        ("claude-sonnet-4@latest", True),
+        ("claude-haiku-4-latest", False),
+        # retired models, read as unknown releases like any other unlisted name
+        ("claude-2.1", True),
+        ("claude-instant-1.2", True),
+        ("claude-v2", True),
         ("claude-sonnet-4.6", True),
         ("claude-opus-4.7", True),
         ("claude-opus-5.5", True),

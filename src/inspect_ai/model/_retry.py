@@ -1,3 +1,5 @@
+import copy
+from functools import partial
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import anyio
@@ -23,6 +25,10 @@ from inspect_ai.model._generate_overrides import generate_config_override
 if TYPE_CHECKING:
     from inspect_ai.model._generate_config import GenerateConfig
     from inspect_ai.model._model import RetryDecision
+
+
+# The longest wait after an authentication failure. The retry log warns from it.
+AUTH_FAILURE_MAX_WAIT = 10 * 60
 
 
 class ModelRetryConfig(TypedDict):
@@ -58,6 +64,10 @@ def model_retry_config(
     report_retry_wait: bool = True,
     qualified_model_name: str | None = None,
     attempts: ModelAttempts | None = None,
+    record_attempt_wait: Callable[[float, float], None] = partial(
+        add_sample_wait, completed=False
+    ),
+    is_auth_failure: Callable[[Exception], bool] | None = None,
 ) -> ModelRetryConfig:
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
@@ -129,11 +139,30 @@ def model_retry_config(
             await res
 
     # resolve wait
-    wait = (
-        wait
-        if wait is not None
-        else wait_exponential_jitter(**backoff_multiplier(3), max=(30 * 60), jitter=3)
-    )
+    if wait is None:
+        backoff = wait_exponential_jitter(
+            **backoff_multiplier(3), max=(30 * 60), jitter=3
+        )
+        auth_failures = 0
+
+        def default_wait(rs: RetryCallState) -> float:
+            # Auth failures back off on their own count. The key hooks are asked again
+            # only after this wait, so a long one delays the new key or outlasts it.
+            nonlocal auth_failures
+            ex = rs.outcome.exception() if rs.outcome else None
+            if not (
+                isinstance(ex, Exception) and is_auth_failure and is_auth_failure(ex)
+            ):
+                auth_failures = 0
+                return backoff(rs)
+            auth_failures += 1
+            # With max_retries a call keeps its pace, so its retries outlast an outage.
+            if generate_config_override("max_retries", max_retries) is None:
+                rs = copy.copy(rs)
+                rs.attempt_number = auth_failures
+            return min(backoff(rs), AUTH_FAILURE_MAX_WAIT)
+
+        wait = default_wait
 
     # tenacity's retry_if_exception expects a bool predicate; coerce
     # RetryDecision returns to bool here so providers can pass their classifier
@@ -185,10 +214,24 @@ def model_retry_config(
         if (
             effective_timeout is not None
             and retry_state.seconds_since_start is not None
-            and retry_state.seconds_since_start >= effective_timeout
+            and retry_state.seconds_since_start - _time_apart_from_the_call()
+            >= effective_timeout
         ):
             return True
         return False
+
+    def _time_apart_from_the_call() -> float:
+        # The time a person took to answer a sentinel sidecar's question
+        # about the call, and the time its requests took to register the
+        # sample with the sidecar. It is not the model call's own time, so
+        # it doesn't count toward the timeout. It is zero outside an agent
+        # call through a sidecar. Only `Model._generate`'s loop, which sets
+        # `sample_waits`, runs inside such a call.
+        if not sample_waits:
+            return 0.0
+        from inspect_ai._sentinel._sidecar._received import time_apart_from_the_call
+
+        return time_apart_from_the_call()
 
     config: ModelRetryConfig = {
         "wait": wait,
@@ -209,7 +252,7 @@ def model_retry_config(
         # every retried attempt, including the last one of a call that runs
         # out of retries
         def after_retryable_attempt(rs: RetryCallState) -> None:
-            add_sample_wait(attempt_start, sample_clock(), completed=False)
+            record_attempt_wait(attempt_start, sample_clock())
             if attempts is not None:
                 attempts.retried()
 

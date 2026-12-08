@@ -15,6 +15,8 @@ Custom approvers are very flexible, and can implement a wide variety of decision
 
 Approvers can be specified at either the eval level or at the task level. The examples below will demonstrate eval-level approvers, see the [Task Approvers](#task-approvers) section for details on task-level approvers.
 
+See [Sentinels](sentinel.qmd#approval-and-review) for how approvers are ordered with a sentinel.
+
 ## Human Approver
 
 The simplest approval policy is interactive human approval of all tool calls. You can enable this policy by using the `--approval human` CLI option (or the `approval = "human"`) argument to `eval()`:
@@ -67,7 +69,7 @@ approvers:
     tools: "*"
 ```
 
-An argument glob must match the whole value: `key` matches only `key`, while `*_click` matches `left_click`, `right_click` and the other click actions. A string is matched as is; any other value is matched as its JSON (e.g. `true` or `10`). That JSON has a space after each comma and colon, keeps object keys in the order the model sent them, and does not escape Unicode characters. `10` and `10.0` differ. For example, `'{"force": true}'` matches the object `{"force": true}`. In a glob `[` starts a character set, so write `[[]` to match a literal `[`. Every listed argument must be present and match, and the call may have other arguments. Globs must be strings, so quote boolean or numeric values in config files, for example `arguments: {timeout: "10", sudo: "true"}`.
+An argument glob must match the whole value: `key` matches only `key`, while `*_click` matches `left_click`, `right_click` and the other click actions. A string is matched as is; any other value is matched as the JSON of the value after it is converted to the tool parameter's type. That JSON has a space after each comma and colon and does not escape Unicode characters. `10` and `10.0` differ, so a `10` the model sends matches `"10.0"` for a `float` parameter and `"10"` for an `int` parameter. Object keys follow the parameter's declaration order: a Pydantic model shows every field in field order, defaults included, so `'{"force": true, "dry_run": false}'` does not match `{"dry_run": false, "force": true}`, while a `dict` parameter keeps the order the model sent, so `'{"force": true}'` matches `{"force": true}`. In a glob `[` starts a character set, so write `[[]` to match a literal `[`. Every listed argument must be present and match, and the call may have other arguments. Globs must be strings, so quote boolean or numeric values in config files, for example `arguments: {timeout: "10", sudo: "true"}`.
 
 Argument globs are case-sensitive. Function names are case-sensitive too, except on Windows, where they ignore case (but not in the legacy form below).
 
@@ -122,7 +124,7 @@ from inspect_ai import Task, task
 from inspect_ai.scorer import match
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import bash, python
-from inspect_ai.approval import human_approver
+from inspect_ai.approval import ApprovalPolicy, human_approver
 
 @task
 def linux_task():
@@ -134,7 +136,7 @@ def linux_task():
         ],
         scorer=match(),
         sandbox=("docker", "compose.yaml"),
-        approval=human_approver()
+        approval=[ApprovalPolicy(human_approver(), "*")]
     )
 ```
 
@@ -230,6 +232,10 @@ For a sandbox bridge with [bridged tools](agent-bridge.qmd#bridged-tools), the d
 
 A [remote MCP server](tools-mcp.qmd#remote-mcp) (`execution="remote"`) has its tools called by the model provider during generation, so Inspect can't approve those calls. While an approval policy is active, generating with a remote MCP server raises an error instead of sending the server to the provider. This applies to any policy, including one that names other tools, since a tool call no policy matches is rejected. It also applies to policies passed to `react()`, `agent_bridge()` and `sandbox_agent_bridge()`. Use `execution="local"` to have the server's tool calls approved like any other.
 
+## Provider-Run Tools {#provider-run-tools}
+
+[Web search](tools-standard.qmd#sec-web-search) with a model's internal provider and [code execution](tools-standard.qmd#sec-code-execution) with a provider's native implementation are run by the model provider during generation. Approval policies don't review these calls, and an active policy doesn't prevent them. This also applies to web search and code execution [granted](agent-bridge.qmd#granted-capabilities) to a bridged agent with the `web_search` and `code_execution` options of `agent_bridge()` and `sandbox_agent_bridge()`. Web search through an external provider (such as Tavily or Exa) and code execution through the `python()` fallback are run by Inspect, so policies approve them like any other tool call.
+
 ## Custom Approvers
 
 Inspect includes two built-in approvers: `human` for interactive approval at the terminal and `auto` for automatically approving or rejecting specific tools. You can also create your own approvers that implement just about any scheme you can imagine.
@@ -265,6 +271,7 @@ A `modify` decision must carry the modified call in `modified`. Without one, the
 
 A `modify` decision may change only the arguments of the tool call. If the modified call names a different function or, for a native call, has a different id, neither tool runs and the sample fails with an error, since this is a bug in the approver rather than something to report to the model. For a modified native call, the tool event records the arguments that ran, the model output keeps the call the model proposed, and the approval event keeps the call as presented for approval, with the modified call in `modified`.
 
+An approver can make its own model calls (e.g. to ask a model whether a call is safe). These calls are recorded in the sample's model usage, but do not count towards any token, turn or cost limit, and time spent approving counts as waiting rather than working time.
 
 Here's a more complicated custom approver that implements an allow list for bash commands. Imagine that we've implemented this approver within a Python package named `evaltools`:
 
@@ -306,7 +313,7 @@ approvers:
 These approvers will make one of the following approval decisions for each tool call they are configured to handle:
 
 1)  Allow the tool call (based on the various configured options)
-2)  Disallow the tool call (because it is considered dangerous under all conditions)
+2)  Reject the tool call and report the reason to the model
 3)  Escalate the tool call to the human approver.
 
 Note that the human approver is last and is bound to all tools, so escalations from the bash and python allow list approvers will end up prompting the human approver.

@@ -1,12 +1,17 @@
 import functools
+import importlib.util
+import io
+import linecache
 import logging
 import os
+import sys
 import tempfile
 import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Literal, NoReturn, cast
 from unittest import mock
 
@@ -20,6 +25,7 @@ from inspect_ai import (
     TaskSource,
     eval,
     eval_async,
+    eval_retry,
     eval_set,
     task,
     task_source,
@@ -27,10 +33,21 @@ from inspect_ai import (
 from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe, datetime_now_utc
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.module import load_module
 from inspect_ai.approval._policy import ApprovalPolicyConfig, ApproverPolicyConfig
 from inspect_ai.dataset import Sample
 from inspect_ai.hooks._hooks import Hooks
-from inspect_ai.scorer import Score, Scorer, Target, accuracy, match, scorer
+from inspect_ai.scorer import (
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    aggregate,
+    match,
+    mean,
+    scorer,
+)
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import DisplayType
 
@@ -72,6 +89,20 @@ def test_eval_rejects_filesystem_root(
     with pytest.raises(ValueError, match="filesystem root"):
         eval(str(anchor), model="mockllm/model", log_dir=str(tmp_path / "logs"))
     scan.assert_not_called()
+
+
+def test_eval_rejects_invalid_sandbox_override(tmp_path: Path) -> None:
+    sandbox: Any = False
+    log_dir = tmp_path / "logs"
+
+    with pytest.raises(ValueError, match="Invalid sandbox specification: False"):
+        eval(
+            Task(dataset=[Sample(input="x")]),
+            model="mockllm/model",
+            sandbox=sandbox,
+            log_dir=str(log_dir),
+        )
+    assert not log_dir.exists() or not any(log_dir.iterdir())
 
 
 def test_eval_epochs_sample_count():
@@ -277,6 +308,61 @@ def test_eval_sample_limit_values_reflect_final_retry_attempt() -> None:
     # and the logged sample reflects the successful attempt, not attempt 1
     assert sample.turn_count == 5
     assert sample.token_limit_usage == 25
+
+
+def test_unpriced_model_under_a_cost_limit_fails_the_sample_after_its_retry() -> None:
+    from test_helpers.limits import priced_models
+
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+    from inspect_ai.util._limit import UnmeteredCallError
+
+    calls: list[str] = []
+
+    def outputs(model: str) -> Callable[..., ModelOutput]:
+        def output(*args: Any) -> ModelOutput:
+            calls.append(model)
+            output = ModelOutput.from_content(model, "hi")
+            output.usage = ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+            return output
+
+        return output
+
+    priced = get_model("mockllm/model", custom_outputs=outputs("mockllm/model"))
+    unpriced = get_model("mockllm/unpriced", custom_outputs=outputs("mockllm/unpriced"))
+
+    @solver
+    def priced_then_unpriced() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await priced.generate("hi")
+            await unpriced.generate("hi")
+            return state
+
+        return solve
+
+    with priced_models({"model": 1.0}):
+        [log] = eval(
+            Task(
+                dataset=[Sample(input="hi")],
+                solver=priced_then_unpriced(),
+                cost_limit=1.0,
+            ),
+            model=priced,
+            retry_on_error=1,
+            display="none",
+        )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message.startswith(
+        "cost_limit requires cost data for every model called under it. "
+        "No cost data for 'mockllm/unpriced'."
+    )
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    # retried as a sample error: each attempt repeats its priced call, and
+    # neither sends the unpriced one
+    assert sample.error_retries is not None and len(sample.error_retries) == 1
+    assert calls == ["mockllm/model", "mockllm/model"]
 
 
 def _peak_model_concurrency(max_tasks: int | None) -> int:
@@ -912,6 +998,619 @@ def test_eval_display_change_matches_fresh_display(
     assert _display_state() == fresh
 
 
+@solver
+def _record_display(types: list[DisplayType]) -> Solver:
+    from inspect_ai.util._display import display_type
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        types.append(display_type())
+        return state
+
+    return solve
+
+
+def _display_task(types: list[DisplayType]) -> Task:
+    return Task(
+        dataset=[Sample(input="hi", target="hi")],
+        solver=_record_display(types),
+        scorer=match(),
+    )
+
+
+@pytest.mark.parametrize(
+    "first", ["trace", "conversation", "none", "eval_async", "no_samples"]
+)
+def test_eval_after_display_choice_uses_configured_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    first: str,
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    log_dir = str(tmp_path)
+    if first == "trace":
+        [log] = eval(task, model="mockllm/model", trace=True, log_dir=log_dir)
+        assert log.eval.config.max_samples == 1
+    elif first == "conversation":
+        eval(task, model="mockllm/model", display="conversation", log_dir=log_dir)
+    elif first == "none":
+        eval(task, model="mockllm/model", display="none", log_dir=log_dir)
+    elif first == "no_samples":
+        eval(task, model="mockllm/model", run_samples=False, log_dir=log_dir)
+    else:
+        anyio.run(
+            functools.partial(eval_async, task, model="mockllm/model", log_dir=log_dir)
+        )
+    capsys.readouterr()
+    types.clear()
+
+    # a call with no display uses the configured default, not the last choice
+    [log] = eval(task, model="mockllm/model", log_dir=log_dir)
+    assert types == ["rich"]
+    assert log.eval.config.max_samples is None
+    assert "Log:" in capsys.readouterr().out
+
+
+def test_first_eval_uses_display_from_project_dotenv(tmp_path: Path) -> None:
+    import subprocess
+
+    (tmp_path / ".env").write_text("INSPECT_DISPLAY=none\n")
+    script = tmp_path / "run.py"
+    script.write_text(
+        "from inspect_ai import Task, eval\n"
+        "from inspect_ai.dataset import Sample\n"
+        "from inspect_ai.solver import solver\n"
+        "from inspect_ai.util._display import display_type\n"
+        "types = []\n"
+        "@solver\n"
+        "def record():\n"
+        "    async def solve(state, generate):\n"
+        "        types.append(display_type())\n"
+        "        return state\n"
+        "    return solve\n"
+        "eval(Task(dataset=[Sample(input='hi')], solver=record()), "
+        "model='mockllm/model', log_dir='logs')\n"
+        "print('TYPES', types)\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "INSPECT_DISPLAY"}
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "TYPES ['none']" in result.stdout
+
+
+def test_eval_retry_trace_then_eval_uses_configured_display(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    log_dir = str(tmp_path / "logs")
+    [log] = eval(
+        max_samples_retry_task(
+            failed_marker=str(tmp_path / "failed"), max_samples=None
+        ),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    [retried] = eval_retry(log, trace=True, log_dir=log_dir)
+    assert retried.eval.config.max_samples == 1
+
+    types: list[DisplayType] = []
+    [log] = eval(_display_task(types), model="mockllm/model", log_dir=log_dir)
+    assert types == ["rich"]
+    assert log.eval.config.max_samples is None
+
+
+def test_eval_set_display_then_eval_uses_configured_display(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    success, _ = eval_set(
+        task, model="mockllm/model", display="none", log_dir=str(tmp_path / "set")
+    )
+    assert success
+    eval(task, model="mockllm/model", log_dir=str(tmp_path / "eval"))
+    assert types == ["none", "rich"]
+
+
+def test_eval_set_after_trace_uses_configured_display(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", trace=True, log_dir=str(tmp_path / "eval"))
+    success, _ = eval_set(task, model="mockllm/model", log_dir=str(tmp_path / "set"))
+    assert success
+    assert types == ["conversation", "rich"]
+
+
+def test_eval_on_worker_thread_does_not_carry_to_main_thread_eval(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+
+    def run_on_worker() -> None:
+        eval(task, model="mockllm/model", display="none", log_dir=str(tmp_path))
+        # the configured "rich" throttled to "plain" on a worker thread
+        eval(task, model="mockllm/model", log_dir=str(tmp_path))
+
+    with ThreadPoolExecutor() as executor:
+        executor.submit(run_on_worker).result()
+
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == ["none", "plain", "rich"]
+
+
+@pytest.mark.parametrize("between", ["score", "score_async", "worker_generate"])
+def test_display_choice_between_evals_keeps_configured_default(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    between: str,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from inspect_ai import score, score_async
+    from inspect_ai.model import get_model
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
+
+    if between == "score":
+        score(log, match(), action="append")
+    elif between == "score_async":
+        anyio.run(functools.partial(score_async, log, [match()]))
+    else:
+        model = get_model("mockllm/model")
+
+        def generate() -> None:
+            anyio.run(model.generate, "hi")
+
+        with ThreadPoolExecutor() as executor:
+            executor.submit(generate).result()
+
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == ["rich", "rich"]
+
+
+def test_eval_set_with_configured_conversation_display_is_refused(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", "conversation")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", display="plain", log_dir=str(tmp_path / "eval"))
+
+    # resolved at eval_set() entry, so refused rather than run one sample at
+    # a time
+    with pytest.raises(RuntimeError, match="conversation display"):
+        eval_set(task, model="mockllm/model", log_dir=str(tmp_path / "set"))
+    assert types == ["plain"]
+
+
+@pytest.mark.parametrize(
+    "configured,display,shown",
+    [("rich", "none", False), ("none", None, False), ("rich", None, True)],
+)
+def test_reused_eval_set_summary_follows_its_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    configured: str,
+    display: DisplayType | None,
+    shown: bool,
+) -> None:
+    monkeypatch.setenv("INSPECT_DISPLAY", configured)
+    task = Task(dataset=[Sample(input="hi", target="hi")], scorer=match())
+    log_dir = str(tmp_path / "set")
+    success, _ = eval_set(task, model="mockllm/model", display=display, log_dir=log_dir)
+    assert success
+    # an ordinary eval in between builds the configured display
+    eval(task, model="mockllm/model", log_dir=str(tmp_path / "eval"))
+    capsys.readouterr()
+
+    # every task already has a successful log, so no eval() runs
+    success, _ = eval_set(task, model="mockllm/model", display=display, log_dir=log_dir)
+    assert success
+    assert ("Completed all tasks" in capsys.readouterr().out) == shown
+
+
+def test_bare_eval_retry_after_trace_uses_configured_display(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai.util._display import display_type
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    log_dir = str(tmp_path / "logs")
+    [log] = eval(
+        max_samples_retry_task(
+            failed_marker=str(tmp_path / "failed"), max_samples=None
+        ),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    eval(_display_task([]), model="mockllm/model", trace=True, log_dir=log_dir)
+
+    [retried] = eval_retry(log, log_dir=log_dir)
+    assert retried.status == "success"
+    assert retried.eval.config.max_samples is None
+    assert display_type() == "rich"
+
+
+@pytest.mark.parametrize("first", ["none", "conversation"])
+def test_eval_with_nothing_configured_uses_full_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    first: DisplayType,
+) -> None:
+    monkeypatch.delenv("INSPECT_DISPLAY", raising=False)
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", display=first, log_dir=str(tmp_path))
+    [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == [first, "full"]
+    assert log.eval.config.max_samples is None
+
+
+@pytest.mark.parametrize("restriction", ["worker_thread", "backend_trio"])
+def test_unknown_configured_display_falls_back_within_restrictions(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    restriction: str,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # the unknown type falls back to "full", which a worker thread runs as
+    # "plain" and the trio backend as "rich"
+    monkeypatch.setenv("INSPECT_DISPLAY", "unknown")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+
+    def run() -> None:
+        eval(task, model="mockllm/model", log_dir=str(tmp_path))
+
+    if restriction == "worker_thread":
+        with ThreadPoolExecutor() as executor:
+            executor.submit(run).result()
+        assert types == ["plain"]
+    else:
+        monkeypatch.setenv("INSPECT_ASYNC_BACKEND", "trio")
+        run()
+        assert types == ["rich"]
+
+
+def test_eval_reads_configured_display_on_each_call(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    monkeypatch.setenv("INSPECT_DISPLAY", "none")
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == ["rich", "none"]
+
+
+def test_reused_eval_set_uses_process_display_over_environment(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from inspect_ai.log import list_eval_logs
+    from inspect_ai.util._display import init_process_display_type
+
+    # the CLI's --display wins over INSPECT_DISPLAY
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    init_process_display_type("none")
+    task = Task(dataset=[Sample(input="hi", target="hi")], scorer=match())
+    log_dir = str(tmp_path / "set")
+    success, _ = eval_set(task, model="mockllm/model", log_dir=log_dir)
+    assert success
+    logs = list_eval_logs(log_dir)
+    eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path / "eval"))
+    capsys.readouterr()
+
+    success, _ = eval_set(task, model="mockllm/model", log_dir=log_dir)
+    assert success
+    assert list_eval_logs(log_dir) == logs
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("display", [None, "plain"])
+def test_eval_set_inside_status_after_trace_is_refused(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    display: DisplayType | None,
+) -> None:
+    import rich
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    task = _display_task([])
+    eval(task, model="mockllm/model", trace=True, log_dir=str(tmp_path / "eval"))
+
+    # a caller's status keeps the conversation display in use, so the eval
+    # set keeps that type, which it refuses
+    with rich.get_console().status("working"):
+        with pytest.raises(RuntimeError, match="conversation display"):
+            eval_set(
+                task,
+                model="mockllm/model",
+                display=display,
+                log_dir=str(tmp_path / "set"),
+            )
+    assert "Ignoring display type" in caplog.text
+
+
+class _TerminalOutput(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.mark.parametrize("second", ["eval_async", "eval_retry_async"])
+def test_direct_async_eval_after_reused_full_eval_set_in_terminal(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    second: str,
+) -> None:
+    from inspect_ai import eval_retry_async
+    from inspect_ai.util._display import display_type
+
+    # a terminal, where "full" selects the textual display
+    monkeypatch.setenv("INSPECT_DISPLAY", "full")
+    monkeypatch.setattr(sys, "stdout", _TerminalOutput())
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    log_dir = str(tmp_path / "set")
+    success, _ = eval_set(task, model="mockllm/model", display="none", log_dir=log_dir)
+    assert success
+    # every log is reused, so the textual display is built without its app
+    success, _ = eval_set(task, model="mockllm/model", log_dir=log_dir)
+    assert success
+    assert display_type() == "full"
+
+    if second == "eval_async":
+        [log] = anyio.run(
+            functools.partial(
+                eval_async, task, model="mockllm/model", log_dir=str(tmp_path)
+            )
+        )
+        assert types[-1] == "rich"
+    else:
+        retry_log_dir = str(tmp_path / "retry")
+        [failed] = eval(
+            max_samples_retry_task(
+                failed_marker=str(tmp_path / "failed"), max_samples=None
+            ),
+            model="mockllm/model",
+            display="none",
+            log_dir=retry_log_dir,
+        )
+        assert failed.status == "error"
+        success, _ = eval_set(task, model="mockllm/model", log_dir=log_dir)
+        [log] = anyio.run(
+            functools.partial(eval_retry_async, failed, log_dir=retry_log_dir)
+        )
+    assert log.status == "success"
+    assert display_type() == "rich"
+
+
+@pytest.mark.parametrize("second", ["eval_async", "eval_retry_async"])
+def test_direct_async_eval_after_textual_app_stopped(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    second: str,
+) -> None:
+    from inspect_ai import eval_retry_async
+    from inspect_ai._display.core.active import active_display
+    from inspect_ai._display.textual.display import TextualDisplay
+    from inspect_ai.util._display import display_type
+
+    # a terminal, where "full" runs the textual app for eval()
+    monkeypatch.setenv("INSPECT_DISPLAY", "full")
+    monkeypatch.setattr(sys, "stdout", _TerminalOutput())
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    log_dir = str(tmp_path / "logs")
+    [failed] = eval(
+        max_samples_retry_task(
+            failed_marker=str(tmp_path / "failed"), max_samples=None
+        ),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert failed.status == "error"
+
+    # the app stays on the display after eval() returns, stopped
+    active = active_display()
+    assert isinstance(active, TextualDisplay)
+    assert not active.app.is_running
+
+    if second == "eval_async":
+        [log] = anyio.run(
+            functools.partial(eval_async, task, model="mockllm/model", log_dir=log_dir)
+        )
+        assert types == ["rich"]
+    else:
+        [log] = anyio.run(functools.partial(eval_retry_async, failed, log_dir=log_dir))
+    assert log.status == "success"
+    assert display_type() == "rich"
+
+
+@pytest.mark.parametrize("in_status", [False, True])
+def test_eval_set_refuses_explicit_conversation_display_before_applying_it(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    in_status: bool,
+) -> None:
+    import contextlib
+
+    import rich
+
+    from inspect_ai.util._display import display_type
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", log_dir=str(tmp_path / "eval"))
+
+    # inside a caller's status the rich display stays in use, so applying
+    # the request first would run the set with rich
+    status = rich.get_console().status("working") if in_status else None
+    with status if status is not None else contextlib.nullcontext():
+        with pytest.raises(RuntimeError, match="conversation display"):
+            eval_set(
+                task,
+                model="mockllm/model",
+                display="conversation",
+                log_dir=str(tmp_path / "set"),
+            )
+
+    # the refused request didn't change the display type
+    assert display_type() == "rich"
+    assert types == ["rich"]
+
+
+def test_direct_async_eval_refuses_full_display_it_cannot_change(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import rich
+
+    from inspect_ai._display.core.active import display
+    from inspect_ai._display.textual.display import TextualDisplay
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "full")
+    monkeypatch.setattr(sys, "stdout", _TerminalOutput())
+    eval(_display_task([]), model="mockllm/model", log_dir=str(tmp_path / "eval"))
+    # as a log utility's progress does on a terminal: a textual display
+    # without the task app that eval() runs
+    assert isinstance(display(), TextualDisplay)
+
+    task = Task(dataset=[Sample(input="hi")])
+    with rich.get_console().status("working"):
+        with pytest.raises(PrerequisiteError, match="INSPECT_DISPLAY"):
+            anyio.run(
+                functools.partial(
+                    eval_async, task, model="mockllm/model", log_dir=str(tmp_path)
+                )
+            )
+
+
+def test_process_display_type_is_the_default_for_later_evals(
+    fresh_display: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from inspect_ai._display.core.active import display
+    from inspect_ai._display.plain.display import PlainDisplay
+    from inspect_ai.util._display import init_process_display_type
+
+    # the CLI's --display wins over INSPECT_DISPLAY
+    monkeypatch.setenv("INSPECT_DISPLAY", "none")
+    # as `inspect --display plain` sets it
+    init_process_display_type("plain")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", display="rich", log_dir=str(tmp_path))
+    eval(task, model="mockllm/model", log_dir=str(tmp_path))
+    assert types == ["rich", "plain"]
+    assert isinstance(display(), PlainDisplay)
+
+
+async def test_rejected_concurrent_eval_async_keeps_running_display(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from inspect_ai.util._display import display_type
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    rejected = anyio.Event()
+    types: list[DisplayType] = []
+
+    @solver
+    def wait_for_rejection() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await rejected.wait()
+            types.append(display_type())
+            return state
+
+        return solve
+
+    rejections: list[str] = []
+
+    async def run_eval(name: str) -> None:
+        try:
+            await eval_async(
+                Task(dataset=[Sample(input="hi")], solver=wait_for_rejection()),
+                model="mockllm/model",
+                log_dir=str(tmp_path / name),
+            )
+        except RuntimeError as ex:
+            assert "Multiple concurrent" in str(ex)
+            rejections.append(name)
+            rejected.set()
+
+    # both calls start before either runs, as with asyncio.gather(); the
+    # backend decides which one runs
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_eval, "first")
+        tg.start_soon(run_eval, "second")
+
+    assert len(rejections) == 1
+    assert types == ["plain"]
+    assert "Ignoring display type" not in caplog.text
+
+
+def test_eval_inside_status_after_trace_keeps_conversation(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import rich
+
+    monkeypatch.setenv("INSPECT_DISPLAY", "rich")
+    types: list[DisplayType] = []
+    task = _display_task(types)
+    eval(task, model="mockllm/model", trace=True, log_dir=str(tmp_path))
+
+    # a caller's status keeps the conversation display in use, so the next
+    # eval keeps its type (and one sample at a time), as on main
+    with rich.get_console().status("working"):
+        [log] = eval(task, model="mockllm/model", log_dir=str(tmp_path))
+
+    assert types == ["conversation", "conversation"]
+    assert log.eval.config.max_samples == 1
+    assert "Ignoring display type 'rich'" in caplog.text
+
+
 def test_score_without_display_keeps_display_type(
     fresh_display: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1311,6 +2010,197 @@ def test_eval_level_message_limit_not_reused_by_task_object():
     assert followup.samples[0].limit is None
 
 
+class _SampleConcurrency:
+    """Peak number of one task's samples running at once.
+
+    Each sample waits until `expected` samples run together (so the peak
+    reaches the task's limit), then yields so that a sample the limit should
+    have held back would start too and raise the peak.
+    """
+
+    def __init__(self, expected: int) -> None:
+        self.expected = expected
+        self.running = 0
+        self.peak = 0
+        self._full: anyio.Event | None = None
+
+    async def enter(self) -> None:
+        if self._full is None:
+            self._full = anyio.Event()
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        if self.running >= self.expected:
+            self._full.set()
+
+    async def wait_and_exit(self) -> None:
+        assert self._full is not None
+        try:
+            with anyio.fail_after(10):
+                await self._full.wait()
+            for _ in range(10):
+                await anyio.sleep(0)
+        finally:
+            self.running -= 1
+
+    def task(self, name: str, samples: int = 6, **task_args: Any) -> Task:
+        @solver
+        def record_concurrency() -> Solver:
+            async def solve(state: TaskState, generate: Generate) -> TaskState:
+                await self.enter()
+                await self.wait_and_exit()
+                return state
+
+            return solve
+
+        return Task(
+            dataset=[Sample(input=str(i)) for i in range(samples)],
+            solver=record_concurrency(),
+            name=name,
+            **task_args,
+        )
+
+
+def test_task_max_samples_limits_its_concurrency() -> None:
+    concurrency = _SampleConcurrency(expected=2)
+    log = eval(
+        concurrency.task("t", max_samples=2), model="mockllm/model", display="none"
+    )[0]
+    assert log.status == "success"
+    assert log.eval.config.max_samples == 2
+    assert concurrency.peak == 2
+
+
+def test_tasks_in_one_run_keep_their_own_max_samples() -> None:
+    one = _SampleConcurrency(expected=1)
+    three = _SampleConcurrency(expected=3)
+    logs = eval(
+        [one.task("one", max_samples=1), three.task("three", max_samples=3)],
+        model="mockllm/model",
+        max_tasks=2,
+        display="none",
+    )
+    by_task = {log.eval.task: log for log in logs}
+    assert by_task["one"].status == "success"
+    assert by_task["three"].status == "success"
+    assert by_task["one"].eval.config.max_samples == 1
+    assert by_task["three"].eval.config.max_samples == 3
+    assert one.peak == 1
+    assert three.peak == 3
+
+
+def test_eval_max_samples_overrides_task_max_samples() -> None:
+    concurrency = _SampleConcurrency(expected=1)
+    task = concurrency.task("t", max_samples=3)
+    log = eval(task, model="mockllm/model", max_samples=1, display="none")[0]
+    assert log.status == "success"
+    assert log.eval.config.max_samples == 1
+    assert concurrency.peak == 1
+    # the run's value applies to this run only
+    assert task.max_samples == 3
+
+
+def test_task_max_samples_rejects_non_positive() -> None:
+    with pytest.raises(ValueError, match="max_samples must be a positive integer"):
+        Task(dataset=[Sample(input="x")], max_samples=0)
+
+
+def test_ctl_retunes_task_max_samples() -> None:
+    from inspect_ai._control.eval_state import get_eval_state
+    from inspect_ai._control.limits import task_limits
+    from inspect_ai.log._samples import sample_active
+    from inspect_ai.util._concurrency import ResizableLimiter, task_sample_semaphore
+
+    concurrency = _SampleConcurrency(expected=2)
+    retuned = False
+
+    @solver
+    def retune_then_record() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal retuned
+            await concurrency.enter()
+            if not retuned:
+                retuned = True
+                active = sample_active()
+                assert active is not None
+                eval_state = get_eval_state(active.eval_id)
+                assert eval_state is not None
+                result = await task_limits(eval_state.task_id, max_samples=2)
+                assert result is not None
+                assert result["requested"] == {"max_samples": 2}
+                semaphore = task_sample_semaphore(eval_state.task_id)
+                assert isinstance(semaphore, ResizableLimiter)
+                assert semaphore.limit == 2
+            await concurrency.wait_and_exit()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(input=str(i)) for i in range(4)],
+        solver=retune_then_record(),
+        max_samples=1,
+    )
+    log = eval(task, model="mockllm/model", display="none")[0]
+    assert log.status == "success", log.error
+    assert concurrency.peak == 2
+
+
+@task
+def max_samples_retry_task(failed_marker: str, max_samples: int | None) -> Task:
+    @solver
+    def fail_once() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            # a file, not a module global: eval_retry() reloads this module
+            marker = Path(failed_marker)
+            if not marker.exists():
+                marker.touch()
+                raise RuntimeError("first attempt fails")
+            return state
+
+        return solve
+
+    return Task(
+        dataset=[Sample(input="x")], solver=fail_once(), max_samples=max_samples
+    )
+
+
+@pytest.mark.parametrize(
+    "task_values,override,expected",
+    [
+        ([2], None, [2]),
+        ([5, 2], None, [5, 2]),
+        ([2, 5], None, [2, 5]),
+        ([5, None], None, [5, None]),
+        ([5, 2], 7, [7, 7]),
+    ],
+)
+def test_eval_retry_keeps_each_task_max_samples(
+    tmp_path: Path,
+    task_values: list[int | None],
+    override: int | None,
+    expected: list[int | None],
+) -> None:
+    log_dir = str(tmp_path / "logs")
+    logs = eval(
+        [
+            max_samples_retry_task(str(tmp_path / f"failed-{i}"), value)
+            for i, value in enumerate(task_values)
+        ],
+        model="mockllm/model",
+        log_dir=log_dir,
+        max_tasks=len(task_values),
+        display="none",
+    )
+    # retry in the order the tasks were given
+    logs = sorted(logs, key=lambda log: log.eval.task_args["failed_marker"])
+    assert [log.status for log in logs] == ["error"] * len(task_values)
+    assert [log.eval.config.max_samples for log in logs] == task_values
+
+    retried = eval_retry(logs, log_dir=log_dir, max_samples=override, display="none")
+    assert [log.status for log in retried] == ["success"] * len(task_values)
+    assert [log.eval.config.max_samples for log in retried] == expected
+
+
 def test_eval_approval_override():
     eval_approval = ApprovalPolicyConfig(
         approvers=[
@@ -1338,7 +2228,10 @@ def test_eval_sandbox_init_when_first_task_has_no_sandbox():
     from inspect_ai._eval.run import SandboxManager
 
     with mock.patch.object(
-        SandboxManager, "start", autospec=True, side_effect=SandboxManager.start
+        SandboxManager,
+        "_start_sandboxenvs",
+        autospec=True,
+        side_effect=SandboxManager._start_sandboxenvs,
     ) as start_spy:
         results = eval(
             tasks=[
@@ -1431,6 +2324,255 @@ def test_eval_set_task_instance_warns_once(caplog) -> None:
     assert len(records) == 1, (
         f"expected exactly one unconsumed task_args warning, got {len(records)}"
     )
+
+
+_SAME_NAME_TASK = """
+@{decorator}(name="{name}")
+def {fn}() -> Task:
+    return Task(dataset=[Sample(input="{fn}")])
+"""
+
+_SAME_NAME_TASK_CLASS = """
+@task(name="{name}")
+class {fn}(Task):
+    def __init__(self) -> None:
+        super().__init__(dataset=[Sample(input="{fn}")])
+"""
+
+
+def _write_task_module(
+    path: Path, name: str, *fns: str, template: str = _SAME_NAME_TASK
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "import inspect_ai\n"
+        "from inspect_ai import Task, task\n"
+        "from inspect_ai.dataset import Sample\n"
+        + "".join(template.format(name=name, fn=fn, decorator="task") for fn in fns)
+    )
+    return path
+
+
+def _import_task_module(
+    monkeypatch: pytest.MonkeyPatch, path: Path, module_name: str
+) -> ModuleType:
+    # in sys.modules (unlike load_module), as a normal import is
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _eval_input(tasks: Any, log_dir: Path) -> str:
+    log = eval(tasks, model="mockllm/model", log_dir=str(log_dir))[0]
+    assert log.status == "success"
+    assert log.samples
+    return str(log.samples[0].input)
+
+
+@pytest.mark.parametrize("decorator", ["task", "inspect_ai.task"])
+def test_eval_task_function_same_name_in_other_file_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decorator: str
+) -> None:
+    # name lookup (and so eval_retry()) would find `second`
+    name = f"eval_same_name_other_file_{decorator.replace('.', '_')}"
+    first_path = _write_task_module(tmp_path / "a" / "tasks.py", name, "first")
+    first_path.write_text(first_path.read_text().replace("@task(", f"@{decorator}("))
+    first = _import_task_module(monkeypatch, first_path, f"{name}_first")
+    _import_task_module(
+        monkeypatch,
+        _write_task_module(tmp_path / "b" / "tasks.py", name, "second"),
+        f"{name}_second",
+    )
+
+    with pytest.raises(PrerequisiteError, match="registered by more than one task"):
+        eval(first.first, model="mockllm/model")
+
+
+def test_eval_task_function_same_name_twice_in_one_file_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = _import_task_module(
+        monkeypatch,
+        _write_task_module(
+            tmp_path / "tasks.py", "eval_task_function_dup_in_file", "first", "second"
+        ),
+        "eval_dup_in_file",
+    )
+    with pytest.raises(PrerequisiteError, match="registered by more than one task"):
+        eval(tasks.first, model="mockllm/model")
+
+
+def test_eval_task_function_from_file_loaded_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_task_module(
+        tmp_path / "tasks.py", "eval_task_function_file_loaded_twice", "first"
+    )
+    tasks = _import_task_module(monkeypatch, path, "eval_file_loaded_twice")
+    load_module(path)
+
+    assert _eval_input(tasks.first, tmp_path / "logs") == "first"
+
+
+def test_eval_task_class_same_name_outside_sys_modules_runs_name_lookup(
+    tmp_path: Path,
+) -> None:
+    # load_module doesn't add to sys.modules, so these classes have no
+    # identifiable source file; eval() runs what name lookup finds
+    name = "eval_task_class_same_name_outside_sys_modules"
+    first = load_module(
+        _write_task_module(
+            tmp_path / "a" / "tasks.py", name, "First", template=_SAME_NAME_TASK_CLASS
+        )
+    )
+    load_module(
+        _write_task_module(
+            tmp_path / "b" / "tasks.py", name, "Second", template=_SAME_NAME_TASK_CLASS
+        )
+    )
+
+    log_dir = tmp_path / "logs"
+    assert _eval_input(first.First, log_dir) == _eval_input(name, log_dir)
+
+
+def test_eval_task_function_same_definition_runs_name_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a decorator stacked on @task, and a second closure from the same factory
+    # function, share a definition with the registered task, so eval() runs
+    # what name lookup finds rather than raising
+    path = tmp_path / "tasks.py"
+    path.write_text(
+        """
+import functools
+
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+
+
+def shout(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        t = fn(*args, **kwargs)
+        return Task(dataset=[Sample(input=f"shout {s.input}") for s in t.dataset])
+
+    return wrapper
+
+
+@shout
+@task(name="eval_task_function_stacked")
+def stacked() -> Task:
+    return Task(dataset=[Sample(input="stacked")])
+
+
+def make(input: str):
+    @task(name="eval_task_function_closure")
+    def closure() -> Task:
+        return Task(dataset=[Sample(input=input)])
+
+    return closure
+"""
+    )
+    tasks = _import_task_module(monkeypatch, path, "eval_same_definition")
+    first_closure = tasks.make("first")
+    tasks.make("second")
+
+    log_dir = tmp_path / "logs"
+    assert _eval_input(tasks.stacked, log_dir) == _eval_input(
+        "eval_task_function_stacked", log_dir
+    )
+    assert _eval_input(first_closure, log_dir) == _eval_input(
+        "eval_task_function_closure", log_dir
+    )
+
+
+def test_eval_task_function_redefined_in_interactive_cell_runs_name_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # notebook cells have no source file, so eval() runs what name lookup finds
+    name = "eval_task_function_interactive_cell"
+    namespace: dict[str, Any] = {
+        "__name__": "eval_interactive_cells",
+        "task": task,
+        "Task": Task,
+        "Sample": Sample,
+    }
+
+    def run_cell(cell: str, fn: str) -> Any:
+        code = _SAME_NAME_TASK.format(decorator="task", name=name, fn=fn)
+        # IPython registers each cell's source in linecache under its name
+        monkeypatch.setitem(
+            linecache.cache, cell, (len(code), None, code.splitlines(True), cell)
+        )
+        exec(compile(code, cell, "exec"), namespace)
+        return namespace[fn]
+
+    first = run_cell("<cell-1>", "first")
+    run_cell("<cell-2>", "second")
+
+    log_dir = tmp_path / "logs"
+    assert _eval_input(first, log_dir) == _eval_input(name, log_dir)
+
+
+def test_eval_list_with_task_function_then_task_instance(caplog) -> None:
+    # `Tasks` has no mixed-list member, but eval() has always run this list
+    logs = eval(
+        cast(
+            Any,
+            [task_args_warning_check, task_args_warning_check(task_arg="instance")],
+        ),
+        task_args={"task_arg": "function"},
+        model="mockllm/model",
+    )
+    assert [log.status for log in logs] == ["success", "success"]
+    assert [log.eval.task_args["task_arg"] for log in logs] == [
+        "function",
+        "instance",
+    ]
+    records = _task_args_warnings(caplog)
+    assert len(records) == 1, "expected exactly one unconsumed task_args warning"
+    assert "task_arg" in records[0].message
+
+
+def test_eval_list_with_task_function_then_task_instance_no_args_no_warning(
+    caplog,
+) -> None:
+    logs = eval(
+        cast(Any, [task_args_warning_check, task_args_warning_check()]),
+        model="mockllm/model",
+    )
+    assert [log.status for log in logs] == ["success", "success"]
+    assert not _task_args_warnings(caplog)
+
+
+def test_eval_task_function_list_with_task_args_no_warning(caplog) -> None:
+    logs = eval(
+        [task_args_warning_check, task_args_warning_check],
+        task_args={"task_arg": "function"},
+        model="mockllm/model",
+    )
+    assert [log.eval.task_args["task_arg"] for log in logs] == [
+        "function",
+        "function",
+    ]
+    assert not _task_args_warnings(caplog)
+
+
+def test_eval_registered_non_task_function_raises() -> None:
+    @solver(name="eval_non_task_function")
+    def not_a_task() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            return state
+
+        return solve
+
+    with pytest.raises(
+        PrerequisiteError, match="registered as type 'solver', not as a task"
+    ):
+        eval(cast(Any, not_a_task), model="mockllm/model")
 
 
 class _SeedTasks(TaskSource):
@@ -1681,7 +2823,7 @@ async def test_terminal_log_write_failure_preserves_recovery(
         assert "persistent final write failure" in logs[0].error.message
         assert len(buffers) == task_retry_attempts + 1
         logger = loggers[-1]
-        written = await read_eval_log_async(logger.location)
+        written = await read_eval_log_async(_initialized_location(logger))
         assert written.status == "started"
         assert not written.samples
         assert logger.buffer_db is None
@@ -1704,7 +2846,7 @@ async def test_terminal_log_write_failure_preserves_recovery(
         # Restore storage for recovery; the missing DB simulates another machine.
         monkeypatch.setattr(ZipLogFile, "flush", flush)
         recovered_log = await recover_eval_log_async(
-            logger.location,
+            _initialized_location(logger),
             _db_dir=tmp_path
             / ("db" if recovery_source == "database" else "missing-db"),
         )
@@ -1967,7 +3109,7 @@ async def test_terminal_retry_startup_releases_recorder(
     logs = list_eval_logs(str(tmp_path))
     assert len(logs) == (2 if failure_stage == "flush" else 1)
     if failure_stage == "flush":
-        written = await read_eval_log_async(failed_loggers[0].location)
+        written = await read_eval_log_async(_initialized_location(failed_loggers[0]))
         assert written.status == "started"
         assert written.samples is not None and len(written.samples) == 1
         assert written.samples[0].error == (prior.samples or [])[0].error
@@ -2334,6 +3476,115 @@ def test_eval_raising_early_stopping_hook_keeps_sample_counted() -> None:
     assert observed == [((0, 1, 0), True)]
 
 
+@pytest.mark.parametrize("task_retry_attempts", [0, 2])
+async def test_eval_task_retry_preserves_token_usage(
+    task_retry_attempts: int, tmp_path: Path
+) -> None:
+    from inspect_ai.log import read_eval_log_async
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+
+    calls = 0
+
+    @solver
+    def generate_then_fail() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal calls
+            await get_model(role="helper", required=True).generate("hello")
+            calls += 1
+            if calls <= task_retry_attempts:
+                raise ValueError("fail after generation")
+            return state
+
+        return solve
+
+    model_name = "mockllm/helper"
+    output = ModelOutput.from_content(model_name, "hello")
+    output.usage = ModelUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+    expected_calls = 1 + task_retry_attempts
+    helper = get_model(
+        model_name, custom_outputs=[output] * expected_calls, memoize=False
+    )
+
+    (log,) = await eval_async(
+        Task(
+            dataset=[Sample(input="hello")],
+            solver=generate_then_fail(),
+        ),
+        model="mockllm/model",
+        model_roles={"helper": helper},
+        log_dir=str(tmp_path),
+        task_retry_attempts=task_retry_attempts,
+        ctl_server=False,
+    )
+    assert log.status == "success"
+    assert calls == expected_calls
+    saved = await read_eval_log_async(log.location)
+    expected_usage = ModelUsage(
+        input_tokens=10 * calls,
+        output_tokens=5 * calls,
+        total_tokens=15 * calls,
+    )
+    assert saved.stats.model_usage == {model_name: expected_usage}
+    assert saved.stats.role_usage == {"helper": expected_usage}
+
+
+@pytest.mark.parametrize("reuse_sample", [False, True])
+async def test_eval_task_retry_preserves_token_usage_after_log_finish_failure(
+    reuse_sample: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.log import read_eval_log_async
+    from inspect_ai.log._recorders.eval import ZipLogFile
+    from inspect_ai.model import ModelOutput, ModelUsage, get_model
+
+    flush = ZipLogFile.flush
+    failed_log: ZipLogFile | None = None
+
+    async def fail_first_attempt_finish(log: ZipLogFile, fsync: bool = False) -> None:
+        nonlocal failed_log
+        if fsync:
+            if failed_log is None:
+                failed_log = log
+            # Both the success write and the error write fail on this attempt.
+            if log is failed_log:
+                await anyio.lowlevel.checkpoint()
+                raise OSError("storage unavailable at finish")
+        await flush(log, fsync=fsync)
+
+    monkeypatch.setattr(ZipLogFile, "flush", fail_first_attempt_finish)
+
+    calls = 0
+
+    @solver
+    def generate_with_helper() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal calls
+            await get_model(role="helper", required=True).generate("hello")
+            calls += 1
+            return state
+
+        return solve
+
+    model_name = "mockllm/helper"
+    output = ModelOutput.from_content(model_name, "hello")
+    output.usage = ModelUsage(input_tokens=10, output_tokens=5, total_tokens=15)
+    helper = get_model(model_name, custom_outputs=[output, output], memoize=False)
+    (log,) = await eval_async(
+        Task(dataset=[Sample(input="hello")], solver=generate_with_helper()),
+        model="mockllm/model",
+        model_roles={"helper": helper},
+        log_dir=str(tmp_path),
+        # Flush the completed sample before the injected failure only in the reuse case.
+        log_buffer=1 if reuse_sample else 100,
+        task_retry_attempts=1,
+        ctl_server=False,
+    )
+    assert log.status == "success"
+    assert calls == (1 if reuse_sample else 2)
+    saved = await read_eval_log_async(log.location)
+    assert saved.stats.model_usage[model_name].total_tokens == 15 * calls
+    assert saved.stats.role_usage["helper"].total_tokens == 15 * calls
+
+
 def test_retry_attempt_dying_in_checkpoint_copy_leaves_no_log(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2371,6 +3622,7 @@ def test_retry_attempt_dying_in_checkpoint_copy_leaves_no_log(
     @solver
     def fail_first() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise RuntimeError("first attempt fails")
@@ -2391,6 +3643,10 @@ def test_retry_attempt_dying_in_checkpoint_copy_leaves_no_log(
 
     assert len(logs) == 1
     assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    (sample,) = logs[0].samples
+    tokens = sample.model_usage["mockllm/model"].total_tokens
+    assert logs[0].stats.model_usage["mockllm/model"].total_tokens == 2 * tokens
     # attempt 1 errored (has a log); attempt 2 died in the copy (no log);
     # attempt 3 succeeded (has a log)
     assert len(list_eval_logs(str(tmp_path))) == 2
@@ -2460,7 +3716,6 @@ def test_retry_resumes_from_own_checkpoint_or_discards_it(
     first, so provisioning starts from an empty dir.
     """
     import inspect_ai.log._samples as samples_module
-    from inspect_ai import eval_retry
     from inspect_ai.log import ProvenanceData, invalidate_samples
     from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
         eval_checkpoints_dir,
@@ -2746,3 +4001,237 @@ async def test_eval_scoring_hook_cancellation_closes_sample_streams(
     finally:
         for receive in receivers:
             receive.close()
+
+
+def _initialized_location(logger: TaskLogger) -> str:
+    """The location of a logger whose log has been initialised."""
+    assert logger.location is not None
+    return logger.location
+
+
+@solver
+def _fails_twice_past_the_time_limit() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        async def fail(error: Exception) -> None:
+            # outlasts the sample's time limit, then fails
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(1.5)
+            raise error
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(fail, ValueError("the first failure"))
+            tg.start_soon(fail, KeyError("the second failure"))
+        return state
+
+    return solve
+
+
+# The suite skips ids that begin `[trio` unless it runs only its Trio variants,
+# and this test starts an eval of its own on each backend.
+@pytest.mark.parametrize("backend", ["trio", "asyncio"], ids=["on trio", "on asyncio"])
+def test_a_sample_error_of_one_failure_in_a_group_is_recorded_as_itself(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+
+    @solver
+    def fails_past_the_time_limit() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(1.5)
+            raise ValueError("the only failure")
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=fails_past_the_time_limit()),
+        model="mockllm/model",
+        time_limit=1,
+        display="none",
+    )
+
+    assert log.samples is not None
+    error = log.samples[0].error
+    assert error is not None
+    assert error.message == "ValueError('the only failure')"
+
+
+@pytest.mark.parametrize("backend", ["trio", "asyncio"], ids=["on trio", "on asyncio"])
+def test_a_sample_error_of_failures_in_a_group_keeps_each_in_its_traceback(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=_fails_twice_past_the_time_limit()),
+        model="mockllm/model",
+        time_limit=1,
+        display="none",
+    )
+
+    assert log.samples is not None
+    error = log.samples[0].error
+    assert error is not None
+    assert "the first failure" in error.traceback
+    if backend == "trio":
+        # Under Trio the group reaches the sample's error once its time limit
+        # has run out, and is recorded whole. On asyncio, a task group's
+        # errors are unwrapped where the group ends, which keeps the first.
+        assert "the second failure" in error.traceback
+
+
+@scorer(metrics=[aggregate("k", mean())])
+def _key_missing_in_first_epoch() -> Scorer:
+    """Score key `k` is None in epoch 1 and 1 afterwards (valid over all epochs)."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"k": None if state.epoch == 1 else 1})
+
+    return score
+
+
+def test_progress_metrics_failing_on_partial_epochs_do_not_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from inspect_ai._eval.task import run as run_module
+    from inspect_ai.scorer._metric import SampleScore
+
+    now = 0.0
+    monkeypatch.setattr(run_module, "time", SimpleNamespace(perf_counter=lambda: now))
+
+    def scores(*epochs: int | None) -> list[dict[str, SampleScore]]:
+        return [
+            {
+                "_key_missing_in_first_epoch": SampleScore(
+                    score=Score(value={"k": k}), sample_id=1
+                )
+            }
+            for k in epochs
+        ]
+
+    displayed: list[list[Any]] = []
+    scorer = _key_missing_in_first_epoch()
+    compute = run_module.update_metrics_display_fn(displayed.append, min_interval=1)
+
+    compute(1, scores(1), [scorer], None, None, None)
+    assert [metrics[0].value for metrics in displayed] == [1.0]
+
+    # epoch 1 alone reduces `k` to None, which aggregate() rejects: the
+    # display keeps its last metrics
+    now = 1.0
+    compute(1, scores(None), [scorer], None, None, None)
+    assert len(displayed) == 1
+
+    # the failed refresh still waits out the interval
+    now = 1.5
+    compute(2, scores(None, 1), [scorer], None, None, None)
+    assert len(displayed) == 1
+
+    # the same callback recovers once both epochs reduce to a valid value
+    now = 2.0
+    compute(2, scores(None, 1), [scorer], None, None, None)
+    assert [metrics[0].value for metrics in displayed] == [1.0, 1.0]
+
+
+async def test_cancel_between_epochs_writes_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._eval.task import run as run_module
+    from inspect_ai._eval.task.results import eval_results as real_eval_results
+    from inspect_ai.log import list_eval_logs_async, read_eval_log_async
+    from inspect_ai.log._log import EvalSpec
+    from inspect_ai.scorer._metric import SampleScore
+    from inspect_ai.util import EarlyStop
+
+    # the scheduler does not fix which epoch runs first, so the first sample
+    # to finish (whichever epoch) scores `k` as None and the next one blocks
+    solved = 0
+    scored = 0
+    first_published = anyio.Event()
+
+    @solver
+    def block_after_first() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal solved
+            solved += 1
+            if solved > 1:
+                await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    @scorer(metrics=[aggregate("k", mean())])
+    def key_missing_first() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            nonlocal scored
+            scored += 1
+            return Score(value={"k": None if scored == 1 else 1})
+
+        return score
+
+    class FirstPublished:
+        """Signals once the first score has reached the task's partial results."""
+
+        async def start_task(
+            self, task: EvalSpec, samples: list[Sample], epochs: int
+        ) -> str:
+            return "first_published"
+
+        async def schedule_sample(self, id: str | int, epoch: int) -> EarlyStop | None:
+            return None
+
+        async def complete_sample(
+            self, id: str | int, epoch: int, scores: dict[str, SampleScore]
+        ) -> None:
+            first_published.set()
+
+        async def complete_task(self) -> dict[str, Any]:
+            return {}
+
+    metric_errors: list[Exception] = []
+
+    def recording_eval_results(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return real_eval_results(*args, **kwargs)
+        except Exception as ex:
+            metric_errors.append(ex)
+            raise
+
+    monkeypatch.setattr(run_module, "eval_results", recording_eval_results)
+
+    with anyio.CancelScope() as scope:
+        async with anyio.create_task_group() as tg:
+
+            async def cancel_after_first_score() -> None:
+                await first_published.wait()
+                scope.cancel()
+
+            tg.start_soon(cancel_after_first_score)
+            await eval_async(
+                Task(
+                    dataset=[Sample(input="q", id=1)],
+                    solver=block_after_first(),
+                    scorer=key_missing_first(),
+                    epochs=2,
+                    early_stopping=FirstPublished(),
+                ),
+                model="mockllm/model",
+                log_dir=str(tmp_path),
+                max_samples=1,
+                # isolate the cancellation path from the progress refresh
+                score_display=False,
+            )
+    assert scope.cancel_called
+
+    # the cancel handler computed metrics over the partial epochs, and they failed
+    assert len(metric_errors) == 1
+    assert "score key 'k' is None" in str(metric_errors[0])
+
+    logs = await list_eval_logs_async(str(tmp_path))
+    assert len(logs) == 1
+    log = await read_eval_log_async(logs[0])
+    assert log.status == "cancelled"
+    assert log.results is None
+    assert log.reductions is None
