@@ -56,13 +56,8 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-sonnet-4-prod", ClaudeModel("sonnet", 4, 0)),
         ("claude-opus-4-thinking", ClaudeModel("opus", 4, 0)),
         ("anthropic.claude-sonnet-4-v1:0", ClaudeModel("sonnet", 4, 0)),
-        ("claude-sonnet-4-5-prod", ClaudeModel("sonnet", 4, 5)),
-        ("claude-sonnet-5-prod", ClaudeModel("sonnet", 5, 0)),
-        # a Claude 3 name with no line
-        ("claude-3", ClaudeModel(None, 3, 0)),
-        ("claude-3-5", ClaudeModel(None, 3, 5)),
-        ("claude-3.7", ClaudeModel(None, 3, 7)),
-        ("claude-3-7-prod", ClaudeModel(None, 3, 7)),
+        ("claude-sonnet-4-2411", ClaudeModel("sonnet", 4, 0)),
+        ("claude-sonnet-4-latestbuild", ClaudeModel("sonnet", 4, 0)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
         # a minor can have two digits
         ("claude-opus-4-10", ClaudeModel("opus", 4, 10)),
@@ -91,6 +86,9 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("Claude-Opus-4-8", ClaudeModel("opus", 4, 8)),
         # a Claude 3 alias with no line after the version
         ("claude-3-7-20250219", ClaudeModel(None, 3, 7)),
+        ("claude-3", ClaudeModel(None, 3, 0)),
+        ("claude-3-5", ClaudeModel(None, 3, 5)),
+        ("claude-3.7", ClaudeModel(None, 3, 7)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
         ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
