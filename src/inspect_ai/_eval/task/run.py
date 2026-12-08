@@ -1194,7 +1194,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # this attempt's own eval checkpoints dir (None when checkpointing is
     # off or vetoed): the startup copy's destination, where a retried or
     # requeued sample's checkpoint (if any) is later looked for, and what
-    # `retention="delete"` removes after a natural success
+    # `retention="delete"` removes after a natural success with no errors
     eval_checkpoints_dir = eval_checkpoints_dir_from_config(
         location, checkpoint, eval_checkpoint
     )
@@ -1281,9 +1281,15 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             prune_unplanned=natural_success,
             total_samples=total_samples,
         )
-        # only a natural success: a retry or a later pass may resume from
-        # this attempt's checkpoints after any other outcome
-        if natural_success and eval_checkpoints_dir is not None:
+        # only a natural success with no errored sample: a retry or a later
+        # pass may resume from this attempt's checkpoints after any other
+        # outcome (a success log can hold errored samples that fail_on_error
+        # tolerated, and eval_retry re-runs them)
+        if (
+            natural_success
+            and eval_checkpoints_dir is not None
+            and sample_error_handler.error_count == 0
+        ):
             await _apply_checkpoint_retention(
                 eval_checkpoints_dir, checkpoint, eval_checkpoint
             )

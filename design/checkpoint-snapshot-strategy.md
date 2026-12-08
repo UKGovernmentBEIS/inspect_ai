@@ -110,7 +110,9 @@ full dataset again and space can never be reclaimed mid-run.
 - Retry handoff: carrying strategy state from a prior attempt's sample
   checkpoints dir into the new attempt.
 - Orphan discard (snapshots from fires that never committed).
-- Mid-run storage retention and end-of-eval cleanup of strategy data.
+- Mid-run storage retention of strategy data.
+- End-of-eval cleanup of strategy data through `cleanup()`. Today the
+  core deletes the whole eval checkpoints dir instead (§2, Retention).
 
 **Out of scope** — unchanged:
 
@@ -134,7 +136,7 @@ The interface already exists in the code, inlined at two call sites:
 | Fire | `checkpointer_impl._backup_and_egress_sandbox`: `run_sandbox_backup(env, ...)` → `egress_sandbox(env, dest_repo=sandbox_repo_dir(sample_root, name), ...)`; then `_fire_once` runs `list_changed_files` host-side and records a `SnapshotDetails` per sandbox |
 | Remote shipping | `_host_egress.host_egress`: manifest-diff the staging dir, ship in restic-aware safe order (`config`/`keys` → `data` → `index` → `snapshots` → catch-all (everything unmatched) → `restic-config.json` → `ckpt-*.json` last) |
 | Resume | retry startup copy (`_resume_copy.copy_resume_payloads`, before the new log exists) → `hydrate._hydrate_sandbox` (resume set): `forget_unrecorded_snapshots` (keep exactly the snapshots committed checkpoints record; the latest committed one must be present) → `ingress_sandbox` (tar repo into container, `restic restore <recorded snapshot id> --target /`) |
-| Retention | `retention: "delete" \| "retain"` — all-or-nothing at eval end *(defined and merged in `config.py`, but not yet enforced — no eval-end delete is implemented)* |
+| Retention | `retention: "delete" \| "retain"`, all-or-nothing at eval end. After a success log with no errored sample, `task_run` calls `delete_eval_checkpoints_dir` on the attempt's own eval checkpoints dir. Every other outcome keeps the dir for a retry |
 
 Two pieces of restic knowledge currently leak outside this boundary and
 must move inside it:
@@ -241,7 +243,7 @@ Call-site mapping (extraction, not redesign):
 | `restore` | `ingress_sandbox` |
 | `discard_orphans` | `_drop_orphan_snapshots` (now `forget_unrecorded_snapshots`, keyed on the committed records rather than a latest id) |
 | `apply_retention` | *(new — restic no-op until generation rotation)* |
-| `cleanup` | eval-end retention delete, scoped to the storage area *(net-new enforcement — the `retention` option is defined in `config.py` today but nothing reads it outside config resolution; no eval-end delete exists yet)* |
+| `cleanup` | eval-end retention delete, scoped to the storage area *(not extracted yet: `delete_eval_checkpoints_dir` deletes the whole eval checkpoints dir, storage areas included)* |
 
 Core call order on resume: `setup` → `discard_orphans` → `restore`.
 The strategy's storage area is already in the sample root by then: the

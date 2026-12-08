@@ -9,7 +9,7 @@ from typing import Literal
 import pytest
 
 import inspect_ai._eval.task.run as task_run_module
-from inspect_ai import Task, eval_async
+from inspect_ai import Task, eval_async, eval_retry_async, task
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
 from inspect_ai.dataset import Sample
@@ -267,3 +267,65 @@ async def test_retention_delete_failure_warns(
         r.levelno == logging.WARNING and "simulated delete failure" in r.getMessage()
         for r in caplog.records
     )
+
+
+@solver
+def _checkpoint_record_attempt(attempts_file: str) -> Solver:
+    """Append each sample run's checkpointer attempt to ``attempts_file``.
+
+    Sample 2 errors after its checkpoint on its first run.
+    """
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        async with checkpointer() as cp:
+            with open(attempts_file, "a") as f:
+                f.write(f"{state.sample_id} {cp.attempt}\n")
+            if cp.attempt == "initial":
+                await cp.checkpoint()
+                if state.sample_id == 2:
+                    raise RuntimeError("fails after its checkpoint")
+        return state
+
+    return solve
+
+
+@task
+def _checkpoint_record_attempt_task(
+    checkpoints_location: str, attempts_file: str
+) -> Task:
+    return Task(
+        dataset=[Sample(id=i, input="x", target="x") for i in (1, 2)],
+        solver=_checkpoint_record_attempt(attempts_file),
+        checkpoint=CheckpointConfig(checkpoints_location=checkpoints_location),
+    )
+
+
+async def test_retention_keeps_checkpoints_when_a_sample_errored(
+    tmp_path: Path,
+) -> None:
+    """A success log with a tolerated sample error keeps its checkpoints.
+
+    eval_retry re-runs the errored sample, which resumes from the
+    checkpoint it committed rather than starting fresh.
+    """
+    checkpoints_location = tmp_path / "checkpoints"
+    attempts_file = tmp_path / "attempts.txt"
+    log = (
+        await eval_async(
+            _checkpoint_record_attempt_task(
+                str(checkpoints_location), str(attempts_file)
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "logs"),
+            fail_on_error=False,
+            max_samples=1,
+        )
+    )[0]
+    assert log.status == "success"
+    assert _checkpoint_files(checkpoints_location)
+
+    retried = (await eval_retry_async(log, log_dir=str(tmp_path / "logs")))[0]
+    assert retried.status == "success"
+    assert [
+        line for line in attempts_file.read_text().splitlines() if line[0] == "2"
+    ] == ["2 initial", "2 resume"]

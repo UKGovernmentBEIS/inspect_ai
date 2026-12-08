@@ -23,11 +23,15 @@ The design is one rule with two supports:
   copies are unreachable orphans. Nothing reads a dir while it is being
   copied, so the copy needs no internal ordering.
 - **The copy replicates the whole attempt.** Every sample dir the
-  source has is copied — completed samples included. Checkpoints are a
-  permanent record (planned work allows branching from arbitrary
-  checkpoints), so each attempt with a log is a complete,
-  self-contained archive and everything older is superseded. The one
-  exception: a sample that re-runs from scratch in this attempt (an
+  source has is copied — completed samples included. Planned work
+  allows branching from arbitrary checkpoints, so each attempt with a
+  log holds every checkpoint of its lineage, and everything older is
+  superseded. Under ``retention="delete"`` a success log with no
+  errored sample has no checkpoints dir: its attempt deleted the dir
+  after the log was written. A retry from that log copies nothing,
+  and its samples need no checkpoint (completed samples are reused,
+  and the rest run fresh). The one exception to the whole-attempt
+  copy: a sample that re-runs from scratch in this attempt (an
   invalidated prior, or a dir with no committed checkpoint) has its
   copied dir discarded before it starts.
 
