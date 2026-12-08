@@ -1315,6 +1315,19 @@ def test_score_logs_log_model_base_url(
     assert f"base URL {LOG_BASE_URL}" in caplog.text
 
 
+def test_log_model_record_redacts_url_credentials(scorer_file: pathlib.Path) -> None:
+    from inspect_ai._eval.score import log_model_record
+
+    # a log written before base URL credentials were redacted
+    log = _scorer_log("name", task_file=scorer_file)
+    log.eval.model_base_url = "https://user:SECRET@scoring.invalid/v1?api-key=SECRET"
+
+    assert log_model_record(log) == (
+        "Scoring model mockllm/model from the log, "
+        "base URL https://<redacted>@scoring.invalid/v1?api-key=<redacted>."
+    )
+
+
 def test_records_escape_control_characters_from_the_log(
     scorer_file: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:

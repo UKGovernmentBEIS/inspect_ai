@@ -23,7 +23,7 @@ from typing_extensions import override
 
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
-from inspect_ai._util.redact import is_redacted_url, redacted_names
+from inspect_ai._util.redact import is_redacted_url, redact_url, redacted_names
 from inspect_ai.log._samples import sample_active
 from inspect_ai.tool import ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._tool_info import INTERNAL_TOOL_TYPE
@@ -388,7 +388,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 logger,
                 f"LiteLLM proxy model '{self.service_model_name()}' is served "
                 f"by more than one proxy "
-                f"({', '.join(sorted([str(previous.base_url), str(self.base_url)]))}) "
+                f"({', '.join(sorted(redact_url(str(url)) for url in (previous.base_url, self.base_url)))}) "
                 "with different model info; models with this name use the "
                 "info from the one created last.",
             )

@@ -1,4 +1,6 @@
+from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 from inspect_ai._util.content import (
     Content,
@@ -8,10 +10,23 @@ from inspect_ai._util.content import (
     ContentVideo,
 )
 from inspect_ai._util.file import dirname, filesystem
+from inspect_ai._util.url import is_http_url
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageUser
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
 
 from .._dataset import Dataset
+
+
+def default_dataset_name(file: str) -> str:
+    """The name of a dataset read from `file` when none is given: its filename's stem.
+
+    The query and fragment of an `http(s)` URL are not part of its filename,
+    and can carry credentials. In a local path or an object-store key, `?` and
+    `#` are ordinary characters.
+    """
+    if is_http_url(file.lower()):
+        file = urlsplit(file).path
+    return Path(file).stem
 
 
 def resolve_sample_files(dataset: Dataset) -> None:

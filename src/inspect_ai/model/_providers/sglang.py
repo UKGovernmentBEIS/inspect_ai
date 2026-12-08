@@ -16,6 +16,7 @@ from inspect_ai._util.local_server import (
     start_local_server,
     terminate_process,
 )
+from inspect_ai._util.redact import redact_url
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
@@ -97,7 +98,9 @@ class SGLangAPI(OpenAICompatibleAPI):
                 service="SGLang",
                 service_base_url=base_url,
             )
-            logger.info(f"Using existing SGLang server at {self.base_url}")
+            logger.info(
+                f"Using existing SGLang server at {redact_url(str(self.base_url))}"
+            )
         except PrerequisiteError:
             self.server_found = False
 

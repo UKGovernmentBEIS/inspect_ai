@@ -9,7 +9,7 @@ from tenacity import RetryCallState
 
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.http import is_retryable_http_status, parse_retry_after
-from inspect_ai._util.url import url_for_display
+from inspect_ai._util.redact import redact_url
 
 if TYPE_CHECKING:
     from inspect_ai.model._model import RetryDecision
@@ -74,10 +74,9 @@ def httpx_raise_for_status(response: httpx.Response) -> None:
     Use in place of `response.raise_for_status()` for a caller-supplied URL.
     httpx's message holds the final request's whole URL: its userinfo and
     query, and after a redirect a URL the caller never supplied. This message
-    has the same form, but names the requested URL through `url_for_display()`
-    and only the scheme and host of a redirect target. It gives the standard
-    reason phrase for the status code, because a server's own phrase can
-    repeat the request target.
+    has the same form, but names the requested URL and a redirect's target
+    through `redact_url()`. It gives the standard reason phrase for the status
+    code, because a server's own phrase can repeat the request target.
 
     The error is built here rather than rewritten from httpx's, which would
     stay on the traceback with its message.
@@ -89,11 +88,10 @@ def httpx_raise_for_status(response: httpx.Response) -> None:
     requested = response.history[0].url if response.history else response.url
     message = (
         f"{error_type} '{status} {httpx.codes.get_reason_phrase(status)}' "
-        f"for url '{url_for_display(str(requested))}'"
+        f"for url '{redact_url(str(requested))}'"
     )
     if response.history:
-        target = response.url
-        message += f" (redirected to {target.scheme}://{target.netloc.decode('ascii')})"
+        message += f" (redirected to {redact_url(str(response.url))})"
     message += (
         "\nFor more information check: "
         f"https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{status}"

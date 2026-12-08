@@ -1179,6 +1179,24 @@ def test_model_info_fetch_connection_refused(clear_model_info_cache: None) -> No
     )
 
 
+@skip_if_no_openai_package
+def test_model_info_fetch_error_redacts_url_credentials(
+    clear_model_info_cache: None,
+) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with pytest.raises(PrerequisiteError) as ex:
+        get_model(
+            "litellm-proxy/claude",
+            base_url=f"http://user:URLSECRET@127.0.0.1:{port}/v1",
+            api_key="sk-stub",
+        )
+    message = str(ex.value.message)
+    assert f"http://<redacted>@127.0.0.1:{port}/v1/model/info" in message
+    assert "URLSECRET" not in message
+
+
 def _assert_fetch_error(construct: Any, cause: str) -> None:
     with pytest.raises(PrerequisiteError) as ex:
         construct()

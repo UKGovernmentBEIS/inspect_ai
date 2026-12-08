@@ -10,6 +10,7 @@ from typing import (
 from docstring_parser import Docstring, parse
 from pydantic import BaseModel, Field, field_serializer
 
+from inspect_ai._util.redact import REDACTED as REDACTED
 from inspect_ai.util._json import JSONType, json_schema
 
 from ._tool_description import tool_description
@@ -72,13 +73,6 @@ class ToolInfo(BaseModel):
 
 MCP_SERVER_TOOL_PREFIX = "mcp_server_"
 """Name prefix of the `ToolInfo` that carries a remote MCP server's config."""
-
-REDACTED = "<redacted>"
-"""Logged in place of credentials.
-
-Never change it: a value read from a log is known to be redacted only by being
-this text, and a log with another marker would have it sent as a credential.
-"""
 
 
 def redact_mcp_server_options(

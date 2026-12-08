@@ -27,7 +27,7 @@ from inspect_ai._sentinel._sidecar._received import (
 )
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.http import parse_retry_after
-from inspect_ai._util.redact import redact_url_userinfo
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.retry import report_http_retry
 
 if TYPE_CHECKING:
@@ -114,9 +114,9 @@ class HttpHooks:
         # The owning ModelAPI, read lazily for the qualified model name when
         # reporting retries: hooks are constructed in provider __init__s,
         # *before* get_model() stamps `qualified_model_name` on the instance,
-        # so the name can't be captured here. None (e.g. the urllib3 global
-        # hooks, or a bare ModelAPI used outside get_model) leaves retries
-        # unattributed in the throughput registry.
+        # so the name can't be captured here. None (e.g. a bare ModelAPI used
+        # outside get_model) leaves retries unattributed in the throughput
+        # registry.
         self._api = api
 
     def _start_request(self) -> str:
@@ -357,7 +357,7 @@ class ConverseHooks(HttpHooks):
         status = response_dict.get("status_code")
         if status is None:
             return
-        url = redact_url_userinfo(response_dict.get("url", ""))
+        url = redact_url(response_dict.get("url", ""))
         logger.log(HTTP, f"POST {url} - {status}")
         request_id = (
             context.get(self._CTX_REQUEST_ID) if isinstance(context, dict) else None
@@ -468,7 +468,7 @@ class HttpxHooks(HttpHooks):
 
     async def response_hook(self, response: HttpxResponseLike) -> None:
         # this message can be written to the eval log's transcript
-        url = redact_url_userinfo(str(response.request.url))
+        url = redact_url(str(response.request.url))
         message = f'{response.request.method} {url} "{response.http_version} {response.status_code} {response.reason_phrase}" '
         logger.log(HTTP, message)
         # record status + Retry-After / x-ratelimit-reset-* for next retry classification
@@ -529,61 +529,3 @@ def _header_recording() -> tuple[type[Any], type[Any]]:
             return merged
 
     return HeaderRecordingConfig, HeaderRecordingSession
-
-
-def urllib3_hooks() -> HttpHooks:
-    import urllib3
-    from urllib3.connectionpool import HTTPConnectionPool
-    from urllib3.response import BaseHTTPResponse
-
-    class Urllib3Hooks(HttpHooks):
-        def request_hook(self, headers: Mapping[str, str]) -> None:
-            # update the last request time for this request id (as there could be retries)
-            request_id = headers.get(self.REQUEST_ID_HEADER, None)
-            if request_id:
-                self.update_request_time(request_id)
-
-        def response_hook(
-            self,
-            method: str,
-            url: str,
-            response: BaseHTTPResponse,
-            request_headers: Mapping[str, str] | None = None,
-        ) -> None:
-            message = f'{method} {url} "{response.version_string} {response.status} {response.reason}" '
-            logger.log(HTTP, message)
-            # record status + headers for next retry classification
-            request_id = (
-                request_headers.get(self.REQUEST_ID_HEADER) if request_headers else None
-            )
-            # urllib3 BaseHTTPResponse.headers is HTTPHeaderDict, treat as Mapping[str, str]
-            self.record_response(
-                request_id,
-                response.status,
-                cast(Mapping[str, str], response.headers),
-            )
-
-    global _urlilb3_hooks
-    if _urlilb3_hooks is None:
-        # one time patch of urlopen
-        urlilb3_hooks = Urllib3Hooks()
-        original_urlopen = urllib3.connectionpool.HTTPConnectionPool.urlopen
-
-        def patched_urlopen(
-            self: HTTPConnectionPool, method: str, url: str, **kwargs: Any
-        ) -> BaseHTTPResponse:
-            headers = kwargs.get("headers", {})
-            urlilb3_hooks.request_hook(headers)
-            response = original_urlopen(self, method, url, **kwargs)
-            urlilb3_hooks.response_hook(method, f"{self.host}{url}", response, headers)
-            return response
-
-        urllib3.connectionpool.HTTPConnectionPool.urlopen = patched_urlopen  # type: ignore[assignment,method-assign]
-
-        # assign to global hooks instance
-        _urlilb3_hooks = urlilb3_hooks
-
-    return _urlilb3_hooks
-
-
-_urlilb3_hooks: HttpHooks | None = None
