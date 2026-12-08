@@ -139,7 +139,8 @@ consumer can rely on without studying these interactions.
   overshot by the calls already dispatched when it is reached.
 - Time and working limits. A time limit is a cancel scope that raises where
   it was entered. A working limit is polled at the sample's root and ends the
-  sample by cancellation. Neither gets an entry number; like every limit
+  sample by cancellation. A checkpoint restore that finds either budget
+  already spent raises it directly instead ("Checkpoints"). Neither gets an entry number; like every limit
   node, each records the scope marker that ownership reads (see "Other
   limit kinds").
 - Changing message limits' leaf-only, per-conversation check.
@@ -303,8 +304,13 @@ Errors are consumed in these places:
   `LimitExceededError` as the sample's limit, whatever its source
   (its `except LimitExceededError`).
 - A checkpoint resume restores the sample roots' usage, then checks token,
-  cost and turn in that order
+  cost, turn, working and time in that order
   (`restore_sample_runtime()` in `src/inspect_ai/util/_checkpoint/sample_runtime.py`).
+  A budget already exceeded raises there, and the checkpointer holds the
+  error: it hands the agent a scoring resume, so the agent restores its
+  tracked state and returns, and raises the limit when the agent leaves
+  `checkpointer()` (`src/inspect_ai/util/_checkpoint/checkpointer_impl.py`;
+  "Checkpoints").
 
 *Spike* (a script in the scratch directory, mockllm priced at \$10 and 2
 tokens per call, run against this branch's base):
@@ -912,7 +918,13 @@ can still be lost; every other summary in this document points here:
 - **An owner that does not end normally**: an exceeded limit swallowed
   before a later non-limit failure, termination or cancellation has no
   later call under it and no normal-exit check; the abnormal outcome
-  stands (guarantee 4).
+  stands (guarantee 4). The same holds for a limit a checkpoint restore
+  found already exceeded and the checkpointer holds: a non-limit error
+  from the agent or from any later step of entering the checkpointer
+  (`on_resume`, the resume event write, its construction, the session's
+  span opening) that ends the attempt drops it, though
+  its `SampleLimitEvent` was recorded at the restore ("What the owner can
+  miss").
 
 A limit error that does reach its owner can still leave out another limit
 reached at the same time ("What the owner can miss").
@@ -954,11 +966,13 @@ The `apply_limits()` scope around the agent (`as_solver(react(...))`)
 checks only its own limits, so the restored roots are not checked there
 either. Pre-dispatch checks are unchanged, as today: a call made under a
 spent restored root is still refused. What this leaves unrecorded is under
-"Plain `with` blocks" below.
+"Plain `with` blocks" below. A normal resume whose restore finds a budget
+already exceeded is still a `"resume"` to the runner, so the exit check
+runs as on any attempt ("Checkpoints").
 
 **What the owner can miss.** Because an error that reaches its owner
 stands, the recorded error can leave out a limit that counts when something
-replaces the error on its way out. Two cases do this:
+replaces the error on its way out. Three cases do this:
 
 - **Cleanup races.** A limit escapes, and while its task group unwinds, a
   sibling's call that was already in flight finishes in cancellation
@@ -971,18 +985,34 @@ replaces the error on its way out. Two cases do this:
   limit escapes after it added messages beyond an outer message limit
   therefore leaves `as_solver()` with the message limit, the token error
   as its context. No concurrency is involved, and it does so today.
+- **A limit held from a checkpoint restore.** A limit the restore found
+  already exceeded is held by the checkpointer until the agent leaves it
+  ("Checkpoints"). Its `SampleLimitEvent` is already in the transcript, but
+  if the agent's block exits with an exception of its own, or any later
+  step of entering the checkpointer raises (`on_resume`, the resume event
+  write, its construction, the session's span opening), that exception
+  propagates and the held
+  limit is not raised. A non-limit error then decides the sample, as an
+  error outranks a limit at the runner (guarantee 4); a limit error of the
+  agent's is recorded in place of the held one.
 
-In both cases the owner records the error that arrives, as the
+In every case the owner records the error that arrives, as the
 exceptional-exit policy says, and does not look at the earlier one. For
 the races: in `run(limits=[outer_cost, inner_token])`, one task can raise the token
 limit while a sibling's cleanup pushes the cost limit over; `tg_collect()`
 keeps the token error and `run()` returns it. At the sample, an inner limit
 can escape the solvers while a background worker's cleanup pushes a sample
-limit over; the sample records the inner limit. In every case the outcome
-is still a limit, nothing is spent beyond the calls already in flight, and a
+limit over; the sample records the inner limit. In the races and the
+adapter copies the outcome is still a limit; a limit held from a restore
+can instead give way to a non-limit error, which decides the sample
+(guarantee 4). For token, cost and turn limits, in every case nothing is
+spent beyond the calls already in flight, and a
 limit left reached refuses every later call under it (rule 3): an enclosing
 limit pushed over in the race refuses the caller's next call, and its own
-owner's exit check finds it if no call follows.
+owner's exit check finds it if no call follows. A time or working limit
+held from a restore refuses nothing: its restored usage is not enforced,
+so `on_resume` can still make calls before the held limit is raised
+("Checkpoints").
 
 `run()` reads the scope's error after its block rather than returning from
 inside it, so that an error the exit check raises and the scope catches is
@@ -1085,10 +1115,11 @@ not caught still ends the sample. Spend stays bounded: work before the
 restore is refused once it reaches the limit, and work after it is refused
 again once the restored value reaches it, so a resume can spend about one
 extra budget at worst, per entry of the checkpointer (decision: Ransom,
-2026-11-18). The entered checkpointer is cached only after the restore,
-the `on_resume` callback and its construction succeed
-(the checkpointer's `__aenter__()`), so a caller that retries a failed entry
-of the same setup restores again and can spend one more `on_resume` (or
+2026-11-18). The entered checkpointer is cached only once the
+`on_resume` callback, the resume event write and its construction have
+completed after the restore, including when the restore raised a limit
+the checkpointer holds (the checkpointer's `__aenter__()`), so a caller that retries an entry
+of the same setup that failed before the session is cached restores again and can spend one more `on_resume` (or
 other work before the cache) per retry, which the counters do not keep.
 No caller does this today: ReAct and the inspect_swe CLI agents enter once
 and let a failed entry escape, and an ordinary sample retry builds a fresh
@@ -1146,27 +1177,74 @@ checkpointer stores that payload
 (`_write_host_context()` in `src/inspect_ai/util/_checkpoint/checkpointer_impl.py`), and
 `restore_sample_runtime(check=True)` reseeds the roots and runs the token,
 cost and turn checks, in that order, with `>`, then the working-limit check
-of the current node and its ancestors (called for a normal resume from the checkpointer's `__aenter__()`).
-The working check is unchanged.
-An exceeded root therefore still ends the resumed attempt before it makes a
-call. These ordered per-kind checks are the one exception to combined
-checking (rule 3): the restore assigns the three counters together, and
-the first kind that fails raises alone, so with several roots exceeded only
+of the current node and its ancestors, then the time limit against the
+restored elapsed time, with `>=` as a deadline fires (called for a normal
+resume from the checkpointer's `__aenter__()`). These ordered per-kind
+checks are the one exception to combined
+checking (rule 3): the restore assigns the counters together, and
+the first kind that fails raises alone, so with several budgets exceeded only
 that one is in the error's `limits` and gets a `SampleLimitEvent`. A resume for scoring (`check=False`) runs no check, as today, and
 the runner skips the sample's exit check on that attempt ("The owner's exit
 check").
 
+A budget that a normal resume finds already exceeded is raised as that
+limit once the agent has restored its state, without the agent running
+again. The error goes to its owner as any limit error does: a sample limit
+ends the attempt and the sample is scored on its restored conversation,
+while a nested working limit is caught by its own scope (a
+`run(limits=[...])` returns it to its caller, which can continue). Work in `on_resume`, which runs before the agent
+gets its scoring resume, is governed by the ordinary active limits, as on
+any resume:
+
+- **The restore arms nothing.** Whichever budget is exceeded, the working
+  limit is not charged the earlier attempts' working time and the time limit's deadline is not moved
+  back, as on a resume for scoring, so the restored usage cannot cancel
+  the sample before the agent has restored its state. Only the restored
+  usage goes unenforced: the resumed attempt's own elapsed and working time
+  still count against the time and working limits, so a slow `on_resume`
+  can still be cancelled by them. A spent time budget is reported at the
+  restore as a `time` `LimitExceededError` with its `SampleLimitEvent`, not
+  by cancellation. The sample's `working` usage then counts the resumed
+  attempt only.
+- **The checkpointer holds the error and the agent restores.** The agent
+  gets `cp.attempt == "resume_for_scoring"`, so it restores its tracked
+  messages and output and returns without running. `on_resume` is called
+  with `"resume_for_scoring"`, and the checkpoint resume event (an
+  `InfoEvent` with `source="checkpoint"`, `attempt: "resume_for_scoring"`)
+  is recorded after the limit's `SampleLimitEvent`.
+- **The limit is raised when the agent leaves `checkpointer()`.** It then
+  reaches its owner as any limit error does: a sample limit reaches the
+  runner as one that escapes the solvers. An
+  exception already propagating out of the agent's block wins, and the
+  held limit is dropped; so is it when any later step of entering the
+  checkpointer raises (`on_resume`, the resume event write, its
+  construction, the session's span opening) and that error ends the
+  attempt; the limit's `SampleLimitEvent` stays in the transcript ("What
+  the owner can miss").
+- **The runner's attempt is still a resume.** Its `ResumeCheckpoint` says
+  `"resume"`, so the sample's exit check is not skipped on that attempt
+  ("The owner's exit check").
+
+An agent that keeps running on `"resume_for_scoring"` is not stopped by the
+spent time or working budget; a spent token, cost or turn root still
+refuses its next call before dispatch. The message limit is outside this:
+the restore does not check it, and a restored conversation longer than
+`message_limit` raises the message limit when the agent assigns it to its
+state, so the sample ends on that limit without the restored messages.
+
 The restore assigns the stored token usage, cost and turns to the roots
 and clears and refills the sample's model and role usage, as today
 (`restore_sample_runtime()` and `_restore_usage_dict()`). It is idempotent: a
-checkpointer entry that fails part-way and is entered again sets the same
-values. Work the attempt charged before the restore is overwritten; what
+checkpointer entry that fails before the session is cached and is entered
+again sets the same values. Work the attempt charged before the restore is overwritten; what
 that loses is under "Limits swallowed before a checkpoint restore".
 
-A limit restored at exactly its budget refuses any further call before
-dispatch (`>=`), with nothing spent; a resumed sample that makes no further
-call and returns is not recorded as limited, as for a sample that used
-exactly its budget.
+A token, cost or turn limit restored at exactly its budget refuses any
+further call before dispatch (`>=`), with nothing spent; a resumed sample
+that makes no further call and returns is not recorded as limited, as for a
+sample that used exactly its budget. A time limit restored at exactly its
+budget is spent (`>=`, as a deadline fires): the restore raises it, and the
+sample ends on it as above.
 
 Only the sample's roots are stored: scoped limits (`run()`, a swarm's
 nodes) are re-entered fresh by the resumed agents, as their usage is today.
@@ -1399,9 +1477,8 @@ lifetime and its errors keep reaching the sample runner. The guarantees below ar
    cases it does not cover are under "Recovery boundaries". It runs after
    background cleanup, so usage recorded there counts. A limit error that
    reaches the runner is recorded as it is: it can leave out a sample
-   limit that counts when a limit is pushed over in
-   cleanup after another escaped, or when an adapter's state copy raises a
-   different limit (see "What the owner can miss"). An exit decided by a non-limit error, a
+   limit that counts, in the cases listed under "What the owner can
+   miss". An exit decided by a non-limit error, a
    termination or an operator interrupt keeps that outcome.
 5. **No unpriced model runs under an active cost limit.** While cost is
    not suspended and an active cost node has a limit (not `None`), no
@@ -1425,7 +1502,10 @@ where it does not hold is under "Recovery boundaries".
 
 The sample's time limit (a cancel scope around the solvers) and working limit
 (a sample-wide cancellation) are outside these guarantees. They end the sample
-by cancellation, which the runtime cannot hold.
+by cancellation, which the runtime cannot hold, except when a checkpoint
+restore finds either budget already spent: the restore then raises it as a
+`LimitExceededError`, which the checkpointer raises when the agent leaves
+it ("Checkpoints").
 
 Message limits are per conversation: a sample message limit reached in a
 member's own conversation (one with no message limit of its own), outside a
@@ -1581,13 +1661,15 @@ raises at the next dispatch.
 - **Time.** Gets no entry number. Its node records the scope marker, like
   every node (rule 1), so a time limit entered inside a `run()` scope or a
   tool call is that owner's. A time limit's error is raised where it
-  was entered, by its cancel scope. In a combined error it comes after
+  was entered, by its cancel scope, except for a sample time budget a
+  checkpoint restore finds already spent ("Checkpoints"). In a combined error it comes after
   every limit with an entry number (rule 4).
 - **Working.** Gets no entry number. Its node records the scope marker,
   as a time limit's does. The sample's working limit is enforced
-  by the monitor's cancellation. Nested working limits are not polled
+  by the monitor's cancellation, except for a budget a checkpoint restore
+  finds already spent ("Checkpoints"). Nested working limits are not polled
   today; they are checked only when a checkpoint is restored, which can
-  fail the resume on one (see "Not this design").
+  end the resume on one (see "Not this design").
 - **Message.** Ordered by its entry number like token, cost and turn
   limits (rule 4), with its own check, and out of the owners' exit
   checks; a tool or handoff owns every message limit raised in its call
@@ -1761,7 +1843,7 @@ in the same attempt. Each owner checking its own limits gives the same
 **Restore adds to what the attempt has already charged.** Adding the
 stored usage to the roots instead of assigning it would keep a limit
 reached before the restore reached. But a checkpointer entry that fails
-part-way (in the restore's check, `on_resume` or the entered
+part-way (in `on_resume`, the resume event write or the entered
 checkpointer's construction) and is entered again by a caller that
 retries the entry would add the snapshot twice, so it would need a
 once-only accounting lifecycle separate from the entry cache. No caller
@@ -1806,8 +1888,9 @@ not merely whether the error survives.
 **Reconcile an escaped limit with node state at its owner.** When a limit
 error reaches `apply_limits()` or the sample runner, compare it with the
 limits that count at that point and report those instead. It
-would close the cases under "What the owner can miss", where only the
-recorded limit differs, but each review of it found another exit
+would close the cases under "What the owner can miss" in which a limit
+error reaches its owner, only the recorded limit differs, and the missed
+limit is still exceeded in node state, but each review of it found another exit
 path to cover (owned errors, descendants' errors, time limits, which have no
 entry number). An error that reaches its owner stands (decision: Ransom,
 2026-11-16).
