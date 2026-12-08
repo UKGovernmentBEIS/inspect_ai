@@ -117,9 +117,9 @@
   author: "[Ivan Skachek](https://github.com/IvanSFlowGit)"
   categories: ["Analysis"]
 
-- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.2.1/docs/ADAPTERS.md#inspect-ai-scorer)"
+- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.2.3/docs/ADAPTERS.md#inspect-ai-scorer)"
   description: |
-    Rubric-based scorer that preserves assessment details in Inspect score metadata and can report assessment failures as unscored.
+    Rescore eval logs against a rubric without rerunning the evaluated agent. Keeps citations and coverage in score metadata and can report grader failures as unscored.
   author: "[Hermes Labs](https://hermes-labs.ai)"
   categories: ["Analysis"]
 
