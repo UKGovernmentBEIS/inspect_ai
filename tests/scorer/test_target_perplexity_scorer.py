@@ -7,6 +7,7 @@ import pytest
 from test_helpers.utils import simple_task_state
 
 from inspect_ai.model._model_output import Logprob, Logprobs
+from inspect_ai.scorer import _target_perplexity as target_perplexity_module
 from inspect_ai.scorer._target import Target
 from inspect_ai.scorer._target_perplexity import target_perplexity
 from inspect_ai.solver._task_state import TaskState
@@ -179,6 +180,72 @@ async def test_target_boundary_counts_empty_tokens() -> None:
     assert result.as_float() == pytest.approx(0.2)
     assert result.metadata is not None
     assert result.metadata["num_tokens"] == 3
+
+
+@pytest.mark.anyio
+async def test_long_context_scan_stops_at_target_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long prompt must not be scanned to resolve a one-token target."""
+    calls = 0
+    decode = target_perplexity_module._token_text
+
+    def counting_decode(lp: Logprob) -> str:
+        nonlocal calls
+        calls += 1
+        return decode(lp)
+
+    monkeypatch.setattr(target_perplexity_module, "_token_text", counting_decode)
+
+    lps = [Logprob(token=" context", logprob=-0.1)] * 200_000
+    lps.append(Logprob(token="banana", logprob=-2.0))
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "banana"})
+
+    result = await target_perplexity()(state, Target(["banana"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(2.0)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 1
+    # Target token, first context token, then one look-behind check. The
+    # remaining 199,999 tokens are never examined.
+    assert calls == 3
+
+
+@pytest.mark.anyio
+async def test_long_context_scan_preserves_split_character_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty decoded tokens before the target stay in the target span."""
+    calls = 0
+    decode = target_perplexity_module._token_text
+
+    def counting_decode(lp: Logprob) -> str:
+        nonlocal calls
+        calls += 1
+        return decode(lp)
+
+    monkeypatch.setattr(target_perplexity_module, "_token_text", counting_decode)
+
+    lps = [Logprob(token=" context", logprob=-0.1)] * 200_000
+    lps.extend(
+        [
+            Logprob(token="", logprob=-0.1),
+            Logprob(token="", logprob=-0.2),
+            Logprob(token="🦄", logprob=-0.3),
+        ]
+    )
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "🦄"})
+
+    result = await target_perplexity()(state, Target(["🦄"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(0.2)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 3
+    # Target, two empty tokens, the context token that ends the scan, and
+    # the look-behind checks that extend the span over the empty tokens.
+    assert calls == 7
 
 
 @pytest.mark.anyio

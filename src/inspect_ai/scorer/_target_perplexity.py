@@ -54,7 +54,10 @@ def _target_token_count(target_text: str, lps: list[Logprob]) -> int | None:
     keeps the boundary aligned with the tokens the provider actually scored.
 
     Returns the matching suffix length, or ``None`` when the target cannot be
-    matched and the boundary must be resolved another way.
+    matched and the boundary must be resolved another way. The backward scan
+    stops as soon as a non-empty token makes a match impossible, so context
+    beyond the target is not examined; a long run of empty decoded tokens
+    before the target is still examined.
 
     Args:
         target_text: Target continuation recorded in sample metadata.
@@ -66,7 +69,13 @@ def _target_token_count(target_text: str, lps: list[Logprob]) -> int | None:
     suffix = ""
     matches: list[int] = []
     for n, lp in enumerate(reversed(lps), start=1):
-        suffix = _token_text(lp) + suffix
+        token_text = _token_text(lp)
+        if token_text:
+            suffix = token_text + suffix
+            # Adding more non-empty tokens only lengthens the suffix. Once it
+            # is no longer a suffix of a candidate, no match can follow.
+            if not any(candidate.endswith(suffix) for candidate in candidates):
+                break
         if suffix in candidates:
             matches.append(n)
     if not matches:
