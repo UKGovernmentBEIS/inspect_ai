@@ -60,17 +60,27 @@ uv run pytest --runslow -m slow tests/util/sandbox tests/tools/test_sandbox_dock
 
 ### Phase 0
 
+Run 2026-12-08 on an Apple M1 (macOS 15) with Lima 2.3.1.
+
 | Item | Result |
 |---|---|
-| Guest kernel (`uname -r`) | |
-| Docker server version | |
-| Tetragon version | |
-| `check_vm.sh` | |
-| Marker on the root exec event | |
-| `Pid` equals `process.pid` | |
-| `Pid` and `ExitCode` after exit | |
-| Root exec's `parent.binary` and `parent.docker` | |
-| `process.docker` for container processes | |
-| `tetra getevents` from macOS | |
-| Baseline Docker tests (pass, fail, skip) | |
-| Baseline conformance suite (pass, fail, skip) | |
+| Guest kernel (`uname -r`) | 6.8.0-147-generic (Ubuntu 24.04, aarch64) |
+| Docker server version | 29.10.1 |
+| Tetragon version | v1.8.0 |
+| `check_vm.sh` | All 7 checks pass. io_uring fails with `EPERM` with default seccomp and with `seccomp=unconfined`. |
+| Marker on the root exec event | Yes, on `/usr/bin/timeout`. Only `INSPECT_EXEC_ID` is exported. `sh` and `sleep` inherit it. |
+| `Pid` equals `process.pid` | Yes (8746) |
+| `Pid` and `ExitCode` after exit | `Pid` 8746 and `ExitCode` 0 three seconds after exit |
+| Root exec's `parent.binary` and `parent.docker` | `/usr/bin/runc`, empty |
+| `process.docker` for container processes | Set; the container ID truncated to 31 characters |
+| `tetra getevents` from macOS | Works through the `lima-telemetry` context with `docker exec tetragon tetra getevents -o json` |
+| Baseline Docker tests and conformance suite (one run) | 282 passed, 7 failed, 270 skipped, 4 xfailed, in 3m 23s |
+
+The captured events are in `tests/telemetry/fixtures/tetragon/phase0-marker.jsonl`. Some host events show runc's setup process with the binary `/proc/self/fd/6`.
+
+The baseline was run with `DOCKER_CONTEXT=lima-telemetry`, on the branch with no changes under `src/`. Most skips are trio variants (no `--runtrio`). The failures, with likely causes that haven't been investigated:
+
+- `test_exec_large_command` (docker root, nonroot, nonroot-alpine, and local): `Argument list too long` from `docker` and `printf`. Probably macOS's limit on command-line length, which is lower than Linux's. The local sandbox fails the same way.
+- `test_host_mount_attacks_require_opt_in` (compose, symlink) and `test_read_only_host_and_managed_volume_runtime`: host bind mounts. Probably because the tests' temporary directories under `/private/var/folders` aren't mounted into the Lima VM, which mounts only the home directory.
+
+These 7 failures are the baseline: a later run with the same failures and no new ones shows no regression.
