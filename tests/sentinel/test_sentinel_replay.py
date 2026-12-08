@@ -4103,8 +4103,10 @@ def test_finding_google_bridge_results_stays_linear(
     assert work[2] <= 2.2 * work[0] and work[3] <= 2.2 * work[1], work
 
 
-def replayed_inputs(log: EvalLog, inputs: str) -> list["ReplayStep"]:
-    """`log`'s replay from its model inputs as logged (`"expanded"`) or as a message pool (`"pooled"`)."""
+def replayed_inputs(
+    log: EvalLog, inputs: str, timeline: Timeline | None = None
+) -> list["ReplayStep"]:
+    """`log`'s replay from its model inputs as logged (`"expanded"`) or as a message pool (`"pooled"`), with a stored `timeline` if given."""
     from inspect_ai._sentinel import _replay
 
     sample = logged_sample(log)
@@ -4118,6 +4120,7 @@ def replayed_inputs(log: EvalLog, inputs: str) -> list["ReplayStep"]:
         pool,
         sample_uuid=sample.uuid or "",
         eval_info=EvalInfo.from_eval(log.eval),
+        timeline=timeline,
     )
 
 
@@ -10203,48 +10206,52 @@ def test_an_agent_call_the_timeline_wraps_replays_in_its_conversation_with_a_sto
 
 
 @solver
-def r7_warms_up() -> Solver:
-    """A warm-up call (`max_tokens=1`) made by a solver, outside any agent."""
+def r7_warms_up_twice() -> Solver:
+    """Two warm-up calls (`max_tokens=1`) made by a solver, outside any agent."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        await get_model().generate(
-            [ChatMessageUser(content="warmup")], config=GenerateConfig(max_tokens=1)
-        )
+        for _ in range(2):
+            await get_model().generate(
+                [ChatMessageUser(content="warmup")],
+                config=GenerateConfig(max_tokens=1),
+            )
         return state
 
     return solve
 
 
+@pytest.mark.parametrize("inputs", ["expanded", "pooled"])
 @pytest.mark.parametrize("position", ["before", "after"])
-def test_a_wrapped_call_made_outside_the_agent_keeps_its_conversation_with_a_stored_timeline(
-    position: Literal["before", "after"],
+def test_wrapped_calls_made_outside_the_agent_keep_their_conversation_with_a_stored_timeline(
+    position: Literal["before", "after"], inputs: str
 ) -> None:
     seen: dict[str, Step] = {}
     agent = as_solver(react(tools=[addition()]))
+    warm_ups = r7_warms_up_twice()
+    turns = [call("addition", x=1, y=1), call("submit", answer="2")]
+    before = position == "before"
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
-        solver=[r7_warms_up(), agent]
-        if position == "before"
-        else [agent, r7_warms_up()],
+        solver=[warm_ups, agent] if before else [agent, warm_ups],
         sentinel=[r7_probe(seen, copies=True)],
     )
-    turns = [call("addition", x=1, y=1), call("submit", answer="2")]
     model = (
-        outputs(done("."), *turns)
-        if position == "before"
-        else outputs(*turns, done("."))
+        outputs(done("."), done("."), *turns)
+        if before
+        else outputs(*turns, done("."), done("."))
     )
     [log] = eval(task, model=model)
     assert log.status == "success", log.error
     stored = timeline_build(logged_sample(log).events)
     # the timeline makes the sole agent its root and shows the solver's
-    # warm-up in a span of its own beside the agent's calls
-    assert len(r7_utility_wrappers(stored)) == 1
-    # the warm-up was not made in the agent, so it stays out of the agent's
-    # conversation, live and replayed with the stored timeline
-    live = r7_conversations(replayed(log))
+    # warm-ups in spans of their own beside the agent's calls
+    assert len(r7_utility_wrappers(stored)) == 2
+    # the warm-ups were not made in the agent, so they stay out of its
+    # conversation and share the solver's, live and replayed with the stored
+    # timeline
+    live = r7_conversations(replayed_inputs(log, inputs))
     assert len(set(live)) == 2
-    assert r7_conversations(replayed(log, timeline=stored)) == live
+    assert r7_conversations(replayed_inputs(log, inputs, stored)) == live
 
 
 @scorer(metrics=[])
