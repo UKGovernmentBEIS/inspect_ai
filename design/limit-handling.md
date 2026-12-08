@@ -920,7 +920,8 @@ can still be lost; every other summary in this document points here:
   later call under it and no normal-exit check; the abnormal outcome
   stands (guarantee 4). The same holds for a limit a checkpoint restore
   found already exceeded and the checkpointer holds: a non-limit error
-  from the agent, `on_resume` or the resume event write drops it, though
+  from the agent or from any later step of entering the checkpointer
+  (`on_resume`, the resume event write, its construction) drops it, though
   its `SampleLimitEvent` was recorded at the restore ("What the owner can
   miss").
 
@@ -987,8 +988,9 @@ replaces the error on its way out. Three cases do this:
 - **A limit held from a checkpoint restore.** A limit the restore found
   already exceeded is held by the checkpointer until the agent leaves it
   ("Checkpoints"). Its `SampleLimitEvent` is already in the transcript, but
-  if the agent's block exits with an exception of its own, or `on_resume`
-  or the resume event write raises, that exception propagates and the held
+  if the agent's block exits with an exception of its own, or any later
+  step of entering the checkpointer raises (`on_resume`, the resume event
+  write, its construction), that exception propagates and the held
   limit is not raised. A non-limit error then decides the sample, as an
   error outranks a limit at the runner (guarantee 4); a limit error of the
   agent's is recorded in place of the held one.
@@ -1209,8 +1211,9 @@ any resume:
 - **The limit is raised when the agent leaves `checkpointer()`.** It then
   reaches the runner as any sample limit that escapes the solvers does. An
   exception already propagating out of the agent's block wins, and the
-  held limit is dropped; so is it when `on_resume` or the resume event
-  write raises, since the entry then fails ("What the owner can miss").
+  held limit is dropped; so is it when any later step of entering the
+  checkpointer raises (`on_resume`, the resume event write, its
+  construction), since the entry then fails ("What the owner can miss").
 - **The runner's attempt is still a resume.** Its `ResumeCheckpoint` says
   `"resume"`, so the sample's exit check is not skipped on that attempt
   ("The owner's exit check").
@@ -1879,7 +1882,9 @@ not merely whether the error survives.
 error reaches `apply_limits()` or the sample runner, compare it with the
 limits that count at that point and report those instead. It
 would close the cases under "What the owner can miss" in which a limit
-error reaches its owner and only the recorded limit differs, but each review of it found another exit
+error reaches its owner, only the recorded limit differs, and the missed
+limit is still exceeded in node state (not a held working limit, whose
+restored usage the node no longer counts), but each review of it found another exit
 path to cover (owned errors, descendants' errors, time limits, which have no
 entry number). An error that reaches its owner stands (decision: Ransom,
 2026-11-16).
