@@ -660,6 +660,9 @@ def test_openai_responses_max_passed_through_when_supported():
     assert params["reasoning"]["effort"] == "max"
 
 
+_AZURE_URL = "https://test.openai.azure.com"
+
+
 def _responses_params_for(model_name, config):
     from openai._types import NOT_GIVEN
 
@@ -668,7 +671,11 @@ def _responses_params_for(model_name, config):
         completion_params_responses,
     )
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url=_AZURE_URL if model_name.startswith("azure/") else None,
+    )
     return completion_params_responses(
         model_name,
         model_info=api,
@@ -696,8 +703,10 @@ def _responses_params_for(model_name, config):
         ("gpt-5", "high"),
         ("gpt-5-mini", "high"),
         ("o3", "high"),
-        # codex models are not lowered below `xhigh`
-        ("gpt-5.1-codex-max", "xhigh"),
+        # an Azure deployment name need not name its model
+        ("azure/gpt-5.1", "xhigh"),
+        ("azure/o3", "xhigh"),
+        ("azure/gpt-5.6-sol", "max"),
         ("gpt-6-astra", "max"),
         ("gpt-6-sol", "max"),
         ("gpt-6-luna", "max"),
@@ -911,10 +920,12 @@ def test_openai_reasons_by_default(model_name, api_expected, compat_expected):
         ("gpt-5", "high"),
         ("gpt-5-pro", "high"),
         ("gpt-5.1", "high"),
-        ("gpt-5.1-codex-max", "xhigh"),
         ("gpt-5.2", "xhigh"),
+        ("gpt-5.3-codex", "xhigh"),
         ("gpt-5.5", "xhigh"),
         ("gpt-5.5-pro", "xhigh"),
+        ("azure/gpt-5.1", "xhigh"),
+        ("bedrock/gpt-5.5", "xhigh"),
         ("gpt-5.6", "max"),
         ("gpt-5.6-sol", "max"),
         ("gpt-5.6-terra", "max"),
@@ -929,7 +940,11 @@ def test_openai_reasons_by_default(model_name, api_expected, compat_expected):
 def test_openai_top_reasoning_effort(model_name: str, expected: str) -> None:
     from inspect_ai.model._providers.openai import OpenAIAPI
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url=_AZURE_URL if model_name.startswith("azure/") else None,
+    )
     assert api.top_reasoning_effort() == expected
 
 

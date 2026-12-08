@@ -73,7 +73,7 @@ def is_o_series_model(model_name: str) -> bool:
 
 
 def supports_native_max_reasoning_effort(model_name: str) -> bool:
-    """`max` reasoning effort shipped with gpt-5.6; earlier gpt-5.x top out at `xhigh`."""
+    """`max` reasoning effort shipped with gpt-5.6."""
     version = openai_gpt_version(model_name)
     return version is not None and version >= (5, 6)
 
@@ -90,16 +90,16 @@ def top_reasoning_effort(model_name: str) -> TopEffort:
     """The highest reasoning effort the Responses API takes for an OpenAI model.
 
     `max` shipped with gpt-5.6 and `xhigh` with gpt-5.2. The o-series, gpt-5.0
-    and gpt-5.1 top out at `high`. Codex models are left at `xhigh`, because
-    `gpt-5.1-codex-max` takes it, and so is a name with no version.
+    and gpt-5.1 top out at `high`. A name with no version is read as `xhigh`.
     """
     if supports_native_max_reasoning_effort(model_name):
         return "max"
     version = openai_gpt_version(model_name)
-    before_xhigh = is_o_series_model(model_name) or (
+    if is_o_series_model(model_name) or (
         version is not None and (5, 0) <= version < (5, 2)
-    )
-    return "high" if before_xhigh and "codex" not in model_name.lower() else "xhigh"
+    ):
+        return "high"
+    return "xhigh"
 
 
 def cap_reasoning_effort(

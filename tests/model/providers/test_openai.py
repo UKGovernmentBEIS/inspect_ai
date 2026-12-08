@@ -228,7 +228,14 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         completion_params_completions,
     )
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key", responses_api=False)
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url="https://test.openai.azure.com"
+        if model_name.startswith("azure/")
+        else None,
+        responses_api=False,
+    )
     return completion_params_completions(api, GenerateConfig(**config), tools=False)
 
 
@@ -286,6 +293,8 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
         # o3 takes `xhigh` on Chat Completions, though not on the Responses API
         ("o3", "max", "xhigh", False),
         ("o3", "xhigh", "xhigh", False),
+        # an Azure deployment name need not name its model
+        ("azure/gpt-5.1", "max", "xhigh", False),
         # Bedrock's takes it from GPT-5.6
         ("bedrock/gpt-5.5", "max", "xhigh", False),
         ("bedrock/gpt-5.6-sol", "max", "max", False),
@@ -317,15 +326,12 @@ async def test_chat_completions_reasoning_model_with_sampling_params() -> None:
 
 
 @skip_if_no_openai
-@pytest.mark.parametrize(
-    "model_name,responses_api",
-    [("gpt-5.1", True), ("gpt-5.1", False), ("o3", True), ("o3", False)],
-)
-async def test_openai_max_reasoning_effort_on_models_that_top_out_lower(
-    model_name: str, responses_api: bool
+@pytest.mark.parametrize("responses_api", [True, False])
+async def test_openai_max_reasoning_effort_on_model_that_tops_out_at_high(
+    responses_api: bool,
 ) -> None:
     model = get_model(
-        f"openai/{model_name}",
+        "openai/gpt-5.1",
         responses_api=responses_api,
         config=GenerateConfig(reasoning_effort="max"),
     )

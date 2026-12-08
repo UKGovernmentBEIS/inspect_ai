@@ -514,7 +514,12 @@ class OpenAIAPI(ModelAPI):
         return self.is_gpt_5() and "-pro" in name
 
     def top_reasoning_effort(self) -> TopEffort:
-        return "max" if self.is_latest() else top_reasoning_effort(self.model_family())
+        if self.is_latest():
+            return "max"
+        top = top_reasoning_effort(self.model_family())
+        # an Azure deployment name need not say which model it serves, so
+        # nothing is lowered below `xhigh` there
+        return "xhigh" if top == "high" and self.is_azure() else top
 
     def reasons_by_default(self) -> bool:
         # strict version check, no codename fold-in: whether a codename reasons
