@@ -38,7 +38,7 @@ from inspect_ai.tool._tool_call import ToolCall, ToolCallViewer
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.util._checkpoint.checkpointer import Checkpointer
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, combined_limit_error
 
 if TYPE_CHECKING:
     # deferred: importing `inspect_ai.approval` at module scope here cycles
@@ -113,7 +113,13 @@ class SandboxAgentBridge(AgentBridge):
         self._failure_requested = anyio.Event()
         self._failure: Exception | None = None
         self.generation_limit: LimitExceededError | None = None
-        """The limit reached in a bridged generation that `sandbox_agent_bridge` raises: the first, unless a later one encloses it."""
+        """The limits the bridge has kept, as one error, which `sandbox_agent_bridge` raises once the agent has unwound.
+
+        A bridged generation's limit is kept: the first, unless a later one
+        encloses it, which replaces it. A host tool's limit that the call does
+        not own is added (`keep_limits()`). Several kept limits are held as
+        their combined error (see `LimitExceededError.limits`).
+        """
 
     port: int
     """Model proxy server port."""
@@ -582,6 +588,25 @@ class SandboxAgentBridge(AgentBridge):
             ],
             list(proposed.targets),
         )
+
+    def keep_limits(self, error: LimitExceededError) -> None:
+        """Keep every limit in `error` beside the limits already kept.
+
+        Each limit is kept once (a limit node reached again is not added
+        again), and none is replaced or dropped. `generation_limit` becomes
+        the combined error of all of them.
+
+        Args:
+            error: A limit error, bare or combined.
+        """
+        kept = self.generation_limit
+        if kept is None:
+            self.generation_limit = error
+            return
+        combined = combined_limit_error(ExceptionGroup("kept limits", [kept, error]))
+        assert combined is not None
+        if len(combined.limits) > len(kept.limits):
+            self.generation_limit = combined
 
     def request_fail(self, error: Exception) -> None:
         """Fail the sample with `error` from a bridged generation or tool call.

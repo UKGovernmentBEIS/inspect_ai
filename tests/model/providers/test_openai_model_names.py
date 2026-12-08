@@ -2,18 +2,18 @@
 
 is_latest() recognizes OpenAI predeployment/codename models (names matching no
 known family) as the current frontier, mirroring the Anthropic provider's
-is_claude_latest(). Folding it into is_gpt_5()/is_gpt_5_plus() means a codename
+unlisted releases. Folding it into is_gpt_5()/is_gpt_5_plus() means a codename
 gets full frontier behavior (responses API, reasoning options, etc.).
 """
 
 import pytest
 
-from inspect_ai.model._openai import (
+from inspect_ai.model._openai import is_latest_model
+from inspect_ai.model._openai_models import (
     always_reasons_model,
     is_gpt_5_model,
     is_gpt_5_plus_model,
     is_gpt_6_model,
-    is_latest_model,
     openai_gpt_version,
 )
 from inspect_ai.model._providers.openai import OpenAIAPI
@@ -142,7 +142,7 @@ def test_gpt_6_models_are_frontier(model_name: str) -> None:
     assert is_gpt_6_model(model_name) is True
     assert api.has_reasoning_options() is True
     assert api.responses_api is True
-    assert api.supports_max_reasoning_effort() is True
+    assert api.top_reasoning_effort() == "max"
     assert api.bedrock_mantle_path() == "openai/v1"
     assert api.is_gpt_5_pro() is False
     assert api.is_gpt_5_chat() is False

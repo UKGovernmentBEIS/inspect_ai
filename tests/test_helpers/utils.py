@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from random import random
 from types import FrameType
@@ -777,3 +778,19 @@ def preserve_process_display_type() -> Generator[None, None, None]:
         yield
     finally:
         _display._process_display_type = saved
+
+
+def written_text(directory: Path) -> str:
+    """Everything written beneath `directory` (zip members included)."""
+    text: list[str] = []
+    for path in directory.rglob("*"):
+        if not path.is_file():
+            continue
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as zip:
+                text.extend(
+                    zip.read(name).decode(errors="replace") for name in zip.namelist()
+                )
+        else:
+            text.append(path.read_bytes().decode(errors="replace"))
+    return "\n".join(text)

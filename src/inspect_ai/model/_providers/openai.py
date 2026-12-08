@@ -37,15 +37,19 @@ from .._model import ModelAPI, RetryDecision
 from .._model_call import ModelCall
 from .._model_output import ModelOutput, ModelUsage, ServedModelUsage
 from .._openai import (
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
     is_latest_model,
-    is_o_series_model,
     openai_classify_retry,
     openai_should_retry,
     reasons_by_default_model,
-    supports_native_max_reasoning_effort,
+)
+from .._openai_models import (
+    TopEffort,
+    always_reasons_model,
+    cap_reasoning_effort,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
+    top_reasoning_effort_model,
 )
 from .._openai_responses import (
     chat_messages_from_compact_response,
@@ -509,10 +513,13 @@ class OpenAIAPI(ModelAPI):
         name = self.model_family()
         return self.is_gpt_5() and "-pro" in name
 
-    def supports_max_reasoning_effort(self) -> bool:
-        return supports_native_max_reasoning_effort(self.model_family()) or (
-            self.is_latest()
-        )
+    def top_reasoning_effort(self) -> TopEffort:
+        if self.is_latest():
+            return "max"
+        top = top_reasoning_effort_model(self.model_family())
+        # an Azure deployment name need not say which model it serves, so
+        # nothing is lowered below `xhigh` there
+        return "xhigh" if top == "high" and self.is_azure() else top
 
     def reasons_by_default(self) -> bool:
         # strict version check, no codename fold-in: whether a codename reasons
@@ -737,7 +744,7 @@ class OpenAIAPI(ModelAPI):
         """Model name used for looking up model input tokens (context window)."""
         # codename/predeployment models alias to the current frontier so the
         # context window / token accounting match (bump when a newer frontier
-        # ships). Mirrors Anthropic's is_claude_latest() aliasing.
+        # ships). The Anthropic provider does the same for an unlisted release.
         if self.is_latest():
             return FRONTIER_MODELS["openai"]
         return super().input_tokens_name()
@@ -915,13 +922,8 @@ class OpenAIAPI(ModelAPI):
 
         reasoning: Reasoning = {}
         if config.reasoning_effort is not None:
-            effort = (
-                "xhigh"
-                if (
-                    config.reasoning_effort == "max"
-                    and not self.supports_max_reasoning_effort()
-                )
-                else config.reasoning_effort
+            effort = cap_reasoning_effort(
+                config.reasoning_effort, self.top_reasoning_effort()
             )
             reasoning["effort"] = effort  # type: ignore
         if config.reasoning_mode is not None:

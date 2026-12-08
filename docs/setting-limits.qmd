@@ -272,6 +272,23 @@ Additionally, configuring model cost data allows setting sample cost limits:
 inspect eval ctf.py --model-cost-config pricing.yaml --cost-limit 2.00
 ```
 
+#### Usage Reporting {#cost-limit-usage}
+
+A cost limit can only count the usage a provider reports. Under a cost limit, a model call whose response reports no usage, or usage of zero, fails the sample with an error that names the model. The call was sent, so the provider may still bill it. Native compaction is checked the same way.
+
+These responses are exempt:
+
+-   An error the provider returned before any output or usage, such as a context overflow or a content policy block. Agents see it as a `model_length` or `content_filter` output, as they do without a cost limit.
+-   A response read from the [model output cache](caching.qmd).
+-   A call made while cost is suspended (see `suspend_cost_limit()` below).
+
+A stream that ends without usage is the most common cause. Turn streaming off for the provider as its section of [Model Providers](providers.qmd) describes: most providers take `-M streaming=false`, OpenAI-compatible providers and SageMaker take `-M stream=false`, and providers without a streaming argument stream only in the cases their section lists (an `on_stream` callback or a `stream_idle_timeout` among them). Inspect does not ask Azure AI for streamed usage. For a deployment that reports it when asked, keep streaming and ask for it:
+
+``` bash
+inspect eval ctf.py --model azureai/<model> \
+  -M streaming=true -M stream_options='{"include_usage": true}'
+```
+
 
 ### Custom Limit
 

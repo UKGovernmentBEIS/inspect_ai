@@ -162,21 +162,25 @@ async def generate(
         list(on_stream) if on_stream is not None else [None] * calls
     )
     assert len(handlers) == calls
-    async with Player(WIRES[adapter.wire], deliveries) as player:
-        model = model_for(adapter, player, mode, variant)
-        async with model:
-            try:
-                outputs = await tg_collect(
-                    [partial(model.generate, PROMPT, on_stream=h) for h in handlers]
-                )
-            except Exception as ex:
-                # a problem the player saw explains the failure better
-                player.check()
-                if gap is not None and is_gap_failure(gap, ex):
-                    pytest.xfail(f"gap: {gap.bug}")
-                raise
-        player.check()
-        return outputs, player
+    with pytest.MonkeyPatch.context() as patch:
+        if variant == "inspect":
+            for name, value in adapter.no_sdk_retries_env.items():
+                patch.setenv(name, value)
+        async with Player(WIRES[adapter.wire], deliveries) as player:
+            model = model_for(adapter, player, mode, variant)
+            async with model:
+                try:
+                    outputs = await tg_collect(
+                        [partial(model.generate, PROMPT, on_stream=h) for h in handlers]
+                    )
+                except Exception as ex:
+                    # a problem the player saw explains the failure better
+                    player.check()
+                    if gap is not None and is_gap_failure(gap, ex):
+                        pytest.xfail(f"gap: {gap.bug}")
+                    raise
+            player.check()
+            return outputs, player
 
 
 async def baseline(adapter: Adapter, mode: Mode, fixture: Fixture) -> Outcome:
