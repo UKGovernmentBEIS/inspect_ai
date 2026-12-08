@@ -27,6 +27,7 @@ These settings serve the prototype's experiments. A real deployment would change
 | `sandbox/agent.Dockerfile` | Debian bookworm-slim sandbox image with the helpers below and `python3-minimal` |
 | `sandbox/helpers/` | `forge_clone_parent.c` (`CLONE_PARENT` through `clone` or `clone3`) and `double_fork.c` |
 | `stack/tetragon/policies/clone-parent.yaml` | TracingPolicy that records `CLONE_PARENT` from inside a container's PID namespace |
+| `bench/exec_time.py` | Phase 2 benchmark: per-exec time of the Docker provider's CLI and Engine API exec paths |
 
 The scripts in `vm/` run inside the VM. Lima mounts the macOS home directory read-only at the same path, so they can be run from the repository checkout.
 
@@ -83,6 +84,22 @@ done
 - Events go to `/tmp/agent-telemetry/phase1-<case>.jsonl` in the VM. Copy them out with `limactl copy` as in phase 0.
 - `fork_bomb.sh` reads Tetragon's metrics from `127.0.0.1:2112` in the VM, which `start_tetragon.sh` enables. It writes counter deltas, not events.
 - `clone_parent_policy.sh` loads three versions of `clone-parent.yaml` in turn with `tetra tracingpolicy add`, and leaves the checked-in version loaded. A policy added this way is lost when Tetragon restarts.
+
+## Phase 2
+
+Phase 2 adds a second exec path to Inspect's Docker provider, in `src/inspect_ai/util/_sandbox/docker/_engine_api.py`. `INSPECT_DOCKER_EXEC=api` selects it; `cli` (the default) keeps `docker compose exec`. Run from the repository root on macOS:
+
+```
+uv run pytest tests/util/sandbox -k engine_api                    # unit tests, no Docker needed
+export DOCKER_CONTEXT=lima-telemetry
+uv run pytest --runslow -m slow tests/util/sandbox tests/tools/test_sandbox_docker_and_local.py -n logical
+INSPECT_DOCKER_EXEC=api uv run pytest --runslow -m slow tests/util/sandbox tests/tools/test_sandbox_docker_and_local.py -n logical
+uv run pytest --runslow --runtrio -m slow tests/tools/test_sandbox_docker_and_local.py -k api -n logical
+uv run python prototypes/agent_telemetry/bench/exec_time.py --execs 200
+```
+
+- The conformance suite has an `-api` copy of each Docker configuration (`docker-root-api`, `docker-nonroot-api`, `docker-nonroot-alpine-api`), and the slow exec tests in `test_sandbox_timeout.py`, `test_privileged.py` and `test_sandbox_exec_failure_classification.py` run once per path (`exec-cli`, `exec-api`). So the first `pytest` line covers both paths, and the second runs everything on the API path.
+- The benchmark starts one sandbox and runs `true` N times on each path, one at a time and then with 8 in flight. `--timeout 30` adds the in-container `timeout` wrapper; `--backend trio` runs it under trio.
 
 ## Results
 
@@ -174,3 +191,70 @@ Counter deltas over each run, from `phase1-fork-bomb-metrics.jsonl` (one JSON li
 - 6.10 says an orphan loses its link if it calls `execve` later. With `nohup … &` and `setsid -f`, the link was lost even for an `execve` right after the fork, because the forking shell exited first.
 - 6.6 says root can replace `/usr/bin/timeout`. It can, but only by renaming a file over it, and the replacement is visible: the root event's `arguments` start with the script's path.
 - The plan expected the forged child's parent to be runc or the shim; it was either, matching whichever was the root's parent when the forgery ran.
+
+### Phase 2
+
+Run 2026-12-08 from macOS against the VM's daemon (Docker 29.10.1) through `DOCKER_CONTEXT=lima-telemetry`, with Tetragon running.
+
+#### How the API path works
+
+- **Setting.** `INSPECT_DOCKER_EXEC` is read from the environment on each exec, as `INSPECT_DOCKER_CLI_CONCURRENCY` is. A value other than `cli` or `api` raises `ValueError`.
+- **Endpoint.** `docker context inspect` runs once per combination of `DOCKER_HOST` and `DOCKER_CONTEXT`, so the CLI's rules apply (`DOCKER_HOST` wins over `DOCKER_CONTEXT`). For an endpoint other than `unix://`, or when the command fails, exec uses the CLI, and a debug message is logged once.
+- **Transport.** All requests go over `anyio.connect_unix` with a small HTTP/1.1 client, one connection per request: list containers (Compose labels, cached per environment), create the exec, start it with `Upgrade: tcp`, and inspect it after the output ends. Stdin is written alongside the output reader and then half-closed with `send_eof()`.
+- **Results.** Daemon errors become the result `docker compose exec` gives for them: exit code 1 and `Error response from daemon: <message>` on stderr (for example an unknown user, which `write_file` then maps to `SandboxUserUnsupportedError`). An unreachable socket gives the CLI's "Cannot connect" message. A missing, removed or stopped container raises the same `SandboxUnavailableError` as the CLI path and logs the same diagnostics. runc's start failures arrive on stdout with the exit code from `ExecInspect`, as on the CLI path, so `classify_exec_failure` applies unchanged.
+- **Timeouts, limits, cancellation.** The `/usr/bin/timeout` wrapper, the host timeout (`timeout + 10`) with `compose_command`'s retry schedule, and the per-stream output limit (last 10 MiB kept) are the same as on the CLI path. Cancelling closes the connection; the process keeps running, as with the CLI (#6930).
+- **Trace log.** Each API exec is a `Docker exec` trace action with the project, service and command, in place of the CLI's `Subprocess` action.
+- **`pid` and `exec_id`** are in `EngineExecResult` only; `ExecResult` is unchanged.
+
+#### Tests
+
+| Run | Passed | Failed | Skipped | xfailed |
+|---|---|---|---|---|
+| Phase 0 baseline | 282 | 7 | 270 | 4 |
+| CLI default, after phase 2 | 441 | 7 | 429 | 6 |
+| `INSPECT_DOCKER_EXEC=api` | 444 | 4 | 429 | 6 |
+| Conformance suite, trio, `-k api` | 153 | 0 | 157 | 2 |
+| Slow exec tests, trio, `-k exec-api` | 2 | 0 | 6 | 0 |
+
+- **CLI default.** The 320 added cases are the API copies; the other 563 match the baseline, with the same 7 failures.
+- **API path.** The 4 failures are the 3 host bind-mount tests and `test_exec_large_command[local]`. `test_exec_large_command` passes on all three Docker configurations, because the command goes in the request body and macOS's limit on argument length doesn't apply.
+- **Trio.** The skipped cases in the trio rows are the asyncio variants.
+- **Unit tests** (`test_docker_engine_api.py`, no Docker): the endpoint parsing and caching, the demultiplexer, the client against a fake daemon on a Unix socket (stdin half-close, chunked responses, errors, a daemon error frame, cancellation closing the connection), and the API branch of `exec` with the client replaced. 64 pass under asyncio and 23 under trio. The non-slow tests in `tests/util/sandbox` also pass with `INSPECT_DOCKER_EXEC=api` set (1,040 passed).
+- **PID.** In 50 API execs under each of asyncio and trio, `pid` was non-zero and equal to a second `ExecInspect` made after the exec ended, and so was the exit code.
+
+Tests that stay on the CLI path, because they replace `docker compose exec` or its subprocess or assert on its arguments:
+
+- `test_sandbox_exec_failure_classification.py`: the tests that use `_exec_returning` or `_exec_taking`, and `test_diagnostics_logged_once_per_environment`, `test_silent_success_never_checks_the_container`, `test_empty_cmd_with_timeout_does_not_crash`
+- `test_sandbox_timeout.py`: `test_docker_command_deadline_is_distinct`, `test_docker_host_timeout_is_no_response`, `test_docker_non_deadline_exit_is_an_ordinary_result`
+- `test_docker_read_file.py`: `test_write_file_commands_run_from_the_root_directory`
+- `test_docker_compose_command.py`: all of it (`compose_command` directly, including the retry when the CLI exits before reading stdin, which has no API equivalent)
+
+The API path's versions of the classification, host-timeout and unavailable-container cases are in `test_docker_engine_api.py`.
+
+#### Benchmark
+
+`bench/exec_time.py --execs 200`, `true` in a `python:3.12-bookworm` container:
+
+| Path | One at a time: mean / median / p95 | 8 in flight: mean / p95 | Throughput, 8 in flight |
+|---|---|---|---|
+| CLI | 84.7 / 81.8 / 94.2 ms | 214.8 / 275.9 ms | 36.6 execs/s |
+| API | 19.3 / 18.9 / 21.3 ms | 59.8 / 82.2 ms | 130.8 execs/s |
+
+With `--timeout 30` (the wrapper), and in a run under trio, the means for one exec at a time were within 1.5 ms of these and the means with 8 in flight within 10 ms. The API path is about 4.4 times faster per exec, and the difference is mostly the `docker compose` process that each CLI exec starts.
+
+#### Differences from the plan
+
+- **No httpx.** The plan used httpx for the JSON calls. The same hand-written client serves all of them, which avoids building an httpx client per exec or keeping one tied to an event loop.
+- **`docker_endpoint()` returns `str | None`,** and also falls back when `docker context inspect` fails.
+- **Daemon errors are returned, not raised,** as the CLI's exit-1 result, since that is what the CLI path gives callers. Only a missing or stopped container raises.
+- **`write_file` follows the setting,** because it is built on `exec`. `read_file` (`compose_read_archive`) and the working-directory probe in `sample_init` stay on the CLI.
+- **No concurrency limit on API execs.** The `docker-cli` and `subprocesses` limiters apply to CLI processes, and the API path starts none, so `exec`'s `concurrency` argument has no effect on it.
+- **The shared fixtures are in `tests/conftest.py`.** A `conftest.py` in `tests/util/sandbox/` makes mypy report a duplicate module. Their parameter ids are `exec-cli` and `exec-api`, because a bare `api` id matches the `api` marker and the test is skipped without `--runapi`.
+- **The benchmark is a script** in `bench/`, not a pytest test.
+
+#### Not tested
+
+- The CLI fallback for SSH, TCP and TLS endpoints, beyond unit tests of the parsing.
+- Docker Desktop and OrbStack.
+- Whether API execs need a concurrency limit under heavy load.
+- `make check` passes except for three mypy errors in `tests/checkpoint/test_restore_repo.py` (`os.setxattr` and `os.listxattr` don't exist on macOS). They come from a file this phase didn't change and pass with `--platform linux`.
