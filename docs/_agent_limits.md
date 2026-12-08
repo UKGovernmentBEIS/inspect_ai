@@ -50,4 +50,4 @@ Note that when limits are exceeded during an agent's execution, the way this is 
 
 -   For tool based agents (`handoff()` and `as_tool()`), if one of the agent's own limits is exceeded then a message to that effect is returned to the model but the *sample continues running*. The agent's own limits are those passed to `handoff()` or `as_tool()`, those entered inside the agent, and message limits. If a sample limit or another enclosing limit is reached inside the agent, the error is not returned to the model: it ends the sample, or the enclosing `run()`, at once.
 
-When several limits are reached together, the returned or raised error lists all of them (see [Limit Errors](setting-limits.qmd#limit-errors)).
+When several limits raise together, the returned or raised error lists all of them (see [Limit Errors](setting-limits.qmd#limit-errors)).

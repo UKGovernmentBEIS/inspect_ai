@@ -72,7 +72,7 @@ async def run(
             limits are supplied.
         LimitExceededError | None: If a limits list is supplied, a tuple is
             returned. If a limit was exceeded, the second value in the tuple is the
-            exception instance, which lists every limit reached in its `limits`. If no
+            exception instance, which lists every limit that raised in its `limits`. If no
             limit was exceeded, the second element is None.
     """
     # copy input so we don't mutate it in place

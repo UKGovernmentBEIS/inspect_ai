@@ -294,7 +294,7 @@ def apply_limits(
         An error that holds any other limit propagates unchanged. Callers can
         determine whether any limits were exceeded by checking the limit_error
         property of the `LimitScope` object yielded by this function, which holds
-        the combined error when several limits were reached (see
+        the combined error when several limits raised together (see
         `LimitExceededError.limits`). If False, all `LimitExceededError`
         exceptions will be allowed to propagate.
     """
@@ -780,10 +780,11 @@ def token_limit(
 
     Each model call records its tokens against every active token limit, then
     the token, cost and turn limits are checked together. When a limit is
-    exceeded, a `LimitExceededError` is raised; when several limits are reached
+    exceeded, a `LimitExceededError` is raised; when several limits raise
     together, one error lists them all (see `LimitExceededError.limits`). Once
     the limit is reached, every later model call in its scope is refused before
-    it is sent.
+    it is sent to the provider. A cached response is not refused, but it raises
+    the limit if the limit is already exceeded.
 
     Args:
       limit: The maximum number of tokens that can be used while the context manager is
@@ -882,14 +883,16 @@ def cost_limit(limit: float | None) -> _CostLimit:
 
     Each model call records its cost against every active cost limit, then the
     token, cost and turn limits are checked together. When a limit is exceeded,
-    a `LimitExceededError` is raised; when several limits are reached together,
-    one error lists them all (see `LimitExceededError.limits`). Once the limit
-    is reached, every later model call in its scope is refused before it is
-    sent.
+    a `LimitExceededError` is raised; when several limits raise together, one
+    error lists them all (see `LimitExceededError.limits`). Once the limit is
+    reached, every later model call in its scope is refused before it is sent
+    to the provider. A cached response is not refused, but it raises the limit
+    if the limit is already exceeded.
 
-    Every model called under a cost limit needs cost data of its own (see
-    `set_model_cost()` and `set_model_info()`), and its provider must report
-    usage for each call. Otherwise the call fails the sample. Calls made while
+    Every model sent to a provider under a cost limit needs cost data of its
+    own (see `set_model_cost()` and `set_model_info()`), and provider responses
+    must report usage, except for rejections returned before any output or
+    usage. Otherwise the call fails the sample. Cache hits and calls made while
     cost is suspended (see `suspend_cost_limit()`) are exempt.
 
     Args:
@@ -1095,8 +1098,9 @@ def turn_limit(limit: int | None) -> _TurnLimit:
     the token, cost and turn limits are checked together. A generation that
     exceeds a token or cost limit still counts as a turn. A limit of N allows N
     generations: the next model call in its scope, including `Model.compact()`,
-    is refused before it is sent with a `LimitExceededError`. When several
-    limits are reached together, one error lists them all (see
+    is refused before it is sent to the provider with a `LimitExceededError`.
+    A cached response is not refused: it counts a turn, and the limit then
+    raises. When several limits raise together, one error lists them all (see
     `LimitExceededError.limits`).
 
     Args:

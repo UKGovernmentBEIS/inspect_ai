@@ -358,7 +358,7 @@ if limit_scope.limit_error:
 
 ### Limit Errors {#limit-errors}
 
-When several limits are reached together (for example, by one model call, or by model calls running at the same time), Inspect raises one `LimitExceededError` for all of them. Its `limits` attribute lists every limit the error stands for, the earliest entered first. For a single limit, `limits` holds just the error itself. The error's other fields (`type`, `value`, `limit`, `message` and `source`) are those of the first limit in `limits`, and so is the limit recorded for the sample in the log.
+When several token, cost or turn limits raise together (for example, after one model call, or from model calls running at the same time), Inspect raises one `LimitExceededError` for all of them. After a model call, the limits that raise are those the call took past their budgets. Before a call is sent, limits exactly at their budgets raise too. The error's `limits` attribute lists every limit it stands for. Token, cost, turn and message limits come first, earliest entered first. Time and working limits, and errors with no `source`, follow in the order they arrived. For a single limit, `limits` holds just the error itself. The error's other fields (`type`, `value`, `limit`, `message` and `source`) are those of the first limit in `limits`, and so is the limit recorded for the sample in the log.
 
 Since `source` names only the first limit, code that decides whether a limit error belongs to it must check every member of `limits`:
 
@@ -374,7 +374,7 @@ except LimitExceededError as ex:
     ...
 ```
 
-Once a token, cost or turn limit has been reached, every later model call in its scope is refused before it is sent. If code catches a limit error and carries on, the limit is raised again at the next model call.
+Once a token, cost or turn limit has been reached, every later model call in its scope is refused before it is sent to the provider. If code catches a limit error and carries on, the limit is raised again at the next model call. A response served from the cache is not refused: it adds no token or cost usage, but it counts a turn and raises any limit that is then exceeded.
 
 ### Checking Usage
 
