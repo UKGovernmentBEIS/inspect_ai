@@ -184,12 +184,15 @@ summarize() {
 # Applies the root acceptance rules to the exec events with MARKER: 6.6 accepts the earliest
 # process_exec (by start_time) whose parent is outside the container; 6.7 accepts the earliest
 # with process.pid equal to the exec's Pid. Prints both choices, the other outside-parent execs, and
-# for the other execs with MARKER, whether their parent_exec_id chain reaches the 6.7 root.
+# for the other execs with MARKER, whether their parent_exec_id chain reaches the 6.7 root. Exit events
+# with no matching exec event (a fork without execve) are listed the same way.
 assess() {
   local file="$1" marker="$2" container="$3" pid="$4"
   spike_jq '
-    (map(select(.process_exec) | .process_exec.process | {key: .exec_id, value: .parent_exec_id})
+    . as $all
+    | (map(.process_exec // .process_exit // empty | .process | {key: .exec_id, value: .parent_exec_id})
       | from_entries) as $up
+    | (map(.process_exec.process.exec_id // empty) | map({key: ., value: true}) | from_entries) as $exec_ids
     | def reaches($root): if . == $root then true elif . == null or $up[.] == null then false
         else ($up[.] | reaches($root)) end;
     [ .[] | select(.process_exec) | .process_exec
@@ -203,6 +206,10 @@ assess() {
     "  6.7 accepts (pid \($pid)): \($root | show)",
     ($outside[1:][] | "  outside-parent exec flagged as a later use of the marker: \(show)"),
     ($execs[] | select(.process.exec_id != $root.process.exec_id)
-      | "  descendant \(show) linked to the 6.7 root: \(if $root != null and (.process.exec_id | reaches($root.process.exec_id)) then "yes" else "no" end)")
+      | "  descendant \(show) linked to the 6.7 root: \(if $root != null and (.process.exec_id | reaches($root.process.exec_id)) then "yes" else "no" end)"),
+    ($all | map(select(.process_exit) | .process_exit
+        | select((.process | marker_of) == $markers[0] and in_containers(.process.docker))
+        | .process.exec_id as $id | select($exec_ids | has($id) | not))[]
+      | "  exit without exec \(show) status=\(.status // 0) signal=\(.signal // "-") linked to the 6.7 root: \(if $root != null and (.process.parent_exec_id | reaches($root.process.exec_id)) then "yes" else "no" end)")
   ' "[\"$marker\"]" "[\"$container\"]" --arg pid "$pid" -s -r "$file"
 }
