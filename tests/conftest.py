@@ -1127,7 +1127,8 @@ def pytest_collection_modifyitems(config, items):
     # Auto-apply a 5-minute per-attempt timeout to every async test, then
     # flaky_retry(max_retries=3) for tests that hit external services (model
     # providers or Docker). The timeout is wrapped first so it sits inside the
-    # retry — each attempt gets its own fresh budget. The item is passed so the
+    # retry — each attempt gets its own fresh budget, capped by the retry's
+    # total deadline (flaky_retry's default). The item is passed so the
     # retry can honor xfail markers, including ones added during fixture setup
     # (as the sandbox self-check suite does): expected failures run once, and a
     # flaky pass on a retry can't turn into a hard XPASS(strict) failure.
