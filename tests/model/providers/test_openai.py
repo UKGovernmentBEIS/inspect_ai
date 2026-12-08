@@ -327,6 +327,7 @@ async def test_chat_completions_reasoning_model_with_sampling_params() -> None:
 
 @skip_if_no_openai
 @pytest.mark.parametrize("responses_api", [True, False])
+@skip_if_no_openai_model("gpt-5.1")
 async def test_openai_max_reasoning_effort_on_model_that_tops_out_at_high(
     responses_api: bool,
 ) -> None:

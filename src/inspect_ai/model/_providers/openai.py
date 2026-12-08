@@ -49,7 +49,7 @@ from .._openai_models import (
     is_gpt_5_model,
     is_gpt_5_plus_model,
     is_o_series_model,
-    top_reasoning_effort,
+    top_reasoning_effort_model,
 )
 from .._openai_responses import (
     chat_messages_from_compact_response,
@@ -516,7 +516,7 @@ class OpenAIAPI(ModelAPI):
     def top_reasoning_effort(self) -> TopEffort:
         if self.is_latest():
             return "max"
-        top = top_reasoning_effort(self.model_family())
+        top = top_reasoning_effort_model(self.model_family())
         # an Azure deployment name need not say which model it serves, so
         # nothing is lowered below `xhigh` there
         return "xhigh" if top == "high" and self.is_azure() else top

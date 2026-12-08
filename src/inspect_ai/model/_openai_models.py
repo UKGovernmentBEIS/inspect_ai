@@ -86,7 +86,7 @@ _EFFORTS_ABOVE: dict[TopEffort, tuple[str, ...]] = {
 }
 
 
-def top_reasoning_effort(model_name: str) -> TopEffort:
+def top_reasoning_effort_model(model_name: str) -> TopEffort:
     """The highest reasoning effort the Responses API takes for an OpenAI model.
 
     `max` shipped with gpt-5.6 and `xhigh` with gpt-5.2. The o-series, gpt-5.0
