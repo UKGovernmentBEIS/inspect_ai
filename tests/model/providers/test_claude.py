@@ -204,7 +204,16 @@ def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["claude-opus-6", "claude-mythos-preview", "claude-v2", "gpt-oss"]
+    "name",
+    [
+        "claude-opus-6",
+        "claude-mythos-preview",
+        "claude-v2",
+        "gpt-oss",
+        "claude-30",
+        "claude-3-70",
+        "claude-3-6-sonnet",
+    ],
 )
 def test_unplaced_names_have_no_capabilities(name: str) -> None:
     assert claude_capabilities(parse_claude_model(name)) is None
