@@ -2350,6 +2350,7 @@ async def test_score_accumulates_sample_model_fallbacks(
         memoize=False,
         custom_outputs=[
             with_fallback("solver/primary", "solver/backup", "draft"),
+            with_fallback("shared/primary", "shared/backup", "revision"),
             with_fallback("shared/primary", "shared/backup", "final"),
         ],
     )
@@ -2360,10 +2361,11 @@ async def test_score_accumulates_sample_model_fallbacks(
     )
 
     @solver
-    def two_turn_solver() -> Solver:
+    def three_turn_solver() -> Solver:
         async def solve(state: TaskState, generate: Generate) -> TaskState:
             await get_model().generate("first")
-            state.output = await get_model().generate("second")
+            await get_model().generate("second")
+            state.output = await get_model().generate("third")
             return state
 
         return solve
@@ -2380,7 +2382,7 @@ async def test_score_accumulates_sample_model_fallbacks(
         await eval_async(
             Task(
                 dataset=[Sample(id="s1", input="2+2?", target="4")],
-                solver=two_turn_solver(),
+                solver=three_turn_solver(),
             ),
             model=solver_model,
             log_dir=str(tmp_path),
@@ -2389,7 +2391,7 @@ async def test_score_accumulates_sample_model_fallbacks(
     assert plain.samples is not None
     expected_initial = [
         ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
-        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=1),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=2),
     ]
     assert plain.samples[0].model_fallbacks == expected_initial
 
@@ -2404,5 +2406,5 @@ async def test_score_accumulates_sample_model_fallbacks(
     assert rescored.samples is not None
     assert rescored.samples[0].model_fallbacks == [
         ModelFallback(model="solver/primary", fallback_model="solver/backup", count=1),
-        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=2),
+        ModelFallback(model="shared/primary", fallback_model="shared/backup", count=3),
     ]
