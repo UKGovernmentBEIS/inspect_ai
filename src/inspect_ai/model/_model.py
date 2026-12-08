@@ -2655,11 +2655,14 @@ class Model:
         # merge passed config
         return base_config.merge(config or GenerateConfig())
 
-    def _refuse_redacted_credentials(self, config: GenerateConfig) -> None:
+    def _refuse_redacted_credentials(
+        self, config: GenerateConfig, hint: str = ""
+    ) -> None:
         """Refuse to send requests with redacted credentials.
 
         Args:
             config: The config a request would be sent with.
+            hint: How to supply the credentials, added to the error.
 
         Raises:
             PrerequisiteError: If the config's `extra_headers`, or the base URL
@@ -2677,7 +2680,7 @@ class Model:
             names = ", ".join(dict.fromkeys(redacted))
             raise PrerequisiteError(
                 f"Model '{self}' can't send requests: its credentials are redacted "
-                f"({names}). Eval logs don't record credentials."
+                f"({names}). Eval logs don't record credentials.{hint}"
             )
 
     def _record_model_interaction(
