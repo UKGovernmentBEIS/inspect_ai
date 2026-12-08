@@ -1185,9 +1185,11 @@ restored conversation:
 
 - **The restore arms nothing.** Whichever budget is exceeded, the working
   limit is not charged the earlier attempts' working time and the time limit's deadline is not moved
-  back, as on a resume for scoring, so neither the working monitor nor a
-  deadline already past cancels the sample before the agent has restored
-  its state. A spent time budget is reported at the restore as a `time`
+  back, as on a resume for scoring, so the restored usage cannot cancel
+  the sample before the agent has restored its state. Only the restored
+  usage goes unenforced: the resumed attempt's own elapsed and working time
+  still count against the time and working limits, so a slow `on_resume`
+  can still be cancelled by them. A spent time budget is reported at the restore as a `time`
   `LimitExceededError` with its `SampleLimitEvent`, not by cancellation.
   The sample's `working` usage then counts the resumed attempt only;
   events' `working_start` still includes the earlier attempts.
@@ -1220,10 +1222,12 @@ checkpointer entry that fails part-way and is entered again sets the same
 values. Work the attempt charged before the restore is overwritten; what
 that loses is under "Limits swallowed before a checkpoint restore".
 
-A limit restored at exactly its budget refuses any further call before
-dispatch (`>=`), with nothing spent; a resumed sample that makes no further
-call and returns is not recorded as limited, as for a sample that used
-exactly its budget.
+A token, cost or turn limit restored at exactly its budget refuses any
+further call before dispatch (`>=`), with nothing spent; a resumed sample
+that makes no further call and returns is not recorded as limited, as for a
+sample that used exactly its budget. A time limit restored at exactly its
+budget is spent (`>=`, as a deadline fires): the restore raises it, and the
+sample ends on it as above.
 
 Only the sample's roots are stored: scoped limits (`run()`, a swarm's
 nodes) are re-entered fresh by the resumed agents, as their usage is today.

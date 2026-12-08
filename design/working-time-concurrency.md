@@ -327,8 +327,11 @@ and restore adds them back:
   normal resume whose restore finds a budget already exceeded (the prior
   working time beyond `working_limit`, or a token, cost, turn or time
   budget): the restore raises that limit at once and leaves the prior
-  working time uncharged, so the once-a-second monitor cannot cancel the
-  sample before the agent has restored its state. The sample then ends on
+  working time uncharged, so the restored time cannot make the
+  once-a-second monitor cancel the sample before the agent has restored
+  its state. The resumed attempt's own working time still counts against
+  the limit, so the monitor can still cancel a slow restore (an
+  `on_resume` that takes longer than the limit). The sample then ends on
   that limit when the agent returns, and the root's `usage` counts the
   resumed attempt only (see "Checkpoints" in
   [limit-handling.md](limit-handling.md)).
