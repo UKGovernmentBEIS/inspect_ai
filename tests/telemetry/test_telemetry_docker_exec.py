@@ -1,15 +1,20 @@
 """Telemetry on Docker execs, with the CLI and the Engine API client replaced."""
 
+import json
 import re
+from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 
-from inspect_ai.util import ExecResult
+from inspect_ai._telemetry import _registrations
+from inspect_ai._telemetry._settings import EXEC_REGISTRATIONS_ENV
+from inspect_ai.util import ExecResult, SandboxTimeoutError
 from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker._engine_api import EngineExecResult
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.util import ComposeProject
+from inspect_ai.util._span import current_span_id, span
 
 MARKER = re.compile(r"[0-9a-f]{32}")
 
@@ -21,8 +26,11 @@ class FakeDocker:
         self.path = path
         self.returncode = returncode
         self.envs: list[dict[str, str]] = []
+        self.error: BaseException | None = None
 
     async def compose_exec(self, command: list[str], **kwargs: Any) -> ExecResult[str]:
+        if self.error is not None:
+            raise self.error
         env: dict[str, str] = {}
         for flag, value in zip(command, command[1:]):
             if flag == "--env":
@@ -44,6 +52,8 @@ class FakeDocker:
     async def exec_in_container(
         self, socket_path: str, container_id: str, cmd: list[str], **kwargs: Any
     ) -> EngineExecResult:
+        if self.error is not None:
+            raise self.error
         self.envs.append(dict(kwargs["env"]))
         return EngineExecResult(
             returncode=self.returncode,
@@ -95,3 +105,79 @@ async def test_each_exec_gets_a_new_marker(docker: FakeDocker) -> None:
 async def test_the_marker_replaces_a_callers_value(docker: FakeDocker) -> None:
     await sandbox().exec(["true"], env={"INSPECT_EXEC_ID": "chosen"})
     assert MARKER.fullmatch(docker.envs[0]["INSPECT_EXEC_ID"])
+
+
+@pytest.fixture
+def registrations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    path = tmp_path / "registrations.jsonl"
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(path))
+    monkeypatch.setattr(_registrations, "_failed_paths", set())
+    return path
+
+
+def read_records(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+async def test_execs_are_registered_with_spans_and_pid(
+    docker: FakeDocker, registrations: Path
+) -> None:
+    async with span("researcher", type="agent"):
+        agent_span = current_span_id()
+        async with span("bash", type="tool"):
+            tool_span = current_span_id()
+            await sandbox().exec(["true"])
+
+    registered, finished = read_records(registrations)
+    marker = docker.envs[0]["INSPECT_EXEC_ID"]
+    assert registered["type"] == "register"
+    assert registered["marker"] == marker
+    assert registered["span_id"] == tool_span
+    assert registered["agent_span_id"] == agent_span
+    assert registered["sandbox"] == "docker"
+    assert registered["project"] == "proj"
+    assert registered["service"] == "default"
+    assert registered["exec_path"] == docker.path
+    assert registered["sample_uuid"] is None
+    assert finished["type"] == "exec_finished"
+    assert finished["marker"] == marker
+    assert finished["exit_code"] == 0
+    assert finished["error"] is None
+    if docker.path == "api":
+        assert finished["pid"] == 4242
+        assert finished["exec_id"] == "exec-1"
+        assert finished["container_id"] == "c" * 64
+    else:
+        assert finished["pid"] is None
+        assert finished["exec_id"] is None
+        assert finished["container_id"] is None
+
+
+async def test_failed_commands_record_their_exit_code(
+    docker: FakeDocker, registrations: Path
+) -> None:
+    docker.returncode = 3
+    result = await sandbox().exec(["false"])
+    assert result.returncode == 3
+    assert read_records(registrations)[1]["exit_code"] == 3
+
+
+async def test_an_exec_that_raises_is_recorded_as_finished(
+    docker: FakeDocker, registrations: Path
+) -> None:
+    docker.error = TimeoutError("no answer")
+    with pytest.raises(SandboxTimeoutError):
+        await sandbox().exec(["sleep", "1"], timeout=1)
+    registered, finished = read_records(registrations)
+    assert finished["marker"] == registered["marker"]
+    assert finished["error"] == "TimeoutError"
+    assert finished["exit_code"] is None
+    assert finished["pid"] is None
+
+
+async def test_a_failing_sink_does_not_fail_the_exec(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(tmp_path))
+    monkeypatch.setattr(_registrations, "_failed_paths", set())
+    assert (await sandbox().exec(["true"])).success

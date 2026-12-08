@@ -16,7 +16,9 @@ import anyio
 from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
+from inspect_ai._telemetry._context import current_exec_context
 from inspect_ai._telemetry._ids import EXEC_MARKER_ENV, new_exec_marker
+from inspect_ai._telemetry._registrations import exec_finished, register_exec
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.trace import trace_action
@@ -387,20 +389,30 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         host_timeout = timeout + 10 if timeout is not None else None
 
         socket_path = await _engine_api_socket()
+        register_exec(
+            marker,
+            current_exec_context(),
+            sandbox="docker",
+            project=self._project.name,
+            service=self._service,
+            exec_path="cli" if socket_path is None else "api",
+        )
         start_time = time.monotonic()
         try:
             if socket_path is None:
-                exec_result = await compose_exec(
-                    args + [self._service] + in_container_cmd,
-                    project=self._project,
-                    timeout=host_timeout,
-                    timeout_retry=timeout_retry,
-                    input=input,
-                    output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
-                    concurrency=concurrency,
+                outcome = _ExecOutcome(
+                    await compose_exec(
+                        args + [self._service] + in_container_cmd,
+                        project=self._project,
+                        timeout=host_timeout,
+                        timeout_retry=timeout_retry,
+                        input=input,
+                        output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+                        concurrency=concurrency,
+                    )
                 )
             else:
-                exec_result = await self._engine_api_exec(
+                outcome = await self._engine_api_exec(
                     socket_path,
                     in_container_cmd,
                     input=input,
@@ -411,11 +423,23 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                     timeout_retry=timeout_retry,
                 )
         except TimeoutError as ex:
+            exec_finished(marker, error=type(ex).__name__)
             # the host-side timeout expired: the in-container timeout had its
             # chance to end the command and return cleanly, and did not, so
             # the daemon or the container stopped answering. whether the
             # command is still running is unknown.
             raise SandboxTimeoutError(str(ex), reason="no_response") from ex
+        except BaseException as ex:
+            exec_finished(marker, error=type(ex).__name__)
+            raise
+        exec_result = outcome.result
+        exec_finished(
+            marker,
+            exit_code=exec_result.returncode,
+            pid=outcome.pid,
+            exec_id=outcome.exec_id,
+            container_id=outcome.container_id,
+        )
 
         # In-container timeouts return exit codes without triggering host retries.
         # Timeout exit codes vary by implementation:
@@ -488,11 +512,12 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         user: str | None,
         timeout: int | None,
         timeout_retry: bool,
-    ) -> ExecResult[str]:
+    ) -> "_ExecOutcome":
         """Run `cmd` through the Docker Engine API instead of `docker compose exec`.
 
         Returns what `docker compose exec` returns, so `exec`'s classification
-        of the result applies to both paths. An error the daemon reports
+        of the result applies to both paths, with the exec's PID and IDs when
+        it started. An error the daemon reports
         becomes exit code 1 with the CLI's message on stderr. A service with no
         running container
         raises the `SandboxUnavailableError` that the classifier raises for the
@@ -549,11 +574,13 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                     attempt, cmd, timeout=timeout, timeout_retry=timeout_retry
                 )
             except DaemonUnreachableError as ex:
-                return ExecResult(
-                    success=False,
-                    returncode=1,
-                    stdout="",
-                    stderr=f"{ex}. Is the docker daemon running?\n",
+                return _ExecOutcome(
+                    ExecResult(
+                        success=False,
+                        returncode=1,
+                        stdout="",
+                        stderr=f"{ex}. Is the docker daemon running?\n",
+                    )
                 )
             except EngineAPIError as ex:
                 if not _container_not_running(ex):
@@ -564,11 +591,13 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                         if ex.status is not None
                         else "error from daemon in stream"
                     )
-                    return ExecResult(
-                        success=False,
-                        returncode=1,
-                        stdout="",
-                        stderr=f"{prefix}: {ex.message}\n",
+                    return _ExecOutcome(
+                        ExecResult(
+                            success=False,
+                            returncode=1,
+                            stdout="",
+                            stderr=f"{prefix}: {ex.message}\n",
+                        )
                     )
                 result = None
 
@@ -579,11 +608,17 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                 "The sandbox is not running and cannot execute: "
                 f'service "{self._service}" is not running'
             )
-        return ExecResult(
-            success=result.returncode == 0,
-            returncode=result.returncode,
-            stdout=result.stdout.decode(errors="replace"),
-            stderr=result.stderr.decode(errors="replace"),
+        return _ExecOutcome(
+            ExecResult(
+                success=result.returncode == 0,
+                returncode=result.returncode,
+                stdout=result.stdout.decode(errors="replace"),
+                stderr=result.stderr.decode(errors="replace"),
+            ),
+            # 0 means the process never started.
+            pid=result.pid or None,
+            exec_id=result.exec_id,
+            container_id=self._container_id,
         )
 
     async def _log_unavailable_diagnostics(self) -> None:
@@ -788,6 +823,16 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         if not path.is_absolute():
             path = Path(self._working_dir) / path
         return path.as_posix()
+
+
+class _ExecOutcome(NamedTuple):
+    """An exec's result, and the process and container it ran in when known."""
+
+    result: ExecResult[str]
+    pid: int | None = None
+    """Host PID of the exec's first process (Engine API path only)."""
+    exec_id: str | None = None
+    container_id: str | None = None
 
 
 async def _engine_api_socket() -> str | None:
