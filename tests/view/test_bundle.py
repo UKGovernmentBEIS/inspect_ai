@@ -13,6 +13,7 @@ from test_helpers.utils import skip_if_trio, symlink_or_skip
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem
+from inspect_ai._view import _dist
 from inspect_ai._view._csp import CSP_FILENAME, read_content_security_policy
 from inspect_ai._view._dist import resolve_dist_directory
 from inspect_ai.dataset import Sample
@@ -423,6 +424,23 @@ class _InlineScripts(HTMLParser):
         if tag == "script" and self._current is not None:
             self.scripts.append("".join(self._current))
             self._current = None
+
+
+def test_resolve_dist_directory_returns_shipped_viewer() -> None:
+    dist_dir = resolve_dist_directory()
+    assert dist_dir == Path(_dist.__file__).parent / "dist"
+    assert (dist_dir / "index.html").is_file()
+
+
+def test_resolve_dist_directory_without_built_viewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_dist, "_DIST_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="log viewer is not built") as excinfo:
+        resolve_dist_directory()
+    assert "git submodule update --init src/inspect_ai/_view/ts-mono" in str(
+        excinfo.value
+    )
 
 
 def test_shipped_viewer_csp_matches_its_index_html() -> None:

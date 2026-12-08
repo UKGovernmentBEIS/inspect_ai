@@ -2,7 +2,7 @@
 
 is_latest() recognizes Google predeployment/codename models (names matching no
 known family) as the current frontier, mirroring the OpenAI provider's
-is_latest_model() and the Anthropic provider's is_claude_latest(). Folding it
+is_latest_model() and the Anthropic provider's unlisted releases. Folding it
 into is_gemini() means a codename gets full frontier behavior (thinking config,
 native tools), and input_tokens_name() aliases unknown names to the current
 frontier so the context window (compaction) resolves correctly.

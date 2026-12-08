@@ -160,9 +160,9 @@ def _approval_from_response(
         # Safe cast: option_id is one of the literal-string members.
         decision: ApprovalDecision = option_id  # type: ignore[assignment]
         return Approval(decision=decision)
-    return Approval(
-        decision="reject",
-        explanation=(
+    return cancelled_approval(
+        "reject",
+        (
             f"ACP client returned an unknown optionId {option_id!r}; "
             f"valid options were {choices!r}."
         ),

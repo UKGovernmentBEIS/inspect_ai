@@ -351,9 +351,8 @@ directory, so a crafted member name cannot place data under another key
 (`RawMemberWriter` in `src/inspect_ai/_util/zipfile.py`). The member bytes
 stream through: each sample is decompressed as it is copied and parsed
 include-only (`_SampleParse` in `_write.py`), building
-only its id, epoch, scores, error, invalidation and its `sample_init`
-event's metadata. The merge keeps every sample's scores and initial
-metadata in memory until the results are computed, and every merged
+only its id, epoch, metadata, scores, error and invalidation. The merge
+keeps every sample's scores and metadata in memory until the results are computed, and every merged
 record's summary until the log is written, because metrics take
 all of them at once and recomputing from less is the lossy input it rules
 out (decision: Ransom and JJ Allaire, 2026-09-18: recompute from full
@@ -389,12 +388,9 @@ computes them, in the caller's model context: the merge builds no model
 from the shards' recorded model, base URL, model arguments or roles
 (decision: Ransom, 2026-11-04). The metric inputs are built as a fresh,
 unsharded run builds them (decision: Ransom, 2026-10-27): each score sees
-the sample's dataset metadata as its `sample_init` event recorded it, not
-metadata a solver changed, and the scorer's unqualified name. It follows
-that:
+the sample's metadata as the log stores it, after any solver changed it,
+and the scorer's unqualified name. It follows that:
 
-- a sample with scores but no `sample_init` event (logged without events)
-  is refused;
 - a score whose key no declared scorer produced (set by a solver) is
   refused, because a fresh run and a retry pass it to metrics differently
   (decision: Ransom, 2026-10-28);
@@ -420,9 +416,9 @@ that:
   `bootstrap_stderr` or a bootstrap `ci` (clustered or not), draws from
   NumPy's global random state.
 
-Native `eval_retry` builds reused samples' metric inputs differently (final
-metadata, stored score key); the merge follows the fresh run and leaves
-retry unchanged (decision: Ransom, 2026-10-27). The merged log is an
+Native `eval_retry` gives reused samples' metrics the same final metadata
+but the stored score key; the merge follows the fresh run and leaves retry
+unchanged (decision: Ransom, 2026-10-27). The merged log is an
 ordinary log to `recompute_metrics()`, `score()` and `edit_score()`.
 
 ### Overlapping merges
@@ -847,7 +843,7 @@ Limits users meet are listed in [Sharding,
   log's header, and a merged log the requester may not read hides nothing.
 - **Resource use.** A hostile shard can make a merge expensive, as the same
   file makes `read_eval_log` expensive. The merge streams member bytes,
-  keeps every sample's scores and initial metadata until results are
+  keeps every sample's scores and metadata until results are
   computed and every record's summary until the log is written; a sample holding a number the streaming parser refuses is
   parsed whole ("The merged log", "Members").
 - **Lock file.** Its contents are informational and never parsed for a

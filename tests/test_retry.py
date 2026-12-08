@@ -9,6 +9,7 @@ from test_helpers.utils import (
     failing_task,
     failing_task_deterministic,
     skip_if_no_docker,
+    written_text,
 )
 
 from inspect_ai import (
@@ -23,6 +24,7 @@ from inspect_ai import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
+    EvalLog,
     ProvenanceData,
     invalidate_samples,
     list_eval_logs,
@@ -31,11 +33,20 @@ from inspect_ai.log import (
     retryable_eval_logs,
     write_eval_log,
 )
-from inspect_ai.model import GenerateConfig, Model, get_model
+from inspect_ai.model import GenerateConfig, Model, ModelConfig, get_model
 from inspect_ai.model._model_info import clear_model_info_cache
 from inspect_ai.model._providers.mockllm import MockLLM
-from inspect_ai.scorer import exact
-from inspect_ai.solver import Generate, TaskState, generate, solver
+from inspect_ai.scorer import (
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    exact,
+    grouped,
+    scorer,
+    stderr,
+)
+from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.util import (
     ExecResult,
     SandboxEnvironment,
@@ -129,6 +140,80 @@ def test_eval_retryable_leaves_out_fed_task_logs(tmp_path: Path) -> None:
 @task
 def mytask():
     return Task(name="custom-task-name", solver=[])
+
+
+_RELABEL_FAIL_FLAG = "INSPECT_TEST_RELABEL_FAIL_FLAG"
+
+
+@solver
+def relabel_category_fail_once() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        flag = Path(os.environ[_RELABEL_FAIL_FLAG])
+        if state.sample_id == 4 and not flag.exists():
+            flag.touch()
+            raise RuntimeError("fail sample 4 on the first run")
+        state.metadata["category"] = "relabelled"
+        return state
+
+    return solve
+
+
+@scorer(metrics=[grouped(accuracy(), "category"), stderr(cluster="category")])
+def correct_for_odd_ids() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C" if state.sample_id in (1, 3) else "I")
+
+    return score
+
+
+@task
+def relabelled_category_task() -> Task:
+    return Task(
+        dataset=[
+            Sample(id=id, input="a", metadata={"category": category})
+            for id, category in [(1, "x"), (2, "y"), (3, "x"), (4, "y")]
+        ],
+        solver=relabel_category_fail_once(),
+        scorer=correct_for_odd_ids(),
+    )
+
+
+def test_eval_retry_reused_samples_match_a_fresh_run_when_a_solver_changes_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Samples reused by a retry give metrics the final metadata, as a fresh run does."""
+    flag = tmp_path / "failed_once"
+    monkeypatch.setenv(_RELABEL_FAIL_FLAG, str(flag))
+    flag.touch()
+    fresh = eval(
+        relabelled_category_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "fresh"),
+    )[0]
+    flag.unlink()
+    log = eval(
+        relabelled_category_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        fail_on_error=False,
+    )[0]
+    assert log.samples is not None
+    assert len([s for s in log.samples if s.error is None]) == 3
+
+    retried = eval_retry(log, log_dir=str(tmp_path / "logs"))[0]
+    assert retried.status == "success"
+    assert retried.results is not None
+    assert fresh.results is not None
+    metrics = retried.results.scores[0].metrics
+    assert {k: m.value for k, m in metrics.items()} == {
+        k: m.value for k, m in fresh.results.scores[0].metrics.items()
+    }
+    # grouped by the solver's category: one cluster, so the stderr is 0
+    assert {k: m.value for k, m in metrics.items()} == {
+        "relabelled": 0.5,
+        "all": 0.5,
+        "stderr": 0.0,
+    }
 
 
 def test_eval_retry_with_task_name():
@@ -250,6 +335,330 @@ def test_eval_retry_of_older_log_redacts_model_argument(
     retried = eval_retry(str(older), log_dir=str(tmp_path / "retried"))[0]
     assert retried.status == "success"
     assert "SECRET" not in Path(retried.location).read_text()
+
+
+@pytest.fixture
+def sent(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any, Any]]:
+    """The model, headers and model args of each request mockllm receives."""
+    requests: list[tuple[str, Any, Any]] = []
+    generate = MockLLM.generate
+
+    async def record(
+        self: MockLLM, input: Any, tools: Any, tool_choice: Any, config: GenerateConfig
+    ) -> Any:
+        requests.append((self.model_name, config.extra_headers, self.model_args))
+        return await generate(self, input, tools, tool_choice, config)
+
+    monkeypatch.setattr(MockLLM, "generate", record)
+    return requests
+
+
+@solver
+def _fails_in_outage():
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if os.environ.get("RETRY_OUTAGE"):
+            raise RuntimeError("outage")
+        return await generate(state)
+
+    return solve
+
+
+@scorer(metrics=[accuracy()])
+def _asks_grader():
+    async def score(state: TaskState, target: Target) -> Score:
+        await get_model(role="grader").generate("Grade this")
+        return Score(value=1)
+
+    return score
+
+
+@task
+def _graded_task(own_credentials: bool = False) -> Task:
+    return Task(
+        dataset=[Sample(input="Say hello", target="hello")],
+        solver=_fails_in_outage(),
+        scorer=_asks_grader(),
+        config=GenerateConfig(
+            extra_headers={"X-Api-Key": "TASK-HEADER-SECRET", "X-Team": "evals"}
+            if own_credentials
+            else None
+        ),
+        model_roles={"grader": get_model("mockllm/grader", auth_token="TASK-SECRET")}
+        if own_credentials
+        else None,
+    )
+
+
+def _log_of_outage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, task: Task, **eval_args: Any
+) -> EvalLog:
+    """The log of an eval that failed before any request, to retry afterwards."""
+    monkeypatch.setenv("RETRY_OUTAGE", "1")
+    log = eval(task, log_dir=str(tmp_path), **eval_args)[0]
+    monkeypatch.delenv("RETRY_OUTAGE")
+    assert log.status == "error"
+    return log
+
+
+def test_eval_retry_with_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sent: list[tuple[str, Any, Any]]
+) -> None:
+    logs = [
+        _log_of_outage(
+            monkeypatch,
+            tmp_path,
+            _graded_task(),
+            model=get_model(
+                "mockllm/model",
+                auth_token="ARG-SECRET",
+                default_headers={"X-Api-Key": "NESTED-SECRET", "X-Team": "evals"},
+            ),
+            extra_headers={"Authorization": "Bearer HEADER-SECRET", "X-Trace": "a"},
+        )
+        for _ in range(2)
+    ]
+
+    # each log takes the credentials it has as redacted; nothing else that is
+    # supplied is added to the logged settings or changes them
+    read_logs = [read_eval_log(log.location) for log in logs]
+    retried = eval_retry(
+        read_logs,
+        log_dir=str(tmp_path),
+        extra_headers={
+            "authorization": "Bearer HEADER-SECRET",
+            "X-Trace": "changed",
+            "X-Other-Key": "UNUSED-SECRET",
+        },
+        model_args={
+            "auth_token": "ARG-SECRET",
+            "default_headers": {"X-Api-Key": "NESTED-SECRET", "X-Team": "changed"},
+            "other_token": "UNUSED-SECRET",
+        },
+    )
+    assert [log.status for log in retried] == ["success", "success"]
+    assert sent == 4 * [
+        (
+            "model",
+            {"Authorization": "Bearer HEADER-SECRET", "X-Trace": "a"},
+            {
+                "auth_token": "ARG-SECRET",
+                "default_headers": {"X-Api-Key": "NESTED-SECRET", "X-Team": "evals"},
+            },
+        )
+    ]
+
+    # the logs of the retries don't record them either, and the logs that were
+    # passed are not changed
+    assert "SECRET" not in written_text(tmp_path)
+    for log in read_logs:
+        assert log.eval.model_args["auth_token"] == "<redacted>"
+        assert log.plan.config.extra_headers == {
+            "Authorization": "<redacted>",
+            "X-Trace": "a",
+        }
+
+
+def test_eval_retry_with_role_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sent: list[tuple[str, Any, Any]]
+) -> None:
+    def grader(name: str, team: str, temperature: float) -> Model:
+        return get_model(
+            f"mockllm/{name}",
+            auth_token="ARG-SECRET",
+            config=GenerateConfig(
+                temperature=temperature,
+                extra_headers={"X-Api-Key": "HEADER-SECRET", "X-Team": team},
+            ),
+        )
+
+    log = _log_of_outage(
+        monkeypatch,
+        tmp_path,
+        _graded_task(),
+        model="mockllm/model",
+        model_roles={"grader": grader("grader", "evals", 0.5)},
+    )
+
+    # a role does not take what is supplied for the evaluated model, and the
+    # refusal says how to supply them
+    with pytest.raises(PrerequisiteError) as ex:
+        eval_retry(
+            log.location,
+            log_dir=str(tmp_path),
+            extra_headers={"X-Api-Key": "HEADER-SECRET"},
+            model_args={"auth_token": "ARG-SECRET"},
+        )
+    assert sent == []
+    for option in ["--extra-headers", "-M", "--model-role"]:
+        assert option in str(ex.value.message)
+
+    # only the credentials of the supplied model are used
+    retried = eval_retry(
+        log.location,
+        log_dir=str(tmp_path),
+        model_roles={"grader": grader("other", "changed", 1.0)},
+    )[0]
+    assert retried.status == "success"
+    assert sent[-1] == (
+        "grader",
+        {"X-Api-Key": "HEADER-SECRET", "X-Team": "evals"},
+        {"auth_token": "ARG-SECRET"},
+    )
+    assert retried.eval.model_roles is not None
+    role = retried.eval.model_roles["grader"]
+    assert isinstance(role, ModelConfig)
+    assert role.model == "mockllm/grader" and role.config.temperature == 0.5
+    assert "SECRET" not in written_text(tmp_path)
+
+
+def test_eval_retry_with_credentials_for_several_role_models(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    graders = [
+        get_model("mockllm/grader", auth_token="SECRET"),
+        get_model("mockllm/other"),
+    ]
+
+    def retry_of(logged: Model | list[Model], supplied: Model | list[Model]) -> EvalLog:
+        log = _log_of_outage(
+            monkeypatch,
+            tmp_path,
+            _graded_task(),
+            model="mockllm/model",
+            model_roles={"grader": logged},
+        )
+        return eval_retry(
+            log.location, log_dir=str(tmp_path), model_roles={"grader": supplied}
+        )[0]
+
+    # one model can't be matched with another by position or by name
+    with pytest.raises(PrerequisiteError, match="not supported"):
+        retry_of(logged=graders[0], supplied=graders)
+    with pytest.raises(PrerequisiteError, match="not supported"):
+        retry_of(logged=graders, supplied=graders[0])
+
+    # a role with no redacted credentials is not looked at
+    assert retry_of(logged=graders[1], supplied=graders).status == "success"
+
+
+def test_eval_retry_does_not_take_credentials_from_the_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sent: list[tuple[str, Any, Any]]
+) -> None:
+    # the reloaded task has its own header and role model, but the log does not
+    # say whether the eval used them or values its caller gave in their place
+    log = _log_of_outage(
+        monkeypatch, tmp_path, _graded_task(own_credentials=True), model="mockllm/model"
+    )
+    with pytest.raises(PrerequisiteError, match="extra_headers.X-Api-Key"):
+        eval_retry(log.location, log_dir=str(tmp_path))
+    with pytest.raises(PrerequisiteError, match="mockllm/grader.*auth_token"):
+        eval_retry(
+            log.location,
+            log_dir=str(tmp_path),
+            extra_headers={"X-Api-Key": "HEADER-SECRET"},
+        )
+    assert sent == []
+
+    retried = eval_retry(
+        log.location,
+        log_dir=str(tmp_path),
+        extra_headers={"X-Api-Key": "HEADER-SECRET"},
+        model_roles={"grader": get_model("mockllm/grader", auth_token="ARG-SECRET")},
+    )[0]
+    assert retried.status == "success"
+    assert sent == [
+        ("model", {"X-Api-Key": "HEADER-SECRET", "X-Team": "evals"}, {}),
+        ("grader", None, {"auth_token": "ARG-SECRET"}),
+    ]
+    assert "SECRET" not in written_text(tmp_path)
+
+
+def test_eval_retry_with_credentials_after_recovery(
+    sent: list[tuple[str, Any, Any]],
+) -> None:
+    with tempfile.TemporaryDirectory() as log_dir:
+        headers = {"Authorization": "Bearer HEADER-SECRET"}
+        model = get_model(
+            "mockllm/model",
+            auth_token="ARG-SECRET",
+            config=GenerateConfig(extra_headers=headers),
+        )
+        started_log, buffer = _setup_crashed_retry_log(log_dir, model=model)
+        try:
+            retried = eval_retry(
+                started_log.location,
+                log_dir=log_dir,
+                extra_headers=headers,
+                model_args={"auth_token": "ARG-SECRET"},
+            )[0]
+            assert retried.status == "success"
+            assert sent and all(
+                request == ("model", headers, {"auth_token": "ARG-SECRET"})
+                for request in sent
+            )
+        finally:
+            buffer.cleanup()
+
+
+def test_eval_retry_command_with_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sent: list[tuple[str, Any, Any]]
+) -> None:
+    from click.testing import CliRunner
+
+    from inspect_ai._cli.eval import eval_retry_command
+
+    log = _log_of_outage(
+        monkeypatch,
+        tmp_path,
+        _graded_task(),
+        model=get_model("mockllm/model", auth_token="ARG-SECRET"),
+        model_roles={"grader": get_model("mockllm/grader", auth_token="ROLE-SECRET")},
+        extra_headers={"Authorization": "Bearer HEADER-SECRET"},
+    )
+    role = 'grader={"model":"mockllm/grader","model_args":{"auth_token":"ROLE-SECRET"}}'
+    args = [log.location, "--log-dir", str(tmp_path), "--display", "none"]
+    args += ["-M", "auth_token=ARG-SECRET", "--model-role", role]
+    args += ["--extra-headers", '{"Authorization": "Bearer HEADER-SECRET"}']
+
+    result = CliRunner().invoke(eval_retry_command, args)
+    assert result.exit_code == 0, f"{result.output}\n{result.exception}"
+    assert sent == [
+        (
+            "model",
+            {"Authorization": "Bearer HEADER-SECRET"},
+            {"auth_token": "ARG-SECRET"},
+        ),
+        ("grader", None, {"auth_token": "ROLE-SECRET"}),
+    ]
+    assert "SECRET" not in result.output
+
+
+@pytest.mark.parametrize(
+    ["option", "eval_variable"],
+    [
+        ("m", "INSPECT_EVAL_MODEL_ARGS"),
+        ("extra_headers", "INSPECT_EVAL_EXTRA_HEADERS"),
+        ("model_role", "INSPECT_EVAL_MODEL_ROLE"),
+    ],
+)
+def test_eval_retry_command_credentials_are_not_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch, option: str, eval_variable: str
+) -> None:
+    import click
+
+    from inspect_ai._cli.main import inspect
+
+    # neither the variable `inspect eval` reads for the option, nor the one
+    # Click derives for this command from the root's prefix
+    monkeypatch.setenv(eval_variable, "SECRET")
+    monkeypatch.setenv(f"INSPECT_EVAL_RETRY_{option.upper()}", "SECRET")
+
+    command = inspect.commands["eval-retry"]
+    root = click.Context(inspect, info_name="inspect", auto_envvar_prefix="INSPECT")
+    context = click.Context(command, info_name="eval-retry", parent=root)
+    assert context.auto_envvar_prefix == "INSPECT_EVAL_RETRY"
+    param = next(param for param in command.params if param.name == option)
+    assert param.resolve_envvar_value(context) is None
 
 
 @task
@@ -874,7 +1283,9 @@ def retry_incomplete_task():
     )
 
 
-def _setup_crashed_retry_log(log_dir: str, flushed_sample_1: bool = False):
+def _setup_crashed_retry_log(
+    log_dir: str, flushed_sample_1: bool = False, model: str | Model = "mockllm/model"
+):
     """Create a crashed 'started' log artifact for `retry_incomplete_task`.
 
     Rewrites a real eval log as a hard-crash artifact (start journal only, no
@@ -900,9 +1311,7 @@ def _setup_crashed_retry_log(log_dir: str, flushed_sample_1: bool = False):
     the_task = retry_incomplete_task()
     samples = list(the_task.dataset)
 
-    started_log = eval(
-        the_task, model="mockllm/model", log_dir=log_dir, run_samples=False
-    )[0]
+    started_log = eval(the_task, model=model, log_dir=log_dir, run_samples=False)[0]
     assert started_log.location
     with zipfile.ZipFile(local_path(started_log.location), "w") as zf:
         zf.writestr(

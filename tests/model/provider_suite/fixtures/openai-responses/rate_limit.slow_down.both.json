@@ -1,0 +1,32 @@
+{
+  "wire": "openai-responses",
+  "case": "rate_limit",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-04",
+    "url": "https://developers.openai.com/api/docs/guides/error-codes#429---slow-down",
+    "evidence": "'429 - Slow down': status 429, type rate_limit_error, code slow_down; the message is the documented description (rate-limits guide, error table). Headers and their values are the examples of the rate-limits guide's 'Rate limits in headers' table. The body uses the API's error envelope (message, type, param, code). A status error is sent before any response body, in either mode. The error-codes guide covers every endpoint of the API, the Responses API included."
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "retry-after": "56",
+      "x-ratelimit-limit-requests": "60",
+      "x-ratelimit-limit-tokens": "150000",
+      "x-ratelimit-remaining-requests": "59",
+      "x-ratelimit-remaining-tokens": "149984",
+      "x-ratelimit-reset-requests": "1s",
+      "x-ratelimit-reset-tokens": "6m0s"
+    },
+    "body": {
+      "error": {
+        "message": "Your request rate increased too quickly.",
+        "type": "rate_limit_error",
+        "param": null,
+        "code": "slow_down"
+      }
+    }
+  }
+}

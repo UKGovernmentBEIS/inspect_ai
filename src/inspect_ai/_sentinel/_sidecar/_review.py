@@ -20,9 +20,10 @@ Inspect makes every fetch and resend with the provider's own client, so the
 provider's own code reads the response as it reads any reply.
 """
 
+import contextlib
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging import getLogger
@@ -44,7 +45,7 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, UnmeteredCallError
 
 from .._person import (
     HUMAN_CHOICES,
@@ -75,6 +76,7 @@ from ._lookup import (
 from ._received import CancelledCall, ReceivedCall, record_send
 
 if TYPE_CHECKING:
+    from inspect_ai.model._model import ConnectionSlot
     from inspect_ai.model._response_headers import ResponseHeaders
 
 logger = getLogger(__name__)
@@ -130,12 +132,14 @@ After that, Inspect treats the call's judgment as unavailable.
 _INSPECT_OWN_ERRORS: tuple[type[Exception], ...] = (
     LimitExceededError,
     TerminateSampleError,
+    UnmeteredCallError,
     *SAMPLE_FAILURES,
 )
 """Errors that Inspect itself raises during a fetch or a resend.
 
-They are a limit, a terminated sample and a failed sample. Inspect re-raises
-them at once, because the sidecar has nothing to say about them.
+They are a limit, a terminated sample, a call refused for a model with no cost
+data under a cost limit, and a failed sample. Inspect re-raises them at once,
+because the sidecar has nothing to say about them.
 """
 
 _TOOL_CALL = TypeAdapter(ToolCall)
@@ -292,11 +296,11 @@ async def finish_paused_call(
                 )
             )
             if marked != error_try:
-                # The response is not the provider's error that Inspect tried
-                # to fetch, because it lacks the sidecar's header for that
-                # try. It is the sidecar's own refusal, which the provider's
-                # code may even have read as a reply. Inspect ignores it and
-                # gets the state again.
+                # The response is not the whole provider's error that Inspect
+                # tried to fetch. It lacks the sidecar's header for that try,
+                # as the sidecar's own refusal does, which the provider's code
+                # may even have read as a reply. Or its body was cut off.
+                # Inspect ignores it and gets the state again.
                 latest = _LatestError(
                     status=status_code_of(error) if error is not None else None,
                     from_later_send=True,
@@ -438,9 +442,28 @@ def _failed_try_number(error: BaseException) -> int | None:
     # on the error's response gives the number. None for anything else: the
     # sidecar's own refusal, or an error with no complete response, such as a
     # connection that failed part way.
-    return _failed_try_number_in(
-        getattr(getattr(error, "response", None), "headers", None)
-    )
+    response = getattr(error, "response", None)
+    if _body_was_cut_off(response):
+        return None
+    return _failed_try_number_in(getattr(response, "headers", None))
+
+
+def _body_was_cut_off(response: Any) -> bool:
+    # Whether fewer bytes of the body arrived than the response's
+    # `content-length`. Some SDKs, such as anthropic's since 2.18, raise an
+    # error response whose connection failed with the part of the body that
+    # arrived, and its headers, including the sidecar's, are complete. False
+    # if the response gives no length.
+    try:
+        length = int(response.headers["content-length"])
+        # Bytes as they arrived, before decoding, as `content-length` counts
+        # them. A response made with its whole body counts none, so its body
+        # is measured instead.
+        received = response.num_bytes_downloaded or len(response.content)
+        return isinstance(received, int) and received < length
+    except (KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        # no response, no length, or a body never read (`ResponseNotRead`)
+        return False
 
 
 def _failed_try_number_in(headers: Any) -> int | None:
@@ -659,6 +682,46 @@ def _call_status_text(result: dict[str, Any]) -> str:
     if state == "awaiting_review":
         return "Another question is open for the call."
     return "The call has not ended yet."
+
+
+@contextlib.asynccontextmanager
+async def connection_freed(received: ReceivedCall) -> AsyncIterator[None]:
+    """Give up the call's connection slot while a person decides.
+
+    A paused call has no request open: the sidecar answered it and keeps the
+    call. Holding its slot through the person's wait would count it towards
+    the model's `max_connections`, so samples waiting on people would keep
+    every other sample from calling the model. The questions, the answers and
+    the checks on them are calls to the sidecar's endpoint for evals, which
+    need no slot.
+
+    The slot is taken again when the context ends, also after an error, which
+    may be retried. The lookup holds the context open across lookups that find
+    the question still open, which need no slot, and ends it once the sidecar
+    says anything else, before Inspect fetches, resends or retries the call. The wait for it is the sample's waiting time, and the
+    call's `timeout` doesn't count it. A cancellation leaves the slot given up,
+    so it never waits for another call to give one back. A slot the call
+    doesn't hold, as once its connection context has ended, is left alone.
+    """
+    slot = received.connection
+    if slot is None or not slot.held:
+        yield
+        return
+    await slot.release()
+    try:
+        yield
+    except Exception:
+        await _take_slot_again(received, slot)
+        raise
+    await _take_slot_again(received, slot)
+
+
+async def _take_slot_again(received: ReceivedCall, slot: "ConnectionSlot") -> None:
+    began = time.monotonic()
+    try:
+        await slot.acquire()
+    finally:
+        received.connection_wait += time.monotonic() - began
 
 
 async def ask_person(received: ReceivedCall) -> None:

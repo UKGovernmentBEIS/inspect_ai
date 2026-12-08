@@ -113,8 +113,12 @@ from inspect_ai.model import (
     ModelOutput,
     get_model,
 )
-from inspect_ai.model._model_data.model_data import ModelCost
-from inspect_ai.model._model_info import clear_model_info_cache, set_model_cost
+from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
+from inspect_ai.model._model_info import (
+    clear_model_info_cache,
+    set_model_cost,
+    set_model_info,
+)
 from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.scorer import (
     Score,
@@ -128,6 +132,7 @@ from inspect_ai.scorer import (
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, ToolCall, ToolChoice, ToolInfo, tool
 from inspect_ai.util import LimitExceededError, Store, StoreModel
+from inspect_ai.util._limit import UnmeteredCallError, cost_limit
 
 _MODELS = {
     "anthropic": "anthropic/claude-haiku-4-5",
@@ -4743,6 +4748,98 @@ def test_the_sidecars_judging_usage_is_in_the_usage_and_toward_no_limit() -> Non
         assert usage["sentinel"].total_tokens == 50
 
 
+def test_a_refusal_of_an_unpriced_model_under_a_cost_limit_is_not_recovered() -> None:
+    # the sidecar would refuse the call and withhold its turn, but the call
+    # is refused before it is sent, so there is nothing to look up
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                status=400,
+                judgment={
+                    "outcome": "reject",
+                    "withheld": {
+                        "message": _turn_json(("call_1", None)),
+                        "results": {"call_1": "Tokyo is not allowed."},
+                        "redacted": ["call_1"],
+                    },
+                },
+            ),
+        ]
+    )
+
+    @solver
+    def generate_under_a_cost_limit() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            with cost_limit(1.0):
+                return await generate(state)
+
+        return solve
+
+    # in the model database, without cost data
+    set_model_info("anthropic/claude-haiku-4-5", ModelInfo())
+    try:
+        [log] = eval(
+            Task(
+                dataset=[Sample(input="What's the weather?")],
+                solver=[use_tools(weather()), generate_under_a_cost_limit()],
+            ),
+            model=_model(stand_in),
+            display="none",
+        )
+    finally:
+        clear_model_info_cache()
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "No cost data for 'anthropic/claude-haiku-4-5'" in sample.error.message
+    assert UnmeteredCallError.__name__ in sample.error.traceback
+    assert stand_in.model_calls == []
+    assert _registered(stand_in, "request_result") == []
+
+
+# the Anthropic provider raises a 403 and returns a 400 (see `_RAISED` below)
+@pytest.mark.parametrize("status", [403, 400], ids=["raised", "returned"])
+def test_a_sidecars_refusal_without_billed_usage_goes_on_under_a_cost_limit(
+    status: int,
+) -> None:
+    # the refusal output is the sidecar's, not a provider reply, so a cost
+    # limit does not require usage of it
+    withheld = {
+        "message": _turn_json(("call_1", None)),
+        "results": {"call_1": "Tokyo is not allowed."},
+        "redacted": ["call_1"],
+    }
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(status=status, judgment={"outcome": "reject", "withheld": withheld}),
+            Turn(text="I can't look that up."),
+        ]
+    )
+
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        cost_limit=100.0,
+    )
+    # a cost limit needs the agent's model priced
+    set_model_cost(
+        "anthropic/claude-haiku-4-5",
+        ModelCost(input=1.0, output=5.0, input_cache_write=1.25, input_cache_read=0.1),
+    )
+    try:
+        [log] = eval(task, model=_model(stand_in), display="none")
+    finally:
+        clear_model_info_cache()
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    # the refused call's event holds the refusal, not an unmetered call's error
+    assert [e.error for e in _model_events(log)] == [None, None]
+    assert _turns(sample)[-1].text == "I can't look that up."
+
+
 _REJECTED_WHOLE = {
     "status": 400,
     "judgment": {
@@ -5147,12 +5244,14 @@ def test_the_time_the_sidecar_spent_judging_is_waiting(decided: dict[str, Any]) 
     assert sample_judged < sample_unjudged - 1.5
 
 
-@pytest.mark.parametrize("limit", ["token", "cost", "turn"])
+# A turn limit is not here: it refuses the generation past it before dispatch,
+# so no reply takes a sample past it.
+@pytest.mark.parametrize("limit", ["token", "cost"])
 @pytest.mark.parametrize("answered", [True, False], ids=["answered", "lookup failed"])
 def test_judging_time_past_a_limit_is_waiting_where_the_sidecar_answered(
     limit: str, answered: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The reply takes the sample past its token, cost or turn limit, which
+    # The reply takes the sample past its token or cost limit, which
     # Inspect checks once the reply is recorded, and the sidecar is
     # asked about it only to record what it decided. Where it answers, its
     # judging is waiting, and the call's event shows the model's own time, as
@@ -5192,7 +5291,6 @@ def test_judging_time_past_a_limit_is_waiting_where_the_sidecar_answered(
             # the reply's 5 input and 2 output tokens cost $0.000015 at the
             # rates set below, and the call is sent at $0
             cost_limit=0.00001 if limit == "cost" else None,
-            turn_limit=0 if limit == "turn" else None,
         )
         # a cost limit needs the agent's model priced
         if limit == "cost":
@@ -8895,14 +8993,14 @@ def test_a_limit_tripped_before_a_retry_dispatches_looks_nothing_up(
     checked = model_module._check_limits_before_dispatch
     checks = 0
 
-    def check_limits() -> None:
+    def check_limits(model: Model | None = None) -> None:
         nonlocal checks
         checks += 1
         # an attempt checks twice before dispatching: the third check is the
         # retry's first
         if checks == 3:
             raise LimitExceededError("token", value=7, limit=7)
-        checked()
+        checked(model)
 
     monkeypatch.setattr(model_module, "_check_limits_before_dispatch", check_limits)
     stand_in = StandInSidecar(

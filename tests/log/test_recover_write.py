@@ -8,28 +8,35 @@ from zipfile import ZipFile
 
 from pydantic_core import to_jsonable_python
 
+from inspect_ai._eval.task.results import ScorerInfo
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import ContentImage
 from inspect_ai._util.hash import mm3_hash
-from inspect_ai.event import ModelEvent
+from inspect_ai.dataset import Sample
+from inspect_ai.event import ModelEvent, SampleInitEvent, ScoreEvent
 from inspect_ai.log import read_eval_log_async
 from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
 from inspect_ai.log._log import (
     EvalConfig,
     EvalDataset,
+    EvalMetricDefinition,
     EvalPlan,
     EvalSample,
+    EvalScorer,
     EvalSpec,
 )
+from inspect_ai.log._metric import LogMetrics
 from inspect_ai.log._recorders.eval import LogStart
 from inspect_ai.log._recover import (
     CrashedEvalLog,
     default_output_path,
     write_recovered_eval_log,
 )
+from inspect_ai.log._recover._api import _resolve_recovery_metrics
 from inspect_ai.model import ChatMessageUser, GenerateConfig, ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.scorer import accuracy, grouped
 from inspect_ai.scorer._metric import Score
 
 
@@ -38,7 +45,10 @@ def _to_json(obj: object) -> str:
 
 
 def _make_crashed_log(
-    temp_dir: str, task: str = "test_task", samples: list[EvalSample] | None = None
+    temp_dir: str,
+    task: str = "test_task",
+    samples: list[EvalSample] | None = None,
+    scorers: list[EvalScorer] | None = None,
 ) -> CrashedEvalLog:
     """Create a CrashedEvalLog backed by an actual .eval ZIP file."""
     eval_spec = EvalSpec(
@@ -47,6 +57,7 @@ def _make_crashed_log(
         model="mockllm/model",
         dataset=EvalDataset(name="test", samples=4),
         config=EvalConfig(),
+        scorers=scorers,
     )
     plan = EvalPlan()
     log_start = LogStart(version=LOG_SCHEMA_VERSION, eval=eval_spec, plan=plan)
@@ -297,3 +308,91 @@ async def test_write_recovered_eval_log_keeps_genuine_references() -> None:
                 assert event.output.message.text == literal
                 assert event.call is not None
                 assert event.call.response == {"content": long_text}
+
+
+async def test_write_recovered_eval_log_keeps_recorded_score_names() -> None:
+    """Recovered metrics use the score names recorded in the log header."""
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            sample = _make_sample(1)
+            sample.scores = {"strict": Score(value="C"), "loose": Score(value="I")}
+            crashed = _make_crashed_log(
+                temp_dir,
+                samples=[sample],
+                scorers=[
+                    EvalScorer(
+                        name="match",
+                        metrics=[EvalMetricDefinition(name="inspect_ai/accuracy")],
+                        score_name=score_name,
+                    )
+                    for score_name in ["strict", "loose"]
+                ],
+            )
+
+            await write_recovered_eval_log(
+                crashed,
+                iter([]),
+                output,
+                metrics=_resolve_recovery_metrics(
+                    crashed, trust_log=False, untrusted_metrics="raise"
+                ),
+            )
+
+            read_log = await read_eval_log_async(output)
+            assert read_log.results is not None
+            assert [
+                (score.name, list(score.metrics)) for score in read_log.results.scores
+            ] == [("strict", ["accuracy"]), ("loose", ["accuracy"])]
+
+
+async def test_write_recovered_eval_log_metrics_group_by_final_metadata() -> None:
+    """Recovered metrics group by the final metadata, as the run's metrics do."""
+
+    def sample(id: int, category: str, value: str) -> EvalSample:
+        # a solver relabelled the category, so the final metadata differs
+        # from the dataset metadata in the sample_init event
+        return _make_sample(id).model_copy(
+            update=dict(
+                scores={"sc": Score(value=value)},
+                metadata={"category": "relabelled"},
+                events=[
+                    SampleInitEvent(
+                        sample=Sample(
+                            id=id, input=f"input {id}", metadata={"category": category}
+                        )
+                    ),
+                    # scored during the run, before the sample completed
+                    ScoreEvent(
+                        score=Score(value=value),
+                        scorer="sc",
+                        scorer_args={},
+                        timestamp=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                    ),
+                ],
+            )
+        )
+
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[sample(1, "x", "C")])
+            log = await write_recovered_eval_log(
+                crashed,
+                iter([(sample(2, "y", "I"), False)]),
+                output,
+                metrics=LogMetrics(
+                    reducers=None,
+                    metrics=None,
+                    scorers=[
+                        ScorerInfo(name="sc", metrics=[grouped(accuracy(), "category")])
+                    ],
+                ),
+            )
+
+            assert log.results is not None
+            metrics = log.results.scores[0].metrics
+            assert {k: m.value for k, m in metrics.items()} == {
+                "relabelled": 0.5,
+                "all": 0.5,
+            }

@@ -1603,6 +1603,17 @@ def r7_fails_after_the_person(stage: str) -> ProtocolGroup:
     return ProtocolGroup(stages[stage])
 
 
+def as_before_failures_ended_the_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run evals as inspect_ai did before a sentinel failure ended the sample.
+
+    A scaffold that caught the failure then carried on, so its later steps
+    were checked; replay still reads logs written that way.
+    """
+    monkeypatch.setattr(
+        "inspect_ai._sentinel._dispatch.fail_sample", lambda failure: None
+    )
+
+
 @solver
 def r7_carries_on_after_a_failed_turn() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -1700,6 +1711,7 @@ def test_a_person_s_answer_at_a_step_whose_root_status_is_not_a_finished_one_is_
 def test_a_person_s_answer_before_a_sentinel_failure_the_scaffold_caught_is_not_published(
     stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    as_before_failures_ended_the_sample(monkeypatch)
     Panel("approve").install(monkeypatch)
     seen: dict[str, Step] = {}
     log = run_logged(
@@ -7163,8 +7175,12 @@ def r7_generates_again_after_a_failure() -> Solver:
     ids=["later-check-recorded", "later-check-abstains"],
 )
 def test_a_model_input_step_without_its_model_call_is_not_replayed_after_a_later_turn(
-    monitor_fails: Callable[[], Any], recorded: int, caplog: pytest.LogCaptureFixture
+    monitor_fails: Callable[[], Any],
+    recorded: int,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    as_before_failures_ended_the_sample(monkeypatch)
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target="2")],
         solver=r7_generates_again_after_a_failure(),
@@ -9235,7 +9251,8 @@ def answers_as_a_person(decision: str, monkeypatch: pytest.MonkeyPatch) -> None:
         ("approve", "proceed"),
         ("reject", "reject"),
         ("terminate", "terminate"),
-        ("modify", "modify"),
+        # The built-in human UI cannot offer modify.
+        ("modify", "reject"),
         ("escalate", None),
     ],
 )
@@ -9245,7 +9262,8 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     from inspect_ai.approval import auto_approver, human_approver
 
     answers_as_a_person(decision, monkeypatch)
-    policies = [ApprovalPolicy(human_approver(), "*")]
+    offered: list[ApprovalDecision] = ["approve", "reject", "terminate", "escalate"]
+    policies = [ApprovalPolicy(human_approver(offered), "*")]
     if decision == "escalate":
         # the person passes the call on to the next approver
         policies.append(ApprovalPolicy(auto_approver(), "*"))
@@ -9278,9 +9296,9 @@ def test_a_human_approver_s_decision_reaches_later_steps_in_a_log_without_origin
     reported = decisions[0].decided
     assert (reported.name, reported.path) == ("human", "human")
     assert reported.report.action == action
-    if action == "modify":
-        assert reported.report.modified is not None
-        assert reported.report.modified.arguments["x"] == 7
+    if decision == "modify":
+        assert reported.report.modified is None
+        assert "unoffered decision" in (reported.report.explanation or "")
 
 
 def _historical_approval_events(
@@ -9366,9 +9384,10 @@ def test_modern_approval_tool_stages_use_recorded_arguments(
     later = next(
         step for step in replay if step.stage == "model_input" and step.id == "m2"
     )
-    assert [
-        decision.decided.report.action for decision in later.step.human_decisions or []
-    ] == ["modify"]
+    [recorded] = later.step.human_decisions or []
+    assert recorded.decided.report.action == "modify"
+    assert recorded.decided.report.modified is not None
+    assert recorded.decided.report.modified.arguments == {"x": 7, "y": 1}
     warnings = [
         record.message
         for record in caplog.records
@@ -13069,6 +13088,262 @@ def test_native_checks_replay_under_a_span_id_provider_that_yields(
     assert "inspect_ai._sentinel._replay" not in {
         record.name for record in caplog.records
     }
+
+
+@protocol
+def r7_fails_a_call() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        raise PermissionError("sentinel denied")
+
+    return check
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_call_whose_check_fails_is_logged_under_a_span_id_provider_that_yields(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, False)),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the failure cancels the sample before the failed call's tool span is
+    # allocated; the call is logged all the same, and replay rebuilds its step
+    [event] = [e for e in sample.events if isinstance(e, ToolEvent)]
+    assert event.function == "ordered_addition" and event.failed
+    assert [
+        (step.stage, step.step.call.id)
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == [("tool_call", event.id)]
+
+
+@pytest.mark.parametrize("backend", ["asyncio", "trio"])
+def test_a_failed_check_does_not_wait_on_a_span_id_provider_its_failure_cancelled(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
+    # the provider holds each tool span until all three calls arrive, and the
+    # first failure cancels the other two before they do
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=as_solver(r7_allocates_span_ids_with_a_yield(False, True)),
+        sentinel=[r7_fails_a_call()],
+        time_limit=5,
+    )
+    log = eval(task, model=outputs(PARALLEL_NATIVE_CALLS))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    assert sample.limit is None
+    failed = [e for e in sample.events if isinstance(e, ToolEvent) and e.failed]
+    assert len(failed) >= 1
+
+
+@solver
+def r7_shielded_scaffold_retries_a_failed_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+        with anyio.CancelScope(shield=True):
+            for _ in range(2):
+                try:
+                    await execute_tools(state.messages, [tool])
+                except Exception:
+                    pass
+        return state
+
+    return solve
+
+
+def test_a_call_refused_after_a_sentinel_failure_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r7_shielded_scaffold_retries_a_failed_call(),
+        sentinel=[r7_fails_a_call()],
+    )
+    log = eval(task, model=outputs(calls(("ordered_addition", {"x": 1, "y": 10}))))[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the retry was refused without its check running: it is logged as a
+    # failed call, and replay rebuilds only the check that ran
+    assert [e.failed for e in sample.events if isinstance(e, ToolEvent)] == [
+        True,
+        True,
+    ]
+    assert len([e for e in sample.events if isinstance(e, SentinelEvent)]) == 1
+    assert [step.stage for step in replayed(log) if step.stage == "tool_call"] == [
+        "tool_call"
+    ]
+
+
+@tool(parallel=True)
+def r8_calls_itself() -> Tool:
+    async def execute(depth: int) -> str:
+        """Run this call again once a sentinel failure is recorded.
+
+        Args:
+            depth: How many calls enclose this one.
+        """
+        from inspect_ai.log._samples import sample_active
+
+        active = sample_active()
+        assert active is not None
+        with anyio.CancelScope(shield=True):
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+            again = ChatMessageAssistant(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                    )
+                ],
+            )
+            try:
+                await execute_tools([again], [r8_calls_itself()])
+            except Exception:
+                pass
+        return "done"
+
+    return execute
+
+
+@protocol
+def r8_fails_ordered_addition() -> Protocol:
+    async def check(
+        context: Context, step: BeforeToolCall, escalations: Escalations
+    ) -> Decision | None:
+        if step.call.function == "ordered_addition":
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+def test_a_refused_call_to_the_tool_that_encloses_it_replays_no_check() -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[use_tools(r8_calls_itself(), ordered_addition()), generate()],
+        sentinel=[r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(
+            r7_tool_calls(
+                ToolCall(
+                    id="outer", function="r8_calls_itself", arguments={"depth": 0}
+                ),
+                ToolCall(
+                    id="fails", function="ordered_addition", arguments={"x": 1, "y": 10}
+                ),
+            )
+        ),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the call the tool made was refused without its check running, and is
+    # logged inside the tool's own span; replay must not read that span as
+    # the refused call's
+    assert [e.id for e in sample.events if isinstance(e, ToolEvent)] == [
+        "outer",
+        "fails",
+        "outer",
+    ]
+    assert [
+        step.step.call.id
+        for step in replayed(log)
+        if isinstance(step.step, BeforeToolCall)
+    ] == ["outer", "fails"]
+
+
+@protocol
+def r9_counts_outputs(seen: list[str]) -> Protocol:
+    async def check(
+        context: Context, step: AfterGenerate, escalations: Escalations
+    ) -> Decision | None:
+        seen.append(step.output.completion)
+        return None
+
+    return check
+
+
+@solver
+def r9_generates_shielded_beside_a_failing_call() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        tool = ordered_addition()
+        output = await get_model().generate(state.messages, tools=[tool])
+        state.messages.append(output.message)
+
+        async def in_flight() -> None:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await get_model().generate("Again?")
+                except Exception:
+                    pass
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(in_flight)
+            tg.start_soon(execute_tools, state.messages, [tool])
+        return state
+
+    return solve
+
+
+def test_an_output_returned_after_a_sentinel_failure_is_checked_as_replay_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.log._samples import sample_active
+
+    provider_generate = MockLLM.generate
+    requests = 0
+
+    async def returns_after_the_failure(
+        self: MockLLM, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            # the provider's request is in flight, shielded, as the sibling
+            # call's check fails the sample
+            active = sample_active()
+            assert active is not None
+            while active.sentinel_failure is None:
+                await anyio.sleep(0.01)
+        return await provider_generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(MockLLM, "generate", returns_after_the_failure)
+    seen: list[str] = []
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=r9_generates_shielded_beside_a_failing_call(),
+        sentinel=[r9_counts_outputs(seen), r8_fails_ordered_addition()],
+    )
+    log = eval(
+        task,
+        model=outputs(calls(("ordered_addition", {"x": 1, "y": 10})), done("late")),
+    )[0]
+    sample = logged_sample(log)
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the late output is logged as a completed model call, so its check runs
+    # live as replay rebuilds it
+    assert seen == ["", "late"]
+    assert [
+        step.step.output.completion
+        for step in replayed(log)
+        if isinstance(step.step, AfterGenerate)
+    ] == seen
 
 
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
