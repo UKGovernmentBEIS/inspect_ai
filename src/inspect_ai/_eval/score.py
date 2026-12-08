@@ -87,6 +87,7 @@ from inspect_ai.model._model import (
     init_sample_model_data,
     model_usage,
     role_usage,
+    sample_model_fallbacks,
     sample_model_usage,
     sample_role_usage,
     set_model_usage,
@@ -663,6 +664,10 @@ def task_state_from_sample(
     init_sample_model_data(
         initial_model_usage=resolved_sample.model_usage,
         initial_role_usage=resolved_sample.role_usage,
+        initial_model_fallbacks={
+            (fallback.model, fallback.fallback_model): fallback.count
+            for fallback in resolved_sample.model_fallbacks or []
+        },
     )
     init_subtask_store(state.store)
 
@@ -814,6 +819,7 @@ async def _run_score_task(
 
     sample.model_usage = sample_model_usage()
     sample.role_usage = sample_role_usage()
+    sample.model_fallbacks = sample_model_fallbacks() or None
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)
 

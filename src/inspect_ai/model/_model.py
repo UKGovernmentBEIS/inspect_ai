@@ -4273,15 +4273,20 @@ def init_sample_model_usage(
 def init_sample_model_data(
     initial_model_usage: dict[str, ModelUsage] | None = None,
     initial_role_usage: dict[str, ModelUsage] | None = None,
+    initial_model_fallbacks: dict[tuple[str, str], int] | None = None,
 ) -> None:
     """Initialize all per-sample model accumulators (usage, role usage, fallbacks)."""
     init_sample_model_usage(initial_model_usage)
     init_sample_role_usage(initial_role_usage)
-    init_sample_model_fallbacks()
+    init_sample_model_fallbacks(initial_model_fallbacks)
 
 
-def init_sample_model_fallbacks() -> None:
-    sample_model_fallbacks_context_var.set({})
+def init_sample_model_fallbacks(
+    initial_fallbacks: dict[tuple[str, str], int] | None = None,
+) -> None:
+    sample_model_fallbacks_context_var.set(
+        dict(initial_fallbacks) if initial_fallbacks is not None else {}
+    )
 
 
 def init_role_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:
