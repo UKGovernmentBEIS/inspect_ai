@@ -107,10 +107,6 @@ the docs table. It runs at six points, each with the settings known there:
 - An `agent_bridge()` start with the store on (`in_process_bridge`). Its
   agent runs its own function tools in the Inspect process, outside
   `execute_tools()`, so no tool stage writes a boundary record.
-- A `write_eval_log()` to a `.json` file of a log that a rescore with the
-  store marked (`has_rescore_marker`, `rescored_log_format`). The rescore
-  wrote records for the new scores, and the checker does not read the
-  `.json` file.
 
 The two bridge refusals raise inside a running sample, through
 `SampleRecordWriter.check_supported()`. The writer keeps the refusal as it
@@ -133,8 +129,8 @@ Two supported setups get a weaker guarantee, and the check does not refuse
 them. A tool or `sandbox().exec()` that solver code calls directly has no
 boundary before it: the response that asked for it is stored at the next
 model request or at the sample end. A `.json` copy of a store-run log that
-`write_eval_log()` writes without a rescore marker is not checked, and the
-`.eval` file still is.
+`write_eval_log()` or `inspect log convert` writes, rescored with the store
+or not, is not checked, and the `.eval` file still is.
 
 ### Start
 
