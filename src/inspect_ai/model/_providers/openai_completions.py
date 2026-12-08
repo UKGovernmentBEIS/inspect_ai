@@ -188,18 +188,10 @@ def completion_params_completions(
             params["max_completion_tokens"] = config.max_tokens
             del params["max_tokens"]
 
-    if config.temperature is not None:
-        if openai_api.is_o_series() or openai_api.is_gpt_5():
-            warn_once(
-                logger,
-                "gpt-5 and o-series models do not support the 'temperature' parameter (temperature is always 1).",
-            )
-            del params["temperature"]
-
     if openai_api.has_reasoning_options() and reasons_at_effort(
         openai_api, config.reasoning_effort
     ):
-        for param in ("top_p", "logprobs", "top_logprobs"):
+        for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
             if params.pop(param, None) is not None:
                 warn_once(
                     logger,

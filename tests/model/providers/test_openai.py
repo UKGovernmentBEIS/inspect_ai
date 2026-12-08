@@ -244,6 +244,8 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         ("gpt-5.5", "none", True),
         ("gpt-6.2-sol", "low", False),
         ("o3", None, False),
+        ("gpt-5", None, False),
+        ("gpt-6-sol", "none", True),
         # `-chat` models have no reasoning options
         ("gpt-5-chat-latest", None, True),
         ("gpt-5.2-chat-latest", "medium", True),
@@ -259,13 +261,14 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
     with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
         params = _chat_completions_params(
             model_name,
+            temperature=0.5,
             top_p=0.9,
             logprobs=True,
             top_logprobs=2,
             reasoning_effort=effort,
         )
 
-    for param in ("top_p", "logprobs", "top_logprobs"):
+    for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
         assert (param in params) is sent
         warned = any(f"'{param}'" in call.args[1] for call in mock_warn.call_args_list)
         assert warned is not sent

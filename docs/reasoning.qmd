@@ -33,7 +33,7 @@ eval("math.py", model="openai/gpt-6-luna", reasoning_effort="high")
 | `minimal` / `low` / `medium` / `high` / `xhigh` | identical                                    |
 | `max`                                           | `max` on GPT-5.6+; `xhigh` on earlier models |
 
-The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. Inspect sends `xhigh` there, with a warning for GPT-5.6 and later. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged. On Chat Completions, Inspect also leaves out `temperature` for every GPT-5 and o-series model, whatever the effort.
+The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. Inspect sends `xhigh` there, with a warning for GPT-5.6 and later. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged.
 
 GPT-5.5 and later reason at the server default effort when `reasoning_effort` is not set, and in that state the API rejects `temperature`, `top_p`, and `logprobs`. Inspect drops those options with a warning; pass `reasoning_effort="none"` to disable reasoning and have them sent.
 
