@@ -322,21 +322,29 @@ the model.
 
 A failed generation is returned to the scaffold as an error response in the
 API's own format. A token, cost, message or turn limit reached in a bridged
-generation is returned the same way and recorded on the bridge. Once a limit
-is recorded the agent's generations stop: a later generation request gets
-the recorded limit's error without a provider call, and a request already in
-flight makes no further provider call. A granted host tool's provider
-dispatches are refused the same way; the tool reports an error only if it
-lets the refusal propagate. Both go through
-`_refuse_after_a_recorded_limit()` in `ai/agent/_bridge/sandbox/service.py`
-and `dispatch_guard()` in `ai/model/_model.py`. Utility inference run with limits suspended, such as a
+generation is returned the same way and kept on the bridge, and so is a limit
+a host tool reaches that the call does not own. Every limit reached is kept,
+once each; none replaces another (`SandboxAgentBridge.keep_limits()` in
+`ai/agent/_bridge/sandbox/types.py`).
+
+Once a limit is kept, new requests are refused, even with limits suspended:
+a generation request gets the kept limits' error without a provider call,
+and a host-tool request that passes the unknown-tool, depth and grant checks
+runs nothing (not the tool, not its input validation) and gets a `limit` tool
+error. `list_tools` still works. Work admitted before the limit was kept
+goes on: each of its provider calls is refused only by a reached token, cost
+or turn limit on its own path. So a generation request or a host tool's child
+agent already running can keep calling the model when the kept limit is a
+message limit, a limit on another request's path, or one whose budget has
+since been raised. Utility inference run with limits suspended, such as a
 model-backed approver reviewing a response already in flight, is not the
-agent's and can still run. Granted tools that make no model call, and
-`list_tools`, still work. The bridge does not stop the scaffold. It raises the recorded limit once the agent unwinds, so
-the scope that set it handles it as it would for a native agent. Which limit
-stays recorded when more than one is reached is in
-`_forward_provider_errors()` and `_encloses()` in
-`ai/agent/_bridge/sandbox/service.py`.
+agent's and can still run. The refusals are in `_forward_provider_errors()`
+and `call_tool()` in `ai/agent/_bridge/sandbox/service.py` and in
+`ai/agent/_bridge/sandbox/host_tool.py`.
+
+The bridge does not stop the scaffold. Once the agent unwinds, it raises the
+combined error of the kept limits, with any limit the agent unwound with
+added, so each scope that set one handles it as it would for a native agent.
 
 A termination (an approver's `terminate`, three consecutive rejections, a
 filter) ends the sample. A refusal under `fail_on_refusal`, an error in a
@@ -482,8 +490,10 @@ Inspect process, or reach another sample's model calls.
    ran, and every approval decision is an `ApprovalEvent`. The record does
    not claim what the agent then did with a response. *(Boundary C)*
 6. **Limits bind.** Limits apply to bridged generations as to native ones.
-   Once one is reached, the agent gets no further generations, and the limit
-   is raised in the scope that set it (see [Errors and limits](#errors-and-limits)).
+   Once one is reached, the agent's new generation and host-tool requests
+   are refused; work already running stops on the limits of its own path.
+   Every limit reached is raised in the scope that set it (see
+   [Errors and limits](#errors-and-limits)).
    *(Boundary C)*
 7. **Not a browser service.** The proxy sends no cross-origin headers,
    answers no preflight and accepts only JSON object bodies (see
@@ -525,8 +535,8 @@ The sandbox trust model's boundaries apply to the bridge as follows:
 - **Boundary C** (mediation) is weak by construction for the agent's own
   tools, as that document says of Pattern 2; guarantees 5 and 6 above are
   what the bridge supplies instead: a true record of what the host did, and
-  limits that stop the agent's further generations and reach the scope that
-  set them.
+  limits that refuse the agent's new requests and reach the scope that set
+  them.
 - **Boundary A** (in-sandbox privilege) touches the bridge through the
   proxy's identity and its queue's owner, both the tools user. Where
   Boundary A is present, the agent cannot read or write the queue; where it
