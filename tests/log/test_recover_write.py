@@ -3,8 +3,9 @@
 import json
 import os
 import tempfile
+import warnings
 from datetime import datetime, timezone
-from zipfile import ZipFile
+from zipfile import ZIP_STORED, ZipFile
 
 from pydantic_core import to_jsonable_python
 
@@ -12,12 +13,14 @@ from inspect_ai._eval.task.results import ScorerInfo
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import ContentImage
+from inspect_ai._util.error import EvalError
 from inspect_ai._util.hash import mm3_hash
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleInitEvent, ScoreEvent
-from inspect_ai.log import read_eval_log_async
+from inspect_ai.log import read_eval_log_async, read_eval_log_sample_summaries_async
 from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
 from inspect_ai.log._log import (
+    SCORER_PLACEHOLDER,
     EvalConfig,
     EvalDataset,
     EvalMetricDefinition,
@@ -31,12 +34,14 @@ from inspect_ai.log._recorders.eval import LogStart
 from inspect_ai.log._recover import (
     CrashedEvalLog,
     default_output_path,
+    read_crashed_eval_log,
     write_recovered_eval_log,
 )
 from inspect_ai.log._recover._api import _resolve_recovery_metrics
+from inspect_ai.log._recover._write import RecoveryStats
 from inspect_ai.model import ChatMessageUser, GenerateConfig, ModelCall
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
-from inspect_ai.scorer import accuracy, grouped
+from inspect_ai.scorer import Metric, accuracy, grouped
 from inspect_ai.scorer._metric import Score
 
 
@@ -49,6 +54,7 @@ def _make_crashed_log(
     task: str = "test_task",
     samples: list[EvalSample] | None = None,
     scorers: list[EvalScorer] | None = None,
+    compression: int = ZIP_STORED,
 ) -> CrashedEvalLog:
     """Create a CrashedEvalLog backed by an actual .eval ZIP file."""
     eval_spec = EvalSpec(
@@ -65,7 +71,7 @@ def _make_crashed_log(
     eval_path = os.path.join(temp_dir, "crashed.eval")
     sample_entries: list[str] = []
 
-    with ZipFile(eval_path, "w") as zf:
+    with ZipFile(eval_path, "w", compression=compression) as zf:
         zf.writestr("_journal/start.json", _to_json(log_start))
         if samples:
             summaries = []
@@ -396,3 +402,171 @@ async def test_write_recovered_eval_log_metrics_group_by_final_metadata() -> Non
                 "relabelled": 0.5,
                 "all": 0.5,
             }
+
+
+def _member(path: str, name: str) -> tuple[bytes, int, int]:
+    """A zip member's data, compression method and CRC-32."""
+    with ZipFile(path) as zf:
+        info = zf.getinfo(name)
+        return zf.read(name), info.compress_type, info.CRC
+
+
+def _replace_member(path: str, name: str, data: str) -> None:
+    """Rewrite the zip at `path` with `name` holding `data`."""
+    with ZipFile(path) as zf:
+        members = {member: zf.read(member) for member in zf.namelist()}
+    members[name] = data.encode()
+    with ZipFile(path, "w") as zf:
+        for member, content in members.items():
+            zf.writestr(member, content)
+
+
+def _scorer_metrics(name: str, metric: Metric) -> LogMetrics:
+    return LogMetrics(
+        reducers=None, metrics=None, scorers=[ScorerInfo(name=name, metrics=[metric])]
+    )
+
+
+async def test_write_recovered_eval_log_metrics_read_full_flushed_values() -> None:
+    """Metrics get a flushed sample's full metadata and scores, not its summary's."""
+    category = "c" * 2000
+    explanation = "e" * 2000
+    flushed = _make_sample(1).model_copy(
+        update=dict(
+            scores={"sc": Score(value="C", explanation=explanation)},
+            metadata={"category": category},
+        )
+    )
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[flushed])
+            # the journaled summary holds neither value in full
+            summary = crashed.summaries[0]
+            assert summary.metadata != {"category": category}
+            assert summary.scores is not None
+            assert summary.scores["sc"].explanation != explanation
+
+            log = await write_recovered_eval_log(
+                crashed,
+                iter([]),
+                output,
+                metrics=_scorer_metrics("sc", grouped(accuracy(), "category")),
+            )
+
+            assert log.results is not None
+            assert set(log.results.scores[0].metrics) == {category, "all"}
+            assert log.reductions is not None
+            assert log.reductions[0].samples[0].explanation == explanation
+
+
+async def test_write_recovered_eval_log_reads_a_flushed_sample_with_no_summary() -> (
+    None
+):
+    """A flushed sample the journal has no summary for is still recovered."""
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1)])
+            crashed.summaries = []
+            await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            summaries = await read_eval_log_sample_summaries_async(output)
+            assert [summary.id for summary in summaries] == [1]
+            read_log = await read_eval_log_async(output)
+            assert read_log.samples is not None
+            assert [sample.id for sample in read_log.samples] == [1]
+
+
+async def test_write_recovered_eval_log_rewrites_a_flushed_sample_with_a_deprecated_score() -> (
+    None
+):
+    """A member with the deprecated `score` field is read whole, keeping its score."""
+    sample = _make_sample(1)
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[sample])
+            name = crashed.sample_entries[0]
+            data = to_jsonable_python(sample, exclude_none=True)
+            data["score"] = data.pop("scores")["accuracy"]
+            _replace_member(crashed.location, name, json.dumps(data))
+
+            await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            with ZipFile(output) as zf:
+                assert zf.namelist().count(name) == 1
+                recovered = json.loads(zf.read(name))
+            assert "score" not in recovered
+            assert list(recovered["scores"]) == [SCORER_PLACEHOLDER]
+
+
+async def test_write_recovered_eval_log_renames_a_flushed_sample_stored_under_another_id() -> (
+    None
+):
+    """A member holding another id than its name's is written under its own id."""
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1)])
+            _replace_member(
+                crashed.location, crashed.sample_entries[0], _to_json(_make_sample(2))
+            )
+
+            await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            with ZipFile(output) as zf:
+                names = [n for n in zf.namelist() if n.startswith("samples/")]
+            assert names == ["samples/2_epoch_1.json"]
+            summaries = await read_eval_log_sample_summaries_async(output)
+            assert [summary.id for summary in summaries] == [2]
+
+
+async def test_write_recovered_eval_log_takes_the_last_record_of_a_flushed_sample() -> (
+    None
+):
+    """A sample logged twice is recovered from its last member and summary."""
+    first = _make_sample(1)
+    second = first.model_copy(update=dict(target="second"))
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Duplicate name:")
+                location = _make_crashed_log(temp_dir, samples=[first, second]).location
+            crashed = await read_crashed_eval_log(location)
+            assert len(crashed.summaries) == 2 and len(crashed.sample_entries) == 1
+
+            stats = RecoveryStats()
+            await write_recovered_eval_log(
+                crashed, iter([]), output, metrics=None, stats=stats
+            )
+
+            assert stats.sample_count == 1
+            summaries = await read_eval_log_sample_summaries_async(output)
+            assert [summary.target for summary in summaries] == ["second"]
+            name = crashed.sample_entries[0]
+            assert json.loads(_member(output, name)[0])["target"] == "second"
+
+
+async def test_write_recovered_eval_log_counts_a_failed_flushed_sample() -> None:
+    """A flushed sample that ended in an error counts as failed, not completed."""
+    failed = _make_sample(2, scored=False).model_copy(
+        update=dict(error=EvalError(message="boom", traceback="", traceback_ansi=""))
+    )
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1), failed])
+            stats = RecoveryStats()
+            log = await write_recovered_eval_log(
+                crashed,
+                iter([]),
+                output,
+                stats=stats,
+                metrics=_scorer_metrics("accuracy", accuracy()),
+            )
+
+            assert (stats.sample_count, stats.failed_count) == (2, 1)
+            assert log.results is not None
+            assert log.results.completed_samples == 1
