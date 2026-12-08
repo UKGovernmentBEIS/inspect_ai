@@ -2,6 +2,7 @@
 
 import re
 from typing import Any, Collection, Mapping
+from urllib.parse import unquote
 
 REDACTED = "<redacted>"
 """Logged in place of credentials.
@@ -194,7 +195,8 @@ def _parameters_start(url: str) -> int:
 
 
 def _redacted_parameter(parameter: re.Match[str]) -> str:
-    name = parameter[1]
+    # a name is matched as a server reads it, percent-decoded (`token%5B%5D`)
+    name = unquote(parameter[1])
     if is_credential_name(name) or _squashed(name).endswith(_URL_CREDENTIAL_SUFFIXES):
-        return f"{name}={REDACTED}"
+        return f"{parameter[1]}={REDACTED}"
     return parameter[0]

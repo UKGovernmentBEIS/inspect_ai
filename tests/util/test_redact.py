@@ -178,6 +178,11 @@ def test_redacted_names_finds_what_redact_credentials_redacted() -> None:
             "https://h.example/f.bin?jwt=SECRET&v=2",
             f"https://h.example/f.bin?jwt={REDACTED}&v=2",
         ),
+        # a name is matched percent-decoded, and kept as it was spelled
+        (
+            "https://h.example/v1?%74oken=SECRET&token%5B%5D=SECRET&v=2",
+            f"https://h.example/v1?%74oken={REDACTED}&token%5B%5D={REDACTED}&v=2",
+        ),
         ("/files/f.bin?sig=SECRET&v=2", f"/files/f.bin?sig={REDACTED}&v=2"),
         ("h.example/v1?key=SECRET", f"h.example/v1?key={REDACTED}"),
         ("?a?key=SECRET", f"?a?key={REDACTED}"),

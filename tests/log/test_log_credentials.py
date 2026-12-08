@@ -448,6 +448,24 @@ async def test_http_log_message_redacts_base_url_credentials(
     assert "SECRET" not in caplog.text
 
 
+async def test_http_log_message_omits_the_servers_reason_phrase(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # a server's reason phrase can repeat the request target
+    phrase = b"No route for /v1/models?api-key=SECRET"
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(
+            lambda request: httpx2.Response(404, extensions={"reason_phrase": phrase})
+        )
+    )
+    HttpxHooks(client)
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        response = await client.get("https://example.test/v1/models?api-key=SECRET")
+    assert response.reason_phrase == phrase.decode()
+    assert '404 Not Found"' in caplog.text
+    assert "SECRET" not in caplog.text
+
+
 def test_dataset_location_credentials_are_redacted(tmp_path: Path) -> None:
     location = "https://user:SECRET@data.example/d.csv?sv=2024-01-01&sig=SECRET"
     shown = f"https://{REDACTED}@data.example/d.csv?sv=2024-01-01&sig={REDACTED}"

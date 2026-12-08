@@ -364,3 +364,21 @@ async def test_close_reregisters_context_window(
     assert client.calls == 2
     registered = _get_model_info_direct("my/model")
     assert registered is not None and registered.context_length == 8192
+
+
+def test_eager_init_sends_nothing_to_a_redacted_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a base URL read back from an eval log: the model refuses requests, so
+    # the provider must not send its own before that
+    resolved: list[str | None] = []
+    monkeypatch.setattr(
+        VLLMAPI, "_resolve_server", lambda self: resolved.append(self._init_base_url)
+    )
+    for base_url in (
+        "http://<redacted>@localhost:8000/v1",
+        "http://localhost:8000/v1?api-key=<redacted>",
+        "http://localhost:8000/v1",
+    ):
+        VLLMAPI(model_name="org/model", base_url=base_url, lazy_init=False)
+    assert resolved == ["http://localhost:8000/v1"]

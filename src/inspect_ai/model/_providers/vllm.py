@@ -25,6 +25,7 @@ from inspect_ai._util.local_server import (
     start_local_server,
     terminate_process,
 )
+from inspect_ai._util.redact import is_redacted_url
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageTool,
@@ -217,7 +218,9 @@ class VLLMAPI(OpenAICompatibleAPI):
             if rank is not None:
                 self._server.max_lora_rank = max(self._server.max_lora_rank or 0, rank)
 
-        if not lazy_init:
+        # a base URL read back from an eval log is redacted: leave the server
+        # unresolved, so that the model refuses to send requests before any is sent
+        if not lazy_init and not is_redacted_url(self._init_base_url):
             self._resolve_server()
 
     # -- server lifecycle ----------------------------------------------------

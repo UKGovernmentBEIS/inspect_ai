@@ -17,6 +17,7 @@ from typing import (
     cast,
 )
 
+import httpx
 from shortuuid import uuid
 
 from inspect_ai._sentinel._sidecar._received import (
@@ -413,8 +414,6 @@ class HttpxResponseLike(Protocol):
     @property
     def http_version(self) -> str: ...
     @property
-    def reason_phrase(self) -> str: ...
-    @property
     def headers(self) -> Mapping[str, str]: ...
 
 
@@ -469,7 +468,9 @@ class HttpxHooks(HttpHooks):
     async def response_hook(self, response: HttpxResponseLike) -> None:
         # this message can be written to the eval log's transcript
         url = redact_url(str(response.request.url))
-        message = f'{response.request.method} {url} "{response.http_version} {response.status_code} {response.reason_phrase}" '
+        # the standard reason phrase: a server's own can repeat the request target
+        reason = httpx.codes.get_reason_phrase(response.status_code)
+        message = f'{response.request.method} {url} "{response.http_version} {response.status_code} {reason}" '
         logger.log(HTTP, message)
         # record status + Retry-After / x-ratelimit-reset-* for next retry classification
         request_id = response.request.headers.get(self.REQUEST_ID_HEADER, None)

@@ -191,7 +191,7 @@ Logs are often shared, so Inspect takes steps to keep credentials out of them. T
 
 Only the log is changed. The request goes to the model with the real value: a header shown as `Authorization: <redacted>` in a recorded model API call was sent as you gave it.
 
-Redaction is best effort. It goes by name alone, so a credential under another name is recorded as given. So is one in a URL's path, or in a query string that gives it no name (`?abc123`), and so is a dataset location that is not an HTTP URL (`sftp://user:password@host/data.csv`). So is the `extra_headers` argument of the `generate()` solver, which is recorded like any other solver argument. Logs written by earlier versions keep what they recorded.
+Redaction is best effort. It goes by name alone, so a credential under another name is recorded as given. So is one in a URL's path, or in a query string that gives it no name (`?abc123`), and so is a dataset location that is not an HTTP URL (`sftp://user:password@host/data.csv`, or a chained URL such as `simplecache::https://...`). So is the `extra_headers` argument of the `generate()` solver, which is recorded like any other solver argument. Logs written by earlier versions keep what they recorded.
 
 The surest way to keep a credential out of a log is to give it the way the model provider normally takes it, most often an environment variable such as `OPENAI_API_KEY` (see [Model Providers](providers.qmd)). A credential given that way is not among the arguments and configuration that a log records. Put a credential in a model argument, a header or a base URL only when the provider gives you no other way.
 
