@@ -108,7 +108,7 @@ from inspect_ai._util.working import (
     sample_working_time,
 )
 from inspect_ai.model._generate_overrides import generate_config_override_for_attempt
-from inspect_ai.model._retry import model_retry_config
+from inspect_ai.model._retry import AUTH_FAILURE_MAX_WAIT, model_retry_config
 from inspect_ai.tool import Tool, ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool
 from inspect_ai.tool._tool import ToolSource
@@ -121,10 +121,10 @@ from inspect_ai.util._limit import (
     UnmeteredCallError,
     check_limits,
     check_message_limit,
+    check_usage_reported,
     record_model_cost,
     record_model_usage,
     record_turn,
-    token_limit_tree,
     token_limit_usage,
     turn_count,
     under_cost_limit,
@@ -833,6 +833,44 @@ class ModelAPI(abc.ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not support native compaction."
         )
+
+    def _native_compaction_available(self) -> bool:
+        """Whether `compact()` makes a request for this model.
+
+        When False, `compact()` raises `NotImplementedError` without making a
+        request, and `Model.compact()` calls it without recording a
+        `ModelEvent`: `CompactionAuto` tries native compaction at every
+        compaction before it falls back. By default, whether the provider
+        overrides `compact()`; a provider whose `compact()` refuses some
+        models before sending anything overrides this too.
+        """
+        return getattr(self.compact, "__func__", None) is not ModelAPI.compact
+
+
+class CompactionNotApplied(NotImplementedError):
+    """A provider's compaction request succeeded but compacted nothing.
+
+    Raised by `ModelAPI.compact()` when the provider answered (and billed) the
+    request but its response holds no usable compaction, so `Model.compact()`
+    can record the response's usage before the error propagates.
+    """
+
+    def __init__(self, message: str, usage: ModelUsage | None) -> None:
+        super().__init__(message)
+        self.usage = usage
+
+
+class CompactionResponseUnusable(ValueError):
+    """A provider's compaction response was billed but holds no compaction.
+
+    A `ValueError`, as such a response raised before its usage was recorded,
+    so callers that catch `ValueError` still do. `Model.compact()` records the
+    response's usage before the error propagates.
+    """
+
+    def __init__(self, message: str, usage: ModelUsage | None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 def _check_remote_mcp_approval(tools: Sequence[ToolInfo]) -> None:
@@ -1581,9 +1619,11 @@ class Model:
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
+                    is_auth_failure=self.api.is_auth_failure,
                 ),
                 sample_waits=True,
                 wait=self.api.retry_wait(),
+                is_auth_failure=self.api.is_auth_failure,
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
@@ -1689,7 +1729,22 @@ class Model:
         Delegates to the model provider's native compaction API when available.
         Automatically tracks token usage and enforces token and cost limits.
         Once a token, cost or turn limit has been reached, the call is refused
-        before it reaches the provider. Compaction counts no turn.
+        before it reaches the provider. Compaction counts no turn. Under a
+        cost limit, compaction whose provider reports no usage fails.
+
+        Each attempt is recorded as a `ModelEvent` with `origin="compaction"`
+        (inside a scorer, approver or other region whose origin is fixed, the
+        region's origin), as a summary compaction's generate is, so the
+        transcript's model events account for the call's usage. The event's
+        output holds only usage and time: what the provider returned is not an
+        assistant turn, so it is left to the event's `call`, and readers that
+        rebuild the conversation from model events do not take it for one. A
+        response that compacted nothing (`CompactionNotApplied`, or
+        `CompactionResponseUnusable` for a response with no compaction) has its
+        usage recorded before the error propagates. A provider that cannot make
+        a native compaction request for the model (it does not implement
+        `ModelAPI.compact()`, or an OpenAI model is not on the Responses API)
+        makes no request and records no event.
 
         Args:
           input: Chat message input (if a `str` is passed it is converted to a `ChatUserMessage`).
@@ -1708,6 +1763,10 @@ class Model:
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
 
+        if not self.api._native_compaction_available():
+            # raises the provider's NotImplementedError
+            return await self.api.compact(input, tools, config, instructions)
+
         # provide max_tokens from the model api if required (same as generate)
         if config.max_tokens is None:
             config.max_tokens = self.api.max_tokens_for_config(config)
@@ -1720,7 +1779,26 @@ class Model:
         # Local import: model is imported very early and the pause gate is
         # only consulted per attempt (see wait_generate_dispatch's fast path).
         from inspect_ai._control.pause import wait_generate_dispatch
+        from inspect_ai._sentinel._scope import sentinel_scope
+        from inspect_ai.event._model import ModelEvent
+        from inspect_ai.hooks._hooks import emit_model_usage
+        from inspect_ai.hooks._legacy import send_telemetry_legacy
+        from inspect_ai.log._samples import (
+            cleared_retry_wait,
+            track_active_model_event,
+        )
         from inspect_ai.util._concurrency import get_or_create_semaphore
+
+        async def record_usage(usage: ModelUsage | None, elapsed: float) -> None:
+            record_and_check_model_usage(self, usage, role=self.role)
+            if usage is not None:
+                await emit_model_usage(
+                    model_name=str(self), usage=usage, call_duration=elapsed
+                )
+                await send_telemetry_legacy(
+                    "model_usage",
+                    json.dumps(dict(model=str(self), usage=usage.model_dump())),
+                )
 
         compact_sem = await get_or_create_semaphore(
             f"{model_name}_compact", 10, key, False
@@ -1739,9 +1817,11 @@ class Model:
                     functools.partial(
                         log_model_retry,
                         qualified_model_name=self.api.qualified_model_name,
+                        is_auth_failure=self.api.is_auth_failure,
                     ),
                     sample_waits=True,
                     wait=self.api.retry_wait(),
+                    is_auth_failure=self.api.is_auth_failure,
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
@@ -1749,29 +1829,86 @@ class Model:
             )
             async def _compact(
                 messages: list[ChatMessage],
-            ) -> tuple[list[ChatMessage], ModelUsage | None]:
+            ) -> tuple[list[ChatMessage], ModelOutput, float]:
                 await wait_generate_dispatch(self, slot)
                 await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
                 _check_limits_before_dispatch(self)
-                with self.api._client_requests.request(), attempts.attempt():
-                    return await self.api.compact(messages, tools, config, instructions)
 
-            from inspect_ai.log._samples import cleared_retry_wait
+                complete, event = self._record_model_interaction(
+                    input=messages,
+                    tools=tools,
+                    tool_choice="none",
+                    config=config,
+                    cache=None,
+                    # no placeholder assistant message: from its first
+                    # emission the event is not a turn, and a failed attempt
+                    # has no message
+                    pending_output=ModelOutput(model=str(self)),
+                )
+                assert isinstance(event, ModelEvent)
+                time_start = sample_clock()
+                calls: list[ModelCall] = []
+                try:
+                    with (
+                        trace_action(logger, "Model", f"compact ({str(self)})"),
+                        self.api._client_requests.request(),
+                        attempts.attempt(),
+                        track_active_model_event(event) as calls,
+                    ):
+                        compacted, usage = await self.api.compact(
+                            messages, tools, config, instructions
+                        )
+                        # a reply without usage under a cost limit fails the
+                        # attempt, as in generate()
+                        check_usage_reported(self, usage)
+                except Exception as ex:
+                    elapsed = sample_clock() - time_start
+                    billed = (
+                        ex.usage
+                        if isinstance(
+                            ex, (CompactionNotApplied, CompactionResponseUnusable)
+                        )
+                        else None
+                    )
+                    if billed is not None:
+                        event.output = ModelOutput(
+                            model=str(self), usage=billed, time=elapsed
+                        )
+                    call = calls[-1] if calls else None
+                    if call is not None:
+                        # a billed failure has the provider's response, which
+                        # alone doesn't mark the call failed; error calls are
+                        # logged whatever `log_model_api` keeps
+                        call.error = True
+                    complete(ex, call)
+                    if billed is not None:
+                        await record_usage(billed, elapsed)
+                    raise
+                except anyio.get_cancelled_exc_class():
+                    if event.pending:
+                        complete(RuntimeError("model call cancelled"), None)
+                    raise
+
+                elapsed = sample_clock() - time_start
+                output = ModelOutput(model=str(self), usage=usage, time=elapsed)
+                event.completed = datetime.now(timezone.utc)
+                event.working_time = elapsed
+                complete(output, calls[-1] if calls else None)
+                return compacted, output, elapsed
 
             # Call compact with retry handling
-            with cleared_retry_wait():
+            with cleared_retry_wait(), sentinel_scope("compaction", final=True):
                 try:
-                    compacted_messages, usage = await _compact(input)
+                    compacted_messages, output, elapsed = await _compact(input)
                 finally:
                     attempts.commit()
 
             # checked also without usage: a concurrent call may have taken a
             # limit past its budget
-            record_and_check_model_usage(self, usage, role=self.role)
-
-            return compacted_messages, usage
+            await record_usage(output.usage, elapsed)
+            return compacted_messages, output.usage
 
     async def _prepare_input(
         self,
@@ -1866,6 +2003,7 @@ class Model:
             cleared_retry_wait,
             track_active_model_event,
         )
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.model._model_config import model_args_without_auth
 
         input, tdefs, base_tools, tool_choice = prepared
@@ -1922,9 +2060,11 @@ class Model:
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
+                    is_auth_failure=self.api.is_auth_failure,
                 ),
                 sample_waits=True,
                 wait=self.api.retry_wait(),
+                is_auth_failure=self.api.is_auth_failure,
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
@@ -2094,6 +2234,9 @@ class Model:
                 # needs no price.
                 fetching = paused_call is not None and paused_call.fetching
                 _check_limits_before_dispatch(None if fetching else self)
+                # the response can compromise the process (eg. while the
+                # provider SDK parses it), so store what precedes the request
+                await store_boundary()
                 if idle_scope is not None:
                     assert stream_idle_timeout is not None
                     stream_observer.arm_stall_scope(idle_scope, stream_idle_timeout)
@@ -2137,6 +2280,11 @@ class Model:
             # The error that the latest `send_again` raised, if it raised one.
             # It replaces the first send's error as the attempt's error.
             sent_again_error: Exception | None = None
+            # What the latest `send_again` returned: the provider's reply to a
+            # paused call, where a sidecar's refusal output is not one.
+            sent_again_result: list[
+                ModelOutput | tuple[ModelOutput | Exception, ModelCall]
+            ] = []
 
             async def send_again() -> (
                 ModelOutput | tuple[ModelOutput | Exception, ModelCall]
@@ -2147,6 +2295,7 @@ class Model:
                 # earlier send's error.
                 nonlocal sent_again_error
                 sent_again_error = None
+                sent_again_result.clear()
                 # An operator's hard pause holds this send, as it holds an
                 # attempt's first send, because a person may answer while the
                 # pause is in effect.
@@ -2159,12 +2308,15 @@ class Model:
                     # has already ended if the provider returned its error
                     # without raising it.
                     with contextlib.ExitStack() as resend_scope:
-                        return await send(
-                            resend_scope,
-                            anyio.CancelScope()
-                            if stream_idle_timeout is not None
-                            else None,
-                        )
+                        sent_again_result[:] = [
+                            await send(
+                                resend_scope,
+                                anyio.CancelScope()
+                                if stream_idle_timeout is not None
+                                else None,
+                            )
+                        ]
+                        return sent_again_result[0]
                 except Exception as ex:
                     sent_again_error = ex
                     raise
@@ -2173,6 +2325,8 @@ class Model:
                     # this send
                     attempts.last_attempt = (time_start, sample_clock())
 
+            # whether the output is the provider's reply, not a sidecar's
+            from_provider = True
             with (
                 trace_action(logger, "Model", f"generate ({str(self)})"),
                 contextlib.ExitStack() as attempt_scope,
@@ -2223,6 +2377,7 @@ class Model:
                         raise
                     stream_observer.discard_partial_output()
                     result = refused
+                    from_provider = _is_sent_again(refused, sent_again_result)
                 except anyio.get_cancelled_exc_class():
                     # Cancellation is a BaseException, so the handler above
                     # misses it — but the event must not stay pending forever
@@ -2277,6 +2432,7 @@ class Model:
                 )
                 if refused is not None:
                     stream_observer.discard_partial_output()
+                    from_provider = _is_sent_again(refused, sent_again_result)
                     if isinstance(refused, tuple):
                         # The paused call's result, with the `ModelCall` of
                         # the send that returned it. The attempt ends when
@@ -2313,6 +2469,14 @@ class Model:
                     status_code=status_code_of(output),
                     provider_message=str(output),
                 ) from output
+
+            if from_provider:
+                try:
+                    check_usage_reported(self, output.usage, output._rejection)
+                except UnmeteredCallError as ex:
+                    stream_observer.discard_partial_output()
+                    complete(ex, call)
+                    raise
 
             output = derive_recorded_functions(output)
 
@@ -2415,7 +2579,8 @@ class Model:
         return model_output, event
 
     def should_retry(self, ex: BaseException) -> bool:
-        # refused before its request was sent, and refused again on a retry
+        # a call a cost limit cannot meter: refused before dispatch, or a
+        # reply without usage
         if isinstance(ex, UnmeteredCallError):
             return False
         # `str(self)` requires registry info, which a hand-constructed
@@ -2629,11 +2794,14 @@ class Model:
         # merge passed config
         return base_config.merge(config or GenerateConfig())
 
-    def _refuse_redacted_credentials(self, config: GenerateConfig) -> None:
+    def _refuse_redacted_credentials(
+        self, config: GenerateConfig, hint: str = ""
+    ) -> None:
         """Refuse to send requests with redacted credentials.
 
         Args:
             config: The config a request would be sent with.
+            hint: How to supply the credentials, added to the error.
 
         Raises:
             PrerequisiteError: If the config's `extra_headers`, or the base URL
@@ -2651,7 +2819,7 @@ class Model:
             names = ", ".join(dict.fromkeys(redacted))
             raise PrerequisiteError(
                 f"Model '{self}' can't send requests: its credentials are redacted "
-                f"({names}). Eval logs don't record credentials."
+                f"({names}). Eval logs don't record credentials.{hint}"
             )
 
     def _record_model_interaction(
@@ -2664,6 +2832,7 @@ class Model:
         output: ModelOutput | None = None,
         call: ModelCall | None = None,
         event_uuid: str | None = None,
+        pending_output: ModelOutput | None = None,
     ) -> tuple[
         Callable[[ModelOutput | Exception, ModelCall | None], None],
         BaseModel,
@@ -2686,7 +2855,7 @@ class Model:
             tools=tools,
             tool_choice=tool_choice,
             config=config,
-            output=output if output else ModelOutput.from_content(model, ""),
+            output=output or pending_output or ModelOutput.from_content(model, ""),
             cache=cache,
             call=call,
             pending=output is None,
@@ -2969,6 +3138,14 @@ async def _refused_or_complete(
         if isinstance(event, ModelEvent) and event.pending:
             complete_with_error()
         raise
+
+
+def _is_sent_again(
+    refused: ModelOutput | tuple[ModelOutput | Exception, ModelCall],
+    sent_again_result: list[ModelOutput | tuple[ModelOutput | Exception, ModelCall]],
+) -> bool:
+    """Whether a sidecar's result for a failed attempt is the provider's reply to a resend of a paused call, rather than a refusal output the sidecar produced."""
+    return bool(sent_again_result) and refused is sent_again_result[0]
 
 
 def _bridged() -> bool:
@@ -3683,6 +3860,7 @@ async def log_model_retry(
     model_name: str,
     retry_state: RetryCallState,
     qualified_model_name: str | None = None,
+    is_auth_failure: Callable[[Exception], bool] | None = None,
 ) -> None:
     from inspect_ai._util.retry import (
         retry_error_summary,
@@ -3704,7 +3882,15 @@ async def log_model_retry(
                 f" [{view.output_tokens_per_second:,.0f} out-tok/s, "
                 f"{view.retry_waits_active} in backoff]"
             )
-    level = logging.WARNING if retry_state.upcoming_sleep >= (60 * 20) else HTTP
+    # a key that stays refused: its waits stop at their cap, so warn from there
+    ex = retry_state.outcome.exception() if retry_state.outcome else None
+    auth_failure = (
+        is_auth_failure is not None
+        and isinstance(ex, Exception)
+        and is_auth_failure(ex)
+    )
+    warn_from = AUTH_FAILURE_MAX_WAIT if auth_failure else 60 * 20
+    level = logging.WARNING if retry_state.upcoming_sleep >= warn_from else HTTP
     logger.log(
         level,
         f"{prefix}-> {model_name} retry {retry_state.attempt_number} "
@@ -4076,14 +4262,21 @@ def init_model_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None
         model_usage_context_var.set({})
 
 
-def init_sample_model_usage() -> None:
-    sample_model_usage_context_var.set({})
+def init_sample_model_usage(
+    initial_usage: dict[str, ModelUsage] | None = None,
+) -> None:
+    sample_model_usage_context_var.set(
+        dict(initial_usage) if initial_usage is not None else {}
+    )
 
 
-def init_sample_model_data() -> None:
+def init_sample_model_data(
+    initial_model_usage: dict[str, ModelUsage] | None = None,
+    initial_role_usage: dict[str, ModelUsage] | None = None,
+) -> None:
     """Initialize all per-sample model accumulators (usage, role usage, fallbacks)."""
-    init_sample_model_usage()
-    init_sample_role_usage()
+    init_sample_model_usage(initial_model_usage)
+    init_sample_role_usage(initial_role_usage)
     init_sample_model_fallbacks()
 
 
@@ -4098,36 +4291,12 @@ def init_role_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:
         role_usage_context_var.set({})
 
 
-def init_sample_role_usage() -> None:
-    sample_role_usage_context_var.set({})
-
-
-_dispatch_guard: ContextVar[Callable[[], None] | None] = ContextVar(
-    "_dispatch_guard", default=None
-)
-
-
-@contextlib.contextmanager
-def dispatch_guard(check: Callable[[], None]) -> Iterator[None]:
-    """Run `check` before each provider dispatch made in this context.
-
-    `check` raises to refuse the dispatch. The checks of enclosing
-    `dispatch_guard()` contexts still run, first. They are all skipped while
-    token limits are suspended: approvers, reviewers and sentinels make their
-    model calls there, and those calls are not the guarded caller's own.
-    """
-    outer = _dispatch_guard.get()
-
-    def outer_then_check() -> None:
-        assert outer is not None
-        outer()
-        check()
-
-    token = _dispatch_guard.set(check if outer is None else outer_then_check)
-    try:
-        yield
-    finally:
-        _dispatch_guard.reset(token)
+def init_sample_role_usage(
+    initial_usage: dict[str, ModelUsage] | None = None,
+) -> None:
+    sample_role_usage_context_var.set(
+        dict(initial_usage) if initial_usage is not None else {}
+    )
 
 
 def _check_limits_before_dispatch(model: Model | None = None) -> None:
@@ -4136,8 +4305,7 @@ def _check_limits_before_dispatch(model: Model | None = None) -> None:
     A further call could only exceed a reached limit. Raises every reached
     limit (see `check_limits()`). Called on every attempt (a concurrent call
     can reach a limit while a retry waits), after the cache lookup (a cache
-    hit sends nothing, so it is never refused). Then runs the
-    `dispatch_guard()` checks, if any.
+    hit sends nothing, so it is never refused).
 
     Args:
         model: The model about to be called. When given, a call to a model
@@ -4155,9 +4323,6 @@ def _check_limits_before_dispatch(model: Model | None = None) -> None:
         UnmeteredCallError: If `model` has no cost data under a cost limit.
     """
     check_limits(raise_for_equal=True)
-    guard = _dispatch_guard.get()
-    if guard is not None and not token_limit_tree.is_suspended():
-        guard()
     if model is not None and under_cost_limit():
         message = unpriced_model_message(model)
         if message is not None:

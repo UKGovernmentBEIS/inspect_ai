@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import warnings
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
@@ -41,7 +42,7 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
-from typing_extensions import override
+from typing_extensions import Self, override
 
 from inspect_ai._util._async import current_async_backend, tg_collect
 from inspect_ai._util.async_bytes_reader import adapt_to_reader
@@ -112,6 +113,8 @@ from .recorder import SampleRecordKey, exclude_sample_fields, sample_read_exclus
 logger = getLogger(__name__)
 
 if TYPE_CHECKING:
+    from _typeshed import SupportsRichComparison, SupportsRichComparisonT
+
     from inspect_ai.log._recorders.buffer.history import SampleHistory
 
 
@@ -2403,6 +2406,7 @@ async def _read_config_updates_async(
 
 
 T = TypeVar("T")
+U = TypeVar("U")
 
 
 class _LazyLogData:
@@ -2420,6 +2424,10 @@ class _LazyLogData:
         from .._file import read_eval_log
 
         log = read_eval_log(self.location, header_only=False)
+        # The synchronous reader can re-enter asyncio. Another access may
+        # have loaded (and edited) these lists while this read was pending.
+        if self.loaded:
+            return
         if self.samples_list is not None:
             list.extend(self.samples_list, log.samples or [])
         if self.reductions_list is not None:
@@ -2430,19 +2438,27 @@ class _LazyLogData:
 class LazyList(list[T], Generic[T]):
     """A list subclass that defers loading until first access.
 
-    Used by ZipLogFile.close() to avoid deserializing all samples into memory
-    when the caller doesn't actually need them (which is the common case after
-    eval() returns).
+    Used by ZipLogFile.close() to avoid deserializing samples or reductions
+    until the caller reads or modifies the list.
+    Explicit base-class calls such as list.copy(x) bypass loading.
     """
+
+    # Pickle can populate list items before restoring instance attributes.
+    _lazy_data: _LazyLogData | None = None
 
     def __init__(self, lazy_data: _LazyLogData) -> None:
         super().__init__()
-        self._lazy_data: _LazyLogData | None = lazy_data
+        self._lazy_data = lazy_data
 
     def _ensure_loaded(self) -> None:
         if self._lazy_data is not None and not self._lazy_data.loaded:
             self._lazy_data.load()
             self._lazy_data = None
+
+    def _ensure_operands_loaded(self, other: object) -> None:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
 
     def __len__(self) -> int:
         self._ensure_loaded()
@@ -2459,6 +2475,23 @@ class LazyList(list[T], Generic[T]):
     def __getitem__(self, index: SupportsIndex | slice) -> T | list[T]:
         self._ensure_loaded()
         return super().__getitem__(index)
+
+    @overload
+    def __setitem__(self, index: SupportsIndex, value: T, /) -> None: ...
+    @overload
+    def __setitem__(self, index: slice, value: Iterable[T], /) -> None: ...
+    def __setitem__(
+        self, index: SupportsIndex | slice, value: T | Iterable[T], /
+    ) -> None:
+        self._ensure_loaded()
+        if isinstance(index, slice):
+            super().__setitem__(index, cast(Iterable[T], value))
+        else:
+            super().__setitem__(index, cast(T, value))
+
+    def __delitem__(self, index: SupportsIndex | slice, /) -> None:
+        self._ensure_loaded()
+        super().__delitem__(index)
 
     def __contains__(self, item: object) -> bool:
         self._ensure_loaded()
@@ -2477,20 +2510,52 @@ class LazyList(list[T], Generic[T]):
         return copy.deepcopy(list(self), memo)
 
     def __eq__(self, other: object) -> bool:
-        self._ensure_loaded()
-        if isinstance(other, LazyList):
-            other._ensure_loaded()
+        self._ensure_operands_loaded(other)
         return super().__eq__(other)
 
+    def __ne__(self, other: object, /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__ne__(other)
+
+    def __lt__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__lt__(other)
+
+    def __le__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__le__(other)
+
+    def __gt__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__gt__(other)
+
+    def __ge__(self, other: list[T], /) -> bool:
+        self._ensure_operands_loaded(other)
+        return super().__ge__(other)
+
     def __add__(self, other: list[Any]) -> list[Any]:
-        self._ensure_loaded()
-        if isinstance(other, LazyList):
-            other._ensure_loaded()
+        self._ensure_operands_loaded(other)
         return super().__add__(other)
 
     def __radd__(self, other: list[Any]) -> list[Any]:
         self._ensure_loaded()
         return other.__add__(list(self))
+
+    def __iadd__(self, other: Iterable[U], /) -> "LazyList[T | U]":
+        self._ensure_loaded()
+        return list.__iadd__(cast("LazyList[T | U]", self), other)
+
+    def __mul__(self, count: SupportsIndex, /) -> list[T]:
+        self._ensure_loaded()
+        return super().__mul__(count)
+
+    def __rmul__(self, count: SupportsIndex, /) -> list[T]:
+        self._ensure_loaded()
+        return super().__rmul__(count)
+
+    def __imul__(self, count: SupportsIndex, /) -> Self:
+        self._ensure_loaded()
+        return super().__imul__(count)
 
     def __copy__(self) -> list[T]:
         self._ensure_loaded()
@@ -2499,3 +2564,65 @@ class LazyList(list[T], Generic[T]):
     def __repr__(self) -> str:
         self._ensure_loaded()
         return super().__repr__()
+
+    def copy(self) -> list[T]:
+        self._ensure_loaded()
+        return super().copy()
+
+    @overload
+    def sort(
+        self: "LazyList[SupportsRichComparisonT]",
+        *,
+        key: None = None,
+        reverse: bool = False,
+    ) -> None: ...
+    @overload
+    def sort(
+        self, *, key: Callable[[T], "SupportsRichComparison"], reverse: bool = False
+    ) -> None: ...
+    def sort(
+        self,
+        *,
+        key: Callable[[T], "SupportsRichComparison"] | None = None,
+        reverse: bool = False,
+    ) -> None:
+        self._ensure_loaded()
+        super().sort(key=key, reverse=reverse)
+
+    def reverse(self) -> None:
+        self._ensure_loaded()
+        super().reverse()
+
+    def clear(self) -> None:
+        self._ensure_loaded()
+        super().clear()
+
+    def pop(self, index: SupportsIndex = -1, /) -> T:
+        self._ensure_loaded()
+        return super().pop(index)
+
+    def remove(self, value: T, /) -> None:
+        self._ensure_loaded()
+        super().remove(value)
+
+    def index(
+        self, value: T, start: SupportsIndex = 0, stop: SupportsIndex = sys.maxsize, /
+    ) -> int:
+        self._ensure_loaded()
+        return super().index(value, start, stop)
+
+    def count(self, value: T, /) -> int:
+        self._ensure_loaded()
+        return super().count(value)
+
+    def append(self, value: T, /) -> None:
+        self._ensure_loaded()
+        super().append(value)
+
+    def extend(self, values: Iterable[T], /) -> None:
+        self._ensure_loaded()
+        super().extend(values)
+
+    def insert(self, index: SupportsIndex, value: T, /) -> None:
+        self._ensure_loaded()
+        super().insert(index, value)

@@ -7,7 +7,7 @@ and published to PyPI and npm by GitHub Actions with trusted publishing.
 
 1. **PR titles set the version.** PRs are squash-merged and their titles follow
    Conventional Commits (enforced by `pr-title-lint.yml`). Since the last
-   release, any `fix`, `feat`, `perf` or `revert`, or any breaking change (`!`
+   release, any `fix`, `feat`, `perf`, `revert` or `security`, or any breaking change (`!`
    on any type, including `chore!:`), makes the next release a patch (0.3.x).
    Other types make no release on their own, except a commit whose message ends
    with a `Release-As: X.Y.Z` footer, which makes a release of that version. A
@@ -78,8 +78,8 @@ Release Please writes `CHANGELOG.md` and the GitHub Release notes from the
 squash-merged PR titles since the last release, as in `inspect_scout`. Each
 release adds a `## [X.Y.Z](compare link) (YYYY-MM-DD)` section below the
 `# Changelog` title, with an entry per commit (linking its PR and commit)
-grouped by type: `feat` under Features, `fix` under Bug Fixes, `perf` under
-Performance Improvements, `revert` under Reverts. Other types are hidden
+grouped by type: `security` under Security, `feat` under Features, `fix` under
+Bug Fixes, `perf` under Performance Improvements, `revert` under Reverts. Other types are hidden
 (`changelog-sections` in `.release-please-config.json`). Sections before
 0.3.279 were curated by hand and keep their format.
 

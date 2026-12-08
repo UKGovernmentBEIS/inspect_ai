@@ -50,10 +50,6 @@ from .._model_call import ModelCall, as_error_response
 from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
-    is_o_series_model,
     messages_to_openai,
     model_output_from_openai,
     needs_max_completion_tokens,
@@ -64,6 +60,13 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    TopEffort,
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._stream import model_stream_requested
@@ -689,6 +692,9 @@ class ModelInfo(ResponsesModelInfo):
         if self._supports_max_reasoning_effort is not None:
             return self._supports_max_reasoning_effort
         return supports_native_max_reasoning_effort(self.model_family)
+
+    def top_reasoning_effort(self) -> TopEffort:
+        return "max" if self.supports_max_reasoning_effort() else "xhigh"
 
     def reasons_by_default(self) -> bool:
         return reasons_by_default_model(self.model_family) and not self.is_gpt_5_chat()

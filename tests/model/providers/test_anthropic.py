@@ -41,14 +41,10 @@ from inspect_ai.model._providers._claude import (
 from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
     _content_list,
-    _is_claude_5,
 )
-from inspect_ai.model._providers.util import (
-    is_claude_fable_5_1_model,
-    is_claude_opus_5_5_model,
-    is_claude_sonnet_5_5_model,
-)
-from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
+from inspect_ai.solver import generate, use_tools
+from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo, code_execution, memory
+from inspect_ai.tool._tool_params import ToolParam, ToolParams
 
 
 @pytest.mark.anyio
@@ -2642,11 +2638,12 @@ async def test_anthropic_opus_5_disabled_thinking_effort_clamp_live() -> None:
         ("claude-fable-5-2", 128000),
         ("claude-opus-5-0", 128000),
         ("claude-sonnet-5-0", 128000),
-        # Non-opus 4.5 / 4.6+ (incl. 4.7 and future 4.x minor): 64k
+        # Non-opus 4.6+ (incl. 4.7 and future 4.x minor): 128k
+        ("claude-sonnet-4-6", 128000),
+        ("claude-sonnet-4-7", 128000),
+        ("claude-sonnet-4-8", 128000),
+        # Non-opus 4.5: 64k
         ("claude-sonnet-4-5", 64000),
-        ("claude-sonnet-4-6", 64000),
-        ("claude-sonnet-4-7", 64000),
-        ("claude-sonnet-4-8", 64000),
         ("claude-haiku-4-5", 64000),
         # Opus 4.0 / 4.1: 32k
         ("claude-opus-4-0", 32000),
@@ -2684,11 +2681,6 @@ def test_anthropic_max_tokens_caps(model_name: str, expected_cap: int) -> None:
 )
 def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     """Any claude-*-5 is a known frontier version, not 'latest'/unknown."""
-    from inspect_ai.model._providers.anthropic import (
-        _supports_code_interpreter,
-        _supports_memory,
-    )
-
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     model = parse_claude_model(api.model_family())
     assert model is not None and model.major == 5
@@ -2699,8 +2691,67 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     assert caps.mid_conversation_system
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)
-    assert _supports_memory(api.model_family()) is True
-    assert _supports_code_interpreter(api.model_family()) is True
+    assert caps.memory and caps.code_execution
+
+
+_CODE_EXECUTION_TOOL = ToolInfo(
+    name="code_execution",
+    description="Run code",
+    options={"providers": {"anthropic": {}}},
+)
+_MEMORY_TOOL = ToolInfo(
+    name="memory",
+    description="Remember",
+    parameters=ToolParams(
+        properties={
+            name: ToolParam(type="string")
+            for name in [
+                "command",
+                "file_text",
+                "insert_line",
+                "insert_text",
+                "new_path",
+                "new_str",
+                "old_path",
+                "old_str",
+                "path",
+                "view_range",
+            ]
+        }
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "model_name,service,code_tool,memory_tool",
+    [
+        ("claude-haiku-4-5", None, True, True),
+        ("claude-sonnet-5-5", None, True, True),
+        ("claude-3-7-sonnet-20250219", None, True, False),
+        ("claude-3-5-haiku-20241022", None, False, False),
+        ("claude-3-5-haiku-latest", None, False, False),
+        # a hosting prefix or a label names the same release
+        ("anthropic.claude-sonnet-4-v1:0", None, True, True),
+        ("my-team-claude-sonnet-4-5", None, True, True),
+        # Bedrock rejects the code execution tool, and takes the memory tool
+        # from Claude 4.6
+        ("global.anthropic.claude-sonnet-5-5", "bedrock", False, True),
+        ("us.anthropic.claude-opus-4-6-v1", "bedrock", False, True),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", False, False),
+        ("us.anthropic.claude-opus-4-1-20250805-v1:0", "bedrock", False, False),
+        # a name that is no known release gets neither
+        ("claude-opus-6", None, False, False),
+        ("gpt-4o", None, False, False),
+    ],
+)
+def test_native_code_execution_and_memory_tools(
+    model_name: str, service: str | None, code_tool: bool, memory_tool: bool
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    api.service = service
+    offered = api.code_execution_tool_param(_CODE_EXECUTION_TOOL) is not None
+    assert offered is code_tool
+    assert (api.memory_tool_param(_MEMORY_TOOL) is not None) is memory_tool
 
 
 # ---------------------------------------------------------------------------
@@ -2792,6 +2843,17 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _reads_as(api: AnthropicAPI, lines: set[str], minor: int) -> bool:
+    """Whether the model is read as a Claude 5 release of `lines` at `minor` or later."""
+    model = parse_claude_model(api.model_family())
+    return (
+        model is not None
+        and model.major == 5
+        and model.line in lines
+        and (model.minor or 0) >= minor
+    )
+
+
 @pytest.mark.parametrize(
     "model_name,expected",
     [
@@ -2819,9 +2881,12 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
         ("claude-fable-5-20260609", False),
     ],
 )
-def test_is_claude_fable_5_1_model(model_name: str, expected: bool) -> None:
+def test_anthropic_fable_or_mythos_5_1_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_fable_5_1_model(api.model_family()) is expected
+    assert _reads_as(api, {"fable", "mythos"}, 1) is expected
+    assert (api.resolved_tool_choice("any") == "auto") is expected
 
 
 @pytest.mark.parametrize(
@@ -2879,13 +2944,14 @@ def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
         ("claude-opus-5-20260922", False),
     ],
 )
-def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
+def test_anthropic_opus_5_5_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_opus_5_5_model(api.model_family()) is expected
-    if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        assert _is_claude_5(api.model_family()) is True
-        assert is_claude_fable_5_1_model(api.model_family()) is False
+    assert _reads_as(api, {"opus"}, 5) is expected
+    # two of the other rows reject it as their own releases
+    rejects = expected or model_name in ("claude-sonnet-5-5", "claude-fable-5-1")
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -2912,13 +2978,14 @@ def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
         ("claude-sonnet-5-20260629", False),
     ],
 )
-def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
+def test_anthropic_sonnet_5_5_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_sonnet_5_5_model(api.model_family()) is expected
-    if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        assert _is_claude_5(api.model_family()) is True
-        assert is_claude_opus_5_5_model(api.model_family()) is False
+    assert _reads_as(api, {"sonnet"}, 5) is expected
+    # Opus 5.5 rejects it as its own release
+    rejects = expected or model_name == "claude-opus-5-5"
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -2945,15 +3012,10 @@ def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
 )
 def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    model = parse_claude_model(api.model_family())
-    assert model is not None
-    is_haiku_5_5 = (model.line, model.major) == ("haiku", 5) and (model.minor or 0) >= 5
-    assert is_haiku_5_5 is expected
-    if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        assert _is_claude_5(api.model_family()) is True
-        assert is_claude_sonnet_5_5_model(api.model_family()) is False
-        assert is_claude_opus_5_5_model(api.model_family()) is False
+    assert _reads_as(api, {"haiku"}, 5) is expected
+    # Haiku 5.5 takes a forced tool choice; Sonnet 5.5 is the one row that doesn't
+    rejects = model_name == "claude-sonnet-5-5"
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -3073,7 +3135,7 @@ def test_anthropic_fable_5_1_binding_applies_without_thinking_blocks() -> None:
         "claude-opus-4-9",
         "claude-sonnet-4-9",
         # a Claude 4 name whose version can't be read
-        "claude-opus-4.8",
+        "claude-opus-4x",
     ],
 )
 def test_anthropic_thinking_block_binding_unrecognised_model(model_name: str) -> None:
@@ -3816,6 +3878,48 @@ async def test_anthropic_sonnet_4_6_bedrock_live() -> None:
 
 
 @pytest.mark.anyio
+@skip_if_no_bedrock
+async def test_anthropic_code_execution_bedrock_live() -> None:
+    """Bedrock returns a 400 for the native code execution tool, so it is not sent."""
+    model = get_model(
+        "anthropic/bedrock/global.anthropic.claude-sonnet-5-5",
+        config=GenerateConfig(max_tokens=1024),
+    )
+    response = await model.generate(
+        input="Use your code execution tool to add 435678 and 23457.",
+        tools=[code_execution()],
+    )
+    assert response.message.tool_calls or response.completion
+
+
+@skip_if_no_bedrock
+def test_anthropic_memory_bedrock_live() -> None:
+    """Bedrock takes the native memory tool for Claude 4.6."""
+    log = eval(
+        Task(
+            dataset=[
+                Sample(
+                    input="Use your memory tool to create /memories/note.txt containing the word blue."
+                )
+            ],
+            solver=[use_tools(memory()), generate()],
+        ),
+        model="anthropic/bedrock/us.anthropic.claude-sonnet-4-6",
+        max_tokens=1024,
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    tools = call.request["tools"]
+    assert isinstance(tools, list)
+    assert any(
+        isinstance(tool, dict) and tool.get("type") == "memory_20250818"
+        for tool in tools
+    )
+
+
+@pytest.mark.anyio
 @skip_if_no_vertex
 async def test_anthropic_sonnet_4_6_vertex_live() -> None:
     """Vertex generate and count_tokens accept the SDK's API version."""
@@ -3958,7 +4062,7 @@ async def _check_forced_tool_choice_with_reasoning(model_str: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# max_tokens default-bump for xhigh / max effort (migration-guide ≥64k floor)
+# max_tokens default for xhigh / max effort (the model's output limit)
 # ---------------------------------------------------------------------------
 
 
@@ -3969,27 +4073,42 @@ async def _check_forced_tool_choice_with_reasoning(model_str: str) -> None:
         ("claude-opus-4-7", {"reasoning_effort": "low"}, 32000 + 4096),
         ("claude-opus-4-7", {"reasoning_effort": "medium"}, 32000 + 10000),
         ("claude-opus-4-7", {"reasoning_effort": "high"}, 32000 + 16000),
-        # reasoning_effort xhigh / max → 64k via dict bump (migration guide floor)
-        ("claude-opus-4-7", {"reasoning_effort": "xhigh"}, 64000),
-        ("claude-opus-4-7", {"reasoning_effort": "max"}, 64000),
-        # standalone effort xhigh / max → 64k via post-bump floor
-        ("claude-opus-4-7", {"effort": "xhigh"}, 64000),
-        ("claude-opus-4-7", {"effort": "max"}, 64000),
+        # reasoning_effort xhigh / max → the model's 128k output limit
+        ("claude-opus-4-7", {"reasoning_effort": "xhigh"}, 128000),
+        ("claude-opus-4-7", {"reasoning_effort": "max"}, 128000),
+        # standalone effort xhigh / max → the same
+        ("claude-opus-4-7", {"effort": "xhigh"}, 128000),
+        ("claude-opus-4-7", {"effort": "max"}, 128000),
         # standalone effort low/medium/high: no bump (just the 32k base)
         ("claude-opus-4-7", {"effort": "high"}, 32000),
-        # opus-4-0 caps at 32k even when xhigh requested (cap wins over floor)
+        # opus-4-0 has no xhigh: the 64k floor applies, capped at its 32k limit
         ("claude-opus-4-0", {"effort": "xhigh"}, 32000),
-        # sonnet-4-7 (non-opus, 64k cap) with xhigh effort → 64k
-        ("claude-sonnet-4-7", {"effort": "xhigh"}, 64000),
+        # sonnet-4-7 (non-opus) with xhigh effort → 128k
+        ("claude-sonnet-4-7", {"effort": "xhigh"}, 128000),
     ],
 )
-def test_anthropic_max_tokens_xhigh_max_floor(
+def test_anthropic_max_tokens_xhigh_max_effort(
     model_name: str, config_kwargs: dict, expected: int
 ) -> None:
-    """xhigh/max effort should default max_tokens to ≥64k per the migration guide."""
+    """A request at xhigh/max effort defaults max_tokens to the model's output limit."""
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     config = GenerateConfig(**config_kwargs)
     assert api.max_tokens_for_config(config) == expected
+
+
+@skip_if_no_anthropic
+def test_anthropic_max_effort_default_max_tokens_live() -> None:
+    """The API accepts the output limit Inspect asks for at max effort."""
+    log = eval(
+        Task(dataset=[Sample(input="Say hello.")]),
+        model="anthropic/claude-sonnet-4-6",
+        reasoning_effort="max",
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    assert call.request["max_tokens"] == 128000
 
 
 async def test_anthropic_container_replayed_after_client_tool_call() -> None:
@@ -5441,12 +5560,80 @@ def test_anthropic_text_editor_tool_version(
 
 
 @pytest.mark.parametrize(
+    "model,thinking_first",
+    [
+        # Claude 3 has no interleaved thinking, so its thinking goes first
+        ("claude-3-7-sonnet-20250219", True),
+        ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", True),
+        ("claude-3.7-sonnet", True),
+        ("claude-sonnet-4-5", False),
+        ("claude-opus-5", False),
+        ("gpt-5", False),
+        (None, False),
+    ],
+)
+async def test_anthropic_claude_3_message_replays_thinking_first(
+    model: str | None, thinking_first: bool
+) -> None:
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    message = ChatMessageAssistant(
+        content=[
+            ContentText(text="answer"),
+            ContentReasoning(reasoning="sig", summary="thought"),
+            ContentText(text="more"),
+        ],
+        model=model,
+    )
+    blocks = await assistant_message_block_params(message)
+    assert (blocks[0]["type"] == "thinking") is thinking_first
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["claude-3-7-sonnet-20250219", "us.anthropic.claude-3-7-sonnet-20250219-v1:0"],
+)
+async def test_anthropic_claude_3_message_keeps_its_first_thinking_block_first(
+    model: str,
+) -> None:
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    message = ChatMessageAssistant(
+        content=[
+            ContentReasoning(reasoning="sig", summary="thought"),
+            ContentReasoning(reasoning="", redacted=True, signature="data"),
+            ContentText(text="answer"),
+        ],
+        model=model,
+    )
+    blocks = await assistant_message_block_params(message)
+    assert [block["type"] for block in blocks] == [
+        "thinking",
+        "redacted_thinking",
+        "text",
+    ]
+
+
+@pytest.mark.parametrize(
     "model_name,expected",
     [
         # a listed release is looked up under its own name
         ("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
         ("claude-opus-4-8", "anthropic/claude-opus-4-8"),
         ("claude-3-7-sonnet-20250219", "anthropic/claude-3-7-sonnet-20250219"),
+        # ... written as the model database has it
+        ("claude-opus-4.8", "anthropic/claude-opus-4-8"),
+        ("claude-sonnet-4.5", "anthropic/claude-sonnet-4-5"),
+        ("claude-4-sonnet-20250514", "anthropic/claude-sonnet-4-0-20250514"),
+        ("claude-3.7-sonnet", "anthropic/claude-3-7-sonnet"),
     ],
 )
 def test_anthropic_input_tokens_name_for_listed_release(
@@ -5454,3 +5641,45 @@ def test_anthropic_input_tokens_name_for_listed_release(
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert api.input_tokens_name() == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,thinking_type",
+    [
+        # dotted versions, as gateways such as OpenRouter write them
+        ("claude-sonnet-4.5", "enabled"),
+        ("claude-opus-4.1", "enabled"),
+        ("claude-3.7-sonnet", "enabled"),
+        ("claude-sonnet-4.6", "adaptive"),
+        # Claude 4 names that put the version first
+        ("claude-4-sonnet-20250514", "enabled"),
+        ("claude-4.5-sonnet", "enabled"),
+        ("claude-4-sonnet-thinking", "enabled"),
+        # any capitalization, as in an Azure deployment name
+        ("Claude-4-0-Sonnet-2411", "enabled"),
+        # Claude 3.5 has no thinking
+        ("claude-3.5-sonnet", None),
+        # a two-digit minor is a 4.x release newer than any listed, not 4.1
+        ("claude-opus-4-10", "adaptive"),
+    ],
+)
+def test_anthropic_reads_dotted_and_version_first_names(
+    model_name: str, thinking_type: str | None
+) -> None:
+    """Each name gets the thinking its release takes.
+
+    The dotted and version-first names of Claude 4.5 and earlier got adaptive
+    thinking, which those releases reject.
+    """
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    config = GenerateConfig(max_tokens=32_000, reasoning_effort="high")
+    params, _e, _h, _b = api.completion_config(config)
+    assert params.get("thinking", {}).get("type") == thinking_type
+
+
+def test_anthropic_version_first_name_keeps_its_line() -> None:
+    """Opus 4 has a 32,000-token output limit, which the other Claude 4 lines don't."""
+    api = AnthropicAPI(model_name="claude-4-opus-20250514", api_key="test-key")
+    assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 32_000
+    api = AnthropicAPI(model_name="claude-4-sonnet-20250514", api_key="test-key")
+    assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48_000
