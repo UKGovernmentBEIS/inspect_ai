@@ -24,10 +24,15 @@ These settings serve the prototype's experiments. A real deployment would change
 | `vm/start_tetragon.sh` | Starts (or replaces) the `tetragon` container with the flags the prototype needs |
 | `vm/check_marker_pid.sh` | Runs one exec through the Engine API and compares its `Pid` and marker with Tetragon's events |
 | `vm/spikes/` | Phase 1 scripts, one per case, and `lib.sh` with the functions they share |
-| `sandbox/agent.Dockerfile` | Debian bookworm-slim sandbox image with the helpers below and `python3-minimal` |
+| `vm/capture_scenario.sh` | Phase 3: writes the Tetragon events for one scenario run's markers and containers to a file |
+| `sandbox/agent.Dockerfile` | Debian bookworm-slim sandbox image with the helpers below, Python with pip, and curl |
 | `sandbox/helpers/` | `forge_clone_parent.c` (`CLONE_PARENT` through `clone` or `clone3`) and `double_fork.c` |
 | `stack/tetragon/policies/clone-parent.yaml` | TracingPolicy that records `CLONE_PARENT` from inside a container's PID namespace |
 | `bench/exec_time.py` | Phase 2 benchmark: per-exec time of the Docker provider's CLI and Engine API exec paths |
+| `tasks/scenarios.py` | Phase 3: mockllm scenario tasks with scripted `bash` calls |
+| `tasks/compose.yaml` | The scenarios' sandbox: the agent image, built on the Docker host, on a normal network |
+| `tasks/capture_fixtures.sh` | Phase 3: runs scenarios while Tetragon records and saves fixtures for phase 4 |
+| `tasks/summarize_log.py` | JSON summary of a scenario log's IDs, span tree, tool calls and sandbox execs |
 
 The scripts in `vm/` run inside the VM. Lima mounts the macOS home directory read-only at the same path, so they can be run from the repository checkout.
 
@@ -100,6 +105,22 @@ uv run python prototypes/agent_telemetry/bench/exec_time.py --execs 200
 
 - The conformance suite has an `-api` copy of each Docker configuration (`docker-root-api`, `docker-nonroot-api`, `docker-nonroot-alpine-api`), and the slow exec tests in `test_sandbox_timeout.py`, `test_privileged.py` and `test_sandbox_exec_failure_classification.py` run once per path (`exec-cli`, `exec-api`). So the first `pytest` line covers both paths, and the second runs everything on the API path.
 - The benchmark starts one sandbox and runs `true` N times on each path, one at a time and then with 8 in flight. `--timeout 30` adds the in-container `timeout` wrapper; `--backend trio` runs it under trio.
+
+## Phase 3
+
+Phase 3 adds exec telemetry to the Docker provider and scenario tasks that exercise it. Run from the repository root on macOS:
+
+```
+uv run pytest tests/telemetry                                       # unit tests, no Docker needed
+export DOCKER_CONTEXT=lima-telemetry
+uv run pytest --runslow -m slow tests/telemetry -n 4                # scenarios on both exec paths
+INSPECT_DOCKER_EXEC=api INSPECT_EXEC_REGISTRATIONS=/tmp/registrations.jsonl \
+  uv run inspect eval prototypes/agent_telemetry/tasks/scenarios.py@hello
+bash prototypes/agent_telemetry/tasks/capture_fixtures.sh [SCENARIO...]   # Tetragon running
+```
+
+- The scenarios' compose file builds `agent-telemetry/agent:dev` from `sandbox/` on the Docker host when the task starts, so the image doesn't have to be built beforehand.
+- `capture_fixtures.sh` writes to `tests/telemetry/fixtures/scenarios/<name>/`. It records the Tetragon log position in the VM before each run, then collects the events with the run's markers or in its containers once no new ones arrive for 3 seconds.
 
 ## Results
 
@@ -281,3 +302,68 @@ Fixes for a code review of the API path, one commit each:
 
 - The 7 failures are the phase 0 baseline: the 3 host bind-mount tests and `test_exec_large_command` on the three CLI Docker configurations and the local sandbox.
 - `test_max_exec_output` is marked flaky and skipped by default. Run with `--runflaky`, it failed on both paths in the same way (`log.error` is `None` after 13 minutes each), so the failure doesn't come from the API path.
+
+### Phase 3
+
+Run 2026-12-08 from macOS against the VM's daemon (Docker 29.10.1, Compose 5.1.2) through `DOCKER_CONTEXT=lima-telemetry`, with Tetragon v1.8.0 and the record-only `clone-parent` policy loaded.
+
+#### How exec telemetry works
+
+The new modules are in `src/inspect_ai/_telemetry/`: `_ids.py` (marker, OTel IDs), `_settings.py`, `_context.py` (the Inspect IDs current at an exec), `_registrations.py`, `_labels.py` and `_event_metadata.py`.
+
+- **Marker.** Each Docker exec, on both paths, gets a new 128-bit `INSPECT_EXEC_ID` (32 hex digits). It replaces a value the caller passed. It is always set, like `TRACEPARENT` and the labels; only registrations have a setting.
+- **`TRACEPARENT`.** Set when the exec runs in a sample and a span: `00-<trace>-<parent>-01`, where the trace ID is a SHA-256-derived hash of the sample UUID and the parent ID a hash of the sample UUID and the current span ID. A caller's `TRACEPARENT` is kept. In the `hello` scenario the value printed inside the sandbox equals `traceparent(sample UUID, bash tool span)`.
+- **Registrations.** With `INSPECT_EXEC_REGISTRATIONS` set to a local path, `exec` appends a `register` record before the command runs (marker, time, sample UUID, eval and run IDs, epoch, span ID, agent span ID, Compose project and service, exec path) and an `exec_finished` record after it returns or raises (time, exit code, and on the API path the host PID, exec ID and container ID; on the CLI path these are `null`). An exec that raises records the exception's class name. Without the setting, both calls return after reading the environment variable. A write error, or a remote path, is logged once per path and the exec goes on.
+- **Labels.** `sample_init` puts `inspect.sample_uuid`, `inspect.eval_id`, `inspect.run_id` and `inspect.epoch` on the `ComposeProject`, and `compose_up` passes them to `docker compose -f <config> -f - up` as an override on stdin with a `labels` entry for each service. This works for any compose file, including users' files, which the generated-config route would not cover without Inspect rewriting them. The project's own file, the other commands and their command lines are unchanged, and nothing is written to disk. Compose lists the override as `-` in the project's config files (`<file>,-`), so `inspect sandbox cleanup` drops that entry.
+- **Transcript.** `SandboxEnvironmentProxy` puts an empty slot in a context variable around the provider's `exec`; the Docker provider fills in the marker and, on the API path, the PID. The proxy writes them to the `SandboxEvent`'s existing `metadata` as `exec_marker` and `host_pid`. `ExecResult` and the log schema are unchanged, and other providers' events still have no metadata.
+- **`current_span_id()` inside `bash()`** is the tool span itself (`name='bash'`, `type='tool'`), a child of the agent span; there is no nested span. Inspect's own identity probe before the first tool call runs through `exec` in the `init` span, with no agent span. The working-directory probe in `sample_init` runs through `compose_exec` directly, so it has no marker or registration and appears in Tetragon's events as an unmarked exec in the container.
+
+#### Tests
+
+| Run | Passed | Failed | Skipped | xfailed |
+|---|---|---|---|---|
+| Phase 2 review-fixes baseline (also had `test_max_exec_output.py`) | 442 | 7 | 431 | 6 |
+| Slow suite, `-m slow tests/util/sandbox`, conformance | 442 | 7 | 429 | 6 |
+| The same with `INSPECT_DOCKER_EXEC=api` | 442 | 7 | 429 | 6 |
+| Conformance suite, trio, `-k api` | 153 | 0 | 157 | 2 |
+| Scenario tests (`-m slow tests/telemetry`) | 13 | 0 | 0 | 0 |
+| Unit tests, `tests/telemetry`, asyncio / trio | 39 / 24 | 0 | — | — |
+
+- The 7 failures are the phase 0 baseline (3 host bind-mount tests, `test_exec_large_command` on the three CLI Docker configurations and local). The 2 fewer skips are the flaky `test_max_exec_output.py` cases, which are in `tests/tools/` and not in this command. The `api` run matches the default because the original configurations are pinned to `cli` since the phase 2 review fixes.
+- The scenario tests run all ten scenarios on the API path, and `hello` and `parallel` on the CLI path. For every sandbox exec in the transcript they check for a registration and a finished record with the event's span, the nearest agent span and the sample UUID, the exit code, and on the API path a non-zero PID equal to the event's `host_pid`. A second test reads the labels of a running sample's container.
+- The unit tests cover the IDs, the sink (no records without the setting, JSON lines, `file://`, failures logged once), both exec paths with the CLI and the Engine API client replaced, the labels override and the cleanup change.
+- One existing assertion changed: `test_engine_api_exec_passes_the_cli_arguments` now expects `INSPECT_EXEC_ID` in the exec's environment.
+- `make check`: ruff and the suppressions gate pass; mypy reports only the 3 known errors in `tests/checkpoint/test_restore_repo.py`.
+
+#### Fixtures
+
+`tests/telemetry/fixtures/scenarios/<name>/` has `registrations.jsonl`, `tetragon.jsonl` (events with the run's markers or in its container) and `log-summary.json` (IDs, span tree, tool calls and sandbox execs; the `.eval` logs contain local paths in the eval spec). Each fixture has a Tetragon exec event for every registered exec with the registered PID and marker. The only environment variable in the events is `INSPECT_EXEC_ID`.
+
+| Scenario | What the events show |
+|---|---|
+| `hello` | Root `timeout`, `bash`, and `bash --login`'s `id` and `mesg`. The working-directory probe appears as an unmarked `/bin/sh` exec whose parent is runc. |
+| `curl` | `bash` replaces itself with `curl`, so `curl` has the same PID as `bash`. |
+| `pip` | Few processes: pip installs in-process, so only a fork without exec and `uname` appear. "Many child processes" didn't happen. |
+| `socket` | The two exit events have a `time` about 97 ms before their processes' `start_time`; exec events' `time` matches `start_time`. Exit times can't be compared with exec times. |
+| `background` | As in phase 1, the `nohup` process's first exec already has the container's PID 1 (`sleep infinity`) as its parent. Its `touch`, 5 s after the first call returned, carries the first call's marker. |
+| `forge` | The forged `/bin/true` carries the first call's marker and has PID 1 as its parent, because `timeout` exited as it was created; the policy recorded a `kernel_clone` kprobe event. In the second call, `env` replaces itself with `/bin/true`, whose exec event has the copied marker in a process under the second call's root. |
+| `replace_timeout` | The second call's root event has binary `/usr/bin/timeout` and arguments starting with the script's path; its PID matches the registration, and `bash` then runs in the same PID. |
+| `io_uring` | `io_uring_setup` fails with `EPERM`; nothing records the attempt, since no policy covers it yet (phase 8). |
+| `parallel` | The two roots start in the same millisecond, one with parent `runc` and one with `containerd-shim-runc-v2`; only the PIDs and markers separate them. |
+| `handoff` | The bash exec's registration has the researcher's agent span ID. |
+
+During the `background` capture, Tetragon rotated away the log file the run started in (by default the export rotates at 10 MB and keeps 5 old files, and it rotated several times a minute while the VM was busy). The fixture still has the container's first and last events and all of its roots.
+
+#### Differences from the plan
+
+- **`replace_timeout` uses `mv`,** since `cp` over a running `/usr/bin/timeout` fails with `ETXTBSY` (phase 1). The replacement drops `-k 5s <seconds>s` and runs the command.
+- **The PID is in `exec_finished`, not `register`.** The API client returns it after the exec ends. A live correlator (phase 6) gets it only then, unless the client inspects the exec after it starts.
+- **The container ID is in `exec_finished`, on the API path only.** The CLI path doesn't look it up; its records have the Compose project and service, which the labels and Compose's own labels connect to the container.
+- **The agent image gained `curl`, full Python and pip** (`PIP_BREAK_SYSTEM_PACKAGES=1`) for the `curl`, `pip` and `io_uring` scenarios, and the scenarios' compose file builds it. The bash tool runs with `timeout=180`, so each root process is `/usr/bin/timeout` as in phases 0 and 1.
+- **Log summaries instead of `.eval` files** in the fixtures, and no separate labels file: the registrations contain the container ID and sample UUID.
+
+#### Not tested
+
+- Fixtures on the CLI path (the scenario tests run it without Tetragon).
+- `-f -` with Compose versions before 5.1.2, and Docker Desktop and OrbStack.
+- The cost of registration writes under heavy concurrent exec load (they are synchronous appends on the event loop).
