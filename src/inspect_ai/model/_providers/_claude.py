@@ -409,7 +409,7 @@ _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
 _CLAUDE_5_UNLISTED = _MYTHOS_5_1
 
 UNPLACED_CLAUDE_4 = _CLAUDE_4_UNLISTED
-"""What the native provider assumes of a Claude 4 name whose version it can't read.
+"""What the providers assume of a Claude 4 name whose version they can't read.
 
 `claude-opus-4x` is one. It is treated as an unlisted 4.x minor.
 """
@@ -426,7 +426,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     mid_conversation_system=True,
     unknown_release=True,
 )
-"""What the native provider assumes of a name that is no Claude 3, 4 or 5 release.
+"""What the providers assume of a name that is no Claude 3, 4 or 5 release.
 
 It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
@@ -436,7 +436,7 @@ model doesn't support. It is also assumed to bind thinking blocks.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
-"""What the native provider assumes of a name with no `claude-<letter>` in it.
+"""What the providers assume of a name with no `claude-<letter>` in it.
 
 A compatible endpoint serving another model is one. It gets no binding
 opt-in, because the opt-in sends a `thinking` setting.

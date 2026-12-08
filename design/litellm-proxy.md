@@ -1001,7 +1001,9 @@ or `claude`, `gemini`, `grok`, or an OpenAI model name), and for Claude:
   (not `none`), the provider sends `thinking: {type: adaptive, display:
   summarized}` (`-M thinking_display=omitted`), which LiteLLM forwards as is
   for adaptive models, so it has no effect on 1.104. It is sent only for
-  Claude 4.6+ by family (`claude_thinks_adaptively`; codenames count):
+  Claude 4.6+ by family (`claude_thinks_adaptively`, which reads the Claude
+  table in `_claude.py`; names it lists no release for, such as codenames
+  and `-latest` Claude 4 aliases, count):
   for a model LiteLLM does not treat as adaptive, 1.104 replaces the
   effort's thinking budget with a fixed 2048. It is still sent for a codename
   whose `base_model` is Claude 4.6+, since effort alone already gets the
