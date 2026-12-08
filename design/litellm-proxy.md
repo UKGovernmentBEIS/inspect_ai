@@ -295,7 +295,10 @@ completions worked.
 **LiteLLM bugs (reported upstream; not worked around):**
 6. **Streaming Responses with Anthropic doubles the thinking text**
    ([#43010](https://github.com/BerriAI/litellm/issues/43010)) in
-   `encrypted_content`. Anthropic accepts the doubled text; with Claude 4+ the
+   `encrypted_content`. LiteLLM closed it on 2026-10-03 and 1.106 has the
+   fix; the Responses path still does not stream to Anthropic by default
+   (see §9).
+   Anthropic accepts the doubled text; with Claude 4+ the
    reasoning state travels in the signature, so the impact is likely small.
    The same join runs over every block of a message, so interleaved thinking
    may merge text between blocks (not verified).
@@ -699,8 +702,9 @@ deployments.
   `model_info=False`. A failure at construction stops an eval at startup
   rather than partway through a run. LiteLLM's `{"error": {"message"}}` text
   is shown when present. A proxy without a database cannot check virtual
-  keys and answers any key but the master key with `400 No connected db.`;
-  one with a database returns 401, which the error reports as a rejected key.
+  keys and answers any key but the master key with `400 No connected db.`
+  (LiteLLM up to 1.110) or 401 (from 1.112); one with a database returns
+  401. The error reports a 401 as a rejected key.
 - The `get_model_info()` dummy-key path already catches exceptions and returns
   None, so it is unaffected.
 - The fetch blocks the event loop once per (base URL, key) per process when

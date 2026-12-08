@@ -302,9 +302,13 @@ def test_litellm_proxy_model_info_unknown_key(
             base_url=litellm_proxy.base_url,
             api_key="sk-wrong-key",
         )
-    # the test proxy has no database, so it cannot check keys other than the
-    # master key (a proxy with one returns 401)
-    assert "HTTP 400: No connected db." in str(ex.value.message)
+    # the test proxy has no database to check keys other than the master key:
+    # LiteLLM answers 401 from 1.112, and 400 up to 1.110
+    message = str(ex.value.message)
+    assert (
+        "HTTP 401; the proxy rejected the API key" in message
+        or "HTTP 400: No connected db." in message
+    )
 
 
 @skip_if_no_openai_package
