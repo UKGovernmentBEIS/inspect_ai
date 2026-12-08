@@ -207,7 +207,11 @@ async def write_recovered_eval_log(
     # (only the authoritative ones: a seeded record the buffer supersedes is
     # left out, its key written from the buffer below)
     if crashed.sample_entries:
-        journaled = {_sample_filename(s.id, s.epoch): s for s in crashed.summaries}
+        # a summary that is not a completed sample's (as Inspect journaled
+        # them before 0.3.93, without usage) cannot stand for its member
+        journaled = {
+            _sample_filename(s.id, s.epoch): s for s in crashed.summaries if s.completed
+        }
         async with AsyncFilesystem() as fs:
             reader = AsyncZipReader(fs, crashed.location, verify_crc=True)
             for entry_name in crashed.sample_entries:
@@ -225,8 +229,7 @@ async def write_recovered_eval_log(
                     else None
                 )
                 if journal_summary is None or copied is None:
-                    sample = await read_flushed_sample(reader, entry_name)
-                    await _write_sample(sample)
+                    await _write_sample(await read_flushed_sample(reader, entry_name))
                     continue
                 if copied.error is not None and journal_summary.error is None:
                     # a streaming recovery journals an interrupted sample
@@ -459,6 +462,7 @@ async def _copy_flushed_sample(
     that do not validate, or an id or epoch other than its name's); the
     caller then reads the sample whole.
     """
+    # recovery is this recorder's only task, so the copy does not take its lock
     zf = zip_log._zip
     assert zf is not None
     member_count = len(zf.filelist)

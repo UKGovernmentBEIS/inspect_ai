@@ -556,14 +556,24 @@ async def test_write_recovered_eval_log_counts_a_failed_flushed_sample() -> None
 async def test_write_recovered_eval_log_copies_flushed_members_from_s3(
     mock_s3: None,
 ) -> None:
-    """A flushed sample's member reaches the recovered log unchanged."""
+    """Flushed members reach the recovered log unchanged, across recorder flushes.
+
+    Two are read whole and rewritten instead: one the journal has no summary
+    for, and one whose summary is not a completed sample's (as Inspect
+    journaled them before 0.3.93).
+    """
+    ids = list(range(1, 13))
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
             crashed = _make_crashed_log(
                 temp_dir,
-                samples=[_make_sample(1), _make_sample(2)],
+                samples=[_make_sample(id) for id in ids],
                 compression=zipfile_compress_kwargs["compression"],
             )
+            crashed.summaries = [
+                crashed.summaries[1].model_copy(update=dict(completed=False)),
+                *crashed.summaries[2:],
+            ]
             local = crashed.location
             root = f"s3://test-bucket/recover-{shortuuid.uuid()}"
             crashed.location = f"{root}/crashed.eval"
@@ -573,13 +583,14 @@ async def test_write_recovered_eval_log_copies_flushed_members_from_s3(
 
             downloaded = os.path.join(temp_dir, "recovered.eval")
             filesystem(output).get_file(output, downloaded)
-            for name in crashed.sample_entries:
+            for name in crashed.sample_entries[2:]:
                 assert _member(downloaded, name) == _member(local, name)
             summaries = await read_eval_log_sample_summaries_async(downloaded)
-            assert [summary.id for summary in summaries] == [1, 2]
+            assert sorted(summary.id for summary in summaries) == ids
+            assert all(summary.completed for summary in summaries)
             read_log = await read_eval_log_async(downloaded)
             assert read_log.samples is not None
-            assert [sample.id for sample in read_log.samples] == [1, 2]
+            assert [sample.id for sample in read_log.samples] == ids
 
 
 @skip_if_trio  # under trio the recorder reads the finished log back whole
@@ -614,6 +625,9 @@ async def test_write_recovered_eval_log_streams_a_large_flushed_sample() -> None
             finally:
                 tracemalloc.stop()
             assert peak < size // 4
+            with ZipFile(output) as zf:
+                assert zf.testzip() is None
+                assert zf.getinfo(crashed.sample_entries[0]).CRC == info.CRC
 
 
 async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample() -> None:
@@ -624,11 +638,13 @@ async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample() -> No
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
             output = os.path.join(temp_dir, "recovered.eval")
-            crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1)])
+            crashed = _make_crashed_log(
+                temp_dir, samples=[_make_sample(1)], compression=ZIP_STORED
+            )
             crashed.summaries = []
             with open(crashed.location, "rb") as f:
                 data = f.read()
-            # the sample member is stored, and comes before the journal
+            # the sample member comes before the journal
             with open(crashed.location, "wb") as f:
                 f.write(data.replace(b"input 1", b"input 9", 1))
 

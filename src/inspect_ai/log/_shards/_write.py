@@ -230,7 +230,7 @@ async def write_merged_zip(
 
 
 class SampleMember(NamedTuple):
-    """A sample member to copy into the merged log."""
+    """A sample member to copy into another log."""
 
     reader: AsyncZipReader
     """A reader of the log holding it, which verifies CRCs."""
@@ -403,9 +403,9 @@ class _MemberPieces:
 
 
 class _SampleCopy:
-    """Copies a sample member to the merged zip, parsing it as it passes.
+    """Copies a sample member to another zip, parsing it as it passes.
 
-    Fed the member's compressed bytes, it writes them to the merged member
+    Fed the member's compressed bytes, it writes them to the new member
     unchanged and decompresses them in bounded pieces, each parsed and added
     to the CRC-32 before the next. Blocking: each call runs in a worker
     thread.
@@ -498,7 +498,7 @@ async def copy_sample_member(
                     await chunks.aclose()
             finally:
                 if not copy.closed:
-                    # the close writes to the merged zip, so it runs in a
+                    # the close writes to the zip, so it runs in a
                     # worker; closing again here is a no-op unless the worker
                     # never ran (a native cancellation)
                     try:
