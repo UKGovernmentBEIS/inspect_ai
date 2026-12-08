@@ -25,6 +25,21 @@ Run it with:
 pytest tests/model/provider_suite
 ```
 
+## The rule
+
+A provider change to error, stop-reason, streaming, retry or client-lifecycle
+handling lands with a fixture in this suite, not only a bespoke unit test.
+Message-translation fixes are outside the rule.
+
+- If a scenario covers the case, add the failing response as a fixture on
+  the provider's wire (an incident fixture when it came from a real
+  failure). The cell fails before the fix and passes after it.
+- If no scenario covers it, add a scenario row with its expected result.
+  `test_matrix_is_complete` then fails for every other adapter until each
+  has a fixture, a missing entry (one tracking issue can cover the whole
+  row), a gap entry linking a filed bug, or a "does not apply" reason. The
+  PR need not capture fixtures for every provider.
+
 ## The matrix
 
 A cell is an (adapter, scenario, streaming mode). Every cell has a passing
