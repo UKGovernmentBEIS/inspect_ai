@@ -52,7 +52,7 @@ uv run pytest --runslow -m slow tests/util/sandbox tests/tools/test_sandbox_dock
 
 - `check_vm.sh` prints one PASS or FAIL line per check and exits non-zero if any check fails.
 - `start_tetragon.sh` writes Tetragon's JSON events to `/var/log/tetragon/tetragon.log` in the VM.
-- `check_marker_pid.sh` prints the matching Tetragon events and exits non-zero if the marker is missing or the PIDs differ.
+- `check_marker_pid.sh` prints the matching Tetragon events and exits non-zero if the marker is missing or the PIDs differ. It also writes the test container's events to `/tmp/agent-telemetry/phase0-marker.jsonl` in the VM, because the home directory is mounted read-only. Copy them out with `limactl copy telemetry:/tmp/agent-telemetry/phase0-marker.jsonl tests/telemetry/fixtures/tetragon/`.
 - The `docker exec` line checks that Tetragon's event stream can be read from macOS through the Docker context, which is how the correlator will read it.
 - The `pytest` line records the baseline for Inspect's Docker tests against the VM's daemon.
 
