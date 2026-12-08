@@ -277,9 +277,10 @@ def test_resolve_thinking(name: str, config: Config, expected: Thinking) -> None
         # below `xhigh` nothing changes
         ("claude-opus-4-8", Config(reasoning_effort="high"), 48_000),
         ("claude-fable-5-2", Config(reasoning_effort="high"), 48_000),
-        # an effort the model lowers to `high` keeps the 64k floor: 4.6 has no
-        # `xhigh`, and Opus 5 takes no more than `high` with thinking off
+        # 4.6 has no `xhigh`, so it thinks at `high`
         ("claude-sonnet-4-6", Config(reasoning_effort="xhigh"), 48_000),
+        # an `effort` the model lowers to `high` keeps the 64k floor: 4.6 has no
+        # `xhigh`, and Opus 5 takes no more than `high` with thinking off
         ("claude-opus-4-6", Config(effort="xhigh"), 64_000),
         ("claude-opus-5", Config(reasoning_effort="none", effort="max"), 64_000),
         ("claude-sonnet-5-5", Config(reasoning_effort="none", effort="xhigh"), 64_000),

@@ -597,8 +597,8 @@ def default_max_tokens(
     The model's output limit for a request that runs at `xhigh` or `max`
     effort, where thinking can use more than the 64k Anthropic's migration
     guide gives as a minimum. Otherwise the model's default plus room for the
-    thinking the config asks for, capped at that limit. A config that asks
-    for `xhigh`/`max` and runs lower keeps the 64k minimum.
+    thinking the config asks for, capped at that limit. A config whose
+    `effort` is `xhigh`/`max` gets at least 64k when the request runs lower.
 
     Args:
         caps: What the model supports.

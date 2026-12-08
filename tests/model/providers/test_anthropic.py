@@ -3993,6 +3993,21 @@ def test_anthropic_max_tokens_xhigh_max_effort(
     assert api.max_tokens_for_config(config) == expected
 
 
+@skip_if_no_anthropic
+def test_anthropic_max_effort_default_max_tokens_live() -> None:
+    """The API accepts the output limit Inspect asks for at max effort."""
+    log = eval(
+        Task(dataset=[Sample(input="Say hello.")]),
+        model="anthropic/claude-sonnet-4-6",
+        reasoning_effort="max",
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    assert call.request["max_tokens"] == 128000
+
+
 async def test_anthropic_container_replayed_after_client_tool_call() -> None:
     """Pending code execution must survive the round trip after a client tool call.
 
