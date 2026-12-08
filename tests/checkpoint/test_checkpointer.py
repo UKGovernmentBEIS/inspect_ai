@@ -720,6 +720,128 @@ def test_wrap_prior_run_reparents_existing_wraps_across_resumes() -> None:
     _assert_spans_balanced(wrapped)
 
 
+def test_wrap_prior_run_reparents_only_references_outside_the_wrap() -> None:
+    """Pins the full output for nested, non-interleaved checkpoint spans.
+
+    Scaffolding before the first checkpoint span is dropped. Checkpoint spans
+    and events whose span began before the slice (or that carry no span) are
+    moved under the new wrap. Nested spans and the events inside them keep
+    their ids.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    def ckpt_event(checkpoint_id: int) -> CheckpointEvent:
+        return CheckpointEvent.from_details(_make_checkpoint(checkpoint_id)).model_copy(
+            update={"span_id": "agent0"}
+        )
+
+    ckpt_1, no_span, ckpt_2 = ckpt_event(1), InfoEvent(data="no span"), ckpt_event(2)
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        InfoEvent(data="setup", span_id="agent0"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 1", span_id="checkpoint-1"),
+        SpanBeginEvent(id="tool-1", name="bash", type="tool", parent_id="checkpoint-1"),
+        SpanBeginEvent(id="inner-1", name="inner", parent_id="tool-1"),
+        InfoEvent(data="inner work", span_id="inner-1"),
+        SpanEndEvent(id="inner-1"),
+        InfoEvent(data="tool work", span_id="tool-1"),
+        SpanEndEvent(id="tool-1"),
+        SpanEndEvent(id="checkpoint-1"),
+        ckpt_1,
+        no_span,
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 2", span_id="checkpoint-2"),
+        SpanEndEvent(id="checkpoint-2"),
+        ckpt_2,
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap, *inside, wrap_end = wrapped
+    assert isinstance(wrap, SpanBeginEvent)
+    assert (wrap.type, wrap.name, wrap.parent_id) == (
+        "prior_run",
+        "checkpoint restore 1",
+        "current",
+    )
+    assert isinstance(wrap_end, SpanEndEvent) and wrap_end.id == wrap.id
+
+    moved_to_wrap = (ckpt_1, no_span, ckpt_2)
+    expected = [
+        e.model_copy(update={"parent_id": wrap.id})
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+        else e.model_copy(update={"span_id": wrap.id})
+        if any(e is m for m in moved_to_wrap)
+        else e
+        for e in restored_events[2:]
+    ]
+    assert [e.model_dump() for e in inside] == [e.model_dump() for e in expected]
+
+
+def test_wrap_prior_run_reparents_checkpoint_spans_rotated_inside_a_tool() -> None:
+    """A checkpoint fired inside a tool rotates spans while the tool span is open.
+
+    ``checkpoint 2`` begins before ``tool-1`` ends, so the span events
+    interleave. Its stale parent (the prior attempt's agent span, which is
+    sliced away) must still be rewritten to the wrap.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanBeginEvent(
+            id="tool-1", name="save_point", type="tool", parent_id="checkpoint-1"
+        ),
+        SpanEndEvent(id="checkpoint-1"),
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanEndEvent(id="tool-1"),
+        SpanBeginEvent(
+            id="tool-2", name="save_point", type="tool", parent_id="checkpoint-2"
+        ),
+        SpanEndEvent(id="checkpoint-2"),
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap = next(
+        e for e in wrapped if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+    )
+    checkpoint_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+    }
+    assert checkpoint_parents == {"checkpoint-1": wrap.id, "checkpoint-2": wrap.id}
+    tool_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "tool"
+    }
+    assert tool_parents == {"tool-1": "checkpoint-1", "tool-2": "checkpoint-2"}
+
+
 def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
