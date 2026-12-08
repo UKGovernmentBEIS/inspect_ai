@@ -1,12 +1,12 @@
 import json
 import pickle
-import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx2
 import pytest
 from pydantic import BaseModel
+from test_helpers.utils import written_text
 
 from inspect_ai import Task, eval, eval_set
 from inspect_ai._util.constants import HTTP
@@ -32,22 +32,6 @@ from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
 from inspect_ai.tool._tool_info import REDACTED
-
-
-def _written_text(directory: Path) -> str:
-    """Everything written beneath `directory` (zip members included)."""
-    text: list[str] = []
-    for path in directory.rglob("*"):
-        if not path.is_file():
-            continue
-        if zipfile.is_zipfile(path):
-            with zipfile.ZipFile(path) as zip:
-                text.extend(
-                    zip.read(name).decode(errors="replace") for name in zip.namelist()
-                )
-        else:
-            text.append(path.read_bytes().decode(errors="replace"))
-    return "\n".join(text)
 
 
 @scorer(metrics=[accuracy()])
@@ -162,7 +146,7 @@ def test_credentials_are_not_written_to_logs(
     assert grader.config.extra_headers == {"X-Api-Key": "GRADER-SECRET"}
 
     # nothing written has them
-    written = _written_text(tmp_path)
+    written = written_text(tmp_path)
     for secret in secrets:
         assert secret not in written
 
@@ -248,7 +232,7 @@ def test_credential_model_args_are_not_written_to_logs(tmp_path: Path) -> None:
     assert read_eval_log(logs[0].location).eval.model_args == recorded
     eval_set_info = json.loads((tmp_path / "eval-set.json").read_text())
     assert eval_set_info["tasks"][0]["model_args"] == recorded
-    written = _written_text(tmp_path)
+    written = written_text(tmp_path)
     for value in [
         "KEY-SECRET",
         "ACCESS-KEY-ID",
@@ -285,7 +269,7 @@ def test_model_in_solver_spec_is_not_written_to_logs(tmp_path: Path) -> None:
         model="mockllm/model",
     )[0]
     assert log.status == "success"
-    assert "SECRET" not in _written_text(tmp_path)
+    assert "SECRET" not in written_text(tmp_path)
     recorded = read_eval_log(log.location).eval.solver_args
     assert recorded is not None
     assert recorded["helper"]["model_args"] == {"auth_token": REDACTED}
