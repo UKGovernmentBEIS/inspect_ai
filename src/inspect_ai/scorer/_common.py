@@ -1,12 +1,13 @@
 import math
 import re
+import string
 from typing import Callable, Literal
 
 from inspect_ai._util.text import (
     strip_numeric_punctuation,
     strip_punctuation,
 )
-from inspect_ai.scorer._unicode import unicode_number_to_float
+from inspect_ai.scorer._unicode import _MINUS_CHARS, unicode_number_to_float
 from inspect_ai.solver._task_state import TaskState
 
 from ._metric import CORRECT, INCORRECT, Score
@@ -87,7 +88,7 @@ def match_str(
         v = v.casefold()
         t = t.casefold()
     if numeric:
-        t = strip_numeric_punctuation(t)
+        t = strip_numeric_punctuation(_SEPARATOR_BEFORE_MINUS.sub(" ", t))
     if numeric and _is_number(t):
         # the target is a number: extract the relevant number(s) from the
         # value, normalize both, and compare for numeric equality. we do
@@ -114,8 +115,14 @@ def match_str(
         answer = v
         return answer, v == t
     elif ignore_punctuation:
-        v = strip_punctuation(v)
-        t = strip_punctuation(t)
+        if numeric:
+            # the target already had its numeric punctuation stripped above
+            v = _SEPARATOR_BEFORE_MINUS.sub(" ", v)
+            v = _strip_punctuation_keep_sign(strip_numeric_punctuation(v))
+            t = _strip_punctuation_keep_sign(t)
+        else:
+            v = strip_punctuation(v)
+            t = strip_punctuation(t)
 
     if numeric and t:
         return answer, _match_text_at_number_boundary(v, t, location)
@@ -150,10 +157,19 @@ def _match_text_at_number_boundary(
     A target such as "60%" is compared as text, but a plain suffix, prefix or
     substring test would accept "160%" (or "5%" in "25"), so the match may not
     continue a digit run or decimal on the side where the target has a digit.
+    A minus sign that opens a number is part of it, so "-5%" and "5%" do not
+    match each other.
     """
     if location == "exact":
         return value == target
-    before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
+    before = ""
+    if target.startswith("-") and target[1:2].isdigit():
+        # a minus right after an ASCII letter, digit, "%" or "°" is a hyphen
+        # ("GPT-5", "40-5%"); text without spaces such as CJK keeps the sign
+        before = r"(?<![A-Za-z\d%°])"
+    elif target[:1].isdigit():
+        # any other minus right before the digits makes the number negative
+        before = r"(?<!\d)(?<!\d[.,])(?<!^-)(?<![^A-Za-z\d%°]-)"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
     pattern = before + re.escape(target) + after
     if location == "begin":
@@ -162,6 +178,28 @@ def _match_text_at_number_boundary(
         return re.search(pattern + r"\Z", value) is not None
     else:
         return re.search(pattern, value) is not None
+
+
+_MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
+
+# strip_numeric_punctuation deletes these separators, which would join a
+# negative number to the text before it ("-3%,-5%" -> "-3%-5%")
+_SEPARATOR_BEFORE_MINUS = re.compile(
+    "[,*_](?=[" + re.escape("".join(sorted(_MINUS_CHARS))) + r"]\d)"
+)
+
+
+def _strip_punctuation_keep_sign(s: str) -> str:
+    """`strip_punctuation`, keeping a minus sign directly before a number.
+
+    Unicode minus signs become "-" first, as they do for numeric targets.
+    """
+    s = s.translate(_MINUS_TO_ASCII)
+    stripped = strip_punctuation(s)
+    leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+    if stripped[:1].isdigit() and leading.endswith("-"):
+        return f"-{stripped}"
+    return stripped
 
 
 def _clean_numeric_word(s: str) -> str:
