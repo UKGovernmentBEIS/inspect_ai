@@ -54,6 +54,8 @@ For Fable/Mythos 5.x and Opus 5.5 thinking is **always on** and cannot be disabl
 | `xhigh`           | `xhigh` on Claude 4.7+ and Claude 5; otherwise `high`  |
 | `max`             | `max`                                                  |
 
+When `max_tokens` is not set, a request that runs at `xhigh` or `max` effort asks for the model's output limit, 128,000 tokens on these models, because thinking at those efforts can use more than half of it. At lower efforts the default is 32,000 tokens plus room for thinking (4,096 at `low`, 10,000 at `medium`, 16,000 at `high`). Set `max_tokens` to cap output and cost.
+
 
 
 #### Anthropic Claude 3.7 / 4.0 / 4.1 / 4.5
