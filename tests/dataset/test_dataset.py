@@ -1760,6 +1760,9 @@ def test_csv_dataset_rejects_duplicate_column_names(tmp_path: Path) -> None:
         # an HTTP URL's query and fragment are not part of its filename
         ("https://h.example/data/d.jsonl?token=a.b.c&v=1.0", "d"),
         ("HTTPS://h.example/data/d.csv#key=a.b", "d"),
+        # with no filename, the host names it
+        ("http://localhost:8123", "localhost:8123"),
+        ("http://user:pass@localhost:8123/?token=a.b", "localhost:8123"),
         # elsewhere `?` and `#` are ordinary characters
         ("s3://bucket/data/d#1?.jsonl", "d#1?"),
         ("/data/d#1?.csv", "d#1?"),

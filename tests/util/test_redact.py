@@ -178,6 +178,11 @@ def test_redacted_names_finds_what_redact_credentials_redacted() -> None:
             "https://h.example/f.bin?jwt=SECRET&v=2",
             f"https://h.example/f.bin?jwt={REDACTED}&v=2",
         ),
+        # `code` is a credential only as a parameter's whole name
+        (
+            "https://f.azurewebsites.net/api/run?Code=SECRET&postcode=1&error_code=2",
+            f"https://f.azurewebsites.net/api/run?Code={REDACTED}&postcode=1&error_code=2",
+        ),
         # a name is matched percent-decoded, and kept as it was spelled
         (
             "https://h.example/v1?%74oken=SECRET&token%5B%5D=SECRET&v=2",
@@ -201,6 +206,7 @@ def test_redact_url(url: str, expected: str) -> None:
         "https://cdn.example/npm/react@18/index.js",
         "HTTP://Example.COM:8080/Path/",
         "https://h.example/v1?api-version=2&page=3#top",
+        "https://h.example/v1?postcode=1&status_code=2&codec=3",
         "https://files.example/data.zip?",
         "https://:8443/docs/manual",
         # only a parameter's own name counts, and an empty value is kept
@@ -245,6 +251,9 @@ def test_is_redacted_url() -> None:
     # the marker is a redacted value whatever the parameter's name
     assert is_redacted_url(f"https://model-test.invalid/v1?a=1&mask={REDACTED}")
     assert is_redacted_url(f"https://model-test.invalid/v1#mask={REDACTED}")
+    # a normalised URL has the marker percent-encoded
+    assert is_redacted_url("https://%3Credacted%3E@model-test.invalid/v1")
+    assert is_redacted_url("https://model-test.invalid/v1?a=1&mask=%3credacted%3e")
     assert not is_redacted_url(f"https://model-test.invalid/v1?mask=x{REDACTED}")
     assert not is_redacted_url(f"https://model-test.invalid/v1?{REDACTED}")
     assert not is_redacted_url(f"https://model-test.invalid/v1?next=//{REDACTED}@x")

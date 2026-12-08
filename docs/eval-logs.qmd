@@ -187,7 +187,7 @@ Provider request and response ids are logged regardless of these options, so you
 Logs are often shared, so Inspect takes steps to keep credentials out of them. The `api_key` and `aws_*` model arguments are left out. Other credentials are recorded with their name and the value `<redacted>`:
 
 -   Model arguments and request headers (`extra_headers`, or headers within a model argument such as `default_headers`) whose name ends in `key`, `token`, `secret`, `password`, `auth`, `authorization` or `cookie`, ignoring case and separators. Cache and idempotency keys, and tokenizer special tokens such as `pad_token`, are recorded as given.
--   In a model base URL, and in a dataset location that is an HTTP URL: the `user:password@` part, and the value of a query or fragment parameter whose name ends in one of those words, or in `sig`, `signature` or `jwt`. `https://user:pw@gateway.example/v1?api-key=abc&api-version=2` is recorded as `https://<redacted>@gateway.example/v1?api-key=<redacted>&api-version=2`. The URLs in Inspect's HTTP log messages and in its download errors are shown the same way.
+-   In a model base URL, and in a dataset location that is an HTTP URL: the `user:password@` part, and the value of a query or fragment parameter whose name ends in one of those words, or in `sig`, `signature` or `jwt`, or is `code`. `https://user:pw@gateway.example/v1?api-key=abc&api-version=2` is recorded as `https://<redacted>@gateway.example/v1?api-key=<redacted>&api-version=2`. The URLs in Inspect's HTTP log messages and in its download errors are shown the same way.
 
 Only the log is changed. The request goes to the model with the real value: a header shown as `Authorization: <redacted>` in a recorded model API call was sent as you gave it.
 

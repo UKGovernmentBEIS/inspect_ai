@@ -466,6 +466,18 @@ async def test_http_log_message_omits_the_servers_reason_phrase(
     assert "SECRET" not in caplog.text
 
 
+async def test_http_log_message_for_a_status_code_with_no_standard_reason_phrase(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda request: httpx2.Response(529))
+    )
+    HttpxHooks(client)
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        await client.get("https://example.test/v1/models")
+    assert 'GET https://example.test/v1/models "HTTP/1.1 529" ' in caplog.text
+
+
 def test_dataset_location_credentials_are_redacted(tmp_path: Path) -> None:
     location = "https://user:SECRET@data.example/d.csv?sv=2024-01-01&sig=SECRET"
     shown = f"https://{REDACTED}@data.example/d.csv?sv=2024-01-01&sig={REDACTED}"

@@ -22,10 +22,12 @@ def default_dataset_name(file: str) -> str:
 
     The query and fragment of an `http(s)` URL are not part of its filename,
     and can carry credentials. In a local path or an object-store key, `?` and
-    `#` are ordinary characters.
+    `#` are ordinary characters. A URL with no filename is named after its
+    host.
     """
     if is_http_url(file.lower()):
-        file = urlsplit(file).path
+        url = urlsplit(file)
+        return Path(url.path).stem or url.netloc.rpartition("@")[2]
     return Path(file).stem
 
 

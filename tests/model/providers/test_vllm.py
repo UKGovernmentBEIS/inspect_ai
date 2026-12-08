@@ -6,6 +6,7 @@ from inspect_ai.model import (
     GenerateConfig,
     get_model,
 )
+from inspect_ai.model._model_config import model_to_model_config
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
 from inspect_ai.model._providers.vllm import (
@@ -382,3 +383,17 @@ def test_eager_init_sends_nothing_to_a_redacted_base_url(
     ):
         VLLMAPI(model_name="org/model", base_url=base_url, lazy_init=False)
     assert resolved == ["http://localhost:8000/v1"]
+
+
+@pytest.mark.parametrize("lazy_init", [True, False])
+def test_redacted_base_url_is_kept_for_the_log(
+    monkeypatch: pytest.MonkeyPatch, lazy_init: bool
+) -> None:
+    # a log of a model created from a redacted base URL records it again, so
+    # that a retry of that log is refused too
+    monkeypatch.setenv("VLLM_BASE_URL", "http://localhost:9000/v1")
+    base_url = "http://localhost:8000/v1?api-key=<redacted>"
+    model = get_model(
+        "vllm/org/model", base_url=base_url, lazy_init=lazy_init, memoize=False
+    )
+    assert model_to_model_config(model).base_url == base_url

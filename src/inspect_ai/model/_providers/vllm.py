@@ -218,9 +218,13 @@ class VLLMAPI(OpenAICompatibleAPI):
             if rank is not None:
                 self._server.max_lora_rank = max(self._server.max_lora_rank or 0, rank)
 
-        # a base URL read back from an eval log is redacted: leave the server
-        # unresolved, so that the model refuses to send requests before any is sent
-        if not lazy_init and not is_redacted_url(self._init_base_url):
+        # a base URL read back from an eval log is redacted, and the model
+        # refuses to send requests. The server is left unresolved, so that
+        # nothing is sent to it first, and the URL is kept, so that a log of
+        # this model records it again.
+        if is_redacted_url(self._init_base_url):
+            self.base_url = self._init_base_url
+        elif not lazy_init:
             self._resolve_server()
 
     # -- server lifecycle ----------------------------------------------------

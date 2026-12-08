@@ -468,9 +468,11 @@ class HttpxHooks(HttpHooks):
     async def response_hook(self, response: HttpxResponseLike) -> None:
         # this message can be written to the eval log's transcript
         url = redact_url(str(response.request.url))
-        # the standard reason phrase: a server's own can repeat the request target
+        # the standard reason phrase: a server's own can repeat the request
+        # target. A status code outside the standard (529) has none.
         reason = httpx.codes.get_reason_phrase(response.status_code)
-        message = f'{response.request.method} {url} "{response.http_version} {response.status_code} {reason}" '
+        status = f"{response.status_code} {reason}".rstrip()
+        message = f'{response.request.method} {url} "{response.http_version} {status}" '
         logger.log(HTTP, message)
         # record status + Retry-After / x-ratelimit-reset-* for next retry classification
         request_id = response.request.headers.get(self.REQUEST_ID_HEADER, None)

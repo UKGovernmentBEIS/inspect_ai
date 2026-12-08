@@ -154,6 +154,10 @@ _URL_PARAMETER = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#]+)")
 # so is a `jwt` parameter. In a model arg or header these words name other
 # things, so only URLs match them.
 _URL_CREDENTIAL_SUFFIXES = ("sig", "signature", "jwt")
+# a `code` parameter is an access key (Azure Functions) or an OAuth
+# authorization code. Only the whole name counts: `postcode` and `error_code`
+# name other things.
+_URL_CREDENTIAL_NAMES = ("code",)
 
 
 def redact_url(url: str) -> str:
@@ -161,9 +165,10 @@ def redact_url(url: str) -> str:
 
     `user:password@` becomes `<redacted>@`. A parameter of the query or
     fragment keeps its name and has the marker as its value when its name
-    `is_credential_name()` or ends with `sig`, `signature` or `jwt`. Nothing else
-    changes, and nothing is parsed or encoded again, so any string is
-    accepted: a URL with no scheme or host has its parameters redacted.
+    `is_credential_name()`, ends with `sig`, `signature` or `jwt`, or is
+    `code`. Nothing else changes, and nothing is parsed or encoded again, so
+    any string is accepted: a URL with no scheme or host has its parameters
+    redacted.
     Matching is by name only, so a credential under another name, in a
     parameter with no name or in the path is not redacted. Redacting twice
     gives the same result.
@@ -178,13 +183,14 @@ def is_redacted_url(url: str | None) -> bool:
 
     That is the marker as its `user:password@` or as the value of a query or
     fragment parameter, whatever the parameter's name (see `redacted_names()`).
-    Other text that contains the marker is not.
+    The marker counts when it is percent-encoded (`%3Credacted%3E`), as it is
+    once a URL has been normalised. Other text that contains the marker is not.
     """
     if not url:
         return False
     userinfo = _URL_USERINFO.match(url)
-    return (userinfo is not None and userinfo[2] == REDACTED) or any(
-        parameter[2] == REDACTED
+    return (userinfo is not None and unquote(userinfo[2]) == REDACTED) or any(
+        unquote(parameter[2]) == REDACTED
         for parameter in _URL_PARAMETER.finditer(url[_parameters_start(url) :])
     )
 
@@ -197,6 +203,11 @@ def _parameters_start(url: str) -> int:
 def _redacted_parameter(parameter: re.Match[str]) -> str:
     # a name is matched as a server reads it, percent-decoded (`token%5B%5D`)
     name = unquote(parameter[1])
-    if is_credential_name(name) or _squashed(name).endswith(_URL_CREDENTIAL_SUFFIXES):
+    squashed = _squashed(name)
+    if (
+        is_credential_name(name)
+        or squashed.endswith(_URL_CREDENTIAL_SUFFIXES)
+        or squashed in _URL_CREDENTIAL_NAMES
+    ):
         return f"{parameter[1]}={REDACTED}"
     return parameter[0]
