@@ -85775,8 +85775,15 @@ function isWarmupCall(event) {
 /**
 * Extract the normalized system prompt from the first ModelEvent in span's
 * direct content (see getSystemPromptForEvent).
+*
+* A span whose only model calls are wrapped "utility" calls
+* (wrapsUtilityCall) takes the prompt of the first of them.
 */ function getSystemPrompt(span) {
 	for (const item of span.content) if (item.type === "event" && item.event.event === "model") return getSystemPromptForEvent(item.event);
+	for (const item of span.content) if (item.type === "span" && wrapsUtilityCall(item)) {
+		const wrapped = item.content[0];
+		if (wrapped?.type === "event" && wrapped.event.event === "model") return getSystemPromptForEvent(wrapped.event);
+	}
 	return null;
 }
 /**
@@ -85784,6 +85791,11 @@ function isWarmupCall(event) {
 * agent that is recorded as "utility", rather than an agent span of the log:
 * its id is made from the call's uuid, and the call was recorded outside a
 * span with that id.
+*
+* Such a call was made in the agent holding the wrapper. The agent's
+* classification counts it as one of the agent's own model calls, so
+* wrapping it changes neither whether the agent is a single turn nor
+* whether it is a pure grouping span.
 */ function wrapsUtilityCall(span) {
 	const wrapped = span.content[0];
 	if (!span.utility || span.name !== "utility" || !span.id.startsWith("utility-") || span.content.length !== 1 || wrapped?.type !== "event" || wrapped.event.event !== "model" || wrapped.event.origin !== "utility") return false;
@@ -85835,7 +85847,7 @@ function isWarmupCall(event) {
 		if (agentSystemPrompt !== parentSystemPrompt && isSingleTurn(node)) node.utility = true;
 	}
 	const effectivePrompt = agentSystemPrompt ?? parentSystemPrompt;
-	const effectiveHasLoop = node.content.some((item) => item.type === "event" && item.event.event === "model") ? hasAgenticLoop(node) : parentHasLoop;
+	const effectiveHasLoop = node.content.some((item) => item.type === "event" ? item.event.event === "model" : wrapsUtilityCall(item)) ? hasAgenticLoop(node) : parentHasLoop;
 	for (const item of node.content) if (item.type === "span") classifyUtilityAgents(item, effectivePrompt, effectiveHasLoop);
 }
 /**

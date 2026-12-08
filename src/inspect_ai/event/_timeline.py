@@ -2142,8 +2142,26 @@ def _is_warmup_call(event: ModelEvent, inputs: _Inputs) -> bool:
 # =============================================================================
 
 
+def _wrapped_utility_call(item: TimelineContentItem) -> ModelEvent | None:
+    """The call recorded as `"utility"` that `_wrap_utility_events` wrapped in `item`, else None.
+
+    Such a call was made in the agent holding the wrapper. The agent's classification counts it as one of the agent's own model calls, so wrapping it changes neither whether the agent is a single turn nor whether it is a pure grouping span.
+    """
+    if isinstance(item, TimelineSpan) and is_utility_wrapper(item):
+        wrapped = item.content[0]
+        if (
+            isinstance(wrapped, TimelineEvent)
+            and isinstance(wrapped.event, ModelEvent)
+            and wrapped.event.origin == "utility"
+        ):
+            return wrapped.event
+    return None
+
+
 def _get_system_prompt(agent: TimelineSpan, inputs: _Inputs) -> str | None:
     """Extract the system prompt from the first ModelEvent in agent's direct content.
+
+    An agent whose only model calls are wrapped `"utility"` calls (`_wrapped_utility_call`) takes the prompt of the first of them.
 
     Args:
         agent: The span node to extract the system prompt from.
@@ -2156,6 +2174,10 @@ def _get_system_prompt(agent: TimelineSpan, inputs: _Inputs) -> str | None:
     for item in agent.content:
         if isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent):
             return _get_system_prompt_for_event(item.event, inputs)
+    for item in agent.content:
+        wrapped = _wrapped_utility_call(item)
+        if wrapped is not None:
+            return _get_system_prompt_for_event(wrapped, inputs)
     return None  # No ModelEvent found
 
 
@@ -2181,14 +2203,8 @@ def _is_single_turn(agent: TimelineSpan) -> bool:
                 direct_events.append("model")
             elif isinstance(item.event, ToolEvent):
                 direct_events.append("tool")
-        elif is_utility_wrapper(item):
-            wrapped = item.content[0]
-            if (
-                isinstance(wrapped, TimelineEvent)
-                and isinstance(wrapped.event, ModelEvent)
-                and wrapped.event.origin == "utility"
-            ):
-                direct_events.append("model")
+        elif _wrapped_utility_call(item) is not None:
+            direct_events.append("model")
 
     model_count = direct_events.count("model")
     tool_count = direct_events.count("tool")
@@ -2258,7 +2274,8 @@ def _classify_utility_agents(
     # inherit from the parent, mirroring the prompt inheritance.
     effective_prompt = agent_system_prompt or parent_system_prompt
     has_model_events = any(
-        isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent)
+        (isinstance(item, TimelineEvent) and isinstance(item.event, ModelEvent))
+        or _wrapped_utility_call(item) is not None
         for item in node.content
     )
     effective_has_loop = (
