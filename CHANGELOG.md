@@ -3,7 +3,7 @@
 ## [0.3.296](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.295...0.3.296) (2026-12-08)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * under a cost limit, a model call whose provider reports no usage now fails the sample. Turn streaming off for that provider, or ask it to report usage.
 * A solver file passed to --solver (or SolverSpec) must define a @solver or @agent; undecorated agent functions are no longer bridged. Decorate the function with @agent and use agent_bridge() (see the agent bridge docs).
