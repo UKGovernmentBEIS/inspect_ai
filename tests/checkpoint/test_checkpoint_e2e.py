@@ -31,10 +31,12 @@ both sandbox snapshot strategies — the default ``restic-incremental``
 and ``archive`` — so the full kill/resume cycle (capture, adopt,
 restore, strategy pin round-trip) runs end-to-end against each.
 
-Requires Docker: the sandbox backup path runs Linux tooling inside the
-sandbox (an injected restic binary, or tar + compressor for the archive
-strategy), which only works with a Linux container
+The sandbox tests require Docker: the sandbox backup path runs Linux tooling
+inside the sandbox (an injected restic binary, or tar + compressor for the
+archive strategy), which only works with a Linux container
 (``detect_sandbox_os`` rejects non-Linux hosts).
+``test_resume_over_a_lowered_limit_is_scored_on_the_restored_state`` runs
+in-process with no sandbox.
 """
 
 from __future__ import annotations
@@ -81,13 +83,31 @@ from checkpoint.resume_kill_thinking_harness import (
     committed_thinking_signatures,
 )
 from checkpoint.resume_tool_checkpoint_harness import ANSWER as TOOL_CHECKPOINT_ANSWER
-from inspect_ai import eval_retry
+from inspect_ai import Task, eval, eval_retry, task
 from inspect_ai._util.file import local_path
-from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
+from inspect_ai.agent import react
+from inspect_ai.dataset import Sample
+from inspect_ai.event import (
+    Event,
+    InfoEvent,
+    ModelEvent,
+    SpanBeginEvent,
+    SpanEndEvent,
+    ToolEvent,
+)
 from inspect_ai.event._checkpoint import CheckpointEvent
-from inspect_ai.log import list_eval_logs, read_eval_log
-from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
-from inspect_ai.scorer import CORRECT
+from inspect_ai.log import EvalSample, list_eval_logs, read_eval_log
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
+from inspect_ai.scorer import CORRECT, includes
+from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
+from inspect_ai.util import CheckpointConfig, TurnInterval
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir,
 )
@@ -1047,3 +1067,78 @@ def test_checkpoint_resume_nests_checkpoints_fired_inside_a_tool(
         if s.parent_id is not None and s.parent_id not in span_ids
     ]
     assert not dangling, f"spans with a parent missing from the log: {dangling}"
+
+
+@tool
+def count_calls(fail_at: int) -> Tool:
+    calls = 0
+
+    async def execute() -> str:
+        """Count one call."""
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise RuntimeError(f"count_calls failed on call {calls}")
+        return "counted"
+
+    return execute
+
+
+def _always_counts(
+    input: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice,
+    config: GenerateConfig,
+) -> ModelOutput:
+    return ModelOutput.for_tool_call("mockllm/model", "count_calls", {})
+
+
+@task
+def errors_on_the_fifth_turn() -> Task:
+    """One tool call per turn under ``TurnInterval(every=1)``, so a checkpoint per turn."""
+    return Task(
+        dataset=[Sample(id=1, input="Count.", target="done")],
+        solver=react(tools=[count_calls(fail_at=5)]),
+        scorer=includes(),
+        # on the task: eval_retry() rebuilds the task from this factory
+        model=get_model("mockllm/model", custom_outputs=_always_counts),
+        checkpoint=CheckpointConfig(trigger=TurnInterval(every=1)),
+    )
+
+
+def _count(sample: EvalSample, kind: type[Event]) -> int:
+    return sum(isinstance(e, kind) for e in sample.events)
+
+
+@pytest.mark.slow
+def test_resume_over_a_lowered_limit_is_scored_on_the_restored_state(
+    tmp_path: Path,
+) -> None:
+    first = eval(errors_on_the_fifth_turn(), log_dir=str(tmp_path / "first"))[0]
+    assert first.status == "error"
+    assert first.samples is not None and len(first.samples) == 1
+    restored_turns = _count(first.samples[0], CheckpointEvent)
+    assert restored_turns >= 3
+
+    lowered = first.model_copy(deep=True)
+    lowered.eval.config.token_limit = 1
+    limited = eval_retry(lowered, log_dir=str(tmp_path / "limited"))[0]
+    assert limited.samples is not None and len(limited.samples) == 1
+    sample = limited.samples[0]
+
+    assert sample.error is None, sample.error
+    assert sample.limit is not None and sample.limit.type == "token"
+    # this attempt made no model call and committed no checkpoint
+    assert _count(sample, ModelEvent) == restored_turns
+    assert _count(sample, CheckpointEvent) == restored_turns
+    # the scorer saw the restored conversation
+    assert sum(m.role == "assistant" for m in sample.messages) == restored_turns
+    resumes = [
+        e.data
+        for e in sample.events
+        if isinstance(e, InfoEvent)
+        and e.source == "checkpoint"
+        and isinstance(e.data, dict)
+        and e.data.get("event") == "resume"
+    ]
+    assert [data["attempt"] for data in resumes] == ["resume_for_scoring"]

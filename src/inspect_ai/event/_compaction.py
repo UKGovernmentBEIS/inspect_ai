@@ -25,3 +25,12 @@ class CompactionEvent(BaseEvent):
 
     source: str | None = Field(default=None)
     """Compaction source (e.g. 'inspect', 'claude_code', etc.)"""
+
+
+def compaction_failed(event: CompactionEvent) -> bool:
+    """Whether `event` records a compaction that failed (`metadata["error"]`).
+
+    A failed compaction left the conversation as it was, so a reader that
+    treats a compaction as a boundary in the conversation skips it.
+    """
+    return event.metadata is not None and "error" in event.metadata

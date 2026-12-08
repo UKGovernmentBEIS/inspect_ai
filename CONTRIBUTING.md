@@ -145,7 +145,9 @@ type, then the user-facing outcome: `type: description` or
 logs` or `feat(anthropic): support Claude Haiku 5.5`. PRs are squash-merged, so
 the title becomes the commit that sets the next release's version:
 
-- `fix`, `feat`, `perf` and `revert` make a patch release (0.3.x).
+- `fix`, `feat`, `perf`, `revert` and `security` make a patch release (0.3.x).
+- `security` is for a fix that closes a security hole, so that users can see
+  in the release notes that they should upgrade.
 - `!` after the type or scope (`feat!: ...`) marks a breaking change. It is
   listed in the changelog but still makes a patch release; maintainers decide
   when to make a minor release.
@@ -157,9 +159,9 @@ title re-runs it.
 
 Don't edit `CHANGELOG.md`; the Changelog Lint check fails PRs that do.
 Release Please writes the changelog and the GitHub Release notes from the
-squash-merged PR titles, so your PR title is the changelog line. `feat`, `fix`,
-`perf` and `revert` titles are listed under Features, Bug Fixes, Performance
-Improvements and Reverts; other types are left out. The squash commit's message
+squash-merged PR titles, so your PR title is the changelog line. `security`,
+`feat`, `fix`, `perf` and `revert` titles are listed under Security, Features,
+Bug Fixes, Performance Improvements and Reverts; other types are left out. The squash commit's message
 is the PR description, which Release Please also reads:
 
 - For a breaking change, use `feat!:` (or `fix!:`) and add a paragraph to the

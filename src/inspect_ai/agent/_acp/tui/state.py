@@ -1983,7 +1983,8 @@ class SessionState:
         it wins the label. A ``fallback_reason`` is flagged inline —
         silently degrading to the slower, lossier summary path is the
         thing an operator most wants to notice; the reason itself stays
-        in the transcript metadata rather than earning a body row.
+        in the transcript metadata rather than earning a body row. A
+        failed compaction (``metadata.error``) is flagged the same way.
         """
         compaction_type = event.get("type")
         metadata = event.get("metadata")
@@ -1997,6 +1998,8 @@ class SessionState:
             label = compaction_type
         if label is not None and metadata.get("fallback_reason"):
             label = f"{label} (fell back)"
+        if metadata.get("error"):
+            label = f"{label} (failed)" if label is not None else "failed"
 
         parts: list[str] = ["compaction"]
         if label is not None:
