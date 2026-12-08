@@ -13,6 +13,7 @@ IMAGE="quay.io/cilium/tetragon:v1.8.0@sha256:5ed9088a1582131d71b06c98e0d549a37a7
 NAME="tetragon"
 LOG_DIR="/var/log/tetragon"
 LOG_FILE="$LOG_DIR/tetragon.log"
+METRICS_PORT=2112
 READY_TIMEOUT_SECONDS=120
 
 docker rm --force "$NAME" >/dev/null 2>&1 || true
@@ -21,6 +22,7 @@ docker rm --force "$NAME" >/dev/null 2>&1 || true
 # Only INSPECT_EXEC_ID is exported from process environments, so the file contains no other variables.
 docker run --detach --name "$NAME" \
   --pid=host --cgroupns=host --privileged \
+  --publish "127.0.0.1:$METRICS_PORT:$METRICS_PORT" \
   --volume /sys/kernel/btf/vmlinux:/var/lib/tetragon/btf:ro \
   --volume "$LOG_DIR:$LOG_DIR" \
   "$IMAGE" \
@@ -30,6 +32,7 @@ docker run --detach --name "$NAME" \
   --filter-environment-variables=INSPECT_EXEC_ID \
   --enable-ancestors=base \
   --enable-process-ns \
+  --metrics-server=":$METRICS_PORT" \
   >/dev/null
 
 tetragon_ready() {
@@ -64,4 +67,7 @@ Read events in the VM:
 
 Read events from macOS:
   DOCKER_CONTEXT=lima-telemetry docker exec $NAME tetra getevents -o json
+
+Read metrics in the VM:
+  curl -s http://127.0.0.1:$METRICS_PORT/metrics
 EOF
