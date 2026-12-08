@@ -10,8 +10,6 @@ extractors, and the `service.py` wrapper that turns an exception into a
 from __future__ import annotations
 
 import ast
-import gc
-import weakref
 from collections.abc import Awaitable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -46,6 +44,7 @@ from inspect_ai.agent._bridge._errors import (
     provider_error_payload,
 )
 from inspect_ai.agent._bridge.sandbox import bridge as sandbox_bridge_module
+from inspect_ai.agent._bridge.sandbox import host_tool as host_tool_module
 from inspect_ai.agent._bridge.sandbox import service as bridge_service
 from inspect_ai.agent._bridge.sandbox.bridge import sandbox_agent_bridge
 from inspect_ai.agent._bridge.sandbox.service import (
@@ -55,7 +54,9 @@ from inspect_ai.agent._bridge.sandbox.service import (
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Event, ModelEvent, SampleLimitEvent
+from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log import EvalSample
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
@@ -67,6 +68,7 @@ from inspect_ai.model import (
     get_model,
 )
 from inspect_ai.model import _model as model_module
+from inspect_ai.model._call_tools import validate_tool_input
 from inspect_ai.model._model import (
     GenerateInput,
     Model,
@@ -76,7 +78,6 @@ from inspect_ai.model._model import (
     ModelRefusalError,
     ModelResponseFilter,
     _check_limits_before_dispatch,
-    dispatch_guard,
 )
 from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
 from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
@@ -95,11 +96,11 @@ from inspect_ai.tool._tools._web_search._web_search import WebSearchProviders
 from inspect_ai.util import (
     cost_limit,
     message_limit,
-    suspend_token_limit,
+    suspend_limits,
+    suspend_turn_limit,
     time_limit,
     token_limit,
     turn_limit,
-    working_limit,
 )
 from inspect_ai.util._limit import (
     Limit,
@@ -109,6 +110,7 @@ from inspect_ai.util._limit import (
     check_token_limit,
     record_model_cost,
     record_model_usage,
+    sample_limits,
 )
 from inspect_ai.util._sandbox.service import SandboxService, find_control_flow
 
@@ -864,9 +866,9 @@ async def test_forward_provider_errors_records_a_limit_and_replies(
 async def test_forward_provider_errors_logs_other_errors_beside_a_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Other errors in a group a limit is selected from are logged with their traceback.
+    """Other errors in a group whose limits are kept are logged with their traceback.
 
-    The limit is still recorded and answered with the group's error reply.
+    The limit is still kept and answered with its own error reply.
     """
     warnings: list[tuple[Any, Any]] = []
     monkeypatch.setattr(
@@ -883,8 +885,9 @@ async def test_forward_provider_errors_logs_other_errors_beside_a_limit(
 
     bridge = _bridge()
     result = await _forward_provider_errors(boom, bridge)({})
-    assert result == {PROVIDER_ERROR_KEY: {"status": None, "message": str(group)}}
-    assert bridge.generation_limit is error
+    assert result == {PROVIDER_ERROR_KEY: {"status": None, "message": str(error)}}
+    kept = bridge.generation_limit
+    assert kept is not None and kept.limits == [error]
     assert not bridge._failure_requested.is_set()
     [(args, kwargs)] = warnings
     logged = kwargs["exc_info"]
@@ -910,8 +913,13 @@ def _raising_together(errors: list[LimitExceededError]) -> GenerateMethod:
     return over_limit
 
 
-async def _forward_together(forward: GenerateMethod, count: int) -> None:
-    """Make `count` overlapping requests through `forward`; each gets an error reply."""
+async def _forward_together(
+    forward: GenerateMethod, count: int
+) -> list[dict[str, JsonValue]]:
+    """Make `count` overlapping requests through `forward`; each gets an error reply.
+
+    Returns the replies in the order they were made.
+    """
     replies: list[dict[str, JsonValue]] = []
 
     async def request() -> None:
@@ -923,6 +931,7 @@ async def _forward_together(forward: GenerateMethod, count: int) -> None:
                 tg.start_soon(request)
     assert len(replies) == count
     assert all(PROVIDER_ERROR_KEY in reply for reply in replies)
+    return replies
 
 
 async def test_forward_provider_errors_answers_later_requests_with_the_recorded_limit() -> (
@@ -947,15 +956,15 @@ async def test_forward_provider_errors_answers_later_requests_with_the_recorded_
 
 
 @pytest.mark.parametrize("budget", ["token", "cost"])
-async def test_forward_provider_errors_lets_a_reached_enclosing_limit_replace_the_recorded_one(
+async def test_forward_provider_errors_adds_a_limit_reached_at_entry_to_the_kept_ones(
     budget: str,
 ) -> None:
-    """A request after a recorded limit is answered with an enclosing limit reached since.
+    """A limit reached since a limit was kept joins it at the next request's entry.
 
-    The first request crosses an inner limit, which is recorded. Another call
-    then uses the rest of the enclosing limit. The next request is answered
-    with the enclosing limit, which replaces the recorded one, without
-    generating.
+    The first request crosses an inner limit, which is kept. Another call
+    then uses the rest of the enclosing limit. The next request's pre-dispatch
+    check raises the enclosing limit, which is kept beside the inner one, and
+    the request is answered with both without generating.
     """
     calls = 0
     outer_limit: Limit
@@ -994,18 +1003,23 @@ async def test_forward_provider_errors_lets_a_reached_enclosing_limit_replace_th
         spend(4)
         reply = await forward({})
     assert calls == 1
-    recorded = bridge.generation_limit
-    assert recorded is not None and recorded.source is outer
-    assert reply[PROVIDER_ERROR_KEY] == provider_error_payload(recorded)
+    kept = bridge.generation_limit
+    assert kept is not None and kept.source is outer
+    assert [error.source for error in kept.limits] == [outer, inner]
+    assert reply[PROVIDER_ERROR_KEY] == provider_error_payload(kept)
 
 
-async def test_forward_provider_errors_refuses_model_calls_once_a_limit_is_recorded() -> (
-    None
-):
-    """A request in flight when a limit is recorded makes no further model call of its own.
+@pytest.mark.parametrize("suspend", ["turn", "all"])
+async def test_forward_provider_errors_stops_an_admitted_request_by_its_reached_limit(
+    suspend: str,
+) -> None:
+    """An admitted request whose own generation reaches a turn limit makes no further call of its own.
 
-    A model call with token limits suspended, as an approver, reviewer or
-    sentinel makes, is not the agent's and still runs.
+    Its generation is the last the turn limit allows, so the turn limit is
+    reached while the request runs. A policy call with turn limits (or all
+    limits) suspended, as an approver, reviewer or sentinel makes, still runs.
+    The request's next ordinary call is refused before dispatch, and the turn
+    limit is kept.
     """
     calls = 0
 
@@ -1016,28 +1030,32 @@ async def test_forward_provider_errors_refuses_model_calls_once_a_limit_is_recor
 
     model = get_model("mockllm/model", custom_outputs=outputs, memoize=False)
     bridge = _bridge()
-    recorded = LimitExceededError("turn", value=1, limit=0)
 
     async def generate(
         json_data: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
-        # recorded for a concurrent request
-        bridge.generation_limit = recorded
-        with suspend_token_limit():
-            await model.generate("Approve this call.")
         await model.generate("Say hi.")
+        with suspend_turn_limit() if suspend == "turn" else suspend_limits():
+            await model.generate("Approve this call.")
+        await model.generate("Say hi again.")
         return {}
 
-    reply = await _forward_provider_errors(generate, bridge)({})
-    assert calls == 1
-    assert reply == {PROVIDER_ERROR_KEY: provider_error_payload(recorded)}
-    assert bridge.generation_limit is recorded
+    with turn_limit(1) as limit:
+        reply = await _forward_provider_errors(generate, bridge)({})
+    assert calls == 2
+    kept = bridge.generation_limit
+    assert kept is not None and kept.source is limit
+    assert reply == {PROVIDER_ERROR_KEY: provider_error_payload(kept)}
 
 
-async def test_nested_dispatch_guard_keeps_the_enclosing_check() -> None:
-    """A dispatch guard installed inside another runs the enclosing one's check too.
+async def test_forward_provider_errors_lets_an_admitted_request_finish_after_a_kept_limit() -> (
+    None
+):
+    """A request admitted before a limit was kept still generates; the next is refused.
 
-    Both are skipped while token limits are suspended.
+    A concurrent request keeps a message limit, which no node on this
+    request's path has reached, so its generation is made. A request after
+    it gets the kept limit's error reply without generating.
     """
     calls = 0
 
@@ -1046,16 +1064,129 @@ async def test_nested_dispatch_guard_keeps_the_enclosing_check() -> None:
         calls += 1
         return ModelOutput.from_content(model="mockllm/model", content="hi")
 
-    def refuse() -> None:
-        raise LimitExceededError("message", value=2, limit=2)
+    model = get_model("mockllm/model", custom_outputs=outputs, memoize=False)
+    bridge = _bridge()
+    kept = LimitExceededError("message", value=3, limit=2)
+
+    async def generate(
+        json_data: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        # kept for a concurrent request
+        bridge.keep_limits(kept)
+        await model.generate("Say hi.")
+        return {"id": "x"}
+
+    forward = _forward_provider_errors(generate, bridge)
+    assert await forward({}) == {"id": "x"}
+    assert await forward({}) == {PROVIDER_ERROR_KEY: provider_error_payload(kept)}
+    assert calls == 1
+    assert bridge.generation_limit is kept
+
+
+@pytest.mark.parametrize("kept_by", ["sibling", "raised"])
+async def test_forward_provider_errors_lets_an_admitted_request_generate_past_a_limit_off_its_path(
+    kept_by: str,
+) -> None:
+    """An admitted request generates while no limit on its own path is reached.
+
+    While the request waits, a concurrent request reaches a token limit,
+    which is kept: with `sibling`, a limit only the concurrent request's path
+    has; with `raised`, one both share, whose budget is then raised above
+    what has been used. The admitted request's generation is made. A fresh
+    request then gets the kept error reply without generating.
+    """
+    calls = 0
+
+    def outputs(*args: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.from_content(model="mockllm/model", content="hi")
 
     model = get_model("mockllm/model", custom_outputs=outputs, memoize=False)
-    with dispatch_guard(refuse), dispatch_guard(lambda: None):
-        with suspend_token_limit():
-            await model.generate("Approve this call.")
-        with pytest.raises(LimitExceededError, match="message"):
+    bridge = _bridge()
+    waiting = anyio.Event()
+    kept_limit = anyio.Event()
+
+    async def generate(
+        json_data: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        if json_data.get("admitted"):
+            waiting.set()
+            with anyio.fail_after(10):
+                await kept_limit.wait()
             await model.generate("Say hi.")
+            return {"id": "x"}
+        record_model_usage(ModelUsage(total_tokens=7))
+        check_token_limit()
+        return {}
+
+    forward = _forward_provider_errors(generate, bridge)
+    replies: list[dict[str, JsonValue]] = []
+
+    async def admitted() -> None:
+        replies.append(await forward({"admitted": True}))
+
+    shared = token_limit(5 if kept_by == "raised" else 50)
+
+    async def concurrent() -> None:
+        with anyio.fail_after(10):
+            await waiting.wait()
+        source: Limit = shared
+        if kept_by == "sibling":
+            with token_limit(5) as source:
+                assert PROVIDER_ERROR_KEY in await forward({})
+        else:
+            assert PROVIDER_ERROR_KEY in await forward({})
+            shared.limit = 100
+        kept = bridge.generation_limit
+        assert kept is not None and kept.source is source
+        kept_limit.set()
+
+    with shared:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(admitted)
+            tg.start_soon(concurrent)
+        fresh = await forward({"admitted": True})
+    kept = bridge.generation_limit
+    assert kept is not None
+    assert replies == [{"id": "x"}]
+    assert fresh == {PROVIDER_ERROR_KEY: provider_error_payload(kept)}
     assert calls == 1
+
+
+async def test_forward_provider_errors_refuses_a_fresh_request_after_a_kept_message_limit() -> (
+    None
+):
+    """A request with a shorter prompt is refused once a message limit is kept.
+
+    The first request's three-message prompt reaches `message_limit(2)`,
+    which is kept. A fresh one-message request, which the limit would allow,
+    gets the kept limit's error reply with no provider call, also with every
+    limit suspended.
+    """
+    calls = 0
+
+    def outputs(*args: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        return ModelOutput.from_content(model="mockllm/model", content="hi")
+
+    model = get_model("mockllm/model", custom_outputs=outputs, memoize=False)
+    bridge = _model_bridge(model)
+    generate = _forward_provider_errors(
+        bridge_service.generate_completions(bridge), bridge
+    )
+    with message_limit(2) as limit:
+        assert PROVIDER_ERROR_KEY in await generate(_ask_model_request(3))
+        kept = bridge.generation_limit
+        assert kept is not None and kept.source is limit
+        reply = await generate(_ask_model_request(1))
+        with suspend_limits():
+            suspended = await generate(_ask_model_request(1))
+    assert calls == 0
+    assert reply == {PROVIDER_ERROR_KEY: provider_error_payload(kept)}
+    assert suspended == reply
+    assert bridge.generation_limit is kept
 
 
 _ASK_MODEL = "Ask the model."
@@ -1138,53 +1269,66 @@ def _model_calling_tool(model: Model, call: _HostToolCall) -> Tool:
 
 
 @pytest.mark.parametrize(
-    ("make_limit", "messages", "call", "require_proposal"),
+    ("make_limit", "messages", "require_proposal"),
     [
         # the second request's generation is the second turn
-        pytest.param(lambda: turn_limit(1), 1, "generate", True, id="turn-generate"),
-        pytest.param(lambda: turn_limit(1), 1, "compact", True, id="turn-compact"),
-        pytest.param(lambda: turn_limit(1), 1, "generate", False, id="turn-unproposed"),
+        pytest.param(lambda: turn_limit(1), 1, True, id="turn"),
+        pytest.param(lambda: turn_limit(1), 1, False, id="turn-unproposed"),
         # the second request has no room for a reply
-        pytest.param(
-            lambda: message_limit(2), 2, "generate", True, id="message-generate"
-        ),
-        # the nested bridge has recorded no limit of its own
-        pytest.param(lambda: message_limit(2), 2, "nested", True, id="message-nested"),
-        pytest.param(lambda: turn_limit(1), 1, "none", True, id="turn-no-model-call"),
+        pytest.param(lambda: message_limit(2), 2, True, id="message"),
     ],
 )
-async def test_host_tool_makes_no_model_call_once_a_limit_is_recorded(
+async def test_host_tool_request_is_refused_once_a_limit_is_kept(
     monkeypatch: pytest.MonkeyPatch,
     make_limit: Callable[[], Limit],
     messages: int,
-    call: _HostToolCall,
     require_proposal: bool,
 ) -> None:
-    """A host tool's model calls are refused before the provider once the bridge records a limit.
+    """A host tool request runs nothing once the bridge has kept a limit.
 
-    The first request proposes the host tool call. The second reaches the
-    limit, which the bridge records. The tool's generation, native compaction
-    or nested bridge's generation then makes no provider call, and the
-    scaffold gets the limit as a tool error. A tool that makes no model call
-    still runs. On a server that requires no proposal, the tool is not
-    declared, so nothing is granted, and it is called twice.
+    The first request proposes the host tool call, with arguments the tool's
+    schema rejects. The second reaches the limit, which the bridge keeps. A
+    request for the tool, with every limit suspended, then gets a `limit`
+    tool error saying the tool was not run: neither the tool nor its input
+    validation runs, and no model call is made. A proposed call uses up its
+    grant, so a repeat is denied as unproposed, and it is recorded as a
+    completed `ToolEvent` with the `limit` error and its proposal's id. On a
+    server that requires no proposal, the tool is not declared, so nothing is
+    granted, and every request gets the tool error. The kept limit is
+    unchanged.
     """
     calls: list[str] = []
+    ran: list[str] = []
+    validated: list[JsonValue] = []
+    # `ask_model` takes no arguments
+    arguments: dict[str, JsonValue] = {"question": "Why?"}
 
     def outputs(*args: Any) -> ModelOutput:
         calls.append("generate")
-        return ModelOutput.for_tool_call("mockllm/model", "ask_model", {})
+        return ModelOutput.for_tool_call("mockllm/model", "ask_model", arguments)
 
-    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage]:
-        calls.append("compact")
-        return await _compact_natively(*args)
+    def validate(*args: Any, **kwargs: Any) -> Any:
+        validated.append(args[0])
+        return validate_tool_input(*args, **kwargs)
 
-    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    monkeypatch.setattr(host_tool_module, "validate_tool_input", validate)
+
+    async def run_tool() -> str:
+        """Ask the model.
+
+        Returns:
+            The model's answer.
+        """
+        ran.append("ran")
+        return (await model.generate("Say hi.")).completion
+
+    init_transcript(Transcript())
     model = get_model("mockllm/model", custom_outputs=outputs, memoize=False)
+    tool = ToolDef(
+        run_tool, name="ask_model", description=_ASK_MODEL, parameters={}
+    ).as_tool()
     bridge = _model_bridge(
-        model,
-        {"host": {"ask_model": _model_calling_tool(model, call)}},
-        require_proposal=require_proposal,
+        model, {"host": {"ask_model": tool}}, require_proposal=require_proposal
     )
     generate = _forward_provider_errors(
         bridge_service.generate_completions(bridge), bridge
@@ -1195,132 +1339,267 @@ async def test_host_tool_makes_no_model_call_once_a_limit_is_recorded(
         assert PROVIDER_ERROR_KEY not in await generate(first)
         later = _ask_model_request(messages, declare=require_proposal)
         assert PROVIDER_ERROR_KEY in await generate(later)
-        recorded = bridge.generation_limit
-        assert recorded is not None and recorded.source is limit
-        assert len(bridge._tool_execution_grants) == (1 if require_proposal else 0)
+        kept = bridge.generation_limit
+        assert kept is not None and kept.source is limit
+        grants = list(bridge._tool_execution_grants)
+        assert len(grants) == (1 if require_proposal else 0)
         generations = list(calls)
 
+        refusal = (
+            f"Tool was not run because a {kept.type} limit of {kept.limit_str} "
+            "was reached."
+        )
         execute = bridge_service.call_tool(bridge)
-        for _ in range(1 if require_proposal else 2):
-            if call == "none":
-                assert await execute("host", "ask_model", {}) == "ran"
-            else:
-                with pytest.raises(ToolError, match=f"{recorded.type} limit"):
-                    await execute("host", "ask_model", {})
+        with suspend_limits(), pytest.raises(ToolError) as refused_call:
+            await execute("host", "ask_model", arguments)
+        assert str(refused_call.value) == refusal
+        if require_proposal:
+            with pytest.raises(PermissionError, match="not proposed"):
+                await execute("host", "ask_model", arguments)
+        else:
+            with pytest.raises(ToolError, match=refusal):
+                await execute("host", "ask_model", arguments)
 
+    assert ran == []
+    assert validated == []
     assert calls == generations
-    assert bridge.generation_limit is recorded
+    assert bridge.generation_limit is kept
+    refused = [
+        event
+        for event in transcript().events
+        if isinstance(event, ToolEvent)
+        and event.error is not None
+        and event.error.type == "limit"
+    ]
+    assert all(not event.pending for event in refused)
+    assert all(event.error.message == refusal for event in refused if event.error)
+    if require_proposal:
+        [event] = refused
+        assert event.id == grants[0].proposal.call.id
+        assert event.metadata is not None
+        assert event.metadata["bridge"]["grant"] == "consumed"
+    else:
+        assert len(refused) == 2
 
 
-async def test_forward_provider_errors_keeps_only_the_first_limit() -> None:
-    """A later limit that does not enclose the first is released once answered.
-
-    A scaffold can have requests in flight when the first limit is recorded.
-    Their limit errors, with the request frames in their tracebacks, are not
-    kept until the agent unwinds.
-    """
-    errors = [LimitExceededError("message", value=2, limit=1) for _ in range(2)]
-    first = errors[0]
-    later = weakref.ref(errors[1])
-    bridge = _bridge()
-    forward = _forward_provider_errors(_raising_together(errors), bridge)
-    await _forward_together(forward, 2)
-    gc.collect()
-    assert bridge.generation_limit is first
-    assert later() is None
-
-
-async def test_forward_provider_errors_releases_displaced_limits() -> None:
-    """A limit replaced by an enclosing one is released once answered.
-
-    The requests are in flight together, and each reaches a limit enclosing
-    the one before. The last is kept;
-    the ones it displaced, with the request frames in their tracebacks, are
-    not kept until the agent unwinds.
-    """
-    with token_limit(100) as outer, token_limit(50) as middle, token_limit(10) as inner:
-        errors = [
-            LimitExceededError("token", value=101, limit=10, source=inner),
-            LimitExceededError("token", value=101, limit=50, source=middle),
-            LimitExceededError("token", value=101, limit=100, source=outer),
-        ]
-        displaced = [weakref.ref(error) for error in errors[:2]]
-        last = errors[2]
-        bridge = _bridge()
-        forward = _forward_provider_errors(_raising_together(errors), bridge)
-        await _forward_together(forward, 3)
-    gc.collect()
-    assert bridge.generation_limit is last
-    assert [ref() for ref in displaced] == [None, None]
-
-
-@pytest.mark.parametrize("fresh", ["kept", "later"])
 @pytest.mark.parametrize(
-    "make_fresh",
+    ("kept_by", "stopped_by"),
     [
-        pytest.param(lambda: token_limit(1), id="token"),
-        pytest.param(lambda: working_limit(1), id="working"),
+        pytest.param("message", "run", id="message"),
+        pytest.param("token", "run", id="sibling-token"),
+        pytest.param("message", "path", id="message-path-limit"),
     ],
 )
-async def test_forward_provider_errors_keeps_the_first_beside_an_unentered_limit(
-    fresh: str, make_fresh: Callable[[], Limit]
+async def test_host_tool_admitted_before_a_kept_limit_makes_its_model_calls(
+    kept_by: str, stopped_by: str
 ) -> None:
-    """A limit error whose source never entered a limit tree neither encloses nor is enclosed.
+    """A host tool running when another request keeps a limit goes on calling the model.
 
-    The first limit is kept, as for any limits that cannot be compared, and
-    the request still gets its error reply.
+    Once the tool is running, a concurrent generation request keeps a limit
+    only its own path has: a message limit its prompt reaches, or a token
+    limit its generation of 7 tokens passes. The tool then runs a child agent
+    that generates until a token limit of 15 stops it, on its third
+    generation. With `run`, the child's `run()` applies that limit and owns
+    it, so the tool returns and nothing more is kept. With `path`, the limit
+    is entered around the tool call, which does not own it: it is kept
+    beside the other limit, in entry order, and the call gets a tool error.
     """
-    unentered = LimitExceededError("token", value=2, limit=1, source=make_fresh())
-    with token_limit(10) as root, token_limit(5) as inner:
-        if fresh == "kept":
-            # a root limit, which would replace an entered limit below it
-            later = LimitExceededError("token", value=11, limit=10, source=root)
-            errors = [unentered, later]
+    init_transcript(Transcript())
+    calls = 0
+
+    def outputs(*args: Any) -> ModelOutput:
+        nonlocal calls
+        calls += 1
+        output = ModelOutput.from_content(model="mockllm/model", content="hi")
+        output.usage = ModelUsage(input_tokens=3, output_tokens=4, total_tokens=7)
+        return output
+
+    model = get_model("mockllm/model", custom_outputs=outputs, memoize=False)
+    running = anyio.Event()
+    kept_limit = anyio.Event()
+
+    @agent
+    def child() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            while True:
+                state.output = await model.generate("Say hi.")
+
+        return execute
+
+    async def run_child() -> str:
+        """Run a child agent.
+
+        Returns:
+            How the child agent ended.
+        """
+        running.set()
+        with anyio.fail_after(10):
+            await kept_limit.wait()
+        if stopped_by == "run":
+            _, error = await run(child(), "Say hi.", limits=[token_limit(15)])
+            assert error is not None and error.type == "token"
+            return "stopped"
+        await child()(AgentState(messages=[]))
+        return "never"
+
+    tool = ToolDef(
+        run_child, name="run_child", description="Run a child agent.", parameters={}
+    ).as_tool()
+    bridge = _model_bridge(model, {"host": {"run_child": tool}}, require_proposal=False)
+    generate = _forward_provider_errors(
+        bridge_service.generate_completions(bridge), bridge
+    )
+    execute = bridge_service.call_tool(bridge)
+    results: list[JsonValue] = []
+    sources: list[Limit] = []
+
+    async def call() -> None:
+        if stopped_by == "run":
+            results.append(await execute("host", "run_child", {}))
+            return
+        with token_limit(15) as path:
+            sources.append(path)
+            with pytest.raises(ToolError, match="token limit of 15"):
+                await execute("host", "run_child", {})
+
+    async def concurrent() -> None:
+        with anyio.fail_after(10):
+            await running.wait()
+        if kept_by == "message":
+            with message_limit(2) as own:
+                reply = await generate(_ask_model_request(3, declare=False))
         else:
-            # an inner limit, which a root limit would replace
-            kept = LimitExceededError("token", value=6, limit=5, source=inner)
-            errors = [kept, unentered]
-        first = errors[0]
+            with token_limit(5) as own:
+                reply = await generate(_ask_model_request(1, declare=False))
+        assert PROVIDER_ERROR_KEY in reply
+        kept = bridge.generation_limit
+        assert kept is not None and kept.source is own
+        sources.append(own)
+        kept_limit.set()
 
-        async def over_limit(
-            json_data: dict[str, Any], headers: dict[str, str] | None = None
-        ) -> dict[str, Any]:
-            raise errors.pop(0)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(call)
+        tg.start_soon(concurrent)
 
-        bridge = _bridge()
-        forward = _forward_provider_errors(over_limit, bridge)
-        for _ in range(2):
-            assert PROVIDER_ERROR_KEY in await forward({})
-        assert bridge.generation_limit is first
+    assert calls == (1 if kept_by == "token" else 0) + 3
+    kept = bridge.generation_limit
+    assert kept is not None
+    assert [error.source for error in kept.limits] == sources
+    if stopped_by == "run":
+        assert results == ["stopped"]
 
 
-async def test_forward_provider_errors_keeps_the_first_of_limits_in_different_trees() -> (
-    None
-):
-    """A later limit in another limit tree does not replace the first, even a root.
+@pytest.mark.parametrize("member_first", [False, True], ids=["sample", "member"])
+async def test_forward_provider_errors_keeps_every_limit_reached(
+    member_first: bool,
+) -> None:
+    """Every limit overlapping requests reach is kept, whichever arrives first.
 
-    Scorers run after the sample's limits have exited, so a `run()` limit can
-    be the root of its tree while a limit of another type encloses it. Here an
-    enclosing token limit is reached first and an inner message limit, the
-    root of the message tree, second: the token limit is kept.
+    A sample message limit and a member token limit inside it give the same
+    kept limits, in entry order, so the error raised at unwind reaches both
+    owners. A request reaching the member limit after the sample limit was
+    kept is answered with the kept error, which the sample limit leads.
     """
-    with token_limit(100), token_limit(50) as enclosing, message_limit(10) as inner:
+    with message_limit(10) as sample, token_limit(50) as member:
+        sample_error = LimitExceededError("message", value=11, limit=10, source=sample)
+        member_error = LimitExceededError("token", value=51, limit=50, source=member)
+        errors = (
+            [member_error, sample_error]
+            if member_first
+            else [
+                sample_error,
+                member_error,
+            ]
+        )
+        bridge = _bridge()
+        forward = _forward_provider_errors(_raising_together(errors), bridge)
+        replies = await _forward_together(forward, 2)
+    kept = bridge.generation_limit
+    assert kept is not None
+    assert kept.limits == [sample_error, member_error]
+    assert kept.source is sample
+    assert replies[-1] == {PROVIDER_ERROR_KEY: provider_error_payload(kept)}
+    assert provider_error_payload(kept) != provider_error_payload(member_error)
+
+
+async def test_forward_provider_errors_keeps_a_limit_reached_twice_once() -> None:
+    """A limit node two overlapping requests reach is kept once."""
+    with token_limit(10) as limit:
         errors = [
-            LimitExceededError("token", value=51, limit=50, source=enclosing),
-            LimitExceededError("message", value=11, limit=10, source=inner),
+            LimitExceededError("token", value=11, limit=10, source=limit)
+            for _ in range(2)
         ]
         first = errors[0]
+        bridge = _bridge()
+        forward = _forward_provider_errors(_raising_together(errors), bridge)
+        await _forward_together(forward, 2)
+    assert bridge.generation_limit is first
+    assert first.limits == [first]
 
-        async def over_limit(
+
+async def test_forward_provider_errors_keeps_the_limits_of_a_group() -> None:
+    """Every limit in a failed generation's group is kept, behind a leading error too.
+
+    The group's other errors are logged, and the scaffold gets the combined
+    error's reply.
+    """
+    with message_limit(10) as sample, cost_limit(1.0) as scoped:
+        message_error = LimitExceededError("message", value=11, limit=10, source=sample)
+        cost_error = LimitExceededError("cost", value=1.5, limit=1.0, source=scoped)
+
+        async def boom(
             json_data: dict[str, Any], headers: dict[str, str] | None = None
         ) -> dict[str, Any]:
-            raise errors.pop(0)
+            raise ExceptionGroup(
+                "generations", [ValueError("judge bug"), cost_error, message_error]
+            )
 
         bridge = _bridge()
-        forward = _forward_provider_errors(over_limit, bridge)
-        for _ in range(2):
-            assert PROVIDER_ERROR_KEY in await forward({})
-        assert bridge.generation_limit is first
+        reply = await _forward_provider_errors(boom, bridge)({})
+    kept = bridge.generation_limit
+    assert kept is not None
+    assert kept.limits == [message_error, cost_error]
+    assert reply == {PROVIDER_ERROR_KEY: provider_error_payload(kept)}
+    assert not bridge._failure_requested.is_set()
+
+
+async def test_response_filter_group_of_limits_raises_their_combined_error() -> None:
+    """A response filter's group of limits raises one error holding all of them.
+
+    The group holds the scoped cost limit's error first, then the sample
+    message limit's; the raised error lists both in entry order, and the
+    bridge keeps both.
+    """
+    with message_limit(10) as sample, cost_limit(1.0) as scoped:
+        message_error = LimitExceededError("message", value=11, limit=10, source=sample)
+        cost_error = LimitExceededError("cost", value=1.5, limit=1.0, source=scoped)
+
+        async def over_limits(
+            model: Model, output: ModelOutput, generate_input: GenerateInput
+        ) -> ModelOutput | None:
+            raise ExceptionGroup("judges", [cost_error, message_error])
+
+        model = get_model("mockllm/model")
+        with pytest.raises(LimitExceededError) as excinfo:
+            await bridge_util._apply_response_filter(
+                over_limits,
+                model,
+                ModelOutput.from_content("mockllm/model", "hi"),
+                GenerateInput([], [], "auto", GenerateConfig()),
+            )
+        raised = excinfo.value
+        assert raised.limits == [message_error, cost_error]
+
+        async def generate(
+            json_data: dict[str, Any], headers: dict[str, str] | None = None
+        ) -> dict[str, Any]:
+            raise raised
+
+        bridge = _bridge()
+        await _forward_provider_errors(generate, bridge)({})
+    kept = bridge.generation_limit
+    assert kept is not None
+    assert kept.limits == [message_error, cost_error]
 
 
 @pytest.mark.parametrize("wrapper", ["bare", "grouped", "limit"])
@@ -1506,9 +1785,10 @@ class _Request:
 class _Scaffold:
     """The requests a bridged scaffold makes concurrently, and how it exits.
 
-    Once every reply has been written, the scaffold exits: cleanly, or with
-    `fails` as a CLI wrapper does when the CLI exits unsuccessfully. The
-    bridge applies `filter` and `response_filter` to its generations. With
+    Once every reply has been written, the scaffold exits: cleanly, with
+    `fails` as a CLI wrapper does when the CLI exits unsuccessfully, or by
+    raising what `unwinds_with` returns. A limit error escaping the bridge is
+    added to `escaped`. The bridge applies `filter` and `response_filter` to its generations. With
     `slow_kill`, killing the model proxy lasts until an enclosing scope has
     cancelled the model service. With `cancel_on_kill`, killing it cancels the
     scope enclosing the bridge (`enclosing`), as an enclosing time limit
@@ -1521,6 +1801,7 @@ class _Scaffold:
 
     requests: list[_Request]
     fails: bool = False
+    unwinds_with: Callable[[], Exception] | None = None
     filter: ModelGenerateFilter | None = None
     response_filter: ModelResponseFilter | None = None
     compaction: CompactionStrategy | None = None
@@ -1528,6 +1809,7 @@ class _Scaffold:
     cancel_on_kill: bool = False
     overlap: bool = False
     at_model: Callable[[list[ChatMessage]], Awaitable[None]] | None = None
+    escaped: list[LimitExceededError] = field(default_factory=list)
     enclosing: anyio.CancelScope = field(init=False)
 
     def arm(self) -> None:
@@ -1757,23 +2039,29 @@ def _overlapping_at_model(first: _Request, held: _Request) -> _Overlap:
 def _bridged_agent(scaffold: _Scaffold) -> Agent:
     async def execute(state: AgentState) -> AgentState:
         with anyio.CancelScope() as scaffold.enclosing:
-            async with sandbox_agent_bridge(
-                state,
-                filter=scaffold.filter,
-                response_filter=scaffold.response_filter,
-                compaction=scaffold.compaction,
-            ) as bridge:
-                request = scaffold.during_shutdown
-                if request is not None:
-                    # complete while that generation is in flight
-                    await request.generating.wait()
-                else:
-                    # the scaffold, waiting on its model requests
-                    with anyio.fail_after(10):
-                        for request in scaffold.requests:
-                            await request.replied.wait()
-                    if scaffold.fails:
-                        raise RuntimeError("The scaffold exited with an error.")
+            try:
+                async with sandbox_agent_bridge(
+                    state,
+                    filter=scaffold.filter,
+                    response_filter=scaffold.response_filter,
+                    compaction=scaffold.compaction,
+                ) as bridge:
+                    request = scaffold.during_shutdown
+                    if request is not None:
+                        # complete while that generation is in flight
+                        await request.generating.wait()
+                    else:
+                        # the scaffold, waiting on its model requests
+                        with anyio.fail_after(10):
+                            for request in scaffold.requests:
+                                await request.replied.wait()
+                        if scaffold.fails:
+                            raise RuntimeError("The scaffold exited with an error.")
+                        if scaffold.unwinds_with is not None:
+                            raise scaffold.unwinds_with()
+            except LimitExceededError as ex:
+                scaffold.escaped.append(ex)
+                raise
         return bridge.state
 
     return execute
@@ -2015,6 +2303,106 @@ def test_limit_in_a_bridged_generation_during_shutdown_is_raised(
         assert outcome.replies == []
 
 
+def _sample_token_error() -> LimitExceededError:
+    """An error for the sample's token limit of 1,000."""
+    return LimitExceededError(
+        "token", value=1001, limit=1000, source=sample_limits().token
+    )
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["bare", "grouped"])
+@pytest.mark.usefixtures("_model_cost")
+def test_limit_the_agent_unwinds_with_joins_the_kept_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    """A limit the bridged agent unwinds with is raised with the kept limits.
+
+    The agent's request reaches its `run()` cost limit, which is kept. The
+    agent then unwinds with the sample token limit's error, bare or in a
+    group behind an ordinary error. The `run()` does not own the token limit,
+    so the combined error passes it and the sample ends on the token limit.
+    """
+    unwound: list[LimitExceededError] = []
+
+    def unwind() -> Exception:
+        error = _sample_token_error()
+        unwound.append(error)
+        if grouped:
+            return ExceptionGroup("agent", [RuntimeError("The CLI exited."), error])
+        return error
+
+    # $0.007 at $1000 per million tokens
+    limit = cost_limit(0.001)
+    scaffold = _Scaffold([_Request()], unwinds_with=unwind)
+    outcome = _run_bridged_agent(
+        tmp_path,
+        monkeypatch,
+        limit,
+        scaffold=scaffold,
+        sample_token_limit=1000,
+    )
+
+    _assert_sample_token_limit(outcome, limit=1000)
+    _assert_error_replies(outcome.replies)
+    # the sample's token limit was entered first
+    [escaped] = scaffold.escaped
+    [token_error] = unwound
+    [first, kept] = escaped.limits
+    assert first is token_error
+    assert kept.type == "cost" and kept.source is limit
+
+
+@pytest.mark.parametrize("leading", ["limit", "error"])
+@pytest.mark.usefixtures("_model_cost")
+def test_group_the_agent_unwinds_with_keeps_every_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leading: str
+) -> None:
+    """With no limit kept, a group led by a limit raises the combined error of its limits.
+
+    The agent unwinds with a group of its `run()` cost limit's error and the
+    sample token limit's error. The `run()` does not own the token limit, so
+    the sample ends on it. A group led by an ordinary error still fails the
+    sample with that error.
+    """
+    limit = cost_limit(1.0)
+    unwound: list[LimitExceededError] = []
+
+    def unwind() -> Exception:
+        unwound.extend(
+            [
+                LimitExceededError("cost", value=1.5, limit=1.0, source=limit),
+                _sample_token_error(),
+            ]
+        )
+        members: list[Exception] = list(unwound)
+        if leading == "error":
+            members.insert(0, RuntimeError("The scaffold exited with an error."))
+        return ExceptionGroup("agent", members)
+
+    scaffold = _Scaffold([_Request()], unwinds_with=unwind)
+    outcome = _run_bridged_agent(
+        tmp_path,
+        monkeypatch,
+        limit,
+        scaffold=scaffold,
+        sample_token_limit=1000,
+    )
+
+    if leading == "limit":
+        _assert_sample_token_limit(outcome, limit=1000)
+        # the sample's token limit was entered first
+        [escaped] = scaffold.escaped
+        cost_error, token_error = unwound
+        assert escaped.limits == [token_error, cost_error]
+    else:
+        assert scaffold.escaped == []
+        sample = outcome.sample
+        assert sample.error is not None
+        assert "The scaffold exited with an error." in sample.error.message
+        assert sample.limit is None
+        assert outcome.errors == []
+
+
 @pytest.mark.parametrize("first", ["sample", "agent"])
 def test_concurrent_bridged_generations_raise_the_sample_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
@@ -2023,10 +2411,9 @@ def test_concurrent_bridged_generations_raise_the_sample_limit(
 
     One request reaches the sample's token limit, another the `run()` message
     limit, in either order, with the requests overlapping. When the `run()`
-    limit is first, the sample's request is at the model when it is recorded.
-    The sample's limit encloses the `run()` limit, so it is raised even when
-    it is reached second: the sample ends with it rather than continuing past
-    it.
+    limit is first, the sample's request is at the model when it is kept.
+    Both are kept, and the `run()` does not own the sample's limit, so the
+    sample ends with it rather than continuing past it.
     """
     # 7 tokens: over the sample's token limit
     sample_request = _Request()
@@ -2223,14 +2610,15 @@ def test_handled_limit_behind_a_provider_error_is_not_raised(
     assert isinstance(payload, dict) and payload["status"] == 500
 
 
-def test_first_limit_in_a_bridged_filter_group_is_raised(
+def test_limits_in_a_bridged_filter_group_are_raised_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Of the limits in a generate filter's group, the first in the group is raised.
+    """The limits in a generate filter's group are kept and raised as one error.
 
     The group holds the bridged agent's `run()` message limit, then the
-    enclosing `run()`'s token limit. The agent's `run()` handles its limit and
-    the enclosing one returns none.
+    enclosing `run()`'s token limit. The agent's `run()` does not own the
+    token limit, so the error passes it; the enclosing `run()`, inside which
+    both were entered, returns it, with the token limit's fields first.
     """
     inner = message_limit(10)
     outer = token_limit(1000)
@@ -2258,8 +2646,14 @@ def test_first_limit_in_a_bridged_filter_group_is_raised(
         outer_limit=outer,
     )
 
-    _assert_agent_limit(outcome, inner)
-    assert outcome.outer_errors == [None]
+    sample = outcome.sample
+    assert sample.error is None, sample.error
+    assert sample.limit is None
+    assert sample.store.get("continued") is True
+    assert outcome.errors == []
+    [error] = outcome.outer_errors
+    assert error is not None and error.source is outer
+    assert [limit.source for limit in error.limits] == [outer, inner]
     _assert_error_replies(outcome.replies)
 
 
@@ -2721,33 +3115,36 @@ def test_compactions_queued_behind_a_bridged_limit_make_no_model_calls(
 
 
 @pytest.mark.parametrize(
-    ("make_limit", "wait", "errors"),
+    ("make_limit", "wait", "errors", "provider_calls"),
     [
         # the first generation is the one turn: the others are refused
-        pytest.param(lambda: turn_limit(1), "connection", 2, id="turn-connection"),
+        pytest.param(lambda: turn_limit(1), "connection", 2, 1, id="turn-connection"),
         # each request is compacted to one message: no room for the reply
         pytest.param(
-            lambda: message_limit(1), "compaction", 3, id="message-compaction"
+            lambda: message_limit(1), "compaction", 3, 3, id="message-compaction"
         ),
     ],
 )
 @pytest.mark.parametrize("backend", ["asyncio", "trio"])
-def test_requests_waiting_when_a_bridged_limit_is_recorded_make_no_model_calls(
+def test_requests_waiting_when_a_bridged_limit_is_kept_stop_on_their_own_limits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     backend: str,
     make_limit: Callable[[], Limit],
     wait: str,
     errors: int,
+    provider_calls: int,
 ) -> None:
-    """Requests waiting to call the model when a bridged limit is recorded make no model call.
+    """Requests waiting to call the model when a bridged limit is kept stop on node state.
 
     Three requests pass the bridge's checks before any model call ends, then
     wait: for the model's one connection, or for the compaction lock (the
     bridge compacts natively). The first request reaches a turn or message
-    limit. The others are refused once their wait ends, and the bridge records
-    the limit. Every refused request gets the limit's error reply, and so does
-    the first when it exceeded the limit (the message limit).
+    limit. A reached turn limit refuses the others' generations once their
+    wait ends. A message limit is not checked before a provider call, so each
+    admitted request makes its compaction and reaches the limit itself.
+    Every refused request gets the limit's error reply, and so does a request
+    that exceeded the limit (the message limit).
     """
     monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
     requests = [_Request(content=f"Say hi {i}.") for i in range(3)]
@@ -2802,7 +3199,7 @@ def test_requests_waiting_when_a_bridged_limit_is_recorded_make_no_model_calls(
         ],
         count=errors,
     )
-    assert (checked, calls) == (len(requests), 1)
+    assert (checked, calls) == (len(requests), provider_calls)
 
 
 @pytest.mark.parametrize("shortened_by", ["compaction", "filter"])
