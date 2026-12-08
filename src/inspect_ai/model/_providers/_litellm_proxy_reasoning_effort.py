@@ -22,15 +22,19 @@ _PARAMETER_REJECTED = (
     re.compile(r"doesn't support `reasoning(?:\.effort|_effort)`"),
 )
 _VALUE_REJECTED = (
-    # LiteLLM, OpenAI and Azure models
-    re.compile(r"reasoning_effort=(\w+) is not supported"),
+    # LiteLLM, OpenAI and Azure models (`reasoning.effort` on Responses)
+    re.compile(r"reasoning[._]effort=(\w+) is not supported"),
+    # LiteLLM, Anthropic and Bedrock models (e.g. `none` for a Claude model
+    # that always thinks)
+    re.compile(r"does not support reasoning_effort=(\w+)"),
     # LiteLLM, Gemini models
     re.compile(r"Invalid `reasoning_effort`: '(\w+)'"),
     # LiteLLM, Anthropic models
     re.compile(r"effort='(\w+)' is not supported"),
     # OpenAI, for values LiteLLM forwards: chat completions
     re.compile(r"Unsupported value: 'reasoning_effort' does not support '(\w+)'"),
-    # OpenAI, Responses (the parameter is named only in the error's `param`)
+    # OpenAI, Responses, as LiteLLM up to 1.110 reports it: the error JSON,
+    # whose `param` names the parameter
     re.compile(
         r"Unsupported value: '(\w+)' is not supported with the .*"
         r"\"param\": \"reasoning\.effort\"",
@@ -41,6 +45,12 @@ _VALUE_REJECTED = (
     # Meta (e.g. `none` for muse-wonder-1.0)
     re.compile(r"reasoning_effort '(\w+)' is not supported for model"),
 )
+# OpenAI, Responses, as LiteLLM from 1.112 reports it: the message alone, with
+# the parameter in the proxy error's own `param`
+_OPENAI_RESPONSES_VALUE_REJECTED = re.compile(
+    r"Unsupported value: '(\w+)' is not supported with the "
+)
+_OPENAI_RESPONSES_EFFORT_PARAM = "reasoning.effort"
 # Value rejections that name no value (a request sends only one). Were a model
 # to reject every value this way, the ladder is walked once (one failed request
 # per value) before the effort is dropped; rejections are remembered.
@@ -55,15 +65,23 @@ class EffortRejection(NamedTuple):
     """Whether the model takes no `reasoning_effort` or not this value."""
 
 
-def rejected_effort(message: str, sent: str) -> EffortRejection | None:
+def rejected_effort(
+    message: str, sent: str, param: str | None = None
+) -> EffortRejection | None:
     """Classify an error message as a rejection of the effort `sent`, if it is one.
 
     A value rejection counts only when the value it names is the one sent,
-    or when it names no value.
+    or when it names no value. `param` is the proxy error's `param`, which
+    some messages need to tell which parameter they reject.
     """
     if any(pattern.search(message) for pattern in _PARAMETER_REJECTED):
         return EffortRejection(kind="parameter")
-    for pattern in _VALUE_REJECTED:
+    patterns = _VALUE_REJECTED + (
+        (_OPENAI_RESPONSES_VALUE_REJECTED,)
+        if param == _OPENAI_RESPONSES_EFFORT_PARAM
+        else ()
+    )
+    for pattern in patterns:
         match = pattern.search(message)
         if match and match.group(1) == sent:
             return EffortRejection(kind="value")

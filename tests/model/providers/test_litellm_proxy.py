@@ -2312,7 +2312,7 @@ def test_chat_refusal_from_provider_specific_fields(message: dict[str, Any]) -> 
     assert choice.stop_details is not None and choice.stop_details.type == "refusal"
 
 
-def _bad_request(message: str) -> BadRequestError:
+def _bad_request(message: str, param: str | None = None) -> BadRequestError:
     request = httpx2.Request("POST", "http://proxy/v1/chat/completions")
     return BadRequestError(
         f"Error code: 400 - {message}",
@@ -2320,7 +2320,7 @@ def _bad_request(message: str) -> BadRequestError:
         body={
             "message": message,
             "type": "invalid_request_error",
-            "param": None,
+            "param": param,
             "code": "400",
         },
     )
@@ -2655,10 +2655,44 @@ PARAMETER_REJECTED = (
             "high",
             None,
         ),
+        # LiteLLM 1.110 checks a Responses effort against its model map
+        (
+            "litellm.UnsupportedParamsError: reasoning.effort=none is not "
+            "supported for gpt-5. To drop unsupported params set "
+            "`litellm.drop_params = True`",
+            "none",
+            "value",
+        ),
+        # LiteLLM 1.114, for a Claude model that always thinks
+        (
+            "litellm.BadRequestError: claude-opus-5-5 does not support "
+            "reasoning_effort=none. This model cannot disable thinking.",
+            "none",
+            "value",
+        ),
     ],
 )
 def test_rejected_effort(message: str, sent: str, kind: str | None) -> None:
     rejection = rejected_effort(message, sent)
+    assert (rejection.kind if rejection else None) == kind
+
+
+# LiteLLM from 1.112 reports OpenAI's Responses rejection without the error JSON
+OPENAI_RESPONSES_VALUE_REJECTED = (
+    "litellm.BadRequestError: OpenAIException - Unsupported value: 'xhigh' is "
+    "not supported with the 'gpt-5' model. Supported values are: 'minimal', "
+    "'low', 'medium', and 'high'."
+)
+
+
+@pytest.mark.parametrize(
+    "param,kind",
+    [("reasoning.effort", "value"), ("temperature", None), (None, None)],
+)
+def test_rejected_effort_named_by_error_param(
+    param: str | None, kind: str | None
+) -> None:
+    rejection = rejected_effort(OPENAI_RESPONSES_VALUE_REJECTED, "xhigh", param)
     assert (rejection.kind if rejection else None) == kind
 
 
@@ -3971,6 +4005,34 @@ async def test_effort_refused_hint_only_for_adaptive_claude(
     )
     [warning] = warnings
     assert ("supports_adaptive_thinking: true" in warning) == hint
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "param,lowered", [("reasoning.effort", True), ("temperature", False)]
+)
+async def test_effort_rejection_named_by_error_param_is_lowered(
+    monkeypatch: pytest.MonkeyPatch, param: str, lowered: bool
+) -> None:
+    efforts: list[str | None] = []
+
+    async def generate(
+        self: Any, input: Any, tools: Any, tool_choice: Any, config: GenerateConfig
+    ) -> ModelOutput | BadRequestError:
+        efforts.append(config.reasoning_effort)
+        if config.reasoning_effort == "xhigh":
+            return _bad_request(OPENAI_RESPONSES_VALUE_REJECTED, param)
+        return ModelOutput.from_content("gpt-5", "Hi")
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    result = await _alias_provider("gpt-5").generate(
+        [ChatMessageUser(content="Hi")],
+        [],
+        "none",
+        GenerateConfig(reasoning_effort="xhigh"),
+    )
+    assert isinstance(result, ModelOutput if lowered else BadRequestError)
+    assert efforts == (["xhigh", "high"] if lowered else ["xhigh"])
 
 
 @skip_if_no_openai_package
