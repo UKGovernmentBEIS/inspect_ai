@@ -21,8 +21,10 @@ if [ ! -r "$LOG_FILE" ]; then
   echo "Cannot read $LOG_FILE. Run start_tetragon.sh first." >&2
   exit 1
 fi
-# Only log lines written after this point are read, so earlier runs don't match.
+# Only log lines written after this point are read, so earlier runs don't match. Tetragon renames
+# the export file to tetragon-<time>.log at 10 MB by default, so the start file is found by inode.
 LOG_START_BYTES="$(stat -c %s "$LOG_FILE")"
+LOG_START_INODE="$(stat -c %i "$LOG_FILE")"
 
 # Usage: api METHOD PATH [JSON_BODY]
 api() {
@@ -111,7 +113,21 @@ spike_jq() {
 }
 
 log_since_start() {
-  tail -c "+$((LOG_START_BYTES + 1))" "$LOG_FILE"
+  local file files=() started=0
+  mapfile -t files < <(find "$(dirname "$LOG_FILE")" -maxdepth 1 -name 'tetragon-*.log' | sort)
+  files+=("$LOG_FILE")
+  for file in "${files[@]}"; do
+    if [ "$started" -eq 1 ]; then
+      cat "$file"
+    elif [ "$(stat -c %i "$file")" = "$LOG_START_INODE" ]; then
+      started=1
+      tail -c "+$((LOG_START_BYTES + 1))" "$file"
+    fi
+  done
+  if [ "$started" -eq 0 ]; then
+    echo "The log file from the start of the run was rotated away; events are missing." >&2
+    cat "$LOG_FILE"
+  fi
 }
 
 # Usage: capture_events OUT_FILE MARKERS_JSON CONTAINERS_JSON
@@ -167,18 +183,26 @@ summarize() {
 # Usage: assess EVENTS_FILE MARKER CONTAINER_ID PID
 # Applies the root acceptance rules to the exec events with MARKER: 6.6 accepts the earliest
 # process_exec (by start_time) whose parent is outside the container; 6.7 accepts the earliest
-# with process.pid equal to the exec's Pid. Prints both choices and the other outside-parent execs.
+# with process.pid equal to the exec's Pid. Prints both choices, the other outside-parent execs, and
+# for the other execs with MARKER, whether their parent_exec_id chain reaches the 6.7 root.
 assess() {
   local file="$1" marker="$2" container="$3" pid="$4"
   spike_jq '
+    (map(select(.process_exec) | .process_exec.process | {key: .exec_id, value: .parent_exec_id})
+      | from_entries) as $up
+    | def reaches($root): if . == $root then true elif . == null or $up[.] == null then false
+        else ($up[.] | reaches($root)) end;
     [ .[] | select(.process_exec) | .process_exec
       | select((.process | marker_of) == $markers[0] and in_containers(.process.docker)) ]
     | sort_by(ts_key(.process.start_time)) as $execs
     | ($execs | map(select(outside_parent))) as $outside
-    | def show: if . == null then "none" else "pid=\(.process.pid) binary=\(.process.binary) exec_id=\(.process.exec_id | short_id) parent=\(.parent.binary)" end;
+    | ($execs | map(select(.process.pid == ($pid | tonumber))) | first) as $root
+    | def show: if . == null then "none" else "pid=\(.process.pid) binary=\(.process.binary) exec_id=\(.process.exec_id | short_id) parent=\(.parent.pid)/\(.parent.binary)" end;
     "  execs with the marker: \($execs | length); with a parent outside the container: \($outside | length)",
     "  6.6 accepts: \($outside | first | show)",
-    "  6.7 accepts (pid \($pid)): \($execs | map(select(.process.pid == ($pid | tonumber))) | first | show)",
-    ($outside[1:][] | "  outside-parent exec flagged as a later use of the marker: \(show)")
+    "  6.7 accepts (pid \($pid)): \($root | show)",
+    ($outside[1:][] | "  outside-parent exec flagged as a later use of the marker: \(show)"),
+    ($execs[] | select(.process.exec_id != $root.process.exec_id)
+      | "  descendant \(show) linked to the 6.7 root: \(if $root != null and (.process.exec_id | reaches($root.process.exec_id)) then "yes" else "no" end)")
   ' "[\"$marker\"]" "[\"$container\"]" --arg pid "$pid" -s -r "$file"
 }
