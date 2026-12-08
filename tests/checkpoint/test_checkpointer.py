@@ -726,7 +726,7 @@ def test_wrap_prior_run_reparents_only_references_outside_the_wrap() -> None:
     Scaffolding before the first checkpoint span is dropped. Checkpoint spans
     and events whose span began before the slice (or that carry no span) are
     moved under the new wrap. Nested spans and the events inside them keep
-    their ids.
+    their ids, as does a late event naming a span that already ended.
     """
     from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
 
@@ -753,6 +753,7 @@ def test_wrap_prior_run_reparents_only_references_outside_the_wrap() -> None:
         InfoEvent(data="tool work", span_id="tool-1"),
         SpanEndEvent(id="tool-1"),
         SpanEndEvent(id="checkpoint-1"),
+        InfoEvent(data="late approval", span_id="tool-1"),
         ckpt_1,
         no_span,
         SpanBeginEvent(
