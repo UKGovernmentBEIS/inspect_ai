@@ -139,7 +139,8 @@ consumer can rely on without studying these interactions.
   overshot by the calls already dispatched when it is reached.
 - Time and working limits. A time limit is a cancel scope that raises where
   it was entered. A working limit is polled at the sample's root and ends the
-  sample by cancellation. Neither gets an entry number; like every limit
+  sample by cancellation. A checkpoint restore that finds either budget
+  already spent raises it directly instead ("Checkpoints"). Neither gets an entry number; like every limit
   node, each records the scope marker that ownership reads (see "Other
   limit kinds").
 - Changing message limits' leaf-only, per-conversation check.
@@ -1001,8 +1002,11 @@ the races: in `run(limits=[outer_cost, inner_token])`, one task can raise the to
 limit while a sibling's cleanup pushes the cost limit over; `tg_collect()`
 keeps the token error and `run()` returns it. At the sample, an inner limit
 can escape the solvers while a background worker's cleanup pushes a sample
-limit over; the sample records the inner limit. In every case the outcome
-is still a limit, nothing is spent beyond the calls already in flight, and a
+limit over; the sample records the inner limit. In the races and the
+adapter copies the outcome is still a limit; a limit held from a restore
+can instead give way to a non-limit error, which decides the sample
+(guarantee 4). In every case nothing is spent beyond the calls already in
+flight, and a
 limit left reached refuses every later call under it (rule 3): an enclosing
 limit pushed over in the race refuses the caller's next call, and its own
 owner's exit check finds it if no call follows.
@@ -1180,8 +1184,10 @@ the runner skips the sample's exit check on that attempt ("The owner's exit
 check").
 
 A budget that a normal resume finds already exceeded ends the attempt on
-that limit with no further model call, and the sample is scored on its
-restored conversation:
+that limit without the agent running again, and the sample is scored on
+its restored conversation. Work in `on_resume`, which runs before the agent
+gets its scoring resume, is governed by the ordinary active limits, as on
+any resume:
 
 - **The restore arms nothing.** Whichever budget is exceeded, the working
   limit is not charged the earlier attempts' working time and the time limit's deadline is not moved
@@ -1460,9 +1466,8 @@ lifetime and its errors keep reaching the sample runner. The guarantees below ar
    cases it does not cover are under "Recovery boundaries". It runs after
    background cleanup, so usage recorded there counts. A limit error that
    reaches the runner is recorded as it is: it can leave out a sample
-   limit that counts when a limit is pushed over in
-   cleanup after another escaped, or when an adapter's state copy raises a
-   different limit (see "What the owner can miss"). An exit decided by a non-limit error, a
+   limit that counts, in the cases listed under "What the owner can
+   miss". An exit decided by a non-limit error, a
    termination or an operator interrupt keeps that outcome.
 5. **No unpriced model runs under an active cost limit.** While cost is
    not suspended and an active cost node has a limit (not `None`), no
@@ -1827,7 +1832,7 @@ in the same attempt. Each owner checking its own limits gives the same
 **Restore adds to what the attempt has already charged.** Adding the
 stored usage to the roots instead of assigning it would keep a limit
 reached before the restore reached. But a checkpointer entry that fails
-part-way (in the restore's check, `on_resume` or the entered
+part-way (in `on_resume`, the resume event write or the entered
 checkpointer's construction) and is entered again by a caller that
 retries the entry would add the snapshot twice, so it would need a
 once-only accounting lifecycle separate from the entry cache. No caller
