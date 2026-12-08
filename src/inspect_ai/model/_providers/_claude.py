@@ -565,9 +565,10 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
 #
 # The Claude 3 rows have no line, and Claude 2, Claude Instant and Claude
 # Mythos Preview have no row. What is known of them by name is stated here.
-# Every service has retired the Claude 2 and 3 models, but Bedrock still
-# serves a retired model to a customer with a private arrangement. Each
-# function takes a name in the form `standard_claude_name` gives.
+# Every service has retired the Claude 2 and 3 models. A retired model can
+# still be served, as Bedrock does under a private arrangement, so each rule
+# decides what it always has. Each function takes a name in the form
+# `standard_claude_name` gives.
 
 _PREDATES_PROMPT_CACHE = ("claude-3-sonnet", "claude-2", "claude-instant")
 _NO_TEXT_EDITOR = ("claude-3-5-haiku", "claude-3-opus")
@@ -579,7 +580,10 @@ def predates_prompt_cache(name: str) -> bool:
 
 
 def lacks_text_editor(name: str) -> bool:
-    """Whether `name` is a Claude 3 model with no native text editor tool."""
+    """Whether `name` is a Claude 3 model with no native text editor tool.
+
+    Matches a name that starts with the model's id, so not a Bedrock id.
+    """
     return name.startswith(_NO_TEXT_EDITOR)
 
 

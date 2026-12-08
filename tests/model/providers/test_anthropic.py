@@ -5532,6 +5532,34 @@ def _text_editor_tool() -> ToolInfo:
 
 
 @pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-3-haiku-20240307", "text_editor_20250124"),
+        ("claude-3-7-sonnet-20250219", "text_editor_20250124"),
+        ("claude-3-5-sonnet-20241022", "text_editor_20241022"),
+        ("claude-sonnet-4-5", "text_editor_20250728"),
+        ("claude-opus-4-20250514", "text_editor_20250728"),
+        ("claude-opus-4-1", "text_editor_20250728"),
+        ("claude-opus-4-5", "text_editor_20250728"),
+        ("claude-opus-4-8", "text_editor_20250728"),
+        ("claude-opus-5", "text_editor_20250728"),
+        # a release the provider doesn't list gets the newest version
+        ("claude-saga-6", "text_editor_20250728"),
+        ("some-other-model", "text_editor_20250728"),
+        # these two have no native text editor
+        ("claude-3-opus-20240229", None),
+        ("claude-3-5-haiku-20241022", None),
+    ],
+)
+def test_anthropic_text_editor_tool_version(
+    model_name: str, expected: str | None
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    param = api.text_editor_tool_param(_text_editor_tool())
+    assert (param["type"] if param else None) == expected
+
+
+@pytest.mark.parametrize(
     "model,thinking_first",
     [
         # Claude 3 has no interleaved thinking, so its thinking goes first
@@ -5566,31 +5594,32 @@ async def test_anthropic_claude_3_message_replays_thinking_first(
 
 
 @pytest.mark.parametrize(
-    "model_name,expected",
-    [
-        ("claude-3-haiku-20240307", "text_editor_20250124"),
-        ("claude-3-7-sonnet-20250219", "text_editor_20250124"),
-        ("claude-3-5-sonnet-20241022", "text_editor_20241022"),
-        ("claude-sonnet-4-5", "text_editor_20250728"),
-        ("claude-opus-4-20250514", "text_editor_20250728"),
-        ("claude-opus-4-1", "text_editor_20250728"),
-        ("claude-opus-4-5", "text_editor_20250728"),
-        ("claude-opus-4-8", "text_editor_20250728"),
-        ("claude-opus-5", "text_editor_20250728"),
-        # a release the provider doesn't list gets the newest version
-        ("claude-saga-6", "text_editor_20250728"),
-        ("some-other-model", "text_editor_20250728"),
-        # these two have no native text editor
-        ("claude-3-opus-20240229", None),
-        ("claude-3-5-haiku-20241022", None),
-    ],
+    "model",
+    ["claude-3-7-sonnet-20250219", "us.anthropic.claude-3-7-sonnet-20250219-v1:0"],
 )
-def test_anthropic_text_editor_tool_version(
-    model_name: str, expected: str | None
+async def test_anthropic_claude_3_message_keeps_its_first_thinking_block_first(
+    model: str,
 ) -> None:
-    api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    param = api.text_editor_tool_param(_text_editor_tool())
-    assert (param["type"] if param else None) == expected
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    message = ChatMessageAssistant(
+        content=[
+            ContentReasoning(reasoning="sig", summary="thought"),
+            ContentReasoning(reasoning="", redacted=True, signature="data"),
+            ContentText(text="answer"),
+        ],
+        model=model,
+    )
+    blocks = await assistant_message_block_params(message)
+    assert [block["type"] for block in blocks] == [
+        "thinking",
+        "redacted_thinking",
+        "text",
+    ]
 
 
 @pytest.mark.parametrize(
