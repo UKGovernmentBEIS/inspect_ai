@@ -211,6 +211,8 @@ from inspect_ai.util._early_stopping import (
 from inspect_ai.util._limit import (
     Limit,
     LimitExceededError,
+    check_sample_limits_at_exit,
+    first_or_combined_limit,
     monitor_working_limit,
     record_sample_limit_data,
     reset_sample_limit_data,
@@ -3218,6 +3220,7 @@ async def _task_run_sample_attempt(
             start_time: float | None = None
             failure: _AttemptError | _AttemptCancel | None = None
             solver_cancel: BaseException | None = None
+            solvers_returned = False
             scoring_finished = False
             monitor_state_copied = False
             # the interrupt the solver phase handled; one stamped later (the
@@ -3260,6 +3263,18 @@ async def _task_run_sample_attempt(
                     )
                 else:
                     failure = recorded
+
+            def deciding_sentinel_failure() -> Exception | None:
+                """The sentinel failure that decides the attempt's outcome, if any.
+
+                The failure cancelled the attempt (`ActiveSample.sentinel_failed`)
+                and is raised in place of whatever the solvers then did. An
+                operator interrupt or a working limit the solver phase handled
+                keeps its precedence.
+                """
+                if handled_interrupt is None and limit is None:
+                    return active.sentinel_failure
+                return None
 
             def record_cancel(ex: BaseException) -> None:
                 nonlocal failure
@@ -3419,7 +3434,7 @@ async def _task_run_sample_attempt(
                             async def run(tg: TaskGroup) -> None:
                                 # access to state, limit, and errors
                                 nonlocal state, limit, solver_cancel
-                                nonlocal handled_interrupt
+                                nonlocal handled_interrupt, solvers_returned
 
                                 try:
                                     # start the sample
@@ -3475,6 +3490,7 @@ async def _task_run_sample_attempt(
                                     async with span("solvers"):
                                         with sentinel_solving():
                                             state = await plan(state, generate)
+                                    solvers_returned = True
 
                                 # some 'cancel' exceptions are actually user interrupts or the
                                 # result of monitor_working_limit() - for these exceptions we
@@ -3600,7 +3616,10 @@ async def _task_run_sample_attempt(
 
                                 async with anyio.create_task_group() as tg:
                                     tg.start_soon(run, tg)
-                                if solver_cancel is not None:
+                                if (
+                                    solver_cancel is not None
+                                    and deciding_sentinel_failure() is None
+                                ):
                                     # the group exited normally, so no enclosing scope was
                                     # cancelled: nothing inspect issued cancelled the solver
                                     raise RuntimeError(
@@ -3608,15 +3627,34 @@ async def _task_run_sample_attempt(
                                         "cancellation (not a sample limit, an operator "
                                         "interrupt, or an eval cancel)"
                                     ) from solver_cancel
+                                # a limit swallowed by the solvers or by work
+                                # that finished in the group's cleanup; a
+                                # resume for scoring restores spent budgets
+                                # on purpose
+                                if solvers_returned and not (
+                                    resume_checkpoint is not None
+                                    and resume_checkpoint.attempt
+                                    == "resume_for_scoring"
+                                ):
+                                    check_sample_limits_at_exit()
                             except Exception as ex:
-                                raise_unwrapped(ex, inner_exception(ex))
+                                if deciding_sentinel_failure() is None:
+                                    raise_unwrapped(ex, first_or_combined_limit(ex))
                             finally:
                                 # capture sample limits
                                 record_sample_limit_data(
                                     len((sample_state() or state).messages)
                                 )
+                            # raised outside the handler: the error it replaces
+                            # may have the failure as its cause
+                            sentinel_failure = deciding_sentinel_failure()
+                            if sentinel_failure is not None:
+                                raise sentinel_failure
 
                     except SandboxTimeoutError as ex:
+                        # leaves past the marker below, and the end hooks
+                        # still run
+                        active.solve_ended()
                         raise RuntimeError(str(ex)) from ex
 
                     except TimeoutError:
@@ -3675,6 +3713,7 @@ async def _task_run_sample_attempt(
 
                     # mark completed
                     state.completed = True
+                    active.solve_ended()
 
                     # set timeout for scoring. if the original timeout was hit we still
                     # want to provide opportunity for scoring, but we don't necessarily

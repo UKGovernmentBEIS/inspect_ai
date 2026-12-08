@@ -137,17 +137,6 @@ def normalize_stream_arg(value: Any, arg_name: str = "stream") -> bool | None:
     )
 
 
-# the -4-0 alias, dated IDs (-4-20250514, -4@20250514), and the undated base
-# names in the model database (claude-sonnet-4), but not a minor (-4-5, -4.5)
-# or another suffix (-4-latest)
-_CLAUDE_4_0 = re.compile(r"claude-[a-zA-Z]+-4(?:-0|[-@]20\d{6}|(?![-.\w]))")
-
-
-def is_claude_4_0_model(model_name: str) -> bool:
-    """Claude Opus 4 or Sonnet 4 (the 4.0 release)."""
-    return _CLAUDE_4_0.search(model_name) is not None
-
-
 # point releases match (5-1, 5.1, 5-2, ...) but not the base release (-5 or
 # -5-0), 1M-context style suffixes (-5-1m), or date suffixes (-5-20260901)
 _CLAUDE_FABLE_5_POINT_RELEASE = re.compile(
@@ -204,23 +193,6 @@ def is_claude_sonnet_5_5_model(model_name: str) -> bool:
     point releases.
     """
     return _CLAUDE_SONNET_5_5_OR_LATER.search(model_name) is not None
-
-
-# Haiku 5.5 and later point releases, with the same exclusions as Opus above
-_CLAUDE_HAIKU_5_5_OR_LATER = re.compile(
-    r"claude-haiku-5[-.](?:[5-9]|[1-9]\d)(?![0-9A-Za-z])"
-)
-
-
-def is_claude_haiku_5_5_model(model_name: str) -> bool:
-    """Haiku 5.5 or a later Haiku 5 point release.
-
-    Haiku 5.5 binds thinking blocks to the conversation prefix and rejects
-    `computer_20251124` on the Claude API and Vertex, as Sonnet 5.5 does, but
-    accepts forced tool choice and `disabled` thinking (at effort `high` or
-    below). These behaviors are assumed to persist in later point releases.
-    """
-    return _CLAUDE_HAIKU_5_5_OR_LATER.search(model_name) is not None
 
 
 def rejects_forced_tool_choice(model_name: str) -> bool:

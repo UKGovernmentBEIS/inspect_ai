@@ -24,6 +24,7 @@ from .._model_output import ModelOutput
 from .._openai import (
     apply_initial_system_checkpoint,
     chat_choices_from_openai,
+    chat_completion_stream_receipt,
     messages_to_openai,
     model_output_from_openai,
     openai_chat_completion_stream_final,
@@ -35,6 +36,8 @@ from .._openai import (
     openai_media_filter,
     resolve_explicit_prompt_cache,
 )
+from .._openai_models import TopEffort, cap_reasoning_effort
+from .._openai_responses import reasons_at_effort
 from .util.hooks import HttpxHooks
 
 if TYPE_CHECKING:
@@ -63,7 +66,10 @@ async def generate_completions(
     streaming = streaming and batcher is None
 
     # allocate request_id (so we can see it from ModelCall)
-    with http_hooks.request() as request_id:
+    with (
+        http_hooks.request() as request_id,
+        chat_completion_stream_receipt() as receipt,
+    ):
         # unlike text models, vision models require a max_tokens (and set it to a very low
         # default, see https://community.openai.com/t/gpt-4-vision-preview-finish-details/475911/10)
         OPENAI_IMAGE_DEFAULT_TOKENS = 4096
@@ -153,9 +159,9 @@ async def generate_completions(
             model_call.set_error(
                 as_error_response(e.body), http_hooks.end_request(request_id)
             )
-            return openai_handle_bad_request(
-                openai_api.service_model_name(), e
-            ), model_call
+            handled = openai_handle_bad_request(openai_api.service_model_name(), e)
+            receipt.settle(handled)
+            return handled, model_call
         except APIError as e:
             output = openai_handle_stream_error(openai_api.service_model_name(), e)
             if output is None:
@@ -163,7 +169,22 @@ async def generate_completions(
             model_call.set_error(
                 as_error_response(e.body), http_hooks.end_request(request_id)
             )
+            receipt.settle(output)
             return output, model_call
+
+
+def _chat_completions_top_effort(openai_api: "OpenAIAPI") -> TopEffort:
+    """The highest reasoning effort Chat Completions takes for the model.
+
+    Bedrock's endpoint takes what the Responses API does. OpenAI's does not
+    take `max` for any model, and takes `xhigh` for the o-series.
+    """
+    top = openai_api.top_reasoning_effort()
+    if openai_api.is_bedrock():
+        return top
+    if openai_api.is_o_series():
+        return "xhigh"
+    return "xhigh" if top == "max" else top
 
 
 def completion_params_completions(
@@ -182,13 +203,25 @@ def completion_params_completions(
             params["max_completion_tokens"] = config.max_tokens
             del params["max_tokens"]
 
-    if config.temperature is not None:
-        if openai_api.is_o_series() or openai_api.is_gpt_5():
+    if openai_api.has_reasoning_options() and reasons_at_effort(
+        openai_api, config.reasoning_effort
+    ):
+        for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
+            if params.pop(param, None) is not None:
+                warn_once(
+                    logger,
+                    f"Models with reasoning enabled do not support the '{param}' parameter.",
+                )
+    elif openai_api.is_gpt_5_chat() or (
+        openai_api.is_azure() and openai_api.is_gpt_5()
+    ):
+        # Not checked live: OpenAI has retired the `-chat` models, and reports
+        # say they and some Azure deployments reject `temperature`.
+        if params.pop("temperature", None) is not None:
             warn_once(
                 logger,
-                "gpt-5 and o-series models do not support the 'temperature' parameter (temperature is always 1).",
+                "The 'temperature' parameter is not sent to gpt-5 `-chat` models or to Azure gpt-5 deployments on the chat completions API.",
             )
-            del params["temperature"]
 
     # remove parallel_tool_calls if not supported
     if "parallel_tool_calls" in params.keys() and openai_api.is_o_series():
@@ -199,6 +232,20 @@ def completion_params_completions(
         openai_api.is_gpt() and not openai_api.is_gpt_5()
     ):
         del params["reasoning_effort"]
+
+    effort = params.get("reasoning_effort")
+    if effort is not None:
+        top = _chat_completions_top_effort(openai_api)
+        params["reasoning_effort"] = cap_reasoning_effort(effort, top)
+        if (
+            effort == "max"
+            and top == "xhigh"
+            and openai_api.top_reasoning_effort() == "max"
+        ):
+            warn_once(
+                logger,
+                "The chat completions API does not support 'max' reasoning effort; sending 'xhigh' (use the responses API for 'max').",
+            )
 
     if config.reasoning_mode is not None:
         warn_once(

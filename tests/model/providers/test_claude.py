@@ -1,5 +1,6 @@
 """Claude model facts and the thinking decision, as tables."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,9 +9,13 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
+    NOT_CLAUDE,
+    UNPLACED_CLAUDE_4,
+    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
+    ClaudeCapabilities,
     ClaudeModel,
     NoThinking,
     Off,
@@ -20,6 +25,7 @@ from inspect_ai.model._providers._claude import (
     Unset,
     claude_capabilities,
     default_max_tokens,
+    named_claude_capabilities,
     parse_claude_model,
     resolve_thinking,
 )
@@ -50,12 +56,52 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("global.anthropic.claude-opus-5-5-20260922-v1:0", ClaudeModel("opus", 5, 5)),
         ("claude-fable-5.2", ClaudeModel("fable", 5, 2)),
         ("claude-opus-6-0", ClaudeModel("opus", 6, 0)),
-        # a suffix that is neither a minor version nor a date
+        # `-latest` on a Claude 4 name is the newest 4.x, which no row lists
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
+        ("claude-sonnet-4@latest", ClaudeModel("sonnet", 4, None)),
+        # any other label after the version leaves the release it names
+        ("claude-sonnet-4-prod", ClaudeModel("sonnet", 4, 0)),
+        ("claude-opus-4-thinking", ClaudeModel("opus", 4, 0)),
+        ("anthropic.claude-sonnet-4-v1:0", ClaudeModel("sonnet", 4, 0)),
+        ("claude-sonnet-4-2411", ClaudeModel("sonnet", 4, 0)),
+        ("claude-sonnet-4-latestbuild", ClaudeModel("sonnet", 4, 0)),
         ("claude-fable-5-1m", ClaudeModel("fable", 5, 0)),
-        # read as the is_claude_* predicates read it: a 4.x minor is a
-        # one-digit prefix, and a dotted 4.x version is not placed
-        ("claude-opus-4-10", ClaudeModel("opus", 4, 1)),
+        # a minor can have two digits
+        ("claude-opus-4-10", ClaudeModel("opus", 4, 10)),
+        ("claude-sonnet-4-12-20270101", ClaudeModel("sonnet", 4, 12)),
+        # dotted versions, as gateways such as OpenRouter write them
+        ("claude-sonnet-4.5", ClaudeModel("sonnet", 4, 5)),
+        ("claude-opus-4.1", ClaudeModel("opus", 4, 1)),
+        ("anthropic/claude-opus-4.8", ClaudeModel("opus", 4, 8)),
+        ("claude-3.5-sonnet", ClaudeModel(None, 3, 5)),
+        ("anthropic/claude-3.7-sonnet", ClaudeModel(None, 3, 7)),
+        # Claude 4 names that put the version first
+        ("claude-4-sonnet", ClaudeModel("sonnet", 4, 0)),
+        ("claude-4-opus-20250514", ClaudeModel("opus", 4, 0)),
+        ("claude-4.5-sonnet", ClaudeModel("sonnet", 4, 5)),
+        ("claude-4-5-haiku", ClaudeModel("haiku", 4, 5)),
+        # ... where the version is complete, so a suffix is not a minor
+        ("claude-4-sonnet-thinking", ClaudeModel("sonnet", 4, 0)),
+        ("claude-4-sonnet-6", ClaudeModel("sonnet", 4, 0)),
+        # ... and only a Claude 4 line is moved
+        ("claude-4-claude-sonnet-4-5", ClaudeModel("sonnet", 4, 5)),
+        ("claude-4-prod", None),
+        # a deployment label run on to the minor
+        ("claude-sonnet-4-5prod", ClaudeModel("sonnet", 4, 5)),
+        # any capitalization, as in an Azure deployment name
+        ("Claude-4-0-Sonnet-2411", ClaudeModel("sonnet", 4, 0)),
+        ("Claude-Opus-4-8", ClaudeModel("opus", 4, 8)),
+        # a Claude 3 alias with no line after the version
+        ("claude-3-7-20250219", ClaudeModel(None, 3, 7)),
+        ("claude-3", ClaudeModel(None, 3, 0)),
+        ("claude-3.0", ClaudeModel(None, 3, 0)),
+        ("claude-3-5", ClaudeModel(None, 3, 5)),
+        ("claude-3.7", ClaudeModel(None, 3, 7)),
+        ("claude-3-0-sonnet", ClaudeModel(None, 3, 0)),
+        # ... read only when the name has no other token
+        ("claude-opus-4-8-migrated-from-claude-3", ClaudeModel("opus", 4, 8)),
+        ("claude-saga-5-migrated-from-claude-3-5", ClaudeModel("saga", 5, 0)),
+        ("claude-fable-5-2-claude-3-5pool", ClaudeModel("fable", 5, 2)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
         ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
@@ -65,11 +111,13 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-fable-5-2-claude-code-1", ClaudeModel("fable", 5, 2)),
         ("claude-fable-5-2-claude-code-5", ClaudeModel("fable", 5, 2)),
         ("claude-code-1-claude-code-2", ClaudeModel("code", 2, 0)),
-        ("claude-opus-4-5-pool-claude-opus-4.8", None),
-        ("claude-sonnet-4.5", None),
+        ("claude-opus-4-5-pool-claude-opus-4.8", ClaudeModel("opus", 4, 8)),
+        # a version-first token with no known line doesn't hide a release
+        ("claude-opus-5-5-claude-4-pool", ClaudeModel("opus", 5, 5)),
         # not a release name
         ("claude-mythos-preview", None),
         ("claude-3-6-sonnet", None),
+        ("claude-opus-4x", None),
         ("some-other-model", None),
     ],
 )
@@ -93,13 +141,24 @@ _ALWAYS = AdaptiveOnly(off=None)
         ("claude-opus-4-1", OptInThinking(), "high", 32_000),
         ("claude-opus-4-5", OptInThinking(), "high", 64_000),
         ("claude-haiku-4-5", OptInThinking(), "high", 64_000),
-        ("claude-sonnet-4-6", OptInThinking(adaptive=True), "max", 64_000),
+        ("claude-sonnet-4-6", OptInThinking(adaptive=True), "max", 128_000),
         ("claude-opus-4-6", OptInThinking(adaptive=True), "max", 128_000),
         ("claude-opus-4-7", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-8", _OFF, "xhigh+max", 128_000),
+        # dotted and version-first names are the same releases
+        ("claude-3.5-sonnet", NoThinking(), "high", 64_000),
+        ("claude-3.7-sonnet", OptInThinking(), "high", 128_000),
+        ("claude-sonnet-4.5", OptInThinking(), "high", 64_000),
+        ("claude-4-opus", OptInThinking(), "high", 32_000),
+        ("claude-4.5-sonnet", OptInThinking(), "high", 64_000),
+        ("claude-sonnet-4.6", OptInThinking(adaptive=True), "max", 128_000),
         # a 4.x minor or alias not listed keeps the newest 4.x capabilities
-        ("claude-sonnet-4-9", _OFF, "xhigh+max", 64_000),
+        ("claude-sonnet-4-9", _OFF, "xhigh+max", 128_000),
+        ("claude-opus-4-10", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-latest", _OFF, "xhigh+max", 128_000),
+        ("claude-sonnet-4@latest", _OFF, "xhigh+max", 128_000),
+        # ... but the newest Haiku 4.x is Haiku 4.5
+        ("claude-haiku-4-latest", OptInThinking(), "high", 64_000),
         ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
         (
             "claude-sonnet-5-5",
@@ -159,10 +218,44 @@ def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["claude-opus-6", "claude-mythos-preview", "claude-v2", "gpt-oss"]
+    "name",
+    [
+        "claude-opus-6",
+        "claude-mythos-preview",
+        "claude-v2",
+        "gpt-oss",
+        "claude-30",
+        "claude-3-70",
+    ],
 )
 def test_unplaced_names_have_no_capabilities(name: str) -> None:
     assert claude_capabilities(parse_claude_model(name)) is None
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4x", UNPLACED_CLAUDE_4),
+        ("anthropic.claude-sonnet-4x-v1:0", UNPLACED_CLAUDE_4),
+        ("claude-metis", UNRECOGNIZED_CLAUDE),
+        ("claude-2.1", NOT_CLAUDE),
+        ("gpt-4o", NOT_CLAUDE),
+        # a provider that does not rewrite the name first, as the LiteLLM proxy
+        ("Claude-Opus-4x", UNPLACED_CLAUDE_4),
+        ("Claude-Metis", UNRECOGNIZED_CLAUDE),
+    ],
+)
+def test_names_that_are_no_release_get_a_fallback_row(
+    name: str, expected: ClaudeCapabilities
+) -> None:
+    assert parse_claude_model(name) is None
+    assert named_claude_capabilities(name) is expected
+
+
+def test_a_release_name_gets_its_row() -> None:
+    assert named_claude_capabilities("Claude-Sonnet-4.5") is claude_capabilities(
+        ClaudeModel("sonnet", 4, 5)
+    )
 
 
 @pytest.mark.parametrize(
@@ -225,16 +318,51 @@ def test_resolve_thinking(name: str, config: Config, expected: Thinking) -> None
         ("claude-opus-4-1", Config(reasoning_effort="high"), 32_000),
         ("claude-opus-4-8", Config(reasoning_effort="low"), 36_096),
         ("claude-opus-4-8", Config(reasoning_effort="none"), 32_000),
-        ("claude-opus-4-8", Config(effort="xhigh"), 64_000),
-        ("claude-opus-4-8", Config(reasoning_effort="max", effort="max"), 64_000),
         ("claude-opus-4-5", Config(reasoning_tokens=60_000), 64_000),
         ("claude-opus-5-5", Config(reasoning_tokens=120_000), 128_000),
+        # a request that runs at `xhigh` or `max` effort gets the output limit
+        ("claude-opus-4-8", Config(effort="xhigh"), 128_000),
+        ("claude-opus-4-8", Config(reasoning_effort="max", effort="max"), 128_000),
+        ("claude-sonnet-4-6", Config(reasoning_effort="max"), 128_000),
+        ("claude-opus-4-6", Config(reasoning_effort="max"), 128_000),
+        ("claude-opus-4-7", Config(reasoning_effort="xhigh"), 128_000),
+        ("claude-sonnet-5", Config(reasoning_effort="max"), 128_000),
+        ("claude-haiku-5-5", Config(reasoning_effort="xhigh"), 128_000),
+        ("claude-fable-5-2", Config(effort="max"), 128_000),
+        ("claude-opus-4-6", Config(reasoning_tokens=10_000, effort="max"), 128_000),
+        # thinking turned off, where the model accepts any effort with it
+        ("claude-opus-4-8", Config(reasoning_effort="none", effort="max"), 128_000),
+        # below `xhigh` nothing changes
+        ("claude-opus-4-8", Config(reasoning_effort="high"), 48_000),
+        ("claude-fable-5-2", Config(reasoning_effort="high"), 48_000),
+        # 4.6 has no `xhigh`, so it thinks at `high`
+        ("claude-sonnet-4-6", Config(reasoning_effort="xhigh"), 48_000),
+        # an `effort` the model lowers to `high` keeps the 64k floor: 4.6 has no
+        # `xhigh`, and Opus 5 takes no more than `high` with thinking off
+        ("claude-opus-4-6", Config(effort="xhigh"), 64_000),
+        ("claude-opus-5", Config(reasoning_effort="none", effort="max"), 64_000),
+        ("claude-sonnet-5-5", Config(reasoning_effort="none", effort="xhigh"), 64_000),
+        # adaptive thinking runs at its own effort, whatever `effort` says
+        ("claude-opus-4-8", Config(reasoning_effort="low", effort="max"), 64_000),
+        # releases with no `xhigh` or `max` are unchanged
+        ("claude-sonnet-4-5", Config(reasoning_effort="max"), 64_000),
+        ("claude-opus-4-5", Config(effort="max"), 64_000),
+        ("claude-opus-4-1", Config(reasoning_effort="max"), 32_000),
+        ("claude-3-7-sonnet-20250219", Config(reasoning_effort="max"), 64_000),
+        ("claude-3-5-sonnet-20241022", Config(reasoning_effort="max"), 4096),
     ],
 )
 def test_default_max_tokens(name: str, config: Config, expected: int) -> None:
     caps = claude_capabilities(parse_claude_model(name))
     assert caps is not None
     assert default_max_tokens(caps, config) == expected
+
+
+def test_default_max_tokens_at_top_effort_is_the_release_limit() -> None:
+    caps = claude_capabilities(parse_claude_model("claude-opus-4-8"))
+    assert caps is not None
+    smaller = replace(caps, max_output_tokens=100_000)
+    assert default_max_tokens(smaller, Config(reasoning_effort="max")) == 100_000
 
 
 def _database_names() -> list[tuple[str, bool]]:

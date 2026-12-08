@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import socket
 from collections.abc import Callable, Iterator
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import grpc
 import httpx
 import pytest
 from anthropic._streaming import SSEDecoder as AnthropicSSEDecoder
@@ -25,7 +27,7 @@ from . import capture as capture_module
 from . import player as player_module
 from . import runner as runner_module
 from .adapters import ADAPTERS
-from .capture import _events, capture
+from .capture import _aws_events, _events, _GenaiSSEDecoder, capture
 from .fixtures import (
     WIRES,
     Fixture,
@@ -35,8 +37,18 @@ from .fixtures import (
     load_fixture,
     load_fixtures,
 )
-from .player import Delivery, Player, PlayerError, bypass_proxies
-from .runner import Outcome, baseline, prepare, run
+from .grpc_player import EXECUTE_BATCH_ERROR, GrpcPlayer, _Relay
+from .matrix import MISSING
+from .player import Delivery, Fault, Player, PlayerError, bypass_proxies
+from .runner import (
+    INSPECT_RETRIES,
+    Outcome,
+    baseline,
+    generate,
+    prepare,
+    recorded_retries,
+    run,
+)
 from .scenarios import (
     DoesNotApply,
     Gap,
@@ -110,6 +122,40 @@ def _write(directory: Path, name: str, fixture: dict[str, Any]) -> Path:
             },
             "no event name",
         ),
+        (
+            {
+                "mode": "streamed",
+                "response": {
+                    "status": 200,
+                    "events": [{"message_type": "event", "data": {}}],
+                },
+            },
+            "no message type",
+        ),
+        (
+            {
+                "wire": "bedrock-converse",
+                "mode": "streamed",
+                "response": {
+                    "status": 200,
+                    "events": [{"event": "messageStart", "data": {}}],
+                },
+            },
+            "name their message type",
+        ),
+        (
+            {
+                "wire": "bedrock-converse",
+                "mode": "streamed",
+                "response": {
+                    "status": 200,
+                    "events": [
+                        {"event": "messageStart", "message_type": "event", "data": []}
+                    ],
+                },
+            },
+            "JSON object",
+        ),
     ],
 )
 def test_schema_refuses(
@@ -142,17 +188,39 @@ def test_loader_refuses_second_ok(tmp_path: Path) -> None:
 
 def test_committed_fixtures_load() -> None:
     fixtures = load_fixtures()
-    assert {f.wire for f in fixtures} == {"openai-chat", "anthropic-messages"}
+    assert {f.wire for f in fixtures} == set(WIRES)
 
 
 @skip_if_trio
-async def test_player_fails_request_to_other_endpoint() -> None:
-    async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+@pytest.mark.parametrize(
+    "wire,path",
+    [
+        ("openai-chat", "/v1/models"),
+        ("google-genai", "/v1beta/models/gemini-3.8-flash:countTokens"),
+        ("google-genai", "/v1beta/models/a/b:generateContent"),
+        ("bedrock-converse", "/model/amazon.nova-pro-v1:0/invoke"),
+    ],
+)
+async def test_player_fails_request_to_other_endpoint(wire: str, path: str) -> None:
+    async with Player(WIRES[wire], [Delivery(OPENAI_OK)]) as player:
         async with httpx.AsyncClient() as client:
-            response = await client.post(player.base_url + "/v1/models", json={})
+            response = await client.post(player.base_url + path, json={})
         assert response.status_code == 404
-    with pytest.raises(PlayerError, match="not a openai-chat generate endpoint"):
+    with pytest.raises(PlayerError, match=f"not a {wire} generate endpoint"):
         player.check()
+
+
+@pytest.mark.parametrize(
+    "wire,path",
+    [
+        ("google-genai", "/v1beta/models/gemini-3.8-flash:generateContent"),
+        ("google-genai", "/v1beta/models/gemini-3.8-flash:streamGenerateContent"),
+        ("bedrock-converse", "/model/amazon.nova-pro-v1%3A0/converse"),
+        ("bedrock-converse", "/model/amazon.nova-pro-v1%3A0/converse-stream"),
+    ],
+)
+def test_wire_accepts_its_generate_endpoints(wire: str, path: str) -> None:
+    assert WIRES[wire].is_endpoint(path)
 
 
 @skip_if_trio
@@ -301,29 +369,51 @@ def test_every_adapter_wire_exists() -> None:
     assert all(adapter.wire in WIRES for adapter in ADAPTERS.values())
 
 
+def _capture_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Credentials for every capture script, none of them real."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    prepare(ADAPTERS["bedrock"], monkeypatch)
+
+
+def _capture_base_url(player: Player, wire: str) -> str:
+    return player.base_url + ("/v1" if wire.startswith("openai") else "")
+
+
 @skip_if_trio
-@pytest.mark.parametrize("wire", ["openai-chat", "anthropic-messages"])
-@pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
+@pytest.mark.parametrize(
+    "wire,served_name",
+    [
+        (wire, f"ok.recorded.{mode}")
+        for wire in ("openai-chat", "openai-responses", "anthropic-messages")
+        for mode in ("streamed", "non_streamed")
+    ]
+    + [
+        ("google-genai", "ok.recorded.streamed"),
+        ("google-genai", "ok.recorded.non_streamed"),
+        ("bedrock-converse", "ok.documented.non_streamed"),
+        ("bedrock-converse", "max_tokens.documented.streamed"),
+    ],
+)
 async def test_capture_stores_what_the_server_sent(
-    wire: str, mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    wire: str, served_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A capture against the player round-trips the served fixture.
 
     The Anthropic non-streamed text has an emoji, so the round trip also
     checks that the capture is written as UTF-8, as the loader reads it.
     """
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    served = load_fixture(
-        Path(__file__).parent / f"fixtures/{wire}/ok.recorded.{mode}.json"
-    )
+    _capture_env(monkeypatch)
+    served = load_fixture(Path(__file__).parent / f"fixtures/{wire}/{served_name}.json")
+    mode = served.modes[0]
     async with Player(WIRES[wire], [Delivery(served)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         path = await anyio.to_thread.run_sync(
             lambda: capture(
                 wire,
-                "ok",
+                served.case,
                 mode,
                 base_url=base_url,
                 directory=tmp_path,
@@ -468,7 +558,15 @@ def _concurrent_ids() -> list[str]:
 
 
 def test_every_adapter_and_mode_has_a_concurrent_test() -> None:
-    assert len(_concurrent_ids()) == 6
+    """Each adapter and mode has a concurrent test, unless its fixture is missing."""
+    tests = [t for cell in plan(load_fixtures()) for t in cell.tests]
+    covered = {
+        (t.adapter.name, t.mode) for t in tests if t.scenario.name == "concurrent"
+    }
+    missing = {(m.adapter, m.mode) for m in MISSING if m.scenario == "concurrent"}
+    expected = {(a.name, mode) for a in ADAPTERS.values() for mode in a.modes}
+    assert covered == expected - missing
+    assert len(covered) == 12
 
 
 @skip_if_trio
@@ -493,6 +591,7 @@ async def test_concurrent_checks_total_tokens(
         "openai-rate_limit-streamed-rate_limit.slow_down.both-inspect",
         "openai-api-rate_limit-streamed-rate_limit.slow_down.both-inspect",
         "anthropic-rate_limit-streamed-rate_limit.documented.both-inspect",
+        "grok-rate_limit-streamed-rate_limit.resource_exhausted.both-inspect",
     ],
 )
 async def test_player_requests_bypass_configured_proxies(
@@ -503,6 +602,9 @@ async def test_player_requests_bypass_configured_proxies(
         monkeypatch.setenv(name.lower(), "http://127.0.0.1:9")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
+    # gRPC reads its own pair first: an exclusion list without loopback
+    monkeypatch.setenv("grpc_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("no_grpc_proxy", "example.com")
     bypass_proxies(monkeypatch)
     await run(_suite_test(test_id), monkeypatch)
 
@@ -541,7 +643,9 @@ def test_capture_refuses_json_string_event(decoder: Any) -> None:
 
 _DECODERS: dict[str, Callable[[], Any]] = {
     "openai-chat": OpenAISSEDecoder,
+    "openai-responses": OpenAISSEDecoder,
     "anthropic-messages": AnthropicSSEDecoder,
+    "google-genai": _GenaiSSEDecoder,
 }
 
 
@@ -551,24 +655,123 @@ _DECODERS: dict[str, Callable[[], Any]] = {
     ids=lambda f: f"{f.wire}/{f.name}",
 )
 def test_capture_reads_back_every_committed_stream(fixture: Fixture) -> None:
-    """Splitting a committed stream's served bytes gives back its events."""
+    """Splitting a committed stream's served bytes gives back its events.
+
+    An AWS event stream is split by botocore's own parser, which also checks
+    each frame's CRCs.
+    """
+    _assert_reads_back(fixture)
+
+
+def _assert_reads_back(fixture: Fixture) -> None:
     content = b"".join(fixture.encode_events())
+    # unset optional fields are left out; `data` is kept, even when null
     stored = [
-        {"data": e.data} if e.event is None else {"event": e.event, "data": e.data}
+        {**e.model_dump(exclude_none=True), "data": e.data}
         for e in fixture.response.events or []
     ]
-    assert _events(_DECODERS[fixture.wire](), content) == stored
+    if WIRES[fixture.wire].aws_event_stream:
+        assert _aws_events(content) == stored
+    else:
+        assert _events(_DECODERS[fixture.wire](), content) == stored
+
+
+def test_capture_reads_back_an_event_whose_data_is_null() -> None:
+    fixture = Fixture.model_validate(
+        _fixture(
+            case="ok",
+            mode="streamed",
+            response={"status": 200, "events": [{"data": None}, {"data": "[DONE]"}]},
+        )
+    )
+    _assert_reads_back(fixture)
+
+
+def test_event_stream_exception_frame_raises_its_error_in_botocore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exception frame is raised by botocore as an error of the frame's type."""
+    from botocore.eventstream import EventStream
+    from botocore.exceptions import EventStreamError
+    from botocore.model import StructureShape
+    from botocore.parsers import EventStreamJSONParser
+    from botocore.session import get_session
+
+    fixture = load_fixture(
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/mid_stream_error.model_stream_error.streamed.json"
+    )
+    prepare(ADAPTERS["bedrock"], monkeypatch)
+    model = get_session().get_service_model("bedrock-runtime")
+    output = model.operation_model("ConverseStream").output_shape
+    assert output is not None
+
+    class _Raw:
+        def stream(self) -> Iterator[bytes]:
+            return iter(fixture.encode_events())
+
+    shape = output.members["stream"]
+    assert isinstance(shape, StructureShape)
+    stream: EventStream[dict[str, Any]] = EventStream(
+        _Raw(),
+        shape,
+        EventStreamJSONParser(),
+        "ConverseStream",
+    )
+    seen: list[str] = []
+    with pytest.raises(EventStreamError) as raised:
+        for event in stream:
+            seen.extend(event)
+    assert seen == ["messageStart"] + ["contentBlockDelta"] * 3
+    assert raised.value.response["Error"] == {
+        "Code": "modelStreamErrorException",
+        "Message": "A streaming error occurred. Retry your request.",
+    }
+
+
+@skip_if_trio
+async def test_bedrock_retries_a_mid_stream_exception_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider reads the exception frame as a transient error and retries it.
+
+    The suite's row 3 needs a streamed `ok` to recover with, which Bedrock
+    has no fixture for yet, so this runs the error alone until Inspect's
+    retries are spent.
+    """
+    from botocore.exceptions import ClientError
+    from tenacity import RetryError
+
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    error = load_fixture(
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/mid_stream_error.model_stream_error.streamed.json"
+    )
+    with recorded_retries(monkeypatch) as retries:
+        with pytest.raises(RetryError) as raised:
+            await generate(
+                adapter,
+                "streamed",
+                [Delivery(error)] * (INSPECT_RETRIES + 1),
+                variant="inspect",
+            )
+    last = raised.value.last_attempt.exception()
+    assert isinstance(last, ClientError)
+    assert last.response["Error"]["Code"] == "modelStreamErrorException"
+    # every failure is classified, the last one included
+    assert retries == ["transient"] * (INSPECT_RETRIES + 1)
 
 
 @skip_if_trio
 @pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
-@pytest.mark.parametrize("wire", ["openai-chat", "anthropic-messages"])
+@pytest.mark.parametrize(
+    "wire", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"]
+)
 async def test_capture_refuses_a_response_that_is_not_utf8(
     wire: str, mode: Mode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    _capture_env(monkeypatch)
     served = load_fixture(
         Path(__file__).parent / f"fixtures/{wire}/ok.recorded.{mode}.json"
     )
@@ -576,7 +779,7 @@ async def test_capture_refuses_a_response_that_is_not_utf8(
 
     replaced: list[bytes] = []
 
-    async def invalid_utf8(writer: Any, delivery: Delivery) -> None:
+    async def invalid_utf8(writer: Any, wire_: Any, delivery: Delivery) -> None:
         # the text's first character, in the body, becomes a lone byte
         assert delivery.fixture is not None
         first = WIRES[wire].text(delivery.fixture)[0].encode()
@@ -592,14 +795,14 @@ async def test_capture_refuses_a_response_that_is_not_utf8(
             original(data.replace(target, b'"\xff', 1))
 
         writer.write = write
-        await write_delivery(writer, delivery)
+        await write_delivery(writer, wire_, delivery)
 
     monkeypatch.setattr(player_module, "_write_delivery", invalid_utf8)
     existing = tmp_path / wire / f"ok.recorded.{mode}.json"
     existing.parent.mkdir()
     existing.write_text("previous capture")
     async with Player(WIRES[wire], [Delivery(served)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         with pytest.raises(ValueError, match="not valid UTF-8"):
             await anyio.to_thread.run_sync(
                 lambda: capture(wire, "ok", mode, base_url=base_url, directory=tmp_path)
@@ -629,6 +832,185 @@ def test_openai_usage_excludes_cached_tokens(streamed: bool) -> None:
         )
     )
     assert WIRES["openai-chat"].usage(fixture) == Usage(1024, 10)
+
+
+def _ok(wire: str, mode: Mode, payload: dict[str, Any]) -> Fixture:
+    return Fixture.model_validate(
+        _fixture(
+            wire=wire,
+            case="ok",
+            mode=mode,
+            response={"status": 200, "headers": {}, **payload},
+        )
+    )
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_openai_responses_usage_excludes_cached_tokens(streamed: bool) -> None:
+    response = {
+        "status": "completed",
+        "output": [],
+        "usage": {
+            "input_tokens": 2048,
+            "input_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 24},
+            "output_tokens": 10,
+            "total_tokens": 2058,
+        },
+    }
+    payload: dict[str, Any] = (
+        {
+            "events": [
+                {
+                    "event": "response.completed",
+                    "data": {"type": "response.completed", "response": response},
+                }
+            ]
+        }
+        if streamed
+        else {"body": response}
+    )
+    fixture = _ok(
+        "openai-responses", "streamed" if streamed else "non_streamed", payload
+    )
+    assert WIRES["openai-responses"].usage(fixture) == Usage(1024, 10, 2058)
+    assert WIRES["openai-responses"].stop_reason(fixture) == "completed"
+
+
+def test_google_usage_reads_as_inspect_counts_it() -> None:
+    """Input leaves out the cached prompt and adds tool-use prompts; output adds thoughts."""
+    usage = {
+        "promptTokenCount": 2048,
+        "cachedContentTokenCount": 1024,
+        "toolUsePromptTokenCount": 5,
+        "candidatesTokenCount": 10,
+        "thoughtsTokenCount": 30,
+        "totalTokenCount": 2093,
+    }
+    fixture = _ok("google-genai", "non_streamed", {"body": {"usageMetadata": usage}})
+    assert WIRES["google-genai"].usage(fixture) == Usage(1029, 40, 2093)
+
+
+@skip_if_trio
+async def test_google_streamed_text_joins_fragments_as_inspect_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stream's text fragments are concatenated; thoughts are left out."""
+    recorded = Path(__file__).parent / "fixtures/google-genai"
+    fixture = json.loads((recorded / "ok.recorded.streamed.json").read_text())
+    first = fixture["response"]["events"][0]["data"]
+    parts = first["candidates"][0]["content"]["parts"]
+    text = parts[0]["text"]
+    parts[:] = [
+        {"text": "a thought", "thought": True},
+        {"text": text[:5]},
+        {"text": text[5:]},
+    ]
+    altered = load_fixture(_write(tmp_path, "ok.recorded.streamed", fixture))
+    assert WIRES["google-genai"].text(altered) == text
+    adapter = ADAPTERS["google"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "streamed", altered)
+    assert actual.completion == text
+
+
+@skip_if_trio
+async def test_bedrock_text_joins_blocks_as_inspect_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded = Path(__file__).parent / "fixtures/bedrock-converse"
+    fixture = json.loads((recorded / "ok.documented.non_streamed.json").read_text())
+    content = fixture["response"]["body"]["output"]["message"]["content"]
+    content.append({"text": "A second block."})
+    altered = load_fixture(_write(tmp_path, "ok.documented.non_streamed", fixture))
+    expected = content[0]["text"] + "\nA second block."
+    assert WIRES["bedrock-converse"].text(altered) == expected
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "non_streamed", altered)
+    assert actual.completion == expected
+
+
+def test_google_stream_refuses_text_after_a_signature() -> None:
+    """Inspect would keep the later text as a second part; no capture has one."""
+    recorded = Path(__file__).parent / "fixtures/google-genai"
+    raw = json.loads((recorded / "ok.recorded.streamed.json").read_text())
+    last = next(
+        e["data"]
+        for e in reversed(raw["response"]["events"])
+        if isinstance(e["data"], dict) and e["data"].get("candidates")
+    )
+    parts = last["candidates"][0]["content"]["parts"]
+    assert parts[-1].get("thoughtSignature") and not parts[-1]["text"]
+    parts.append({"text": "second"})
+    fixture = Fixture.model_validate(raw)
+    with pytest.raises(ValueError, match="text after a signature"):
+        WIRES["google-genai"].text(fixture)
+
+
+def _bedrock_stream() -> dict[str, Any]:
+    path = (
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/max_tokens.documented.streamed.json"
+    )
+    raw: dict[str, Any] = json.loads(path.read_text())
+    return raw
+
+
+@skip_if_trio
+async def test_bedrock_streamed_text_leaves_out_an_empty_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _bedrock_stream()
+    events = raw["response"]["events"]
+    for event in events:
+        if event["event"] == "contentBlockDelta":
+            event["data"]["contentBlockIndex"] = 1
+    start = next(i for i, e in enumerate(events) if e["event"] == "contentBlockDelta")
+    events.insert(
+        start,
+        {
+            "event": "contentBlockDelta",
+            "message_type": "event",
+            "data": {"delta": {"text": ""}, "contentBlockIndex": 0},
+        },
+    )
+    altered = load_fixture(_write(tmp_path, "max_tokens.documented.streamed", raw))
+    assert WIRES["bedrock-converse"].text(altered) == " Title: The"
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "streamed", altered)
+    assert actual.completion == " Title: The"
+
+
+def test_bedrock_stream_refuses_a_second_usage_report() -> None:
+    """Inspect keeps the latest nonzero report; no capture has two."""
+    raw = _bedrock_stream()
+    raw["response"]["events"].append(
+        {
+            "event": "metadata",
+            "message_type": "event",
+            "data": {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}},
+        }
+    )
+    fixture = Fixture.model_validate(raw)
+    with pytest.raises(ValueError, match="more than one usage report"):
+        WIRES["bedrock-converse"].usage(fixture)
+
+
+@skip_if_trio
+async def test_bedrock_preparation_ignores_an_ambient_default_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Botocore reads AWS_DEFAULT_PROFILE before AWS_PROFILE."""
+    monkeypatch.setenv("AWS_DEFAULT_PROFILE", "a-developer-profile")
+    fixture = load_fixture(
+        Path(__file__).parent
+        / "fixtures/bedrock-converse/ok.documented.non_streamed.json"
+    )
+    adapter = ADAPTERS["bedrock"]
+    prepare(adapter, monkeypatch)
+    actual = await baseline(adapter, "non_streamed", fixture)
+    assert actual.completion == WIRES["bedrock-converse"].text(fixture)
 
 
 _DELETE = object()
@@ -864,7 +1246,20 @@ async def test_player_finishes_its_cleanup_when_cancelled(
 
 
 @skip_if_trio
+@pytest.mark.parametrize(
+    "make_player,handler",
+    [
+        (lambda: Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]), "Player._handle"),
+        (
+            lambda: GrpcPlayer(WIRES["xai-grpc"], []),
+            "GrpcPlayer._relay",
+        ),
+    ],
+    ids=["http", "grpc"],
+)
 async def test_player_exit_closes_a_connection_accepted_before_it(
+    make_player: Callable[[], Player | GrpcPlayer],
+    handler: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A connection whose callback is still queued when exit starts is closed.
@@ -900,7 +1295,7 @@ async def test_player_exit_closes_a_connection_accepted_before_it(
     client.setblocking(False)
 
     async def serve() -> None:
-        async with Player(WIRES["openai-chat"], [Delivery(OPENAI_OK)]) as player:
+        async with make_player() as player:
             port = int(player.base_url.rsplit(":", 1)[1])
             await loop.sock_connect(client, ("127.0.0.1", port))
             await arrived.wait()
@@ -922,10 +1317,74 @@ async def test_player_exit_closes_a_connection_accepted_before_it(
         assert not [
             task
             for task in asyncio.all_tasks()
-            if getattr(task.get_coro(), "__qualname__", "") == "Player._handle"
+            if getattr(task.get_coro(), "__qualname__", "") == handler
         ]
     finally:
         client.close()
+
+
+@skip_if_trio
+async def test_grpc_player_exit_closes_a_connection_still_reaching_the_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exit closes a provider connection whose relay is still connecting upstream."""
+    loop = asyncio.get_running_loop()
+    connecting = asyncio.Event()
+
+    async def never_connects(*args: Any, **kwargs: Any) -> Any:
+        connecting.set()
+        await asyncio.Event().wait()
+
+    client = socket.socket()
+    client.setblocking(False)
+    try:
+        async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
+            monkeypatch.setattr(asyncio, "open_connection", never_connects)
+            port = int(player.base_url.rsplit(":", 1)[1])
+            await loop.sock_connect(client, ("127.0.0.1", port))
+            await asyncio.wait_for(connecting.wait(), 10)
+        assert await asyncio.wait_for(loop.sock_recv(client, 1), 10) == b""
+        player.check()
+    finally:
+        client.close()
+
+
+@skip_if_trio
+@pytest.mark.parametrize("failure", ["error", "cancelled"])
+async def test_grpc_player_stops_its_server_when_entry_fails(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relay listener that fails or is cancelled at entry still stops the server."""
+    # grpc.aio.server() returns this class; the stubs do not export it
+    server_class: Any = importlib.import_module("grpc.aio._server").Server
+    server_stop = server_class.stop
+    stops: list[object] = []
+    starting = asyncio.Event()
+
+    async def stop(server: Any, grace: float | None) -> None:
+        stops.append(server)
+        await server_stop(server, grace)
+
+    async def start_server(*args: Any, **kwargs: Any) -> Any:
+        starting.set()
+        if failure == "error":
+            raise OSError("no port")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server_class, "stop", stop)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+
+    async def enter() -> None:
+        async with GrpcPlayer(WIRES["xai-grpc"], []):
+            pytest.fail("entry succeeded")
+
+    task = asyncio.create_task(enter())
+    await starting.wait()
+    if failure == "cancelled":
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if failure == "cancelled" else OSError):
+        await task
+    assert len(stops) == 1
 
 
 @skip_if_trio
@@ -962,7 +1421,7 @@ async def test_capture_refuses_another_stop_reason(
     existing.parent.mkdir()
     existing.write_text("previous capture")
     async with Player(WIRES[wire], [Delivery(fixture)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         with pytest.raises(RuntimeError, match=message):
             await anyio.to_thread.run_sync(
                 lambda: capture(
@@ -1090,7 +1549,7 @@ async def test_model_length_capture_refuses_the_error_body_with_a_200(
     existing.parent.mkdir()
     existing.write_text("previous capture")
     async with Player(WIRES[wire], [Delivery(fixture)]) as player:
-        base_url = player.base_url + ("/v1" if wire == "openai-chat" else "")
+        base_url = _capture_base_url(player, wire)
         with pytest.raises(RuntimeError, match="got HTTP 200"):
             await anyio.to_thread.run_sync(
                 lambda: capture(
@@ -1103,6 +1562,95 @@ async def test_model_length_capture_refuses_the_error_body_with_a_200(
             )
     player.check()
     assert existing.read_text() == "previous capture"
+
+
+def _bedrock_validation_error(message: str) -> dict[str, Any]:
+    return {
+        "wire": "bedrock-converse",
+        "case": "bad_request",
+        "mode": "both",
+        "source": {
+            "kind": "documented",
+            "date": "2026-12-04",
+            "url": "https://example.com",
+            "evidence": "test",
+        },
+        "response": {
+            "status": 400,
+            "headers": {
+                "content-type": "application/json",
+                "x-amzn-errortype": "ValidationException",
+            },
+            "body": {"message": message},
+        },
+    }
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "wire,served,accepted",
+    [
+        ("google-genai", "google-genai/model_length.recorded.non_streamed.json", True),
+        ("google-genai", "google-genai/bad_request.invalid_argument.both.json", False),
+        (
+            "bedrock-converse",
+            _bedrock_validation_error("Input is too long for requested model."),
+            True,
+        ),
+        (
+            "bedrock-converse",
+            _bedrock_validation_error(
+                "The model returned the following errors: input length and "
+                "`max_tokens` exceed context limit: 175116 + 32000 > 200000"
+            ),
+            True,
+        ),
+        (
+            "bedrock-converse",
+            "bedrock-converse/bad_request.validation.both.json",
+            False,
+        ),
+    ],
+)
+async def test_model_length_capture_takes_only_a_context_length_rejection(
+    wire: str,
+    served: str | dict[str, Any],
+    accepted: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another validation error is refused and leaves the earlier capture."""
+    _capture_env(monkeypatch)
+    fixture = (
+        load_fixture(_write(tmp_path / "served", "too_long", served))
+        if isinstance(served, dict)
+        else load_fixture(Path(__file__).parent / "fixtures" / served)
+    )
+    existing = tmp_path / wire / "model_length.recorded.non_streamed.json"
+    existing.parent.mkdir()
+    existing.write_text("previous capture")
+
+    def model_length() -> Path:
+        return capture(
+            wire,
+            "model_length",
+            "non_streamed",
+            base_url=player.base_url,
+            context_tokens=10,
+            directory=tmp_path,
+        )
+
+    async with Player(WIRES[wire], [Delivery(fixture)]) as player:
+        if accepted:
+            assert await anyio.to_thread.run_sync(model_length) == existing
+        else:
+            with pytest.raises(RuntimeError, match="not a rejection"):
+                await anyio.to_thread.run_sync(model_length)
+    player.check()
+    if accepted:
+        assert load_fixture(existing).response == fixture.response
+    else:
+        assert existing.read_text() == "previous capture"
 
 
 @skip_if_trio
@@ -1276,3 +1824,332 @@ def test_matrix_check_refuses_a_gap_on_a_cell_that_does_not_apply(
         does_not_apply=[DoesNotApply("openai", "rate_limit", mode, "test")],
     )
     assert any("also recorded as does not apply" in p for p in problems)
+
+
+GROK_FIXTURES = Path(__file__).parent / "fixtures/xai-grpc"
+GROK_OK = load_fixture(GROK_FIXTURES / "ok.recorded.non_streamed.json")
+GROK_STREAM = load_fixture(GROK_FIXTURES / "ok.recorded.streamed.json")
+
+
+def _grok_fixture(mode: str = "both", **grpc_payload: Any) -> dict[str, Any]:
+    return _fixture(
+        wire="xai-grpc",
+        mode=mode,
+        response={"status": 200, "headers": {}, "grpc": grpc_payload},
+    )
+
+
+_CHUNK = {"outputs": [{"delta": {"content": "Hi"}}]}
+_MESSAGE = {"outputs": [{"message": {"content": "Hi"}, "finishReason": "REASON_STOP"}]}
+
+
+@pytest.mark.parametrize(
+    "fixture,message",
+    [
+        (
+            _fixture(
+                response={"status": 200, "grpc": {"status": "UNAVAILABLE"}},
+            ),
+            "not a gRPC wire",
+        ),
+        (
+            _fixture(wire="xai-grpc", response={"status": 503, "body": {}}),
+            "payload is grpc",
+        ),
+        (
+            _fixture(
+                wire="xai-grpc",
+                response={"status": 503, "grpc": {"status": "UNAVAILABLE"}},
+            ),
+            "HTTP status 200",
+        ),
+        (_grok_fixture(status="NO_SUCH_STATUS"), "unknown gRPC status"),
+        (_grok_fixture(status="UNAVAILABLE", chunks=[_CHUNK]), "stream payload"),
+        (
+            _grok_fixture("non_streamed", status="UNAVAILABLE", chunks=[_CHUNK]),
+            "stream payload",
+        ),
+        (_grok_fixture("streamed", message=_MESSAGE), "mode 'non_streamed'"),
+        (
+            _grok_fixture("non_streamed", status="UNAVAILABLE", message=_MESSAGE),
+            "carries no message",
+        ),
+        (
+            _grok_fixture("streamed", message=_MESSAGE, chunks=[_CHUNK]),
+            "not both",
+        ),
+        (_grok_fixture("non_streamed"), "status OK has messages"),
+        (
+            _grok_fixture("streamed", chunks=[{"outputs": [{"no_such_field": 1}]}]),
+            "does not parse",
+        ),
+        (
+            _grok_fixture(status="UNAVAILABLE", trailers={"set-cookie": "a"}),
+            "allowlist",
+        ),
+        (
+            _fixture(
+                wire="xai-grpc",
+                response={
+                    "status": 200,
+                    "headers": {"x-request-id": "abc"},
+                    "grpc": {"status": "UNAVAILABLE"},
+                },
+            ),
+            "trailers-only",
+        ),
+        (
+            _fixture(
+                wire="xai-grpc",
+                mode="streamed",
+                response={
+                    "status": 200,
+                    "headers": {"x-request-id": "\u00e9"},
+                    "grpc": {"chunks": [_CHUNK], "trailers": {"x-request-id": "a"}},
+                },
+            ),
+            "non-ASCII",
+        ),
+    ],
+)
+def test_grpc_schema_refuses(
+    tmp_path: Path, fixture: dict[str, Any], message: str
+) -> None:
+    path = _write(tmp_path, "fixture", fixture)
+    with pytest.raises(FixtureError, match=message):
+        load_fixture(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/xai_api.Chat/GetCompletion", "/xai_api.Chat/GetCompletionChunk"],
+)
+def test_grpc_wire_accepts_its_generate_methods(path: str) -> None:
+    assert WIRES["xai-grpc"].is_endpoint(path)
+
+
+async def _grpc_call(
+    target: str, method: str, streamed: bool, timeout: float | None = None
+) -> grpc.RpcError:
+    """Call `method` on `target` with an empty request; return the error it fails with."""
+    async with grpc.aio.insecure_channel(
+        target, options=[("grpc.enable_retries", 0)]
+    ) as channel:
+        # untyped: no serializers, so requests and responses are bytes
+        stream: Any = channel.unary_stream(method)
+        unary: Any = channel.unary_unary(method)
+        try:
+            if streamed:
+                async for _ in stream(b"", timeout=timeout):
+                    pass
+            else:
+                await unary(b"", timeout=timeout)
+        except grpc.RpcError as ex:
+            return ex
+    raise AssertionError(f"{method} succeeded")
+
+
+@skip_if_trio
+async def test_grpc_player_fails_request_to_other_method() -> None:
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_OK)]) as player:
+        error = await _grpc_call(
+            player.base_url, "/xai_api.Tokenize/TokenizeText", streamed=False
+        )
+    assert error.code() == grpc.StatusCode.UNIMPLEMENTED
+    with pytest.raises(PlayerError, match="not a xai-grpc generate endpoint"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_fails_request_it_has_no_response_for() -> None:
+    async with GrpcPlayer(WIRES["xai-grpc"], []) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
+    with pytest.raises(PlayerError, match="request 1: no response"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_fails_a_stream_served_to_a_non_streamed_call() -> None:
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(GROK_STREAM)]) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
+    with pytest.raises(PlayerError, match="served to a non-streamed call"):
+        player.check()
+
+
+@skip_if_trio
+async def test_grpc_player_hold_not_met_reports_arrivals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(player_module, "HOLD_TIMEOUT", 0.2)
+    deliveries = [Delivery(GROK_OK, hold=2), Delivery(GROK_OK, hold=2)]
+    async with GrpcPlayer(WIRES["xai-grpc"], deliveries) as player:
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False)
+    with pytest.raises(PlayerError, match="held for 2 requests, but 1 arrived"):
+        player.check()
+
+
+@skip_if_trio
+@pytest.mark.parametrize("fixture", [GROK_OK, GROK_STREAM], ids=lambda f: f.name)
+@pytest.mark.parametrize("fault", ["drop", "cut"])
+async def test_grpc_player_faults_close_the_connection(
+    fixture: Fixture, fault: Fault
+) -> None:
+    """A dropped or cut connection fails the call as the client sees it."""
+    streamed = fixture.response.grpc is not None and bool(fixture.response.grpc.chunks)
+    method = "/xai_api.Chat/GetCompletion" + ("Chunk" if streamed else "")
+    delivery = Delivery(None if fault == "drop" else fixture, fault=fault)
+    async with GrpcPlayer(WIRES["xai-grpc"], [delivery]) as player:
+        error = await _grpc_call(player.base_url, method, streamed)
+    player.check()
+    assert error.code() == grpc.StatusCode.UNAVAILABLE
+    assert player.requests == 1
+
+
+class _FailingAbort:
+    """A servicer context whose status send fails, as on a closed connection."""
+
+    def __init__(self, context: grpc.aio.ServicerContext) -> None:
+        self._context = context
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._context, name)
+
+    async def abort(self, *args: Any, **kwargs: Any) -> None:
+        raise EXECUTE_BATCH_ERROR("Failed send_status_from_server")
+
+
+@skip_if_trio
+@pytest.mark.parametrize("dropped", [True, False], ids=["drop", "error"])
+async def test_grpc_player_expects_a_failed_status_send_only_after_a_drop(
+    dropped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A status send that fails after a drop is not a player failure; elsewhere it is."""
+    serve = GrpcPlayer.serve
+
+    async def failing_abort(
+        player: GrpcPlayer, method: str, context: Any, write: Any
+    ) -> bytes | None:
+        failing: Any = _FailingAbort(context)
+        return await serve(player, method, failing, write)
+
+    monkeypatch.setattr(GrpcPlayer, "serve", failing_abort)
+    transient = load_fixture(GROK_FIXTURES / "transient.unavailable.both.json")
+    delivery = Delivery(None, fault="drop") if dropped else Delivery(transient)
+    async with GrpcPlayer(WIRES["xai-grpc"], [delivery]) as player:
+        # with the status unsent and the connection open, only a deadline ends it
+        await _grpc_call(player.base_url, "/xai_api.Chat/GetCompletion", False, 2)
+    if dropped:
+        player.check()
+    else:
+        with pytest.raises(PlayerError, match="ExecuteBatchError"):
+            player.check()
+
+
+class _Written:
+    """A stand-in for the provider's connection that keeps what is written."""
+
+    def __init__(self) -> None:
+        self.data = b""
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+
+def _frame(frame_type: int, stream_id: int, payload: bytes) -> bytes:
+    return (
+        len(payload).to_bytes(3, "big")
+        + bytes([frame_type, 0])
+        + stream_id.to_bytes(4, "big")
+        + payload
+    )
+
+
+def test_grpc_relay_cut_stops_part_way_through_the_data() -> None:
+    """The cut counts only response DATA payload; other frames pass whole."""
+    written = _Written()
+    client: Any = written
+    relay = _Relay(client, client)
+    relay.cut(5)
+    headers = _frame(0x1, 1, b"hdrs")
+    settings = _frame(0x4, 0, b"")
+    first = _frame(0x0, 1, b"abc")
+    second = _frame(0x0, 1, b"defgh")
+    assert relay._send(headers) and relay._send(settings) and relay._send(first)
+    assert not relay._send(second)
+    assert written.data == headers + settings + first + second[: 9 + 2]
+
+
+def test_xai_usage_reads_as_inspect_counts_it() -> None:
+    """Usage leaves cached tokens out of input and counts uncounted reasoning as output."""
+    message = {
+        "outputs": [{"message": {"content": "Hi"}, "finishReason": "REASON_STOP"}],
+        "usage": {
+            "promptTokens": 200,
+            "cachedPromptTextTokens": 128,
+            "completionTokens": 2,
+            "reasoningTokens": 170,
+            "totalTokens": 372,
+        },
+    }
+    fixture = Fixture.model_validate(
+        _grok_fixture("non_streamed", message=message) | {"case": "ok"}
+    )
+    assert WIRES["xai-grpc"].usage(fixture) == Usage(72, 172, 372)
+    assert WIRES["xai-grpc"].stop_reason(fixture) == "REASON_STOP"
+
+
+def test_xai_streamed_text_joins_the_chunks_first_output() -> None:
+    chunks = [
+        {"outputs": [{"delta": {"content": "Hel"}}]},
+        {"outputs": [{"index": 1, "delta": {"content": "other"}}]},
+        {"outputs": [{"delta": {"content": "lo"}, "finishReason": "REASON_STOP"}]},
+    ]
+    fixture = Fixture.model_validate(
+        _grok_fixture("streamed", chunks=chunks) | {"case": "ok"}
+    )
+    assert WIRES["xai-grpc"].text(fixture) == "Hello"
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "served_name",
+    [
+        "ok.recorded.streamed",
+        "ok.recorded.non_streamed",
+        "max_tokens.recorded.streamed",
+        "bad_request.recorded.non_streamed",
+        "model_length.recorded.non_streamed",
+    ],
+)
+async def test_grpc_capture_stores_what_the_server_sent(
+    served_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    served = load_fixture(GROK_FIXTURES / f"{served_name}.json")
+    # only model_length sends a long prompt; the other cases keep the default
+    # size, which gRPC's 4 MB message limit would refuse if they sent it
+    context_tokens = 10 if served.case == "model_length" else 1_100_000
+    async with GrpcPlayer(WIRES["xai-grpc"], [Delivery(served)]) as player:
+        base_url = player.base_url
+        path = await anyio.to_thread.run_sync(
+            lambda: capture(
+                "xai-grpc",
+                served.case,
+                served.modes[0],
+                base_url=base_url,
+                context_tokens=context_tokens,
+                directory=tmp_path,
+                today=date(2026, 12, 7),
+            )
+        )
+    player.check()
+    captured = load_fixture(path)
+    assert captured.source.kind == "recorded"
+    assert captured.response == served.response
+
+
+def test_capture_refuses_a_bad_request_on_a_wire_without_a_trigger(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="not captured on request"):
+        capture("openai-chat", "bad_request", "non_streamed", directory=tmp_path)

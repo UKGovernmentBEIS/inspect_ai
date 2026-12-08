@@ -346,3 +346,9 @@
     Checks which items of Epoch AI's Benchmark Reviews rubric a set of Inspect logs can answer. `benchmark-disclosure report` reads `.eval` and `.json` logs plus an optional manifest of benchmark facts and marks each item found, incomplete or not found, with the log location of the evidence. An opt-in hook (`BENCHMARK_DISCLOSURE=1`) writes a report next to each local log. It reports evidence, not a verdict.
   author: "[Krishna Balusu](https://github.com/Krishnachaitanyakc)"
   categories: ["Analysis"]
+  
+- name: "[belay](https://github.com/Allexsen/belay/blob/main/python/README.md#using-belay-with-inspect)"
+  description: |
+    Checks that an agent left protected files alone (tests, graders, configs). A setup solver records the sandbox before the agent runs, and a scorer reports which protected files were modified, created or deleted by the end. No judge model.
+  author: "[Aleksi Svanidze](https://github.com/Allexsen)"
+  categories: ["Tooling"]
