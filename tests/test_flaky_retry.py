@@ -1,5 +1,6 @@
 import inspect
 import time
+import traceback
 from types import SimpleNamespace
 from typing import cast
 
@@ -366,3 +367,19 @@ class TestFlakyRetryDeadline:
         # attempt 1 fails at 0.5 s, under the deadline; the rearm takes the
         # clock to 1.1 s, so attempt 2 does not start
         assert call_count == 1
+
+    async def test_deadline_error_shows_where_the_attempt_was_blocked(self):
+        """The deadline error keeps the blocked await in its traceback."""
+
+        async def stuck_here() -> None:
+            await anyio.sleep_forever()
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def always_hangs():
+            await stuck_here()
+
+        with pytest.raises(TimeoutError, match="deadline of 0.05s spent") as exc:
+            await always_hangs()
+
+        assert isinstance(exc.value.__cause__, anyio.get_cancelled_exc_class())
+        assert "stuck_here" in "".join(traceback.format_exception(exc.value))

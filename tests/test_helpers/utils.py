@@ -133,16 +133,23 @@ def flaky_retry(
                 last_exception = None
                 for attempt in range(max_retries + 1):
                     deadline_scope = anyio.CancelScope(deadline=end)
+                    # kept as the deadline error's cause, so its traceback
+                    # shows where the attempt was blocked
+                    cancelled: BaseException | None = None
                     try:
                         with deadline_scope:
-                            result = await func(*args, **kwargs)
+                            try:
+                                result = await func(*args, **kwargs)
+                            except anyio.get_cancelled_exc_class() as ex:
+                                cancelled = ex
+                                raise
                         # an attempt can absorb the cancellation (or shield
                         # it) and still return; past the deadline it fails
                         if deadline_scope.cancel_called or anyio.current_time() >= end:
                             raise TimeoutError(
                                 f"flaky_retry deadline of {deadline}s spent "
                                 f"during attempt {attempt + 1}"
-                            )
+                            ) from cancelled
                         return result
                     except (Skipped, XFailed):
                         # pytest.skip()/xfail() are deliberate outcomes, not
