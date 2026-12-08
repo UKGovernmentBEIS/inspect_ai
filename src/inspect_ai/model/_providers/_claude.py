@@ -33,7 +33,7 @@ class ClaudeModel(NamedTuple):
     major: int
 
     minor: int | None
-    """None for a Claude 4 name whose suffix is not a version (`claude-opus-4-latest`)."""
+    """None for `-latest` on a Claude 4 name (`claude-opus-4-latest`): the newest 4.x of that line."""
 
 
 # a dot between the digits of a version: claude-sonnet-4.5, claude-3.5-sonnet
@@ -41,7 +41,9 @@ _DOTTED_VERSION = re.compile(r"(?<=[0-9])\.(?=[0-9])")
 # a Claude 4 version before the line: claude-4-sonnet, claude-4-5-sonnet
 _VERSION_FIRST_4 = re.compile(r"claude-4(?:-([0-9]))?-(opus|sonnet|haiku)")
 # claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
-_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+_CLAUDE_3 = re.compile(r"claude-3-(?:([057])-|(?=[a-zA-Z]))")
+# a Claude 3 name with no line: claude-3, claude-3-5, claude-3-0
+_CLAUDE_3_NO_LINE = re.compile(r"claude-3(?:-([057]))?(?![-.\w])")
 _CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
@@ -49,6 +51,8 @@ _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
 _CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
 # a Claude 4 minor: -5, -10, or -5 with a deployment label run on (-5prod)
 _CLAUDE_4_MINOR = re.compile(r"-([0-9]{1,2})(?![0-9])")
+# -latest or @latest after a Claude 4 major: the newest 4.x
+_CLAUDE_4_LATEST = re.compile(r"[-@]latest(?![a-z0-9])")
 # a point release: -1 or -10, but not a date (-20260101) or a context-window
 # suffix (-1m)
 _POINT_RELEASE = re.compile(r"-([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
@@ -72,17 +76,22 @@ def standard_claude_name(name: str) -> str:
 
 def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
     """The release one Claude token of `name` refers to."""
-    if token.re is _CLAUDE_3:
+    if token.re in (_CLAUDE_3, _CLAUDE_3_NO_LINE):
         return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
     line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
     if major == 4:
+        if _CLAUDE_4_LATEST.match(rest):
+            return ClaudeModel(line, 4, None)
         if _CLAUDE_4_BASE.match(rest):
             return ClaudeModel(line, 4, 0)
         minor = _CLAUDE_4_MINOR.match(rest)
         if minor:
             return ClaudeModel(line, 4, int(minor.group(1)))
-        # a suffix that is no version (`-latest`), or no release name at all
-        return ClaudeModel(line, 4, None) if rest.startswith("-") else None
+        if not rest.startswith("-"):
+            return None
+        # a label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves the base
+        # release
+        return ClaudeModel(line, 4, 0)
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
@@ -103,20 +112,27 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
     word or a second release elsewhere (`opus-pool/claude-sonnet-4`,
     `claude-3-haiku-pool/claude-opus-5`) can therefore be read differently.
+    A Claude 3 token with no line (`claude-3-5`) is read only when the name
+    has no other token.
     """
     name = standard_claude_name(name)
     tokens = sorted(
-        [*_CLAUDE_3.finditer(name), *_CLAUDE_LINE.finditer(name)],
+        [
+            *_CLAUDE_3.finditer(name),
+            *_CLAUDE_3_NO_LINE.finditer(name),
+            *_CLAUDE_LINE.finditer(name),
+        ],
         key=lambda token: token.start(),
     )
     if not tokens:
         return None
+    lined = [token for token in tokens if token.re is not _CLAUDE_3_NO_LINE]
     known = [
         token
-        for token in tokens
+        for token in lined
         if token.re is _CLAUDE_3 or token.group(1) in _CLAUDE_LINES
     ]
-    return _token_model((known or tokens)[-1], name)
+    return _token_model((known or lined or tokens)[-1], name)
 
 
 # --- what a release supports ------------------------------------------------
@@ -448,6 +464,9 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         case ClaudeModel(line="opus", major=4, minor=5):
             return _OPUS_4_5
         case ClaudeModel(major=4, minor=0 | 1 | 5):
+            return CLAUDE_4
+        # `claude-haiku-4-latest`: no Haiku 4.x follows Haiku 4.5
+        case ClaudeModel(line="haiku", major=4, minor=None):
             return CLAUDE_4
         case ClaudeModel(line="opus", major=4, minor=6):
             return _OPUS_4_6

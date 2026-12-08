@@ -36,6 +36,7 @@ from .._openai import (
     openai_media_filter,
     resolve_explicit_prompt_cache,
 )
+from .._openai_responses import reasons_at_effort
 from .util.hooks import HttpxHooks
 
 if TYPE_CHECKING:
@@ -195,6 +196,16 @@ def completion_params_completions(
             )
             del params["temperature"]
 
+    if openai_api.has_reasoning_options() and reasons_at_effort(
+        openai_api, config.reasoning_effort
+    ):
+        for param in ("top_p", "logprobs", "top_logprobs"):
+            if params.pop(param, None) is not None:
+                warn_once(
+                    logger,
+                    f"Models with reasoning enabled do not support the '{param}' parameter.",
+                )
+
     # remove parallel_tool_calls if not supported
     if "parallel_tool_calls" in params.keys() and openai_api.is_o_series():
         del params["parallel_tool_calls"]
@@ -204,6 +215,18 @@ def completion_params_completions(
         openai_api.is_gpt() and not openai_api.is_gpt_5()
     ):
         del params["reasoning_effort"]
+
+    # OpenAI's Chat Completions API does not take `max` effort for any model.
+    # Bedrock's takes it from GPT-5.6.
+    if params.get("reasoning_effort") == "max":
+        model_takes_max = openai_api.supports_max_reasoning_effort()
+        if not (model_takes_max and openai_api.is_bedrock()):
+            params["reasoning_effort"] = "xhigh"
+            if model_takes_max:
+                warn_once(
+                    logger,
+                    "The chat completions API does not support 'max' reasoning effort; sending 'xhigh' (use the responses API for 'max').",
+                )
 
     if config.reasoning_mode is not None:
         warn_once(
