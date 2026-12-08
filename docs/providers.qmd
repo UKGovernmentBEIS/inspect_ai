@@ -1861,7 +1861,7 @@ Costs are taken from Inspect's model database or, where it has none, from the pr
 
 When the upstream model is a Claude model (recognized by its name, including models Inspect and LiteLLM don't know), requests follow the native `anthropic` provider:
 
--   `max_tokens` defaults to 32,000 plus an increment for the reasoning effort, rather than LiteLLM's 4,096. At `xhigh` or `max` effort it is 64,000, where the native provider asks for the model's output limit.
+-   `max_tokens` defaults to what the `anthropic` provider uses for the model and reasoning effort, rather than LiteLLM's 4,096: 32,000 (4,096 for Claude 3 and 3.5) plus room for thinking, capped at the model's output limit, and that limit itself for a request the model runs at `xhigh` or `max` effort. A lower `max_output_tokens` in the proxy's `model_info` for the deployment caps it too. When the model name is not one Inspect recognizes as a Claude release, such as an alias like `claude-prod`, the default stops at 64,000; set `--max-tokens` to ask for more.
 -   [Prompt caching](https://docs.claude.com/en/docs/build-with-claude/prompt-caching) is enabled with cache breakpoints on the system prompt, the last tool definition and the last two messages. Pass `--cache-prompt=false` to disable. Cache writes are costed at the TTL the proxy reports for them (a proxy can apply a 1 hour TTL).
 -   Tool schemas keep their full JSON Schema (e.g. `pattern` and `minLength`).
 -   With a `reasoning_effort`, Claude 4.6 and later models return summarized thinking, which is recorded in the log and streamed during long thinking phases. Earlier LiteLLM versions otherwise return no thinking text for Claude 4.7 and later. Pass `-M thinking_display=omitted` to receive no thinking text.

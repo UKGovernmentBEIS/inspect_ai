@@ -58,6 +58,7 @@ from ._recorders import (
     recorder_type_for_format,
     recorder_type_for_location,
 )
+from ._recorders.json import JSONRecorder
 from ._recorders.recorder import SampleRecordKey
 from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
@@ -488,6 +489,8 @@ def write_eval_log(
     Raises:
        WriteConflictError: If if_match_etag is provided and doesn't match
           the current ETag of the file in S3.
+       PrerequisiteError: The format is json and the log was rescored with a
+          tamper-evident store (`score()` with `tamper_evident_store`).
     """
     # don't mix trio and asyncio
     if current_async_backend() == "trio":
@@ -527,6 +530,10 @@ async def write_eval_log_async(
     Returns:
        WriteEvalLogResult containing the post-write S3 ETag (its `etag`
        is None for non-S3 locations).
+
+    Raises:
+       PrerequisiteError: The format is json and the log was rescored with a
+          tamper-evident store (`score()` with `tamper_evident_store`).
     """
     # resolve location
     if location is None:
@@ -551,6 +558,12 @@ async def write_eval_log_async(
         recorder_type = recorder_type_for_location(location)
     else:
         recorder_type = recorder_type_for_format(format)
+    if recorder_type is JSONRecorder:
+        from ._tamper_evident._records import has_rescore_marker
+        from ._tamper_evident._supported import check_supported
+
+        if has_rescore_marker(log):
+            check_supported(rescored_log_format="json")
     etag = await recorder_type.write_log(
         location, log, if_match_etag, header_only=header_only
     )

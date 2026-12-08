@@ -283,6 +283,38 @@ def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> boo
     )
 
 
+def compaction_content_data(
+    encrypted_content: str, id: str | None, *, has_id: bool = True
+) -> ContentData:
+    """Hold an OpenAI compaction item in a message's content.
+
+    `_extract_compaction_from_content_data()` reads it back into the item, so
+    the provider replays it natively. With `has_id` false, the item had no
+    `id`, and none is kept or replayed.
+    """
+    metadata: dict[str, JsonValue] = {"type": "openai_compact"}
+    if has_id:
+        metadata["id"] = id
+    metadata["encrypted_content"] = encrypted_content
+    return ContentData(data={"compaction_metadata": metadata})
+
+
+def compaction_from_item(item: ResponseCompactionItemParamParam) -> ContentData:
+    """Hold a `compaction` input item as the provider holds one it receives.
+
+    Raises:
+        ValueError: If `encrypted_content` is not a string, or `id` is neither a
+            non-empty string nor null.
+    """
+    encrypted_content = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str):
+        raise ValueError("A compaction item's encrypted_content must be a string.")
+    id = item.get("id")
+    if id is not None and (not isinstance(id, str) or not id):
+        raise ValueError("A compaction item's id must be a non-empty string or null.")
+    return compaction_content_data(encrypted_content, id, has_id="id" in item)
+
+
 def _extract_compaction_from_content_data(
     content: str | list[Content],
 ) -> ResponseCompactionItemParamParam | None:
@@ -305,11 +337,14 @@ def _extract_compaction_from_content_data(
                 and isinstance(metadata, dict)
                 and metadata.get("type") == "openai_compact"
             ):
-                return ResponseCompactionItemParamParam(
+                compaction = ResponseCompactionItemParamParam(
                     type="compaction",
-                    id=str(metadata.get("id")) if metadata.get("id") else None,
                     encrypted_content=str(metadata["encrypted_content"]),
                 )
+                # an id the item was read without stays out of it
+                if "id" in metadata:
+                    compaction["id"] = str(metadata["id"]) if metadata["id"] else None
+                return compaction
     return None
 
 
@@ -2610,6 +2645,14 @@ def is_item_reference(
     return param.get("type") == "item_reference"
 
 
+def is_compaction_item(
+    param: ResponseInputItemParam,
+) -> TypeGuard[ResponseCompactionItemParamParam]:
+    # tolerate items without a "type" key (e.g. simple user messages) since this
+    # is scanned over raw input items, some of which omit "type"
+    return param.get("type") == "compaction"
+
+
 def is_agent_message(param: ResponseInputItemParam) -> bool:
     # tolerate items without a "type" key (e.g. simple user messages) since this
     # is scanned over raw input items, some of which omit "type". The OpenAI SDK
@@ -2839,20 +2882,9 @@ def chat_messages_from_compact_response(
             flush_pending_items()
 
             found_compaction = True
-            # Add the compaction item as a ChatMessageUser with ContentData
             messages.append(
                 ChatMessageUser(
-                    content=[
-                        ContentData(
-                            data={
-                                "compaction_metadata": {
-                                    "type": "openai_compact",
-                                    "id": item.id,
-                                    "encrypted_content": item.encrypted_content,
-                                }
-                            }
-                        )
-                    ],
+                    content=[compaction_content_data(item.encrypted_content, item.id)],
                     source="generate",
                 )
             )
