@@ -232,7 +232,7 @@ class EvalConfig(BaseModel):
     """Log events in realtime (enables live viewing of samples in inspect view)."""
 
     log_images: bool | None = Field(default=None)
-    """Log base64 encoded versions of images."""
+    """Retain inline image and other media bytes in the log file."""
 
     log_model_api: bool | None = Field(default=None)
     """Log raw model api requests and responses.

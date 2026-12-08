@@ -1,7 +1,6 @@
 import functools
 import json
 import os
-import re
 import time
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -246,6 +245,7 @@ from ._claude import (
     default_max_tokens,
     is_thinking,
     named_claude_capabilities,
+    parse_claude_model,
     resolve_thinking,
     standard_claude_name,
 )
@@ -1951,7 +1951,7 @@ class AnthropicAPI(ModelAPI):
 
         The capability checks in this provider read this, so a dotted or
         version-first name (see `standard_claude_name`) is one release to
-        the parser and to the checks that match name prefixes.
+        each of them.
         """
         return standard_claude_name(super().model_family())
 
@@ -1965,7 +1965,8 @@ class AnthropicAPI(ModelAPI):
             # Unknown future version: assume the current 1M frontier.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         elif (
-            _is_claude_5(self.model_family())
+            (model := parse_claude_model(self.model_family())) is not None
+            and model.major == 5
             and _get_model_info_direct(self.canonical_name()) is None
         ):
             # A Claude 5 variant not yet registered in the model-info database
@@ -2596,10 +2597,7 @@ class AnthropicAPI(ModelAPI):
             tool.name == "web_search"
             and tool.options
             and "anthropic" in tool.options
-            and (
-                _supports_web_search(self.model_family())
-                or self.claude_capabilities().web_search_filtering
-            )
+            and self.claude_capabilities().web_search
         ):
             # Bedrock rejects the web search and web fetch tools with a 400
             if self.is_bedrock():
@@ -2632,7 +2630,9 @@ class AnthropicAPI(ModelAPI):
     ) -> BetaCodeExecutionTool20250825Param | None:
         if (
             tool.name == "code_execution"
-            and _supports_code_interpreter(self.model_family())
+            and self.claude_capabilities().code_execution
+            # Bedrock rejects the code execution tool with a 400
+            and not self.is_bedrock()
             and tool.options
             and "anthropic" in tool.options.get("providers", {})
         ):
@@ -2661,8 +2661,8 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            # memory tool supported on Claude 4+ models
-            if _supports_memory(self.model_family()):
+            caps = self.claude_capabilities()
+            if caps.memory_on_bedrock if self.is_bedrock() else caps.memory:
                 return BetaMemoryTool20250818Param(
                     type="memory_20250818",
                     name="memory",
@@ -2694,51 +2694,6 @@ def _messages_contain_compaction(messages: list[ChatMessage]) -> bool:
                 if _is_compaction_content(content):
                     return True
     return False
-
-
-def _is_claude_5(model_name: str) -> bool:
-    """Check if a model name is a Claude 5 model.
-
-    Claude 5 model names carry no tier word (e.g. claude-fable-5,
-    claude-mythos-5); match any claude-<name>-5. This deliberately also matches
-    point-release, tier-named, and new-codename variants (claude-fable-5-1,
-    claude-opus-5, claude-saga-5) so they are treated as known Claude 5 models
-    without requiring a package update. Existing names with a digit before the
-    trailing -5 (claude-haiku-4-5, claude-3-5-*) do not match.
-    """
-    return re.search(r"claude-[a-zA-Z]+-5", model_name) is not None
-
-
-def _supports_web_search(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native web search tool."""
-    # https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool#supported-models
-    # https://docs.anthropic.com/en/docs/about-claude/models/overview#model-aliases
-    # https://docs.anthropic.com/en/docs/about-claude/model-deprecations
-    return model_name.startswith(
-        ("claude-opus-4", "claude-sonnet-4", "claude-haiku-4", "claude-3-7-sonnet")
-    ) or model_name in ("claude-3-5-sonnet-latest", "claude-3-5-haiku-latest")
-
-
-def _supports_code_interpreter(model_name: str) -> bool:
-    # https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#model-compatibility
-    # (all Claude 5 models — Opus, Sonnet, Fable, Mythos — support it)
-    return model_name.startswith(
-        (
-            "claude-opus-4",
-            "claude-sonnet-4",
-            "claude-haiku-4",
-            "claude-3-7-sonnet",
-            "claude-3-5-haiku-latest",
-        )
-    ) or _is_claude_5(model_name)
-
-
-def _supports_memory(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native memory tool."""
-    # https://docs.claude.com/en/docs/agents-and-tools/tool-use/memory-tool
-    return model_name.startswith(
-        ("claude-sonnet-4", "claude-opus-4", "claude-haiku-4")
-    ) or _is_claude_5(model_name)
 
 
 _WEB_SEARCH_TOOL_TYPES = ("web_search_20250305", "web_search_20260209")

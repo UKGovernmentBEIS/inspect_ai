@@ -517,7 +517,7 @@ Note that some providers bill separately for code execution, so you should consu
 
 #### Fallback
 
-If you are using a provider that doesn't support code execution then a fallback using the `python()` tool is provided. Additionally, you can optionally disable code execution for a provider with a native implementation and use the `python()` tool instead.
+If you are using a provider that doesn't support code execution then a fallback using the `python()` tool is provided. That includes Claude on Bedrock (`anthropic/bedrock/`), which rejects Anthropic's code execution tool. Additionally, you can optionally disable code execution for a provider with a native implementation and use the `python()` tool instead.
 
 Here are some example configurations:
 

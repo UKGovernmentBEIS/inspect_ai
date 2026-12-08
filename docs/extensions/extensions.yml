@@ -341,6 +341,12 @@
   author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
   categories: ["Analysis"]
 
+- name: "[PACE (pace-eval)](https://github.com/mahmoudsajjadi/pace)"
+  description: |
+    Parity-Aware Compute Evaluation for comparing multi-agent LLM solvers against compute-matched single-agent baselines. Reads Inspect logs (`pace import-logs --format inspect`), classifies the baseline rung (Categories A to D), audits a resource vector with six dimensions, computes token-equated independent sample pool sizes (`pace pool-size`), and exports a seven-field PACE Evaluation Card (`pace card --latex`).
+  author: "[Seyed Mahmoud Sajjadi Mohammadabadi](https://github.com/mahmoudsajjadi)"
+  categories: ["Analysis"]
+
 - name: "[benchmark-disclosure](https://github.com/Krishnachaitanyakc/benchmark-disclosure#quick-start)"
   description: |
     Checks which items of Epoch AI's Benchmark Reviews rubric a set of Inspect logs can answer. `benchmark-disclosure report` reads `.eval` and `.json` logs plus an optional manifest of benchmark facts and marks each item found, incomplete or not found, with the log location of the evidence. An opt-in hook (`BENCHMARK_DISCLOSURE=1`) writes a report next to each local log. It reports evidence, not a verdict.
