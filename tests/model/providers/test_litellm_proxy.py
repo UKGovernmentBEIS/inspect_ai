@@ -3645,13 +3645,14 @@ def test_max_tokens_default_only_for_claude() -> None:
         ("claude-4-opus", False),
         ("claude-4.5-sonnet", False),
         ("claude-sonnet-4:beta", False),
-        ("claude-sonnet-4@latest", False),
         # a deployment label after the version, and a Claude 3 alias with no line
         ("claude-sonnet-4-prod", False),
         ("claude-opus-4-thinking", False),
         ("claude-3-7", False),
-        # a Claude 4 name with no readable version is the newest 4.x
+        # `latest` on a Claude 4 name is the newest 4.x of that line
         ("claude-sonnet-4-latest", True),
+        ("claude-sonnet-4@latest", True),
+        ("claude-haiku-4-latest", False),
         # retired models, read as unknown releases like any other unlisted name
         ("claude-2.1", True),
         ("claude-instant-1.2", True),
