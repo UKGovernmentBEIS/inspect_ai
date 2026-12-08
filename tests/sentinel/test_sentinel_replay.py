@@ -10202,6 +10202,51 @@ def test_an_agent_call_the_timeline_wraps_replays_in_its_conversation_with_a_sto
     assert r7_conversations(replayed(log, timeline=stored)) == live
 
 
+@solver
+def r7_warms_up() -> Solver:
+    """A warm-up call (`max_tokens=1`) made by a solver, outside any agent."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        await get_model().generate(
+            [ChatMessageUser(content="warmup")], config=GenerateConfig(max_tokens=1)
+        )
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_a_wrapped_call_made_outside_the_agent_keeps_its_conversation_with_a_stored_timeline(
+    position: Literal["before", "after"],
+) -> None:
+    seen: dict[str, Step] = {}
+    agent = as_solver(react(tools=[addition()]))
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target="2")],
+        solver=[r7_warms_up(), agent]
+        if position == "before"
+        else [agent, r7_warms_up()],
+        sentinel=[r7_probe(seen, copies=True)],
+    )
+    turns = [call("addition", x=1, y=1), call("submit", answer="2")]
+    model = (
+        outputs(done("."), *turns)
+        if position == "before"
+        else outputs(*turns, done("."))
+    )
+    [log] = eval(task, model=model)
+    assert log.status == "success", log.error
+    stored = timeline_build(logged_sample(log).events)
+    # the timeline makes the sole agent its root and shows the solver's
+    # warm-up in a span of its own beside the agent's calls
+    assert len(r7_utility_wrappers(stored)) == 1
+    # the warm-up was not made in the agent, so it stays out of the agent's
+    # conversation, live and replayed with the stored timeline
+    live = r7_conversations(replayed(log))
+    assert len(set(live)) == 2
+    assert r7_conversations(replayed(log, timeline=stored)) == live
+
+
 @scorer(metrics=[])
 def r7_scores_with_a_tool_loop() -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:

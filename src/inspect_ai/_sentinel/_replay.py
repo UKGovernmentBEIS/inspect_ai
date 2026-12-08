@@ -180,7 +180,7 @@ def steps_from_events(
             "steps_from_events requires an Inspect log written by inspect_ai "
             "0.3.100 or later. Replay this transcript from its messages instead."
         )
-    conversations = _timeline_conversations(timeline) if timeline else None
+    conversations = _timeline_conversations(timeline, events) if timeline else None
     pool: list[ChatMessage] | Sequence[ChatMessage] = message_pool
     if any(isinstance(e, ModelEvent) and e.input_refs is None for e in events):
         condensed, pool = _condensed(events, message_pool)
@@ -2817,12 +2817,29 @@ def _event_key(event: Event) -> object:
     return event.uuid if event.uuid is not None else id(event)
 
 
-def _timeline_conversations(timeline: Timeline) -> dict[object, str]:
+def _timeline_conversations(
+    timeline: Timeline, events: Sequence[Event]
+) -> dict[object, str]:
     """The conversation of each event a stored timeline holds.
 
-    A call the timeline wrapped as utility stays in the conversation of the agent span holding it, as live it was made there.
+    A call the timeline wrapped as utility stays in the conversation of the agent span holding it, as live it was made there. A wrapped call recorded outside that agent's span (a solver's warm-up beside the sole agent the timeline made its root) was not made there, and keeps a conversation of its own.
     """
     conversations: dict[object, str] = {}
+    parents = {e.id: e.parent_id for e in events if isinstance(e, SpanBeginEvent)}
+
+    def made_in(wrapper: TimelineSpan, conversation: str) -> bool:
+        """Whether the wrapper's call was recorded in the span `conversation` names; True when it names no recorded span (a root or branch the timeline made)."""
+        if conversation not in parents:
+            return True
+        wrapped = wrapper.content[0]
+        span_id = wrapped.event.span_id if isinstance(wrapped, TimelineEvent) else None
+        seen: set[str] = set()
+        while span_id is not None and span_id not in seen:
+            if span_id == conversation:
+                return True
+            seen.add(span_id)
+            span_id = parents.get(span_id)
+        return False
 
     def walk(span: TimelineSpan, conversation: str) -> None:
         for item in span.content:
@@ -2833,7 +2850,7 @@ def _timeline_conversations(timeline: Timeline) -> dict[object, str]:
                     item,
                     item.id
                     if item.span_type == AGENT_SPAN_TYPE
-                    and not is_utility_wrapper(item)
+                    and not (is_utility_wrapper(item) and made_in(item, conversation))
                     else conversation,
                 )
         for branch in span.branches:
