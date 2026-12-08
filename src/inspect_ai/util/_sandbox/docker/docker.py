@@ -16,6 +16,7 @@ import anyio
 from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
+from inspect_ai._telemetry._ids import EXEC_MARKER_ENV, new_exec_marker
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.trace import trace_action
@@ -352,12 +353,16 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             args.append("--user")
             args.append(user)
 
+        # The marker replaces a caller's value, since it identifies this exec
+        # to telemetry.
+        marker = new_exec_marker()
+        exec_env = {**(env or {}), EXEC_MARKER_ENV: marker}
+
         # Forward environment commands to docker compose exec so they
         # will be available to the bash command
-        if env:
-            for key, value in env.items():
-                args.append("--env")
-                args.append(f"{key}={value}")
+        for key, value in exec_env.items():
+            args.append("--env")
+            args.append(f"{key}={value}")
 
         # wrap with in-container `timeout` so the actual process tree
         # is killed when the timeout fires (docker exec detaches on
@@ -400,7 +405,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                     in_container_cmd,
                     input=input,
                     cwd=str(final_cwd),
-                    env=env,
+                    env=exec_env,
                     user=user,
                     timeout=host_timeout,
                     timeout_retry=timeout_retry,

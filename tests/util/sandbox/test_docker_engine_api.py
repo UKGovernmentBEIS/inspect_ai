@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -833,6 +834,9 @@ async def test_engine_api_exec_passes_the_cli_arguments(
     assert result == ExecResult(success=True, returncode=0, stdout="out\n", stderr="")
     await sandbox.exec(["true"])
     assert engine.lookups == 1
+    env = engine.execs[0]["env"]
+    assert isinstance(env, dict)
+    assert re.fullmatch(r"[0-9a-f]{32}", env.pop("INSPECT_EXEC_ID"))
     assert engine.execs[0] == {
         "container_id": "c1",
         "cmd": ["/usr/bin/timeout", "-k", "5s", "7s", "echo", "hi"],
