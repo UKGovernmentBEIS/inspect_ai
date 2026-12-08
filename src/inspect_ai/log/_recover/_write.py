@@ -183,6 +183,22 @@ async def write_recovered_eval_log(
     written_keys: set[str] = set()
     stats_acc = _StatsAccumulator(crashed)
     scores_acc: list[dict[str, SampleScore]] = []
+    # summaries of copied samples that have no journal row yet
+    unjournaled: list[EvalSampleSummary] = []
+
+    def _journal_copied() -> None:
+        if unjournaled:
+            zip_log._summary_counter += 1
+            zip_log._zip_writestr(
+                _journal_summary_path(_journal_summary_file(zip_log._summary_counter)),
+                unjournaled,
+            )
+            unjournaled.clear()
+
+    async def _flush() -> None:
+        # journal first, so the flushed log lists every sample it holds
+        _journal_copied()
+        await recorder.flush(crashed.eval)
 
     async def _write_sample(sample: EvalSample, in_progress: bool = False) -> None:
         nonlocal sample_count, failed_count, in_progress_count
@@ -207,7 +223,7 @@ async def write_recovered_eval_log(
         await recorder.log_sample(crashed.eval, sample)
         sample_count += 1
         if sample_count % _FLUSH_INTERVAL == 0:
-            await recorder.flush(crashed.eval)
+            await _flush()
 
     # Stream flushed samples from the crashed .eval file one at a time
     # (only the authoritative ones: a seeded record the buffer supersedes is
@@ -245,16 +261,7 @@ async def write_recovered_eval_log(
                     )
                 written_keys.add(entry_name)
                 stats_acc.add_summary(journal_summary)
-                # journaled, so an interrupted recovery's output lists the
-                # sample; not by `_journal_summary`, which scans every summary
-                # so far for a key that recovery writes once
-                zip_log._summary_counter += 1
-                zip_log._zip_writestr(
-                    _journal_summary_path(
-                        _journal_summary_file(zip_log._summary_counter)
-                    ),
-                    [journal_summary],
-                )
+                unjournaled.append(journal_summary)
                 zip_log._summaries.append(journal_summary)
                 if copied.scores:
                     scores_acc.append(
@@ -271,7 +278,8 @@ async def write_recovered_eval_log(
                     failed_count += 1
                 sample_count += 1
                 if sample_count % _FLUSH_INTERVAL == 0:
-                    await recorder.flush(crashed.eval)
+                    await _flush()
+        _journal_copied()
 
     # Stream buffer samples
     if streaming_buffer is not None and streaming_summaries is not None:
@@ -333,7 +341,7 @@ async def write_recovered_eval_log(
                     f"id={summary.id} epoch={summary.epoch}"
                 )
                 if sample_count % _FLUSH_INTERVAL == 0:
-                    await recorder.flush(crashed.eval)
+                    await _flush()
     else:
         # Non-streaming path: consume buffer_samples iterator
         for sample, in_progress in buffer_samples:

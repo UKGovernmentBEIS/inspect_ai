@@ -588,8 +588,8 @@ async def test_write_recovered_eval_log_copies_flushed_members_from_s3(
             summaries = await read_eval_log_sample_summaries_async(downloaded)
             assert sorted(summary.id for summary in summaries) == ids
             assert all(summary.completed for summary in summaries)
-            # every sample is journaled, so an interrupted recovery's output
-            # lists the samples it holds
+            # every sample has a journal row, those copied after the last
+            # flush too
             with ZipFile(downloaded) as zf:
                 journaled = [
                     row["id"]
@@ -643,20 +643,26 @@ async def test_write_recovered_eval_log_streams_a_large_flushed_sample() -> None
 async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample() -> None:
     """A flushed member read whole fails the recovery if it does not match its CRC-32.
 
-    A copied member is checked by the copy.
+    A copied member is checked by the copy. The output the failed recovery
+    leaves lists the samples it holds.
     """
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
             output = os.path.join(temp_dir, "recovered.eval")
             crashed = _make_crashed_log(
-                temp_dir, samples=[_make_sample(1)], compression=ZIP_STORED
+                temp_dir,
+                samples=[_make_sample(id) for id in range(1, 14)],
+                compression=ZIP_STORED,
             )
-            crashed.summaries = []
+            crashed.summaries = crashed.summaries[:12]
             with open(crashed.location, "rb") as f:
                 data = f.read()
             # the sample member comes before the journal
             with open(crashed.location, "wb") as f:
-                f.write(data.replace(b"input 1", b"input 9", 1))
+                f.write(data.replace(b"input 13", b"input 93", 1))
 
-            with pytest.raises(ZipCrcError, match="samples/1_epoch_1.json"):
+            with pytest.raises(ZipCrcError, match="samples/13_epoch_1.json"):
                 await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            summaries = await read_eval_log_sample_summaries_async(output)
+            assert sorted(summary.id for summary in summaries) == list(range(1, 11))
