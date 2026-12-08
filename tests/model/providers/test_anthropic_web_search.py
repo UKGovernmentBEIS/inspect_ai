@@ -16,6 +16,7 @@ from inspect_ai.model._providers.anthropic import (
 )
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
+from inspect_ai.tool._tool_params import ToolParams
 
 
 class TestAnthropicWebSearch:
@@ -470,3 +471,41 @@ async def test_explicit_allowed_callers_live() -> None:
     )
     assert all(t["allowed_callers"] == ["direct"] for t in request["tools"])
     assert "web_search" in _server_tool_types(output)
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-sonnet-4-5", {"web_search_20250305", "web_fetch_20250910"}),
+        # a dotted or version-first name is the same release
+        ("claude-sonnet-4.5", {"web_search_20250305", "web_fetch_20250910"}),
+        ("claude-4.5-sonnet", {"web_search_20250305", "web_fetch_20250910"}),
+        ("claude-opus-4.8", {"web_search_20260209", "web_fetch_20260209"}),
+        # dynamic filtering arrived with 4.6
+        ("claude-sonnet-4-6", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-opus-5", {"web_search_20260209", "web_fetch_20260209"}),
+        # a release the provider doesn't list is assumed to take it
+        ("claude-sonnet-4-9", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-opus-4-9", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-saga-6", {"web_search_20260209", "web_fetch_20260209"}),
+        ("some-other-model", {"web_search_20260209", "web_fetch_20260209"}),
+        # Vertex doesn't offer dynamic filtering
+        ("vertex/claude-sonnet-4-6", {"web_search_20250305", "web_fetch_20250910"}),
+        # no native web search
+        ("claude-3-haiku-20240307", None),
+    ],
+)
+def test_web_search_tool_version_follows_the_model(
+    model_name: str, expected: set[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "fake")
+    monkeypatch.setenv("ANTHROPIC_VERTEX_REGION", "us-east5")
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    tool = ToolInfo(
+        name="web_search",
+        description="Search the web.",
+        parameters=ToolParams(),
+        options={"anthropic": {}},
+    )
+    params = api.web_search_tool_params(tool)
+    assert (None if params is None else {p["type"] for p in params}) == expected

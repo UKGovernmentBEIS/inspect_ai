@@ -12,7 +12,7 @@ from __future__ import annotations
 import ast
 import gc
 import weakref
-from collections.abc import Awaitable, Iterator
+from collections.abc import Awaitable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, NamedTuple, cast
@@ -54,7 +54,7 @@ from inspect_ai.agent._bridge.sandbox.service import (
 )
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.dataset import Sample
-from inspect_ai.event import ModelEvent, SampleLimitEvent
+from inspect_ai.event import Event, ModelEvent, SampleLimitEvent
 from inspect_ai.log import EvalSample
 from inspect_ai.model import (
     ChatMessage,
@@ -2482,6 +2482,13 @@ async def _compact_natively(
     return [ChatMessageUser(content="compacted")], usage
 
 
+def _model_event_origins(events: Sequence[Event]) -> tuple[int, int]:
+    """The number of generation and of compaction `ModelEvent`s."""
+    model_events = [event for event in events if isinstance(event, ModelEvent)]
+    compactions = sum(event.origin == "compaction" for event in model_events)
+    return len(model_events) - compactions, compactions
+
+
 def _retry() -> _Request:
     return _Request(after_previous=True)
 
@@ -2573,8 +2580,7 @@ def test_retries_after_a_bridged_limit_make_no_model_calls(
         assert isinstance(result, dict) and PROVIDER_ERROR_KEY not in result
     _assert_error_replies(replies[succeeded:], count=len(requests) - succeeded)
     assert calls == compactions
-    events = outcome.sample.events
-    assert sum(isinstance(event, ModelEvent) for event in events) == generations
+    assert _model_event_origins(outcome.sample.events) == (generations, compactions)
 
 
 @pytest.mark.parametrize(
@@ -2642,8 +2648,7 @@ def test_request_after_a_reached_budget_makes_no_model_call(
     assert isinstance(result, dict) and PROVIDER_ERROR_KEY not in result
     _assert_error_replies(outcome.replies[1:])
     assert (calls, filtered) == (1, 1)
-    events = outcome.sample.events
-    assert sum(isinstance(event, ModelEvent) for event in events) == 1
+    assert _model_event_origins(outcome.sample.events) == (1, 1)
 
 
 @pytest.mark.parametrize(
@@ -2712,8 +2717,7 @@ def test_compactions_queued_behind_a_bridged_limit_make_no_model_calls(
     _assert_agent_limit(outcome, limit)
     _assert_error_replies(outcome.replies, count=len(requests))
     assert (checked, calls) == (len(requests), 1)
-    events = outcome.sample.events
-    assert not any(isinstance(event, ModelEvent) for event in events)
+    assert _model_event_origins(outcome.sample.events) == (0, 1)
 
 
 @pytest.mark.parametrize(

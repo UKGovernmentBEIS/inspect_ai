@@ -340,3 +340,9 @@
     How many independent judgements does a grader panel hold? Reads an Inspect log (`yoriai measure LOG.json --from inspect`), takes each grader of a `model_graded_qa` panel and each other scorer as a voter, and reports effective voters (1 when all always agree, N only when their vote vectors are orthogonal) against a baseline that keeps each question's mix of answers. Agreement is not correctness: with gold it also reports each grader's accuracy, the majority's, and how often all graders were wrong together.
   author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
   categories: ["Analysis"]
+
+- name: "[belay](https://github.com/Allexsen/belay/blob/main/python/README.md#using-belay-with-inspect)"
+  description: |
+    Checks that an agent left protected files alone (tests, graders, configs). A setup solver records the sandbox before the agent runs, and a scorer reports which protected files were modified, created or deleted by the end. No judge model.
+  author: "[Aleksi Svanidze](https://github.com/Allexsen)"
+  categories: ["Tooling"]

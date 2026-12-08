@@ -46,7 +46,7 @@ from inspect_ai.util._span import AgentSpans
 
 from ._anchor import AnchorEvent
 from ._branch import BranchEvent
-from ._compaction import CompactionEvent
+from ._compaction import CompactionEvent, compaction_failed
 from ._event import Event
 from ._model import ModelEvent
 from ._span import SpanBeginEvent
@@ -1791,7 +1791,9 @@ def _continuity(
             if isinstance(item.event, ModelEvent):
                 if item.event.origin is not None or _is_warmup_call(item.event, inputs):
                     continue
-            elif not isinstance(item.event, CompactionEvent):
+            elif not isinstance(item.event, CompactionEvent) or compaction_failed(
+                item.event
+            ):
                 continue
             conversation = (id(owner), inputs.conversation(item.event))
             found.append((at, len(found), conversation, item.event))

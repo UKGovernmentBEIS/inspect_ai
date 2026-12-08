@@ -1,7 +1,6 @@
 import ast
 import contextlib
 import copy
-import inspect
 import os
 from dataclasses import replace
 from logging import getLogger
@@ -34,7 +33,6 @@ from inspect_ai.log import EvalLog
 from inspect_ai.model import Model
 from inspect_ai.scorer._metric import Metric, MetricSpec, metric_create
 from inspect_ai.scorer._scorer import Scorer, ScorerSpec, scorer_create
-from inspect_ai.solver._bridge import bridge
 from inspect_ai.solver._constants import SOLVER_ALL_PARAMS_ATTR
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util import SandboxEnvironmentSpec, SandboxEnvironmentType
@@ -350,6 +348,7 @@ def resolve_previous_tasks(
             if shuffle_requested(sample_shuffle):
                 if not loaded_task.dataset.shuffled:
                     loaded_task.dataset.shuffle(shuffle_seed(sample_shuffle))
+            restore_shuffled_selection(loaded_task, previous_task.log)
             result.append(
                 resolve_previous_task(
                     loaded_task,
@@ -362,6 +361,67 @@ def resolve_previous_tasks(
                 )
             )
     return result
+
+
+def restore_shuffled_selection(task: Task, previous_log: EvalLog) -> None:
+    """Order a retried task's shuffled dataset so `limit` selects the logged samples.
+
+    A retry shuffles the dataset again before `limit` is applied. Without a
+    seed the new order is random, so the retry would run a different subset
+    from the one the previous run selected: completed samples would be
+    dropped and errored ones skipped. The previous log records the ids it
+    selected in `eval.dataset.sample_ids`, so this moves those samples (in
+    their logged order) to the positions `limit` selects and keeps the rest
+    in their shuffled order. With a seed and an unchanged dataset the samples
+    are already there and the order does not change.
+
+    The dataset is left as it is when the selection can't be restored by id:
+    the previous run was not shuffled or had no limit, the log predates
+    `sample_ids`, or samples lack unique ids. It is also left as it is, with
+    a warning, when the dataset has changed so the logged samples no longer
+    fit the limit range (for example, a logged id is gone).
+    """
+    config = previous_log.eval.config
+    logged_ids = previous_log.eval.dataset.sample_ids
+    dataset = task.dataset
+    if (
+        not previous_log.eval.dataset.shuffled
+        or not dataset.shuffled
+        or config.limit is None
+        or config.sample_id is not None
+        or logged_ids is None
+        # a SampleSource task's logged ids include samples produced while it
+        # ran, which are not in the seed dataset
+        or task.sample_source is not None
+    ):
+        return
+
+    # match ids as strings, the way the log's ids are compared elsewhere
+    dataset_ids = [None if s.id is None else str(s.id) for s in dataset]
+    selected = [str(id) for id in logged_ids]
+    if None in dataset_ids or len(set(dataset_ids)) != len(dataset_ids):
+        return
+
+    # put the logged selection at the start of the limit range, with the
+    # other samples around it in their current order
+    start = config.limit[0] if isinstance(config.limit, tuple) else 0
+    selected_set = set(selected)
+    others = [id for id in dataset_ids if id not in selected_set]
+    if (
+        len(selected_set) != len(selected)
+        or not selected_set.issubset(dataset_ids)
+        or start > len(others)
+    ):
+        logger.warning(
+            f"Unable to restore the samples that the previous run of task "
+            f"'{task.name}' selected from its shuffled dataset, because the "
+            "dataset has changed since that run. The retry selects samples "
+            "from a new shuffle."
+        )
+        return
+    order = others[:start] + selected + others[start:]
+    position = {id: index for index, id in enumerate(order)}
+    dataset.sort(key=lambda sample: position[str(sample.id)])
 
 
 def resolve_previous_task(
@@ -773,31 +833,9 @@ def solver_from_spec(spec: SolverSpec) -> Solver:
                     # decorator based agent
                     solver_name = agent_decorators[0][0]
                 elif len(solver_decorators) == 0 and len(agent_decorators) == 0:
-                    # see if we can find an agent based solver
-                    functions = [
-                        function
-                        for function in inspect.getmembers(
-                            solver_module, inspect.isfunction
-                        )
-                        if function[1].__module__ == solver_module.__name__
-                    ]
-                    agent_functions = [
-                        function
-                        for function in functions
-                        if "agent" in function[0] and not function[0].startswith("_")
-                    ]
-                    if len(agent_functions) == 1:
-                        # agent based solver
-                        solver_name = agent_functions[0][0]
-
-                    elif len(agent_functions) == 0:
-                        raise PrerequisiteError(
-                            f"The source file {pretty_solver_file} does not contain any @solver, @agent or bridged agent functions."
-                        )
-                    else:
-                        raise PrerequisiteError(
-                            f"The source file {pretty_solver_file} has more than one bridged agent function (qualify which agent using e.g. '{solver_file.name}@agent_fn')"
-                        )
+                    raise PrerequisiteError(
+                        f"The source file {pretty_solver_file} does not contain any @solver or @agent functions. {_BRIDGE_HINT}"
+                    )
                 elif len(solver_decorators) > 1:
                     raise PrerequisiteError(
                         f"The source file {pretty_solver_file} has more than one @solver function (qualify which solver using e.g. '{solver_file.name}@solver_fn')"
@@ -825,19 +863,17 @@ def solver_from_spec(spec: SolverSpec) -> Solver:
                 )
                 return as_solver(agent)
 
-            # create bridge based solvers by calling the function and wrapping it in bridge()
+            elif getattr(solver_module, solver_name, None) is None:
+                raise PrerequisiteError(
+                    f"The function {solver_name} was not found in file {pretty_solver_file}."
+                )
             else:
-                agent_fn = getattr(solver_module, solver_name, None)
-                if inspect.isfunction(agent_fn):
-                    return bridge(agent_fn(**spec.args_passed))
-                elif agent_fn is not None:
-                    raise PrerequisiteError(
-                        f"The object {solver_name} in file {pretty_solver_file} is not a Python function."
-                    )
-                else:
-                    raise PrerequisiteError(
-                        f"The function {solver_name} was not found in file {pretty_solver_file}."
-                    )
+                raise PrerequisiteError(
+                    f"{solver_name} in file {pretty_solver_file} is not a @solver or @agent function. {_BRIDGE_HINT}"
+                )
+
+
+_BRIDGE_HINT = "To run an external agent, decorate a function with @agent and use agent_bridge() in it (see https://inspect.aisi.org.uk/agent-bridge.html)."
 
 
 def scorer_from_registry(name: str, /, **kwargs: Any) -> Scorer:
