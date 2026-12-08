@@ -2824,7 +2824,7 @@ def _timeline_conversations(
 ) -> dict[object, str]:
     """The conversation of each event a stored timeline holds.
 
-    A call the timeline wrapped as utility stays in the conversation of the agent span holding it, as live it was made there. A wrapped call recorded outside that agent's span (a solver's warm-up beside the sole agent the timeline made its root) was not made there, and keeps the conversation its span gives it (`SpanConversations`), which it shares with the other calls made there.
+    A call the timeline wrapped as utility stays in the conversation of the agent span holding it, as live it was made there. An event recorded outside the span its conversation names (a solver's call beside the sole agent the timeline made its root, wrapped or not) was not made there, and keeps the conversation its own span gives it (`SpanConversations`), which it shares with the other events made there.
     """
     conversations: dict[object, str] = {}
     spans = SpanConversations(sample_uuid)
@@ -2834,30 +2834,30 @@ def _timeline_conversations(
             spans.add(event)
             parents[event.id] = event.parent_id
 
-    def wrapper_conversation(wrapper: TimelineSpan, conversation: str) -> str:
-        """`conversation` when the wrapper's call was recorded in the span it names, or it names no recorded span (a root or branch the timeline made); else the call's own."""
-        wrapped = wrapper.content[0]
-        if conversation not in parents or not isinstance(wrapped, TimelineEvent):
+    def owner(event: Event, conversation: str) -> str:
+        """`conversation` when `event` was recorded in the span it names, or it names no recorded span (a root or branch the timeline made); else the event's own."""
+        if conversation not in parents or event.span_id is None:
             return conversation
-        span_id = wrapped.event.span_id
+        span_id: str | None = event.span_id
         seen: set[str] = set()
         while span_id is not None and span_id not in seen:
             if span_id == conversation:
                 return conversation
             seen.add(span_id)
             span_id = parents.get(span_id)
-        return spans.conversation(wrapped.event.span_id)
+        return spans.conversation(event.span_id)
 
     def walk(span: TimelineSpan, conversation: str) -> None:
         for item in span.content:
             if isinstance(item, TimelineEvent):
-                conversations[_event_key(item.event)] = conversation
-            elif is_utility_wrapper(item):
-                walk(item, wrapper_conversation(item, conversation))
+                conversations[_event_key(item.event)] = owner(item.event, conversation)
             else:
                 walk(
                     item,
-                    item.id if item.span_type == AGENT_SPAN_TYPE else conversation,
+                    item.id
+                    if item.span_type == AGENT_SPAN_TYPE
+                    and not is_utility_wrapper(item)
+                    else conversation,
                 )
         for branch in span.branches:
             walk(branch, branch.id)
