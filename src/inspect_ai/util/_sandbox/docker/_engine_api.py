@@ -7,14 +7,20 @@ on the CLI, and both talk to the same daemon because the endpoint comes from
 
 import json
 import os
+import struct
 from logging import getLogger
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 from inspect_ai.util._subprocess import subprocess
 
 logger = getLogger(__name__)
 
 _UNIX_SCHEME = "unix://"
+
+# Header of a frame in the Engine API's multiplexed stream: stream type, three
+# zero bytes, and the payload length as a big-endian uint32.
+_FRAME_HEADER = struct.Struct(">BxxxI")
+_STREAM_STDIN, _STREAM_STDOUT, _STREAM_STDERR, _STREAM_SYSTEMERR = 0, 1, 2, 3
 
 # Results of `docker context inspect`, keyed by the environment variables the
 # CLI reads to choose an endpoint.
@@ -83,3 +89,69 @@ def unix_socket_path(host: str | None) -> str | None:
         return None
     path = host.removeprefix(_UNIX_SCHEME)
     return path if path.startswith("/") else None
+
+
+class EngineAPIError(Exception):
+    """An error reported by the Docker daemon, or a malformed response from it.
+
+    Attributes:
+        message: The daemon's message, without Docker's "Error response from
+            daemon" prefix.
+        status: HTTP status of the response, or `None` for an error that
+            arrived in an exec's output stream.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+class StreamFrame(NamedTuple):
+    """One frame of an exec's output."""
+
+    stream: Literal["stdout", "stderr"]
+    payload: bytes
+
+
+class Demultiplexed(NamedTuple):
+    """Complete frames read from a buffer, and the bytes left after them."""
+
+    frames: list[StreamFrame]
+    remainder: bytes
+
+
+def demultiplex(buffer: bytes) -> Demultiplexed:
+    """Split the Engine API's multiplexed stdout/stderr stream into frames.
+
+    Args:
+        buffer: Bytes read from an attached exec with no TTY, starting at a frame
+            header. Call again with the remainder and the next bytes read.
+
+    Returns:
+        The complete frames in `buffer` and the bytes of an incomplete frame.
+
+    Raises:
+        EngineAPIError: For a frame of the daemon's own errors (stream type 3),
+            or an unknown stream type.
+    """
+    frames: list[StreamFrame] = []
+    view = memoryview(buffer)
+    offset = 0
+    while len(view) - offset >= _FRAME_HEADER.size:
+        stream, size = _FRAME_HEADER.unpack_from(view, offset)
+        end = offset + _FRAME_HEADER.size + size
+        if end > len(view):
+            break
+        payload = bytes(view[offset + _FRAME_HEADER.size : end])
+        offset = end
+        # Docker's stdcopy writes stdin frames to stdout
+        if stream in (_STREAM_STDIN, _STREAM_STDOUT):
+            frames.append(StreamFrame("stdout", payload))
+        elif stream == _STREAM_STDERR:
+            frames.append(StreamFrame("stderr", payload))
+        elif stream == _STREAM_SYSTEMERR:
+            raise EngineAPIError(payload.decode(errors="replace"))
+        else:
+            raise EngineAPIError(f"Unknown stream type {stream} in exec output")
+    return Demultiplexed(frames, bytes(view[offset:]))
