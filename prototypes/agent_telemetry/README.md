@@ -200,8 +200,8 @@ Run 2026-12-08 from macOS against the VM's daemon (Docker 29.10.1) through `DOCK
 
 - **Setting.** `INSPECT_DOCKER_EXEC` is read from the environment on each exec, as `INSPECT_DOCKER_CLI_CONCURRENCY` is. A value other than `cli` or `api` raises `ValueError`.
 - **Endpoint.** `docker context inspect` runs once per combination of `DOCKER_HOST` and `DOCKER_CONTEXT`, so the CLI's rules apply (`DOCKER_HOST` wins over `DOCKER_CONTEXT`). For an endpoint other than `unix://`, or when the command fails, exec uses the CLI, and a debug message is logged once.
-- **Transport.** All requests go over `anyio.connect_unix` with a small HTTP/1.1 client, one connection per request: list containers (Compose labels, cached per environment), create the exec, start it with `Upgrade: tcp`, and inspect it after the output ends. Stdin is written alongside the output reader and then half-closed with `send_eof()`.
-- **Results.** Daemon errors become the result `docker compose exec` gives for them: exit code 1 and `Error response from daemon: <message>` on stderr (for example an unknown user, which `write_file` then maps to `SandboxUserUnsupportedError`). An unreachable socket gives the CLI's "Cannot connect" message. A missing, removed or stopped container raises the same `SandboxUnavailableError` as the CLI path and logs the same diagnostics. runc's start failures arrive on stdout with the exit code from `ExecInspect`, as on the CLI path, so `classify_exec_failure` applies unchanged.
+- **Transport.** All requests go over `anyio.connect_unix` with a small HTTP/1.1 client, one connection per request: list containers (Compose labels, as `docker compose exec` lists them; cached per environment and looked up again once if the cached container is gone), create the exec, start it with `Upgrade: tcp`, and inspect it after the output ends. Stdin is written alongside the output reader and then half-closed with `send_eof()`. When the output ends, the socket is shut down, so a write the command never reads fails instead of waiting.
+- **Results.** Daemon errors become the result `docker compose exec` gives for them: exit code 1 and `Error response from daemon: <message>` on stderr (for example an unknown user, which `write_file` then maps to `SandboxUserUnsupportedError`). An unreachable socket gives the CLI's "Cannot connect" message. A missing, removed or stopped container raises the same `SandboxUnavailableError` as the CLI path and logs the same diagnostics. runc's start failures arrive on stdout with the exit code from `ExecInspect`, as on the CLI path, so `classify_exec_failure` applies unchanged. Failures the daemon did not report (a malformed or cut-off response, an unknown stream type, no exit code) raise `EngineAPIProtocolError` with the container and exec ID.
 - **Timeouts, limits, cancellation.** The `/usr/bin/timeout` wrapper, the host timeout (`timeout + 10`) with `compose_command`'s retry schedule, and the per-stream output limit (last 10 MiB kept) are the same as on the CLI path. Cancelling closes the connection; the process keeps running, as with the CLI (#6930).
 - **Trace log.** Each API exec is a `Docker exec` trace action with the project, service and command, in place of the CLI's `Subprocess` action.
 - **`pid` and `exec_id`** are in `EngineExecResult` only; `ExecResult` is unchanged.
@@ -246,7 +246,7 @@ With `--timeout 30` (the wrapper), and in a run under trio, the means for one ex
 
 - **No httpx.** The plan used httpx for the JSON calls. The same hand-written client serves all of them, which avoids building an httpx client per exec or keeping one tied to an event loop.
 - **`docker_endpoint()` returns `str | None`,** and also falls back when `docker context inspect` fails.
-- **Daemon errors are returned, not raised,** as the CLI's exit-1 result, since that is what the CLI path gives callers. Only a missing or stopped container raises.
+- **Daemon errors are returned, not raised,** as the CLI's exit-1 result, since that is what the CLI path gives callers. Only a missing or stopped container, and failures the daemon did not report, raise.
 - **`write_file` follows the setting,** because it is built on `exec`. `read_file` (`compose_read_archive`) and the working-directory probe in `sample_init` stay on the CLI.
 - **No concurrency limit on API execs.** The `docker-cli` and `subprocesses` limiters apply to CLI processes, and the API path starts none, so `exec`'s `concurrency` argument has no effect on it.
 - **The shared fixtures are in `tests/conftest.py`.** A `conftest.py` in `tests/util/sandbox/` makes mypy report a duplicate module. Their parameter ids are `exec-cli` and `exec-api`, because a bare `api` id matches the `api` marker and the test is skipped without `--runapi`.
@@ -258,3 +258,25 @@ With `--timeout 30` (the wrapper), and in a run under trio, the means for one ex
 - Docker Desktop and OrbStack.
 - Whether API execs need a concurrency limit under heavy load.
 - `make check` passes except for three mypy errors in `tests/checkpoint/test_restore_repo.py` (`os.setxattr` and `os.listxattr` don't exist on macOS). They come from a file this phase didn't change and pass with `--platform linux`.
+
+#### Review fixes
+
+Fixes for a code review of the API path, one commit each:
+
+- **Recreated container.** A cached container ID that the daemon reports as missing or stopped is cleared, the container is looked up once more, and the exec is retried. `SandboxUnavailableError` and its diagnostics follow only if the new lookup also fails. After `docker compose up -d --force-recreate`, API execs now succeed as CLI execs do.
+- **`InvalidStateError` from asyncio.** When the output ends, the socket is shut down (`SHUT_WR`, then `SHUT_RD`) instead of cancelling the stdin writer, so a blocked write fails with `EPIPE`. macOS refuses `SHUT_RDWR` after the daemon's EOF, and Linux wakes the writer only once both directions are shut down. 8 MiB of input to `true` no longer logs errors.
+- **Failures the daemon did not report** (a malformed or cut-off response, an unknown stream type, no exit code) raise `EngineAPIProtocolError` with the container and exec ID, instead of becoming an exit-1 result. An error frame in the output stream becomes exit 1 with the CLI's `error from daemon in stream:` wording. A connection reset that ends the output is accepted only if the exec then reports an exit code: Linux reports a reset rather than EOF when the peer closes a Unix socket with unread data, though the daemon was not seen doing so.
+- **Non-JSON `docker context inspect` output** falls back to the CLI, logs once at debug level, and is cached.
+- **Paused containers.** The lookup lists containers as `docker compose exec` does (no `status` filter, no `all`), so a paused container gives the daemon's "is paused" error with exit code 1 on both paths. With several replicas, both paths use the lowest container number, and the next one when it is stopped.
+- **Coverage.** The conformance suite's original Docker configurations are pinned to `cli`. `test_max_exec_output.py`, `test_docker_compose_multiple_services.py` and the Docker tests in `test_tools_bridge.py` (whose sandbox service polls through exec) run once per path.
+
+| Run | Passed | Failed | Skipped | xfailed |
+|---|---|---|---|---|
+| Slow suite, `-m slow tests/util/sandbox`, conformance, `test_max_exec_output.py` | 442 | 7 | 431 | 6 |
+| Conformance suite, trio, `-k api` | 153 | 0 | 157 | 2 |
+| Slow exec tests in `tests/util/sandbox`, trio, `-k exec-api` | 2 | 0 | 7 | 0 |
+| `test_tools_bridge.py`, slow, both paths | 56 | 0 | 0 | 0 |
+| Unit tests (`test_docker_engine_api.py`), asyncio / trio | 81 / 39 | 0 | — | — |
+
+- The 7 failures are the phase 0 baseline: the 3 host bind-mount tests and `test_exec_large_command` on the three CLI Docker configurations and the local sandbox.
+- `test_max_exec_output` is marked flaky and skipped by default. Run with `--runflaky`, it failed on both paths in the same way (`log.error` is `None` after 13 minutes each), so the failure doesn't come from the API path.
