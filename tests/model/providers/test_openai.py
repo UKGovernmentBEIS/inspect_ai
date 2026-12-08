@@ -228,7 +228,12 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         completion_params_completions,
     )
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key", responses_api=False)
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url="https://test.openai.azure.com",
+        responses_api=False,
+    )
     return completion_params_completions(api, GenerateConfig(**config), tools=False)
 
 
@@ -246,9 +251,8 @@ def _chat_completions_params(model_name: str, **config: Any) -> dict[str, Any]:
         ("o3", None, False),
         ("gpt-5", None, False),
         ("gpt-6-sol", "none", True),
-        # `-chat` models have no reasoning options
-        ("gpt-5-chat-latest", None, True),
-        ("gpt-5.2-chat-latest", "medium", True),
+        ("azure/gpt-5.4", "low", False),
+        ("azure/gpt-4o", None, True),
         ("bedrock/gpt-5.6-sol", None, False),
     ],
 )
@@ -272,6 +276,34 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
         assert (param in params) is sent
         warned = any(f"'{param}'" in call.args[1] for call in mock_warn.call_args_list)
         assert warned is not sent
+
+
+@pytest.mark.parametrize(
+    "model_name,effort",
+    [
+        # `-chat` models have no reasoning options
+        ("gpt-5-chat-latest", None),
+        ("gpt-5.2-chat-latest", "medium"),
+        ("azure/gpt-5.4", None),
+        ("azure/gpt-5.5", "none"),
+    ],
+)
+def test_chat_completions_temperature_left_out_where_not_verified(
+    model_name: str, effort: str | None
+) -> None:
+    """`-chat` models and Azure keep the other sampling params but not `temperature`."""
+    params = _chat_completions_params(
+        model_name,
+        temperature=0.5,
+        top_p=0.9,
+        logprobs=True,
+        top_logprobs=2,
+        reasoning_effort=effort,
+    )
+    assert "temperature" not in params
+    assert params["top_p"] == 0.9
+    assert params["logprobs"] is True
+    assert params["top_logprobs"] == 2
 
 
 @pytest.mark.parametrize(
