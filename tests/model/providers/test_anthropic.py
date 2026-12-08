@@ -41,14 +41,15 @@ from inspect_ai.model._providers._claude import (
 from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
     _content_list,
-    _is_claude_5,
 )
 from inspect_ai.model._providers.util import (
     is_claude_fable_5_1_model,
     is_claude_opus_5_5_model,
     is_claude_sonnet_5_5_model,
 )
-from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo
+from inspect_ai.solver import generate, use_tools
+from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo, code_execution, memory
+from inspect_ai.tool._tool_params import ToolParam, ToolParams
 
 
 @pytest.mark.anyio
@@ -2685,11 +2686,6 @@ def test_anthropic_max_tokens_caps(model_name: str, expected_cap: int) -> None:
 )
 def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     """Any claude-*-5 is a known frontier version, not 'latest'/unknown."""
-    from inspect_ai.model._providers.anthropic import (
-        _supports_code_interpreter,
-        _supports_memory,
-    )
-
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     model = parse_claude_model(api.model_family())
     assert model is not None and model.major == 5
@@ -2700,8 +2696,65 @@ def test_anthropic_claude_5_is_known_frontier(model_name: str) -> None:
     assert caps.mid_conversation_system
     # native memory and code-execution tools are enabled for all Claude 5
     # variants (per the launch docs)
-    assert _supports_memory(api.model_family()) is True
-    assert _supports_code_interpreter(api.model_family()) is True
+    assert caps.memory and caps.code_execution
+
+
+_CODE_EXECUTION_TOOL = ToolInfo(
+    name="code_execution",
+    description="Run code",
+    options={"providers": {"anthropic": {}}},
+)
+_MEMORY_TOOL = ToolInfo(
+    name="memory",
+    description="Remember",
+    parameters=ToolParams(
+        properties={
+            name: ToolParam(type="string")
+            for name in [
+                "command",
+                "file_text",
+                "insert_line",
+                "insert_text",
+                "new_path",
+                "new_str",
+                "old_path",
+                "old_str",
+                "path",
+                "view_range",
+            ]
+        }
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "model_name,service,code_execution,memory",
+    [
+        ("claude-haiku-4-5", None, True, True),
+        ("claude-sonnet-5-5", None, True, True),
+        ("claude-3-7-sonnet-20250219", None, True, False),
+        ("claude-3-5-haiku-20241022", None, False, False),
+        ("claude-3-5-haiku-latest", None, False, False),
+        # a hosting prefix or a label names the same release
+        ("anthropic.claude-sonnet-4-v1:0", None, True, True),
+        ("my-team/claude-sonnet-4-5", None, True, True),
+        # Bedrock rejects the code execution tool and takes the memory tool
+        ("global.anthropic.claude-sonnet-5-5", "bedrock", False, True),
+        ("us.anthropic.claude-haiku-4-5-20251001-v1:0", "bedrock", False, True),
+        ("claude-sonnet-4-6", "vertex", True, True),
+        # a name that is no known release gets neither
+        ("claude-opus-6", None, False, False),
+        ("gpt-4o", None, False, False),
+    ],
+)
+def test_native_code_execution_and_memory_tools(
+    model_name: str, service: str | None, code_execution: bool, memory: bool
+) -> None:
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    api.service = service
+    offered = api.code_execution_tool_param(_CODE_EXECUTION_TOOL) is not None
+    assert offered is code_execution
+    assert (api.memory_tool_param(_MEMORY_TOOL) is not None) is memory
 
 
 # ---------------------------------------------------------------------------
@@ -2885,7 +2938,8 @@ def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
     assert is_claude_opus_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert _is_claude_5(api.model_family()) is True
+        model = parse_claude_model(api.model_family())
+        assert model is not None and model.major == 5
         assert is_claude_fable_5_1_model(api.model_family()) is False
 
 
@@ -2918,7 +2972,8 @@ def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
     assert is_claude_sonnet_5_5_model(api.model_family()) is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert _is_claude_5(api.model_family()) is True
+        model = parse_claude_model(api.model_family())
+        assert model is not None and model.major == 5
         assert is_claude_opus_5_5_model(api.model_family()) is False
 
 
@@ -2952,7 +3007,7 @@ def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> 
     assert is_haiku_5_5 is expected
     if expected:
         # 5.5 is still a Claude 5 model for the shared gates
-        assert _is_claude_5(api.model_family()) is True
+        assert model.major == 5
         assert is_claude_sonnet_5_5_model(api.model_family()) is False
         assert is_claude_opus_5_5_model(api.model_family()) is False
 
@@ -3814,6 +3869,48 @@ async def test_anthropic_sonnet_4_6_bedrock_live() -> None:
     )
     response = await model.generate(input="Say hello in one short sentence.")
     assert len(response.completion) >= 1
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
+async def test_anthropic_code_execution_bedrock_live() -> None:
+    """Bedrock returns a 400 for the native code execution tool, so it is not sent."""
+    model = get_model(
+        "anthropic/bedrock/global.anthropic.claude-sonnet-5-5",
+        config=GenerateConfig(max_tokens=1024),
+    )
+    response = await model.generate(
+        input="Use your code execution tool to add 435678 and 23457.",
+        tools=[code_execution()],
+    )
+    assert response.message.tool_calls or response.completion
+
+
+@skip_if_no_bedrock
+def test_anthropic_memory_bedrock_live() -> None:
+    """Bedrock takes the native memory tool for a Claude 4 model."""
+    log = eval(
+        Task(
+            dataset=[
+                Sample(
+                    input="Use your memory tool to create /memories/note.txt containing the word blue."
+                )
+            ],
+            solver=[use_tools(memory()), generate()],
+        ),
+        model="anthropic/bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        max_tokens=1024,
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if e.event == "model").call
+    assert call is not None
+    tools = call.request["tools"]
+    assert isinstance(tools, list)
+    assert any(
+        isinstance(tool, dict) and tool.get("type") == "memory_20250818"
+        for tool in tools
+    )
 
 
 @pytest.mark.anyio

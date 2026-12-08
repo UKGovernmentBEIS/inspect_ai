@@ -11,7 +11,6 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
-    _supports_web_search,
     _web_search_tool_params,
 )
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
@@ -306,7 +305,12 @@ class TestWebSearchFilteringGate:
         assert any("web search" in w and "Bedrock" in w for w in warnings)
 
     @pytest.mark.parametrize(
-        "model_name", ["claude-opus-4-8", "global.anthropic.claude-opus-4-8"]
+        "model_name",
+        [
+            "claude-opus-4-8",
+            "global.anthropic.claude-opus-4-8",
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        ],
     )
     def test_bedrock_without_external_provider_raises(self, model_name: str):
         """With no external provider, web_search has nothing to run on Bedrock."""
@@ -320,7 +324,11 @@ class TestWebSearchFilteringGate:
 
 
 class TestSupportsWebSearch:
-    """Test the _supports_web_search function to ensure it correctly identifies models that support web search."""
+    """Which model names are offered Anthropic's native web search tool."""
+
+    WEB_SEARCH_TOOL = ToolInfo(
+        name="web_search", description="Search the web", options={"anthropic": {}}
+    )
 
     # Table of test cases: (model_name, expected_result, description)
     test_cases = [
@@ -336,61 +344,60 @@ class TestSupportsWebSearch:
         ("claude-sonnet-4-20250120", True, "claude-sonnet-4 dated"),
         ("claude-sonnet-4-beta", True, "claude-sonnet-4 beta"),
         ("claude-sonnet-4-experimental", True, "claude-sonnet-4 experimental"),
-        # Supported Claude 3.7 Sonnet models
+        # Supported Claude 3.7 models
         ("claude-3-7-sonnet", True, "base claude-3-7-sonnet"),
         ("claude-3-7-sonnet-latest", True, "claude-3-7-sonnet latest"),
         ("claude-3-7-sonnet-20241022", True, "claude-3-7-sonnet dated"),
         ("claude-3-7-sonnet-beta", True, "claude-3-7-sonnet beta"),
         ("claude-3-7-sonnet-experimental", True, "claude-3-7-sonnet experimental"),
-        # Supported specific latest models
-        ("claude-3-5-sonnet-latest", True, "claude-3-5-sonnet-latest"),
-        ("claude-3-5-haiku-latest", True, "claude-3-5-haiku-latest"),
-        # Unsupported older Claude 3 models
+        ("claude-3-7", True, "claude-3-7 with no line"),
+        # A hosting prefix or a label names the same release
+        ("anthropic.claude-sonnet-4-v1:0", True, "Bedrock-style Sonnet 4"),
+        ("us.anthropic.claude-haiku-4-5-20251001-v1:0", True, "Bedrock Haiku 4.5"),
+        ("my-team/claude-sonnet-4-5", True, "deployment prefix"),
+        # Claude 3 and 3.5 are not offered it, the retired 3.5 aliases included
+        ("claude-3-5-sonnet-latest", False, "claude-3-5-sonnet-latest"),
+        ("claude-3-5-haiku-latest", False, "claude-3-5-haiku-latest"),
         ("claude-3-opus", False, "claude-3-opus"),
         ("claude-3-sonnet", False, "claude-3-sonnet"),
         ("claude-3-haiku", False, "claude-3-haiku"),
         ("claude-3-opus-20240229", False, "claude-3-opus dated"),
         ("claude-3-sonnet-20240229", False, "claude-3-sonnet dated"),
         ("claude-3-haiku-20240307", False, "claude-3-haiku dated"),
-        ("claude-3-5-sonnet", False, "claude-3-5-sonnet (not latest)"),
+        ("claude-3-5-sonnet", False, "claude-3-5-sonnet"),
         ("claude-3-5-sonnet-20240620", False, "claude-3-5-sonnet dated"),
         ("claude-3-5-sonnet-20241022", False, "claude-3-5-sonnet another date"),
-        ("claude-3-5-haiku", False, "claude-3-5-haiku (not latest)"),
+        ("claude-3-5-haiku", False, "claude-3-5-haiku"),
         ("claude-3-5-haiku-20241022", False, "claude-3-5-haiku dated"),
-        # Unsupported Claude 2 models
-        ("claude-2", False, "claude-2"),
-        ("claude-2.0", False, "claude-2.0"),
-        ("claude-2.1", False, "claude-2.1"),
-        ("claude-instant-1.2", False, "claude-instant-1.2"),
-        # Unsupported invalid/unrecognized models
-        ("", False, "empty string"),
-        ("gpt-4", False, "gpt-4"),
-        ("claude", False, "claude only"),
-        ("claude-invalid", False, "claude-invalid"),
         ("claude-3", False, "claude-3 only"),
-        ("claude-4", False, "claude-4 without variant"),
-        ("claude-5-sonnet", False, "non-existent claude-5"),
-        ("not-a-model", False, "random string"),
-        ("claude-3-6-sonnet", False, "non-existent claude-3-6"),
-        # Case sensitivity tests
-        ("Claude-opus-4", False, "Claude-opus-4 (wrong case)"),
-        ("CLAUDE-OPUS-4", False, "CLAUDE-OPUS-4 (all caps)"),
-        ("Claude-3-7-Sonnet", False, "Claude-3-7-Sonnet (mixed case)"),
-        ("CLAUDE-3-5-SONNET-LATEST", False, "CLAUDE-3-5-SONNET-LATEST (all caps)"),
-        # Edge cases that should not be supported
-        (" claude-3-sonnet ", False, "claude-3-sonnet with spaces (unsupported base)"),
-        ("claude-3-5-sonnet ", False, "claude-3-5-sonnet with space (not latest)"),
-        ("   ", False, "only whitespace"),
+        (" claude-3-sonnet ", False, "claude-3-sonnet with spaces"),
+        ("claude-3-5-sonnet ", False, "claude-3-5-sonnet with space"),
+        # A name that is no known release is offered it, as a new model would be
+        ("claude-2", True, "claude-2"),
+        ("claude-2.1", True, "claude-2.1"),
+        ("claude-instant-1.2", True, "claude-instant-1.2"),
+        ("", True, "empty string"),
+        ("gpt-4", True, "gpt-4"),
+        ("claude", True, "claude only"),
+        ("claude-invalid", True, "claude-invalid"),
+        ("claude-4", True, "claude-4 without variant"),
+        ("claude-5-sonnet", True, "non-existent claude-5"),
+        ("claude-3-6-sonnet", True, "non-existent claude-3-6"),
+        # Any capitalization
+        ("Claude-opus-4", True, "Claude-opus-4"),
+        ("CLAUDE-OPUS-4", True, "CLAUDE-OPUS-4"),
+        ("Claude-3-7-Sonnet", True, "Claude-3-7-Sonnet"),
+        ("CLAUDE-3-5-SONNET-LATEST", False, "CLAUDE-3-5-SONNET-LATEST"),
     ]
 
     @pytest.mark.parametrize("model_name,expected,description", test_cases)
     def test_supports_web_search(
         self, model_name: str, expected: bool, description: str
     ):
-        """Table-driven test for _supports_web_search function."""
-        result = _supports_web_search(model_name)
-        assert result == expected, (
-            f"Model '{model_name}' ({description}): expected {expected}, got {result}"
+        api = AnthropicAPI(model_name=model_name, api_key="test-key")
+        offered = api.web_search_tool_params(self.WEB_SEARCH_TOOL) is not None
+        assert offered == expected, (
+            f"Model '{model_name}' ({description}): expected {expected}, got {offered}"
         )
 
 

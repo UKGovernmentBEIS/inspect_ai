@@ -273,8 +273,17 @@ class ClaudeCapabilities:
     context_1m: bool = False
     """Whether the model's context window is 1M tokens."""
 
+    web_search: bool = False
+    """Whether the model takes the web search and web fetch tools."""
+
     web_search_filtering: bool = False
     """Whether the model takes the web search and web fetch tools with dynamic filtering."""
+
+    code_execution: bool = False
+    """Whether the model takes the code execution tool."""
+
+    memory: bool = False
+    """Whether the model takes the memory tool."""
 
     mid_conversation_system: bool = False
     """Whether the model takes a `system` message after the first turn."""
@@ -314,9 +323,16 @@ _CLAUDE_3_7 = ClaudeCapabilities(
     computer=_COMPUTER_2025_01,
     interleaved_thinking=False,
     text_editor="text_editor_20250124",
+    web_search=True,
+    code_execution=True,
 )
 CLAUDE_4 = ClaudeCapabilities(
-    OptInThinking(), max_output_tokens=64_000, computer=_COMPUTER_2025_01
+    OptInThinking(),
+    max_output_tokens=64_000,
+    computer=_COMPUTER_2025_01,
+    web_search=True,
+    code_execution=True,
+    memory=True,
 )
 """Claude 4.0 to 4.5: thinking on request, with a token budget."""
 _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
@@ -422,6 +438,7 @@ UNRECOGNIZED_CLAUDE = ClaudeCapabilities(
     fallback=Fallback(),
     binding=ThinkingBinding(),
     context_1m=True,
+    web_search=True,
     web_search_filtering=True,
     mid_conversation_system=True,
     unknown_release=True,
@@ -432,7 +449,8 @@ It is no release's row. The model is assumed to think adaptively, as every
 release since 4.7 does, and to accept each option such a model can be sent:
 `disabled`, the top efforts, fallbacks and the computer toolset. A new model
 therefore works before this table lists it, and the API rejects what the
-model doesn't support. It is also assumed to bind thinking blocks.
+model doesn't support. It is also assumed to bind thinking blocks. Of the
+server tools it is offered web search, and not code execution or memory.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
