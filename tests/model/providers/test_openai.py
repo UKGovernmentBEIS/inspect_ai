@@ -321,6 +321,15 @@ def test_chat_completions_temperature_left_out_where_not_verified(
         ("gpt-5.6-sol", "max", "xhigh", True),
         ("gpt-6.2-sol", "max", "xhigh", True),
         ("gpt-5.6-sol", "xhigh", "xhigh", False),
+        # gpt-5.0 and gpt-5.1 top out at `high`
+        ("gpt-5.1", "max", "high", False),
+        ("gpt-5", "xhigh", "high", False),
+        ("gpt-5.2", "max", "xhigh", False),
+        # o3 takes `xhigh` on Chat Completions, though not on the Responses API
+        ("o3", "max", "xhigh", False),
+        ("o3", "xhigh", "xhigh", False),
+        # an Azure deployment name need not name its model
+        ("azure/gpt-5.1", "max", "xhigh", False),
         # Bedrock's takes it from GPT-5.6
         ("bedrock/gpt-5.5", "max", "xhigh", False),
         ("bedrock/gpt-5.6-sol", "max", "max", False),
@@ -348,6 +357,21 @@ async def test_chat_completions_reasoning_model_with_sampling_params() -> None:
     )
     output = await model.generate([ChatMessageUser(content="Say hello.")])
     assert len(output.choices) == 2
+    assert output.completion
+
+
+@skip_if_no_openai
+@pytest.mark.parametrize("responses_api", [True, False])
+@skip_if_no_openai_model("gpt-5.1")
+async def test_openai_max_reasoning_effort_on_model_that_tops_out_at_high(
+    responses_api: bool,
+) -> None:
+    model = get_model(
+        "openai/gpt-5.1",
+        responses_api=responses_api,
+        config=GenerateConfig(reasoning_effort="max"),
+    )
+    output = await model.generate([ChatMessageUser(content="Say hello.")])
     assert output.completion
 
 
