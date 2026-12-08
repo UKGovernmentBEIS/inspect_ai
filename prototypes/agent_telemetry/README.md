@@ -7,6 +7,14 @@ The prototype tests whether a host sensor (Tetragon) can attribute processes in 
 - Tetragon records a per-exec marker (`INSPECT_EXEC_ID`) on the exec event of the exec's root process.
 - The `Pid` from the Docker Engine API's exec inspect endpoint equals Tetragon's `process.pid` for that process.
 
+## Differences from real use
+
+These settings serve the prototype's experiments. A real deployment would change them.
+
+- **The `CLONE_PARENT` policy only records.** `stack/tetragon/policies/clone-parent.yaml` reports the forgery so detection can be measured, and lets it proceed.
+  - Real use should block it with `matchActions: Sigkill`. Phase 1 showed that stops the forgery without affecting plain execs, and Tetragon still reports the blocked attempt.
+  - The exception is tasks that run containers inside the sandbox (Docker-in-Docker). Their nested runc uses `CLONE_PARENT` on every exec, so they need the block turned off and rely on matching the exec's `Pid` alone.
+
 ## Layout
 
 | Path | Contents |
