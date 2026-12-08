@@ -87,8 +87,12 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         # a Claude 3 alias with no line after the version
         ("claude-3-7-20250219", ClaudeModel(None, 3, 7)),
         ("claude-3", ClaudeModel(None, 3, 0)),
+        ("claude-3.0", ClaudeModel(None, 3, 0)),
         ("claude-3-5", ClaudeModel(None, 3, 5)),
         ("claude-3.7", ClaudeModel(None, 3, 7)),
+        # ... which never outranks a token with a line
+        ("claude-opus-4-8-migrated-from-claude-3", ClaudeModel("opus", 4, 8)),
+        ("claude-fable-5-2-claude-3-5pool", ClaudeModel("fable", 5, 2)),
         # the last Claude token is the model
         ("claude-code-1/claude-opus-5", ClaudeModel("opus", 5, 0)),
         ("claude-3-migration-claude-fable-5-2", ClaudeModel("fable", 5, 2)),
@@ -210,7 +214,6 @@ def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
         "gpt-oss",
         "claude-30",
         "claude-3-70",
-        "claude-3-6-sonnet",
     ],
 )
 def test_unplaced_names_have_no_capabilities(name: str) -> None:

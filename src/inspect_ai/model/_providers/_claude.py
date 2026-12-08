@@ -40,9 +40,10 @@ class ClaudeModel(NamedTuple):
 _DOTTED_VERSION = re.compile(r"(?<=[0-9])\.(?=[0-9])")
 # a Claude 4 version before the line: claude-4-sonnet, claude-4-5-sonnet
 _VERSION_FIRST_4 = re.compile(r"claude-4(?:-([0-9]))?-(opus|sonnet|haiku)")
-# claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet, and with no line:
-# claude-3, claude-3-5
-_CLAUDE_3 = re.compile(r"claude-3(?:-([57])(?![0-9])|(?=-[a-z])|(?![-.\w]))")
+# claude-3-haiku, claude-3-5-sonnet, claude-3-7-sonnet
+_CLAUDE_3 = re.compile(r"claude-3-(?:([57])-|(?=[a-zA-Z]))")
+# a Claude 3 name with no line: claude-3, claude-3-5, claude-3-0
+_CLAUDE_3_NO_LINE = re.compile(r"claude-3(?:-([057]))?(?![-.\w])")
 _CLAUDE_LINES = frozenset({"opus", "sonnet", "haiku", "fable", "mythos"})
 # claude-<line>-<major>, anywhere in the name (hosting prefixes, deployment names)
 _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
@@ -75,7 +76,7 @@ def standard_claude_name(name: str) -> str:
 
 def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
     """The release one Claude token of `name` refers to."""
-    if token.re is _CLAUDE_3:
+    if token.re in (_CLAUDE_3, _CLAUDE_3_NO_LINE):
         return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
     line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
     if major == 4:
@@ -86,7 +87,8 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
             return ClaudeModel(line, 4, int(minor.group(1)))
         if not rest.startswith("-"):
             return None
-        # any other label (`-prod`, `-v1:0`, `-2411`) leaves the base release
+        # any other label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves
+        # the base release
         return ClaudeModel(line, 4, None if _CLAUDE_4_LATEST.match(rest) else 0)
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
@@ -108,10 +110,16 @@ def parse_claude_model(name: str) -> ClaudeModel | None:
     (`claude-code-1/claude-opus-5`), or else the last. An alias with a tier
     word or a second release elsewhere (`opus-pool/claude-sonnet-4`,
     `claude-3-haiku-pool/claude-opus-5`) can therefore be read differently.
+    A Claude 3 token with no line (`claude-3-5`) never outranks one with a
+    line.
     """
     name = standard_claude_name(name)
     tokens = sorted(
-        [*_CLAUDE_3.finditer(name), *_CLAUDE_LINE.finditer(name)],
+        [
+            *_CLAUDE_3.finditer(name),
+            *_CLAUDE_3_NO_LINE.finditer(name),
+            *_CLAUDE_LINE.finditer(name),
+        ],
         key=lambda token: token.start(),
     )
     if not tokens:
