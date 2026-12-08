@@ -767,18 +767,44 @@ async def test_utility_request_outside_the_solve_is_setup() -> None:
     assert [event.origin for event in events] == ["setup"]
 
 
-@pytest.mark.parametrize("calls_tools", [False, True])
+@pytest.mark.parametrize("acts", [None, "tool_call", "server_tool_use"])
 async def test_utility_request_is_a_utility_span_in_the_timeline(
-    calls_tools: bool,
+    acts: str | None,
 ) -> None:
-    """A utility call sharing the agent's system prompt: a utility span, unless it makes tool calls.
+    """A utility call sharing the agent's system prompt: a utility span, unless it uses a tool.
 
-    Its classification comes from the bridged request, which the sandbox can shape, so a utility call that makes tool calls stays on the main thread rather than being hidden.
+    Its classification comes from the bridged request, which the sandbox can shape, so a utility call that makes a tool call, or whose content records a provider-side tool use, stays on the main thread rather than being hidden.
     """
     from inspect_ai._sentinel._scope import sentinel_solving
     from inspect_ai.event import SpanBeginEvent, SpanEndEvent, timeline_build
     from inspect_ai.event._timeline import TimelineEvent, TimelineSpan
-    from inspect_ai.model import ChatMessageSystem, ChatMessageTool
+    from inspect_ai.model import (
+        ChatMessageSystem,
+        ChatMessageTool,
+        ContentText,
+        ContentToolUse,
+    )
+
+    searched = ModelOutput(
+        model="mockllm/model",
+        choices=[
+            ChatCompletionChoice(
+                message=ChatMessageAssistant(
+                    content=[
+                        ContentToolUse(
+                            tool_type="web_search",
+                            id="ws1",
+                            name="web_search",
+                            arguments="{}",
+                            result="found",
+                        ),
+                        ContentText(text="A summary."),
+                    ]
+                ),
+                stop_reason="stop",
+            )
+        ],
+    )
 
     def reply(text: str, call: str | None) -> ModelOutput:
         return ModelOutput(
@@ -800,7 +826,11 @@ async def test_utility_request_is_a_utility_span_in_the_timeline(
         "mockllm/model",
         custom_outputs=[
             reply("", "c1"),
-            reply("", "u1") if calls_tools else reply("A summary.", None),
+            {
+                None: reply("A summary.", None),
+                "tool_call": reply("", "u1"),
+                "server_tool_use": searched,
+            }[acts],
             reply("done", None),
         ],
     )
@@ -847,8 +877,8 @@ async def test_utility_request_is_a_utility_span_in_the_timeline(
 
     events = [*first, *utility, *second]
     assert [event.origin for event in events] == ["agent", "utility", "agent"]
-    assert bool(utility[0].output.message.tool_calls) == calls_tools
-    assert build(events) == ([] if calls_tools else [utility[0].uuid])
+    assert bool(utility[0].output.message.tool_calls) == (acts == "tool_call")
+    assert build(events) == ([] if acts else [utility[0].uuid])
     # recorded as an agent turn (as before), the shared system prompt leaves it
     # on the main thread
     as_agent = [event.model_copy(update={"origin": "agent"}) for event in events]

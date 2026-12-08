@@ -41,6 +41,7 @@ from inspect_ai.model import (
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
+    ContentToolUse,
 )
 from inspect_ai.util._span import AgentSpans
 
@@ -1957,6 +1958,18 @@ def _has_tool_calls(event: ModelEvent) -> bool:
     return False
 
 
+def _acts(event: ModelEvent) -> bool:
+    """Whether a model call used a tool: a tool call, or a provider-side tool use (web search, code execution, remote MCP) recorded in its content."""
+    if _has_tool_calls(event):
+        return True
+    if not event.output.choices:
+        return False
+    content = event.output.choices[0].message.content
+    return not isinstance(content, str) and any(
+        isinstance(part, ContentToolUse) for part in content
+    )
+
+
 def _wrap_utility_events(
     agent: TimelineSpan,
     inputs: _Inputs,
@@ -1980,8 +1993,8 @@ def _wrap_utility_events(
     ``inputs.outside``, is utility and never sets the primary prompt. A call
     recorded as ``"agent"`` goes through the rules above, as a call with no
     ``origin`` does, since a bridged agent's warm-ups and helper calls are
-    recorded as ``"agent"``. So does a ``"utility"`` call that makes tool
-    calls (``_may_be_turn``).
+    recorded as ``"agent"``. So does a ``"utility"`` call that uses a
+    tool (``_may_be_turn``).
 
     With `turns` (replay's log driver only: `_continuity`), where calls
     record no ``origin`` and one of a conversation's calls continues another,
@@ -2094,12 +2107,12 @@ def is_utility_wrapper(span: TimelineSpan) -> bool:
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:
     """An agent turn by its recorded origin, or a call that records none and is not in `inputs.outside`.
 
-    A `"utility"` call that makes tool calls may be a turn too: its classification comes from the bridged request, which the sandbox can shape, so it judges such a call as it would an `"agent"` one rather than hiding a call that acts.
+    A `"utility"` call that uses a tool (`_acts`) may be a turn too: its classification comes from the bridged request, which the sandbox can shape, so it judges such a call as it would an `"agent"` one rather than hiding a call that acts.
     """
     if event.origin is None:
         return id(event) not in inputs.outside
     if event.origin == "utility":
-        return _has_tool_calls(event)
+        return _acts(event)
     return is_agent_turn(event.origin)
 
 
