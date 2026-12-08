@@ -23,16 +23,12 @@ import secrets
 import shutil
 from logging import getLogger
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import TypeVar
 
 import anyio.to_thread
 from pydantic import BaseModel, ValidationError
 
-from inspect_ai._util.asyncfiles import (
-    get_async_filesystem,
-    is_s3_filename,
-    s3_bucket_and_key,
-)
+from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
 from inspect_ai._util.file import local_path
 
 from .._async_fs import async_mkdir
@@ -226,45 +222,33 @@ async def delete_sample_checkpoints_dir(
     """
     await clear_sample_staging_dir(log_location, sample_id, epoch)
     await _delete_tree_checkpoints_first(
-        sample_checkpoints_dir(eval_dir, sample_id, epoch), checkpoint_file_id
+        sample_checkpoints_dir(eval_dir, sample_id, epoch)
     )
 
 
 async def delete_eval_checkpoints_dir(eval_dir: str) -> None:
     """Delete an eval checkpoints dir and every sample dir in it (idempotent).
 
-    Applies ``retention="delete"`` once the eval has succeeded. Each sample
-    dir's checkpoint files go first, as in
-    :func:`delete_sample_checkpoints_dir`, so an interrupted delete leaves
-    no checkpoint file whose snapshots are gone. Host-local staging dirs
-    are not cleared.
+    Checkpoint files go first, as in :func:`delete_sample_checkpoints_dir`.
+    Host-local staging dirs are not cleared.
     """
-    await _delete_tree_checkpoints_first(
-        eval_dir, lambda rel: checkpoint_file_id(rel.partition("/")[2])
-    )
+    await _delete_tree_checkpoints_first(eval_dir)
 
 
-async def _delete_tree_checkpoints_first(
-    target: str, checkpoint_id: Callable[[str], int | None]
-) -> None:
+async def _delete_tree_checkpoints_first(target: str) -> None:
     """Delete ``target`` and everything under it; a missing dir is a no-op.
 
-    ``checkpoint_id`` maps a ``/``-separated path relative to ``target`` to
-    its checkpoint id, or ``None`` when the path is not a checkpoint file.
-    Checkpoint files go first, newest first: they are the commit point, so
-    an interrupted delete leaves at most an older checkpoint behind.
+    Checkpoint files (matched by base name at any depth) go first, newest
+    first: they are the commit point, so an interrupted delete leaves at
+    most an older checkpoint behind.
     """
     if not is_s3_filename(target):
 
         def rmtree_checkpoints_first() -> None:
             root = Path(local_path(target))
-            for _, checkpoint_file in sorted(
-                (
-                    (n, file)
-                    for file in root.rglob("ckpt-*.json")
-                    if (n := checkpoint_id(file.relative_to(root).as_posix()))
-                    is not None
-                ),
+            for checkpoint_file in sorted(
+                root.rglob("ckpt-*.json"),
+                key=lambda f: checkpoint_file_id(f.name) or 0,
                 reverse=True,
             ):
                 checkpoint_file.unlink(missing_ok=True)
@@ -282,13 +266,11 @@ async def _delete_tree_checkpoints_first(
         files = [uri async for uri in async_fs.iter_files(target, recursive=True)]
     except FileNotFoundError:
         files = []
-    bucket, key = s3_bucket_and_key(target)
-    prefix_len = len(f"s3://{bucket}/{key}".rstrip("/")) + 1
     # checkpoint files first, newest first
     files.sort(
         key=lambda uri: (
-            checkpoint_id(uri[prefix_len:]) is None,
-            -(checkpoint_id(uri[prefix_len:]) or 0),
+            checkpoint_file_id(uri.rsplit("/", 1)[-1]) is None,
+            -(checkpoint_file_id(uri.rsplit("/", 1)[-1]) or 0),
         )
     )
     for uri in files:

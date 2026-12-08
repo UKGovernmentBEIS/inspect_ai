@@ -82,12 +82,13 @@ For incomplete samples, Inspect locates the checkpoint directory, restores each 
 
 By default checkpoints are deleted once the eval completes successfully; use `retention="retain"` in the `CheckpointConfig` to preserve them. Inspect keeps the checkpoints in each of these cases, so that a retry can resume from them:
 
-- The eval ends with an error.
-- The eval is cancelled, including a task cancel that scores or errors the remaining samples.
-- The eval is drained.
-- Any sample ends with an error or is cancelled, or the log does not hold it (early stopping, `log_samples=False`), even when the eval succeeds.
+- The eval ends with an error or is cancelled.
+- Any sample ends with an error or is cancelled, or does not run, even when the eval succeeds.
+- The eval stops early (early stopping) or runs with `log_samples=False`: the log does not hold every sample, so a retry would run samples again.
 
 Only the checkpoint directory of the final attempt is deleted. The checkpoint directories of earlier attempts (from `eval-retry` or from `eval_set()` retries) remain.
+
+A retry of an eval whose checkpoints were deleted reuses a logged sample when it requests the same sample id and epoch. Samples without stable ids, such as samples a `SampleSource` adds without an id, run again from the start.
 
 ### Triggers
 

@@ -198,12 +198,7 @@ def _seeded_key(id: str | int, epoch: int) -> SampleRecordKey:
 
 
 def is_reusable_sample(sample: EvalSample) -> bool:
-    """Whether a retry reuses this logged sample rather than re-running it.
-
-    A retry (``eval_retry``, an ``eval_set`` pass) re-runs every planned
-    sample whose logged record is errored (cancellations included) or
-    invalidated, and every planned sample the log does not hold.
-    """
+    """Whether a retry reuses this logged sample rather than re-running it."""
     return sample.error is None and sample.invalidation is None
 
 
@@ -351,10 +346,10 @@ class TaskLogger:
         self._prior_created = prior_created
         self.header_only = header_only
 
-        # distinct samples logged that a retry reuses / distinct samples
+        # number of samples logged that a retry reuses / distinct samples
         # logged (cancellation-resolved ones tracked separately — see
         # samples_logged)
-        self._reusable_sample_keys: set[tuple[str | int, int]] = set()
+        self._samples_completed = 0
         self._logged_sample_keys: set[tuple[str | int, int]] = set()
         self._cancelled_sample_keys: set[tuple[str | int, int]] = set()
 
@@ -467,7 +462,7 @@ class TaskLogger:
         # the retry reads this attempt's log, or an older one when it wrote none
         self._prior_created = self.eval.created
         self.eval = self.eval.model_copy(update=dict(eval_id=uuid(), created=iso_now()))
-        self._reusable_sample_keys = set()
+        self._samples_completed = 0
         self._logged_sample_keys = set()
         self._cancelled_sample_keys = set()
         self.flush_pending = []
@@ -541,12 +536,8 @@ class TaskLogger:
 
     @property
     def samples_completed(self) -> int:
-        """Distinct samples this attempt's log holds that a retry would reuse.
-
-        See :func:`is_reusable_sample`. Fewer than the attempt's planned
-        samples means a retry re-runs some sample.
-        """
-        return len(self._reusable_sample_keys)
+        """Number of samples logged that pass :func:`is_reusable_sample`."""
+        return self._samples_completed
 
     @property
     def samples_logged(self) -> int:
@@ -927,9 +918,7 @@ class TaskLogger:
         else:
             self._cancelled_sample_keys.discard(key)
         if is_reusable_sample(sample):
-            self._reusable_sample_keys.add(key)
-        else:
-            self._reusable_sample_keys.discard(key)
+            self._samples_completed += 1
 
     async def _flush_pending_samples(
         self,

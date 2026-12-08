@@ -1197,10 +1197,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     epoch_sample_indexes: dict[SampleKey, int] = {}
 
     # this attempt's own eval checkpoints dir (None when checkpointing is
-    # off or vetoed): the startup copy's destination, where a retried or
-    # requeued sample's checkpoint (if any) is later looked for, and what
-    # `retention="delete"` removes after a natural success with no sample a
-    # retry would re-run
+    # off or vetoed): the startup copy's destination, and where a retried
+    # or requeued sample's checkpoint (if any) is later looked for
     eval_checkpoints_dir = eval_checkpoints_dir_from_config(
         location, checkpoint, eval_checkpoint
     )
@@ -1268,7 +1266,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             and not task_retry_abandoned(logger.eval.task_id)
         ):
             mark_eval_retry_pending(logger.eval.eval_id)
-        natural_success = status == "success" and not record_logged_samples
         eval_log = await _finish_task_log(
             logger=logger,
             status=status,
@@ -1284,15 +1281,17 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             # attempt consulted belong to samples outside its plan — a
             # dynamic feed that no longer produces them — and leave the log
             # (see TaskLogger.log_finish)
-            prune_unplanned=natural_success,
+            prune_unplanned=status == "success" and not record_logged_samples,
             total_samples=total_samples,
         )
-        # only a natural success whose log a retry would reuse whole: a retry
-        # or a later pass may resume from this attempt's checkpoints after
-        # any other outcome (a success log can hold errored or cancelled
-        # samples, and a retry re-runs them)
+        # retention applies only after a success whose log holds every
+        # planned sample in a form a retry reuses (is_reusable_sample); after
+        # any other outcome a retry may resume from these checkpoints.
+        # A retry reuses a sample only when it requests the same stable
+        # (id, epoch): samples without stable ids (a SampleSource's
+        # anonymous follow-ups) run from the start.
         if (
-            natural_success
+            status == "success"
             and eval_checkpoints_dir is not None
             and logger.samples_completed >= total_samples
         ):
