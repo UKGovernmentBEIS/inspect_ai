@@ -564,6 +564,7 @@ async def _exec_returning(
     async def fake_compose_exec(*args: object, **kwargs: object) -> ExecResult[str]:
         return result
 
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "cli")
     monkeypatch.setattr(
         "inspect_ai.util._sandbox.docker.docker.compose_exec", fake_compose_exec
     )
@@ -657,6 +658,7 @@ async def test_silent_signal_death_in_running_container_is_an_ordinary_result(
     )
 
 
+@pytest.mark.usefixtures("docker_cli_exec")
 async def test_diagnostics_logged_once_per_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -677,6 +679,7 @@ async def test_diagnostics_logged_once_per_environment(
     assert warnings == [FAKE_DIAGNOSTICS]
 
 
+@pytest.mark.usefixtures("docker_cli_exec")
 async def test_silent_success_never_checks_the_container(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -728,6 +731,7 @@ async def _exec_taking(
         clock.now += elapsed
         return result
 
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "cli")
     monkeypatch.setattr("inspect_ai.util._sandbox.docker.docker.time", clock)
     monkeypatch.setattr(
         "inspect_ai.util._sandbox.docker.docker.compose_exec", fake_compose_exec
@@ -813,6 +817,7 @@ async def test_no_wrapper_leaves_runc_launch_failures_unclassified(
     )
 
 
+@pytest.mark.usefixtures("docker_cli_exec")
 async def test_empty_cmd_with_timeout_does_not_crash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -848,7 +853,9 @@ async def test_empty_cmd_with_timeout_does_not_crash(
         pytest.param("rm -rf /bin /usr/bin; echo wiped", id="rm_bin"),
     ],
 )
-def test_broken_sandbox_is_reported_as_a_tool_error(destroy: str) -> None:
+def test_broken_sandbox_is_reported_as_a_tool_error(
+    destroy: str, docker_exec_path: str
+) -> None:
     from inspect_ai import Task, eval
     from inspect_ai.agent import react
     from inspect_ai.dataset import Sample
@@ -906,7 +913,9 @@ def test_broken_sandbox_is_reported_as_a_tool_error(destroy: str) -> None:
 
 @skip_if_no_docker
 @pytest.mark.slow
-def test_non_tool_callers_get_a_raise_not_a_failed_result() -> None:
+def test_non_tool_callers_get_a_raise_not_a_failed_result(
+    docker_exec_path: str,
+) -> None:
     """Outside the tool loop the sample does end, and that is a real change.
 
     `call_tool` turns SandboxUnavailableError into a tool error, but nothing
@@ -963,7 +972,9 @@ def test_non_tool_callers_get_a_raise_not_a_failed_result() -> None:
 
 @skip_if_no_docker
 @pytest.mark.slow
-def test_unlaunchable_shell_reaches_the_model_as_a_tool_error() -> None:
+def test_unlaunchable_shell_reaches_the_model_as_a_tool_error(
+    docker_exec_path: str,
+) -> None:
     """The container survives `chmod 000 /bin/sh`, so the sample does too.
 
     `read_file`/`write_file` go through `compose cp` and still work, as do

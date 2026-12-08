@@ -198,6 +198,7 @@ def _docker_proxy() -> SandboxEnvironmentProxy:
     )
 
 
+@pytest.mark.usefixtures("docker_cli_exec")
 @pytest.mark.parametrize(
     "returncode,elapsed",
     [(124, 30.0), (137, 30.0), (143, 30.0), (124, 31.0), (137, 31.0), (143, 31.0)],
@@ -235,6 +236,7 @@ async def test_docker_command_deadline_is_distinct(
     run.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("docker_cli_exec")
 @pytest.mark.parametrize("retry", [False, True])
 async def test_docker_host_timeout_is_no_response(
     monkeypatch: pytest.MonkeyPatch,
@@ -256,6 +258,7 @@ async def test_docker_host_timeout_is_no_response(
     )
 
 
+@pytest.mark.usefixtures("docker_cli_exec")
 @pytest.mark.parametrize(
     "returncode,timeout,elapsed",
     [
@@ -293,7 +296,7 @@ async def test_docker_non_deadline_exit_is_an_ordinary_result(
 
 @pytest.fixture
 async def timeout_docker_environment(
-    request: pytest.FixtureRequest,
+    request: pytest.FixtureRequest, docker_exec_path: str
 ) -> AsyncIterator[DockerSandboxEnvironment]:
     task_name = f"{__name__}_{request.node.name}"
     await DockerSandboxEnvironment.task_init(task_name=task_name, config=None)

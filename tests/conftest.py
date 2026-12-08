@@ -234,6 +234,23 @@ def caplog(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixtur
         caplog.handler.removeFilter(dedupe)
 
 
+# The ids avoid a bare "api", which `pytest_collection_modifyitems` reads as
+# the `api` marker.
+@pytest.fixture(params=["cli", "api"], ids=["exec-cli", "exec-api"])
+def docker_exec_path(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    """Run a Docker test once with each exec path (`INSPECT_DOCKER_EXEC`)."""
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", request.param)
+    return str(request.param)
+
+
+@pytest.fixture
+def docker_cli_exec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the CLI exec path, for tests that replace `docker compose exec`."""
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "cli")
+
+
 @pytest.fixture(autouse=True)
 def fast_retry_waits(request):
     """Zero out model-generate and provider retry backoff during tests.

@@ -543,7 +543,7 @@ _FORGED_LOG = "/tmp/forged.log"
 
 @pytest.fixture
 async def forged_docker_environment(
-    request: pytest.FixtureRequest,
+    request: pytest.FixtureRequest, docker_exec_path: str
 ) -> AsyncIterator[DockerSandboxEnvironment]:
     task_name = f"{__name__}_{request.node.name}"
     await DockerSandboxEnvironment.task_init(

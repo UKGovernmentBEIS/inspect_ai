@@ -477,6 +477,7 @@ async def test_write_file_commands_run_from_the_root_directory(
             ExecResult(True, 0, "listing", ""),
         ]
     )
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "cli")
     monkeypatch.setattr(docker_module, "compose_exec", exec_mock)
 
     with pytest.raises(PermissionError, match="listing"):
