@@ -71,8 +71,12 @@ report is correct. We accept issues that meet at least one of these:
   ordinary use of Inspect, not only through an unusual construction.
 - **It is a regression.** It worked in an earlier release and no longer does.
   Tell us the last version that worked.
-- **It affects scoring correctness.** A score, metric or reducer produces a
-  wrong value. We take these even when nobody has reported hitting one.
+- **It silently gives a wrong score.** A built-in scorer, metric or reducer,
+  used as documented, produces a wrong value without an error, on input that
+  a real dataset or model could plausibly produce. We take these even when
+  nobody has reported hitting one, because a silently wrong score is the
+  failure nobody can report. Crashes, hangs, usage accounting, custom
+  scorers and crafted inputs are judged by the other criteria.
 
 Reports that are technically correct but meet none of these are usually
 labeled `deferred`. That covers most findings from reading or scanning the

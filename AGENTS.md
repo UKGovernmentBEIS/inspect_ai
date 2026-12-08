@@ -111,8 +111,9 @@ still do.
    `good first issue`.
 2. **Qualifying check.** File only if at least one holds: the person you are
    working for, or a user they are reporting for, hit the problem in real
-   use; ordinary documented use reaches it; it is a regression; or it
-   produces a wrong score or metric. If none holds, do not file. Tell the
+   use; ordinary documented use reaches it; it is a regression; or a built-in
+   scorer, metric or reducer, used as documented, silently produces a wrong
+   value on input a real dataset or model could plausibly produce. If none holds, do not file. Tell the
    person what you found instead.
 3. **Realistic trigger.** State how an ordinary evaluation reaches the faulty
    path. A `mockllm` or hand-built reproduction is fine as a demonstration,
