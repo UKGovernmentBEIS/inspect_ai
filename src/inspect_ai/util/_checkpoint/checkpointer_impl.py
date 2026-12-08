@@ -218,8 +218,9 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         # - the cm was actually entered (hydrate ran),
         # - no exception is propagating through the exit (agent didn't
         #   raise / cancel / hit a limit),
-        # - this isn't the scoring-phase resume short-circuit (the
-        #   latest checkpoint is already ``agent_complete``), and
+        # - this isn't a scoring resume (its latest checkpoint is already
+        #   ``agent_complete``, or the agent did not run because the
+        #   restored usage was over a limit), and
         # - we haven't already finalized (idempotent across multiple
         #   ``async with checkpointer():`` blocks in the same sample).
         if (
