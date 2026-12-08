@@ -1,0 +1,97 @@
+# Lima instance for the agent telemetry prototype: rootful Docker on Ubuntu 24.04.
+# Adapted from Lima's templates/docker-rootful.yaml (Lima v2.3.1), with the base image
+# pinned and the io_uring sysctl set before Docker is installed or started.
+#
+#   limactl start --name=telemetry prototypes/agent_telemetry/vm/telemetry.yaml
+
+minimumLimaVersion: 2.0.0
+
+# Ubuntu 24.04 ships kernel 6.8 with BTF. ubuntu-lts now resolves to 26.04, so it isn't used here.
+base:
+- template:_images/ubuntu-24.04
+# Mounts the macOS home directory read-only at the same path.
+- template:_default/mounts
+
+vmType: vz
+cpus: 4
+memory: 8GiB
+
+# containerd is managed by Docker, not by Lima.
+containerd:
+  system: false
+  user: false
+
+provision:
+# systemd-sysctl applies this at every boot, before docker.service starts.
+- mode: data
+  path: /etc/sysctl.d/99-io-uring-disabled.conf
+  content: |
+    kernel.io_uring_disabled = 2
+- mode: system
+  # Applies the setting on first boot, when the file was written after systemd-sysctl ran.
+  # Docker is installed by a later script.
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    sysctl -p /etc/sysctl.d/99-io-uring-disabled.conf
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && exit 0
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends jq curl
+- mode: system
+  # Defines host.docker.internal when hostResolver is disabled.
+  script: |
+    #!/bin/sh
+    sed -i 's/host.lima.internal.*/host.lima.internal host.docker.internal/' /etc/hosts
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    command -v docker >/dev/null 2>&1 && exit 0
+    export DEBIAN_FRONTEND=noninteractive
+    curl -fsSL https://get.docker.com | sh
+- mode: yq
+  path: /etc/systemd/system/docker.socket.d/override.conf
+  format: ini
+  expression: .Socket.SocketUser="{{.User}}"
+- mode: yq
+  path: "/etc/docker/daemon.json"
+  expression: |
+    .features.cdi = true |
+    .features.containerd-snapshotter = {{.Param.containerdSnapshotter}}
+
+probes:
+- script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    if ! timeout 30s bash -c "until command -v docker >/dev/null 2>&1; do sleep 3; done"; then
+      echo >&2 "docker is not installed yet"
+      exit 1
+    fi
+    if ! timeout 30s bash -c "until pgrep dockerd; do sleep 3; done"; then
+      echo >&2 "dockerd is not running"
+      exit 1
+    fi
+  hint: See "/var/log/cloud-init-output.log" in the guest
+
+hostResolver:
+  hosts:
+    host.docker.internal: host.lima.internal
+
+portForwards:
+- guestSocket: "/var/run/docker.sock"
+  hostSocket: "{{.Dir}}/sock/docker.sock"
+
+message: |
+  To use this VM's Docker daemon from macOS:
+  ------
+  docker context create lima-{{.Name}} --docker "host=unix://{{.Dir}}/sock/docker.sock"
+  export DOCKER_CONTEXT=lima-{{.Name}}
+  ------
+
+param:
+  containerdSnapshotter: true
