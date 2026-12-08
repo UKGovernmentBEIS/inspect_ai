@@ -192,6 +192,7 @@ from inspect_ai.solver._solver import Solver
 from inspect_ai.solver._task_state import sample_state, set_sample_state, state_jsonable
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint._layout import (
+    delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     eval_checkpoints_dir_from_config,
 )
@@ -1190,6 +1191,14 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # (sample id, epoch) -> fanout index for samples added with an explicit epoch
     epoch_sample_indexes: dict[SampleKey, int] = {}
 
+    # this attempt's own eval checkpoints dir (None when checkpointing is
+    # off or vetoed): the startup copy's destination, where a retried or
+    # requeued sample's checkpoint (if any) is later looked for, and what
+    # `retention="delete"` removes after a natural success
+    eval_checkpoints_dir = eval_checkpoints_dir_from_config(
+        location, checkpoint, eval_checkpoint
+    )
+
     async def finish_task_log(
         status: EvalStatus,
         stats: EvalStats,
@@ -1253,7 +1262,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             and not task_retry_abandoned(logger.eval.task_id)
         ):
             mark_eval_retry_pending(logger.eval.eval_id)
-        return await _finish_task_log(
+        natural_success = status == "success" and not record_logged_samples
+        eval_log = await _finish_task_log(
             logger=logger,
             status=status,
             stats=stats,
@@ -1268,9 +1278,16 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             # attempt consulted belong to samples outside its plan — a
             # dynamic feed that no longer produces them — and leave the log
             # (see TaskLogger.log_finish)
-            prune_unplanned=status == "success" and not record_logged_samples,
+            prune_unplanned=natural_success,
             total_samples=total_samples,
         )
+        # only a natural success: a retry or a later pass may resume from
+        # this attempt's checkpoints after any other outcome
+        if natural_success and eval_checkpoints_dir is not None:
+            await _apply_checkpoint_retention(
+                eval_checkpoints_dir, checkpoint, eval_checkpoint
+            )
+        return eval_log
 
     # hooks whose on_task_start was entered and that are still owed their
     # on_task_end (see emit_task_start / emit_task_end)
@@ -1322,13 +1339,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             raise TaskRetryAbandonedError()
 
     dynamic_token = dynamic_id_token(logger.eval.created)
-
-    # this attempt's own eval checkpoints dir (None when checkpointing is
-    # off or vetoed): the startup copy's destination, and where a retried
-    # or requeued sample's checkpoint (if any) is later looked for
-    eval_checkpoints_dir = eval_checkpoints_dir_from_config(
-        location, checkpoint, eval_checkpoint
-    )
 
     # before `log_start` (see `_resume_copy`), and before the dataset is
     # paged to disk so a failed copy has no temp file to leak
@@ -4801,6 +4811,27 @@ def unwritten_task_log(logger: TaskLogger, ex: BaseException) -> EvalLog:
         error=eval_error(inner, type(inner), inner, inner.__traceback__),
         location=logger.location or "",
     )
+
+
+async def _apply_checkpoint_retention(
+    eval_checkpoints_dir: str,
+    task_checkpoint: CheckpointConfig | None,
+    eval_checkpoint: CheckpointConfig | None,
+) -> None:
+    """Delete the eval checkpoints dir when the resolved ``retention`` is ``"delete"``.
+
+    Called once the eval's success log is written. A failure only logs a
+    warning: the eval has succeeded and its log is final.
+    """
+    try:
+        resolved = merge_checkpoint_configs(task_checkpoint, eval_=eval_checkpoint)
+        if resolved is not None and resolved.retention == "delete":
+            await delete_eval_checkpoints_dir(eval_checkpoints_dir)
+    except Exception as ex:
+        py_logger.warning(
+            f"Unable to delete checkpoints dir {eval_checkpoints_dir} after the "
+            f"eval succeeded: {exception_message(ex)}"
+        )
 
 
 async def _finish_task_log(

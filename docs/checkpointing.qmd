@@ -80,7 +80,7 @@ For incomplete samples, Inspect locates the checkpoint directory, restores each 
 2.  Sandbox: The sandbox setup script is run and the configured sandbox paths are restored from backup into a fresh sandbox container (only those paths — see [What can be restored](#restore-constraints)).
 3.  Events and Store: Inspect's internal per-sample state is rehydrated (the events appear under a synthesized `prior_run` span in the new `.eval` log).
 
-By default checkpoints are deleted once the eval completes successfully; use `retention="retain"` in the `CheckpointConfig` to preserve them.
+By default checkpoints are deleted once the eval completes successfully; use `retention="retain"` in the `CheckpointConfig` to preserve them. Checkpoints are always kept when the eval errors, is cancelled, or is drained, so that a retry can resume from them.
 
 ### Triggers
 

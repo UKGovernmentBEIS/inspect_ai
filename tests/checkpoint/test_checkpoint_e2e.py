@@ -65,6 +65,7 @@ from checkpoint.resume_kill_harness import (
     CANCEL_FILE_ENV,
     LAYER1_CONTENT,
     LITERAL_ENV,
+    RETENTION_ENV,
     SIBLING_CKPT_GLOB_ENV,
     SIGNAL_ENV,
     STRATEGY_ENV,
@@ -763,6 +764,48 @@ def test_checkpoint_resume_rehydrated_event_layout(
             p.endswith("workspace/decoded/layer1.txt") for p in ckpt3_details.files
         )
         assert ckpt3_details.additional_files is None
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+def test_checkpoint_retention_delete_after_cancel_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With retention="delete", a cancel keeps the checkpoints and the resume's success deletes its own.
+
+    The Ctrl-C'd attempt's cancelled log leaves its checkpoints in place, the
+    retry resumes from them, and the retry's success removes the checkpoints
+    dir it wrote.
+    """
+    cancel_file = tmp_path / "cancels.txt"
+    monkeypatch.setenv(CANCEL_FILE_ENV, str(cancel_file))
+    monkeypatch.setenv(TARGET_ENV, "1")
+    monkeypatch.setenv(RETENTION_ENV, "delete")
+    cancel_file.unlink(missing_ok=True)
+
+    log_dir = str(tmp_path / "logs")
+    tests_dir = Path(__file__).parent.parent
+
+    with checkpoint_docker_projects(tmp_path):
+        # fresh eval, Ctrl-C'd at turn 2 (after ck1/ck2)
+        _run_interrupted_attempt(log_dir, None, tests_dir, "SIGINT")
+        cancelled = _latest_log(log_dir)
+        cancelled_dir = Path(local_path(eval_checkpoints_dir(cancelled, None)))
+        assert list(cancelled_dir.glob("*/ckpt-*.json")), (
+            "the cancelled attempt's checkpoints were deleted"
+        )
+
+        reset_generates()
+        resume = eval_retry(read_eval_log(cancelled), log_dir=log_dir)[0]
+
+    assert resume.status == "success"
+    assert resume.samples is not None and resume.samples[0].error is None
+    # resumed from the checkpoints rather than re-running: one bash turn and
+    # the submit
+    assert generates() == 2
+    resume_dir = Path(local_path(eval_checkpoints_dir(resume.location, None)))
+    assert resume_dir != cancelled_dir
+    assert not resume_dir.exists()
 
 
 def _run_hydrate_interrupted_resume(
