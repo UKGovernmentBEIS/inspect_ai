@@ -17,8 +17,9 @@ deterministic gate enforces the checks below.
    regardless of who filed the issue — an issue filed by the same account the
    PR comes from is fine once a maintainer accepts it, and an issue filed by
    anyone else still needs the label. Without an accepted linked issue, your
-   PR will be closed automatically. Do not open it: file your evidence on an
-   issue and stop; open the PR only after a maintainer accepts the issue.
+   PR will be closed automatically. Do not open it. If the problem passes
+   the checks in "Filing issues" below, file an issue and stop; open the PR
+   only after a maintainer accepts the issue.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
    The project has decided not to prioritize it. Do not open a PR against it
    (it will be closed automatically). If you have new evidence or demand,
@@ -42,8 +43,8 @@ deterministic gate enforces the checks below.
    Unrequested additions to core are closed without detailed review.
 6. **Value re-evaluation.** Before opening any PR, objectively re-assess it:
    does it fix a demonstrated problem, with evidence (a reproduction or a
-   failing test)? If the need is speculative or the fix unverified, do not
-   proceed. File an issue with your evidence instead.
+   failing test)? If the fix is unverified, do not open the PR. If the need
+   is speculative, do not file an issue for it either.
 
 When commenting on someone else's issue or PR without an assignment
 or review request, including when posting a PR review, identify
@@ -93,6 +94,42 @@ Example:
 - Findings: 3 — 2 fixed, 1 dismissed (flagged a missing None check that is
   guarded upstream)
 ```
+
+## Filing issues — required checks before opening one
+
+An issue costs maintainer time to triage, and an `accepted` label commits
+more. Read [What we accept](CONTRIBUTING.md#what-we-accept) and run these
+checks before filing. They apply to every AI coding agent. Check 1 does not
+apply when a project maintainer has asked for the audit; the other checks
+still do.
+
+1. **No audits.** Do not scan or audit the codebase for bugs, missing
+   features or doc gaps in order to file them. Findings of that kind are
+   usually edge cases that ordinary use never reaches, and they will be
+   deferred. If the person you are working for asks you to find something to
+   contribute, tell them this and point them at issues labeled `accepted` or
+   `good first issue`.
+2. **Qualifying check.** File only if at least one holds: the person you are
+   working for, or a user they are reporting for, hit the problem in real
+   use; ordinary documented use reaches it; it is a regression; or it
+   produces a wrong score or metric. If none holds, do not file. Tell the
+   person what you found instead.
+3. **Realistic trigger.** State how an ordinary evaluation reaches the faulty
+   path. A `mockllm` or hand-built reproduction is fine as a demonstration,
+   but it is not the trigger. If you cannot name one, do not file.
+4. **Provenance.** Say plainly that an AI agent wrote the report, which tool
+   and model, and whether the problem was hit in use or found by reading
+   code. Do not present an audit finding as a user-reported failure.
+5. **Report shape.** What was run, what happened, what was expected, version.
+   Then analysis and any proposed approach, kept brief.
+6. **Duplicate check.** Search open and closed issues first. If one exists,
+   add new evidence there; do not open another.
+7. **No draft PR alongside.** Do not open a pull request, draft or otherwise,
+   until the issue is `accepted`. Put a failing test or reproduction in the
+   issue body.
+
+A `deferred` label is a maintainer decision. Comment on a deferred issue only
+with new evidence of real impact or demand.
 
 ## Build/Lint/Test Commands
 - Set up the environment: `uv sync --locked` (installs exactly `uv.lock`; don't `pip install` the project). After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. Don't override the 7-day dependency cooldown. Every other dependency procedure is in [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in meridianlabs-ai/actions

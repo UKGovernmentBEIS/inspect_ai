@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in Inspect behaves incorrectly
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please read [What we accept](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/CONTRIBUTING.md#what-we-accept) first.
+        Lead with what you saw; analysis and proposed fixes come after.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: The command or code you ran, what Inspect did, and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps or code. If it uses mockllm, say how an ordinary evaluation reaches the same path.
+    validations:
+      required: true
+  - type: dropdown
+    id: found
+    attributes:
+      label: How did you find this?
+      options:
+        - I hit it while running or building an evaluation
+        - I hit it while using another part of Inspect (viewer, log tools, CLI)
+        - I hit it while developing an extension or integration
+        - I found it by reading the code
+        - An AI tool or agent found it while reviewing or scanning the code
+        - I am reporting it for someone else who hit it
+        - Other (explain above)
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: What was the impact?
+      description: For example a failed run, a wrong score, lost results, or nothing yet.
+    validations:
+      required: true
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Is this a regression?
+      options:
+        - "Yes, it worked in an earlier version"
+        - "No, it never worked"
+        - I don't know
+    validations:
+      required: true
+  - type: input
+    id: last-working
+    attributes:
+      label: Last working version
+      description: If this is a regression, the last inspect-ai version where it worked.
+  - type: input
+    id: version
+    attributes:
+      label: Version and environment
+      description: e.g. inspect-ai 0.3.x, Python 3.12, macOS 15
+    validations:
+      required: true
+  - type: textarea
+    id: analysis
+    attributes:
+      label: Analysis or proposed fix (optional)
+      description: Root cause, affected code, or a suggested approach. Name any AI tool used.
