@@ -37,8 +37,11 @@ def convert_eval_logs(
     Args:
         path (str): Path to source log file(s). Should be either a single
             log file or a directory containing log files.
-        to (Literal["eval", "json"]): Format to convert to. If a file is
-            already in the target format it will just be copied to the output dir.
+        to (Literal["eval", "json"]): Format to convert to. Every log is read
+            and rewritten in this format (including a log already in it), which
+            updates logs from older Inspect versions to the current format
+            (e.g. normalizing deprecated constructs and, for `.eval` output,
+            adding sample summaries) rather than copying them byte-for-byte.
         output_dir (str): Output directory to write converted log file(s) to.
         overwrite (bool): Overwrite existing log files (defaults to `False`,
             raising an error if the output file path already exists).
