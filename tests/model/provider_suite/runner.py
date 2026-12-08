@@ -31,6 +31,7 @@ from inspect_ai.model import (
 
 from .adapters import Adapter
 from .fixtures import WIRES, Fixture, Mode, Wire
+from .grpc_player import GrpcPlayer
 from .player import HOLD_TIMEOUT, Delivery, Player, PlayerError
 from .scenarios import Gap, GapCheck, SuiteTest, Variant
 
@@ -38,6 +39,16 @@ PROMPT = "Reply with a short greeting."
 
 INSPECT_RETRIES = 3
 """Inspect's own retry budget per call, so a regression fails instead of looping."""
+
+
+AnyPlayer = Player | GrpcPlayer
+
+
+def player_for(wire: Wire, deliveries: list[Delivery]) -> AnyPlayer:
+    """The player for `wire`: gRPC for a gRPC wire, HTTP otherwise."""
+    if wire.grpc:
+        return GrpcPlayer(wire, deliveries)
+    return Player(wire, deliveries)
 
 
 class Outcome(NamedTuple):
@@ -98,7 +109,7 @@ def recorded_retries(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 
 
 def model_for(
-    adapter: Adapter, player: Player, mode: Mode, variant: Variant | None
+    adapter: Adapter, player: AnyPlayer, mode: Mode, variant: Variant | None
 ) -> Model:
     model_args = dict(adapter.model_args)
     model_args[adapter.stream_arg] = mode == "streamed"
@@ -152,7 +163,7 @@ async def generate(
     calls: int = 1,
     gap: Gap | None = None,
     on_stream: list[StreamHandler] | None = None,
-) -> tuple[list[ModelOutput], Player]:
+) -> tuple[list[ModelOutput], AnyPlayer]:
     """Serve `deliveries` and make `calls` concurrent generate calls.
 
     With `gap`, the failure it records ends the test as an expected failure.
@@ -166,7 +177,7 @@ async def generate(
         if variant == "inspect":
             for name, value in adapter.no_sdk_retries_env.items():
                 patch.setenv(name, value)
-        async with Player(WIRES[adapter.wire], deliveries) as player:
+        async with player_for(WIRES[adapter.wire], deliveries) as player:
             model = model_for(adapter, player, mode, variant)
             async with model:
                 try:
@@ -278,7 +289,7 @@ async def _no_retry(
 
 
 async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
-    async with Player(WIRES[test.adapter.wire], [Delivery(test.fixture)]) as player:
+    async with player_for(WIRES[test.adapter.wire], [Delivery(test.fixture)]) as player:
         model = model_for(test.adapter, player, test.mode, None)
         async with model:
             with recorded_retries(monkeypatch) as retries:

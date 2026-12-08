@@ -79,7 +79,7 @@ async def read_crashed_eval_log(location: str) -> CrashedEvalLog:
             (it completed) or is invalid (no start.json).
     """
     async with AsyncFilesystem() as fs:
-        reader = AsyncZipReader(fs, location)
+        reader = AsyncZipReader(fs, location, verify_crc=True)
         cd = await reader.entries()
         entry_names = {e.filename for e in cd.entries}
 

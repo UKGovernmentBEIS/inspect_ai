@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-approval-ping@ecd0304614b6f53087c247973a9f76422163b78c # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"

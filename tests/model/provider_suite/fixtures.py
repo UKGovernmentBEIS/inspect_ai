@@ -9,6 +9,7 @@ fails test collection.
 from __future__ import annotations
 
 import binascii
+import importlib
 import json
 import re
 import struct
@@ -16,9 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
+import grpc
+from google.protobuf.json_format import ParseDict, ParseError
+from google.protobuf.message import Message
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+# xai_sdk ships no type stubs; going through import_module keeps mypy out of it
+CHAT_PB2: Any = importlib.import_module("xai_sdk.proto").chat_pb2
 
 Case = Literal[
     "ok",
@@ -80,6 +87,10 @@ class Wire:
     Each event then names its message type (`event` or `exception`) and its
     event or exception type, and its data is the frame's JSON payload.
     """
+
+    grpc: bool = False
+    """Whether the wire is gRPC: its endpoints are method names, and a
+    response's payload is `grpc` (a status and protobuf messages)."""
 
     def is_endpoint(self, path: str) -> bool:
         """Whether `path` is one of the wire's generate endpoints."""
@@ -386,12 +397,72 @@ def _bedrock_converse_usage(response: Response) -> Usage | None:
     )
 
 
+def _grok_messages(response: Response) -> list[Any]:
+    """The protobuf messages of a `grpc` payload (none for other payloads)."""
+    if response.grpc is None:
+        return []
+    return response.grpc.parsed_messages()
+
+
+def _grok_outputs(response: Response) -> list[Any]:
+    """The first output of each message: the response's, or each chunk's."""
+    return [
+        output
+        for message in _grok_messages(response)
+        for output in message.outputs
+        if output.index == 0
+    ]
+
+
+def _xai_grpc_text(response: Response) -> str:
+    """The first output's content: the response's, or the chunks' deltas joined."""
+    outputs = _grok_outputs(response)
+    if response.grpc is not None and response.grpc.chunks is not None:
+        return "".join(output.delta.content for output in outputs)
+    return "".join(output.message.content for output in outputs)
+
+
+def _xai_grpc_stop_reason(response: Response) -> str | None:
+    reasons = [
+        output.DESCRIPTOR.fields_by_name["finish_reason"]
+        .enum_type.values_by_number[output.finish_reason]
+        .name
+        for output in _grok_outputs(response)
+        if output.finish_reason
+    ]
+    return reasons[-1] if reasons else None
+
+
+def _xai_grpc_usage(response: Response) -> Usage | None:
+    """The last usage a message reports (a proto3 zero usage reports none)."""
+    usage = None
+    for message in _grok_messages(response):
+        if message.usage.ByteSize():
+            usage = message.usage
+    if usage is None:
+        return None
+    # Inspect's input tokens exclude cached tokens, and its output tokens
+    # include reasoning that xAI reports outside the completion tokens
+    output_tokens = usage.completion_tokens
+    reasoning = usage.reasoning_tokens
+    if reasoning and usage.total_tokens >= (
+        usage.prompt_tokens + output_tokens + reasoning
+    ):
+        output_tokens += reasoning
+    return Usage(
+        usage.prompt_tokens - usage.cached_prompt_text_tokens,
+        output_tokens,
+        usage.total_tokens,
+    )
+
+
 _USAGE_READERS = {
     "openai-chat": _openai_chat_usage,
     "openai-responses": _openai_responses_usage,
     "anthropic-messages": _anthropic_messages_usage,
     "google-genai": _google_genai_usage,
     "bedrock-converse": _bedrock_converse_usage,
+    "xai-grpc": _xai_grpc_usage,
 }
 
 _TEXT_READERS = {
@@ -400,6 +471,7 @@ _TEXT_READERS = {
     "anthropic-messages": _anthropic_messages_text,
     "google-genai": _google_genai_text,
     "bedrock-converse": _bedrock_converse_text,
+    "xai-grpc": _xai_grpc_text,
 }
 
 _STOP_READERS = {
@@ -408,6 +480,7 @@ _STOP_READERS = {
     "anthropic-messages": _anthropic_messages_stop_reason,
     "google-genai": _google_genai_stop_reason,
     "bedrock-converse": _bedrock_converse_stop_reason,
+    "xai-grpc": _xai_grpc_stop_reason,
 }
 
 _RETRY_HEADERS = frozenset({"retry-after", "retry-after-ms", "x-should-retry"})
@@ -488,6 +561,24 @@ WIRES: dict[str, Wire] = {
             stop_reasons={"end_turn": "stop", "max_tokens": "max_tokens"},
             aws_event_stream=True,
         ),
+        Wire(
+            name="xai-grpc",
+            endpoints=(r"/xai_api\.Chat/(GetCompletion|GetCompletionChunk)",),
+            # initial and trailing metadata the API sends (no SDK or Inspect
+            # code reads them; they identify the request)
+            allowed_headers=frozenset(
+                {
+                    "x-request-id",
+                    "x-ratelimit-limit-requests",
+                    "x-ratelimit-limit-tokens",
+                    "x-ratelimit-remaining-requests",
+                    "x-ratelimit-remaining-tokens",
+                }
+            ),
+            sse_event_names=False,
+            stop_reasons={"REASON_STOP": "stop", "REASON_MAX_LEN": "max_tokens"},
+            grpc=True,
+        ),
     ]
 }
 
@@ -539,20 +630,79 @@ class Event(_Strict):
     data: Any = Field(...)
 
 
+class Grpc(_Strict):
+    """A gRPC call's outcome: its status, details, trailing metadata and messages.
+
+    Messages are protobuf JSON. `message` is the one `GetChatCompletionResponse`
+    of a non-streamed call that succeeds; `chunks` are the
+    `GetChatCompletionChunk`s of a streamed call, which the status (an error
+    or `OK`) follows. An error before any message sets neither.
+    """
+
+    status: str = "OK"
+    """The gRPC status code's name, such as `UNAVAILABLE`."""
+
+    details: str = ""
+    trailers: dict[str, str] = Field(default_factory=dict)
+    message: dict[str, Any] | None = None
+    chunks: list[dict[str, Any]] | None = None
+
+    @model_validator(mode="after")
+    def _validate(self) -> Grpc:
+        if self.status not in grpc.StatusCode.__members__:
+            raise ValueError(f"unknown gRPC status {self.status!r}")
+        if self.message is not None and self.chunks is not None:
+            raise ValueError("a gRPC response has a message or chunks, not both")
+        if self.message is not None and self.status != "OK":
+            raise ValueError("a non-streamed gRPC error carries no message")
+        if self.status == "OK" and not (self.message is not None or self.chunks):
+            raise ValueError("a gRPC response with status OK has messages")
+        # refuse a message the protobuf types cannot hold, at collection
+        try:
+            self.parsed_messages()
+        except ParseError as ex:
+            raise ValueError(f"a gRPC message does not parse: {ex}") from ex
+        return self
+
+    @property
+    def code(self) -> grpc.StatusCode:
+        return grpc.StatusCode[self.status]
+
+    def parsed_messages(self) -> list[Message]:
+        """The message, or each chunk, as a protobuf object."""
+        if self.message is not None:
+            return [ParseDict(self.message, CHAT_PB2.GetChatCompletionResponse())]
+        return [
+            ParseDict(chunk, CHAT_PB2.GetChatCompletionChunk())
+            for chunk in self.chunks or []
+        ]
+
+    def encode_messages(self) -> list[bytes]:
+        """Each message's serialized bytes, as the server sends them."""
+        return [m.SerializeToString() for m in self.parsed_messages()]
+
+
 class Response(_Strict):
-    """One response. Exactly one of `body`, `text` or `events` is set."""
+    """One response. Exactly one of `body`, `text`, `events` or `grpc` is set.
+
+    On a gRPC wire `status` is the HTTP status (200), `headers` the initial
+    metadata, and `grpc` the call's outcome.
+    """
 
     status: int
     headers: dict[str, str] = Field(default_factory=dict)
     body: dict[str, Any] | None = None
     text: str | None = None
     events: list[Event] | None = None
+    grpc: Grpc | None = None
 
     @model_validator(mode="after")
     def _one_payload(self) -> Response:
-        payloads = [p for p in (self.body, self.text, self.events) if p is not None]
+        payloads = [
+            p for p in (self.body, self.text, self.events, self.grpc) if p is not None
+        ]
         if len(payloads) != 1:
-            raise ValueError("a response has exactly one of body, text or events")
+            raise ValueError("a response has exactly one of body, text, events or grpc")
         return self
 
 
@@ -571,7 +721,32 @@ class Fixture(_Strict):
         wire = WIRES.get(self.wire)
         if wire is None:
             raise ValueError(f"unknown wire {self.wire!r}")
-        for header, value in self.response.headers.items():
+        grpc_payload = self.response.grpc
+        if (grpc_payload is not None) != wire.grpc:
+            raise ValueError(
+                f"{self.wire} is a gRPC wire: its response's payload is grpc"
+                if wire.grpc
+                else f"{self.wire} is not a gRPC wire: its response has no grpc"
+            )
+        metadata = list(self.response.headers.items())
+        if grpc_payload is not None:
+            if self.response.status != 200:
+                raise ValueError("a gRPC response has HTTP status 200")
+            if grpc_payload.chunks is not None and self.mode != "streamed":
+                raise ValueError("a stream payload (chunks) must have mode 'streamed'")
+            if grpc_payload.message is not None and self.mode != "non_streamed":
+                raise ValueError("a gRPC message must have mode 'non_streamed'")
+            if (
+                grpc_payload.message is None
+                and not grpc_payload.chunks
+                and self.response.headers
+            ):
+                raise ValueError(
+                    "a gRPC error with no messages is trailers-only: "
+                    "its metadata goes in trailers, not headers"
+                )
+            metadata += grpc_payload.trailers.items()
+        for header, value in metadata:
             if not value.isascii():
                 raise ValueError(f"header {header!r} has a non-ASCII value")
             if header != header.lower():

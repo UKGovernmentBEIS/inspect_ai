@@ -906,18 +906,35 @@ class TestGetModelInputTokens:
         assert info.reasoning_effort_default == "high"
 
     def test_claude_latest_defaults_to_1m(self):
-        """An unknown/future Claude model (is_claude_latest) assumes the 1M frontier."""
-        # Use a hypothetical future model name that triggers is_claude_latest()
+        """An unknown/future Claude model assumes the 1M frontier."""
+        # A hypothetical future model name, which the capability table doesn't list
         model = get_model("anthropic/claude-sonnet-4-9")
         tokens = get_model_input_tokens(model)
         assert tokens == 1_000_000
+
+    @pytest.mark.parametrize(
+        "model_name,expected",
+        [
+            ("claude-opus-4.8", 1_000_000),
+            ("claude-sonnet-4.6", 1_000_000),
+            ("claude-sonnet-4.5", 200_000),
+            ("claude-4-sonnet-20250514", 200_000),
+            ("claude-3.7-sonnet", 200_000),
+        ],
+    )
+    def test_dotted_and_version_first_claude_names_have_their_window(
+        self, model_name: str, expected: int
+    ) -> None:
+        """A gateway spelling of a release has that release's context window."""
+        model = get_model(f"anthropic/{model_name}")
+        assert get_model_input_tokens(model) == expected
 
     def test_unregistered_claude_5_defaults_to_1m(self):
         """Unregistered Claude 5 variants assume the 1M frontier.
 
         Claude 5 detection matches any ``claude-*-5``, so a tier-named
         ``claude-opus-5-0`` or a new codename ``claude-saga-5`` is classified as
-        Claude 5 (is_claude_5) even though it is not in the database. The
+        Claude 5 even though it is not in the database. The
         input_tokens_name() fallback must still resolve such names to 1M rather
         than missing the database lookup entirely.
         """

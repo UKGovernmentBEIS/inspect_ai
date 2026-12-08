@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Literal, TypeAlias
 
-from inspect_ai._util.constants import DEFAULT_MAX_TOKENS
+from .._openai_models import openai_gpt_version
 
 # --- how a family takes `reasoning_effort` -------------------------------------
 
@@ -22,6 +22,11 @@ class ClaudeThinking:
 @dataclass(frozen=True)
 class EffortField:
     """A `reasoning_effort` request field that takes `low`, `medium` or `high`."""
+
+
+@dataclass(frozen=True)
+class GPTReasoning:
+    """OpenAI GPT's `reasoning.effort`, whose accepted levels depend on the model."""
 
 
 @dataclass(frozen=True)
@@ -40,7 +45,9 @@ class NoEffort:
     """Whether `none` is what the model does anyway, so it needs no warning."""
 
 
-Effort: TypeAlias = ClaudeThinking | EffortField | NovaReasoningConfig | NoEffort
+Effort: TypeAlias = (
+    ClaudeThinking | EffortField | GPTReasoning | NovaReasoningConfig | NoEffort
+)
 
 
 # --- what a family supports -----------------------------------------------------
@@ -52,11 +59,21 @@ class BedrockFamily:
 
     effort: Effort
 
-    max_tokens: int | None = DEFAULT_MAX_TOKENS
-    """Default `max_tokens`. None sends no limit."""
+    max_tokens: int | None = None
+    """Default `max_tokens`.
 
-    read_timeout: int = 60
-    """Seconds to wait for a response. Converse sends nothing until generation finishes."""
+    None sends no limit, and Bedrock applies its own default for the model.
+    No one number suits every family: the output limits Bedrock enforces run
+    from 2,048 to over a million tokens, and it rejects a request above the
+    model's.
+    """
+
+    read_timeout: int = 900
+    """Seconds to wait for a response.
+
+    Converse sends nothing until generation finishes, and a response of 8,000
+    to 19,000 tokens took 80 to 230 seconds across six families in testing.
+    """
 
     long_read_timeout: int | None = None
     """The read timeout for a request whose `max_tokens` is above 4,096, if longer."""
@@ -81,6 +98,12 @@ class BedrockFamily:
     top_k: Literal["top_k", "inference_config"] = "top_k"
     """Where `top_k` goes in the additional model request fields."""
 
+    sampling_params: bool = True
+    """Whether the family takes `temperature`, `top_p` and `top_k`."""
+
+    stop_seqs: bool = True
+    """Whether the family takes stop sequences."""
+
 
 _NO_EFFORT_SETTING = NoEffort(
     "bedrock model '{model}': the bedrock provider has no 'reasoning_effort' "
@@ -93,13 +116,27 @@ _NO_EFFORT_SETTING = NoEffort(
 UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
 """A family the provider knows nothing about: every setting at its default."""
 
-GPT_OSS = BedrockFamily(EffortField())
+# GPT-OSS reasons, and Bedrock's own default of 4,096 tokens stops it before
+# it answers. The models accept 128,000 or more. Converse rejects
+# `stopSequences` for all of them, the safeguard models included.
+GPT_OSS = BedrockFamily(EffortField(), max_tokens=64_000, stop_seqs=False)
+# GPT reasons by default. With no limit sent, as on the `openai` provider,
+# Bedrock lets it run to its maximum. A 30,000-token response took about 220s
+# in testing, so the 128,000-token maximum would take about 940s.
+# Converse rejects `temperature`, `topP` and `stopSequences` for every GPT
+# model at any effort. GPT-5.6 and later reject `top_k`; GPT-5.4 and 5.5
+# ignore it, as they do any field they don't know.
+GPT = BedrockFamily(
+    GPTReasoning(), read_timeout=1800, sampling_params=False, stop_seqs=False
+)
 
-# Claude writes about 90 tokens per second, so more than about 4,096 output
-# tokens outlasts botocore's 60s default. AWS recommends 3,600s for Claude.
-# Its default `max_tokens` comes from the release (`max_tokens_for_config`).
+# Claude writes about 90 tokens per second, so a request for 4,096 tokens or
+# fewer finishes inside botocore's 60s default, and a hung one fails sooner.
+# AWS recommends 3,600s for longer Claude requests. Claude's default
+# `max_tokens` comes from the release (`max_tokens_for_config`).
 CLAUDE = BedrockFamily(
     ClaudeThinking(),
+    read_timeout=60,
     long_read_timeout=3600,
     prompt_cache=True,
     cache_tools=True,
@@ -108,7 +145,15 @@ CLAUDE = BedrockFamily(
 )
 CLAUDE_WITHOUT_PROMPT_CACHE = replace(CLAUDE, prompt_cache=False)
 
-NOVA = BedrockFamily(NovaReasoningConfig(), prompt_cache=True, top_k="inference_config")
+# Bedrock's own default for Nova is 1,000 to 2,000 tokens. The first Nova
+# models can output no more than 10,000, so that is the default for a Nova
+# name that doesn't say which it is (a prompt router, for example).
+NOVA = BedrockFamily(
+    NovaReasoningConfig(),
+    max_tokens=10_000,
+    prompt_cache=True,
+    top_k="inference_config",
+)
 # the first Nova models don't reason
 NOVA_1 = replace(
     NOVA,
@@ -117,18 +162,17 @@ NOVA_1 = replace(
         honors_none=True,
     ),
 )
+# Nova 2 reasons, and used 16,000 tokens at `medium` effort in testing. Nova 2
+# Lite accepts 65,535.
+NOVA_2 = replace(NOVA, max_tokens=32_000)
 
-# Ergo always reasons, so the provider default of 2048 stops it before it
-# answers. No limit is sent, as for OpenAI and Google models, and Bedrock
-# applies the model's 131,072-token maximum. A response of that size took
-# about 300s in testing.
+# Ergo always reasons. With no limit sent, Bedrock applies the model's
+# 131,072-token maximum. A response of that size took about 300s in testing.
 ERGO = BedrockFamily(
     NoEffort(
         "bedrock model '{model}' does not support 'reasoning_effort' over the "
         "Converse API; ignoring it."
     ),
-    max_tokens=None,
-    read_timeout=900,
     response_schema="text_format",
 )
 
@@ -136,6 +180,13 @@ LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
 LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
 MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+# AWS documents a default of 512 tokens for Llama 4, Mistral 7B and Mixtral,
+# and of 16 for Writer Palmyra X4 and X5. None could be tested, so each is
+# sent the most it can output.
+LLAMA_4 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+MISTRAL_7B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+MIXTRAL = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
+WRITER_PALMYRA = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
 
 # Claude models AWS documents as not supporting Converse prompt caching. Every
 # other Claude is assumed to support it, so a new release keeps caching
@@ -161,6 +212,9 @@ def bedrock_family(name: str) -> BedrockFamily:
     name = name.lower()
     if "gpt-oss" in name:
         return GPT_OSS
+    # Bedrock serves GPT-5.4 and later
+    if (openai_gpt_version(name) or (0, 0)) >= (5, 4):
+        return GPT
     if "claude" in name:
         if any(model in name for model in _CLAUDE_WITHOUT_PROMPT_CACHE):
             return CLAUDE_WITHOUT_PROMPT_CACHE
@@ -168,11 +222,21 @@ def bedrock_family(name: str) -> BedrockFamily:
     if "amazon.ergo" in name or "amazon/ergo" in name:
         return ERGO
     if "nova" in name:
-        return NOVA_1 if _NOVA_1.search(name) else NOVA
+        if _NOVA_1.search(name):
+            return NOVA_1
+        return NOVA_2 if "nova-2-" in name else NOVA
     if any(model in name for model in _LLAMA_3_8B_70B):
         return LLAMA_3_8B_70B
     if "llama3" in name or "llama-3" in name:
         return LLAMA_3
+    if "llama4" in name or "llama-4" in name:
+        return LLAMA_4
     if "mistral-large" in name:
         return MISTRAL_LARGE
+    if "mistral-7b" in name:
+        return MISTRAL_7B
+    if "mixtral" in name:
+        return MIXTRAL
+    if "palmyra-x4" in name or "palmyra-x5" in name:
+        return WRITER_PALMYRA
     return UNRECOGNIZED

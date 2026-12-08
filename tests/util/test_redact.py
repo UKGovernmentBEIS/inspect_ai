@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from inspect_ai._util.redact import (
+    fill_redacted,
     is_credential_name,
     is_redacted_url,
     redact_credentials,
@@ -142,3 +143,45 @@ def test_is_redacted_url() -> None:
     assert not is_redacted_url(f"https://model-test.invalid/v1?next=//{REDACTED}@x")
     assert not is_redacted_url(f"https://user:{REDACTED}@model-test.invalid/v1")
     assert not is_redacted_url(None)
+
+
+def test_fill_redacted() -> None:
+    logged = {
+        "auth_token": REDACTED,
+        "mask": REDACTED,
+        "region": "eu",
+        "default_headers": {"X-Api-Key": REDACTED, "X-Team": "evals"},
+        "password": "",
+        "auth": {"user": REDACTED, "verify": True, "realm": ""},
+        "cookie": [REDACTED, REDACTED],
+        "endpoints": [{"api_key": REDACTED}],
+        "sort_key": "name",
+    }
+    supplied = {
+        "AUTH_TOKEN": "a",
+        "mask": "m",
+        "region": "us",
+        "default_headers": {"x-api-key": "b", "X-Team": "other", "X-New-Key": "c"},
+        "password": "p",
+        "auth": {"user": "u", "verify": False, "realm": "other", "added": "x"},
+        "cookie": ["t1", "t2"],
+        "endpoints": [{"api_key": "k"}],
+        "sort_key": "date",
+        "new_token": "n",
+    }
+
+    # only a value that is the marker is taken, by its name whatever its case
+    # and whether or not the name is a credential's. Lists are not looked at.
+    assert fill_redacted(logged, supplied) == {
+        "auth_token": "a",
+        "mask": "m",
+        "region": "eu",
+        "default_headers": {"X-Api-Key": "b", "X-Team": "evals"},
+        "password": "",
+        "auth": {"user": "u", "verify": True, "realm": ""},
+        "cookie": [REDACTED, REDACTED],
+        "endpoints": [{"api_key": REDACTED}],
+        "sort_key": "name",
+    }
+    assert fill_redacted(logged, None) == logged
+    assert fill_redacted(logged, {"default_headers": "text", "auth": "text"}) == logged

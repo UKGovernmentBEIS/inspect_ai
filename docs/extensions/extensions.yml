@@ -346,3 +346,9 @@
     Parity-Aware Compute Evaluation for comparing multi-agent LLM solvers against compute-matched single-agent baselines. Reads Inspect logs (`pace import-logs --format inspect`), classifies the baseline rung (Categories A to D), audits a resource vector with six dimensions, computes token-equated independent sample pool sizes (`pace pool-size`), and exports a seven-field PACE Evaluation Card (`pace card --latex`).
   author: "[Seyed Mahmoud Sajjadi Mohammadabadi](https://github.com/mahmoudsajjadi)"
   categories: ["Analysis"]
+  
+- name: "[belay](https://github.com/Allexsen/belay/blob/main/python/README.md#using-belay-with-inspect)"
+  description: |
+    Checks that an agent left protected files alone (tests, graders, configs). A setup solver records the sandbox before the agent runs, and a scorer reports which protected files were modified, created or deleted by the end. No judge model.
+  author: "[Aleksi Svanidze](https://github.com/Allexsen)"
+  categories: ["Tooling"]
