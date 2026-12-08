@@ -192,8 +192,9 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
             try:
                 parsed = yaml.safe_load(value)
             except (yaml.YAMLError, ValueError, KeyError):
-                # PyYAML reads a tagged scalar with `int()`, `float()` or a
-                # bool lookup (`!!int x`), whose own errors quote the scalar
+                # PyYAML builds scalars with `int()`, `float()` and a bool
+                # lookup and does not wrap their errors, which quote a tagged
+                # scalar (`!!int x`)
                 parsed = None
     if not isinstance(parsed, dict):
         raise click.BadParameter(
@@ -220,7 +221,7 @@ def parse_extra_headers(value: str) -> dict[str, str]:
         raise click.BadParameter(
             "every header value must be a string (quote a value that is not, "
             "e.g. '{X-Retry: \"3\"}'; in the YAML form, put a space after "
-            "each colon).",
+            "the colon that follows each header name).",
             param_hint="--extra-headers",
         )
     return headers
