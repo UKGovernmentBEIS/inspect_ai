@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import json
 import os
@@ -284,12 +285,34 @@ class _FakeDaemon:
                 self.hung_exec_closed.set()
         elif path == "/v1.44/containers/broken/exec":
             await stream.send(_response(201, {"Id": "syserr"}))
+        elif path == "/v1.44/exec/chatty/start":
+            # output never stops, and stdin is never read
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n")
+            with contextlib.suppress(anyio.BrokenResourceError, OSError):
+                while True:
+                    await stream.send(_frame(1, b"."))
+                    await anyio.sleep(0)
+        elif path == "/v1.44/exec/sipping/start":
+            # stdin is read slowly, and there is no output
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n")
+            with contextlib.suppress(anyio.EndOfStream, anyio.BrokenResourceError):
+                while True:
+                    await received.receive(4096)
+                    await anyio.sleep(0)
         elif path == "/v1.44/exec/syserr/start":
             await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n")
             await stream.send(_frame(1, b"partial") + _frame(3, b"daemon failure"))
         elif path in (
             f"/v1.44/containers/{name}/exec"
-            for name in ("unread", "idle", "truncated", "badstream", "running")
+            for name in (
+                "unread",
+                "idle",
+                "truncated",
+                "badstream",
+                "running",
+                "chatty",
+                "sipping",
+            )
         ):
             await stream.send(_response(201, {"Id": path.split("/")[3]}))
         elif path == "/v1.44/containers/badcreate/exec":
@@ -674,6 +697,61 @@ async def test_engine_api_exec_cancel_closes_the_connection(
                 output_limit=4,
             )
         assert scope.cancelled_caught
+        with anyio.fail_after(5):
+            await daemon.hung_exec_closed.wait()
+
+
+@contextlib.contextmanager
+def _asyncio_callback_errors() -> Iterator[list[str]]:
+    """Messages of the errors asyncio would log from callbacks; none on trio."""
+    errors: list[str] = []
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        yield errors
+        return
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: errors.append(context["message"]))
+    try:
+        yield errors
+    finally:
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.parametrize("container", ["chatty", "sipping"])
+async def test_engine_api_exec_cancelled_by_another_task_logs_no_errors(
+    fake_daemon_socket: str, container: str
+) -> None:
+    # On asyncio, a task that cancels the exec runs before the readiness
+    # callbacks of the same loop iteration, so the race needs a socket that is
+    # ready as the exec is cancelled. A timer's cancellation runs after them.
+    async with _serving(fake_daemon_socket):
+        with _asyncio_callback_errors() as errors:
+            for attempt in range(20):
+                async with anyio.create_task_group() as tg:
+
+                    async def cancel_later(delay: float) -> None:
+                        await anyio.sleep(delay)
+                        tg.cancel_scope.cancel()
+
+                    tg.start_soon(cancel_later, 0.02 + attempt % 5 * 0.003)
+                    await _exec(fake_daemon_socket, container, b"x" * (16 << 20))
+                assert tg.cancel_scope.cancelled_caught
+    assert errors == []
+
+
+@pytest.mark.parametrize("shutdown_wakes", [True, False])
+async def test_engine_api_exec_cancel_during_a_blocked_write_is_prompt(
+    fake_daemon_socket: str, monkeypatch: pytest.MonkeyPatch, shutdown_wakes: bool
+) -> None:
+    if not shutdown_wakes:
+        monkeypatch.setattr(_engine_api, "_shut_down", lambda connection: None)
+        monkeypatch.setattr(_engine_api, "_SHUTDOWN_BACKSTOP", 0.2)
+    async with _serving(fake_daemon_socket) as daemon:
+        start = anyio.current_time()
+        with pytest.raises(TimeoutError), anyio.fail_after(0.3):
+            await _exec(fake_daemon_socket, "slow", b"x" * (16 << 20))
+        assert anyio.current_time() - start < 2
         with anyio.fail_after(5):
             await daemon.hung_exec_closed.wait()
 

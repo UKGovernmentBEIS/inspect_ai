@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import anyio
 from anyio.abc import SocketAttribute, SocketStream
+from anyio.lowlevel import checkpoint_if_cancelled
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from inspect_ai.util._subprocess import CircularByteBuffer, subprocess
@@ -36,6 +37,10 @@ _RECEIVE_BYTES = 64 * 1024
 # Polling for an exec's exit code after its output ends.
 _EXIT_CODE_POLL_INTERVAL = 0.05
 _EXIT_CODE_POLL_ATTEMPTS = 100
+
+# Seconds an exec's streams may run after a cancellation shuts the connection
+# down, before they are cancelled.
+_SHUTDOWN_BACKSTOP = 2.0
 
 # Header of a frame in the Engine API's multiplexed stream: stream type, three
 # zero bytes, and the payload length as a big-endian uint32.
@@ -457,28 +462,46 @@ async def _attach(
             if pending:
                 raise EngineAPIProtocolError("output ended inside a frame")
 
+        # Shielded so that a cancellation from outside shuts the socket down
+        # rather than cancelling a task that waits on it.
+        streaming_scope = anyio.CancelScope(shield=True)
+
+        async def shut_down_on_cancel() -> None:
+            try:
+                await anyio.sleep_forever()
+            finally:
+                _shut_down(connection)
+                # in case the shutdown does not wake the reader or the writer
+                streaming_scope.deadline = anyio.current_time() + _SHUTDOWN_BACKSTOP
+
         # Raised after the task group exits, so it is not wrapped in an
         # exception group.
         output_error: EngineAPIError | EngineAPIProtocolError | None = None
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(write_stdin)
-            try:
-                await read_output()
-            except (EngineAPIError, EngineAPIProtocolError) as ex:
-                output_error = ex
-            finally:
-                _stop_writing(connection)
-        if output_error is not None:
-            raise output_error
+        async with anyio.create_task_group() as watcher:
+            watcher.start_soon(shut_down_on_cancel)
+            with streaming_scope:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(write_stdin)
+                    try:
+                        await read_output()
+                    except (EngineAPIError, EngineAPIProtocolError) as ex:
+                        output_error = ex
+                    finally:
+                        _shut_down(connection)
+            watcher.cancel_scope.cancel()
+    # A cancellation from outside takes precedence over the output's error.
+    await checkpoint_if_cancelled()
+    if output_error is not None:
+        raise output_error
     return _Output(stdout.getvalue(), stderr.getvalue(), connection_reset)
 
 
-def _stop_writing(connection: SocketStream) -> None:
-    """End a stdin write that is waiting for the command to read.
+def _shut_down(connection: SocketStream) -> None:
+    """End a receive or stdin write that is waiting on the connection.
 
-    Shutting the socket down makes a waiting send fail with `EPIPE`. Cancelling
-    the send instead can make asyncio log `InvalidStateError`, when anyio's
-    writability callback is already queued for the cancelled future.
+    A waiting send fails with `EPIPE`, and a waiting receive ends. Cancelling
+    either instead can make asyncio log `InvalidStateError`, when anyio's
+    readiness callback is already queued for the cancelled future.
     """
     raw_socket = connection.extra(SocketAttribute.raw_socket)
     # Separate calls: macOS refuses `SHUT_RDWR`, and `SHUT_RD`, with ENOTCONN
