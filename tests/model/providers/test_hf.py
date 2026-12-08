@@ -1253,7 +1253,11 @@ def _patch_hf_loaders(
 
 
 def _repo_generation_config() -> Any:
-    from transformers import GenerationConfig
+    # unused-ignore is listed because the ignore is environment-dependent:
+    # it fires only when transformers is not installed.
+    from transformers import (  # type: ignore[import-not-found,import-untyped,unused-ignore]
+        GenerationConfig,
+    )
 
     return GenerationConfig(
         eos_token_id=2,
