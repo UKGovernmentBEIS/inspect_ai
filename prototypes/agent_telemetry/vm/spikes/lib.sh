@@ -93,9 +93,10 @@ def ev: to_entries | map(select(.value | type == "object" and has("process"))) |
 def kind: to_entries | map(select(.value | type == "object" and has("process"))) | .[0].key;
 def marker_of: [(.environment_variables[]? | select(.Key == "INSPECT_EXEC_ID") | .Value)] | first // "";
 def in_containers($id): ($id // "") as $id | $id != "" and any($containers[]; startswith($id));
-def relevant:
-  fromjson? | select((ev | .process | marker_of) as $m | ($m != "" and ($markers | index($m)))
-    or in_containers(ev | .process.docker) or in_containers(ev | .parent.docker));
+def is_relevant:
+  (ev | .process | marker_of) as $m | ($m != "" and ($markers | index($m)))
+    or in_containers(ev | .process.docker) or in_containers(ev | .parent.docker);
+def relevant: fromjson? | select(is_relevant);
 def ts_key($t):
   $t | capture("^(?<s>[^.Z]+)(\\.(?<f>[0-9]+))?Z$") | .s + "." + ((.f // "") + "000000000")[0:9];
 def short_id: if . == null or . == "" then "-" else (@base64d | split(":") | .[1:] | join(":")) end;

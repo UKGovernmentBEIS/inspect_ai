@@ -1,0 +1,33 @@
+# Records process creation with CLONE_PARENT from inside a container's PID namespace.
+# kernel_clone serves both clone and clone3, after the kernel has copied clone3's arguments.
+# runc's nsexec uses CLONE_PARENT on every exec, from the host PID namespace, so the namespace
+# selector excludes it in the kernel. A binary filter could be bypassed with a file at /usr/bin/runc.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: clone-parent
+spec:
+  kprobes:
+  - call: "kernel_clone"
+    syscall: false
+    return: true
+    args:
+    - index: 0
+      type: "uint64"
+      resolve: "flags"
+      label: "flags"
+    returnArg:
+      index: 0
+      type: "int"
+      label: "child_pid" # in the caller's PID namespace
+    selectors:
+    - matchArgs:
+      - index: 0
+        operator: "Mask"
+        values:
+        - "0x8000" # CLONE_PARENT
+      matchNamespaces:
+      - namespace: Pid
+        operator: NotIn
+        values:
+        - "host_ns"
