@@ -1,0 +1,23 @@
+{
+  "wire": "google-genai",
+  "case": "rate_limit",
+  "mode": "both",
+  "source": {
+    "kind": "incident",
+    "date": "2024-12-14",
+    "evidence": "https://github.com/googleapis/python-genai/issues/17: A user's report of a 429 from generate_content; the error body is quoted from the issue. A status error is sent before any response body, in either mode; the content type is the one the API sends with its errors (recorded model_length fixture)."
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "error": {
+        "code": 429,
+        "message": "Resource has been exhausted (e.g. check quota).",
+        "status": "RESOURCE_EXHAUSTED"
+      }
+    }
+  }
+}

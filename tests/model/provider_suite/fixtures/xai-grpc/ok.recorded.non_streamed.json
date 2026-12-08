@@ -1,0 +1,55 @@
+{
+  "wire": "xai-grpc",
+  "case": "ok",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-07",
+    "model": "grok-4.3",
+    "sdk_version": "xai-sdk 1.21.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "x-ratelimit-limit-tokens": "10000000",
+      "x-ratelimit-remaining-tokens": "9998519",
+      "x-ratelimit-limit-requests": "1800",
+      "x-ratelimit-remaining-requests": "1794",
+      "x-request-id": "fa5aad7d-bd5a-4e7f-ab70-04033063899f"
+    },
+    "grpc": {
+      "message": {
+        "id": "fa5aad7d-bd5a-4e7f-ab70-04033063899f",
+        "outputs": [
+          {
+            "finishReason": "REASON_STOP",
+            "message": {
+              "content": "Hello!",
+              "role": "ROLE_ASSISTANT",
+              "reasoningContent": "Preparing a short greeting.",
+              "encryptedContent": "8XDJft55Z27Jj93B17RRgD3IE4hNAiMgTpN5cVmYJjC29X5+JCBUpyfv89o9Vh7wmTjVTKdIz5u6Zj4fBuh4B2KM4uPnvx7gSW/hagpd+Ktg5Hx+ZIQJU64N13W0CQt5wbUIpPkh+Ej1dyBj7pWVbGdhLqxjhKSGg9SFDBISIbYjZOwk3e6BnX5jmfxBD/39Camd1Pn3fKp7ILJS2D2NBaxzNzkRkJfhhvAkYrOrFOWLUrKW0W4vpaZnNZ/uBgzIC44oyf7m4nmvYNhM2MPyL5cyMOFcsdZLuRDLWZcbxJHpnp+VWAFbE5K08OawvmeoFp5Hl2ymag5q2nHleXSayGTkOShneizV0dc8lxFb38gXCUq8L7MEGMHXJiFNoCLtyOv/LmHwqZOsfVaESNgikS9txmi9vGHu8APj5gNo4eJMap1Uonbm7WaIlfs/cMQYcD0pI6u1Ufx8dkgpIYPslkmtNPl7MIH0U/oj1HLcigs6hg5TDgknAzSZz2sLOclGnGhDhzk5WMXkNqNWb3TpSxeFD4bo23Vqk+eIrZCcBnSRa9ZKBXtZQRNlVL4Jv/y0QvaVHB1s2LaovnRGsIftdygmcF77nATtDBY4DaeXZPzBfRtpwTlvciTFqR8lDMbfJFk+NX2Os/xb1eKaBM8pKkXaBNrTGnc6TfCIQ9UdI6CmWRcVCYriN/5NMf/MP3b7aPpUdNIwn8qGEnRCOSK2sExPZ9xBtsDad4yP5c/FKiZx37n0UnupaXdaieg4LheLLI2fdcxB92Z56mzQLeVluLuYDgbtP+tsX1XSoNONrLg7BBVcl8DoUM3GGB1wNJwjJwSvmVd+lOj6PndSwiDli0gzvH/uo1hUdo4x8dnMHyllNUi9P3Zt7lK8PmO1eVr3UyaPSNy7WwyN7OdlmnzHLz0y2eIaPlrKchTWndlvJZu4mxQnQfUhWAhn836BYiboIKV4yOlAS9hrEPz/q4qCOyDUGBpuCI3mwQ5MpNiPvNlfhxVA9tYdHUJvZfIchCaCzVBEZUolJMKWkwCnf6dsGLj47Vgl22aGNxbjT8j+qC83t6lXhEfHSi7vEdkA7PSCsWMfApeAeFxMvIqHF0fJwzaSkXS2UI8SN9mBpmZ7R/YbO/1ihpl0j+z9gbeeuXFOfP8CtzPC+CHTsRCboLqpsOIPcjgzpYg9Lvs"
+            }
+          }
+        ],
+        "created": "2026-12-07T17:23:34.176004950Z",
+        "model": "grok-4.3",
+        "systemFingerprint": "fp_eb3c003fc66c14ed",
+        "usage": {
+          "completionTokens": 2,
+          "promptTokens": 198,
+          "totalTokens": 374,
+          "promptTextTokens": 198,
+          "reasoningTokens": 174,
+          "cachedPromptTextTokens": 128,
+          "costInUsdTicks": "5531000"
+        },
+        "settings": {
+          "parallelToolCalls": true,
+          "reasoningEffort": "EFFORT_LOW",
+          "temperature": 0.7,
+          "topP": 0.95
+        }
+      }
+    }
+  }
+}

@@ -1,11 +1,22 @@
 import pytest
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ScoreEvent
 from inspect_ai.log import EvalLog
-from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
+from inspect_ai.model import ChatMessageTool, ChatMessageUser, ModelOutput, get_model
 from inspect_ai.model._model_output import ModelUsage
-from inspect_ai.scorer import Score, Scorer, Target, accuracy, includes, scorer
+from inspect_ai.scorer import (
+    CORRECT,
+    INCORRECT,
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    includes,
+    match,
+    scorer,
+)
 from inspect_ai.solver import Solver, TaskState, basic_agent, solver, system_message
 from inspect_ai.solver._solver import Generate
 from inspect_ai.tool import Tool, tool
@@ -359,6 +370,70 @@ def test_basic_agent_accepts_tuple_init():
     log = eval(task, model)[0]
 
     assert log.status == "success"
+
+
+@pytest.mark.parametrize(
+    "same_turn",
+    [pytest.param(False, id="next-turn"), pytest.param(True, id="same-turn")],
+)
+async def test_basic_agent_accepts_valid_submit_after_failed_submit(
+    same_turn: bool,
+) -> None:
+    model_name = "mockllm/model"
+    invalid = ModelOutput.for_tool_call(model_name, "submit", {})
+    valid = ModelOutput.for_tool_call(model_name, "submit", {"answer": "Paris"})
+    if same_turn:
+        assert invalid.message.tool_calls and valid.message.tool_calls
+        invalid.message.tool_calls.extend(valid.message.tool_calls)
+        outputs = [invalid]
+    else:
+        outputs = [invalid, valid]
+
+    task = Task(
+        dataset=[Sample(input="What is the capital of France?", target="Paris")],
+        solver=basic_agent(),
+        scorer=match(),
+    )
+    model = get_model(model_name, custom_outputs=outputs)
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.scores
+    assert sample.scores["match"].value == CORRECT
+    assert sample.output.completion == "Paris"
+    tool_messages = [m for m in sample.messages if isinstance(m, ChatMessageTool)]
+    assert [m.error.type if m.error else None for m in tool_messages] == [
+        "parsing",
+        None,
+    ]
+    assert sum(event.event == "model" for event in sample.events) == len(outputs)
+
+
+async def test_basic_agent_failed_submit_does_not_consume_attempt() -> None:
+    task = Task(
+        dataset=[Sample(input="What is the capital of France?", target="Paris")],
+        solver=basic_agent(max_attempts=2),
+        scorer=match(),
+    )
+    model_name = "mockllm/model"
+    model = get_model(
+        model_name,
+        custom_outputs=[
+            ModelOutput.for_tool_call(model_name, "submit", arguments)
+            for arguments in ({}, {"answer": "London"}, {"answer": "Paris"})
+        ],
+    )
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.scores
+    assert sample.scores["match"].value == CORRECT
+    assert sample.output.completion == "Paris"
+    assert [
+        event.score.value for event in sample.events if isinstance(event, ScoreEvent)
+    ] == [INCORRECT, CORRECT]
 
 
 if __name__ == "__main__":

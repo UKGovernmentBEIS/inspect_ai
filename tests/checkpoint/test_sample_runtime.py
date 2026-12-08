@@ -289,8 +289,11 @@ async def test_scoring_resume_does_not_seed_working_enforcement() -> None:
 
 async def test_over_working_limit_raises_on_check() -> None:
     """A normal resume over the working budget reports it at hydrate, not ~1s later."""
-    with working_limit(30.0), pytest.raises(LimitExceededError) as exc_info:
-        restore_sample_runtime({"working_elapsed": 45.0}, check=True)
+    with working_limit(30.0):
+        with pytest.raises(LimitExceededError) as exc_info:
+            restore_sample_runtime({"working_elapsed": 45.0}, check=True)
+        # the once-a-second monitor finds nothing to cancel the sample for
+        assert working_limit_exceeded() is None
     assert exc_info.value.type == "working"
 
 
@@ -360,11 +363,26 @@ async def test_scoring_resume_retune_does_not_rearm_spent_deadline() -> None:
         reset_sample_limit_overrides()
 
 
-async def test_resume_arms_time_deadline_when_over_budget() -> None:
-    """A normal resume over the time budget is still cancelled."""
+async def test_resume_over_time_budget_raises_and_arms_nothing() -> None:
+    """A normal resume over the time budget reports it at hydrate.
+
+    Arming the spent deadline would cancel the sample at its next await,
+    which can come before the agent has restored its state.
+    """
+    with time_limit(30) as limit:
+        with pytest.raises(LimitExceededError) as exc_info:
+            restore_sample_runtime({"time_elapsed": 45.0}, check=True)
+        assert exc_info.value.type == "time"
+        # an armed deadline would cancel the scope here
+        await anyio.sleep(0.05)
+        assert limit.usage == pytest.approx(45.0, abs=0.5)
+
+
+async def test_resume_within_time_budget_has_only_what_is_left() -> None:
+    """A normal resume charges the prior attempt against the deadline."""
     with pytest.raises(LimitExceededError) as exc_info:
         with time_limit(30):
-            restore_sample_runtime({"time_elapsed": 45.0}, check=True)
+            restore_sample_runtime({"time_elapsed": 29.95}, check=True)
             await anyio.sleep(1)
     assert exc_info.value.type == "time"
 
