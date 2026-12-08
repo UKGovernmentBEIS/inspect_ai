@@ -250,6 +250,23 @@ def test_server_tools(
 
 
 @pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-1", False),
+        ("claude-sonnet-4-5", False),
+        ("claude-haiku-4-5", False),
+        ("claude-sonnet-4-6", True),
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-saga-5", True),
+        ("claude-opus-6", False),
+    ],
+)
+def test_memory_on_bedrock(name: str, expected: bool) -> None:
+    assert named_claude_capabilities(name).memory_on_bedrock is expected
+
+
+@pytest.mark.parametrize(
     "name",
     [
         "claude-opus-6",

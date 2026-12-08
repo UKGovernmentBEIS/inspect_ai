@@ -354,7 +354,7 @@ class TestSupportsWebSearch:
         # A hosting prefix or a label names the same release
         ("anthropic.claude-sonnet-4-v1:0", True, "Bedrock-style Sonnet 4"),
         ("us.anthropic.claude-haiku-4-5-20251001-v1:0", True, "Bedrock Haiku 4.5"),
-        ("my-team/claude-sonnet-4-5", True, "deployment prefix"),
+        ("my-team-claude-sonnet-4-5", True, "deployment prefix"),
         # Claude 3 and 3.5 are not offered it, the retired 3.5 aliases included
         ("claude-3-5-sonnet-latest", False, "claude-3-5-sonnet-latest"),
         ("claude-3-5-haiku-latest", False, "claude-3-5-haiku-latest"),

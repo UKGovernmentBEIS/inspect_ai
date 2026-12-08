@@ -2658,7 +2658,8 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            if self.claude_capabilities().memory:
+            caps = self.claude_capabilities()
+            if caps.memory_on_bedrock if self.is_bedrock() else caps.memory:
                 return BetaMemoryTool20250818Param(
                     type="memory_20250818",
                     name="memory",

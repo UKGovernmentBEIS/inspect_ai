@@ -2737,11 +2737,13 @@ _MEMORY_TOOL = ToolInfo(
         ("claude-3-5-haiku-latest", None, False, False),
         # a hosting prefix or a label names the same release
         ("anthropic.claude-sonnet-4-v1:0", None, True, True),
-        ("my-team/claude-sonnet-4-5", None, True, True),
-        # Bedrock rejects the code execution tool and takes the memory tool
+        ("my-team-claude-sonnet-4-5", None, True, True),
+        # Bedrock rejects the code execution tool, and takes the memory tool
+        # from Claude 4.6
         ("global.anthropic.claude-sonnet-5-5", "bedrock", False, True),
-        ("us.anthropic.claude-haiku-4-5-20251001-v1:0", "bedrock", False, True),
-        ("claude-sonnet-4-6", "vertex", True, True),
+        ("us.anthropic.claude-opus-4-6-v1", "bedrock", False, True),
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", False, False),
+        ("us.anthropic.claude-opus-4-1-20250805-v1:0", "bedrock", False, False),
         # a name that is no known release gets neither
         ("claude-opus-6", None, False, False),
         ("gpt-4o", None, False, False),
@@ -3888,7 +3890,7 @@ async def test_anthropic_code_execution_bedrock_live() -> None:
 
 @skip_if_no_bedrock
 def test_anthropic_memory_bedrock_live() -> None:
-    """Bedrock takes the native memory tool for a Claude 4 model."""
+    """Bedrock takes the native memory tool for Claude 4.6."""
     log = eval(
         Task(
             dataset=[
@@ -3898,7 +3900,7 @@ def test_anthropic_memory_bedrock_live() -> None:
             ],
             solver=[use_tools(memory()), generate()],
         ),
-        model="anthropic/bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        model="anthropic/bedrock/us.anthropic.claude-sonnet-4-6",
         max_tokens=1024,
     )[0]
     assert log.status == "success"

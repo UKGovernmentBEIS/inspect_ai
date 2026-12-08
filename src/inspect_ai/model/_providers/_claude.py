@@ -285,6 +285,13 @@ class ClaudeCapabilities:
     memory: bool = False
     """Whether the model takes the memory tool."""
 
+    memory_on_bedrock: bool = False
+    """Whether Bedrock takes the memory tool for the model.
+
+    Verified live for 4.6 and later. AWS documents that Sonnet 4.5 and Opus
+    4.1 reject it.
+    """
+
     mid_conversation_system: bool = False
     """Whether the model takes a `system` message after the first turn."""
 
@@ -349,6 +356,7 @@ _CLAUDE_4_6 = replace(
     computer=_COMPUTER_2025_11,
     context_1m=True,
     web_search_filtering=True,
+    memory_on_bedrock=True,
 )
 # 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
