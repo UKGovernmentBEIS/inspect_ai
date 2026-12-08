@@ -11,13 +11,14 @@ connection, which httpx does not support.
 
 import json
 import os
+import socket
 import struct
 from logging import getLogger
 from typing import Any, Literal, NamedTuple
 from urllib.parse import quote
 
 import anyio
-from anyio.abc import SocketStream
+from anyio.abc import SocketAttribute, SocketStream
 from anyio.streams.buffered import BufferedByteReceiveStream
 
 from inspect_ai.util._subprocess import CircularByteBuffer, subprocess
@@ -356,7 +357,8 @@ async def exec_in_container(
                 await read_output()
             except EngineAPIError as ex:
                 output_error = ex
-            tg.cancel_scope.cancel()
+            finally:
+                _stop_writing(connection)
         if output_error is not None:
             raise output_error
 
@@ -368,6 +370,24 @@ async def exec_in_container(
         pid=pid,
         exec_id=exec_id,
     )
+
+
+def _stop_writing(connection: SocketStream) -> None:
+    """End a stdin write that is waiting for the command to read.
+
+    Shutting the socket down makes a waiting send fail with `EPIPE`. Cancelling
+    the send instead can make asyncio log `InvalidStateError`, when anyio's
+    writability callback is already queued for the cancelled future.
+    """
+    raw_socket = connection.extra(SocketAttribute.raw_socket)
+    # Separate calls: macOS refuses `SHUT_RDWR`, and `SHUT_RD`, with ENOTCONN
+    # once the daemon has ended the output. Linux wakes the writer only when
+    # both directions are shut down.
+    for how in (socket.SHUT_WR, socket.SHUT_RD):
+        try:
+            raw_socket.shutdown(how)
+        except OSError:
+            pass
 
 
 class _ExitStatus(NamedTuple):

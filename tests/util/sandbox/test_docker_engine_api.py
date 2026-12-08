@@ -268,6 +268,27 @@ class _FakeDaemon:
         elif path == "/v1.44/exec/syserr/start":
             await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n")
             await stream.send(_frame(1, b"partial") + _frame(3, b"daemon failure"))
+        elif path in ("/v1.44/containers/unread/exec", "/v1.44/containers/idle/exec"):
+            await stream.send(_response(201, {"Id": path.split("/")[3]}))
+        elif path == "/v1.44/exec/unread/start":
+            # The command exits without reading stdin. This order makes the
+            # client's socket writable just after it reads the end of the output,
+            # while its stdin write is still waiting.
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n" + _frame(1, b"done"))
+            for _ in range(5):
+                await anyio.sleep(0)
+            await stream.send_eof()
+            with contextlib.suppress(anyio.EndOfStream, anyio.BrokenResourceError):
+                await stream.receive()
+        elif path == "/v1.44/exec/idle/start":
+            # the output ends, but the connection stays open and stdin unread
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n" + _frame(1, b"done"))
+            await stream.send_eof()
+            await anyio.sleep_forever()
+        elif path in ("/v1.44/exec/unread/json", "/v1.44/exec/idle/json"):
+            await stream.send(
+                _response(200, {"Running": False, "ExitCode": 0, "Pid": 7})
+            )
         elif path == "/v1.44/containers/missing/exec":
             await stream.send(_response(404, {"message": "No such container: missing"}))
         elif path == "/v1.44/exec/e1/start":
@@ -431,6 +452,44 @@ async def test_engine_api_exec_raises_daemon_errors_in_the_stream(
                 workdir=None,
                 output_limit=4,
             )
+
+
+async def test_engine_api_exec_unread_stdin_raises_no_callback_errors(
+    fake_daemon_socket: str,
+) -> None:
+    # anyio's test runner fails the test if an asyncio callback raises, such as
+    # an InvalidStateError from a cancelled wait for the socket to be writable.
+    async with _serving(fake_daemon_socket):
+        for _ in range(20):
+            result = await exec_in_container(
+                fake_daemon_socket,
+                "unread",
+                ["true"],
+                input=b"x" * (8 << 20),
+                env=None,
+                user=None,
+                workdir=None,
+                output_limit=1024,
+            )
+            assert result.stdout == b"done"
+
+
+async def test_engine_api_exec_ends_when_stdin_is_never_read(
+    fake_daemon_socket: str,
+) -> None:
+    async with _serving(fake_daemon_socket):
+        with anyio.fail_after(10):
+            result = await exec_in_container(
+                fake_daemon_socket,
+                "idle",
+                ["true"],
+                input=b"x" * (8 << 20),
+                env=None,
+                user=None,
+                workdir=None,
+                output_limit=1024,
+            )
+    assert result.stdout == b"done"
 
 
 async def test_engine_api_find_container_picks_lowest_number(
