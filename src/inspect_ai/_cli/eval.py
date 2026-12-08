@@ -43,6 +43,7 @@ from inspect_ai._util.file import filesystem
 from inspect_ai._util.generate_config_args import (
     _parse_adaptive_connections_cli,
     config_from_locals,
+    parse_extra_headers,
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
@@ -471,7 +472,6 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--sentinel",
         type=str,
         envvar="INSPECT_EVAL_SENTINEL",
-        hidden=True,
         help="Config file or registered protocol name of the monitors and protocols that watch the agent's steps (requires inspect_sentinel).",
     )
     @click.option(
@@ -480,7 +480,6 @@ def eval_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         multiple=True,
         type=str,
         envvar="INSPECT_EVAL_SENTINEL_ARGS",
-        hidden=True,
         help="One or more arguments for the registered monitor or protocol named by --sentinel (e.g. --sentinel-arg key=value).",
     )
     @click.option(
@@ -2823,6 +2822,31 @@ def parse_comma_separated(value: str | None) -> list[str] | None:
     hidden=True,
     help="Whether to look for a sentinel sidecar behind each model's proxy, as for eval. Defaults to what the log records.",
 )
+# `-M`, `--extra-headers` and `--model-role` take credentials. A retry sends
+# them to the model endpoint recorded in the log, and a log can come from
+# someone else, so they are sent only when passed: none is read from the
+# environment. `allow_from_autoenv=False` turns off the variable names Click
+# derives from the root's `INSPECT` prefix.
+@click.option(
+    "-M",
+    multiple=True,
+    type=str,
+    allow_from_autoenv=False,
+    help="Values for model arguments the log has redacted (e.g. -M auth_token=value). Other arguments are not added or changed.",
+)
+@click.option(
+    "--extra-headers",
+    type=str,
+    allow_from_autoenv=False,
+    help="Values for request headers the log has redacted, as a JSON or YAML mapping. Other headers are not added or changed.",
+)
+@click.option(
+    "--model-role",
+    multiple=True,
+    type=str,
+    allow_from_autoenv=False,
+    help='Values for headers and model arguments the log has redacted in a model role, e.g. --model-role grader="{model: openai/gpt-6-luna, extra_headers: {X-Api-Key: value}}". Nothing else about the role is changed. Not supported for a role with more than one model.',
+)
 @scanner_options
 @common_options
 def eval_retry_command(
@@ -2864,6 +2888,9 @@ def eval_retry_command(
     incomplete_max: float | None,
     model_cost_config: str | None,
     sentinel_proxy: SentinelProxy | None,
+    m: tuple[str, ...] | None,
+    extra_headers: str | None,
+    model_role: tuple[str, ...] | None,
     scanner: str | None,
     scanner_arg: tuple[str, ...] | None,
     scans: str | None,
@@ -2885,6 +2912,9 @@ def eval_retry_command(
     an `hf/` task the Hugging Face repo it names, whose `eval.yaml` chooses the
     dataset and the solver and scorer arguments) and uses the model endpoint,
     sandbox and other settings recorded in it. Only run it on logs you trust.
+
+    `-M`, `--extra-headers` and `--model-role` are not read from environment
+    variables.
 
     Monitor a running eval from another shell with `inspect ctl`
     (see `inspect ctl --help`).
@@ -3021,6 +3051,11 @@ def eval_retry_command(
                 incomplete_max=incomplete_max,
                 model_cost_config=model_cost_config,
                 sentinel_proxy=sentinel_proxy,
+                extra_headers=(
+                    parse_extra_headers(extra_headers) if extra_headers else None
+                ),
+                model_args=parse_cli_config(m, None),
+                model_roles=parse_model_role_cli_args(model_role),
             )
 
         if json_output:

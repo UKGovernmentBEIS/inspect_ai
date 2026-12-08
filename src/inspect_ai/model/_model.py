@@ -108,7 +108,7 @@ from inspect_ai._util.working import (
     sample_working_time,
 )
 from inspect_ai.model._generate_overrides import generate_config_override_for_attempt
-from inspect_ai.model._retry import model_retry_config
+from inspect_ai.model._retry import AUTH_FAILURE_MAX_WAIT, model_retry_config
 from inspect_ai.tool import Tool, ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool
 from inspect_ai.tool._tool import ToolSource
@@ -121,6 +121,7 @@ from inspect_ai.util._limit import (
     UnmeteredCallError,
     check_limits,
     check_message_limit,
+    check_usage_reported,
     record_model_cost,
     record_model_usage,
     record_turn,
@@ -1580,9 +1581,11 @@ class Model:
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
+                    is_auth_failure=self.api.is_auth_failure,
                 ),
                 sample_waits=True,
                 wait=self.api.retry_wait(),
+                is_auth_failure=self.api.is_auth_failure,
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
@@ -1688,7 +1691,8 @@ class Model:
         Delegates to the model provider's native compaction API when available.
         Automatically tracks token usage and enforces token and cost limits.
         Once a token, cost or turn limit has been reached, the call is refused
-        before it reaches the provider. Compaction counts no turn.
+        before it reaches the provider. Compaction counts no turn. Under a
+        cost limit, compaction whose provider reports no usage fails.
 
         Args:
           input: Chat message input (if a `str` is passed it is converted to a `ChatUserMessage`).
@@ -1738,9 +1742,11 @@ class Model:
                     functools.partial(
                         log_model_retry,
                         qualified_model_name=self.api.qualified_model_name,
+                        is_auth_failure=self.api.is_auth_failure,
                     ),
                     sample_waits=True,
                     wait=self.api.retry_wait(),
+                    is_auth_failure=self.api.is_auth_failure,
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
@@ -1765,6 +1771,8 @@ class Model:
                     compacted_messages, usage = await _compact(input)
                 finally:
                     attempts.commit()
+
+            check_usage_reported(self, usage)
 
             # checked also without usage: a concurrent call may have taken a
             # limit past its budget
@@ -1921,9 +1929,11 @@ class Model:
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
+                    is_auth_failure=self.api.is_auth_failure,
                 ),
                 sample_waits=True,
                 wait=self.api.retry_wait(),
+                is_auth_failure=self.api.is_auth_failure,
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
@@ -2136,6 +2146,11 @@ class Model:
             # The error that the latest `send_again` raised, if it raised one.
             # It replaces the first send's error as the attempt's error.
             sent_again_error: Exception | None = None
+            # What the latest `send_again` returned: the provider's reply to a
+            # paused call, where a sidecar's refusal output is not one.
+            sent_again_result: list[
+                ModelOutput | tuple[ModelOutput | Exception, ModelCall]
+            ] = []
 
             async def send_again() -> (
                 ModelOutput | tuple[ModelOutput | Exception, ModelCall]
@@ -2146,6 +2161,7 @@ class Model:
                 # earlier send's error.
                 nonlocal sent_again_error
                 sent_again_error = None
+                sent_again_result.clear()
                 # An operator's hard pause holds this send, as it holds an
                 # attempt's first send, because a person may answer while the
                 # pause is in effect.
@@ -2158,12 +2174,15 @@ class Model:
                     # has already ended if the provider returned its error
                     # without raising it.
                     with contextlib.ExitStack() as resend_scope:
-                        return await send(
-                            resend_scope,
-                            anyio.CancelScope()
-                            if stream_idle_timeout is not None
-                            else None,
-                        )
+                        sent_again_result[:] = [
+                            await send(
+                                resend_scope,
+                                anyio.CancelScope()
+                                if stream_idle_timeout is not None
+                                else None,
+                            )
+                        ]
+                        return sent_again_result[0]
                 except Exception as ex:
                     sent_again_error = ex
                     raise
@@ -2172,6 +2191,8 @@ class Model:
                     # this send
                     attempts.last_attempt = (time_start, sample_clock())
 
+            # whether the output is the provider's reply, not a sidecar's
+            from_provider = True
             with (
                 trace_action(logger, "Model", f"generate ({str(self)})"),
                 contextlib.ExitStack() as attempt_scope,
@@ -2222,6 +2243,7 @@ class Model:
                         raise
                     stream_observer.discard_partial_output()
                     result = refused
+                    from_provider = _is_sent_again(refused, sent_again_result)
                 except anyio.get_cancelled_exc_class():
                     # Cancellation is a BaseException, so the handler above
                     # misses it — but the event must not stay pending forever
@@ -2276,6 +2298,7 @@ class Model:
                 )
                 if refused is not None:
                     stream_observer.discard_partial_output()
+                    from_provider = _is_sent_again(refused, sent_again_result)
                     if isinstance(refused, tuple):
                         # The paused call's result, with the `ModelCall` of
                         # the send that returned it. The attempt ends when
@@ -2312,6 +2335,14 @@ class Model:
                     status_code=status_code_of(output),
                     provider_message=str(output),
                 ) from output
+
+            if from_provider:
+                try:
+                    check_usage_reported(self, output.usage, output._rejection)
+                except UnmeteredCallError as ex:
+                    stream_observer.discard_partial_output()
+                    complete(ex, call)
+                    raise
 
             output = derive_recorded_functions(output)
 
@@ -2414,7 +2445,8 @@ class Model:
         return model_output, event
 
     def should_retry(self, ex: BaseException) -> bool:
-        # refused before its request was sent, and refused again on a retry
+        # a call a cost limit cannot meter: refused before dispatch, or a
+        # reply without usage
         if isinstance(ex, UnmeteredCallError):
             return False
         # `str(self)` requires registry info, which a hand-constructed
@@ -2628,11 +2660,14 @@ class Model:
         # merge passed config
         return base_config.merge(config or GenerateConfig())
 
-    def _refuse_redacted_credentials(self, config: GenerateConfig) -> None:
+    def _refuse_redacted_credentials(
+        self, config: GenerateConfig, hint: str = ""
+    ) -> None:
         """Refuse to send requests with redacted credentials.
 
         Args:
             config: The config a request would be sent with.
+            hint: How to supply the credentials, added to the error.
 
         Raises:
             PrerequisiteError: If the config's `extra_headers`, or the base URL
@@ -2650,7 +2685,7 @@ class Model:
             names = ", ".join(dict.fromkeys(redacted))
             raise PrerequisiteError(
                 f"Model '{self}' can't send requests: its credentials are redacted "
-                f"({names}). Eval logs don't record credentials."
+                f"({names}). Eval logs don't record credentials.{hint}"
             )
 
     def _record_model_interaction(
@@ -2968,6 +3003,14 @@ async def _refused_or_complete(
         if isinstance(event, ModelEvent) and event.pending:
             complete_with_error()
         raise
+
+
+def _is_sent_again(
+    refused: ModelOutput | tuple[ModelOutput | Exception, ModelCall],
+    sent_again_result: list[ModelOutput | tuple[ModelOutput | Exception, ModelCall]],
+) -> bool:
+    """Whether a sidecar's result for a failed attempt is the provider's reply to a resend of a paused call, rather than a refusal output the sidecar produced."""
+    return bool(sent_again_result) and refused is sent_again_result[0]
 
 
 def _bridged() -> bool:
@@ -3682,6 +3725,7 @@ async def log_model_retry(
     model_name: str,
     retry_state: RetryCallState,
     qualified_model_name: str | None = None,
+    is_auth_failure: Callable[[Exception], bool] | None = None,
 ) -> None:
     from inspect_ai._util.retry import (
         retry_error_summary,
@@ -3703,7 +3747,15 @@ async def log_model_retry(
                 f" [{view.output_tokens_per_second:,.0f} out-tok/s, "
                 f"{view.retry_waits_active} in backoff]"
             )
-    level = logging.WARNING if retry_state.upcoming_sleep >= (60 * 20) else HTTP
+    # a key that stays refused: its waits stop at their cap, so warn from there
+    ex = retry_state.outcome.exception() if retry_state.outcome else None
+    auth_failure = (
+        is_auth_failure is not None
+        and isinstance(ex, Exception)
+        and is_auth_failure(ex)
+    )
+    warn_from = AUTH_FAILURE_MAX_WAIT if auth_failure else 60 * 20
+    level = logging.WARNING if retry_state.upcoming_sleep >= warn_from else HTTP
     logger.log(
         level,
         f"{prefix}-> {model_name} retry {retry_state.attempt_number} "
