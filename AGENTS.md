@@ -211,14 +211,9 @@ This table lists common cases. The skill has the full list and takes precedence.
 | Agent code | `pytest --runslow --runapi tests/agent/` | Some tests need Docker or an OpenAI or Anthropic key |
 
 A provider change to error, stop-reason, streaming, retry or client-lifecycle
-handling also lands with a fixture in the offline provider suite
-(`tests/model/provider_suite/`), not only a bespoke unit test. The suite runs
-in plain `pytest` and in PR CI, with no keys. If a scenario covers the case,
-add the provider's response as a fixture on its wire, so that the cell fails
-before the fix and passes after it. If no scenario covers it, add a scenario
-row; every other provider then needs a fixture or a matrix entry. The
-suite's README says how to build a fixture and record an entry.
-Message-translation fixes are outside this rule.
+handling also lands with a fixture in the
+[offline provider suite](tests/model/provider_suite/README.md), not only a
+bespoke unit test. The README says what to add.
 
 `build_within_container.py` and `injectable_paths.txt` are in
 `src/inspect_ai/tool/_sandbox_tools_utils/`. Use the architecture of your
