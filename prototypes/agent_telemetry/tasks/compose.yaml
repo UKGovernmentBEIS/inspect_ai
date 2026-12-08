@@ -1,0 +1,10 @@
+# Sandbox for the scenario tasks: the prototype's agent image on a normal network, so curl and pip
+# reach the internet. Inspect builds the image on the Docker host when the task starts.
+services:
+  default:
+    image: agent-telemetry/agent:dev
+    build:
+      context: ../sandbox
+      dockerfile: agent.Dockerfile
+    command: ["sleep", "infinity"]
+    stop_grace_period: 1s
