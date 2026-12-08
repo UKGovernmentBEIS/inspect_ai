@@ -6,16 +6,20 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from test_helpers.sandbox import CannedSandbox
 
 from inspect_ai._telemetry import _registrations
 from inspect_ai._telemetry._context import ExecContext
 from inspect_ai._telemetry._ids import traceparent
 from inspect_ai._telemetry._settings import EXEC_REGISTRATIONS_ENV
+from inspect_ai.event._sandbox import SandboxEvent
+from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.util import ExecResult, SandboxTimeoutError
 from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker._engine_api import EngineExecResult
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.docker.util import ComposeProject
+from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
 from inspect_ai.util._span import current_span_id, span
 
 MARKER = re.compile(r"[0-9a-f]{32}")
@@ -221,3 +225,30 @@ async def test_a_callers_traceparent_is_kept(
     caller = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
     await sandbox().exec(["true"], env={"TRACEPARENT": caller})
     assert docker.envs[0]["TRACEPARENT"] == caller
+
+
+def sandbox_events(transcript: Transcript) -> list[SandboxEvent]:
+    return [e for e in transcript.events if isinstance(e, SandboxEvent)]
+
+
+async def test_sandbox_events_have_the_marker_and_pid(docker: FakeDocker) -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    await SandboxEnvironmentProxy(sandbox()).exec(["true"], env={"A": "1"})
+    (event,) = sandbox_events(transcript)
+    marker = docker.envs[0]["INSPECT_EXEC_ID"]
+    if docker.path == "api":
+        assert event.metadata == {"exec_marker": marker, "host_pid": 4242}
+    else:
+        assert event.metadata == {"exec_marker": marker}
+    # The marker is not one of the caller's options.
+    assert event.options == {"env": {"A": "1"}}
+
+
+async def test_other_providers_add_no_metadata() -> None:
+    transcript = Transcript()
+    init_transcript(transcript)
+    result = ExecResult(success=True, returncode=0, stdout="", stderr="")
+    await SandboxEnvironmentProxy(CannedSandbox.returning(result)).exec(["true"])
+    (event,) = sandbox_events(transcript)
+    assert event.metadata is None

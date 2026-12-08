@@ -9,6 +9,7 @@ from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
+from inspect_ai._telemetry._event_metadata import capture_exec_telemetry
 from inspect_ai._util.text import truncate_lines, truncate_string_to_bytes
 from inspect_ai._util.working import sandbox_exec_work, untracked_sandbox_execs
 from inspect_ai.util._subprocess import ExecResult
@@ -68,7 +69,7 @@ class SandboxEnvironmentProxy(SandboxEnvironment):
 
         # make call
         try:
-            with sandbox_exec_work():
+            with capture_exec_telemetry() as telemetry, sandbox_exec_work():
                 result = await self._sandbox.exec(**params)
         except SandboxTimeoutError:
             raise
@@ -105,6 +106,7 @@ class SandboxEnvironmentProxy(SandboxEnvironment):
                         else result.stdout
                     ),
                     completed=datetime.now(timezone.utc),
+                    metadata=telemetry.event_metadata(),
                 )
             )
 

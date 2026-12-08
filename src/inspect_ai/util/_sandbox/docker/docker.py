@@ -17,6 +17,7 @@ from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
 from inspect_ai._telemetry._context import current_exec_context
+from inspect_ai._telemetry._event_metadata import report_exec_telemetry
 from inspect_ai._telemetry._ids import (
     EXEC_MARKER_ENV,
     TRACEPARENT_ENV,
@@ -454,6 +455,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             exec_id=outcome.exec_id,
             container_id=outcome.container_id,
         )
+        report_exec_telemetry(marker, outcome.pid)
 
         # In-container timeouts return exit codes without triggering host retries.
         # Timeout exit codes vary by implementation:
