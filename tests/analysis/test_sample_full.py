@@ -51,10 +51,32 @@ def test_sample_full_inferred_from_path() -> None:
     assert SampleColumn("choices", path="choices")._full
     assert SampleColumn("choices", path="$.choices")._full
 
+    # Wildcard, slice, and filter selectors on full-only fields
+    assert SampleColumn("msg_contents", path="messages[*].content")._full
+    assert SampleColumn("msg_contents", path="$.messages[*].content")._full
+    assert SampleColumn("msg_contents", path=parse("$.messages[*].content"))._full
+    assert SampleColumn("msg_slice", path="messages[0:2].content")._full
+    assert SampleColumn("msg_slice", path="$.messages[0:2].content")._full
+    assert SampleColumn("msg_slice", path=parse("messages[0:2].content"))._full
+    assert SampleColumn(
+        "msg_filter", path='messages[?(@.role == "assistant")].content'
+    )._full
+    assert SampleColumn(
+        "msg_filter", path='$.messages[?(@.role == "assistant")].content'
+    )._full
+    assert SampleColumn(
+        "msg_filter", path=parse('$.messages[?(@.role == "assistant")].content')
+    )._full
+    assert SampleColumn("output_all", path="output.*")._full
+    assert SampleColumn("output_all", path="$.output.*")._full
+
     assert not SampleColumn("id", path="id")._full
     assert not SampleColumn("id", path=parse("id"))._full
     assert not SampleColumn("id", path="$.id")._full
     assert not SampleColumn("meta", path="$.metadata.foo")._full
+    assert not SampleColumn("meta_all", path="metadata[*]")._full
+    assert not SampleColumn("scores_pos", path="scores[?(@.value > 0)]")._full
+    assert not SampleColumn("input_slice", path="$.input[0:1]")._full
     assert not SampleColumn("error", path="error")._full
     assert not SampleColumn("limit", path="limit")._full
 
@@ -73,7 +95,21 @@ def test_sample_full_inferred_e2e(tmp_path: Path) -> None:
         columns=[
             SampleColumn("completion", path="$.output.completion"),
             SampleColumn("invalidated_by", path="invalidation.author"),
+            SampleColumn("msg_wildcard", path="$.messages[*].content"),
+            SampleColumn("msg_slice", path=parse("messages[0:2].content")),
+            SampleColumn(
+                "msg_filter",
+                path='$.messages[?(@.role == "assistant")].content',
+            ),
+            SampleColumn(
+                "msg_filter_parsed",
+                path=parse('messages[?(@.role == "assistant")].content'),
+            ),
         ],
     )
     assert df["completion"].iloc[0] == "Default output from mockllm/model"
     assert df["invalidated_by"].isna().iloc[0]
+    assert df["msg_wildcard"].iloc[0] == "Say hello"
+    assert df["msg_slice"].iloc[0] == "Say hello"
+    assert df["msg_filter"].iloc[0] == "Default output from mockllm/model"
+    assert df["msg_filter_parsed"].iloc[0] == "Default output from mockllm/model"
