@@ -117,9 +117,19 @@ def compute_log_metrics(log: EvalLog, resolved: LogMetrics) -> None:
                 )
             scores.append(sample_scores)
 
+    # Preserve planned total_samples when early stopping excluded samples from
+    # log.samples (eval_set() compares results.total_samples against planned).
+    total_samples = len(log.samples)
+    if (
+        log.results is not None
+        and log.results.early_stopping is not None
+        and log.results.early_stopping.early_stops
+    ):
+        total_samples = max(total_samples, log.results.total_samples)
+
     # Recompute
     results, reductions = eval_results(
-        samples=len(log.samples),
+        samples=total_samples,
         scores=scores,
         reducers=resolved.reducers,
         scorers=resolved.scorers,

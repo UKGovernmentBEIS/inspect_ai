@@ -124,6 +124,7 @@ from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
 from inspect_ai.tool._tool_info import REDACTED
 from inspect_ai.util import (
     ComposeConfig,
+    EarlyStop,
     SandboxEnvironment,
     SandboxEnvironmentConfigType,
     SandboxEnvironmentSpec,
@@ -2678,6 +2679,67 @@ def test_eval_set_selection_coverage_after_partial_log_recompute(
         None,
         sample_id=2,
     )
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_eval_set_reuses_early_stopped_log_after_recompute_metrics(
+    tmp_path: Path, log_format: str
+) -> None:
+    starts = 0
+
+    class StopEvenIds:
+        async def start_task(self, task: Any, samples: Any, epochs: int) -> str:
+            nonlocal starts
+            starts += 1
+            return "stop-even-ids"
+
+        async def schedule_sample(self, id: int | str, epoch: int) -> EarlyStop | None:
+            return (
+                EarlyStop(id=id, epoch=epoch)
+                if isinstance(id, int) and id % 2 == 0
+                else None
+            )
+
+        async def complete_sample(self, id: int | str, epoch: int, scores: Any) -> None:
+            pass
+
+        async def complete_task(self) -> dict[str, Any]:
+            return {}
+
+    @task
+    def early_stopping_task() -> Task:
+        return Task(
+            dataset=[Sample(id=i, input="hello", target="world") for i in range(1, 5)],
+            solver=identity_solver(),
+            scorer=exact(),
+            early_stopping=StopEvenIds(),
+        )
+
+    def run() -> EvalLog:
+        success, logs = eval_set(
+            early_stopping_task(),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            log_format=log_format,  # type: ignore[arg-type]
+            retry_attempts=1,
+        )
+        assert success and len(logs) == 1
+        return logs[0]
+
+    first = run()
+    assert starts == 1
+    log = read_eval_log(first.location)
+    assert log.results is not None and log.samples is not None
+    assert log.results.total_samples == 4
+    assert {sample.id for sample in log.samples} == {1, 3}
+
+    recompute_metrics(log)
+    assert log.results.total_samples == 4
+    write_eval_log(log, first.location)
+
+    second = run()
+    assert second.eval.eval_id == first.eval.eval_id
+    assert starts == 1
 
 
 @pytest.mark.parametrize(
