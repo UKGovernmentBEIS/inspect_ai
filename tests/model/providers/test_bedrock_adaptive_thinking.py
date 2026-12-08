@@ -58,6 +58,8 @@ CLAUDE_45 = "anthropic.claude-sonnet-4-5-20250929-v1:0"
 CLAUDE_37 = "anthropic.claude-3-7-sonnet-20250219-v1:0"
 CLAUDE_3_SONNET = "anthropic.claude-3-sonnet-20240229-v1:0"
 NOVA_2_LITE = "amazon.nova-2-lite-v1:0"
+# sent with a thinking budget, so Claude thinks again after a tool result
+_INTERLEAVED = {"anthropic_beta": ["interleaved-thinking-2025-05-14"]}
 GPT_OSS = "openai.gpt-oss-120b-1:0"
 
 
@@ -99,9 +101,13 @@ def test_claude_45_reasoning_tokens_emits_budget_tokens():
     api = _make_api(CLAUDE_45)
     config = GenerateConfig(reasoning_tokens=4096)
     fields = api.reasoning_config(config)
-    assert fields == {
-        "thinking": {"type": "enabled", "budget_tokens": 4096},
-    }
+    assert (
+        fields
+        == {
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+        }
+        | _INTERLEAVED
+    )
 
 
 def test_claude_46_reasoning_tokens_emits_budget_tokens():
@@ -109,9 +115,13 @@ def test_claude_46_reasoning_tokens_emits_budget_tokens():
     api = _make_api(CLAUDE_46_LIVE)
     config = GenerateConfig(reasoning_tokens=1024)
     fields = api.reasoning_config(config)
-    assert fields == {
-        "thinking": {"type": "enabled", "budget_tokens": 1024},
-    }
+    assert (
+        fields
+        == {
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        }
+        | _INTERLEAVED
+    )
 
 
 def test_claude_37_reasoning_tokens_emits_budget_tokens():
@@ -312,9 +322,10 @@ def test_no_thinking_on_claude_3():
 
 def test_thinking_on_4_5_with_reasoning_tokens():
     api = _make_api(CLAUDE_45)
-    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
-        "thinking": {"type": "enabled", "budget_tokens": 4096}
-    }
+    assert (
+        api.reasoning_config(GenerateConfig(reasoning_tokens=4096))
+        == {"thinking": {"type": "enabled", "budget_tokens": 4096}} | _INTERLEAVED
+    )
 
 
 def test_adaptive_thinking_from_4_6():
@@ -410,7 +421,10 @@ def test_claude_40_reasoning_tokens_not_promoted_to_adaptive():
     fields = _make_api(CLAUDE_40_OPUS).reasoning_config(
         GenerateConfig(reasoning_tokens=4096)
     )
-    assert fields == {"thinking": {"type": "enabled", "budget_tokens": 4096}}
+    assert (
+        fields
+        == {"thinking": {"type": "enabled", "budget_tokens": 4096}} | _INTERLEAVED
+    )
 
 
 # --- claude 5 (regression for #5931) ---------------------------------------
@@ -662,12 +676,11 @@ async def test_bedrock_forced_tool_choice_wiring(
 
 # --- thinking + tool use round trip (live) ---------------------------------
 #
-# AWS docs require the last assistant message's thinking block (with
-# signature) to be passed back during tool use, else "an error occurs".
-# The Bedrock provider replays Claude reasoning as `<think>` text
-# (`emulate_reasoning=True`) and `ConverseReasoningText` has no signature
-# field, so one might expect the second request of a tool loop to fail with
-# thinking actually enabled. Live runs show it works; these tests pin that.
+# Claude signs each thinking block. With a thinking budget it thinks again
+# after a tool result only if that block comes back signed and the request
+# opts into interleaved thinking. With adaptive thinking it thinks again
+# either way. Converse accepts a tool loop with the block left out or sent as
+# text, so a provider that drops it sees no error, only no thinking.
 
 from test_helpers.utils import skip_if_no_bedrock  # noqa: E402
 
@@ -785,6 +798,200 @@ async def test_bedrock_sonnet_5_5_forced_tool_choice_tool_round_trip():
     assert completion
 
 
+_SIGNED_THINKING = {
+    "reasoningContent": {"reasoningText": {"text": "plan", "signature": "sig-1"}}
+}
+_TOOL_USE = {"toolUse": {"toolUseId": "t1", "name": "get_weather", "input": {}}}
+
+
+async def _tool_loop_requests(
+    model_name: str,
+    config: GenerateConfig,
+    first_turn: list[dict],
+    tool_choice: ToolChoice = "auto",
+) -> list[dict]:
+    """The two Converse requests of a tool loop whose first response is `first_turn`."""
+    from typing import Any
+    from unittest.mock import patch
+
+    api = BedrockAPI(model_name=model_name, base_url=None)
+    requests: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        async def converse(self, **kwargs: Any) -> dict[str, Any]:
+            requests.append(kwargs)
+            content = first_turn if len(requests) == 1 else [{"text": "88F"}]
+            return {
+                "output": {"message": {"role": "assistant", "content": content}},
+                "stopReason": "tool_use" if len(requests) == 1 else "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+
+    class _FakeClientContext:
+        async def __aenter__(self) -> Any:
+            return _FakeClient()
+
+        async def __aexit__(self, *exc: Any) -> bool:
+            return False
+
+    user = ChatMessageUser(content="What's the weather in Paris?")
+    with patch.object(
+        api.session, "create_client", lambda *args, **kwargs: _FakeClientContext()
+    ):
+        result = await api.generate(
+            input=[user],
+            tools=[_weather_tool()],
+            tool_choice=tool_choice,
+            config=config,
+        )
+        assert isinstance(result, tuple)
+        first, _ = result
+        assert not isinstance(first, Exception)
+        tool_result = ChatMessageTool(
+            content="88F", tool_call_id="t1", function="get_weather"
+        )
+        await api.generate(
+            input=[user, first.message, tool_result],
+            tools=[_weather_tool()],
+            tool_choice="auto",
+            config=config,
+        )
+    return requests
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "model,config",
+    [
+        (CLAUDE_45, GenerateConfig(reasoning_effort="low")),
+        (CLAUDE_46, GenerateConfig(reasoning_tokens=2048)),
+        (CLAUDE_46, GenerateConfig(reasoning_effort="high")),
+        ("anthropic.claude-sonnet-5", GenerateConfig(reasoning_effort="high")),
+        # thinking off on this request: Converse still takes the signed block
+        (CLAUDE_45, GenerateConfig()),
+    ],
+)
+@pytest.mark.parametrize(
+    "thinking",
+    [
+        _SIGNED_THINKING,
+        # Claude 4.7 and later leave the text out unless asked for a summary
+        {"reasoningContent": {"reasoningText": {"text": "", "signature": "sig-1"}}},
+        {"reasoningContent": {"redactedContent": b"opaque"}},
+    ],
+)
+async def test_claude_tool_loop_sends_thinking_back_as_returned(
+    model: str, config: GenerateConfig, thinking: dict
+) -> None:
+    requests = await _tool_loop_requests(model, config, [thinking, _TOOL_USE])
+
+    sent = requests[1]["messages"][1]
+    assert sent["role"] == "assistant"
+    assert [c for c in sent["content"] if "cachePoint" not in c] == [
+        thinking,
+        _TOOL_USE,
+    ]
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "model,config,tool_choice,beta",
+    [
+        # a thinking budget needs the beta to think after a tool result
+        (CLAUDE_45, GenerateConfig(reasoning_effort="low"), "auto", True),
+        (CLAUDE_45, GenerateConfig(reasoning_tokens=2048), "auto", True),
+        (CLAUDE_40_OPUS, GenerateConfig(reasoning_tokens=2048), "auto", True),
+        (CLAUDE_46, GenerateConfig(reasoning_tokens=2048), "auto", True),
+        # adaptive thinking interleaves by itself
+        (CLAUDE_46, GenerateConfig(reasoning_effort="high"), "auto", False),
+        (CLAUDE_47, GenerateConfig(reasoning_tokens=2048), "auto", False),
+        ("anthropic.claude-sonnet-5", GenerateConfig(), "auto", False),
+        # not thinking
+        (CLAUDE_45, GenerateConfig(), "auto", False),
+        (CLAUDE_45, GenerateConfig(reasoning_effort="low"), "any", False),
+        # Claude 3.7 has no interleaved thinking
+        (CLAUDE_37, GenerateConfig(reasoning_tokens=2048), "auto", False),
+        # a name the table doesn't place may not take the beta
+        (
+            "anthropic.claude-saga-9-v1:0",
+            GenerateConfig(reasoning_tokens=2048),
+            "auto",
+            False,
+        ),
+    ],
+)
+async def test_claude_budget_thinking_opts_into_interleaved_thinking(
+    model: str, config: GenerateConfig, tool_choice: ToolChoice, beta: bool
+) -> None:
+    requests = await _tool_loop_requests(
+        model, config, [_SIGNED_THINKING, _TOOL_USE], tool_choice
+    )
+
+    fields = requests[0].get("additionalModelRequestFields") or {}
+    assert fields.get("anthropic_beta") == (
+        _INTERLEAVED["anthropic_beta"] if beta else None
+    )
+
+
+@skip_if_trio
+async def test_other_families_do_not_get_a_signature() -> None:
+    """Only Claude signs reasoning, and Nova takes the text alone."""
+    requests = await _tool_loop_requests(
+        NOVA_2_LITE,
+        GenerateConfig(reasoning_effort="low"),
+        [_SIGNED_THINKING, _TOOL_USE],
+    )
+
+    assert requests[1]["messages"][1]["content"][0] == {
+        "reasoningContent": {"reasoningText": {"text": "plan"}}
+    }
+    assert "anthropic_beta" not in requests[1]["additionalModelRequestFields"]
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
+@pytest.mark.parametrize(
+    "model_name,config",
+    [
+        (CLAUDE_45_LIVE, GenerateConfig(reasoning_effort="low")),
+        (CLAUDE_46_LIVE, GenerateConfig(reasoning_tokens=4000)),
+        (CLAUDE_46_LIVE, GenerateConfig(reasoning_effort="high")),
+    ],
+)
+async def test_bedrock_claude_thinks_after_a_tool_result(
+    model_name: str, config: GenerateConfig
+) -> None:
+    """The second request of a tool loop returns a thinking block."""
+    from inspect_ai._util.content import ContentReasoning
+
+    model = get_model(f"bedrock/{model_name}", config=config)
+    tool = ToolInfo(
+        name="secret_number",
+        description="Returns the secret number for a key.",
+        parameters=ToolParams(
+            properties={"key": ToolParam(type="string", description="The key")},
+            required=["key"],
+        ),
+    )
+    user = ChatMessageUser(
+        content="Call secret_number with key 'a'. Then, with the number N it "
+        "returns, find the smallest prime p greater than N such that p + 2 is "
+        "also prime, and tell me p. Do not guess."
+    )
+    first = await model.generate(input=[user], tools=[tool])
+    assert first.message.tool_calls, "model did not call the tool"
+    call = first.message.tool_calls[0]
+    tool_result = ChatMessageTool(
+        content="7919", tool_call_id=call.id, function=call.function
+    )
+    second = await model.generate(
+        input=[user, first.message, tool_result], tools=[tool]
+    )
+
+    assert any(isinstance(c, ContentReasoning) for c in second.message.content)
+
+
 # Ergo's reasoning comes back encrypted and replays as `redactedContent`, not
 # through the `<think>` emulation the Claude tests above exercise.
 @pytest.mark.anyio
@@ -880,9 +1087,8 @@ async def test_bedrock_response_schema_honoured_with_reasoning_effort():
 def test_reasoning_effort_before_claude_46_sends_a_budget(model: str):
     """Models that think with a budget get `reasoning_effort` as one (#5934)."""
     api = _make_api(model)
-    assert api.reasoning_config(GenerateConfig(reasoning_effort="high")) == {
-        "thinking": {"type": "enabled", "budget_tokens": 16000}
-    }
+    fields = api.reasoning_config(GenerateConfig(reasoning_effort="high"))
+    assert fields["thinking"] == {"type": "enabled", "budget_tokens": 16000}
 
 
 def test_reasoning_effort_budget_gets_room_in_max_tokens():
@@ -894,9 +1100,10 @@ def test_reasoning_effort_budget_gets_room_in_max_tokens():
 def test_reasoning_tokens_win_over_reasoning_effort_before_claude_46():
     api = _make_api(CLAUDE_45)
     config = GenerateConfig(reasoning_effort="high", reasoning_tokens=4096)
-    assert api.reasoning_config(config) == {
-        "thinking": {"type": "enabled", "budget_tokens": 4096}
-    }
+    assert (
+        api.reasoning_config(config)
+        == {"thinking": {"type": "enabled", "budget_tokens": 4096}} | _INTERLEAVED
+    )
 
 
 def _warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -916,9 +1123,10 @@ def test_reasoning_effort_budget_must_fit_under_max_tokens(
     """Converse rejects a budget that is not below `max_tokens`."""
     warnings = _warnings(monkeypatch)
     api = _make_api(CLAUDE_45)
-    assert api.reasoning_config(
-        GenerateConfig(reasoning_effort="high", max_tokens=16001)
-    ) == {"thinking": {"type": "enabled", "budget_tokens": 16000}}
+    assert (
+        api.reasoning_config(GenerateConfig(reasoning_effort="high", max_tokens=16001))
+        == {"thinking": {"type": "enabled", "budget_tokens": 16000}} | _INTERLEAVED
+    )
     assert warnings == []
     # no room: the request runs without thinking, as it did before
     assert (
@@ -928,9 +1136,10 @@ def test_reasoning_effort_budget_must_fit_under_max_tokens(
     assert len(warnings) == 1
     assert "reasoning_effort='high'" in warnings[0] and "16000" in warnings[0]
     # a budget the caller set is sent as given
-    assert api.reasoning_config(
-        GenerateConfig(reasoning_tokens=8000, max_tokens=4096)
-    ) == {"thinking": {"type": "enabled", "budget_tokens": 8000}}
+    assert (
+        api.reasoning_config(GenerateConfig(reasoning_tokens=8000, max_tokens=4096))
+        == {"thinking": {"type": "enabled", "budget_tokens": 8000}} | _INTERLEAVED
+    )
 
 
 def test_opus_41_top_effort_does_not_fit_its_output_limit(
@@ -940,7 +1149,10 @@ def test_opus_41_top_effort_does_not_fit_its_output_limit(
     warnings = _warnings(monkeypatch)
     api = _make_api("anthropic.claude-opus-4-1-20250805-v1:0")
     for effort, expected in [
-        ("high", {"thinking": {"type": "enabled", "budget_tokens": 16000}}),
+        (
+            "high",
+            {"thinking": {"type": "enabled", "budget_tokens": 16000}} | _INTERLEAVED,
+        ),
         ("xhigh", {}),
     ]:
         config = GenerateConfig().model_copy(update={"reasoning_effort": effort})
@@ -1002,9 +1214,10 @@ def test_unrecognized_claude_name_is_budget_only(monkeypatch: pytest.MonkeyPatch
 
 def test_dotted_claude_4_version_is_not_read_as_a_newer_release():
     api = _make_api("anthropic.claude-sonnet-4.5")
-    assert api.reasoning_config(GenerateConfig(reasoning_tokens=4096)) == {
-        "thinking": {"type": "enabled", "budget_tokens": 4096}
-    }
+    assert (
+        api.reasoning_config(GenerateConfig(reasoning_tokens=4096))
+        == {"thinking": {"type": "enabled", "budget_tokens": 4096}} | _INTERLEAVED
+    )
 
 
 def test_claude_47_promoted_reasoning_tokens_keep_configured_effort():

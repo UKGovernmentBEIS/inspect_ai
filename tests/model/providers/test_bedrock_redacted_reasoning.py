@@ -51,6 +51,7 @@ from inspect_ai.model._providers.bedrock import (
     ConverseReasoningText,
     ConverseResponse,
     ConverseUsage,
+    converse_chat_message,
     converse_contents,
     converse_messages,
     converse_response_from_stream,
@@ -384,6 +385,46 @@ async def test_emulated_think_tag_omits_a_foreign_signature() -> None:
     assert "visible part" in blocks[0].text
     assert "signature=" not in blocks[0].text
     assert signature not in blocks[0].text
+
+
+@pytest.mark.parametrize(
+    "model,sent_back",
+    [
+        ("us.anthropic.claude-haiku-4-5-20251001-v1:0", True),
+        # Claude rejects another family's blob: "Invalid `data` in
+        # `redacted_thinking` block"
+        ("us.openai.gpt-5.6-sol", False),
+        (None, False),
+    ],
+)
+async def test_claude_takes_back_only_a_claude_turns_redacted_reasoning(
+    model: str | None, sent_back: bool
+) -> None:
+    message = ChatMessageAssistant(
+        content=[
+            ContentReasoning(
+                reasoning="",
+                redacted=True,
+                internal={
+                    REDACTED_CONTENT_KEY: base64.b64encode(REDACTED_BYTES).decode()
+                },
+            ),
+            ContentText(text="150"),
+        ],
+        model=model,
+    )
+
+    result = await converse_chat_message(message, emulate_reasoning=True)
+
+    assert result is not None
+    blocks = result[0].content
+    assert [b.text for b in blocks if b.text is not None] == ["150"]
+    redacted = [
+        b.reasoningContent.redactedContent
+        for b in blocks
+        if b.reasoningContent is not None
+    ]
+    assert redacted == ([REDACTED_BYTES] if sent_back else [])
 
 
 # --------------------------------------------------------------- streaming
@@ -787,3 +828,35 @@ async def test_binary_reasoning_replays_verbatim_through_the_provider(
     _validate_against_service_model(
         {"modelId": "m", "messages": client.converse_calls[-1]["messages"]}
     )
+
+
+@pytest.mark.parametrize("text", ["hm", ""])
+async def test_streamed_reasoning_signature_is_kept(text: str) -> None:
+    """Claude's signature arrives as its own delta, with or without text before it."""
+    deltas = [{"reasoningContent": {"text": text}}] if text else []
+    deltas.append({"reasoningContent": {"signature": "sig-1"}})
+    events: list[dict[str, object]] = [{"messageStart": {"role": "assistant"}}]
+    events += [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": delta}}
+        for delta in deltas
+    ]
+    events += [
+        {"contentBlockStop": {"contentBlockIndex": 0}},
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": "150"}}},
+        {"contentBlockStop": {"contentBlockIndex": 1}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "metrics": {"latencyMs": 1},
+            }
+        },
+    ]
+
+    response = await converse_response_from_stream(_stream(events))
+
+    content = response.output.message.content
+    assert content[0].model_dump(exclude_none=True) == {
+        "reasoningContent": {"reasoningText": {"text": text, "signature": "sig-1"}}
+    }
+    assert content[1].text == "150"
