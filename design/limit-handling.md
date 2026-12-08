@@ -962,14 +962,13 @@ attempt kind: `_task_run_sample_attempt()` receives the `ResumeCheckpoint`,
 whose `attempt` is `"resume_for_scoring"` for a checkpoint taken when the
 agent completed (`resolve_resume_checkpoint()`). On
 that attempt the runner skips its exit check, as ReAct skips the agent.
-A normal resume whose restore finds a budget already exceeded is still a
-`"resume"` to the runner, so the exit check runs as on any attempt
-("Checkpoints").
 The `apply_limits()` scope around the agent (`as_solver(react(...))`)
 checks only its own limits, so the restored roots are not checked there
 either. Pre-dispatch checks are unchanged, as today: a call made under a
 spent restored root is still refused. What this leaves unrecorded is under
-"Plain `with` blocks" below.
+"Plain `with` blocks" below. A normal resume whose restore finds a budget
+already exceeded is still a `"resume"` to the runner, so the exit check
+runs as on any attempt ("Checkpoints").
 
 **What the owner can miss.** Because an error that reaches its owner
 stands, the recorded error can leave out a limit that counts when something
@@ -1188,9 +1187,12 @@ that one is in the error's `limits` and gets a `SampleLimitEvent`. A resume for 
 the runner skips the sample's exit check on that attempt ("The owner's exit
 check").
 
-A budget that a normal resume finds already exceeded ends the attempt on
-that limit without the agent running again, and the sample is scored on
-its restored conversation. Work in `on_resume`, which runs before the agent
+A budget that a normal resume finds already exceeded is raised as that
+limit once the agent has restored its state, without the agent running
+again. The error goes to its owner as any limit error does: a sample limit
+ends the attempt and the sample is scored on its restored conversation,
+while a nested working limit is caught by its own scope (a
+`run(limits=[...])` returns it to its caller, which can continue). Work in `on_resume`, which runs before the agent
 gets its scoring resume, is governed by the ordinary active limits, as on
 any resume:
 
@@ -1211,7 +1213,8 @@ any resume:
   `InfoEvent` with `source="checkpoint"`, `attempt: "resume_for_scoring"`)
   is recorded after the limit's `SampleLimitEvent`.
 - **The limit is raised when the agent leaves `checkpointer()`.** It then
-  reaches the runner as any sample limit that escapes the solvers does. An
+  reaches its owner as any limit error does: a sample limit reaches the
+  runner as one that escapes the solvers. An
   exception already propagating out of the agent's block wins, and the
   held limit is dropped; so is it when any later step of entering the
   checkpointer raises (`on_resume`, the resume event write, its
