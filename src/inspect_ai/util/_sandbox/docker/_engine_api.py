@@ -126,7 +126,10 @@ def unix_socket_path(host: str | None) -> str | None:
 
 
 class EngineAPIError(Exception):
-    """An error reported by the Docker daemon, or a malformed response from it.
+    """An error the Docker daemon reported.
+
+    Either an HTTP error response with Docker's JSON `message`, or an error
+    frame (stream type 3) in an exec's output.
 
     Attributes:
         message: The daemon's message, without Docker's "Error response from
@@ -139,6 +142,40 @@ class EngineAPIError(Exception):
         super().__init__(message)
         self.message = message
         self.status = status
+
+
+class EngineAPIProtocolError(RuntimeError):
+    """A failure of a request that the Docker daemon did not report.
+
+    The response was malformed or cut off, the connection was reset, or the
+    daemon gave no exit code after the exec's output ended. For an exec,
+    whether the command ran, and how it ended, is unknown.
+
+    Attributes:
+        problem: What failed.
+        container_id: The exec's container, when known.
+        exec_id: The exec's ID, when known.
+    """
+
+    def __init__(
+        self,
+        problem: str,
+        *,
+        container_id: str | None = None,
+        exec_id: str | None = None,
+    ) -> None:
+        context = [
+            f"{name} {value}"
+            for name, value in (("container", container_id), ("exec", exec_id))
+            if value
+        ]
+        super().__init__(
+            f"Docker Engine API: {problem}"
+            + (f" ({', '.join(context)})" if context else "")
+        )
+        self.problem = problem
+        self.container_id = container_id
+        self.exec_id = exec_id
 
 
 class StreamFrame(NamedTuple):
@@ -166,8 +203,8 @@ def demultiplex(buffer: bytes) -> Demultiplexed:
         The complete frames in `buffer` and the bytes of an incomplete frame.
 
     Raises:
-        EngineAPIError: For a frame of the daemon's own errors (stream type 3),
-            or an unknown stream type.
+        EngineAPIError: For a frame of the daemon's own errors (stream type 3).
+        EngineAPIProtocolError: For an unknown stream type.
     """
     frames: list[StreamFrame] = []
     view = memoryview(buffer)
@@ -187,7 +224,7 @@ def demultiplex(buffer: bytes) -> Demultiplexed:
         elif stream == _STREAM_SYSTEMERR:
             raise EngineAPIError(payload.decode(errors="replace"))
         else:
-            raise EngineAPIError(f"Unknown stream type {stream} in exec output")
+            raise EngineAPIProtocolError(f"unknown stream type {stream} in exec output")
     return Demultiplexed(frames, bytes(view[offset:]))
 
 
@@ -227,6 +264,7 @@ async def find_container(socket_path: str, project: str, service: str) -> str | 
     Raises:
         DaemonUnreachableError: The daemon's socket could not be reached.
         EngineAPIError: The daemon returned an error.
+        EngineAPIProtocolError: The response was malformed or cut off.
     """
     filters = {
         "label": [
@@ -239,11 +277,22 @@ async def find_container(socket_path: str, project: str, service: str) -> str | 
     containers = await _request_json(
         socket_path, "GET", f"/containers/json?filters={quote(json.dumps(filters))}"
     )
-    if not isinstance(containers, list) or not containers:
+    if not isinstance(containers, list) or not all(
+        isinstance(c, dict) and isinstance(c.get("Id"), str) for c in containers
+    ):
+        raise EngineAPIProtocolError(
+            f"malformed container list: {_excerpt(json.dumps(containers))}"
+        )
+    if not containers:
         return None
 
     def container_number(container: dict[str, Any]) -> int:
-        number = container.get("Labels", {}).get("com.docker.compose.container-number")
+        labels = container.get("Labels")
+        number = (
+            labels.get("com.docker.compose.container-number")
+            if isinstance(labels, dict)
+            else None
+        )
         return int(number) if isinstance(number, str) and number.isdigit() else 0
 
     return str(min(containers, key=container_number)["Id"])
@@ -284,8 +333,10 @@ async def exec_in_container(
 
     Raises:
         DaemonUnreachableError: The daemon's socket could not be reached.
-        EngineAPIError: The daemon returned an error, or the response was
-            malformed.
+        EngineAPIError: The daemon returned an error.
+        EngineAPIProtocolError: A response was malformed or cut off, or the
+            daemon gave no exit code. Its message includes the container and,
+            once created, the exec ID.
     """
     config: dict[str, Any] = {
         "AttachStdin": True,
@@ -300,23 +351,59 @@ async def exec_in_container(
         config["User"] = user
     if workdir:
         config["WorkingDir"] = workdir
-    created = await _request_json(
-        socket_path, "POST", f"/containers/{container_id}/exec", config
+    exec_id: str | None = None
+    try:
+        created = await _request_json(
+            socket_path, "POST", f"/containers/{container_id}/exec", config
+        )
+        if not isinstance(created, dict) or not isinstance(created.get("Id"), str):
+            raise EngineAPIProtocolError(
+                f"malformed exec create response: {_excerpt(json.dumps(created))}"
+            )
+        exec_id = created["Id"]
+        output = await _attach(socket_path, exec_id, input, output_limit)
+        returncode, pid = await _exit_status(
+            socket_path, exec_id, connection_reset=output.connection_reset
+        )
+    except EngineAPIProtocolError as ex:
+        raise EngineAPIProtocolError(
+            ex.problem, container_id=container_id, exec_id=exec_id
+        ) from ex
+    return EngineExecResult(
+        returncode=returncode,
+        stdout=output.stdout,
+        stderr=output.stderr,
+        pid=pid,
+        exec_id=exec_id,
     )
-    if not isinstance(created, dict) or not isinstance(created.get("Id"), str):
-        raise EngineAPIError(f"Malformed exec create response: {created!r}")
-    exec_id = created["Id"]
 
+
+class _Output(NamedTuple):
+    stdout: bytes
+    stderr: bytes
+    connection_reset: bool
+
+
+async def _attach(
+    socket_path: str, exec_id: str, input: bytes | None, output_limit: int
+) -> _Output:
+    """Start an exec, write its stdin, and read its output until it ends.
+
+    The output can end with a connection reset rather than EOF: on Linux, a
+    read fails with ECONNRESET if the peer closed a Unix socket with data
+    still unread, such as stdin the command did not read.
+    """
     stdout = CircularByteBuffer(output_limit)
     stderr = CircularByteBuffer(output_limit)
     async with await _connect(socket_path) as connection:
-        await connection.send(
+        await _send(
+            connection,
             _request_bytes(
                 "POST",
                 f"/exec/{exec_id}/start",
                 {"Detach": False, "Tty": False},
                 upgrade=True,
-            )
+            ),
         )
         received = BufferedByteReceiveStream(connection)
         status, headers = await _receive_head(received)
@@ -333,12 +420,18 @@ async def exec_in_container(
                 # its exit code and output report what happened.
                 pass
 
+        connection_reset = False
+
         async def read_output() -> None:
+            nonlocal connection_reset
             pending = b""
             while True:
                 try:
                     chunk = await received.receive(_RECEIVE_BYTES)
-                except (anyio.EndOfStream, anyio.BrokenResourceError):
+                except anyio.EndOfStream:
+                    break
+                except anyio.BrokenResourceError:
+                    connection_reset = True
                     break
                 frames, pending = demultiplex(pending + chunk)
                 for frame in frames:
@@ -346,30 +439,22 @@ async def exec_in_container(
                         frame.payload
                     )
             if pending:
-                raise EngineAPIError(f"Output of exec {exec_id} ended inside a frame")
+                raise EngineAPIProtocolError("output ended inside a frame")
 
         # Raised after the task group exits, so it is not wrapped in an
         # exception group.
-        output_error: EngineAPIError | None = None
+        output_error: EngineAPIError | EngineAPIProtocolError | None = None
         async with anyio.create_task_group() as tg:
             tg.start_soon(write_stdin)
             try:
                 await read_output()
-            except EngineAPIError as ex:
+            except (EngineAPIError, EngineAPIProtocolError) as ex:
                 output_error = ex
             finally:
                 _stop_writing(connection)
         if output_error is not None:
             raise output_error
-
-    returncode, pid = await _exit_status(socket_path, exec_id)
-    return EngineExecResult(
-        returncode=returncode,
-        stdout=stdout.getvalue(),
-        stderr=stderr.getvalue(),
-        pid=pid,
-        exec_id=exec_id,
-    )
+    return _Output(stdout.getvalue(), stderr.getvalue(), connection_reset)
 
 
 def _stop_writing(connection: SocketStream) -> None:
@@ -395,16 +480,32 @@ class _ExitStatus(NamedTuple):
     pid: int
 
 
-async def _exit_status(socket_path: str, exec_id: str) -> _ExitStatus:
-    # The output stream can end before the daemon records the exit code.
+async def _exit_status(
+    socket_path: str, exec_id: str, *, connection_reset: bool
+) -> _ExitStatus:
+    """Exit code and PID of an exec whose output has ended.
+
+    The output can end before the daemon records the exit code, so this polls.
+    An exec that has not exited by the end of the polling raises: if the
+    connection was reset, its output may also be incomplete.
+    """
     for _ in range(_EXIT_CODE_POLL_ATTEMPTS):
         info = await _request_json(socket_path, "GET", f"/exec/{exec_id}/json")
+        if not isinstance(info, dict):
+            raise EngineAPIProtocolError(
+                f"malformed exec inspect response: {_excerpt(json.dumps(info))}"
+            )
         exit_code = info.get("ExitCode")
         if not info.get("Running") and isinstance(exit_code, int):
             pid = info.get("Pid")
             return _ExitStatus(exit_code, pid if isinstance(pid, int) else 0)
         await anyio.sleep(_EXIT_CODE_POLL_INTERVAL)
-    raise EngineAPIError(f"Exec {exec_id} has no exit code after its output ended")
+    wait = f"{_EXIT_CODE_POLL_INTERVAL * _EXIT_CODE_POLL_ATTEMPTS:g} seconds"
+    raise EngineAPIProtocolError(
+        f"connection reset, and the exec had not exited {wait} later"
+        if connection_reset
+        else f"no exit code {wait} after the output ended"
+    )
 
 
 class _Head(NamedTuple):
@@ -437,11 +538,18 @@ def _request_bytes(
     return ("\r\n".join(lines) + "\r\n\r\n").encode() + payload
 
 
+async def _send(connection: SocketStream, data: bytes) -> None:
+    try:
+        await connection.send(data)
+    except anyio.BrokenResourceError as ex:
+        raise EngineAPIProtocolError("connection reset while sending a request") from ex
+
+
 async def _request_json(
     socket_path: str, method: str, path: str, body: object | None = None
 ) -> Any:
     async with await _connect(socket_path) as connection:
-        await connection.send(_request_bytes(method, path, body))
+        await _send(connection, _request_bytes(method, path, body))
         received = BufferedByteReceiveStream(connection)
         status, headers = await _receive_head(received)
         content = await _receive_body(received, headers)
@@ -450,29 +558,39 @@ async def _request_json(
     try:
         return json.loads(content) if content else None
     except ValueError as ex:
-        raise EngineAPIError(
-            f"Malformed response to {method} {path}: {content[:200]!r}", status
+        raise EngineAPIProtocolError(
+            f"malformed response to {method} {path}: {_excerpt(content)}"
         ) from ex
 
 
-def _response_error(status: int, content: bytes) -> EngineAPIError:
-    text = content.decode(errors="replace").strip()
+def _response_error(status: int, content: bytes) -> Exception:
+    """The daemon's error for an HTTP error response, if it has Docker's form."""
     try:
-        message = json.loads(text).get("message", text)
+        message = json.loads(content).get("message")
     except (ValueError, AttributeError):
-        message = text
-    return EngineAPIError(str(message), status)
+        message = None
+    if isinstance(message, str):
+        return EngineAPIError(message, status)
+    return EngineAPIProtocolError(
+        f"HTTP {status} response without an error message: {_excerpt(content)}"
+    )
+
+
+def _excerpt(content: str | bytes) -> str:
+    return repr(content[:200])
 
 
 async def _receive_head(received: BufferedByteReceiveStream) -> _Head:
     try:
         head = await received.receive_until(b"\r\n\r\n", _MAX_HEAD_BYTES)
     except (anyio.IncompleteRead, anyio.DelimiterNotFound) as ex:
-        raise EngineAPIError("Malformed or missing response head") from ex
+        raise EngineAPIProtocolError("malformed or missing response head") from ex
+    except anyio.BrokenResourceError as ex:
+        raise EngineAPIProtocolError("connection reset before the response") from ex
     status_line, *header_lines = head.decode("latin-1").split("\r\n")
     parts = status_line.split(" ", 2)
     if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
-        raise EngineAPIError(f"Malformed status line: {status_line!r}")
+        raise EngineAPIProtocolError(f"malformed status line: {status_line!r}")
     headers: dict[str, str] = {}
     for line in header_lines:
         name, _, value = line.partition(":")
@@ -502,4 +620,6 @@ async def _receive_body(
             except anyio.EndOfStream:
                 return b"".join(content)
     except (anyio.IncompleteRead, anyio.DelimiterNotFound, ValueError) as ex:
-        raise EngineAPIError("Malformed response body") from ex
+        raise EngineAPIProtocolError("malformed response body") from ex
+    except anyio.BrokenResourceError as ex:
+        raise EngineAPIProtocolError("connection reset inside the response") from ex

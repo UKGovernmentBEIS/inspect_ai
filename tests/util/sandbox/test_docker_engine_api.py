@@ -19,6 +19,7 @@ from inspect_ai.util._sandbox.docker._engine_api import (
     DaemonUnreachableError,
     Demultiplexed,
     EngineAPIError,
+    EngineAPIProtocolError,
     EngineExecResult,
     StreamFrame,
     context_endpoint_host,
@@ -200,7 +201,7 @@ def test_engine_api_demultiplex_raises_for_daemon_error_frame() -> None:
 
 
 def test_engine_api_demultiplex_raises_for_unknown_stream() -> None:
-    with pytest.raises(EngineAPIError, match="Unknown stream type 7"):
+    with pytest.raises(EngineAPIProtocolError, match="unknown stream type 7"):
         demultiplex(_frame(7, b"?"))
 
 
@@ -268,8 +269,32 @@ class _FakeDaemon:
         elif path == "/v1.44/exec/syserr/start":
             await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n")
             await stream.send(_frame(1, b"partial") + _frame(3, b"daemon failure"))
-        elif path in ("/v1.44/containers/unread/exec", "/v1.44/containers/idle/exec"):
+        elif path in (
+            f"/v1.44/containers/{name}/exec"
+            for name in ("unread", "idle", "truncated", "badstream", "running")
+        ):
             await stream.send(_response(201, {"Id": path.split("/")[3]}))
+        elif path == "/v1.44/containers/badcreate/exec":
+            await stream.send(_response(201, {"Warnings": []}))
+        elif path == "/v1.44/containers/texterror/exec":
+            await stream.send(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n"
+                b"Content-Length: 11\r\n\r\nbad gateway"
+            )
+        elif path == "/v1.44/exec/truncated/start":
+            await stream.send(
+                b"HTTP/1.1 101 UPGRADED\r\n\r\n" + _frame(1, b"partial")[:10]
+            )
+        elif path == "/v1.44/exec/badstream/start":
+            # the connection stays open, with stdin unread
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n" + _frame(7, b"?"))
+            await anyio.sleep_forever()
+        elif path == "/v1.44/exec/running/start":
+            await stream.send(b"HTTP/1.1 101 UPGRADED\r\n\r\n" + _frame(1, b"out"))
+        elif path == "/v1.44/exec/running/json":
+            await stream.send(
+                _response(200, {"Running": True, "ExitCode": None, "Pid": 7})
+            )
         elif path == "/v1.44/exec/unread/start":
             # The command exits without reading stdin. This order makes the
             # client's socket writable just after it reads the end of the output,
@@ -492,6 +517,98 @@ async def test_engine_api_exec_ends_when_stdin_is_never_read(
     assert result.stdout == b"done"
 
 
+async def _exec(socket_path: str, container_id: str, input: bytes | None) -> None:
+    await exec_in_container(
+        socket_path,
+        container_id,
+        ["true"],
+        input=input,
+        env=None,
+        user=None,
+        workdir=None,
+        output_limit=1024,
+    )
+
+
+@pytest.mark.parametrize(
+    "container,exec_id,problem",
+    [
+        ("truncated", "truncated", "output ended inside a frame"),
+        ("badstream", "badstream", "unknown stream type 7 in exec output"),
+        ("badcreate", None, "malformed exec create response: '{\"Warnings\": []}'"),
+        (
+            "texterror",
+            None,
+            "HTTP 502 response without an error message: b'bad gateway'",
+        ),
+    ],
+)
+async def test_engine_api_exec_raises_for_failures_the_daemon_did_not_report(
+    fake_daemon_socket: str, container: str, exec_id: str | None, problem: str
+) -> None:
+    async with _serving(fake_daemon_socket):
+        with anyio.fail_after(10), pytest.raises(EngineAPIProtocolError) as raised:
+            await _exec(fake_daemon_socket, container, b"x" * (8 << 20))
+    assert raised.value.problem == problem
+    assert raised.value.container_id == container
+    assert raised.value.exec_id == exec_id
+    assert container in str(raised.value)
+
+
+async def test_engine_api_exec_raises_without_an_exit_code(
+    fake_daemon_socket: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_engine_api, "_EXIT_CODE_POLL_INTERVAL", 0.001)
+    monkeypatch.setattr(_engine_api, "_EXIT_CODE_POLL_ATTEMPTS", 3)
+    async with _serving(fake_daemon_socket):
+        with pytest.raises(EngineAPIProtocolError) as raised:
+            await _exec(fake_daemon_socket, "running", None)
+    assert raised.value.problem == "no exit code 0.003 seconds after the output ended"
+    assert raised.value.exec_id == "running"
+
+
+class _ResetAtEnd(BufferedByteReceiveStream):
+    """Ends the stream with a connection reset, as Linux does for unread stdin."""
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        try:
+            return await super().receive(max_bytes)
+        except anyio.EndOfStream as ex:
+            raise anyio.BrokenResourceError() from ex
+
+
+async def test_engine_api_exec_accepts_a_reset_from_an_exited_command(
+    fake_daemon_socket: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_engine_api, "BufferedByteReceiveStream", _ResetAtEnd)
+    async with _serving(fake_daemon_socket):
+        result = await exec_in_container(
+            fake_daemon_socket,
+            "c1",
+            ["cat"],
+            input=b"hello\n",
+            env=None,
+            user=None,
+            workdir=None,
+            output_limit=1024,
+        )
+    assert (result.returncode, result.stdout) == (3, b"hello\n")
+
+
+async def test_engine_api_exec_raises_for_a_reset_while_running(
+    fake_daemon_socket: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_engine_api, "BufferedByteReceiveStream", _ResetAtEnd)
+    monkeypatch.setattr(_engine_api, "_EXIT_CODE_POLL_INTERVAL", 0.001)
+    monkeypatch.setattr(_engine_api, "_EXIT_CODE_POLL_ATTEMPTS", 3)
+    async with _serving(fake_daemon_socket):
+        with pytest.raises(EngineAPIProtocolError) as raised:
+            await _exec(fake_daemon_socket, "running", None)
+    assert raised.value.problem == (
+        "connection reset, and the exec had not exited 0.003 seconds later"
+    )
+
+
 async def test_engine_api_find_container_picks_lowest_number(
     fake_daemon_socket: str,
 ) -> None:
@@ -650,6 +767,32 @@ async def test_engine_api_exec_reports_errors_as_the_cli_does(
     assert await _sandbox().exec(["whoami"], user="nobody-here") == ExecResult(
         success=False, returncode=1, stdout="", stderr=stderr
     )
+
+
+@pytest.mark.usefixtures("api_exec")
+async def test_engine_api_exec_reports_an_error_frame_as_the_cli_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _FakeEngine(EngineAPIError("exec failed")))
+    assert await _sandbox().exec(["true"]) == ExecResult(
+        success=False,
+        returncode=1,
+        stdout="",
+        stderr="error from daemon in stream: exec failed\n",
+    )
+
+
+@pytest.mark.usefixtures("api_exec")
+async def test_engine_api_exec_raises_failures_the_daemon_did_not_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = EngineAPIProtocolError(
+        "output ended inside a frame", container_id="c1", exec_id="e1"
+    )
+    _install(monkeypatch, _FakeEngine(error))
+    with pytest.raises(EngineAPIProtocolError) as raised:
+        await SandboxEnvironmentProxy(_sandbox()).exec(["true"])
+    assert raised.value is error
 
 
 @pytest.mark.usefixtures("api_exec")

@@ -487,8 +487,9 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         """Run `cmd` through the Docker Engine API instead of `docker compose exec`.
 
         Returns what `docker compose exec` returns, so `exec`'s classification
-        of the result applies to both paths. A daemon error becomes exit code 1
-        with the CLI's message on stderr. A service with no running container
+        of the result applies to both paths. An error the daemon reports
+        becomes exit code 1 with the CLI's message on stderr. A service with no
+        running container
         raises the `SandboxUnavailableError` that the classifier raises for the
         CLI's message. When the cached container is gone or stopped, the
         container is looked up again and the exec retried once, since
@@ -498,6 +499,9 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         Raises:
             SandboxUnavailableError: The service has no running container.
             TimeoutError: The host timeout expired on every attempt.
+            EngineAPIProtocolError: A failure the daemon did not report, such
+                as a malformed or cut-off response. The command's outcome is
+                unknown.
         """
         input_bytes = input.encode() if isinstance(input, str) else input
 
@@ -548,11 +552,18 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                 )
             except EngineAPIError as ex:
                 if not _container_not_running(ex):
+                    # The docker CLI's wordings for an error response and for
+                    # an error frame in the output stream.
+                    prefix = (
+                        "Error response from daemon"
+                        if ex.status is not None
+                        else "error from daemon in stream"
+                    )
                     return ExecResult(
                         success=False,
                         returncode=1,
                         stdout="",
-                        stderr=f"Error response from daemon: {ex.message}\n",
+                        stderr=f"{prefix}: {ex.message}\n",
                     )
                 result = None
 
