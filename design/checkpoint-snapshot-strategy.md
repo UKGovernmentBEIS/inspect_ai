@@ -136,7 +136,14 @@ The interface already exists in the code, inlined at two call sites:
 | Fire | `checkpointer_impl._backup_and_egress_sandbox`: `run_sandbox_backup(env, ...)` → `egress_sandbox(env, dest_repo=sandbox_repo_dir(sample_root, name), ...)`; then `_fire_once` runs `list_changed_files` host-side and records a `SnapshotDetails` per sandbox |
 | Remote shipping | `_host_egress.host_egress`: manifest-diff the staging dir, ship in restic-aware safe order (`config`/`keys` → `data` → `index` → `snapshots` → catch-all (everything unmatched) → `restic-config.json` → `ckpt-*.json` last) |
 | Resume | retry startup copy (`_resume_copy.copy_resume_payloads`, before the new log exists) → `hydrate._hydrate_sandbox` (resume set): `forget_unrecorded_snapshots` (keep exactly the snapshots committed checkpoints record; the latest committed one must be present) → `ingress_sandbox` (tar repo into container, `restic restore <recorded snapshot id> --target /`) |
-| Retention | `retention: "delete" \| "retain"`, all-or-nothing at eval end. After a success whose log holds every planned sample as a record a retry reuses (`is_reusable_sample`), `task_run` calls `delete_eval_checkpoints_dir` on the attempt's own eval checkpoints dir. Every other outcome keeps the dir for a retry. A retry from the deleted dir reuses a sample only when it requests the same stable (id, epoch); samples without stable ids (a `SampleSource`'s anonymous follow-ups, whose ids are attempt-local) run from the start |
+| Retention | `retention: "delete" \| "retain"`, all-or-nothing at eval end. With `"delete"`, an attempt deletes its own eval checkpoints dir after a success in which every planned sample is logged without error. Every other outcome keeps the dir. A deleted dir never fails a retry: a sample that the retry runs again starts from the beginning. `task_run` checks the success with `is_reusable_sample` and deletes with `delete_eval_checkpoints_dir`. Samples without stable ids (a `SampleSource`'s anonymous follow-ups) run from the start on any retry, because their ids are attempt-local |
+
+
+Known limits of the `"delete"` retention guarantee. Each one costs a restart of the affected sample:
+
+- A retry that is drained or cancelled before it re-admits a dynamic `SampleSource` follow-up that had checkpointed and failed deletes that follow-up's checkpoints.
+- A drained retry with `log_samples=False` that admitted nothing (0 of 0 samples) deletes the dir.
+- A successful retry with a narrower `limit` deletes the checkpoints it copied for samples outside the limit.
 
 Two pieces of restic knowledge currently leak outside this boundary and
 must move inside it:

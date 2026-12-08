@@ -247,7 +247,7 @@ async def _delete_tree_checkpoints_first(target: str) -> None:
         def rmtree_checkpoints_first() -> None:
             root = Path(local_path(target))
             for checkpoint_file in sorted(
-                root.rglob("ckpt-*.json"),
+                (f for f in root.rglob("ckpt-*.json") if f.is_file()),
                 key=lambda f: checkpoint_file_id(f.name) or 0,
                 reverse=True,
             ):

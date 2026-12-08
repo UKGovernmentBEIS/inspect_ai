@@ -1284,12 +1284,11 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             prune_unplanned=status == "success" and not record_logged_samples,
             total_samples=total_samples,
         )
-        # retention applies only after a success whose log holds every
-        # planned sample in a form a retry reuses (is_reusable_sample); after
-        # any other outcome a retry may resume from these checkpoints.
-        # A retry reuses a sample only when it requests the same stable
-        # (id, epoch): samples without stable ids (a SampleSource's
-        # anonymous follow-ups) run from the start.
+        # with retention="delete", an attempt deletes its own eval
+        # checkpoints dir after a success in which every planned sample is
+        # logged without error (is_reusable_sample). Every other outcome
+        # keeps the dir. A deleted dir never fails a retry: a sample that
+        # the retry runs again starts from the beginning.
         if (
             status == "success"
             and eval_checkpoints_dir is not None
