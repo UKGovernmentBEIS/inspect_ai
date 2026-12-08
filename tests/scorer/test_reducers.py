@@ -1461,3 +1461,16 @@ def test_recompute_drops_excluded_epoch() -> None:
 
 def _is_nan(x: Any) -> bool:
     return isinstance(x, float) and np.isnan(x)
+
+
+def test_tuple_score_value_is_a_list() -> None:
+    # `Value` accepts any sequence; a tuple must behave like the list it
+    # becomes when the score is read back from a log
+    tuple_scores = [Score(value=(1, 0, 1)), Score(value=(0, 0, 1))]
+    assert tuple_scores[0].as_list() == [1, 0, 1]
+    assert mean_score()(tuple_scores).value == [0.5, 0.0, 1.0]
+    assert Score.model_validate_json(tuple_scores[0].model_dump_json()).value == [
+        1,
+        0,
+        1,
+    ]
