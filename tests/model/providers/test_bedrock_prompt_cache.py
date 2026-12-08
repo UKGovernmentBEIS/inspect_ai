@@ -17,7 +17,6 @@ pytest.importorskip("botocore")
 
 from test_helpers.utils import skip_if_no_bedrock, skip_if_trio  # noqa: E402
 
-from inspect_ai._util.content import ContentReasoning  # noqa: E402
 from inspect_ai.model import (  # noqa: E402
     ChatMessageAssistant,
     ChatMessageSystem,
@@ -250,27 +249,26 @@ async def test_single_message_marks_only_the_static_prefix() -> None:
 
 
 @pytest.mark.parametrize(
-    "model_name,reasoning",
+    "model_name,internal",
     [
-        (
-            "anthropic.claude-sonnet-4-6",
-            ContentReasoning(
-                reasoning="plan", internal={"bedrock_reasoning_signature": "sig-1"}
-            ),
-        ),
-        ("amazon.nova-2-lite-v1:0", ContentReasoning(reasoning="plan")),
+        ("anthropic.claude-sonnet-4-6", {"bedrock_reasoning_signature": "sig-1"}),
+        ("amazon.nova-2-lite-v1:0", None),
     ],
 )
 async def test_no_cache_point_after_a_reasoning_block(
-    model_name: str, reasoning: ContentReasoning
+    model_name: str, internal: dict[str, str] | None
 ) -> None:
     """Converse: "Cache point cannot be inserted after reasoning block"."""
+    from inspect_ai._util.content import ContentReasoning
+
     request = await _request(
         model_name=model_name,
         input=[
             ChatMessageUser(content="question"),
             # the model spent its whole output on reasoning
-            ChatMessageAssistant(content=[reasoning]),
+            ChatMessageAssistant(
+                content=[ContentReasoning(reasoning="plan", internal=internal)]
+            ),
             ChatMessageUser(content="go on"),
         ],
     )
