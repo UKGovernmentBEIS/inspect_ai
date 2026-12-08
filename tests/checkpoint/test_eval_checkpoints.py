@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+import anyio
 import pytest
 
 import inspect_ai._eval.task.run as task_run_module
@@ -14,6 +15,7 @@ from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
 from inspect_ai.dataset import Sample
 from inspect_ai.log._samples import sample_active
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import checkpointer
 from inspect_ai.util._checkpoint import CheckpointConfig, TurnInterval
@@ -269,11 +271,16 @@ async def test_retention_delete_failure_warns(
     )
 
 
+_SampleFailure = Literal["error", "cancel", "unserializable"]
+
+
 @solver
-def _checkpoint_record_attempt(attempts_file: str) -> Solver:
+def _checkpoint_record_attempt(attempts_file: str, failure: _SampleFailure) -> Solver:
     """Append each sample run's checkpointer attempt to ``attempts_file``.
 
-    Sample 2 errors after its checkpoint on its first run.
+    On its first run, after its checkpoint, sample 2 errors or is cancelled
+    by an operator (``failure``). For "unserializable" the task's scorer
+    fails the sample's log serialization instead.
     """
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -282,38 +289,60 @@ def _checkpoint_record_attempt(attempts_file: str) -> Solver:
                 f.write(f"{state.sample_id} {cp.attempt}\n")
             if cp.attempt == "initial":
                 await cp.checkpoint()
-                if state.sample_id == 2:
+                if state.sample_id == 2 and failure == "error":
                     raise RuntimeError("fails after its checkpoint")
+                if state.sample_id == 2 and failure == "cancel":
+                    active = sample_active()
+                    assert active is not None
+                    active.interrupt("cancel")
+                    await anyio.sleep_forever()
         return state
 
     return solve
 
 
+@scorer(metrics=[accuracy()])
+def _deep_metadata_for_sample_2() -> Scorer:
+    """Score sample 2 with metadata the log cannot serialize."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        deep: dict[str, Any] = {"a": 1}
+        if state.sample_id == 2:
+            for _ in range(1000):
+                deep = {"a": deep}
+        return Score(value=1, metadata={"deep": deep})
+
+    return score
+
+
 @task
 def _checkpoint_record_attempt_task(
-    checkpoints_location: str, attempts_file: str
+    checkpoints_location: str, attempts_file: str, failure: _SampleFailure
 ) -> Task:
     return Task(
         dataset=[Sample(id=i, input="x", target="x") for i in (1, 2)],
-        solver=_checkpoint_record_attempt(attempts_file),
+        solver=_checkpoint_record_attempt(attempts_file, failure),
+        scorer=_deep_metadata_for_sample_2() if failure == "unserializable" else None,
         checkpoint=CheckpointConfig(checkpoints_location=checkpoints_location),
     )
 
 
-async def test_retention_keeps_checkpoints_when_a_sample_errored(
-    tmp_path: Path,
+@pytest.mark.parametrize("failure", ["error", "cancel", "unserializable"])
+async def test_retention_keeps_checkpoints_when_a_retry_reruns_a_sample(
+    tmp_path: Path, failure: _SampleFailure
 ) -> None:
-    """A success log with a tolerated sample error keeps its checkpoints.
+    """A success log with a sample a retry re-runs keeps its checkpoints.
 
-    eval_retry re-runs the errored sample, which resumes from the
-    checkpoint it committed rather than starting fresh.
+    Sample 2 ends with an error (tolerated by fail_on_error, an operator
+    cancel, or the serialization fallback). eval_retry re-runs it, and it
+    resumes from the checkpoint it committed rather than starting fresh.
     """
     checkpoints_location = tmp_path / "checkpoints"
     attempts_file = tmp_path / "attempts.txt"
     log = (
         await eval_async(
             _checkpoint_record_attempt_task(
-                str(checkpoints_location), str(attempts_file)
+                str(checkpoints_location), str(attempts_file), failure
             ),
             model="mockllm/model",
             log_dir=str(tmp_path / "logs"),
@@ -322,10 +351,16 @@ async def test_retention_keeps_checkpoints_when_a_sample_errored(
         )
     )[0]
     assert log.status == "success"
+    assert log.samples is not None
+    assert [s.error is not None for s in log.samples] == [False, True]
     assert _checkpoint_files(checkpoints_location)
 
     retried = (await eval_retry_async(log, log_dir=str(tmp_path / "logs")))[0]
     assert retried.status == "success"
     assert [
         line for line in attempts_file.read_text().splitlines() if line[0] == "2"
-    ] == ["2 initial", "2 resume"]
+    ] == [
+        "2 initial",
+        # its solver finished, so it resumes from the agent_complete checkpoint
+        "2 resume_for_scoring" if failure == "unserializable" else "2 resume",
+    ]

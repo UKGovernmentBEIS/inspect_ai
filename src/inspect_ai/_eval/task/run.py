@@ -247,7 +247,12 @@ from .images import (
     sample_without_base64_content,
     state_without_base64_content,
 )
-from .log import TaskLogger, collect_eval_data, plan_to_eval_plan
+from .log import (
+    TaskLogger,
+    collect_eval_data,
+    is_reusable_sample,
+    plan_to_eval_plan,
+)
 from .results import eval_results
 from .sample_source import (
     EnqueuedSample,
@@ -1194,7 +1199,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # this attempt's own eval checkpoints dir (None when checkpointing is
     # off or vetoed): the startup copy's destination, where a retried or
     # requeued sample's checkpoint (if any) is later looked for, and what
-    # `retention="delete"` removes after a natural success with no errors
+    # `retention="delete"` removes after a natural success with no sample a
+    # retry would re-run
     eval_checkpoints_dir = eval_checkpoints_dir_from_config(
         location, checkpoint, eval_checkpoint
     )
@@ -1281,14 +1287,14 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
             prune_unplanned=natural_success,
             total_samples=total_samples,
         )
-        # only a natural success with no errored sample: a retry or a later
-        # pass may resume from this attempt's checkpoints after any other
-        # outcome (a success log can hold errored samples that fail_on_error
-        # tolerated, and eval_retry re-runs them)
+        # only a natural success whose log a retry would reuse whole: a retry
+        # or a later pass may resume from this attempt's checkpoints after
+        # any other outcome (a success log can hold errored or cancelled
+        # samples, and a retry re-runs them)
         if (
             natural_success
             and eval_checkpoints_dir is not None
-            and sample_error_handler.error_count == 0
+            and logger.samples_completed >= total_samples
         ):
             await _apply_checkpoint_retention(
                 eval_checkpoints_dir, checkpoint, eval_checkpoint
@@ -4464,7 +4470,7 @@ def eval_log_sample_source(
         id: int | str, epoch: int, sample: EvalSample | None
     ) -> PriorResolution:
         """Resolve a prior record: clean → reuse it, otherwise seed the re-run."""
-        if sample is not None and sample.error is None and sample.invalidation is None:
+        if sample is not None and is_reusable_sample(sample):
             return sample
         return _seed_retry(sample)
 

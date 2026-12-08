@@ -136,7 +136,7 @@ The interface already exists in the code, inlined at two call sites:
 | Fire | `checkpointer_impl._backup_and_egress_sandbox`: `run_sandbox_backup(env, ...)` → `egress_sandbox(env, dest_repo=sandbox_repo_dir(sample_root, name), ...)`; then `_fire_once` runs `list_changed_files` host-side and records a `SnapshotDetails` per sandbox |
 | Remote shipping | `_host_egress.host_egress`: manifest-diff the staging dir, ship in restic-aware safe order (`config`/`keys` → `data` → `index` → `snapshots` → catch-all (everything unmatched) → `restic-config.json` → `ckpt-*.json` last) |
 | Resume | retry startup copy (`_resume_copy.copy_resume_payloads`, before the new log exists) → `hydrate._hydrate_sandbox` (resume set): `forget_unrecorded_snapshots` (keep exactly the snapshots committed checkpoints record; the latest committed one must be present) → `ingress_sandbox` (tar repo into container, `restic restore <recorded snapshot id> --target /`) |
-| Retention | `retention: "delete" \| "retain"`, all-or-nothing at eval end. After a success log with no errored sample, `task_run` calls `delete_eval_checkpoints_dir` on the attempt's own eval checkpoints dir. Every other outcome keeps the dir for a retry |
+| Retention | `retention: "delete" \| "retain"`, all-or-nothing at eval end. After a natural success (not drained, and not resolved by a score or error task cancel) whose log holds every planned sample as a record a retry reuses (`is_reusable_sample`), `task_run` calls `delete_eval_checkpoints_dir` on the attempt's own eval checkpoints dir. Every other outcome keeps the dir for a retry |
 
 Two pieces of restic knowledge currently leak outside this boundary and
 must move inside it:

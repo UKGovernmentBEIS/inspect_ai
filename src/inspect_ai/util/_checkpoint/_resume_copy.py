@@ -26,11 +26,12 @@ The design is one rule with two supports:
   source has is copied — completed samples included. Planned work
   allows branching from arbitrary checkpoints, so each attempt with a
   log holds every checkpoint of its lineage, and everything older is
-  superseded. Under ``retention="delete"`` a success log with no
-  errored sample has no checkpoints dir: its attempt deleted the dir
-  after the log was written. A retry from that log copies nothing,
-  and its samples need no checkpoint (completed samples are reused,
-  and the rest run fresh). The one exception to the whole-attempt
+  superseded. Under ``retention="delete"`` the dir is deleted after a
+  success log is written, but only after a natural success (not
+  drained, and not resolved by a score or error task cancel) whose log
+  holds no sample a retry would re-run. A retry from that log copies
+  nothing and reuses every sample; a sample invalidated after the
+  fact runs fresh. The one exception to the whole-attempt
   copy: a sample that re-runs from scratch in this attempt (an
   invalidated prior, or a dir with no committed checkpoint) has its
   copied dir discarded before it starts.
