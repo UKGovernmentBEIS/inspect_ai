@@ -239,7 +239,7 @@ class ClaudeCapabilities:
     thinking: ThinkingSupport
 
     max_output_tokens: int
-    """Ceiling for the default `max_tokens`."""
+    """Ceiling for the default `max_tokens`, and the default at `xhigh` or `max` effort."""
 
     computer: ComputerUse
 
@@ -323,34 +323,32 @@ _OPUS_4 = replace(CLAUDE_4, max_output_tokens=32_000)
 # Opus 4.5 was the first to take the `computer_20251124` tool
 _OPUS_4_5 = replace(CLAUDE_4, computer=_COMPUTER_2025_11)
 # 4.6 added adaptive thinking and the `max` effort, and still accepts a budget.
-# It also brought the 1M context window and web search with dynamic filtering.
+# It also brought the 128k output limit, the 1M context window and web search
+# with dynamic filtering.
 _CLAUDE_4_6 = replace(
     CLAUDE_4,
     thinking=OptInThinking(adaptive=True),
+    max_output_tokens=128_000,
     top_efforts=frozenset({"max"}),
     computer=_COMPUTER_2025_11,
     context_1m=True,
     web_search_filtering=True,
 )
-_OPUS_4_6 = replace(_CLAUDE_4_6, max_output_tokens=128_000)
 # 4.7 removed `budget_tokens`, leaving adaptive thinking, and added the `xhigh` effort
 _CLAUDE_4_7 = replace(
     _CLAUDE_4_6,
     thinking=AdaptiveOnly(off=Off("disabled")),
     top_efforts=frozenset({"xhigh", "max"}),
 )
-_OPUS_4_7 = replace(_CLAUDE_4_7, max_output_tokens=128_000)
 # 4.8 added the computer toolset and mid-conversation system messages
 _CLAUDE_4_8 = replace(
     _CLAUDE_4_7, computer=_TOOLSET_ACCEPTED, mid_conversation_system=True
 )
-_OPUS_4_8 = replace(_CLAUDE_4_8, max_output_tokens=128_000)
 # a 4.x minor this table doesn't list is assumed to bind thinking blocks, as
 # the newest releases do
 _CLAUDE_4_UNLISTED = replace(
     _CLAUDE_4_8, binding=ThinkingBinding(), unknown_release=True
 )
-_OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release=True)
 
 # Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
 # a 400. A Claude 5 name with no row of its own is assumed to do the same.
@@ -361,7 +359,7 @@ _OPUS_4_UNLISTED = replace(_OPUS_4_8, binding=ThinkingBinding(), unknown_release
 # doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
-    _OPUS_4_8,
+    _CLAUDE_4_8,
     thinking=AdaptiveOnly(off=None),
     fallback=Fallback("claude-opus-4-8"),
     computer=_TOOLSET_DEFAULT,
@@ -410,7 +408,7 @@ _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
 # a Claude 5 line this table doesn't list is assumed to bind thinking blocks
 _CLAUDE_5_UNLISTED = _MYTHOS_5_1
 
-UNPLACED_CLAUDE_4 = _OPUS_4_UNLISTED
+UNPLACED_CLAUDE_4 = _CLAUDE_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
 
 `claude-opus-4x` is one. It is treated as an unlisted 4.x minor.
@@ -468,20 +466,12 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         # `claude-haiku-4-latest`: no Haiku 4.x follows Haiku 4.5
         case ClaudeModel(line="haiku", major=4, minor=None):
             return CLAUDE_4
-        case ClaudeModel(line="opus", major=4, minor=6):
-            return _OPUS_4_6
         case ClaudeModel(major=4, minor=6):
             return _CLAUDE_4_6
-        case ClaudeModel(line="opus", major=4, minor=7):
-            return _OPUS_4_7
         case ClaudeModel(major=4, minor=7):
             return _CLAUDE_4_7
-        case ClaudeModel(line="opus", major=4, minor=8):
-            return _OPUS_4_8
         case ClaudeModel(major=4, minor=8):
             return _CLAUDE_4_8
-        case ClaudeModel(line="opus", major=4):
-            return _OPUS_4_UNLISTED
         case ClaudeModel(major=4):
             return _CLAUDE_4_UNLISTED
         case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
@@ -623,9 +613,11 @@ def default_max_tokens(
 ) -> int:
     """`max_tokens` for a config that sets none.
 
-    The model's default plus room for the thinking the config asks for, at
-    least the 64k that Anthropic's migration guide recommends for
-    `xhigh`/`max` effort, capped at the model's output limit.
+    The model's output limit for a request that runs at `xhigh` or `max`
+    effort, where thinking can use more than the 64k Anthropic's migration
+    guide gives as a minimum. Otherwise the model's default plus room for the
+    thinking the config asks for, capped at that limit. A config whose
+    `effort` is `xhigh`/`max` gets at least 64k when the request runs lower.
 
     Args:
         caps: What the model supports.
@@ -634,17 +626,23 @@ def default_max_tokens(
             `resolve_thinking` (the Bedrock provider's does).
     """
     max_tokens = caps.max_tokens
+    effort = accepted_effort(caps, config.effort)
     if thinking is None:
         thinking = resolve_thinking(caps, config)
     match thinking:
-        case Adaptive(effort=effort):
-            max_tokens += ANTHROPIC_EFFORT_MAX_TOKENS[effort]
+        case Adaptive(effort=adaptive):
+            max_tokens += ANTHROPIC_EFFORT_MAX_TOKENS[adaptive]
+            effort = adaptive
         case Budget(tokens=tokens):
             max_tokens += tokens
+        case Off(max_effort=max_effort) if max_effort is not None:
+            effort = max_effort
         case Off() | Unset():
             pass
         case _:
             assert_never(thinking)
+    if effort in ("xhigh", "max"):
+        return caps.max_output_tokens
     if config.effort in ("xhigh", "max"):
         max_tokens = max(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
     return min(max_tokens, caps.max_output_tokens)

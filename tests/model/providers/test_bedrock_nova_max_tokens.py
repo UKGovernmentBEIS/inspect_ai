@@ -518,7 +518,12 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         (
             "global.anthropic.claude-opus-5-5",
             GenerateConfig(reasoning_effort="max"),
-            64_000,
+            128_000,
+        ),
+        (
+            "us.anthropic.claude-sonnet-4-6",
+            GenerateConfig(reasoning_effort="max"),
+            128_000,
         ),
         # a thinking budget adds the budget
         (
@@ -531,8 +536,14 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
             GenerateConfig(reasoning_tokens=8000),
             32_000,
         ),
-        # the migration-guide floor for xhigh/max effort
-        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 64_000),
+        # a request at xhigh/max effort gets the model's output limit
+        ("us.anthropic.claude-opus-4-7", GenerateConfig(effort="max"), 128_000),
+        # this provider does not turn thinking off, so the effort is not lowered
+        (
+            "us.anthropic.claude-opus-5",
+            GenerateConfig(reasoning_effort="none", effort="max"),
+            128_000,
+        ),
         # reasoning_effort is sent as a budget before 4.6
         (
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -549,7 +560,7 @@ def test_explicit_null_read_timeout_is_rejected() -> None:
         (
             "us.anthropic.claude-opus-4-7",
             GenerateConfig(reasoning_tokens=2048, effort="max"),
-            64_000,
+            128_000,
         ),
         # other families have their own default
         ("amazon.nova-pro-v1:0", GenerateConfig(reasoning_effort="high"), 10_000),
