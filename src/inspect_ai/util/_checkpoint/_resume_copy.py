@@ -187,12 +187,9 @@ async def copy_branch_payload(
     the source is only read.
 
     Runs before the destination log's first write, for the reason given on
-    ``copy_resume_payloads``.
-
-    Raises:
-        PrerequisiteError: see ``branchable_checkpoint``.
+    ``copy_resume_payloads``. The caller checks first that a branch can
+    start from ``checkpoint_id`` (``branchable_checkpoint``).
     """
-    await branchable_checkpoint(source_sample_dir, checkpoint_id)
 
     def at_or_before_branch(rel: str) -> bool:
         file_id = checkpoint_file_id(rel)

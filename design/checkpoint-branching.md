@@ -160,8 +160,9 @@ the branch checkpoint as the sample's latest.
 Because the branch's dir holds its whole history, a branch is branched, or
 retried, like any other eval.
 
-The entry point reuses `eval-retry`'s reconstruction of the task from the
-log (`_eval_previous_async` in `eval.py`). A branch differs from a retry in
+The entry point (`_eval/branch.py`) checks the checkpoint before anything
+runs, then reuses `eval-retry`'s reconstruction of the task from the log
+(`_eval_previous_async` in `eval.py`). A branch differs from a retry in
 four places: a fresh task id, the sample and epoch selection, an optional
 model override, and a sample source (`EvalSampleSource.branch`) that reuses
 no prior sample and asks for the branch copy.
@@ -274,14 +275,20 @@ folder (S3 not measured), synthetic files, two runs per row.
 
 ## Validation
 
-Run with real models through OpenRouter, Docker sandboxes and the default
-(restic) snapshot strategy. `tests/checkpoint/test_branch_e2e.py` covers:
+`tests/checkpoint/test_branch_e2e.py` runs in Docker sandboxes with the
+default (restic) snapshot strategy. Like the other checkpoint end-to-end
+tests, it drives a scripted model, so it runs in CI; one test needs real
+models through OpenRouter. It covers:
 
 - A branch finds the files the branched sample had at the checkpoint and
-  continues its conversation; the sample branched from is unchanged.
-- A branch from Claude Sonnet 5 to DeepSeek V3.2.
+  continues its conversation.
+- A branch from Claude Sonnet 5 to DeepSeek V3.2 (real models).
 - A message is added once, including across a retry of a failed branch.
-- A branch of a branch.
+- A branch of a branch, and the CLI listing.
+
+That the sample branched from is unchanged, and the refusals, are unit
+tests (`test_resume_copy.py`, `test_branch.py`). The oversight example
+above ran the whole flow with real models: 61 parent runs and 60 branches.
 
 Replaying one model's reasoning to another was checked by hand, and only in
 one direction: a DeepSeek run that produced reasoning was branched to

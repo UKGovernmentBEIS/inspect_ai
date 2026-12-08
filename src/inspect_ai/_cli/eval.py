@@ -3,7 +3,7 @@ import functools
 import json
 import os
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from typing import Any, Literal, TextIO, cast
 
 import click
@@ -20,17 +20,14 @@ from rich.table import Table
 from typing_extensions import Unpack
 
 from inspect_ai import Epochs, eval, eval_branch, eval_retry
-from inspect_ai._eval.eval import branch_checkpoints_dir, branch_source_task
+from inspect_ai._eval.branch import branch_points
 from inspect_ai._eval.evalset import eval_set
 from inspect_ai._eval.handoff import (
     LaunchHandoff,
     set_ctl_pointer_armed,
     set_launch_handoff_listener,
 )
-from inspect_ai._eval.task.util import sample_id_filter
 from inspect_ai._sentinel._config import SentinelProxy, sentinel_with_args
-from inspect_ai._util._async import run_coroutine
-from inspect_ai._util.asyncfiles import with_async_fs
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import (
     ALL_LOG_LEVELS,
@@ -53,13 +50,9 @@ from inspect_ai._util.generate_config_args import (
 )
 from inspect_ai._util.samples import parse_sample_id, parse_samples_limit
 from inspect_ai.approval._policy import ApprovalPolicyConfig
-from inspect_ai.event import Event, ToolEvent
-from inspect_ai.event._checkpoint import CheckpointEvent
-from inspect_ai.log import IncompleteAction, read_eval_log
+from inspect_ai.log import IncompleteAction
 from inspect_ai.log._file import (
     log_file_info,
-    read_eval_log_sample,
-    read_eval_log_sample_summaries,
 )
 from inspect_ai.log._log import EvalConfig, EvalLog
 from inspect_ai.model import GenerateConfig, GenerateConfigArgs, Model
@@ -71,11 +64,6 @@ from inspect_ai.model._model_config import ModelConfig, model_config_to_model
 from inspect_ai.scorer._reducer import create_reducers
 from inspect_ai.solver._solver import SolverSpec
 from inspect_ai.util._checkpoint import CheckpointConfig
-from inspect_ai.util._checkpoint._layout import (
-    sample_checkpoints_dir,
-)
-from inspect_ai.util._checkpoint._layout.schemas import Checkpoint
-from inspect_ai.util._checkpoint._resume_copy import branchable_checkpoints
 from inspect_ai.util._checkpoint.parse_cli import parse_checkpoint
 from inspect_ai.util._limit import TokenLimit
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
@@ -3110,11 +3098,9 @@ def eval_branch_command(
     """
     process_common_options(common)
 
-    # a branch restores a checkpoint, so checkpointing is always on
-    checkpoint_config = parse_checkpoint(checkpoint) or CheckpointConfig()
-
+    checkpoint_config = parse_checkpoint(checkpoint)
     if checkpoint_id is None:
-        _print_branch_checkpoints(log_file, sample_id, epoch, checkpoint_config)
+        _print_branch_points(log_file, sample_id, epoch, checkpoint_config)
         return
     if sample_id is None:
         raise click.UsageError("--checkpoint-id requires --sample-id.")
@@ -3134,81 +3120,24 @@ def eval_branch_command(
     )
 
 
-def checkpoint_tool_calls(events: Sequence[Event]) -> dict[int, list[str]]:
-    """The tool calls each checkpoint followed, by checkpoint id.
-
-    A checkpoint's calls are those made since the checkpoint before it, each
-    summarised as the tool name and its first argument, shortened to a line.
-    """
-    calls: dict[int, list[str]] = {}
-    pending: list[str] = []
-    for event in events:
-        if isinstance(event, ToolEvent):
-            argument = next(iter(event.arguments.values()), "")
-            text = " ".join(str(argument).split())
-            if len(text) > _TOOL_CALL_WIDTH:
-                text = text[: _TOOL_CALL_WIDTH - 1] + "…"
-            pending.append(f"{event.function}: {text}" if text else event.function)
-        elif isinstance(event, CheckpointEvent):
-            calls[event.checkpoint_id] = pending
-            pending = []
-    return calls
-
-
-_TOOL_CALL_WIDTH = 70
-
-
-def _print_branch_checkpoints(
+def _print_branch_points(
     log_file: str,
     sample_id: str | None,
     epoch: int | None,
-    checkpoint: CheckpointConfig,
+    checkpoint: CheckpointConfig | None,
 ) -> None:
     """Print the checkpoints of a log's samples that a branch can start from."""
-    eval_log = read_eval_log(log_file, header_only=True)
-    checkpoints_dir = branch_checkpoints_dir(
-        eval_log, branch_source_task(eval_log), checkpoint
-    )
-    selected = sample_id_filter(sample_id).matches if sample_id is not None else None
-    samples = [
-        (summary.id, summary.epoch)
-        for summary in read_eval_log_sample_summaries(log_file)
-        if (selected is None or selected(summary.id))
-        and (epoch is None or summary.epoch == epoch)
-    ]
-    tool_calls = [
-        checkpoint_tool_calls(
-            read_eval_log_sample(log_file, id, e, resolve_attachments=True).events
-        )
-        for id, e in samples
-    ]
-
-    async def scan() -> list[list[Checkpoint]]:
-        return [
-            await branchable_checkpoints(sample_checkpoints_dir(checkpoints_dir, id, e))
-            for id, e in samples
-        ]
-
     table = Table(box=box.SQUARE)
     table.add_column("Sample", overflow="fold")
     for column in ("Epoch", "Checkpoint", "Time"):
         table.add_column(column, no_wrap=True)
     table.add_column("After", min_width=30, ratio=1, overflow="fold")
-    for (id, e), checkpoints, calls in zip(
-        samples, run_coroutine(with_async_fs(scan)()), tool_calls
-    ):
-        for checkpoint_record in checkpoints:
-            table.add_row(
-                str(id),
-                str(e),
-                str(checkpoint_record.checkpoint_id),
-                f"{checkpoint_record.created_at:%H:%M:%S}",
-                "\n".join(calls.get(checkpoint_record.checkpoint_id, [])),
-            )
-    if table.row_count == 0:
-        raise PrerequisiteError(
-            f"No checkpoints a branch can start from in {checkpoints_dir}. The log "
-            "does not record the eval's checkpoint configuration: pass the same "
-            "--checkpoint value the eval ran with."
+    for point in branch_points(log_file, sample_id, epoch, checkpoint):
+        table.add_row(
+            str(point.sample_id),
+            str(point.epoch),
+            str(point.checkpoint_id),
+            f"{point.created_at:%H:%M:%S}",
+            "\n".join(point.tool_calls),
         )
     rich.print(table)

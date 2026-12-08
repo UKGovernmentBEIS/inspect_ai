@@ -379,11 +379,12 @@ def resolve_previous_task(
         eval_checkpoint,
     )
     branch = previous_task.branch
-    if previous_task.log.eval.branch is not None and prior_checkpoints_dir is None:
+    if (branch or previous_task.log.eval.branch) is not None and (
+        prior_checkpoints_dir is None
+    ):
         raise PrerequisiteError(
-            f"{previous_task.log.location} is a branch, which resumes from its "
-            "checkpoints, but task "
-            f"'{loaded_task.name}' runs with checkpointing disabled."
+            "A branch resumes from a checkpoint, so task "
+            f"'{loaded_task.name}' cannot run as one with checkpointing disabled."
         )
     if branch is None:
         # carry token usage forward from the prior log so cumulative totals stay
@@ -405,11 +406,6 @@ def resolve_previous_task(
         # a branch is a new run, not an attempt of the prior one: it reuses no
         # prior sample and carries no usage, and its sample resumes from the
         # branch checkpoint
-        if prior_checkpoints_dir is None:
-            raise PrerequisiteError(
-                f"Task '{loaded_task.name}' disables checkpointing, so a branch "
-                "of it has no checkpoint to restore."
-            )
         _check_branch_sample_ids(loaded_task, previous_task.log)
         initial_model_usage = initial_role_usage = None
         sample_source = eval_log_sample_source(

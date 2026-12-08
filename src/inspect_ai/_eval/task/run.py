@@ -77,7 +77,6 @@ from inspect_ai._util.constants import (
 )
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe, iso_now
 from inspect_ai._util.error import (
-    PrerequisiteError,
     exception_message,
     is_cancellation_message,
 )
@@ -1348,13 +1347,18 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         and eval_checkpoints_dir is not None
     ):
         try:
-            if sample_source.branch is not None:
-                await _copy_branch_checkpoints(
-                    sample_source.branch,
-                    sample_source.prior_checkpoints_dir,
-                    eval_checkpoints_dir,
-                    sample_ids,
-                    epochs,
+            if (branch := sample_source.branch) is not None:
+                # the run's one sample (and epoch) starts at the branch checkpoint
+                await copy_branch_payload(
+                    source_sample_dir=sample_checkpoints_dir(
+                        sample_source.prior_checkpoints_dir,
+                        branch.sample_id,
+                        branch.epoch,
+                    ),
+                    destination_sample_dir=sample_checkpoints_dir(
+                        eval_checkpoints_dir, branch.sample_id, 1
+                    ),
+                    checkpoint_id=branch.checkpoint_id,
                 )
             else:
                 await copy_resume_payloads(
@@ -4429,35 +4433,6 @@ def scores_as_logged(
         for name, sample_score in results.items()
         if name in logged
     }
-
-
-async def _copy_branch_checkpoints(
-    branch: EvalBranch,
-    source_eval_dir: str,
-    destination_eval_dir: str,
-    sample_ids: list[int | str],
-    epochs: int,
-) -> None:
-    """Copy the branched sample's checkpoints to where a branch run resumes from.
-
-    The run's one sample resumes from its own checkpoints dir, which is named
-    for its id in this run's dataset and its only epoch.
-    """
-    if len(sample_ids) != 1 or epochs != 1:
-        raise PrerequisiteError(
-            "A branch runs one sample for one epoch, but sample id "
-            f"{branch.sample_id!r} selects {len(sample_ids)} sample(s) of the "
-            f"task's dataset over {epochs} epoch(s)."
-        )
-    await copy_branch_payload(
-        source_sample_dir=sample_checkpoints_dir(
-            source_eval_dir, branch.sample_id, branch.epoch
-        ),
-        destination_sample_dir=sample_checkpoints_dir(
-            destination_eval_dir, sample_ids[0], 1
-        ),
-        checkpoint_id=branch.checkpoint_id,
-    )
 
 
 # we can reuse samples from a previous eval_log if and only if:

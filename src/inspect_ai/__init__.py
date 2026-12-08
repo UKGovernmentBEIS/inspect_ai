@@ -2,11 +2,10 @@
 
 from importlib.metadata import version as importlib_version
 
+from inspect_ai._eval.branch import eval_branch, eval_branch_async
 from inspect_ai._eval.eval import (
     eval,
     eval_async,
-    eval_branch,
-    eval_branch_async,
     eval_retry,
     eval_retry_async,
 )
