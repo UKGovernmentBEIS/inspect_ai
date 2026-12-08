@@ -234,9 +234,6 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
-    NOT_CLAUDE,
-    UNPLACED_CLAUDE_4,
-    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
@@ -246,11 +243,11 @@ from ._claude import (
     Thinking,
     Unset,
     accepted_effort,
-    claude_capabilities,
     default_max_tokens,
     is_thinking,
-    parse_claude_model,
+    named_claude_capabilities,
     resolve_thinking,
+    standard_claude_name,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -503,8 +500,6 @@ class _ResolvedCacheTtl(NamedTuple):
 
 _CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_CLAUDE_NAME = re.compile(r"claude-[a-zA-Z]")
-_CLAUDE_4_NAME = re.compile(r"claude-[a-zA-Z]+-4")
 _CACHE_MISS_WARNING = (
     "anthropic cache diagnostics: cache miss detected (reason: {reason})."
 )
@@ -1747,20 +1742,8 @@ class AnthropicAPI(ModelAPI):
         return params, extra_body, headers, betas
 
     def claude_capabilities(self) -> ClaudeCapabilities:
-        """What the configured model supports.
-
-        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
-        models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`, and a name with no
-        `claude-<letter>` in it gets `NOT_CLAUDE`.
-        """
-        family = self.model_family()
-        caps = claude_capabilities(parse_claude_model(family))
-        if caps is not None:
-            return caps
-        if _CLAUDE_4_NAME.search(family):
-            return UNPLACED_CLAUDE_4
-        return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(family) else NOT_CLAUDE
+        """What the configured model supports."""
+        return named_claude_capabilities(self.model_family())
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1903,7 +1886,7 @@ class AnthropicAPI(ModelAPI):
         # the endpoint rejects role:"system" in messages with
         # "role 'system' is not supported on this model" (verified 2026-06-10
         # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.service_model_name():
+        if "mythos-preview" in self.model_family():
             return False
         return self.claude_capabilities().mid_conversation_system
 
@@ -1959,6 +1942,16 @@ class AnthropicAPI(ModelAPI):
             name = strip_bedrock_cross_region(name)
         return f"anthropic/{name}"
 
+    @override
+    def model_family(self) -> str:
+        """The family name with its version dashed and after the line.
+
+        The capability checks in this provider read this, so a dotted or
+        version-first name (see `standard_claude_name`) is one release to
+        the parser and to the checks that match name prefixes.
+        """
+        return standard_claude_name(super().model_family())
+
     def input_tokens_name(self) -> str:
         """Model name used for looking up model input tokens."""
         from inspect_ai.model._model_info import _get_model_info_direct
@@ -1980,7 +1973,8 @@ class AnthropicAPI(ModelAPI):
             # database below.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         else:
-            return super().input_tokens_name()
+            # the model database lists names as the Claude API writes them
+            return standard_claude_name(super().input_tokens_name())
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:

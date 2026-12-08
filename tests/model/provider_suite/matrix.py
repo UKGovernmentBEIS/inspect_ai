@@ -8,8 +8,6 @@ this.
 
 from __future__ import annotations
 
-from botocore.exceptions import ConnectionClosedError
-
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
@@ -21,33 +19,7 @@ def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
     return [Missing(adapter, scenario, mode, TRACKING) for mode in modes]
 
 
-GAPS: list[Gap] = [
-    # google-genai retries a failed connection once, after a wait, without
-    # reporting the retry
-    *[
-        Gap(
-            "google",
-            "connection_dropped",
-            mode,
-            f"ok.recorded.{mode}",
-            "sdk",
-            TRACKING,
-            check="retry_reported",
-        )
-        for mode in ("streamed", "non_streamed")
-    ],
-    # with botocore's retries off, Inspect does not retry a response cut short
-    Gap(
-        "bedrock",
-        "connection_dropped",
-        "non_streamed",
-        "ok.documented.non_streamed",
-        "inspect",
-        TRACKING,
-        raises=ConnectionClosedError,
-        origin="aiobotocore",
-    ),
-]
+GAPS: list[Gap] = []
 
 # These cells wait on an incident or a documented error shape.
 MISSING: list[Missing] = [
