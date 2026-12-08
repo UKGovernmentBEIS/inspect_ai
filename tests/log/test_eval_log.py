@@ -1629,6 +1629,135 @@ async def test_lazy_list_header_only_no_lazy() -> None:
         assert not isinstance(log.samples, LazyList)
 
 
+def test_lazy_list_edit_copy_and_write_eval_log() -> None:
+    """Test editing log.samples.copy() on a fresh eval() log preserves samples."""
+    from inspect_ai.log._recorders.eval import LazyList
+
+    task = Task(dataset=[Sample(id=i, input=f"Say hello {i}.") for i in range(1, 4)])
+
+    with tempfile.TemporaryDirectory() as log_dir:
+        log = eval(task, model="mockllm/model", log_dir=log_dir, display="none")[0]
+        assert isinstance(log.samples, LazyList)
+        assert log.samples._lazy_data is not None
+        assert not log.samples._lazy_data.loaded
+
+        samples = log.samples.copy()
+        assert len(samples) == 3
+        for sample in samples:
+            sample.metadata["reviewed"] = True
+        log.samples = samples
+        write_eval_log(log)
+
+        reloaded = read_eval_log(log.location)
+        assert reloaded.samples is not None
+        assert len(reloaded.samples) == 3
+        assert all(s.metadata.get("reviewed") is True for s in reloaded.samples)
+
+
+def test_lazy_list_all_list_methods_trigger_load() -> None:
+    """Test that all list methods on an unloaded LazyList trigger loading."""
+    from inspect_ai.log._recorders.eval import LazyList, _LazyLogData
+
+    task = Task(dataset=[Sample(id=i, input=f"Say hello {i}.") for i in range(1, 4)])
+
+    with tempfile.TemporaryDirectory() as log_dir:
+        eval_log = eval(task, model="mockllm/model", log_dir=log_dir, display="none")[0]
+
+        def fresh_samples() -> LazyList[Any]:
+            lazy_data = _LazyLogData(eval_log.location)
+            samples: LazyList[Any] = LazyList(lazy_data)
+            lazy_data.samples_list = samples
+            assert not lazy_data.loaded
+            return samples
+
+        # copy()
+        samples = fresh_samples()
+        copied = samples.copy()
+        assert len(copied) == 3
+
+        # sort()
+        samples = fresh_samples()
+        samples.sort(key=lambda s: int(s.id), reverse=True)
+        assert [s.id for s in samples] == [3, 2, 1]
+
+        # reverse()
+        samples = fresh_samples()
+        samples.reverse()
+        assert [s.id for s in samples] == [3, 2, 1]
+
+        # clear()
+        samples = fresh_samples()
+        lazy_data = samples._lazy_data
+        samples.clear()
+        assert lazy_data is not None and lazy_data.loaded
+        assert len(samples) == 0
+
+        # pop()
+        samples = fresh_samples()
+        popped = samples.pop()
+        assert popped.id == 3
+        assert len(samples) == 2
+
+        # remove()
+        target = fresh_samples().copy()[0]
+        samples = fresh_samples()
+        samples.remove(target)
+        assert [s.id for s in samples] == [2, 3]
+
+        # append()
+        samples = fresh_samples()
+        samples.append(target)
+        assert len(samples) == 4
+
+        # extend()
+        samples = fresh_samples()
+        samples.extend([target])
+        assert len(samples) == 4
+
+        # insert()
+        samples = fresh_samples()
+        samples.insert(0, target)
+        assert len(samples) == 4
+
+        # count() and index()
+        samples = fresh_samples()
+        assert samples.count(target) == 1
+        samples = fresh_samples()
+        assert samples.index(target) == 0
+
+        # __setitem__ and __delitem__
+        samples = fresh_samples()
+        samples[0] = target
+        assert len(samples) == 3
+        samples = fresh_samples()
+        del samples[0]
+        assert [s.id for s in samples] == [2, 3]
+
+        # __ne__, __lt__, __le__, __gt__, __ge__
+        samples = fresh_samples()
+        assert (samples != []) is True
+        samples = fresh_samples()
+        assert (samples < []) is False
+        samples = fresh_samples()
+        assert (samples <= []) is False
+        samples = fresh_samples()
+        assert (samples > []) is True
+        samples = fresh_samples()
+        assert (samples >= []) is True
+
+        # __iadd__, __mul__, __rmul__, __imul__
+        samples = fresh_samples()
+        samples += [target]
+        assert len(samples) == 4
+        samples = fresh_samples()
+        assert len(samples * 2) == 6
+        samples = fresh_samples()
+        assert len(2 * samples) == 6
+        samples = fresh_samples()
+        samples *= 2
+        assert len(samples) == 6
+
+
 # =============================================================================
 # Tests for log_files_from_ls sort key
 # =============================================================================

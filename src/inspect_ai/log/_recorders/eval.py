@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import warnings
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
@@ -41,7 +42,7 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential_jitter,
 )
-from typing_extensions import override
+from typing_extensions import Self, override
 
 from inspect_ai._util._async import current_async_backend, tg_collect
 from inspect_ai._util.async_bytes_reader import adapt_to_reader
@@ -2499,3 +2500,119 @@ class LazyList(list[T], Generic[T]):
     def __repr__(self) -> str:
         self._ensure_loaded()
         return super().__repr__()
+
+    @overload
+    def __setitem__(self, index: SupportsIndex, value: T) -> None: ...
+    @overload
+    def __setitem__(self, index: slice, value: Iterable[T]) -> None: ...
+    def __setitem__(self, index: SupportsIndex | slice, value: T | Iterable[T]) -> None:
+        self._ensure_loaded()
+        super().__setitem__(index, value)  # type: ignore[index, assignment]
+
+    def __delitem__(self, index: SupportsIndex | slice) -> None:
+        self._ensure_loaded()
+        super().__delitem__(index)
+
+    def __ne__(self, other: object) -> bool:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
+        return super().__ne__(other)
+
+    def __lt__(self, other: list[T]) -> bool:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
+        return super().__lt__(other)
+
+    def __le__(self, other: list[T]) -> bool:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
+        return super().__le__(other)
+
+    def __gt__(self, other: list[T]) -> bool:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
+        return super().__gt__(other)
+
+    def __ge__(self, other: list[T]) -> bool:
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
+        return super().__ge__(other)
+
+    def __iadd__(self, other: Iterable[T]) -> Self:  # type: ignore[override, misc]
+        self._ensure_loaded()
+        if isinstance(other, LazyList):
+            other._ensure_loaded()
+        return super().__iadd__(other)
+
+    def __mul__(self, n: SupportsIndex) -> list[T]:
+        self._ensure_loaded()
+        return super().__mul__(n)
+
+    def __rmul__(self, n: SupportsIndex) -> list[T]:
+        self._ensure_loaded()
+        return super().__rmul__(n)
+
+    def __imul__(self, n: SupportsIndex) -> Self:
+        self._ensure_loaded()
+        return super().__imul__(n)
+
+    def append(self, item: T) -> None:
+        self._ensure_loaded()
+        super().append(item)
+
+    def clear(self) -> None:
+        self._ensure_loaded()
+        super().clear()
+
+    def copy(self) -> list[T]:
+        self._ensure_loaded()
+        return super().copy()
+
+    def count(self, value: T) -> int:
+        self._ensure_loaded()
+        return super().count(value)
+
+    def extend(self, iterable: Iterable[T]) -> None:
+        self._ensure_loaded()
+        if isinstance(iterable, LazyList):
+            iterable._ensure_loaded()
+        super().extend(iterable)
+
+    def index(
+        self,
+        value: T,
+        start: SupportsIndex = 0,
+        stop: SupportsIndex = sys.maxsize,
+    ) -> int:
+        self._ensure_loaded()
+        return super().index(value, start, stop)
+
+    def insert(self, index: SupportsIndex, item: T) -> None:
+        self._ensure_loaded()
+        super().insert(index, item)
+
+    def pop(self, index: SupportsIndex = -1) -> T:
+        self._ensure_loaded()
+        return super().pop(index)
+
+    def remove(self, value: T) -> None:
+        self._ensure_loaded()
+        super().remove(value)
+
+    def reverse(self) -> None:
+        self._ensure_loaded()
+        super().reverse()
+
+    def sort(
+        self,
+        *,
+        key: Callable[[T], Any] | None = None,
+        reverse: bool = False,
+    ) -> None:
+        self._ensure_loaded()
+        super().sort(key=key, reverse=reverse)  # type: ignore[arg-type]
