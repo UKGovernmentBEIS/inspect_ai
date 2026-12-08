@@ -117,8 +117,8 @@ UNRECOGNIZED = BedrockFamily(_NO_EFFORT_SETTING)
 """A family the provider knows nothing about: every setting at its default."""
 
 # GPT-OSS reasons, and Bedrock's own default of 4,096 tokens stops it before
-# it answers. Both models accept 128,000. Converse rejects `stopSequences` for
-# them.
+# it answers. The models accept 128,000 or more. Converse rejects
+# `stopSequences` for all of them, the safeguard models included.
 GPT_OSS = BedrockFamily(EffortField(), max_tokens=64_000, stop_seqs=False)
 # GPT reasons by default. With no limit sent, as on the `openai` provider,
 # Bedrock lets it run to its maximum. A 30,000-token response took about 220s

@@ -1159,13 +1159,21 @@ async def test_bedrock_gpt_accepts_request_with_sampling_params_and_stop_seqs(
 @skip_if_trio
 @skip_if_no_bedrock
 async def test_bedrock_gpt_oss_accepts_request_with_stop_seqs() -> None:
-    """Converse returns a 400 if `stopSequences` is sent."""
+    """Converse returns a 400 if `stopSequences` is sent, and takes the sampling params."""
     model = get_model(
         f"bedrock/{GPT_OSS}",
-        config=GenerateConfig(stop_seqs=["END"], reasoning_effort="low"),
+        config=GenerateConfig(
+            temperature=0.5,
+            top_p=0.9,
+            top_k=40,
+            stop_seqs=["END"],
+            reasoning_effort="low",
+        ),
     )
     output = await model.generate("Reply with the single word: ok")
-    assert output.completion
+    # GPT-OSS can put its whole response in reasoning, leaving no completion text
+    assert output.usage is not None
+    assert output.usage.output_tokens > 0
 
 
 @pytest.mark.anyio
