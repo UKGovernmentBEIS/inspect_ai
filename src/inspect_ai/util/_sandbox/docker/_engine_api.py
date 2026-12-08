@@ -1,8 +1,12 @@
 """Docker Engine API client for running `exec` without the docker CLI.
 
 Only `exec` uses the API. Compose lifecycle commands and file transfers stay
-on the CLI, and both talk to the same daemon because the endpoint comes from
+on the CLI, and both reach the same daemon because the endpoint comes from
 `docker context inspect`.
+
+Requests use a small HTTP/1.1 client on `anyio.connect_unix`, one connection
+per request. Sending stdin's EOF to an exec requires half-closing the
+connection, which httpx does not support.
 """
 
 import json
@@ -10,12 +14,27 @@ import os
 import struct
 from logging import getLogger
 from typing import Any, Literal, NamedTuple
+from urllib.parse import quote
 
-from inspect_ai.util._subprocess import subprocess
+import anyio
+from anyio.abc import SocketStream
+from anyio.streams.buffered import BufferedByteReceiveStream
+
+from inspect_ai.util._subprocess import CircularByteBuffer, subprocess
 
 logger = getLogger(__name__)
 
 _UNIX_SCHEME = "unix://"
+
+# Docker 25 and later support this version; Docker 29 requires 1.44 or later.
+API_VERSION = "v1.44"
+
+_MAX_HEAD_BYTES = 64 * 1024
+_RECEIVE_BYTES = 64 * 1024
+
+# Polling for an exec's exit code after its output ends.
+_EXIT_CODE_POLL_INTERVAL = 0.05
+_EXIT_CODE_POLL_ATTEMPTS = 100
 
 # Header of a frame in the Engine API's multiplexed stream: stream type, three
 # zero bytes, and the payload length as a big-endian uint32.
@@ -155,3 +174,298 @@ def demultiplex(buffer: bytes) -> Demultiplexed:
         else:
             raise EngineAPIError(f"Unknown stream type {stream} in exec output")
     return Demultiplexed(frames, bytes(view[offset:]))
+
+
+class DaemonUnreachableError(Exception):
+    """The Docker daemon's socket refused or failed the connection."""
+
+    def __init__(self, socket_path: str) -> None:
+        super().__init__(f"Cannot connect to the Docker daemon at unix://{socket_path}")
+        self.socket_path = socket_path
+
+
+class EngineExecResult(NamedTuple):
+    """Result of an exec run through the Engine API."""
+
+    returncode: int
+    stdout: bytes
+    """The last `output_limit` bytes of stdout."""
+    stderr: bytes
+    """The last `output_limit` bytes of stderr."""
+    pid: int
+    """Host PID of the exec's process, from `ExecInspect`; 0 if it never started."""
+    exec_id: str
+
+
+async def find_container(socket_path: str, project: str, service: str) -> str | None:
+    """ID of the running container of a Compose service.
+
+    Args:
+        socket_path: Path of the daemon's Unix socket.
+        project: Compose project name.
+        service: Compose service name.
+
+    Returns:
+        The ID of the service's running container with the lowest container
+        number, or `None` if none is running.
+
+    Raises:
+        DaemonUnreachableError: The daemon's socket could not be reached.
+        EngineAPIError: The daemon returned an error.
+    """
+    filters = {
+        "label": [
+            f"com.docker.compose.project={project}",
+            f"com.docker.compose.service={service}",
+            "com.docker.compose.oneoff=False",
+        ],
+        "status": ["running"],
+    }
+    containers = await _request_json(
+        socket_path, "GET", f"/containers/json?filters={quote(json.dumps(filters))}"
+    )
+    if not isinstance(containers, list) or not containers:
+        return None
+
+    def container_number(container: dict[str, Any]) -> int:
+        number = container.get("Labels", {}).get("com.docker.compose.container-number")
+        return int(number) if isinstance(number, str) and number.isdigit() else 0
+
+    return str(min(containers, key=container_number)["Id"])
+
+
+async def exec_in_container(
+    socket_path: str,
+    container_id: str,
+    cmd: list[str],
+    *,
+    input: bytes | None,
+    env: dict[str, str] | None,
+    user: str | None,
+    workdir: str | None,
+    output_limit: int,
+) -> EngineExecResult:
+    """Run a command in a container and wait for it to exit.
+
+    The exec runs with stdin attached and no TTY, as `docker compose exec`
+    runs it when its own stdin is not a terminal. Cancelling the call closes
+    the connection; the daemon then stops relaying output but does not stop
+    the process.
+
+    Args:
+        socket_path: Path of the daemon's Unix socket.
+        container_id: Container to run the command in.
+        cmd: Command and arguments.
+        input: Bytes to write to the command's stdin before closing it.
+        env: Environment variables to add to the container's.
+        user: User (and optionally group) to run as; the container's default
+            when `None`.
+        workdir: Working directory; the container's default when `None`.
+        output_limit: Bytes of stdout and of stderr to keep. Earlier output is
+            discarded.
+
+    Returns:
+        The exit code, output, host PID and exec ID.
+
+    Raises:
+        DaemonUnreachableError: The daemon's socket could not be reached.
+        EngineAPIError: The daemon returned an error, or the response was
+            malformed.
+    """
+    config: dict[str, Any] = {
+        "AttachStdin": True,
+        "AttachStdout": True,
+        "AttachStderr": True,
+        "Tty": False,
+        "Cmd": cmd,
+    }
+    if env:
+        config["Env"] = [f"{key}={value}" for key, value in env.items()]
+    if user:
+        config["User"] = user
+    if workdir:
+        config["WorkingDir"] = workdir
+    created = await _request_json(
+        socket_path, "POST", f"/containers/{container_id}/exec", config
+    )
+    if not isinstance(created, dict) or not isinstance(created.get("Id"), str):
+        raise EngineAPIError(f"Malformed exec create response: {created!r}")
+    exec_id = created["Id"]
+
+    stdout = CircularByteBuffer(output_limit)
+    stderr = CircularByteBuffer(output_limit)
+    async with await _connect(socket_path) as connection:
+        await connection.send(
+            _request_bytes(
+                "POST",
+                f"/exec/{exec_id}/start",
+                {"Detach": False, "Tty": False},
+                upgrade=True,
+            )
+        )
+        received = BufferedByteReceiveStream(connection)
+        status, headers = await _receive_head(received)
+        if status not in (101, 200):
+            raise _response_error(status, await _receive_body(received, headers))
+
+        async def write_stdin() -> None:
+            try:
+                if input:
+                    await connection.send(input)
+                await connection.send_eof()
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError, OSError):
+                # The command exited or closed stdin before reading all of it;
+                # its exit code and output report what happened.
+                pass
+
+        async def read_output() -> None:
+            pending = b""
+            while True:
+                try:
+                    chunk = await received.receive(_RECEIVE_BYTES)
+                except (anyio.EndOfStream, anyio.BrokenResourceError):
+                    break
+                frames, pending = demultiplex(pending + chunk)
+                for frame in frames:
+                    (stdout if frame.stream == "stdout" else stderr).write(
+                        frame.payload
+                    )
+            if pending:
+                raise EngineAPIError(f"Output of exec {exec_id} ended inside a frame")
+
+        # Raised after the task group exits, so it is not wrapped in an
+        # exception group.
+        output_error: EngineAPIError | None = None
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(write_stdin)
+            try:
+                await read_output()
+            except EngineAPIError as ex:
+                output_error = ex
+            tg.cancel_scope.cancel()
+        if output_error is not None:
+            raise output_error
+
+    returncode, pid = await _exit_status(socket_path, exec_id)
+    return EngineExecResult(
+        returncode=returncode,
+        stdout=stdout.getvalue(),
+        stderr=stderr.getvalue(),
+        pid=pid,
+        exec_id=exec_id,
+    )
+
+
+class _ExitStatus(NamedTuple):
+    returncode: int
+    pid: int
+
+
+async def _exit_status(socket_path: str, exec_id: str) -> _ExitStatus:
+    # The output stream can end before the daemon records the exit code.
+    for _ in range(_EXIT_CODE_POLL_ATTEMPTS):
+        info = await _request_json(socket_path, "GET", f"/exec/{exec_id}/json")
+        exit_code = info.get("ExitCode")
+        if not info.get("Running") and isinstance(exit_code, int):
+            pid = info.get("Pid")
+            return _ExitStatus(exit_code, pid if isinstance(pid, int) else 0)
+        await anyio.sleep(_EXIT_CODE_POLL_INTERVAL)
+    raise EngineAPIError(f"Exec {exec_id} has no exit code after its output ended")
+
+
+class _Head(NamedTuple):
+    status: int
+    headers: dict[str, str]
+
+
+async def _connect(socket_path: str) -> SocketStream:
+    try:
+        return await anyio.connect_unix(socket_path)
+    except OSError as ex:
+        raise DaemonUnreachableError(socket_path) from ex
+
+
+def _request_bytes(
+    method: str, path: str, body: object | None, *, upgrade: bool = False
+) -> bytes:
+    payload = json.dumps(body).encode() if body is not None else b""
+    lines = [
+        f"{method} /{API_VERSION}{path} HTTP/1.1",
+        "Host: docker",
+        f"Content-Length: {len(payload)}",
+    ]
+    if body is not None:
+        lines.append("Content-Type: application/json")
+    if upgrade:
+        lines += ["Connection: Upgrade", "Upgrade: tcp"]
+    else:
+        lines.append("Connection: close")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + payload
+
+
+async def _request_json(
+    socket_path: str, method: str, path: str, body: object | None = None
+) -> Any:
+    async with await _connect(socket_path) as connection:
+        await connection.send(_request_bytes(method, path, body))
+        received = BufferedByteReceiveStream(connection)
+        status, headers = await _receive_head(received)
+        content = await _receive_body(received, headers)
+    if status >= 400:
+        raise _response_error(status, content)
+    try:
+        return json.loads(content) if content else None
+    except ValueError as ex:
+        raise EngineAPIError(
+            f"Malformed response to {method} {path}: {content[:200]!r}", status
+        ) from ex
+
+
+def _response_error(status: int, content: bytes) -> EngineAPIError:
+    text = content.decode(errors="replace").strip()
+    try:
+        message = json.loads(text).get("message", text)
+    except (ValueError, AttributeError):
+        message = text
+    return EngineAPIError(str(message), status)
+
+
+async def _receive_head(received: BufferedByteReceiveStream) -> _Head:
+    try:
+        head = await received.receive_until(b"\r\n\r\n", _MAX_HEAD_BYTES)
+    except (anyio.IncompleteRead, anyio.DelimiterNotFound) as ex:
+        raise EngineAPIError("Malformed or missing response head") from ex
+    status_line, *header_lines = head.decode("latin-1").split("\r\n")
+    parts = status_line.split(" ", 2)
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+        raise EngineAPIError(f"Malformed status line: {status_line!r}")
+    headers: dict[str, str] = {}
+    for line in header_lines:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return _Head(int(parts[1]), headers)
+
+
+async def _receive_body(
+    received: BufferedByteReceiveStream, headers: dict[str, str]
+) -> bytes:
+    try:
+        if headers.get("transfer-encoding", "").lower() == "chunked":
+            chunks: list[bytes] = []
+            while True:
+                size_line = await received.receive_until(b"\r\n", _MAX_HEAD_BYTES)
+                size = int(size_line.split(b";", 1)[0], 16)
+                if size == 0:
+                    return b"".join(chunks)
+                chunks.append(await received.receive_exactly(size))
+                await received.receive_exactly(2)
+        if "content-length" in headers:
+            return await received.receive_exactly(int(headers["content-length"]))
+        content: list[bytes] = []
+        while True:
+            try:
+                content.append(await received.receive(_RECEIVE_BYTES))
+            except anyio.EndOfStream:
+                return b"".join(content)
+    except (anyio.IncompleteRead, anyio.DelimiterNotFound, ValueError) as ex:
+        raise EngineAPIError("Malformed response body") from ex
