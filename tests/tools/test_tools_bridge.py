@@ -1882,7 +1882,7 @@ async def test_bridged_limits_the_calls_do_not_own_accumulate(
 
     The kept limits are in entry order, whatever order the calls reached them
     in, and a limit already kept is not added again. A later call runs no tool
-    and gets the kept limits' tool error.
+    and gets a tool error naming the first kept limit.
     """
     with turn_limit(5) as turns, token_limit(100) as tokens:
         token_error = LimitExceededError("token", value=101, limit=100, source=tokens)
@@ -1924,7 +1924,8 @@ async def test_bridged_limits_the_calls_do_not_own_accumulate(
 
         reply, active, _ = await _serve_grouped(monkeypatch, tool, bridge)
         assert reply == (
-            "Error calling method call_tool: The tool exceeded its turn limit of 5."
+            "Error calling method call_tool: Tool was not run because a turn limit "
+            "of 5 was reached."
         )
         assert entered == 3
         assert bridge.generation_limit is kept

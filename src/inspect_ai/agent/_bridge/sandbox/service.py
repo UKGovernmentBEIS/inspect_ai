@@ -368,7 +368,7 @@ def call_tool(
     """Execute a bridged tool and return its result (`execute_host_tool`).
 
     Once the bridge has kept a limit, a request runs no tool and is answered
-    with the kept limit as a tool error.
+    with a tool error naming the kept limit.
     """
 
     async def execute(server: str, tool: str, arguments: JsonValue) -> JsonValue:
