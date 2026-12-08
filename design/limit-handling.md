@@ -965,7 +965,11 @@ the agent `"resume_for_scoring"`, but only inside the checkpointer: the
 runner's `ResumeCheckpoint` still says `"resume"`, so its exit check is not
 skipped. It is not reached when the held limit escapes the solvers, and it
 runs as on any attempt when a solver catches that limit and returns
-("Checkpoints").
+("Checkpoints"). Like every exit check it reads only the token, cost and
+turn roots, so it raises a swallowed held token, cost or turn limit again;
+a swallowed held time or working limit leaves its `SampleLimitEvent` in
+the transcript but, with nothing else deciding the sample, no
+`EvalSample.limit`.
 The `apply_limits()` scope around the agent (`as_solver(react(...))`)
 checks only its own limits, so the restored roots are not checked there
 either. Pre-dispatch checks are unchanged, as today: a call made under a
@@ -1198,7 +1202,9 @@ any resume:
   the sample before the agent has restored its state. Only the restored
   usage goes unenforced: the resumed attempt's own elapsed and working time
   still count against the time and working limits, so a slow `on_resume`
-  can still be cancelled by them. A spent time budget is reported at the restore as a `time`
+  can still be cancelled by them. A live `time_limit` retune after such a
+  restore measures from the restore, not the attempt's start, so it also
+  leaves out the time the attempt spent before the restore. A spent time budget is reported at the restore as a `time`
   `LimitExceededError` with its `SampleLimitEvent`, not by cancellation.
   The sample's `working` usage then counts the resumed attempt only;
   events' `working_start` still includes the earlier attempts.
