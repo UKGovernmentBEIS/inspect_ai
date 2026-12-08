@@ -2004,6 +2004,7 @@ class Model:
             cleared_retry_wait,
             track_active_model_event,
         )
+        from inspect_ai.log._tamper_evident import store_boundary
         from inspect_ai.model._model_config import model_args_without_auth
 
         input, tdefs, base_tools, tool_choice = prepared
@@ -2234,6 +2235,9 @@ class Model:
                 # needs no price.
                 fetching = paused_call is not None and paused_call.fetching
                 _check_limits_before_dispatch(None if fetching else self)
+                # the response can compromise the process (eg. while the
+                # provider SDK parses it), so store what precedes the request
+                await store_boundary()
                 if idle_scope is not None:
                     assert stream_idle_timeout is not None
                     stream_observer.arm_stall_scope(idle_scope, stream_idle_timeout)
