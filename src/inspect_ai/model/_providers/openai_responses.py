@@ -65,6 +65,7 @@ from .._openai import (
     resolve_explicit_prompt_cache,
     settle_converted_error,
 )
+from .._openai_models import cap_reasoning_effort
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     ResponsesModelInfo,
@@ -711,16 +712,8 @@ def completion_params_responses(
 
     reasoning: dict[str, Any] = {}
     if config.reasoning_effort is not None:
-        # models that predate `max` effort top out at `xhigh`; map `max` to it
-        # so the request isn't rejected. Mirrors the mapping in
-        # `OpenAIAPI._get_reasoning_params_for_config`.
-        reasoning["effort"] = (
-            "xhigh"
-            if (
-                config.reasoning_effort == "max"
-                and not model_info.supports_max_reasoning_effort()
-            )
-            else config.reasoning_effort
+        reasoning["effort"] = cap_reasoning_effort(
+            config.reasoning_effort, model_info.top_reasoning_effort()
         )
     if config.reasoning_mode is not None:
         # passed through for all models: the API accepts "pro" wherever it can
