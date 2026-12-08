@@ -41,9 +41,9 @@ brings the provider's whole matrix row.
   failure). The cell fails before the fix and passes after it.
 - If no scenario covers it, add a scenario row with its expected result.
   `test_matrix_is_complete` then fails for every other adapter until each
-  has a fixture, a missing entry (one tracking issue can cover the whole
-  row), a gap entry linking a filed bug, or a "does not apply" reason. The
-  PR need not capture fixtures for every provider.
+  has a fixture (with a gap entry linking a filed bug if it fails today), a
+  missing entry (one tracking issue can cover the whole row), or a "does not
+  apply" reason. The PR need not capture fixtures for every provider.
 
 ## The matrix
 
