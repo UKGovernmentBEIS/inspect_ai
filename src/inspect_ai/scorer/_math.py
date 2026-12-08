@@ -317,10 +317,14 @@ def _strip_delimiters(text: str) -> str:
     return text.rstrip(" \t\r\n.,;:")
 
 
-# A run of emphasis marks at either end; a trailing run after "\" or "^" is
-# part of the answer ("5\*", "A^*").
+# A run of emphasis marks at the start of an answer-marker suffix.
 _LEADING_EMPHASIS = re.compile(r"\A[*_]+")
-_TRAILING_EMPHASIS = re.compile(r"(?<![\\^])[*_]+\Z")
+# A number followed only by words, such as "18 eggs", "12 dollars" or
+# "42 (approx)".
+_NUMBER_THEN_WORDS = re.compile(
+    r"\s*([-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+))"
+    r"\s+\(?[A-Za-z]{2,}(?:\s+[A-Za-z]+)*\)?\s*\.?\s*"
+)
 
 
 def _strip_marker_emphasis(text: str) -> str:
@@ -335,9 +339,15 @@ def _strip_marker_emphasis(text: str) -> str:
     removed first so it does not hide the closing run.
     """
     text = text.strip().rstrip(" \t.,;:")
-    trailing = _TRAILING_EMPHASIS.search(text)
-    if trailing is not None and trailing.group(0) not in text[: trailing.start()]:
-        text = text[: trailing.start()].rstrip(" \t.,;:")
+    # The trailing run, found without a regex so that a long run of marks
+    # mid-line stays linear. A mark after a backslash or "^" is part of the
+    # answer ("5\*", "A^*").
+    run_start = len(text.rstrip("*_"))
+    if run_start < len(text) and text[run_start - 1 : run_start] in ("\\", "^"):
+        run_start += 1
+    trailing = text[run_start:]
+    if trailing and trailing not in text[:run_start]:
+        text = text[:run_start].rstrip(" \t.,;:")
     leading = _LEADING_EMPHASIS.match(text)
     if leading is not None and leading.group(0) not in text[leading.end() :]:
         text = text[leading.end() :].lstrip()
@@ -1256,14 +1266,33 @@ def _score_answer_worker(
             _expression_equivalent(target_value, answers[target_value.policy], sympy)
             for target_value in parsed_targets
         )
-        # If the primary answer was opaque text that didn't match (a prose
-        # wrapper such as "42 because ..."), fall back to an expression-valued
-        # candidate — the bare last line / last number — that the text masked.
-        if not correct and answer.expression is None:
-            fallback = _matching_expression_candidate(candidates, parsed_targets, sympy)
-            if fallback is not None:
-                correct = True
-                answer = fallback
+        try:
+            # If the primary answer was opaque text that didn't match (a prose
+            # wrapper such as "42 because ..."), fall back to an expression-valued
+            # candidate — the bare last line / last number — that the text masked.
+            if not correct and answer.expression is None:
+                fallback = _matching_expression_candidate(
+                    candidates, parsed_targets, sympy
+                )
+                if fallback is not None:
+                    correct = True
+                    answer = fallback
+            # A number followed by words ("18 eggs") parses as a product with
+            # free symbols; compare the stated number instead.
+            if not correct and answer.expression is not None:
+                stated = _NUMBER_THEN_WORDS.fullmatch(answer.source)
+                if stated is not None and answer.expression.free_symbols:
+                    fallback = _matching_expression_candidate(
+                        [stated.group(1)], parsed_targets, sympy
+                    )
+                    if fallback is not None:
+                        correct = True
+                        answer = fallback
+        except _MathLimitError as ex:
+            return _WorkerScore("answer_limit", None, str(ex))
+        except _MathParseError as ex:
+            # an unsafe fallback candidate aborts, as it does for the primary
+            return _WorkerScore("answer_parse_error", None, str(ex))
         return _WorkerScore(
             "correct" if correct else "incorrect",
             answer.source[:_MAX_CANDIDATE_CHARS],

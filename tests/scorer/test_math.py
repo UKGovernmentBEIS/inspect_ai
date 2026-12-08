@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any
 
@@ -827,10 +828,55 @@ def test_emphasized_note_after_marker_answer_is_unchanged(
     assert _score_answer(answer, (target,)).status == "correct"
 
 
-@pytest.mark.xfail(reason="an emphasized note after the answer is not stripped")
+@pytest.mark.xfail(
+    strict=True, reason="an emphasized note after the answer is not stripped"
+)
 def test_emphasized_note_after_wrong_answer_is_incorrect() -> None:
     result = _score_answer(_MARKER_WORK + "Answer: 42 *units*", ("21",))
     assert result.status == "incorrect"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("**Answer:** 18 eggs", "18"),
+        ("**Answer: 12 dollars**", "12"),
+        ("The answer is: 42 people.", "42"),
+        ("Answer: 18 eggs", "18"),
+        (_MARKER_WORK + "**Answer:** 1,000 red balloons", "1000"),
+    ],
+)
+def test_number_followed_by_words_scores_the_number(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("**Answer:** 18 eggs", "21"),
+        ("Answer: 2x", "2"),
+        ("Answer: 2 x", "2"),
+        ("Answer: 2 x + 3", "2"),
+    ],
+)
+def test_number_followed_by_words_is_not_a_loose_match(
+    answer: str, target: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == "incorrect"
+
+
+def test_unsafe_fallback_candidate_is_a_parse_error() -> None:
+    # "and" makes the marker candidate unsafe; the fallback must report that
+    # instead of raising out of the worker.
+    result = _score_answer("__Answer: 3 hours and 20 minutes__", ("3",))
+    assert result.status == "answer_parse_error"
+
+
+@pytest.mark.parametrize("mark", ["*", "_"])
+def test_long_emphasis_run_inside_marker_line_is_fast(mark: str) -> None:
+    start = time.perf_counter()
+    math_module._answer_candidates("Answer: " + mark * 200_000 + " cm")
+    assert time.perf_counter() - start < 1.0
 
 
 def test_text_answer_is_not_overridden_by_subexpression() -> None:
