@@ -16,8 +16,7 @@ client setup, and checks what `Model.generate` returns, raises or retries.
 Responses come from live captures (normal responses, and errors an API
 produces on request), from reconstructions of real failures, or from a
 provider's published examples where neither exists yet. Every
-(provider, scenario, streaming mode) cell is a passing test, a recorded gap
-linked to its tracking issue, a tracked missing fixture or a recorded "does not apply",
+(provider, scenario, streaming mode) cell is a passing test, a tracked gap, a tracked missing fixture or a recorded "does not apply",
 and the suite fails when a cell is none of these. So when a bug found for
 one provider is a new kind of case, its fix adds a scenario row, and every
 other provider must then cover it or record why not.
@@ -394,11 +393,11 @@ list.
 
 - **Production path.** Every response reaches Inspect through the
   provider's real SDK, Inspect's own client construction and the HTTP or
-  gRPC library used in production, with no test seam. No provider or SDK
-  is patched; the suite only zeroes retry waits and wraps
-  `report_http_retry` where `inspect_ai.model._model` and the provider HTTP
-  hooks call it, to record each retry's kind before calling the real
-  function.
+  gRPC library used in production, with no test seam. Apart from zeroing
+  retry waits and recording retry reports, provider and SDK behaviour
+  follows the production path: the suite wraps `report_http_retry` where
+  `inspect_ai.model._model` and the provider HTTP hooks call it, to record
+  each retry's kind before calling the real function.
 - **Offline.** No keys, no network beyond `127.0.0.1`, no Docker; the suite
   runs in plain `pytest` and so in the existing PR test job.
 - **Complete matrix.** Every cell is covered, a gap, missing or does not
@@ -494,7 +493,7 @@ change.
   reach a fixture, and the schema refuses a fixture that carries one.
 - **Incident fixtures** start from eval logs, which can hold users' prompts
   and outputs. The procedure copies only statuses, error bodies, error text,
-  identifiers and the derived streaming mode, never the request's body,
+  tracebacks, identifiers and the derived streaming mode, never the request's body,
   headers or message content, and replaces any content in the error body
   with neutral text. Provider request ids identify a request to the
   provider and carry no credential.
