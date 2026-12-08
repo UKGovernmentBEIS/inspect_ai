@@ -626,7 +626,12 @@ async def test_write_recovered_eval_log_copies_flushed_members_from_s3(
 
 
 @skip_if_trio  # under trio the recorder reads the finished log back whole
-async def test_write_recovered_eval_log_streams_a_large_flushed_sample() -> None:
+@pytest.mark.parametrize(
+    "compression", [ZIP_STORED, zipfile_compress_kwargs["compression"]]
+)
+async def test_write_recovered_eval_log_streams_a_large_flushed_sample(
+    compression: int,
+) -> None:
     """Recovery does not hold a flushed sample in memory."""
     size = 32 * 1024 * 1024
     async with AsyncFilesystem():
@@ -639,9 +644,12 @@ async def test_write_recovered_eval_log_streams_a_large_flushed_sample() -> None
                     }
                 )
             )
-            crashed = _make_crashed_log(temp_dir, samples=[large])
+            crashed = _make_crashed_log(
+                temp_dir, samples=[large], compression=compression
+            )
             del large
-            assert os.path.getsize(crashed.location) > size
+            with ZipFile(crashed.location) as zf:
+                assert zf.getinfo(crashed.sample_entries[0]).file_size > size
 
             tracemalloc.start()
             try:
@@ -674,12 +682,17 @@ async def test_write_recovered_eval_log_copies_a_flushed_sample_holding_nan() ->
             assert log.results.scores[0].metrics["accuracy"].value == 1.0
 
 
-async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample() -> None:
+@pytest.mark.parametrize("journaled", [True, False])
+async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample(
+    journaled: bool,
+) -> None:
     """A flushed member whose bytes do not match its CRC-32 fails the recovery."""
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
             output = os.path.join(temp_dir, "recovered.eval")
             crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1)])
+            if not journaled:
+                crashed.summaries = []
             with open(crashed.location, "rb") as f:
                 data = f.read()
             # the sample member is stored, and comes before the journal
@@ -688,3 +701,28 @@ async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample() -> No
 
             with pytest.raises(ZipCrcError, match="samples/1_epoch_1.json"):
                 await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+
+async def test_write_recovered_eval_log_summary_names_a_copied_sample_error() -> None:
+    """A journaled summary with no error takes the one its flushed sample holds.
+
+    A streaming recovery journals an interrupted sample that way, and a retry
+    seeded from its log carries the row along.
+    """
+    failed = _make_sample(1, scored=False).model_copy(
+        update=dict(error=EvalError(message="boom", traceback="", traceback_ansi=""))
+    )
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[failed])
+            crashed.summaries = [
+                summary.model_copy(update=dict(error=None))
+                for summary in crashed.summaries
+            ]
+            await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            name = crashed.sample_entries[0]
+            assert _member(output, name) == _member(crashed.location, name)
+            summaries = await read_eval_log_sample_summaries_async(output)
+            assert [summary.error for summary in summaries] == ["boom"]

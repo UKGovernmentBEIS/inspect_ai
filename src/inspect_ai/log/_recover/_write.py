@@ -211,7 +211,7 @@ async def write_recovered_eval_log(
     if crashed.sample_entries:
         journaled = {_sample_filename(s.id, s.epoch): s for s in crashed.summaries}
         async with AsyncFilesystem() as fs:
-            reader = AsyncZipReader(fs, crashed.location)
+            reader = AsyncZipReader(fs, crashed.location, verify_crc=True)
             for entry_name in crashed.sample_entries:
                 if flushed_keys is not None and entry_name not in flushed_keys:
                     continue
@@ -230,6 +230,12 @@ async def write_recovered_eval_log(
                     sample = await read_flushed_sample(reader, entry_name)
                     await _write_sample(sample)
                     continue
+                if copied.error is not None and journal_summary.error is None:
+                    # a streaming recovery journals an interrupted sample
+                    # without the error it gives the sample
+                    journal_summary = journal_summary.model_copy(
+                        update={"error": copied.error}
+                    )
                 written_keys.add(entry_name)
                 stats_acc.add_summary(journal_summary)
                 zip_log._summaries.append(journal_summary)
@@ -244,7 +250,7 @@ async def write_recovered_eval_log(
                             for name, score in copied.scores.items()
                         }
                     )
-                if copied.error:
+                if copied.error is not None:
                     failed_count += 1
                 sample_count += 1
                 if sample_count % _FLUSH_INTERVAL == 0:
@@ -441,7 +447,8 @@ class _CopiedSample(NamedTuple):
     id: int | str
     scores: dict[str, Score] | None
     metadata: dict[str, Any]
-    error: bool
+    error: str | None
+    """The sample's error, as its summary gives it."""
 
 
 async def _copy_flushed_sample(
@@ -477,7 +484,7 @@ async def _copy_flushed_sample(
         id=fields.id,
         scores=fields.scores,
         metadata=fields.metadata,
-        error=fields.error is not None,
+        error=fields.error.message if fields.error is not None else None,
     )
 
 
