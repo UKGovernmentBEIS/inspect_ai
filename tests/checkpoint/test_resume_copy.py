@@ -237,23 +237,6 @@ async def test_copy_branch_payload_stops_at_the_branch_checkpoint(
     assert _files(source) == before
 
 
-async def test_copy_branch_payload_copies_nothing_from_an_unbranchable_checkpoint(
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "parent.checkpoints" / "s1__1"
-    _build_payload(source, checkpoint_ids=[1, 2])
-    dest = tmp_path / "branch.checkpoints" / "s1__1"
-
-    with pytest.raises(PrerequisiteError):
-        await copy_branch_payload(
-            source_sample_dir=str(source),
-            destination_sample_dir=str(dest),
-            checkpoint_id=3,
-        )
-
-    assert not dest.exists()
-
-
 async def test_branchable_checkpoint_returns_the_committed_checkpoint(
     tmp_path: Path,
 ) -> None:

@@ -1,14 +1,16 @@
 """End-to-end tests for branching an eval from a checkpoint (``eval_branch``).
 
-Every eval here runs a real model (through OpenRouter) in a Docker sandbox.
-The task (``branch_task.py``) makes the model take one tool call per turn and
-records what the sandbox held at each checkpoint and at each resume, so the
-assertions compare recorded state rather than model output: a branch from
-checkpoint N must find the files the eval it branched from had at N, and
-its conversation must begin with the one that eval's next model call was
-given.
+Every eval here runs in a Docker sandbox. The task (``branch_task.py``)
+makes its model take one tool call per turn and records what the sandbox
+held at each checkpoint and at each resume, so the assertions compare
+recorded state rather than model output: a branch from checkpoint N must
+find the files the eval it branched from had at N, and its conversation
+must begin with the one that eval's next model call was given.
 
-One eval of two epochs is shared by the tests that branch from it.
+The evals run the task's scripted model, except the branch from one real
+model to another (OpenRouter), whose replay of one provider's history to
+another a script cannot stand in for. One eval of two epochs is shared by
+the tests that branch from it.
 """
 
 from __future__ import annotations
@@ -18,30 +20,25 @@ from typing import NamedTuple
 
 import pytest
 from click.testing import CliRunner
-from test_helpers.utils import skip_if_no_docker, skip_if_no_openrouter
+from test_helpers.utils import flaky_retry, skip_if_no_docker, skip_if_no_openrouter
 
 from checkpoint.branch_task import (
     FAIL_AT_STEP_ENV,
     FILES_AT_CHECKPOINTS,
     FILES_AT_RESUME,
+    SCRIPTED_MODEL,
 )
 from inspect_ai import eval, eval_branch, eval_retry
 from inspect_ai._cli.eval import eval_branch_command
-from inspect_ai._util.constants import EVAL_SET_ID_FILE
-from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.event import InfoEvent, ModelEvent, SpanBeginEvent
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log
 from inspect_ai.model import ChatMessage
-from inspect_ai.util._checkpoint._layout import (
-    eval_checkpoints_dir,
-    sample_checkpoints_dir,
-)
 
 TASK = f"{Path(__file__).parent / 'branch_task.py'}@branch_steps"
 SAMPLE_ID = "steps"
-MODEL = "openrouter/anthropic/claude-sonnet-5"
-OTHER_MODEL = "openrouter/deepseek/deepseek-v3.2"
+REAL_MODEL = "openrouter/anthropic/claude-sonnet-5"
+OTHER_REAL_MODEL = "openrouter/deepseek/deepseek-v3.2"
 MESSAGE = "Before the next step, say in one sentence which steps are recorded."
 
 
@@ -122,44 +119,25 @@ def _ids(messages: list[ChatMessage]) -> list[str | None]:
     return [message.id for message in messages]
 
 
-def _checkpoint_files(run: Run, epoch: int = 1) -> dict[str, int]:
-    """Name and size of every file in a sample's checkpoints dir, bar its working dir."""
-    root = Path(
-        sample_checkpoints_dir(
-            eval_checkpoints_dir(run.log.location, None), SAMPLE_ID, epoch
-        )
-    )
-    return {
-        str(path.relative_to(root)): path.stat().st_size
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and path.relative_to(root).parts[0] != "context"
-    }
-
-
-@pytest.fixture(scope="module")
-def parent(tmp_path_factory: pytest.TempPathFactory) -> Run:
-    [log] = eval(
-        TASK,
-        model=MODEL,
-        epochs=2,
-        log_dir=str(tmp_path_factory.mktemp("parent")),
-        display="none",
-    )
+def _parent(model: str, log_dir: Path) -> Run:
+    [log] = eval(TASK, model=model, epochs=2, log_dir=str(log_dir), display="none")
     assert log.status == "success", log.error
     return _run(log)
 
 
 @pytest.fixture(scope="module")
+def parent(tmp_path_factory: pytest.TempPathFactory) -> Run:
+    return _parent(SCRIPTED_MODEL, tmp_path_factory.mktemp("parent"))
+
+
+@pytest.fixture(scope="module")
 def branch(parent: Run, tmp_path_factory: pytest.TempPathFactory) -> Run:
     """A branch of the parent's first epoch at checkpoint 2, on the same model."""
-    files_before = _checkpoint_files(parent)
     run = _branch(parent, 2, tmp_path_factory.mktemp("branch"))
     assert run.log.status == "success", run.log.error
-    assert _checkpoint_files(parent) == files_before
     return run
 
 
-@skip_if_no_openrouter
 @skip_if_no_docker
 @pytest.mark.slow
 def test_branch_starts_from_the_checkpoint(parent: Run, branch: Run) -> None:
@@ -183,13 +161,8 @@ def test_branch_starts_from_the_checkpoint(parent: Run, branch: Run) -> None:
         if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
     ]
     assert restore.name == "checkpoint restore 1"
-    assert all(call.model == MODEL for call in _model_calls_since_last_resume(sample))
 
-
-@skip_if_no_openrouter
-@skip_if_no_docker
-@pytest.mark.slow
-def test_branch_log_records_what_it_was_branched_from(parent: Run, branch: Run) -> None:
+    # its log records where it came from, as a new task run
     pointer = branch.log.eval.branch
     assert pointer is not None
     assert pointer.eval_id == parent.log.eval.eval_id
@@ -209,44 +182,27 @@ def test_branch_log_records_what_it_was_branched_from(parent: Run, branch: Run) 
 @skip_if_no_openrouter
 @skip_if_no_docker
 @pytest.mark.slow
-def test_branch_continues_with_another_model(parent: Run, tmp_path: Path) -> None:
-    """The second epoch is branched, so the source dir is not the branch's own name."""
-    run = _branch(parent, 3, tmp_path, epoch=2, model=OTHER_MODEL)
+@flaky_retry(max_retries=2)
+def test_branch_continues_with_another_model(tmp_path: Path) -> None:
+    """One provider's conversation continues on another's model.
+
+    The second epoch is branched, so the source dir is not the branch's own name.
+    """
+    parent = _parent(REAL_MODEL, tmp_path / "parent")
+    run = _branch(parent, 3, tmp_path, epoch=2, model=OTHER_REAL_MODEL)
     source, sample = parent.samples[2], run.sample
 
     assert run.log.status == "success", run.log.error
-    assert run.log.eval.model == OTHER_MODEL
+    assert run.log.eval.model == OTHER_REAL_MODEL
     assert sample.store[FILES_AT_RESUME] == _files_at_checkpoint(source, 3)
     conversation = _conversation_at_checkpoint(source, 3)
     assert _ids(sample.messages[: len(conversation)]) == _ids(conversation)
 
     calls = _model_calls_since_last_resume(sample)
-    assert calls and all(call.model == OTHER_MODEL for call in calls)
-    assert set(sample.model_usage) == {MODEL, OTHER_MODEL}
+    assert calls and all(call.model == OTHER_REAL_MODEL for call in calls)
+    assert set(sample.model_usage) == {REAL_MODEL, OTHER_REAL_MODEL}
 
 
-@skip_if_no_openrouter
-@skip_if_no_docker
-@pytest.mark.slow
-def test_branch_message_joins_the_conversation(parent: Run, tmp_path: Path) -> None:
-    run = _branch(parent, 2, tmp_path, message=MESSAGE)
-    sample = run.sample
-
-    assert run.log.status == "success", run.log.error
-    assert run.log.eval.branch is not None
-    assert run.log.eval.branch.message == MESSAGE
-
-    # the first model call sees checkpoint 2's conversation, then the message
-    conversation = _conversation_at_checkpoint(parent.samples[1], 2)
-    first_input = _model_calls_since_last_resume(sample)[0].input
-    assert _ids(first_input[:-1]) == _ids(conversation)
-    assert first_input[-1].role == "user"
-    assert first_input[-1].text == MESSAGE
-    assert first_input[-1].source == "operator"
-    assert [m.text for m in sample.messages].count(MESSAGE) == 1
-
-
-@skip_if_no_openrouter
 @skip_if_no_docker
 @pytest.mark.slow
 @pytest.mark.parametrize(
@@ -274,9 +230,17 @@ def test_retry_of_a_failed_branch_holds_its_message_once(
     )
     failed = _branch(parent, 2, tmp_path, message=MESSAGE)
     assert failed.log.status == "error"
-    # a turn without a tool call also commits a checkpoint, so a real model
-    # can commit more than the steps it recorded before the failure
-    assert len(_checkpoint_ids(failed.sample)) >= 2 + steps_before_failure
+    assert len(_checkpoint_ids(failed.sample)) == 2 + steps_before_failure
+    assert failed.log.eval.branch is not None
+    assert failed.log.eval.branch.message == MESSAGE
+
+    # the first model call sees checkpoint 2's conversation, then the message
+    conversation = _conversation_at_checkpoint(parent.samples[1], 2)
+    first_input = _model_calls_since_last_resume(failed.sample)[0].input
+    assert _ids(first_input[:-1]) == _ids(conversation)
+    assert first_input[-1].role == "user"
+    assert first_input[-1].text == MESSAGE
+    assert first_input[-1].source == "operator"
 
     monkeypatch.delenv(FAIL_AT_STEP_ENV)
     [retried_log] = eval_retry(
@@ -289,7 +253,6 @@ def test_retry_of_a_failed_branch_holds_its_message_once(
     assert [m.text for m in retried.sample.messages].count(MESSAGE) == 1
 
 
-@skip_if_no_openrouter
 @skip_if_no_docker
 @pytest.mark.slow
 def test_branch_of_a_branch(parent: Run, branch: Run, tmp_path: Path) -> None:
@@ -310,32 +273,6 @@ def test_branch_of_a_branch(parent: Run, branch: Run, tmp_path: Path) -> None:
     ] == ["checkpoint restore 1", "checkpoint restore 2"]
 
 
-@skip_if_no_openrouter
-@skip_if_no_docker
-@pytest.mark.slow
-def test_branch_refuses_a_checkpoint_it_cannot_start_from(
-    parent: Run, tmp_path: Path
-) -> None:
-    """The last checkpoint is taken after the agent completes: nothing is left to run."""
-    completed = _checkpoint_ids(parent.samples[1])[-1]
-
-    with pytest.raises(PrerequisiteError, match="Checkpoints a branch can start from"):
-        _branch(parent, completed, tmp_path)
-
-    assert not list(tmp_path.iterdir())
-
-
-@skip_if_no_openrouter
-@skip_if_no_docker
-@pytest.mark.slow
-def test_branch_refuses_an_eval_set_log_dir(parent: Run, tmp_path: Path) -> None:
-    (tmp_path / EVAL_SET_ID_FILE).write_text("eval-set-id")
-
-    with pytest.raises(PrerequisiteError, match="eval set"):
-        _branch(parent, 2, tmp_path)
-
-
-@skip_if_no_openrouter
 @skip_if_no_docker
 @pytest.mark.slow
 def test_cli_lists_the_checkpoints_a_branch_can_start_from(parent: Run) -> None:

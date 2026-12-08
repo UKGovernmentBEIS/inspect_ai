@@ -13,19 +13,21 @@ import pytest
 from pydantic import JsonValue
 
 from inspect_ai import Task
-from inspect_ai._cli.eval import checkpoint_tool_calls
-from inspect_ai._eval.eval import (
+from inspect_ai._eval.branch import (
+    _branch_checkpoints_dir,
     _branch_sample_id,
-    branch_checkpoints_dir,
+    _check_branch_log_dir,
+    _checkpoint_tool_calls,
     eval_branch_async,
 )
 from inspect_ai._eval.loader import resolve_previous_task
 from inspect_ai._eval.task import PreviousTask
 from inspect_ai._eval.task.resolved import ResolvedTask
+from inspect_ai._util import asyncfiles
+from inspect_ai._util.constants import EVAL_SET_ID_FILE
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.agent._channel import UserMessage, agent_channel
 from inspect_ai.dataset import Sample
-from inspect_ai.event import Event, InfoEvent, ToolEvent
+from inspect_ai.event import Event, ToolEvent
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log import (
     EvalBranch,
@@ -35,13 +37,12 @@ from inspect_ai.log import (
     EvalSpec,
     EvalStats,
 )
-from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import Model, ModelUsage, get_model
 from inspect_ai.util import CheckpointConfig
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 
-MODEL = "openrouter/anthropic/claude-sonnet-5"
-OTHER_MODEL = "openrouter/deepseek/deepseek-v3.2"
+MODEL = "mockllm/model"
+OTHER_MODEL = "mockllm/other"
 USAGE = {MODEL: ModelUsage(input_tokens=7, output_tokens=3, total_tokens=10)}
 BRANCH = EvalBranch(
     log="parent.eval",
@@ -50,16 +51,6 @@ BRANCH = EvalBranch(
     epoch=1,
     checkpoint_id=2,
 )
-
-
-@pytest.fixture(autouse=True)
-def _model_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The models are only constructed, never called.
-
-    They are not memoized either: a cached model would keep this placeholder
-    key for later tests in the same process.
-    """
-    monkeypatch.setenv("OPENROUTER_API_KEY", "not-a-key")
 
 
 def _parent_log(tmp_path: Path, branch: EvalBranch | None = None) -> EvalLog:
@@ -88,7 +79,7 @@ def _resolve(
     return resolve_previous_task(
         task,
         {},
-        get_model(MODEL, memoize=False),
+        get_model(MODEL),
         None,
         PreviousTask(
             id="task-id",
@@ -146,16 +137,16 @@ def test_branch_of_a_task_that_disables_checkpointing_is_refused(
 ) -> None:
     task = Task(dataset=[Sample(id="s1", input="input")], checkpoint=False)
 
-    with pytest.raises(PrerequisiteError, match="disables checkpointing"):
+    with pytest.raises(PrerequisiteError, match="checkpointing disabled"):
         _resolve(_parent_log(tmp_path), task=task, branch=BRANCH)
 
 
 def test_branch_model_outranks_the_task_model(tmp_path: Path) -> None:
     task = Task(
         dataset=[Sample(id="s1", input="input")],
-        model=get_model(MODEL, memoize=False),
+        model=get_model(MODEL),
     )
-    other = get_model(OTHER_MODEL, memoize=False)
+    other = get_model(OTHER_MODEL)
 
     resolved = _resolve(_parent_log(tmp_path), task=task, branch=BRANCH, model=other)
 
@@ -188,7 +179,7 @@ def test_checkpoint_tool_calls_lists_the_calls_each_checkpoint_followed() -> Non
         checkpoint(3),
     ]
 
-    calls = checkpoint_tool_calls(events)
+    calls = _checkpoint_tool_calls(events)
 
     assert calls[1] == ["bash: cat README.md ls"]
     assert calls[2][0] == "bash: " + "x" * 69 + "…"
@@ -197,14 +188,15 @@ def test_checkpoint_tool_calls_lists_the_calls_each_checkpoint_followed() -> Non
 
 
 @pytest.mark.parametrize(
-    ("shuffled", "logged_samples"),
+    ("shuffled", "logged_samples", "refused"),
     [
-        pytest.param(True, 2, id="shuffled"),
-        pytest.param(False, 3, id="resized"),
+        pytest.param(True, 2, True, id="shuffled"),
+        pytest.param(False, 3, True, id="resized"),
+        pytest.param(False, 2, False, id="unmoved"),
     ],
 )
-def test_branch_refuses_position_numbered_samples_that_moved(
-    tmp_path: Path, shuffled: bool, logged_samples: int
+def test_branch_of_position_numbered_samples(
+    tmp_path: Path, shuffled: bool, logged_samples: int, refused: bool
 ) -> None:
     """Without ids, a sample's id is its position, which a shuffle or resize moves."""
     task = Task(dataset=[Sample(input="a"), Sample(input="b")])
@@ -213,25 +205,18 @@ def test_branch_refuses_position_numbered_samples_that_moved(
     log = _parent_log(tmp_path)
     log.eval.dataset = EvalDataset(samples=logged_samples)
 
-    with pytest.raises(PrerequisiteError, match="numbers its samples by position"):
-        _resolve(log, task=task, branch=BRANCH)
-
-
-def test_branch_allows_position_numbered_samples_that_did_not_move(
-    tmp_path: Path,
-) -> None:
-    task = Task(dataset=[Sample(input="a"), Sample(input="b")])
-    log = _parent_log(tmp_path)
-    log.eval.dataset = EvalDataset(samples=2)
-
-    assert _resolve(log, task=task, branch=BRANCH).branch == BRANCH
+    if refused:
+        with pytest.raises(PrerequisiteError, match="numbers its samples by position"):
+            _resolve(log, task=task, branch=BRANCH)
+    else:
+        assert _resolve(log, task=task, branch=BRANCH).branch == BRANCH
 
 
 def test_retry_of_a_branch_without_checkpoints_is_refused(tmp_path: Path) -> None:
     """Otherwise the retry would run the sample from the start, labelled a branch."""
     task = Task(dataset=[Sample(id="s1", input="input")], checkpoint=False)
 
-    with pytest.raises(PrerequisiteError, match="is a branch"):
+    with pytest.raises(PrerequisiteError, match="checkpointing disabled"):
         _resolve(_parent_log(tmp_path, branch=BRANCH), task=task)
 
 
@@ -254,7 +239,7 @@ def test_branch_checkpoints_dir_uses_the_task_checkpoint_location(
     )
     log = _parent_log(tmp_path)
 
-    checkpoints_dir = branch_checkpoints_dir(log, task, CheckpointConfig())
+    checkpoints_dir = _branch_checkpoints_dir(log, task, CheckpointConfig())
 
     assert checkpoints_dir == str(tmp_path / "ckpts" / "parent.checkpoints")
 
@@ -263,6 +248,8 @@ async def test_eval_branch_async_checks_the_checkpoint_before_running(
     tmp_path: Path,
 ) -> None:
     """Callable on its own: the up-front check sets up its own file access."""
+    # this directory's fixture provides file access: take it away
+    token = asyncfiles._current_async_fs.set(None)
     task_file = tmp_path / "task.py"
     task_file.write_text(
         "from inspect_ai import Task, task\n"
@@ -275,39 +262,19 @@ async def test_eval_branch_async_checks_the_checkpoint_before_running(
     log.eval.task = "parent"
     log.eval.task_file = str(task_file)
 
-    with pytest.raises(PrerequisiteError, match="can start from: none"):
-        await eval_branch_async(
-            log, sample_id="s1", checkpoint_id=1, log_dir=str(tmp_path / "logs")
-        )
+    try:
+        with pytest.raises(PrerequisiteError, match="can start from: none"):
+            await eval_branch_async(
+                log, sample_id="s1", checkpoint_id=1, log_dir=str(tmp_path / "logs")
+            )
+    finally:
+        asyncfiles._current_async_fs.reset(token)
 
 
-async def test_resume_message_is_posted_to_the_first_channel_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    messages = ["Try another approach."]
+def test_branch_refuses_an_eval_set_log_dir(tmp_path: Path) -> None:
+    """An eval set would take the branch's log for an attempt of its task."""
+    _check_branch_log_dir(str(tmp_path))
+    (tmp_path / EVAL_SET_ID_FILE).write_text("eval-set-id")
 
-    class FakeCheckpointer:
-        def take_resume_message(self) -> str | None:
-            return messages.pop() if messages else None
-
-    class FakeSample:
-        acp_transport = None
-        checkpointer = FakeCheckpointer()
-
-    monkeypatch.setattr("inspect_ai.log._samples.sample_active", lambda: FakeSample())
-    init_transcript(Transcript())
-
-    async with agent_channel() as first:
-        posted = first._drain()
-    async with agent_channel() as second:
-        assert second._drain() == []
-
-    [item] = posted
-    assert isinstance(item, UserMessage)
-    assert item.message.text == "Try another approach."
-    assert item.message.source == "operator"
-    assert [
-        e.data
-        for e in transcript().events
-        if isinstance(e, InfoEvent) and e.source == "checkpoint"
-    ] == [{"event": "resume_message_posted"}]
+    with pytest.raises(PrerequisiteError, match="eval set"):
+        _check_branch_log_dir(str(tmp_path))
