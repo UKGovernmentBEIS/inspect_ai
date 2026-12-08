@@ -500,6 +500,27 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
             return None
 
 
+_CLAUDE_NAME = re.compile(r"claude-[a-z]")
+_CLAUDE_4_NAME = re.compile(r"claude-[a-z]+-4")
+
+
+def named_claude_capabilities(name: str) -> ClaudeCapabilities:
+    """What the model `name` supports, whatever the name is.
+
+    A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new models
+    work without a package update. A Claude 4 name whose version can't be read
+    gets `UNPLACED_CLAUDE_4`, and a name with no `claude-<letter>` in it gets
+    `NOT_CLAUDE`.
+    """
+    caps = claude_capabilities(parse_claude_model(name))
+    if caps is not None:
+        return caps
+    name = standard_claude_name(name)
+    if _CLAUDE_4_NAME.search(name):
+        return UNPLACED_CLAUDE_4
+    return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(name) else NOT_CLAUDE
+
+
 # --- what a request does ----------------------------------------------------
 
 

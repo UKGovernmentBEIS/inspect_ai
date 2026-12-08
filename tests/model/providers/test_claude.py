@@ -9,9 +9,13 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
+    NOT_CLAUDE,
+    UNPLACED_CLAUDE_4,
+    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
+    ClaudeCapabilities,
     ClaudeModel,
     NoThinking,
     Off,
@@ -21,6 +25,7 @@ from inspect_ai.model._providers._claude import (
     Unset,
     claude_capabilities,
     default_max_tokens,
+    named_claude_capabilities,
     parse_claude_model,
     resolve_thinking,
 )
@@ -225,6 +230,32 @@ def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
 )
 def test_unplaced_names_have_no_capabilities(name: str) -> None:
     assert claude_capabilities(parse_claude_model(name)) is None
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4x", UNPLACED_CLAUDE_4),
+        ("anthropic.claude-sonnet-4x-v1:0", UNPLACED_CLAUDE_4),
+        ("claude-metis", UNRECOGNIZED_CLAUDE),
+        ("claude-2.1", NOT_CLAUDE),
+        ("gpt-4o", NOT_CLAUDE),
+        # a provider that does not rewrite the name first, as the LiteLLM proxy
+        ("Claude-Opus-4x", UNPLACED_CLAUDE_4),
+        ("Claude-Metis", UNRECOGNIZED_CLAUDE),
+    ],
+)
+def test_names_that_are_no_release_get_a_fallback_row(
+    name: str, expected: ClaudeCapabilities
+) -> None:
+    assert parse_claude_model(name) is None
+    assert named_claude_capabilities(name) is expected
+
+
+def test_a_release_name_gets_its_row() -> None:
+    assert named_claude_capabilities("Claude-Sonnet-4.5") is claude_capabilities(
+        ClaudeModel("sonnet", 4, 5)
+    )
 
 
 @pytest.mark.parametrize(
