@@ -13,7 +13,8 @@ Each scenario plays a provider's real wire response (status, headers, body
 or stream events, stored as a fixture file) from a local server on the
 loopback interface, through the provider's real SDK and Inspect's real
 client setup, and checks what `Model.generate` returns, raises or retries.
-Normal responses are captured from the live APIs by a script; error
+Normal responses are captured from the live APIs by a script, or taken from
+a provider's published examples where no capture exists yet; error
 responses come from real failures and from provider documentation. Every
 (provider, scenario, streaming mode) cell is a passing test, a recorded gap
 linked to a bug, a tracked missing fixture or a recorded "does not apply",
@@ -194,10 +195,12 @@ themselves, and so the suite's current gaps and missing fixtures, are in
 ### Fixtures
 
 A fixture is one response, stored as JSON under `fixtures/<wire>/` and
-parsed by a strict schema at test collection: an unknown field, wire or
-case, a header outside the wire's allowlist, or a payload its wire cannot
-encode fails collection, not a test. The README documents the format field
-by field; the design choices are these.
+parsed by a strict schema when the tests are collected: an unknown field,
+wire or case, a header outside the wire's allowlist, a payload shape its
+wire does not take, or a mode no scenario runs fails collection, not a
+test. The player encodes a payload into wire bytes only when it serves it,
+so a payload that cannot be encoded fails the test that serves it. The
+README documents the format field by field; the design choices are these.
 
 - **Fixtures are per wire format, not per provider.** An adapter's wire is
   the API it exercises, so providers that speak the same format share
@@ -214,8 +217,8 @@ by field; the design choices are these.
 - **A fixture states where its bytes came from.** `source.kind` is
   `recorded` (captured from the live API, with date, model and SDK
   version), `incident` (reconstructed from a real failure, with its
-  evidence) or `documented` (from the provider's published error reference,
-  with its URL). There is no kind for an invented response.
+  evidence) or `documented` (from the provider's published reference or
+  response examples, with its URL). There is no kind for an invented response.
 - **Only headers that change the outcome are kept.** Each wire's allowlist,
   kept with its codec, names the content type, request-id headers, the
   retry and rate-limit headers the SDK and Inspect's HTTP hooks read, and
@@ -227,9 +230,9 @@ by field; the design choices are these.
 - **Payloads are stored decoded.** Content and transfer encodings and
   framing are transport concerns that SDKs undo before reading a body, so
   no encoding or framing header is on any allowlist, and the player serves
-  the payload unencoded with the framing it needs. A body that is not UTF-8
-  text, or a failure that is in the encoding itself, is refused until a
-  real case needs one.
+  the payload unencoded with the framing it needs. The format holds text
+  payloads only: a binary body, or a failure that is in the encoding
+  itself, is outside it until a real case needs one.
 - **A fixture stores nothing about the request.** The wire names its
   generate endpoints (on Bedrock, Google and Grok the streaming and
   non-streaming modes call different ones), and the player fails a request
@@ -267,14 +270,14 @@ behind a TCP relay that applies the delivery faults. It guarantees:
   the request's path even when the provider swallows the error response.
 - Serving or holding a response never blocks the test's event loop.
 
-No test waits for real backoff or server-suggested waits: the test suite's
-shared retry-wait fixture makes Inspect's retry waits zero, and each adapter
-zeroes the waits that fixture does not reach (its SDK's own backoff, and
-Grok's provider-specific wait). The one exception is a retry
-timer inside a native library Python cannot control (gRPC's own retry
-backoff in the Grok SDK, about a tenth of a second), which runs for real in
-the `sdk` variant; the suite never shortens it by changing what the SDK
-retries or how often.
+No test waits for real backoff or server-suggested waits. The waits are
+made zero without changing what Inspect or any SDK retries, or how often;
+the test suite's shared retry-wait fixture (`tests/conftest.py`) and each
+adapter's own setting in `adapters.py` hold the mechanism. The one
+exception is a short retry timer inside a native library that Python
+cannot control (gRPC's own retry backoff in the Grok SDK), which runs for
+real in the `sdk` variant; the suite never shortens it by changing what the
+SDK retries or how often.
 
 ### Adapters
 
@@ -283,23 +286,20 @@ provider's wire, the model and model arguments that point it at the player,
 fake credentials (clearing environment settings that would replace them),
 its streaming modes and the argument that selects each, and how an error
 gets past its SDK's own retries. Every adapter reaches the player through
-arguments the provider already accepts, and turns the SDK's retries off the
-same way: a model argument where the provider reads one (`max_retries` for
-the OpenAI and Anthropic SDKs, `disable_retry` for Grok), botocore's
-`AWS_MAX_ATTEMPTS` environment setting for Bedrock (whose client
-configuration no model argument reaches), and nothing for Google, whose SDK
-retries no HTTP status as Inspect configures it. Apart from zeroing retry
-waits, an adapter changes nothing in the provider or its SDK.
+arguments the provider already accepts, and gets an error past the SDK's
+own retries through a setting the provider or SDK already reads: a model
+argument, or an environment setting where no model argument reaches the
+SDK's retry configuration. `adapters.py` holds each adapter's settings, and
+the README explains them. Apart from zeroing retry waits, an adapter changes
+nothing in the provider or its SDK.
 
 An adapter's call setup guarantees that every request the provider sends
 is the scenario's own: no capability probe or auxiliary call may consume a
-fixture or enter row 10's hold, and the player's endpoint rule enforces
-this. A fixture must respect it too (an Anthropic fixture with a thinking
-block carries `usage.output_tokens_details`, or the provider would count the
-thinking text with a `count_tokens` request). The call setup also keeps each
-request sendable, such as the Anthropic adapter's small explicit
-`max_tokens`, which keeps a non-streamed request under the SDK's
-long-request guard.
+fixture or enter row 10's hold. The player's endpoint rule enforces this
+for fixtures too: a fixture whose contents would make the provider send a
+follow-up request fails the test that serves it. The call setup also keeps
+each request past the SDK's own client-side checks, so every request reaches
+the player. The README and `adapters.py` record the provider-specific cases.
 
 The adapters, chosen by where the analysis found bugs and by wire coverage:
 
@@ -339,7 +339,8 @@ The README gives each procedure step by step. The guarantees:
   evidence. An incident fixture is a reconstruction, but of wire data the
   log shows a server sent, which does not change when the SDK does.
 - **Documented fixtures** are written from a provider's published error
-  format, with its URL, where no incident exists yet.
+  format or response examples, with its URL, where no incident or capture
+  exists yet.
 - **Refresh.** Recorded fixtures are re-captured when a provider changes its
   response format or a new model family changes the shape of a case; the
   re-capture is a reviewed diff. Incident and documented fixtures are
@@ -387,8 +388,8 @@ list.
 - **Complete matrix.** Every cell is covered, a gap, missing or does not
   apply, and `test_matrix_is_complete` fails otherwise. A gap expects only
   the failure it names, and a fixed gap fails until its entry is removed.
-- **No real waits** apart from gRPC's native sub-second retry backoff in
-  Grok's `sdk` variant.
+- **No real waits** apart from gRPC's short native retry backoff in Grok's
+  `sdk` variant.
 - **Responses only.** The suite checks how Inspect reads responses, not the
   requests it sends; the player reads a request only for its endpoint and
   the count. Whether a provider accepts a request stays the live tests'
@@ -396,9 +397,8 @@ list.
 - **Asyncio only.** Production paths of several SDKs exist only under
   asyncio (aiobotocore, and the Google SDK's aiohttp path, which it uses
   under asyncio and replaces with httpx under trio), so the scenario tests
-  are marked
-  `skip_if_trio`; trio-specific provider failures stay with the `--runtrio`
-  tests.
+  in `test_provider_suite.py` skip under trio; trio-specific provider
+  failures stay with the providers' own trio tests.
 - **Retry waits are not checked.** Row 1 does not check the reported
   `retry_after`, because nothing in Inspect consumes it.
 - **Unreported SDK retries are gaps.** An SDK retry that Inspect does not
