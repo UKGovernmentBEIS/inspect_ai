@@ -196,7 +196,7 @@ async def write_recovered_eval_log(
             unjournaled.clear()
 
     async def _flush() -> None:
-        # journal first, so the flushed log lists every sample it holds
+        # journal first, so the flushed log lists every copied sample it holds
         _journal_copied()
         await recorder.flush(crashed.eval)
 
