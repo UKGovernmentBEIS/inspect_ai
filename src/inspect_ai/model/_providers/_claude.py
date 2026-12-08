@@ -33,7 +33,7 @@ class ClaudeModel(NamedTuple):
     major: int
 
     minor: int | None
-    """None for `-latest` on a Claude 4 name (`claude-opus-4-latest`): the newest 4.x."""
+    """None for `-latest` on a Claude 4 name (`claude-opus-4-latest`): the newest 4.x of that line."""
 
 
 # a dot between the digits of a version: claude-sonnet-4.5, claude-3.5-sonnet
@@ -51,8 +51,8 @@ _CLAUDE_LINE = re.compile(r"claude-([a-zA-Z]+)-([0-9])")
 _CLAUDE_4_BASE = re.compile(r"[-@]20\d{6}|(?![-.\w])")
 # a Claude 4 minor: -5, -10, or -5 with a deployment label run on (-5prod)
 _CLAUDE_4_MINOR = re.compile(r"-([0-9]{1,2})(?![0-9])")
-# -latest after a Claude 4 major: the newest 4.x
-_CLAUDE_4_LATEST = re.compile(r"-latest(?![a-z0-9])")
+# -latest or @latest after a Claude 4 major: the newest 4.x
+_CLAUDE_4_LATEST = re.compile(r"[-@]latest(?![a-z0-9])")
 # a point release: -1 or -10, but not a date (-20260101) or a context-window
 # suffix (-1m)
 _POINT_RELEASE = re.compile(r"-([0-9]|[1-9][0-9])(?![0-9A-Za-z])")
@@ -80,6 +80,8 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
         return ClaudeModel(line=None, major=3, minor=int(token.group(1) or 0))
     line, major, rest = token.group(1), int(token.group(2)), name[token.end() :]
     if major == 4:
+        if _CLAUDE_4_LATEST.match(rest):
+            return ClaudeModel(line, 4, None)
         if _CLAUDE_4_BASE.match(rest):
             return ClaudeModel(line, 4, 0)
         minor = _CLAUDE_4_MINOR.match(rest)
@@ -87,9 +89,9 @@ def _token_model(token: re.Match[str], name: str) -> ClaudeModel | None:
             return ClaudeModel(line, 4, int(minor.group(1)))
         if not rest.startswith("-"):
             return None
-        # any other label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves
-        # the base release
-        return ClaudeModel(line, 4, None if _CLAUDE_4_LATEST.match(rest) else 0)
+        # a label that is no minor (`-prod`, `-v1:0`, `-2411`) leaves the base
+        # release
+        return ClaudeModel(line, 4, 0)
     point = _POINT_RELEASE.match(rest)
     return ClaudeModel(line, major, int(point.group(1)) if point else 0)
 
@@ -462,6 +464,9 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
         case ClaudeModel(line="opus", major=4, minor=5):
             return _OPUS_4_5
         case ClaudeModel(major=4, minor=0 | 1 | 5):
+            return CLAUDE_4
+        # `claude-haiku-4-latest`: no Haiku 4.x follows Haiku 4.5
+        case ClaudeModel(line="haiku", major=4, minor=None):
             return CLAUDE_4
         case ClaudeModel(line="opus", major=4, minor=6):
             return _OPUS_4_6

@@ -52,6 +52,7 @@ from inspect_ai.model._providers.bedrock import BedrockAPI
         ("claude-opus-6-0", ClaudeModel("opus", 6, 0)),
         # `-latest` on a Claude 4 name is the newest 4.x, which no row lists
         ("claude-opus-4-latest", ClaudeModel("opus", 4, None)),
+        ("claude-sonnet-4@latest", ClaudeModel("sonnet", 4, None)),
         # any other label after the version leaves the release it names
         ("claude-sonnet-4-prod", ClaudeModel("sonnet", 4, 0)),
         ("claude-opus-4-thinking", ClaudeModel("opus", 4, 0)),
@@ -149,6 +150,9 @@ _ALWAYS = AdaptiveOnly(off=None)
         ("claude-sonnet-4-9", _OFF, "xhigh+max", 64_000),
         ("claude-opus-4-10", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-latest", _OFF, "xhigh+max", 128_000),
+        ("claude-sonnet-4@latest", _OFF, "xhigh+max", 64_000),
+        # ... but the newest Haiku 4.x is Haiku 4.5
+        ("claude-haiku-4-latest", OptInThinking(), "high", 64_000),
         ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
         (
             "claude-sonnet-5-5",
