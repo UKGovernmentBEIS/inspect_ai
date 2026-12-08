@@ -74,6 +74,7 @@ from .._openai_responses import (
     openai_responses_inputs,
     openai_responses_tool_choice,
     openai_responses_tools,
+    reasons_at_effort,
     responses_extra_body_fields,
     should_swap_todo_write,
     substitute_update_plan_tools,
@@ -663,13 +664,8 @@ def completion_params_responses(
         unsupported_warning("seed")
 
     # models with reasoning enabled don't do sampling params
-    reasoning_enabled = model_info.always_reasons() or (
-        model_info.is_gpt_5_plus()
-        and (
-            config.reasoning_effort not in [None, "none"]
-            or (config.reasoning_effort is None and model_info.reasons_by_default())
-            or config.reasoning_mode == "pro"
-        )
+    reasoning_enabled = reasons_at_effort(model_info, config.reasoning_effort) or (
+        model_info.is_gpt_5_plus() and config.reasoning_mode == "pro"
     )
 
     if config.temperature is not None:
