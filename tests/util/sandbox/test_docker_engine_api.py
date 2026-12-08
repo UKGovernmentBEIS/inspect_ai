@@ -619,18 +619,10 @@ async def test_engine_api_exec_without_a_running_container_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     result: EngineExecResult | Exception,
     container: str | None,
+    diagnostics: list[str],
 ) -> None:
     engine = _FakeEngine(result, container=container)
     _install(monkeypatch, engine)
-    diagnostics: list[str] = []
-
-    async def fake_diagnostics(*args: object, **kwargs: object) -> str:
-        diagnostics.append("logged")
-        return "diagnostics"
-
-    monkeypatch.setattr(
-        docker_module, "sandbox_unavailable_diagnostics", fake_diagnostics
-    )
     sandbox = _sandbox()
     for _ in range(2):
         with pytest.raises(
@@ -638,6 +630,75 @@ async def test_engine_api_exec_without_a_running_container_is_unavailable(
         ):
             await sandbox.exec(["true"])
     # the container is looked up again after a failure
+    assert engine.lookups == 2
+    assert diagnostics == ["logged"]
+
+
+class _RecreatedEngine(_FakeEngine):
+    """The service's container is replaced after the first exec."""
+
+    def __init__(self, replacement: str | None) -> None:
+        super().__init__(OK_RESULT, container="old")
+        self.replacement = replacement
+        self.removed = False
+
+    async def find_container(
+        self, socket_path: str, project: str, service: str
+    ) -> str | None:
+        self.lookups += 1
+        return self.replacement if self.removed else self.container
+
+    async def exec_in_container(
+        self, socket_path: str, container_id: str, cmd: list[str], **kwargs: object
+    ) -> EngineExecResult:
+        self.execs.append({"container_id": container_id})
+        if container_id == "old" and self.removed:
+            raise EngineAPIError("No such container: old", 404)
+        return OK_RESULT
+
+
+@pytest.fixture
+def diagnostics(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    logged: list[str] = []
+
+    async def fake_diagnostics(*args: object, **kwargs: object) -> str:
+        logged.append("logged")
+        return "diagnostics"
+
+    monkeypatch.setattr(
+        docker_module, "sandbox_unavailable_diagnostics", fake_diagnostics
+    )
+    return logged
+
+
+@pytest.mark.usefixtures("api_exec")
+async def test_engine_api_exec_follows_a_recreated_container(
+    monkeypatch: pytest.MonkeyPatch, diagnostics: list[str]
+) -> None:
+    engine = _RecreatedEngine(replacement="new")
+    _install(monkeypatch, engine)
+    sandbox = _sandbox()
+    await sandbox.exec(["true"])
+    engine.removed = True
+    for _ in range(2):
+        assert (await sandbox.exec(["true"])).success
+    assert [e["container_id"] for e in engine.execs] == ["old", "old", "new", "new"]
+    assert engine.lookups == 2
+    assert diagnostics == []
+    assert not sandbox._unavailable_diagnostics_logged
+
+
+@pytest.mark.usefixtures("api_exec")
+async def test_engine_api_exec_with_a_removed_container_and_no_replacement(
+    monkeypatch: pytest.MonkeyPatch, diagnostics: list[str]
+) -> None:
+    engine = _RecreatedEngine(replacement=None)
+    _install(monkeypatch, engine)
+    sandbox = _sandbox()
+    await sandbox.exec(["true"])
+    engine.removed = True
+    with pytest.raises(SandboxUnavailableError, match='service "default"'):
+        await sandbox.exec(["true"])
     assert engine.lookups == 2
     assert diagnostics == ["logged"]
 

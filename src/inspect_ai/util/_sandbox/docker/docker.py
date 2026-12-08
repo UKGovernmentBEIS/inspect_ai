@@ -490,8 +490,10 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         of the result applies to both paths. A daemon error becomes exit code 1
         with the CLI's message on stderr. A service with no running container
         raises the `SandboxUnavailableError` that the classifier raises for the
-        CLI's message. The host timeout is retried as `compose_command`
-        retries it.
+        CLI's message. When the cached container is gone or stopped, the
+        container is looked up again and the exec retried once, since
+        `docker compose exec` looks it up on every call. The host timeout is
+        retried as `compose_command` retries it.
 
         Raises:
             SandboxUnavailableError: The service has no running container.
@@ -499,16 +501,10 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         """
         input_bytes = input.encode() if isinstance(input, str) else input
 
-        async def attempt() -> EngineExecResult | None:
-            if self._container_id is None:
-                self._container_id = await find_container(
-                    socket_path, self._project.name, self._service
-                )
-                if self._container_id is None:
-                    return None
+        async def run(container_id: str) -> EngineExecResult:
             return await exec_in_container(
                 socket_path,
-                self._container_id,
+                container_id,
                 cmd,
                 input=input_bytes,
                 env=env,
@@ -516,6 +512,23 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                 workdir=cwd,
                 output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
             )
+
+        async def attempt() -> EngineExecResult | None:
+            if self._container_id is not None:
+                try:
+                    return await run(self._container_id)
+                except EngineAPIError as ex:
+                    if not _container_not_running(ex):
+                        raise
+                # The service's container may have been replaced since the
+                # lookup (`docker compose up --force-recreate`).
+                self._container_id = None
+            self._container_id = await find_container(
+                socket_path, self._project.name, self._service
+            )
+            if self._container_id is None:
+                return None
+            return await run(self._container_id)
 
         with trace_action(
             logger,
