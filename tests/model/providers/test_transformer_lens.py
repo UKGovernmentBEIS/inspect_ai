@@ -1,9 +1,11 @@
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from importlib.metadata import version
 from types import ModuleType
 from typing import Any
 
+import anyio
 import pytest
 from test_helpers.utils import skip_if_no_transformer_lens
 
@@ -11,6 +13,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
+    Model,
     get_model,
 )
 
@@ -99,6 +102,117 @@ async def test_transformer_lens_transformer_bridge(
             tl_model="not-a-transformer-bridge",
             tl_generate_args={"max_new_tokens": 5},
         )
+
+
+class LoopProbeTransformerBridge(FakeTransformerBridge):
+    """Blocks in generate() until a coroutine on the event loop releases it."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.active = 0
+        self.max_active = 0
+        self._count_lock = threading.Lock()
+
+    def generate(self, input: str, **kwargs: object) -> str:
+        with self._count_lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            self.started.set()
+            # if generate() runs on the event loop, nothing can set the event
+            if not self.release.wait(timeout=5):
+                raise TimeoutError("event loop was blocked during generate()")
+            return f"{input}world"
+        finally:
+            with self._count_lock:
+                self.active -= 1
+
+
+async def wait_started(tl_model: LoopProbeTransformerBridge) -> None:
+    while not tl_model.started.is_set():
+        await anyio.sleep(0.01)
+
+
+def probe_model(tl_model: LoopProbeTransformerBridge) -> Model:
+    return get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        config=GenerateConfig(max_connections=4),
+        tl_model=tl_model,
+        tl_generate_args={},
+    )
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_generate_does_not_block_event_loop(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+
+    async def release_when_started() -> None:
+        await wait_started(tl_model)
+        tl_model.release.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(release_when_started)
+        response = await model.generate(input=[ChatMessageUser(content="Hello")])
+
+    assert response.completion == "world"
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_generate_calls_do_not_overlap(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+
+    async def release_after_siblings_dispatched() -> None:
+        await wait_started(tl_model)
+        # give the other generate() calls time to reach the model if unguarded
+        await anyio.sleep(0.1)
+        tl_model.release.set()
+
+    completions: list[str] = []
+
+    async def run_generate(content: str) -> None:
+        output = await model.generate(input=[ChatMessageUser(content=content)])
+        completions.append(output.completion)
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(release_after_siblings_dispatched)
+        for i in range(3):
+            tg.start_soon(run_generate, f"Hello {i}")
+
+    assert completions == ["world"] * 3
+    assert tl_model.max_active == 1
+
+
+@pytest.mark.anyio
+async def test_transformer_lens_generate_cancelled_mid_generation(
+    fake_transformer_lens: Callable[..., None],
+) -> None:
+    fake_transformer_lens("4.0.0")
+    tl_model = LoopProbeTransformerBridge()
+    model = probe_model(tl_model)
+
+    async def run_generate() -> None:
+        await model.generate(input=[ChatMessageUser(content="Hello")])
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run_generate)
+        await wait_started(tl_model)
+        tg.cancel_scope.cancel()
+        tl_model.release.set()
+
+    # the cancelled call waited for its worker thread and released the lock
+    assert tl_model.active == 0
+    response = await model.generate(input=[ChatMessageUser(content="Hello")])
+    assert response.completion == "world"
 
 
 def test_transformer_lens_requires_version_4(

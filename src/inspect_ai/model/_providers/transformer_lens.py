@@ -1,5 +1,7 @@
+from functools import partial
 from typing import Any
 
+import anyio
 from transformer_lens import TransformerBridge  # type: ignore
 
 from inspect_ai._util.content import (
@@ -49,6 +51,10 @@ class TransformerLensAPI(ModelAPI):
         )
         self.tl_generate_args = model_args["tl_generate_args"]
 
+        # generate() runs the model in a worker thread, and TransformerBridge
+        # makes no thread-safety guarantees, so run one generation at a time
+        self._generate_lock = anyio.Lock()
+
     async def generate(
         self,
         input: list[ChatMessage],
@@ -59,10 +65,10 @@ class TransformerLensAPI(ModelAPI):
         # convert input to a list of strings
         input_str = message_content_to_string(input)
 
-        input_and_response = self.model.generate(
-            input=input_str,
-            **self.tl_generate_args,
-        )
+        async with self._generate_lock:
+            input_and_response = await anyio.to_thread.run_sync(
+                partial(self.model.generate, input=input_str, **self.tl_generate_args)
+            )
         assert isinstance(input_and_response, str), (
             "List[str] and Tensor are not supported yet"
         )
