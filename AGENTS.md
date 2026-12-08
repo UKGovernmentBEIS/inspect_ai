@@ -116,8 +116,9 @@ still do.
    value on input a real dataset or model could plausibly produce. If none holds, do not file. Tell the
    person what you found instead.
 3. **Realistic trigger.** State how ordinary use of Inspect (running an
-   evaluation, the viewer, the log commands) reaches the faulty path. A `mockllm` or hand-built reproduction is fine as a demonstration,
-   but it is not the trigger. If you cannot name one, do not file.
+   evaluation, the viewer, the log commands) reaches the faulty path. A
+   `mockllm` or hand-built reproduction is fine as a demonstration, but it
+   is not the trigger. If you cannot name one, do not file.
 4. **Provenance.** Say plainly that an AI agent wrote the report, which tool
    and model, and whether the problem was hit in use or found by reading
    code. Do not present an audit finding as a user-reported failure.
