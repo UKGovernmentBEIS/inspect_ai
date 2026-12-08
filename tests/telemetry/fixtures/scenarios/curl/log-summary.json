@@ -1,0 +1,109 @@
+{
+  "eval_set_id": null,
+  "run_id": "fZR44FG3vMb8oTzLHRJBpd",
+  "eval_id": "AZx8oBXLwpZ8H5BcHRZxX3",
+  "task": "curl",
+  "status": "success",
+  "samples": [
+    {
+      "id": "curl",
+      "epoch": 1,
+      "uuid": "XUbRvfBBcET4tzSNVnyq2a",
+      "events": [
+        {
+          "event": "span_begin",
+          "id": "EGCmbLu92WoEZWySw39HCA",
+          "parent_id": null,
+          "name": "init",
+          "type": "init"
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "EGCmbLu92WoEZWySw39HCA",
+          "timestamp": "2026-12-08T21:55:11.630824+00:00",
+          "completed": "2026-12-08T21:55:11.682199+00:00",
+          "cmd": "/bin/sh -c 'inspect_image_path=${PATH-}\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nunset CDPATH\nwhile read k v; do case \"$k\" in Uid:|CapEff:) echo \"$k $v\";; esac; done < /proc/self/status; if [ -e /proc/self/setgroups ]; then read s < /proc/self/setgroups; else s=allow; fi; echo \"setgroups: $s\"' sh",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "322ee181b083ec8dfc4be09125cc755f",
+            "host_pid": 1599590
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "2fQVbXNbKfjozdkSaxUSpq",
+          "parent_id": null,
+          "name": "solvers",
+          "type": "solvers"
+        },
+        {
+          "event": "span_begin",
+          "id": "WsPf2WvL6Ty8ZbqXzv6VCc",
+          "parent_id": "2fQVbXNbKfjozdkSaxUSpq",
+          "name": "react",
+          "type": "solver"
+        },
+        {
+          "event": "span_begin",
+          "id": "B2xUVtSChCa56iM94bJBgF",
+          "parent_id": "WsPf2WvL6Ty8ZbqXzv6VCc",
+          "name": "react",
+          "type": "agent"
+        },
+        {
+          "event": "span_begin",
+          "id": "5HAYZKqBzVoHWxgTm5hpNo",
+          "parent_id": "B2xUVtSChCa56iM94bJBgF",
+          "name": "bash",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "B2xUVtSChCa56iM94bJBgF",
+          "function": "bash",
+          "arguments": {
+            "command": "curl -sS -o /dev/null -w '%{http_code}' https://example.com"
+          },
+          "result": "200",
+          "agent": null
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "5HAYZKqBzVoHWxgTm5hpNo",
+          "timestamp": "2026-12-08T21:55:12.100824+00:00",
+          "completed": "2026-12-08T21:55:12.277884+00:00",
+          "cmd": "bash --login -c 'curl -sS -o /dev/null -w '\"'\"'%{http_code}'\"'\"' https://example.com'",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "4e38497863a3cdff398ac49c22113672",
+            "host_pid": 1599612
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "fTFxG5j27Yh8neZjy7TnZ4",
+          "parent_id": "B2xUVtSChCa56iM94bJBgF",
+          "name": "submit",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "B2xUVtSChCa56iM94bJBgF",
+          "function": "submit",
+          "arguments": {
+            "answer": "done"
+          },
+          "result": "done",
+          "agent": null
+        },
+        {
+          "event": "span_begin",
+          "id": "BG7KLyZohqVrF9Xphy9x5J",
+          "parent_id": null,
+          "name": "scorers",
+          "type": "scorers"
+        }
+      ]
+    }
+  ]
+}

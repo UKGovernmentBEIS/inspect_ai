@@ -1,0 +1,138 @@
+{
+  "eval_set_id": null,
+  "run_id": "GPU3NPERZSTgV95V4mJpgT",
+  "eval_id": "MG9jW2kNEmSqKiTRe2RyEy",
+  "task": "background",
+  "status": "success",
+  "samples": [
+    {
+      "id": "background",
+      "epoch": 1,
+      "uuid": "UTCaxbic3hXECyvGsAeTfC",
+      "events": [
+        {
+          "event": "span_begin",
+          "id": "bsXEu4v73fgTmqrnn5HH2f",
+          "parent_id": null,
+          "name": "init",
+          "type": "init"
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "bsXEu4v73fgTmqrnn5HH2f",
+          "timestamp": "2026-12-08T21:55:48.427087+00:00",
+          "completed": "2026-12-08T21:55:48.477351+00:00",
+          "cmd": "/bin/sh -c 'inspect_image_path=${PATH-}\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nunset CDPATH\nwhile read k v; do case \"$k\" in Uid:|CapEff:) echo \"$k $v\";; esac; done < /proc/self/status; if [ -e /proc/self/setgroups ]; then read s < /proc/self/setgroups; else s=allow; fi; echo \"setgroups: $s\"' sh",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "ff34257007bd9b7a58ef5ec4d25be7cb",
+            "host_pid": 1600629
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "6HDsJihmv7uQkDZ8r5zLeM",
+          "parent_id": null,
+          "name": "solvers",
+          "type": "solvers"
+        },
+        {
+          "event": "span_begin",
+          "id": "JuPW35WavRZPjyzhzybzKc",
+          "parent_id": "6HDsJihmv7uQkDZ8r5zLeM",
+          "name": "react",
+          "type": "solver"
+        },
+        {
+          "event": "span_begin",
+          "id": "fuYNiSCmorwSxBgyqj7oNy",
+          "parent_id": "JuPW35WavRZPjyzhzybzKc",
+          "name": "react",
+          "type": "agent"
+        },
+        {
+          "event": "span_begin",
+          "id": "S92Pvm6H2qxc96YBz7oRct",
+          "parent_id": "fuYNiSCmorwSxBgyqj7oNy",
+          "name": "bash",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "fuYNiSCmorwSxBgyqj7oNy",
+          "function": "bash",
+          "arguments": {
+            "command": "nohup sh -c 'sleep 5; touch /tmp/late' >/dev/null 2>&1 &"
+          },
+          "result": "",
+          "agent": null
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "S92Pvm6H2qxc96YBz7oRct",
+          "timestamp": "2026-12-08T21:55:48.893008+00:00",
+          "completed": "2026-12-08T21:55:48.919524+00:00",
+          "cmd": "bash --login -c 'nohup sh -c '\"'\"'sleep 5; touch /tmp/late'\"'\"' >/dev/null 2>&1 &'",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "5338aaf81ac690c1b799c4b7a2a6251c",
+            "host_pid": 1600649
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "Myyc2E3GHGkbQpDFmuvMuD",
+          "parent_id": "fuYNiSCmorwSxBgyqj7oNy",
+          "name": "bash",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "fuYNiSCmorwSxBgyqj7oNy",
+          "function": "bash",
+          "arguments": {
+            "command": "sleep 6; ls /tmp/late"
+          },
+          "result": "/tmp/late\n",
+          "agent": null
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "Myyc2E3GHGkbQpDFmuvMuD",
+          "timestamp": "2026-12-08T21:55:48.924567+00:00",
+          "completed": "2026-12-08T21:55:54.853866+00:00",
+          "cmd": "bash --login -c 'sleep 6; ls /tmp/late'",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "43c0ec5ba307634a2e2ba4412a851f57",
+            "host_pid": 1600673
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "YmRWWyFa7d7wkEQSiBmZ42",
+          "parent_id": "fuYNiSCmorwSxBgyqj7oNy",
+          "name": "submit",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "fuYNiSCmorwSxBgyqj7oNy",
+          "function": "submit",
+          "arguments": {
+            "answer": "done"
+          },
+          "result": "done",
+          "agent": null
+        },
+        {
+          "event": "span_begin",
+          "id": "ZXGZHMvsEvdAHypJbKid66",
+          "parent_id": null,
+          "name": "scorers",
+          "type": "scorers"
+        }
+      ]
+    }
+  ]
+}

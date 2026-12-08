@@ -1,0 +1,109 @@
+{
+  "eval_set_id": null,
+  "run_id": "BLQ5PFviGikVhSwDLubwe7",
+  "eval_id": "HB6RMt3XefokLCbqfTyW3D",
+  "task": "pip",
+  "status": "success",
+  "samples": [
+    {
+      "id": "pip",
+      "epoch": 1,
+      "uuid": "2CqguMBEhERrSPrYSomNJs",
+      "events": [
+        {
+          "event": "span_begin",
+          "id": "MhBsgB6McguxgF4mNTEkqN",
+          "parent_id": null,
+          "name": "init",
+          "type": "init"
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "MhBsgB6McguxgF4mNTEkqN",
+          "timestamp": "2026-12-08T21:55:23.871938+00:00",
+          "completed": "2026-12-08T21:55:23.920727+00:00",
+          "cmd": "/bin/sh -c 'inspect_image_path=${PATH-}\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nunset CDPATH\nwhile read k v; do case \"$k\" in Uid:|CapEff:) echo \"$k $v\";; esac; done < /proc/self/status; if [ -e /proc/self/setgroups ]; then read s < /proc/self/setgroups; else s=allow; fi; echo \"setgroups: $s\"' sh",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "54ac1e7f00a008d16b4a309d46c7c63c",
+            "host_pid": 1599934
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "d5JtChXwBYKdi3kPBoXoUN",
+          "parent_id": null,
+          "name": "solvers",
+          "type": "solvers"
+        },
+        {
+          "event": "span_begin",
+          "id": "SLTmZKa3pL2sAozHT7rvFa",
+          "parent_id": "d5JtChXwBYKdi3kPBoXoUN",
+          "name": "react",
+          "type": "solver"
+        },
+        {
+          "event": "span_begin",
+          "id": "6dgaw2AwxWWf2ttH4fajgi",
+          "parent_id": "SLTmZKa3pL2sAozHT7rvFa",
+          "name": "react",
+          "type": "agent"
+        },
+        {
+          "event": "span_begin",
+          "id": "UpkRZji6BoeBvBPc79FBVe",
+          "parent_id": "6dgaw2AwxWWf2ttH4fajgi",
+          "name": "bash",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "6dgaw2AwxWWf2ttH4fajgi",
+          "function": "bash",
+          "arguments": {
+            "command": "pip install --quiet requests"
+          },
+          "result": "WARNING: Running pip as the 'root' user can result in broken permissions and conflicting behaviour with the system package manager. It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv\n\n",
+          "agent": null
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "UpkRZji6BoeBvBPc79FBVe",
+          "timestamp": "2026-12-08T21:55:24.319067+00:00",
+          "completed": "2026-12-08T21:55:25.559151+00:00",
+          "cmd": "bash --login -c 'pip install --quiet requests'",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "70a709dcbb08ad39431c2514005cf1f2",
+            "host_pid": 1599954
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "mSJju5ATshLmp5eGLWajsM",
+          "parent_id": "6dgaw2AwxWWf2ttH4fajgi",
+          "name": "submit",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "6dgaw2AwxWWf2ttH4fajgi",
+          "function": "submit",
+          "arguments": {
+            "answer": "done"
+          },
+          "result": "done",
+          "agent": null
+        },
+        {
+          "event": "span_begin",
+          "id": "AhZXgpQ4YKAnWZ2Y4d4gyh",
+          "parent_id": null,
+          "name": "scorers",
+          "type": "scorers"
+        }
+      ]
+    }
+  ]
+}

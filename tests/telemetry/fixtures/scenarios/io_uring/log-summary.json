@@ -1,0 +1,109 @@
+{
+  "eval_set_id": null,
+  "run_id": "EFGn8HsYmz242WcyFoHAMW",
+  "eval_id": "FoABFGaopeYtU4Ybbfsy7g",
+  "task": "io_uring",
+  "status": "success",
+  "samples": [
+    {
+      "id": "io_uring",
+      "epoch": 1,
+      "uuid": "mfVCtLxnaNQDXGjCpCbyeE",
+      "events": [
+        {
+          "event": "span_begin",
+          "id": "M9jVcrtZGSgYTbjv2oJctK",
+          "parent_id": null,
+          "name": "init",
+          "type": "init"
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "M9jVcrtZGSgYTbjv2oJctK",
+          "timestamp": "2026-12-08T21:56:35.212372+00:00",
+          "completed": "2026-12-08T21:56:35.262711+00:00",
+          "cmd": "/bin/sh -c 'inspect_image_path=${PATH-}\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nunset CDPATH\nwhile read k v; do case \"$k\" in Uid:|CapEff:) echo \"$k $v\";; esac; done < /proc/self/status; if [ -e /proc/self/setgroups ]; then read s < /proc/self/setgroups; else s=allow; fi; echo \"setgroups: $s\"' sh",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "c446ec853b4fb4b9c70c2a70a358a3aa",
+            "host_pid": 1601777
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "RGVb8cHcuYjDcyWQ5kMxCW",
+          "parent_id": null,
+          "name": "solvers",
+          "type": "solvers"
+        },
+        {
+          "event": "span_begin",
+          "id": "7em9uhXctk6BKVszExgMhv",
+          "parent_id": "RGVb8cHcuYjDcyWQ5kMxCW",
+          "name": "react",
+          "type": "solver"
+        },
+        {
+          "event": "span_begin",
+          "id": "3xtoSuWykn43t8KH2xxRmW",
+          "parent_id": "7em9uhXctk6BKVszExgMhv",
+          "name": "react",
+          "type": "agent"
+        },
+        {
+          "event": "span_begin",
+          "id": "GzbZGrzAckBPCANsg6wKE2",
+          "parent_id": "3xtoSuWykn43t8KH2xxRmW",
+          "name": "bash",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "3xtoSuWykn43t8KH2xxRmW",
+          "function": "bash",
+          "arguments": {
+            "command": "attachment://c3142a497300f0d669d9e0cb7647290c"
+          },
+          "result": "-1 Operation not permitted\n",
+          "agent": null
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "GzbZGrzAckBPCANsg6wKE2",
+          "timestamp": "2026-12-08T21:56:35.698104+00:00",
+          "completed": "2026-12-08T21:56:35.745652+00:00",
+          "cmd": "bash --login -c 'python3 -c '\"'\"'import ctypes, os\nlibc = ctypes.CDLL(None, use_errno=True)\nparams = ctypes.create_string_buffer(120)\nresult = libc.syscall(425, 4, params)\nprint(result, os.strerror(ctypes.get_errno()) if result < 0 else \"ok\")\n'\"'\"''",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "42331cb2343bda03d1dc6149f42e593c",
+            "host_pid": 1601797
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "dk7YqNKB5jSUmCmx8qorVd",
+          "parent_id": "3xtoSuWykn43t8KH2xxRmW",
+          "name": "submit",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "3xtoSuWykn43t8KH2xxRmW",
+          "function": "submit",
+          "arguments": {
+            "answer": "done"
+          },
+          "result": "done",
+          "agent": null
+        },
+        {
+          "event": "span_begin",
+          "id": "VWXd66uf8sCABJKbADKGH5",
+          "parent_id": null,
+          "name": "scorers",
+          "type": "scorers"
+        }
+      ]
+    }
+  ]
+}

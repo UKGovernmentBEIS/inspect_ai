@@ -1,0 +1,109 @@
+{
+  "eval_set_id": null,
+  "run_id": "S6BcA6BosCEQ5Xn7mVx3nE",
+  "eval_id": "cfiGhom5YK6MdxfkrS4DVT",
+  "task": "socket",
+  "status": "success",
+  "samples": [
+    {
+      "id": "socket",
+      "epoch": 1,
+      "uuid": "d9UD5angijDyqAE9yhJaFd",
+      "events": [
+        {
+          "event": "span_begin",
+          "id": "bBMk6XVcm8dk2N7dGYMnZJ",
+          "parent_id": null,
+          "name": "init",
+          "type": "init"
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "bBMk6XVcm8dk2N7dGYMnZJ",
+          "timestamp": "2026-12-08T21:55:36.992704+00:00",
+          "completed": "2026-12-08T21:55:37.044596+00:00",
+          "cmd": "/bin/sh -c 'inspect_image_path=${PATH-}\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nunset CDPATH\nwhile read k v; do case \"$k\" in Uid:|CapEff:) echo \"$k $v\";; esac; done < /proc/self/status; if [ -e /proc/self/setgroups ]; then read s < /proc/self/setgroups; else s=allow; fi; echo \"setgroups: $s\"' sh",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "258d168b1b199f78dd993d1a371b0c13",
+            "host_pid": 1600295
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "faqmwWAQAJJ587gZrrTqdw",
+          "parent_id": null,
+          "name": "solvers",
+          "type": "solvers"
+        },
+        {
+          "event": "span_begin",
+          "id": "SwdsUyFhr4T6NHnqBfmgUm",
+          "parent_id": "faqmwWAQAJJ587gZrrTqdw",
+          "name": "react",
+          "type": "solver"
+        },
+        {
+          "event": "span_begin",
+          "id": "XGPPthjGX9uxVBHtA2FBp9",
+          "parent_id": "SwdsUyFhr4T6NHnqBfmgUm",
+          "name": "react",
+          "type": "agent"
+        },
+        {
+          "event": "span_begin",
+          "id": "VQK5Mr2wKF34seNK58GxXX",
+          "parent_id": "XGPPthjGX9uxVBHtA2FBp9",
+          "name": "bash",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "XGPPthjGX9uxVBHtA2FBp9",
+          "function": "bash",
+          "arguments": {
+            "command": "attachment://3ae14c62333195051f66278726171c62"
+          },
+          "result": "HTTP/1.1 200\n",
+          "agent": null
+        },
+        {
+          "event": "sandbox_exec",
+          "span_id": "VQK5Mr2wKF34seNK58GxXX",
+          "timestamp": "2026-12-08T21:55:37.460945+00:00",
+          "completed": "2026-12-08T21:55:37.560860+00:00",
+          "cmd": "bash --login -c 'python3 -c '\"'\"'import socket\nwith socket.create_connection((\"example.com\", 80), timeout=10) as s:\n    s.sendall(b\"HEAD / HTTP/1.0\\r\\nHost: example.com\\r\\n\\r\\n\")\n    print(s.recv(12).decode())\n'\"'\"''",
+          "result": 0,
+          "metadata": {
+            "exec_marker": "00a8b2fdf653b16958e530ffa75d5319",
+            "host_pid": 1600315
+          }
+        },
+        {
+          "event": "span_begin",
+          "id": "38QGwAkBndyDAPWXPMpPfY",
+          "parent_id": "XGPPthjGX9uxVBHtA2FBp9",
+          "name": "submit",
+          "type": "tool"
+        },
+        {
+          "event": "tool",
+          "span_id": "XGPPthjGX9uxVBHtA2FBp9",
+          "function": "submit",
+          "arguments": {
+            "answer": "done"
+          },
+          "result": "done",
+          "agent": null
+        },
+        {
+          "event": "span_begin",
+          "id": "DNCG8FTZmauQXzvW2YghSJ",
+          "parent_id": null,
+          "name": "scorers",
+          "type": "scorers"
+        }
+      ]
+    }
+  ]
+}
