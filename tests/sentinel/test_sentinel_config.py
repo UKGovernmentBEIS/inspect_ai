@@ -976,8 +976,26 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
         (eval, ["sentinel", "sentinel_proxy", "tamper_evident_store"]),
         (eval_async, ["sentinel", "sentinel_proxy", "tamper_evident_store"]),
         (eval_set, ["sentinel", "sentinel_proxy", "tamper_evident_store"]),
-        (eval_retry, ["sentinel_proxy", "tamper_evident_store"]),
-        (eval_retry_async, ["sentinel_proxy", "tamper_evident_store"]),
+        (
+            eval_retry,
+            [
+                "sentinel_proxy",
+                "extra_headers",
+                "model_args",
+                "model_roles",
+                "tamper_evident_store",
+            ],
+        ),
+        (
+            eval_retry_async,
+            [
+                "sentinel_proxy",
+                "extra_headers",
+                "model_args",
+                "model_roles",
+                "tamper_evident_store",
+            ],
+        ),
     ],
 )
 def test_newest_parameters_are_last(
@@ -985,7 +1003,8 @@ def test_newest_parameters_are_last(
 ) -> None:
     # the newest parameters stay last, in the order they were added, so they
     # do not shift the positions of the others: the sentinel, the sidecar
-    # client's setting, then the tamper-evident store
+    # client's setting, the retry credentials (for `eval_retry`), then the
+    # tamper-evident store
     names = [
         p.name
         for p in inspect.signature(fn).parameters.values()

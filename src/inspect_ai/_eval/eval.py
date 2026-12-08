@@ -1398,10 +1398,10 @@ def eval_retry(
     incomplete_max: int | float | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
-    tamper_evident_store: str | None = None,
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1509,7 +1509,6 @@ def eval_retry(
             `<name>-recovered.eval` alongside the crashed log rather than in
             `log_dir`, so read its location from `EvalLog.location`.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. Defaults to what the log records. Experimental: not yet a stable API; may change without notice.
-        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
         incomplete_max: Safety threshold for `incomplete_action="error"`
             (count if >= 1, or proportion of expected samples if strictly
             less than 1, so `1.0` means one sample, not 100%): when more
@@ -1526,6 +1525,7 @@ def eval_retry(
         model_roles: Models whose headers and args give the values the log has
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
@@ -1726,10 +1726,10 @@ async def eval_retry_async(
     incomplete_max: int | float | None = None,
     model_cost_config: str | dict[str, ModelCost] | None = None,
     sentinel_proxy: SentinelProxy | None = None,
-    tamper_evident_store: str | None = None,
     extra_headers: dict[str, str] | None = None,
     model_args: dict[str, Any] | str = dict(),
     model_roles: ModelRoles | None = None,
+    tamper_evident_store: str | None = None,
 ) -> list[EvalLog]:
     """Retry a previously failed evaluation task.
 
@@ -1812,7 +1812,6 @@ async def eval_retry_async(
             `<name>-recovered.eval` alongside the crashed log rather than in
             `log_dir`, so read its location from `EvalLog.location`.
         sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, as `eval()` takes it. Defaults to what the log records. Experimental: not yet a stable API; may change without notice.
-        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
         incomplete_max: Safety threshold for `incomplete_action="error"`
             (count if >= 1, or proportion of expected samples if strictly
             less than 1, so `1.0` means one sample, not 100%): when more
@@ -1829,6 +1828,7 @@ async def eval_retry_async(
         model_roles: Models whose headers and args give the values the log has
             redacted in the role of the same name. Nothing else about a role
             is changed. Not supported for a role with more than one model.
+        tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`), as `eval()` takes it. The log doesn't record it, so a retry is told again. Experimental: not yet a stable API; may change without notice.
 
     Returns:
         List of EvalLog (one for each task)
