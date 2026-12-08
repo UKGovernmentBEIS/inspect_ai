@@ -4128,14 +4128,21 @@ def init_model_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None
         model_usage_context_var.set({})
 
 
-def init_sample_model_usage() -> None:
-    sample_model_usage_context_var.set({})
+def init_sample_model_usage(
+    initial_usage: dict[str, ModelUsage] | None = None,
+) -> None:
+    sample_model_usage_context_var.set(
+        dict(initial_usage) if initial_usage is not None else {}
+    )
 
 
-def init_sample_model_data() -> None:
+def init_sample_model_data(
+    initial_model_usage: dict[str, ModelUsage] | None = None,
+    initial_role_usage: dict[str, ModelUsage] | None = None,
+) -> None:
     """Initialize all per-sample model accumulators (usage, role usage, fallbacks)."""
-    init_sample_model_usage()
-    init_sample_role_usage()
+    init_sample_model_usage(initial_model_usage)
+    init_sample_role_usage(initial_role_usage)
     init_sample_model_fallbacks()
 
 
@@ -4150,8 +4157,12 @@ def init_role_usage(initial_usage: dict[str, ModelUsage] | None = None) -> None:
         role_usage_context_var.set({})
 
 
-def init_sample_role_usage() -> None:
-    sample_role_usage_context_var.set({})
+def init_sample_role_usage(
+    initial_usage: dict[str, ModelUsage] | None = None,
+) -> None:
+    sample_role_usage_context_var.set(
+        dict(initial_usage) if initial_usage is not None else {}
+    )
 
 
 _dispatch_guard: ContextVar[Callable[[], None] | None] = ContextVar(
