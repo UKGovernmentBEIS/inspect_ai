@@ -1338,6 +1338,7 @@ def test_changelog_lint_does_not_exempt_a_fork_branch_named_like_the_release_pr(
 
 # meridianlabs-ai/inspect_scout's changelog-sections.
 CHANGELOG_SECTIONS = [
+    {"type": "security", "section": "Security"},
     {"type": "feat", "section": "Features"},
     {"type": "fix", "section": "Bug Fixes"},
     {"type": "perf", "section": "Performance Improvements"},
