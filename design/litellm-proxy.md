@@ -970,10 +970,10 @@ the alias (`_litellm_proxy_vendor.py`: an `anthropic`/`xai` provider segment,
 or `claude`, `gemini`, `grok`, or an OpenAI model name), and for Claude:
 
 - **max_tokens.** Without one, LiteLLM sends 4096, even with `base_model`
-  set. The provider sends the native Anthropic default (32000, plus the
-  reasoning effort's increment, at least 64000 for `xhigh`/`max`), capped by
-  the registered output limit. The constants live in
-  `_anthropic_max_tokens.py`, shared with the native provider.
+  set. The provider sends the native Anthropic default for the model and
+  `reasoning_effort` (`default_max_tokens` in `_claude.py`, which reads the
+  release's row), capped by the registered output limit and by the limit
+  the proxy reports, and at 64000 for a name that is no known release.
 - **Prompt caching.** LiteLLM adds breakpoints only for models its map marks
   `supports_prompt_caching`, but forwards the client's `cache_control` for any
   model (as `cachePoint` for Bedrock, including tool results). Unless

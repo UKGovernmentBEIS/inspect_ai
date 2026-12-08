@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from random import random
@@ -75,7 +76,11 @@ def _rearm_pytest_timeout() -> None:
         pass
 
 
-def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[F], F]:
+def flaky_retry(
+    max_retries: int,
+    item: pytest.Item | None = None,
+    deadline: float = 800,
+) -> Callable[[F], F]:
     """
     Decorator to retry flaky tests up to max_retries times.
 
@@ -99,6 +104,18 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
             one added during fixture setup -- fails without retrying: the
             failure is expected, and a flaky pass on a retry would surface as
             a hard ``XPASS(strict)`` failure.
+        deadline: Seconds allowed for all attempts together. No retry starts
+            once it is spent, and the last error is raised. An async attempt
+            still running at the deadline is cancelled, and fails with
+            ``TimeoutError`` even if it absorbs the cancellation and returns.
+            The default sets an 800 s budget for cooperative async test
+            bodies, under the scheduled live-test run's 900 s
+            pytest-timeout, which otherwise kills the xdist worker.
+            Cancellation takes effect at checkpoints; blocking code and
+            shielded cleanup can exceed this budget. Fixture setup and
+            teardown are outside it. A sync attempt cannot be cancelled and
+            runs to completion, so sync retries can still outlast the
+            worker timeout.
 
     Returns:
         Decorated test function that retries on failure
@@ -112,19 +129,43 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
 
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
+                end = anyio.current_time() + deadline
                 last_exception = None
                 for attempt in range(max_retries + 1):
+                    deadline_scope = anyio.CancelScope(deadline=end)
+                    # kept as the deadline error's cause, so its traceback
+                    # shows where the attempt was blocked
+                    cancelled: BaseException | None = None
                     try:
-                        return await func(*args, **kwargs)
+                        with deadline_scope:
+                            try:
+                                result = await func(*args, **kwargs)
+                            except anyio.get_cancelled_exc_class() as ex:
+                                cancelled = ex
+                                raise
+                        # an attempt can absorb the cancellation (or shield
+                        # it) and still return; past the deadline it fails
+                        if deadline_scope.cancel_called or anyio.current_time() >= end:
+                            raise TimeoutError(
+                                f"flaky_retry deadline of {deadline}s spent "
+                                f"during attempt {attempt + 1}"
+                            ) from cancelled
+                        return result
                     except (Skipped, XFailed):
                         # pytest.skip()/xfail() are deliberate outcomes, not
                         # flakiness -- honor them without retrying
                         raise
                     except (Exception, OutcomeException) as e:
                         last_exception = e
-                        if attempt < max_retries and not expected_to_fail():
+                        if (
+                            attempt < max_retries
+                            and not expected_to_fail()
+                            and not deadline_scope.cancel_called
+                        ):
                             _rearm_pytest_timeout()
-                            continue
+                            # checked last, so no attempt starts past the deadline
+                            if anyio.current_time() < end:
+                                continue
                         raise last_exception
 
             async_wrapper._flaky_retry = True  # type: ignore[attr-defined]
@@ -132,6 +173,7 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            end = time.monotonic() + deadline
             last_exception = None
             for attempt in range(max_retries + 1):
                 try:
@@ -144,7 +186,9 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
                     last_exception = e
                     if attempt < max_retries and not expected_to_fail():
                         _rearm_pytest_timeout()
-                        continue
+                        # checked last, so no attempt starts past the deadline
+                        if time.monotonic() < end:
+                            continue
                     raise last_exception
 
         wrapper._flaky_retry = True  # type: ignore[attr-defined]

@@ -218,6 +218,55 @@ def test_claude_capabilities_fallbacks(name: str, fallbacks: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    "name,web_search,code_execution,memory",
+    [
+        ("claude-3-haiku-20240307", False, False, False),
+        ("claude-3-5-haiku-20241022", False, False, False),
+        ("claude-3-7-sonnet-20250219", True, True, False),
+        ("claude-sonnet-4-20250514", True, True, True),
+        ("claude-haiku-4-5", True, True, True),
+        ("claude-opus-4-8", True, True, True),
+        ("claude-sonnet-5-5", True, True, True),
+        ("claude-saga-5", True, True, True),
+        # a hosting prefix, a label or no line names the same release
+        ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", True, True, True),
+        ("anthropic.claude-sonnet-4-v1:0", True, True, True),
+        ("claude-3-7", True, True, False),
+        # a name that is no known release is offered web search only
+        ("claude-opus-6", True, False, False),
+        ("claude-metis", True, False, False),
+        ("gpt-4o", True, False, False),
+    ],
+)
+def test_server_tools(
+    name: str, web_search: bool, code_execution: bool, memory: bool
+) -> None:
+    caps = named_claude_capabilities(name)
+    assert (caps.web_search, caps.code_execution, caps.memory) == (
+        web_search,
+        code_execution,
+        memory,
+    )
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-1", False),
+        ("claude-sonnet-4-5", False),
+        ("claude-haiku-4-5", False),
+        ("claude-sonnet-4-6", True),
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-saga-5", True),
+        ("claude-opus-6", False),
+    ],
+)
+def test_memory_on_bedrock(name: str, expected: bool) -> None:
+    assert named_claude_capabilities(name).memory_on_bedrock is expected
+
+
+@pytest.mark.parametrize(
     "name",
     [
         "claude-opus-6",

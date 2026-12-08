@@ -3520,6 +3520,7 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
         (GenerateConfig(reasoning_effort="minimal"), 36096),
         (GenerateConfig(reasoning_effort="low"), 36096),
         (GenerateConfig(reasoning_effort="high"), 48000),
+        # a name that is no known release stops at 64k
         (GenerateConfig(reasoning_effort="xhigh"), 64000),
         (GenerateConfig(reasoning_effort="max"), 64000),
         # not sent through the proxy, so no room is made for it
@@ -3528,6 +3529,37 @@ def _alias_provider(alias: str, **model_args: Any) -> LiteLLMProxyAPI:
 )
 def test_claude_max_tokens(config: GenerateConfig, max_tokens: int) -> None:
     assert _alias_provider("claude-metis").max_tokens_for_config(config) == max_tokens
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "alias,effort,max_tokens",
+    [
+        # never above the release's output limit
+        ("claude-opus-4-1", "low", 32000),
+        ("claude-opus-4-1", "max", 32000),
+        ("claude-haiku-4-5", "max", 64000),
+        # Claude 3 and 3.5 default to 4,096, as on the native provider
+        ("claude-3-5-sonnet-20241022", None, 4096),
+        ("claude-3-5-sonnet-20241022", "high", 4096),
+        # the output limit when the request runs at xhigh or max
+        ("claude-opus-4-8", "max", 128000),
+        ("claude-sonnet-5", "xhigh", 128000),
+        ("claude-opus-4-8", "high", 48000),
+        # Sonnet 4.6 runs xhigh as high
+        ("claude-sonnet-4-6", "xhigh", 48000),
+        ("claude-sonnet-4-6", "max", 128000),
+        # an unlisted Claude 5 line is still Claude 5
+        ("claude-saga-5", "max", 128000),
+        # names that say nothing of the release, or an unlisted 4.x
+        ("claude-prod", "max", 64000),
+        ("claude-opus-4-latest", "max", 64000),
+        ("claude-prod", "high", 48000),
+    ],
+)
+def test_claude_max_tokens_by_release(alias: str, effort: Any, max_tokens: int) -> None:
+    config = GenerateConfig(reasoning_effort=effort)
+    assert _alias_provider(alias).max_tokens_for_config(config) == max_tokens
 
 
 @skip_if_no_openai_package
@@ -3608,6 +3640,52 @@ def test_claude_max_tokens_capped_by_output_limit() -> None:
     set_model_info("litellm-proxy/claude-small", ModelInfo(output_tokens=8192))
     api = _alias_provider("claude-small")
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="max")) == 8192
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "rows,max_tokens",
+    [
+        # the proxy's limit for the deployment, though the release allows more
+        ([("anthropic/claude-opus-4-8", 64000)], 64000),
+        ([("bedrock/converse/us.anthropic.claude-sonnet-4-6", 64000)], 64000),
+        # the lowest, since the router can send a request to any deployment
+        (
+            [
+                ("anthropic/claude-opus-4-8", 128000),
+                ("anthropic/claude-opus-4-8", 64000),
+            ],
+            64000,
+        ),
+        ([("anthropic/claude-opus-4-8", 128000)], 128000),
+        ([("anthropic/claude-opus-4-8", None)], 128000),
+    ],
+)
+def test_claude_max_tokens_capped_by_proxy_output_limit(
+    model_info_stub: ModelInfoStub, rows: list[tuple[str, int | None]], max_tokens: int
+) -> None:
+    model_info_stub.body = json.dumps(
+        {
+            "data": [
+                _row("claude", model, max_input_tokens=200000)
+                | (
+                    {
+                        "model_info": {
+                            "max_input_tokens": 200000,
+                            "max_output_tokens": limit,
+                        }
+                    }
+                    if limit
+                    else {}
+                )
+                for model, limit in rows
+            ]
+        }
+    ).encode()
+    api = _stub_provider(model_info_stub, memoize=False)
+    assert (
+        api.max_tokens_for_config(GenerateConfig(reasoning_effort="max")) == max_tokens
+    )
 
 
 @skip_if_no_openai_package

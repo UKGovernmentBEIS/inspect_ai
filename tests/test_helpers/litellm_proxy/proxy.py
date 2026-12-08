@@ -203,6 +203,8 @@ def run_litellm_proxy(
     if capture:
         capture_dir = work_dir / "capture"
         capture_dir.mkdir()
+        # the image runs as a non-root user, which is not this directory's owner
+        capture_dir.chmod(0o777)
         config = _with_capture(config)
         (config_dir / "custom_callbacks.py").write_text(CAPTURE_CALLBACK_SOURCE)
     (config_dir / "config.yaml").write_text(yaml.safe_dump(config))
