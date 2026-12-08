@@ -17,7 +17,7 @@ Normal responses are captured from the live APIs by a script, or taken from
 a provider's published examples where no capture exists yet; error
 responses come from real failures and from provider documentation. Every
 (provider, scenario, streaming mode) cell is a passing test, a recorded gap
-linked to a bug, a tracked missing fixture or a recorded "does not apply",
+linked to its tracking issue, a tracked missing fixture or a recorded "does not apply",
 and the suite fails when a cell is none of these. So when a bug found for
 one provider is a new kind of case, its fix adds a scenario row, and every
 other provider must then cover it or record why not.
@@ -158,7 +158,8 @@ cell's mode. Every test is in one of two states:
 
 - **covered**: the scenario passes;
 - **gap**: the provider fails the test today. The gap entry names one test
-  (its fixture and variant), links the bug, and names how it fails: an
+  (its fixture and variant), links the issue that tracks it or the change
+  that fixes it, and names how it fails: an
   exception type and the package whose code raises it, or a named result
   check (`retry_reported`, for a retry that works but is not reported).
   Only that failure makes the test an expected failure; any other failure
@@ -219,14 +220,14 @@ README documents the format field by field; the design choices are these.
   version), `incident` (reconstructed from a real failure, with its
   evidence) or `documented` (from the provider's published reference or
   response examples, with its URL). There is no kind for an invented response.
-- **Only headers that change the outcome are kept.** Each wire's allowlist,
-  kept with its codec, names the content type, request-id headers, the
-  retry and rate-limit headers the SDK and Inspect's HTTP hooks read, and
-  the protocol headers the SDK uses to decide what an error means. Bedrock
-  is why the last group exists: the same 400 and body parse as a throttling
-  error, an expired-token error or a bare 400 depending only on
-  `x-amzn-errortype`. Adding a header is a reviewed change, made when a
-  fixture shows something reads it.
+- **Only allowlisted headers are kept.** Each wire's allowlist, kept with
+  its codec, names the content type, the retry and rate-limit headers the
+  SDK and Inspect's HTTP hooks read, the protocol headers the SDK uses to
+  decide what an error means, and identifying and diagnostic metadata the
+  provider sends (request ids, rate-limit state) that nothing may read.
+  Bedrock is why the protocol group exists: the same 400 and body parse as
+  a throttling error, an expired-token error or a bare 400 depending only
+  on `x-amzn-errortype`. Adding a header is a reviewed change.
 - **Payloads are stored decoded.** Content and transfer encodings and
   framing are transport concerns that SDKs undo before reading a body, so
   no encoding or framing header is on any allowlist, and the player serves
@@ -251,8 +252,11 @@ The player is the server the adapter points the provider at: an HTTP/1.1
 server for the HTTP wires, and for `xai-grpc` a real `grpc.aio` server
 behind a TCP relay that applies the delivery faults. It guarantees:
 
-- It listens on `127.0.0.1` on an ephemeral port, one player per test, so
-  tests run in parallel under xdist, and it makes no outbound connection.
+- It listens on an ephemeral port of `127.0.0.1` and makes no outbound
+  connection. Each player serves one set of calls within a test, so tests
+  stay isolated and run in parallel under xdist; a test's baselines and its
+  scenario each get their own player, so a request count covers one of
+  them, not the whole test (`runner.py` holds the players' lifetimes).
   The suite adds the loopback host to the proxy exclusion variables, so
   clients keep their production construction and no proxy configured in
   the environment sees the requests.
@@ -381,8 +385,8 @@ list.
 
 - **Production path.** Every response reaches Inspect through the
   provider's real SDK, Inspect's own client construction and the HTTP or
-  gRPC library used in production, with no provider patched and no test
-  seam.
+  gRPC library used in production, with no test seam; apart from zeroing
+  retry waits, no provider or SDK is patched.
 - **Offline.** No keys, no network beyond `127.0.0.1`, no Docker; the suite
   runs in plain `pytest` and so in the existing PR test job.
 - **Complete matrix.** Every cell is covered, a gap, missing or does not
