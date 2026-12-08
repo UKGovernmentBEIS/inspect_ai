@@ -66,6 +66,7 @@ from .._reasoning import (
     clamp_reasoning_effort_to_minimal_low_medium_high,
 )
 from .._stream import report_model_stream_restart
+from ._anthropic_max_tokens import ANTHROPIC_HIGH_EFFORT_MAX_TOKENS
 from ._claude import default_max_tokens, named_claude_capabilities
 from ._gemini_function_calling import MAX_TOOL_CALLING_ATTEMPTS
 from ._google_reasoning import (
@@ -603,13 +604,18 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         one for the model. The model's registered output limit caps it. Only
         `reasoning_effort` counts, because it is the only thinking setting
         this provider sends.
+
+        An alias need not name its model, so a name that is no known release
+        gets at most 64k, where the native provider assumes a 128k limit.
         """
         if not self._is_claude():
             return super().max_tokens_for_config(config)
+        caps = named_claude_capabilities(self.model_family())
         max_tokens = default_max_tokens(
-            named_claude_capabilities(self.model_family()),
-            GenerateConfig(reasoning_effort=config.reasoning_effort),
+            caps, GenerateConfig(reasoning_effort=config.reasoning_effort)
         )
+        if caps.unknown_release:
+            max_tokens = min(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
         info = _get_custom_model_info(self._model_info_key())
         if info is not None and info.output_tokens:
             max_tokens = min(max_tokens, info.output_tokens)

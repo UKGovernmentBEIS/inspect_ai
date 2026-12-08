@@ -972,7 +972,8 @@ or `claude`, `gemini`, `grok`, or an OpenAI model name), and for Claude:
 - **max_tokens.** Without one, LiteLLM sends 4096, even with `base_model`
   set. The provider sends the native Anthropic default for the model and
   `reasoning_effort` (`default_max_tokens` in `_claude.py`, which reads the
-  release's row), capped by the registered output limit.
+  release's row), capped by the registered output limit, and at 64000 for
+  a name with no row.
 - **Prompt caching.** LiteLLM adds breakpoints only for models its map marks
   `supports_prompt_caching`, but forwards the client's `cache_control` for any
   model (as `cachePoint` for Bedrock, including tool results). Unless
