@@ -240,6 +240,16 @@ def skip_if_no_nnterp(func):
     return skip_if_no_package("nnterp")(func)
 
 
+def no_flaky_retry(func: F) -> F:
+    """Run a provider test once, without the flaky retry its skip decorator adds.
+
+    For paid live tests whose attempts are costly. Apply it above the
+    provider's `skip_if_no_*` decorator, which opts the test in.
+    """
+    func.__dict__["_needs_flaky_retry"] = False
+    return func
+
+
 def skip_if_no_openai(func):
     func._needs_flaky_retry = True
     return pytest.mark.api(

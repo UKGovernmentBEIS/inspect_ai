@@ -78,7 +78,19 @@ from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.log._tamper_evident._writer import rescore_nonce
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import ModelName
-from inspect_ai.model._model import Model, ModelRoles, get_model
+from inspect_ai.model._model import (
+    Model,
+    ModelRoles,
+    get_model,
+    init_model_usage,
+    init_role_usage,
+    init_sample_model_data,
+    model_usage,
+    role_usage,
+    sample_model_usage,
+    sample_role_usage,
+    set_model_usage,
+)
 from inspect_ai.model._model_config import model_roles_config_to_model_roles
 from inspect_ai.model._util import resolve_model_roles
 from inspect_ai.scorer import Metric, Scorer, Target
@@ -483,6 +495,10 @@ async def score_async(
                     tamper_evident,
                     score_names=score_names,
                 )
+                for model_name, usage in model_usage().items():
+                    set_model_usage(model_name, usage, log.stats.model_usage)
+                for role_name, usage in role_usage().items():
+                    set_model_usage(role_name, usage, log.stats.role_usage)
 
             assert sample.scores is not None
             scores[idx_sample] = sample_score
@@ -640,8 +656,14 @@ def task_state_from_sample(
         sample_uuid=resolved_sample.uuid,
     )
 
-    # initialize active model and store
+    # initialize active model, usage accumulators, and store
     init_task_context(model, model_roles)
+    init_model_usage({})
+    init_role_usage({})
+    init_sample_model_data(
+        initial_model_usage=resolved_sample.model_usage,
+        initial_role_usage=resolved_sample.role_usage,
+    )
     init_subtask_store(state.store)
 
     # load a copy of the current sample events into the transcript
@@ -749,8 +771,8 @@ async def _run_score_task(
                             scorer_args=registry_params(scorer)
                             if has_registry_params(scorer)
                             else None,
-                            model_usage=resolved_sample.model_usage or None,
-                            role_usage=resolved_sample.role_usage or None,
+                            model_usage=dict(sample_model_usage()) or None,
+                            role_usage=dict(sample_role_usage()) or None,
                         )
                     )
 
@@ -790,6 +812,8 @@ async def _run_score_task(
             resolve_event_calls(scored_events, scoring_transcript.attachments),
         )
 
+    sample.model_usage = sample_model_usage()
+    sample.role_usage = sample_role_usage()
     sample.scores = _get_updated_scores(sample, results, action=action)
     sample.events = _get_updated_events(sample, new_events, action=action)
 

@@ -142,7 +142,7 @@ def test_gpt_6_models_are_frontier(model_name: str) -> None:
     assert is_gpt_6_model(model_name) is True
     assert api.has_reasoning_options() is True
     assert api.responses_api is True
-    assert api.supports_max_reasoning_effort() is True
+    assert api.top_reasoning_effort() == "max"
     assert api.bedrock_mantle_path() == "openai/v1"
     assert api.is_gpt_5_pro() is False
     assert api.is_gpt_5_chat() is False
