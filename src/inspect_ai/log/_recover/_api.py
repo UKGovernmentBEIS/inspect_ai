@@ -228,6 +228,8 @@ def recover_eval_log(
             `untrusted_metrics="raise"`), metric options name a model or a
             non-metric registry object (a `ValueError`). Raised before
             anything is written.
+        ZipCrcError: A member of the crashed log does not match its CRC-32
+            (a `ValueError`). Part of the output may be written by then.
     """
     return run_coroutine(
         recover_eval_log_async(

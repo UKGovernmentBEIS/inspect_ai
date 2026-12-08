@@ -344,7 +344,7 @@ The `Checkpointer` context has the following members:
 | `await cp.tick()` | Turn-boundary signal; may fire a checkpoint depending on the trigger. |
 | `await cp.checkpoint()` | Force a checkpoint regardless of trigger. |
 | `cp.track(key, callback, initial_value, *, value_type=None)` | Declare a piece of persisted agent state. `callback` is invoked at every checkpoint fire to capture the current value; the method returns the value captured at the most recent prior checkpoint on a retry, or `initial_value` on a fresh run. |
-| `cp.attempt` | `"initial"` (fresh), `"resume"` (mid-agent resume), or `"resume_for_scoring"` (agent completed in the prior attempt — restore tracked state and return). |
+| `cp.attempt` | `"initial"` (fresh), `"resume"` (mid-agent resume), or `"resume_for_scoring"` (restore tracked state and return: the agent completed in the prior attempt, or the restored usage already exceeds a limit). |
 
 `cp.track()` is generic over the value type. Pydantic models and JSON primitive values are handled automatically; for other shapes (collections, generics, dataclasses, lists of models) pass `value_type=...`.
 
@@ -372,6 +372,8 @@ Checkpointing enables restoration of the most important agent context after a cr
 - Nested limit scopes are not restored — Sample-root token, cost, turn, time, and working usage is snapshotted at fire time and reseeded on resume (downtime between fire and resume is not charged against `time_limit`). Nested `apply_limits` scopes are not. Checkpoints written by older Inspect versions still resume with usage reset to zero.
 
 - Scoring-only resume does not enforce the budget — When the agent finished and only scoring needs to re-run, the restored usage is reported but the time and working limits are not re-armed, so a sample that spent its budget can still be scored.
+
+- A resume over its budget is scored, not continued — When the usage a normal resume restores already exceeds a token, cost, turn, working or time limit, the agent gets `cp.attempt == "resume_for_scoring"`: it restores its tracked state and returns without running. The sample then ends on that limit and is scored on the restored state. An agent that keeps running on `"resume_for_scoring"` is not stopped by the spent time or working budget. A `message_limit` lower than the restored conversation is not handled this way: the sample ends on the message limit when the agent assigns the restored messages, and is scored without them.
 
 - Filesystem state only — Anything outside `sandbox_paths` is not captured. In-memory process state inside the sandbox (running daemons, open sockets, RAM) is lost on resume. The agent is responsible for tolerating this.
 
