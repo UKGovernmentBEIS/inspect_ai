@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from pydantic import JsonValue
 from test_helpers.checkpoint import RecordingCheckpointer
@@ -48,7 +49,7 @@ from inspect_ai.model._chat_message import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.util import current_checkpointer
+from inspect_ai.util import Limit, current_checkpointer
 from inspect_ai.util._checkpoint import (
     Manual,
     TimeInterval,
@@ -1989,40 +1990,105 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
         setup.close()
 
 
-async def test_resume_over_limit_raises(tmp_path: Path) -> None:
-    """Normal resume calls check() after restore and raises when already over limit."""
+def _resume_over_limit(
+    tmp_path: Path, on_resume: AsyncMock, kind: Literal["token", "time"] = "token"
+) -> tuple[_CheckpointerSetup, HydrationResult, Limit]:
+    """A normal resume whose checkpoint restores more than the returned limit allows."""
     from inspect_ai.model._model_output import ModelUsage
-    from inspect_ai.util._limit import (
-        LimitExceededError,
-        record_model_usage,
-        token_limit,
-    )
+    from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
+    from inspect_ai.util._limit import record_model_usage, time_limit, token_limit
 
-    with token_limit(10):
-        record_model_usage(ModelUsage(total_tokens=11))
-        from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
-
-        payload = dump_sample_runtime()
+    payload: JsonValue
+    limit: Limit
+    if kind == "token":
+        with token_limit(10):
+            record_model_usage(ModelUsage(total_tokens=11))
+            payload = dump_sample_runtime()
+        limit = token_limit(10)
+    else:
+        payload = {"time_elapsed": 45.0}
+        limit = time_limit(30)
 
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
     hydration.host.sample_runtime = payload
     setup = _CheckpointerSetup(
-        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+        config=ResolvedCheckpointConfig(
+            trigger=TurnInterval(every=1), on_resume=on_resume
+        ),
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
         resume_checkpoint=ResumeCheckpoint(attempt="resume"),
     )
+    return setup, hydration, limit
+
+
+@pytest.mark.parametrize("kind", ["token", "time"])
+async def test_resume_over_limit_is_a_scoring_resume_that_ends_on_the_limit(
+    tmp_path: Path, kind: Literal["token", "time"]
+) -> None:
+    """The agent is told to restore and return; the limit is raised as it leaves."""
+    from inspect_ai.event._sample_limit import SampleLimitEvent
+    from inspect_ai.util._limit import LimitExceededError
+
+    on_resume = AsyncMock(return_value=None)
+    setup, hydration, limit_scope = _resume_over_limit(tmp_path, on_resume, kind)
+    recorded = Transcript()
+    init_transcript(recorded)
     with (
-        token_limit(10),
+        limit_scope,
         patch(
             "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
             return_value=hydration,
         ),
-        pytest.raises(LimitExceededError) as exc_info,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
+    ):
+        cp = await setup.__aenter__()
+        assert cp.attempt == "resume_for_scoring"
+        # a spent deadline left armed would cancel the scope here
+        await anyio.sleep(0.05)
+        with pytest.raises(LimitExceededError) as exc_info:
+            await setup.__aexit__(None, None, None)
+        # raised once
+        await setup.__aexit__(None, None, None)
+    assert exc_info.value.type == kind
+    limit, resume = [
+        e for e in recorded.events if isinstance(e, (SampleLimitEvent, InfoEvent))
+    ]
+    assert isinstance(limit, SampleLimitEvent) and limit.type == kind
+    assert isinstance(resume, InfoEvent) and resume.source == "checkpoint"
+    assert resume.data == {
+        "event": "resume",
+        "attempt": "resume_for_scoring",
+        "report": None,
+    }
+    on_resume.assert_awaited_once_with(ANY, "resume_for_scoring")
+    setup.close()
+
+
+async def test_resume_over_limit_does_not_replace_the_agents_own_error(
+    tmp_path: Path,
+) -> None:
+    setup, hydration, limit_scope = _resume_over_limit(
+        tmp_path, AsyncMock(return_value=None)
+    )
+    init_transcript(Transcript())
+    with (
+        limit_scope,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
+            return_value=hydration,
+        ),
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
     ):
         await setup.__aenter__()
-    assert exc_info.value.type == "token"
+        await setup.__aexit__(RuntimeError, RuntimeError("agent failed"), None)
     setup.close()
 
 
