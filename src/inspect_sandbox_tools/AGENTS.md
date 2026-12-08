@@ -86,6 +86,8 @@ Tools communicate through a two-layer RPC architecture:
 4. Server maintains state across requests and returns responses
 5. The stateless executable forwards the response back through Layer 1
 
+`exec_remote` stop and output guarantees: [design/exec_remote/README.md](design/exec_remote/README.md).
+
 ## Releasing
 
 See [RELEASING.md](design/RELEASING.md) for the end-to-end process for building, publishing, and distributing new sandbox tools versions.

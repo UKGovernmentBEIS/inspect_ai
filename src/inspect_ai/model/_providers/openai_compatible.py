@@ -26,6 +26,7 @@ from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._openai import (
     chat_choices_from_openai,
+    chat_completion_stream_receipt,
     openai_chat_completion_stream_final,
     openai_classify_retry,
 )
@@ -49,10 +50,6 @@ from .._model_call import ModelCall, as_error_response
 from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
-    is_o_series_model,
     messages_to_openai,
     model_output_from_openai,
     needs_max_completion_tokens,
@@ -63,6 +60,12 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._stream import model_stream_requested
@@ -289,7 +292,10 @@ class OpenAICompatibleAPI(ModelAPI):
                 input = chat_api_messages_for_handler(input, tools, handler)
 
             # allocate request_id (so we can see it from ModelCall)
-            with self._http_hooks.request() as request_id:
+            with (
+                self._http_hooks.request() as request_id,
+                chat_completion_stream_receipt() as receipt,
+            ):
                 # get completion params (slice off service from model name)
                 completion_params = self.completion_params(
                     config=config,
@@ -364,7 +370,9 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
-                    return self.handle_bad_request(ex), model_call
+                    handled = self.handle_bad_request(ex)
+                    receipt.settle(handled)
+                    return handled, model_call
                 except APIStatusError as ex:
                     # 413 (payload too large) has no dedicated SDK exception type but
                     # is a bad-request-class error (e.g. CloudFlare signals context
@@ -374,7 +382,9 @@ class OpenAICompatibleAPI(ModelAPI):
                             as_error_response(ex.body),
                             self._http_hooks.end_request(request_id),
                         )
-                        return self.handle_bad_request(ex), model_call
+                        handled = self.handle_bad_request(ex)
+                        receipt.settle(handled)
+                        return handled, model_call
                     raise
                 except APIError as ex:
                     output = self.handle_stream_error(ex)
@@ -384,6 +394,7 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
+                    receipt.settle(output)
                     return output, model_call
 
     def resolve_tools(

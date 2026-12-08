@@ -1,4 +1,5 @@
 import contextlib
+import os
 from pathlib import Path
 from typing import Any, Generator
 
@@ -6,8 +7,11 @@ import anyio
 import pytest
 from test_helpers.limits import generate_with_retry_boundary, priced_models
 
+from inspect_ai import Task, eval
 from inspect_ai.agent import Agent, AgentState, agent, run
+from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleLimitEvent
+from inspect_ai.log._samples import _active_model_event
 from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -15,17 +19,21 @@ from inspect_ai.model import (
     GenerateConfig,
     ModelOutput,
     ModelUsage,
+    StreamEvent,
+    StreamTextEvent,
     get_model,
 )
 from inspect_ai.model._model import Model
 from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
 from inspect_ai.model._model_info import clear_model_info_cache, set_model_info
 from inspect_ai.model._providers import mockllm
+from inspect_ai.model._stream import report_model_stream_delta
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._limit import (
     LimitExceededError,
     UnmeteredCallError,
     check_cost_limit,
+    check_usage_reported,
     cost_limit,
     record_model_cost,
     record_model_usage,
@@ -36,6 +44,7 @@ from inspect_ai.util._limit import (
     token_limit,
     turn_limit,
     under_cost_limit,
+    usage_reported,
 )
 
 
@@ -437,6 +446,64 @@ def test_under_cost_limit() -> None:
             assert under_cost_limit()
 
 
+@pytest.mark.parametrize(
+    "usage,reported",
+    [
+        (None, False),
+        (ModelUsage(), False),
+        (ModelUsage(input_tokens_cache_read=0, input_tokens_cache_write=0), False),
+        # reasoning tokens are part of output and total_cost is computed by
+        # Inspect, so neither makes usage reported
+        (ModelUsage(reasoning_tokens=5, total_cost=1.0), False),
+        (ModelUsage(input_tokens=1), True),
+        (ModelUsage(output_tokens=1), True),
+        (ModelUsage(total_tokens=1), True),
+        (ModelUsage(input_tokens_cache_read=1), True),
+        (ModelUsage(input_tokens_cache_write=1), True),
+    ],
+)
+def test_usage_reported(usage: ModelUsage | None, reported: bool) -> None:
+    assert usage_reported(usage) is reported
+
+
+_UNREPORTED_USAGE_MESSAGE = (
+    "cost_limit requires usage for every model call made under it. The provider "
+    "returned a response from 'mockllm/model' without usage, so its cost is "
+    "unknown. If the model streams its responses, its provider may not report "
+    "usage for streams; turn streaming off with -M streaming=false (-M "
+    "stream=false for OpenAI-compatible providers and SageMaker) where the "
+    "provider accepts it, or see the cost limit documentation for providers that "
+    "do not."
+)
+
+
+def test_check_usage_reported() -> None:
+    model = get_model("mockllm/model")
+    unreported = ModelUsage()
+
+    # not under a cost limit: nothing is required
+    check_usage_reported(model, None)
+    with cost_limit(None):
+        check_usage_reported(model, unreported)
+    with cost_limit(1.0), suspend_cost_limit():
+        check_usage_reported(model, None)
+
+    with cost_limit(1.0) as limit:
+        check_usage_reported(model, ModelUsage(input_tokens=1))
+        # a rejection is exempt
+        check_usage_reported(model, None, rejection=True)
+        for usage in (None, unreported):
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                check_usage_reported(model, usage)
+            assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
+            # nothing is charged or marked
+            assert limit.usage == 0
+            assert limit.limit == 1.0
+            check_cost_limit()
+        # a reported call afterwards passes
+        check_usage_reported(model, ModelUsage(output_tokens=1))
+
+
 _UNKNOWN_MODEL_MESSAGE = (
     "cost_limit requires cost data for every model called under it. No cost data "
     "for 'mockllm/model'. It is not in the model database, so use set_model_info() "
@@ -654,6 +721,244 @@ async def test_unpriced_refusal_is_not_retried(
 
     assert asked == []
     assert calls == []
+
+
+def _unreported_model(
+    calls: list[list[ChatMessage]],
+    rejection: bool = False,
+    usage: ModelUsage | None = ModelUsage(),
+) -> Model:
+    """A model whose replies report `usage` (zero by default), and record each call."""
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append(input)
+        output = ModelOutput.from_content(
+            "mockllm/model",
+            "too long" if rejection else "hello",
+            stop_reason="model_length" if rejection else "stop",
+        )
+        output.usage = usage
+        output._rejection = rejection
+        return output
+
+    return get_model("mockllm/model", custom_outputs=outputs)
+
+
+@pytest.mark.parametrize("usage", [None, ModelUsage()], ids=["none", "zeros"])
+async def test_reply_without_usage_fails_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, usage: ModelUsage | None
+) -> None:
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    if usage is None:
+        # mockllm fills in usage a reply lacks
+        monkeypatch.setattr(mockllm.MockLLM, "_ensure_default_usage", _keep_usage)
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls, usage=usage)
+    # a provider that would retry any error
+    monkeypatch.setattr(model.api, "should_retry", lambda ex: True)
+    transcript = Transcript()
+    init_transcript(transcript)
+
+    with (
+        priced_models({"model": 1.0}),
+        cost_limit(1.0) as cost,
+        token_limit(1_000) as tokens,
+        turn_limit(10) as turns,
+    ):
+        for _ in range(2):
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                await model.generate(
+                    "", cache=True, config=GenerateConfig(max_retries=2)
+                )
+            assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
+
+    # each call was sent once, and neither was retried, cached or marked:
+    # the second call was sent and failed in the same way
+    assert len(calls) == 2
+    assert (cost.usage, tokens.usage, turns.usage) == (0, 0, 0)
+    events = [e for e in transcript.events if isinstance(e, ModelEvent)]
+    assert len(events) == 2
+    for event in events:
+        # the attempt's event records the error and the provider's call
+        assert event.error == _UNREPORTED_USAGE_MESSAGE
+        assert event.call is not None
+        assert event.call.response == {"content": "hello"}
+        assert event.pending is None
+
+
+async def _keep_usage(*args: Any) -> None:
+    pass
+
+
+async def test_streamed_reply_without_usage_drops_its_partial_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    published: list[str] = []
+    generate = mockllm.MockLLM.generate
+
+    async def streamed(self: mockllm.MockLLM, **kwargs: Any) -> Any:
+        await report_model_stream_delta(StreamTextEvent(text="hel"))
+        event = _active_model_event.get()
+        assert isinstance(event, ModelEvent)
+        published.append(event.output.completion)
+        return await generate(self, **kwargs)
+
+    async def on_stream(event: StreamEvent) -> None:
+        pass
+
+    monkeypatch.setattr(mockllm.MockLLM, "generate", streamed)
+    model = _unreported_model([])
+    transcript = Transcript()
+    init_transcript(transcript)
+
+    with priced_models({"model": 1.0}), cost_limit(1.0):
+        with pytest.raises(UnmeteredCallError):
+            await model.generate("", on_stream=on_stream)
+
+    # the partial output was published, then dropped with the failed reply
+    assert published == ["hel"]
+    [event] = [e for e in transcript.events if isinstance(e, ModelEvent)]
+    assert event.output.completion == ""
+    assert event.pending is None
+    assert event.error == _UNREPORTED_USAGE_MESSAGE
+    assert event.call is not None
+
+
+async def test_rejection_without_usage_returned_under_cost_limit() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls, rejection=True)
+
+    with priced_models({"model": 1.0}), cost_limit(1.0) as limit:
+        output = await model.generate("")
+
+    assert output.stop_reason == "model_length"
+    assert limit.usage == 0
+
+
+@pytest.mark.parametrize("scope", ["none", "meter", "suspended"])
+async def test_reply_without_usage_returned_outside_cost_limit(scope: str) -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls)
+
+    with priced_models({"model": 1.0}):
+        if scope == "none":
+            output = await model.generate("")
+        elif scope == "meter":
+            with cost_limit(None):
+                output = await model.generate("")
+        else:
+            with cost_limit(1.0), suspend_cost_limit():
+                output = await model.generate("")
+
+    assert output.completion == "hello"
+
+
+def test_reply_without_usage_fails_the_sample_under_a_cost_limit() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _unreported_model(calls)
+
+    with priced_models({"model": 1.0}):
+        [log] = eval(
+            Task(dataset=[Sample(input="hi")], cost_limit=1.0),
+            model=model,
+            display="none",
+        )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == _UNREPORTED_USAGE_MESSAGE
+    assert sample.output.empty
+
+
+@pytest.mark.parametrize("usage", [None, ModelUsage()], ids=["none", "zeros"])
+async def test_native_compaction_without_usage_fails_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch, usage: ModelUsage | None
+) -> None:
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        return [ChatMessageUser(content="compacted")], usage
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+
+    with priced_models({"model": 1.0}):
+        with cost_limit(1.0) as limit:
+            with pytest.raises(UnmeteredCallError) as exc_info:
+                await model.compact(messages, [])
+        assert str(exc_info.value) == _UNREPORTED_USAGE_MESSAGE
+        assert limit.usage == 0
+
+        # outside a cost limit, or with cost suspended, it is returned
+        compacted, _ = await model.compact(messages, [])
+        assert compacted[0].text == "compacted"
+        with cost_limit(1.0), suspend_cost_limit():
+            await model.compact(messages, [])
+
+
+async def test_native_compaction_with_usage_charged_under_cost_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        return [ChatMessageUser(content="compacted")], ModelUsage(
+            input_tokens=1, output_tokens=1, total_tokens=2
+        )
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+
+    with priced_models({"model": 1_000_000.0}), cost_limit(10.0) as limit:
+        await model.compact([ChatMessageUser(content="hi")], [])
+
+    assert limit.usage == pytest.approx(2.0)
+
+
+def _live(key: str) -> list[pytest.MarkDecorator]:
+    return [
+        pytest.mark.api,
+        pytest.mark.skipif(os.environ.get(key) is None, reason=f"needs {key}"),
+    ]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["unstreamed", "streamed"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("anthropic/claude-haiku-4-5", marks=_live("ANTHROPIC_API_KEY")),
+        pytest.param("google/gemini-3.1-flash-lite", marks=_live("GOOGLE_API_KEY")),
+        # chat completions, then responses
+        pytest.param("openai/gpt-4o-mini", marks=_live("OPENAI_API_KEY")),
+        pytest.param("openai/gpt-6-luna", marks=_live("OPENAI_API_KEY")),
+    ],
+)
+async def test_live_reply_is_charged_under_cost_limit(
+    model: str, streamed: bool
+) -> None:
+    streams: list[StreamEvent] = []
+
+    async def on_stream(event: StreamEvent) -> None:
+        streams.append(event)
+
+    # Anthropic streams by default above 8192 max_tokens, so pin its mode
+    anthropic = model.startswith("anthropic/")
+    model_args: dict[str, Any] = {"streaming": streamed} if anthropic else {}
+    config = GenerateConfig(max_tokens=1024) if anthropic else GenerateConfig()
+
+    with priced_models({model: 1.0}), cost_limit(1.0) as limit:
+        output = await get_model(model, **model_args).generate(
+            "Reply with one short sentence about the sea.",
+            config=config,
+            on_stream=on_stream if streamed else None,
+        )
+
+    assert output.completion
+    assert bool(streams) == streamed
+    assert limit.usage > 0
 
 
 def _consume_cost(amount: float) -> None:

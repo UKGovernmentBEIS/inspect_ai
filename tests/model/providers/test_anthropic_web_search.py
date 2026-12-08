@@ -5,6 +5,7 @@ import pytest
 from test_helpers.utils import skip_if_no_anthropic
 
 from inspect_ai._util.content import ContentToolUse
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
@@ -15,6 +16,7 @@ from inspect_ai.model._providers.anthropic import (
 )
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
+from inspect_ai.tool._tool_params import ToolParams
 
 
 class TestAnthropicWebSearch:
@@ -227,7 +229,7 @@ class TestWebSearchFilteringGate:
     """Gating for web search dynamic filtering.
 
     Dynamic filtering is enabled for frontier models (Claude 4.6 and later)
-    but not on Vertex or Bedrock.
+    but not on Vertex. Bedrock has no native web search.
     """
 
     WEB_SEARCH_TOOL = ToolInfo(
@@ -269,12 +271,48 @@ class TestWebSearchFilteringGate:
             "web_search_20250305",
         ]
 
-    @pytest.mark.parametrize("service", ["vertex", "bedrock"])
-    def test_filtering_disabled_on_vertex_and_bedrock(self, service: str):
-        assert self._tool_types(self._api("claude-opus-4-8", service)) == [
+    def test_filtering_disabled_on_vertex(self):
+        assert self._tool_types(self._api("claude-opus-4-8", "vertex")) == [
             "web_fetch_20250910",
             "web_search_20250305",
         ]
+
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "claude-sonnet-4-6",
+            "us.anthropic.claude-opus-4-8",
+            "anthropic.claude-opus-4-6-v1",
+        ],
+    )
+    def test_bedrock_uses_external_provider(
+        self, model_name: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Bedrock rejects the web search and web fetch tools, so neither is sent."""
+        from inspect_ai.model._providers import anthropic as anthropic_mod
+
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            anthropic_mod, "warn_once", lambda _logger, msg: warnings.append(msg)
+        )
+        tool = ToolInfo(
+            name="web_search",
+            description="Search the web",
+            options={"anthropic": {}, "tavily": {}},
+        )
+
+        api = self._api(model_name, "bedrock")
+        assert api.web_search_tool_params(tool) is None
+        assert any("web search" in w and "Bedrock" in w for w in warnings)
+
+    @pytest.mark.parametrize(
+        "model_name", ["claude-opus-4-8", "global.anthropic.claude-opus-4-8"]
+    )
+    def test_bedrock_without_external_provider_raises(self, model_name: str):
+        """With no external provider, web_search has nothing to run on Bedrock."""
+        api = self._api(model_name, "bedrock")
+        with pytest.raises(PrerequisiteError, match="external provider"):
+            api.web_search_tool_params(self.WEB_SEARCH_TOOL)
 
     def test_no_params_without_anthropic_option(self):
         tool = ToolInfo(name="web_search", description="Search the web")
@@ -433,3 +471,41 @@ async def test_explicit_allowed_callers_live() -> None:
     )
     assert all(t["allowed_callers"] == ["direct"] for t in request["tools"])
     assert "web_search" in _server_tool_types(output)
+
+
+@pytest.mark.parametrize(
+    "model_name,expected",
+    [
+        ("claude-sonnet-4-5", {"web_search_20250305", "web_fetch_20250910"}),
+        # a dotted or version-first name is the same release
+        ("claude-sonnet-4.5", {"web_search_20250305", "web_fetch_20250910"}),
+        ("claude-4.5-sonnet", {"web_search_20250305", "web_fetch_20250910"}),
+        ("claude-opus-4.8", {"web_search_20260209", "web_fetch_20260209"}),
+        # dynamic filtering arrived with 4.6
+        ("claude-sonnet-4-6", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-opus-5", {"web_search_20260209", "web_fetch_20260209"}),
+        # a release the provider doesn't list is assumed to take it
+        ("claude-sonnet-4-9", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-opus-4-9", {"web_search_20260209", "web_fetch_20260209"}),
+        ("claude-saga-6", {"web_search_20260209", "web_fetch_20260209"}),
+        ("some-other-model", {"web_search_20260209", "web_fetch_20260209"}),
+        # Vertex doesn't offer dynamic filtering
+        ("vertex/claude-sonnet-4-6", {"web_search_20250305", "web_fetch_20250910"}),
+        # no native web search
+        ("claude-3-haiku-20240307", None),
+    ],
+)
+def test_web_search_tool_version_follows_the_model(
+    model_name: str, expected: set[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "fake")
+    monkeypatch.setenv("ANTHROPIC_VERTEX_REGION", "us-east5")
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    tool = ToolInfo(
+        name="web_search",
+        description="Search the web.",
+        parameters=ToolParams(),
+        options={"anthropic": {}},
+    )
+    params = api.web_search_tool_params(tool)
+    assert (None if params is None else {p["type"] for p in params}) == expected

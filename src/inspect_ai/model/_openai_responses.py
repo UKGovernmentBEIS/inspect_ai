@@ -187,7 +187,7 @@ from inspect_ai.model._model_output import (
     TopLogprob,
     collect_stop_details,
 )
-from inspect_ai.model._openai import is_gpt_5_model
+from inspect_ai.model._openai_models import is_gpt_5_model
 from inspect_ai.model._tool_search_policy import apply_tool_search_tools_policy
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool, mcp_server_config
 from inspect_ai.tool._tool_call import ToolCall

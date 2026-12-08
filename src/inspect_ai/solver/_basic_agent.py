@@ -168,6 +168,7 @@ def basic_agent(
                 for result in tool_results
                 if isinstance(result, ChatMessageTool)
                 and result.function == submit_name
+                and result.error is None
             ),
             None,
         )
@@ -230,9 +231,13 @@ def basic_agent(
                             if attempts >= max_attempts:
                                 break
 
-                            # exit if the submission is successful
+                            # exit if the submission is successful, or if no
+                            # scorer returned a score to retry against
                             answer_scores = await score(state)
-                            if score_value_fn(answer_scores[0].value) == 1.0:
+                            if (
+                                not answer_scores
+                                or score_value_fn(answer_scores[0].value) == 1.0
+                            ):
                                 break
 
                             # otherwise notify the model that it was incorrect and continue

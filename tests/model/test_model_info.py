@@ -229,6 +229,37 @@ class TestGetModelInfo:
         assert info.organization == "DeepSeek"
         assert info.context_length == 1048576
 
+    @pytest.mark.parametrize(
+        "model_name",
+        [
+            "amazon/ergo-1.0",
+            "bedrock/global.amazon.ergo-1.0",
+            "bedrock/us.amazon.ergo-1.0",
+            "openrouter/amazon/ergo-1.0",
+            "openai-api/ergo/global.amazon.ergo-1.0",
+            "openai-api/ergo/us.amazon.ergo-1.0",
+        ],
+    )
+    def test_known_amazon_ergo_model(
+        self, model_name: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test lookup of Amazon Ergo 1.0 by name and through each provider."""
+        if model_name.startswith("bedrock/"):
+            pytest.importorskip("aiobotocore")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+        monkeypatch.setenv("ERGO_API_KEY", "test-key")
+        monkeypatch.setenv("ERGO_BASE_URL", "https://example.com/v1")
+        info = get_model_info(
+            model_name if model_name == "amazon/ergo-1.0" else get_model(model_name)
+        )
+        assert info is not None
+        assert info.organization == "Amazon"
+        assert info.model == "Ergo 1.0"
+        assert info.release_date == date(2026, 12, 1)
+        assert info.context_length == 1048576
+        assert info.output_tokens == 131072
+        assert info.reasoning is True
+
     def test_unknown_model_returns_none(self):
         """Test that unknown models return None."""
         info = get_model_info("unknown-provider/unknown-model-xyz")
@@ -875,18 +906,35 @@ class TestGetModelInputTokens:
         assert info.reasoning_effort_default == "high"
 
     def test_claude_latest_defaults_to_1m(self):
-        """An unknown/future Claude model (is_claude_latest) assumes the 1M frontier."""
-        # Use a hypothetical future model name that triggers is_claude_latest()
+        """An unknown/future Claude model assumes the 1M frontier."""
+        # A hypothetical future model name, which the capability table doesn't list
         model = get_model("anthropic/claude-sonnet-4-9")
         tokens = get_model_input_tokens(model)
         assert tokens == 1_000_000
+
+    @pytest.mark.parametrize(
+        "model_name,expected",
+        [
+            ("claude-opus-4.8", 1_000_000),
+            ("claude-sonnet-4.6", 1_000_000),
+            ("claude-sonnet-4.5", 200_000),
+            ("claude-4-sonnet-20250514", 200_000),
+            ("claude-3.7-sonnet", 200_000),
+        ],
+    )
+    def test_dotted_and_version_first_claude_names_have_their_window(
+        self, model_name: str, expected: int
+    ) -> None:
+        """A gateway spelling of a release has that release's context window."""
+        model = get_model(f"anthropic/{model_name}")
+        assert get_model_input_tokens(model) == expected
 
     def test_unregistered_claude_5_defaults_to_1m(self):
         """Unregistered Claude 5 variants assume the 1M frontier.
 
         Claude 5 detection matches any ``claude-*-5``, so a tier-named
         ``claude-opus-5-0`` or a new codename ``claude-saga-5`` is classified as
-        Claude 5 (is_claude_5) even though it is not in the database. The
+        Claude 5 even though it is not in the database. The
         input_tokens_name() fallback must still resolve such names to 1M rather
         than missing the database lookup entirely.
         """

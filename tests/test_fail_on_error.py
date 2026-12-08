@@ -1,6 +1,8 @@
 from random import random
 from typing import Callable
 
+import pytest
+
 from inspect_ai import Task, eval, eval_retry, task
 from inspect_ai.dataset import Sample
 from inspect_ai.scorer import includes
@@ -48,6 +50,13 @@ def eval_failing_task(
 
 def test_fail_on_error():
     log = eval_failing_task(1, True)
+    assert log.status == "error"
+
+
+@pytest.mark.parametrize("fail_on_error", [0, 0.0])
+def test_fail_on_error_zero(fail_on_error: float) -> None:
+    assert eval_failing_task(3, fail_on_error, fail=lambda s: False).status == "success"
+    log = eval_failing_task(3, fail_on_error, fail=lambda s: s.sample_id == 2)
     assert log.status == "error"
 
 
