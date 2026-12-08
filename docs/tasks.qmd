@@ -556,6 +556,8 @@ For inline YAML/JSON examples and role-resolution details, see [Model Roles](mod
 
 The `--run-config` option specifies a single YAML or JSON file that captures a full eval configuration (task, model, model roles, generation parameters, solver, and eval settings) in one place. CLI flags still override values from the file.
 
+`-S` merges solver arguments by key with those in the file, as `-T` and `-M` do for task and model arguments, unless `--solver` replaces the solver and its arguments. When the file sets both `epochs` and `epochs_reducer`, `--epochs` alone changes the epoch count and keeps the file's reducer.
+
 ``` bash
 inspect eval --run-config run.yaml
 ```
