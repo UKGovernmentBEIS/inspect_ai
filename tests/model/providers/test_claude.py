@@ -9,6 +9,7 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
+    MYTHOS_PREVIEW,
     NOT_CLAUDE,
     UNPLACED_CLAUDE_4,
     UNRECOGNIZED_CLAUDE,
@@ -267,6 +268,43 @@ def test_memory_on_bedrock(name: str, expected: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5", True),
+        ("claude-opus-5", True),
+        ("claude-fable-5", True),
+        ("claude-mythos-5", True),
+        # Haiku 5.5 takes one, unlike the other 5.5 releases
+        ("claude-haiku-5-5", True),
+        ("claude-sonnet-5-5", False),
+        ("claude-opus-5-5", False),
+        ("claude-opus-5-6", False),
+        ("claude-fable-5-1", False),
+        ("claude-fable-5-2", False),
+        ("claude-mythos-5-1", False),
+        ("us.anthropic.claude-opus-5-5-20260922-v1:0", False),
+        # dotted and capitalized names are the same releases
+        ("claude-opus-5.5", False),
+        ("Claude-Sonnet-5-5", False),
+        # a Claude 5 line or a name this table doesn't list is assumed to take one
+        ("claude-saga-5", True),
+        ("claude-saga-5-3", True),
+        ("claude-metis", True),
+        ("claude-opus-6", True),
+        ("claude-mythos-preview", True),
+    ],
+)
+def test_forced_tool_choice(name: str, expected: bool) -> None:
+    assert named_claude_capabilities(name).forced_tool_choice is expected
+
+
+def test_mythos_preview_differs_only_in_mid_conversation_system() -> None:
+    assert MYTHOS_PREVIEW.mid_conversation_system is False
+    assert replace(MYTHOS_PREVIEW, mid_conversation_system=True) == UNRECOGNIZED_CLAUDE
+
+
+@pytest.mark.parametrize(
     "name",
     [
         "claude-opus-6",
@@ -287,6 +325,8 @@ def test_unplaced_names_have_no_capabilities(name: str) -> None:
         ("claude-opus-4x", UNPLACED_CLAUDE_4),
         ("anthropic.claude-sonnet-4x-v1:0", UNPLACED_CLAUDE_4),
         ("claude-metis", UNRECOGNIZED_CLAUDE),
+        ("claude-mythos-preview", MYTHOS_PREVIEW),
+        ("anthropic.claude-mythos-preview", MYTHOS_PREVIEW),
         ("claude-2.1", NOT_CLAUDE),
         ("gpt-4o", NOT_CLAUDE),
         # a provider that does not rewrite the name first, as the LiteLLM proxy

@@ -295,6 +295,12 @@ class ClaudeCapabilities:
     mid_conversation_system: bool = False
     """Whether the model takes a `system` message after the first turn."""
 
+    forced_tool_choice: bool = True
+    """Whether the model takes a `tool_choice` that requires a tool call.
+
+    The others return a 400 for `any` and for a named tool.
+    """
+
     unknown_release: bool = False
     """Whether the provider treats the model as a new release it knows nothing of.
 
@@ -402,8 +408,14 @@ _OPUS_5 = replace(
     computer=_TOOLSET_ACCEPTED,
 )
 # the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
-# and bind thinking blocks
-_OPUS_5_5 = replace(_CLAUDE_5, computer=_TOOLSET_ONLY, binding=ThinkingBinding())
+# and bind thinking blocks. Opus 5.5 and Sonnet 5.5 reject a forced tool
+# choice; Haiku 5.5 takes one.
+_OPUS_5_5 = replace(
+    _CLAUDE_5,
+    computer=_TOOLSET_ONLY,
+    binding=ThinkingBinding(),
+    forced_tool_choice=False,
+)
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
 # thinking) as its lowest setting
 _SONNET_5_5 = replace(
@@ -413,13 +425,14 @@ _SONNET_5_5 = replace(
     computer=_TOOLSET_ONLY,
     # the one model Bedrock has been verified to offer the beta for
     binding=ThinkingBinding(on_bedrock=True),
+    forced_tool_choice=False,
 )
 _HAIKU_5_5 = replace(
     _OPUS_5, fallback=None, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
 )
 # Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
-# opted in with them.
-_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding())
+# opted in with them. From 5.1, both lines reject a forced tool choice.
+_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding(), forced_tool_choice=False)
 # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
@@ -429,8 +442,9 @@ _FABLE_5_2 = replace(
 # Mythos and a Claude 5 line this table doesn't list get no fallback target
 _CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
 _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
-# a Claude 5 line this table doesn't list is assumed to bind thinking blocks
-_CLAUDE_5_UNLISTED = _MYTHOS_5_1
+# a Claude 5 line this table doesn't list is assumed to bind thinking blocks,
+# and to take a forced tool choice
+_CLAUDE_5_UNLISTED = replace(_MYTHOS_5_1, forced_tool_choice=True)
 
 UNPLACED_CLAUDE_4 = _CLAUDE_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
@@ -459,6 +473,13 @@ release since 4.7 does, and to accept each option such a model can be sent:
 therefore works before this table lists it, and the API rejects what the
 model doesn't support. It is also assumed to bind thinking blocks. Of the
 server tools it is offered web search, and not code execution or memory.
+"""
+
+MYTHOS_PREVIEW = replace(UNRECOGNIZED_CLAUDE, mid_conversation_system=False)
+"""Claude Mythos Preview, which has no version in its name.
+
+It is treated as a name that is no known release, except that it returns a
+400 for a `system` message after the first turn.
 """
 
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
@@ -536,12 +557,14 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
     A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new models
     work without a package update. A Claude 4 name whose version can't be read
     gets `UNPLACED_CLAUDE_4`, and a name with no `claude-<letter>` in it gets
-    `NOT_CLAUDE`.
+    `NOT_CLAUDE`. Claude Mythos Preview gets `MYTHOS_PREVIEW`.
     """
     caps = claude_capabilities(parse_claude_model(name))
     if caps is not None:
         return caps
     name = standard_claude_name(name)
+    if "mythos-preview" in name:
+        return MYTHOS_PREVIEW
     if _CLAUDE_4_NAME.search(name):
         return UNPLACED_CLAUDE_4
     return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(name) else NOT_CLAUDE

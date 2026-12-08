@@ -257,7 +257,6 @@ from .util import (
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
-    rejects_forced_tool_choice,
     require_azure_base_url,
     resolve_api_key,
 )
@@ -1819,8 +1818,9 @@ class AnthropicAPI(ModelAPI):
         remains the schema-enforcement path on Fable/Mythos 5.1, Opus 5.5, and
         Sonnet 5.5.
         """
-        if is_forced_tool_choice(tool_choice) and rejects_forced_tool_choice(
-            self.model_family()
+        if (
+            is_forced_tool_choice(tool_choice)
+            and not self.claude_capabilities().forced_tool_choice
         ):
             warn_once(
                 logger,
@@ -1884,12 +1884,6 @@ class AnthropicAPI(ModelAPI):
     # Claude API and Claude Platform on AWS only; not Bedrock, Vertex, or Foundry.
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
-            return False
-        # claude-mythos-preview is no listed release, so its row says yes, but
-        # the endpoint rejects role:"system" in messages with
-        # "role 'system' is not supported on this model" (verified 2026-06-10
-        # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.model_family():
             return False
         return self.claude_capabilities().mid_conversation_system
 
@@ -2127,14 +2121,6 @@ class AnthropicAPI(ModelAPI):
                 config.cache_prompt if isinstance(config.cache_prompt, bool) else True
             )
             if cache_prompt:
-                model_name = self.model_family()
-                if (
-                    "claude-3-sonnet" in model_name
-                    or "claude-2" in model_name
-                    or "claude-instant" in model_name
-                ):
-                    cache_prompt = False
-            if cache_prompt:
                 marked = _count_cache_breakpoints(input)
                 if marked > MAX_CACHE_BREAKPOINTS:
                     raise ValueError(
@@ -2225,16 +2211,6 @@ class AnthropicAPI(ModelAPI):
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
-
-        # only certain claude models qualify
-        if cache_prompt:
-            model_name = self.model_family()
-            if (
-                "claude-3-sonnet" in model_name
-                or "claude-2" in model_name
-                or "claude-instant" in model_name
-            ):
-                cache_prompt = False
 
         if cache_prompt:
             # system
@@ -2546,10 +2522,6 @@ class AnthropicAPI(ModelAPI):
         | BetaToolTextEditor20250728Param
         | None
     ):
-        # See: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/text-editor-tool#before-using-the-text-editor-tool
-        if self.model_family().startswith(("claude-3-5-haiku", "claude-3-opus")):
-            return None
-
         # check for compatible 'text editor' tool
         if tool.name == "text_editor" and (
             sorted(tool.parameters.properties.keys())
@@ -3814,7 +3786,8 @@ async def assistant_message_block_params(
 
     # move the first instance of thinking to the front (we only need to do this
     # for claude 3 models as we enable interleaved thinking for claude 4)
-    if message.model and message.model.startswith("claude-3"):
+    model = parse_claude_model(message.model) if message.model else None
+    if model is not None and model.major == 3:
         for i, c in enumerate(block_params):
             if c["type"] in ["thinking", "redacted_thinking"] and i > 0:
                 block_params.pop(i)

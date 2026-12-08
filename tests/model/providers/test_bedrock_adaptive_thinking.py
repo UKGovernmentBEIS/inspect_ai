@@ -470,7 +470,6 @@ def test_fable_5_1_degrades_forced_tool_choice():
     from inspect_ai.tool._tool_choice import ToolFunction
 
     api = _make_api("anthropic.claude-fable-5-1")
-    assert api.is_claude_fable_5_1_or_later() is True
     assert api.resolved_tool_choice("any") == "auto"
     assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
     assert api.resolved_tool_choice("auto") == "auto"
@@ -482,7 +481,6 @@ def test_fable_5_base_keeps_forced_tool_choice():
     from inspect_ai.tool._tool_choice import ToolFunction
 
     api = _make_api("anthropic.claude-fable-5")
-    assert api.is_claude_fable_5_1_or_later() is False
     assert api.resolved_tool_choice("any") == "any"
     tool_function = ToolFunction(name="get_weather")
     assert api.resolved_tool_choice(tool_function) is tool_function
@@ -493,12 +491,11 @@ def test_opus_5_5_degrades_forced_tool_choice():
     from inspect_ai.tool._tool_choice import ToolFunction
 
     api = _make_api("anthropic.claude-opus-5-5")
-    assert api.is_claude_opus_5_5_or_later() is True
     # 4.7+ capability set: adaptive thinking only, sampling params stripped
     assert _adaptive_only(api) is True
     # cross-region inference profile id form
     regional = _make_api("us.anthropic.claude-opus-5-5-20260922-v1:0")
-    assert regional.is_claude_opus_5_5_or_later() is True
+    assert regional.resolved_tool_choice("any") == "auto"
     assert _adaptive_only(regional) is True
     assert api.resolved_tool_choice("any") == "auto"
     assert api.resolved_tool_choice(ToolFunction(name="get_weather")) == "auto"
@@ -526,12 +523,30 @@ def test_sonnet_5_5_degrades_forced_tool_choice():
     assert base.resolved_tool_choice("any") == "any"
 
 
+@pytest.mark.parametrize(
+    "family",
+    ["Anthropic.Claude-Opus-5-5", "anthropic.claude-fable-5.1", "CLAUDE-SONNET-5-5"],
+)
+def test_forced_tool_choice_reads_the_release_not_the_spelling(family: str) -> None:
+    """A capitalized or dotted family name is the same release."""
+    assert _make_api(family).resolved_tool_choice("any") == "auto"
+
+
+def test_forced_tool_choice_kept_for_other_releases_and_families() -> None:
+    for model_name in (
+        "anthropic.claude-haiku-5-5",
+        "anthropic.claude-saga-5",
+        "anthropic.claude-opus-4-8",
+        "us.amazon.nova-2-lite-v1:0",
+    ):
+        assert _make_api(model_name).resolved_tool_choice("any") == "any"
+
+
 def test_opus_5_base_keeps_forced_tool_choice():
     """The base Opus 5 model keeps forced tool choice as requested."""
     from inspect_ai.tool._tool_choice import ToolFunction
 
     api = _make_api("anthropic.claude-opus-5")
-    assert api.is_claude_opus_5_5_or_later() is False
     assert api.resolved_tool_choice("any") == "any"
     tool_function = ToolFunction(name="get_weather")
     assert api.resolved_tool_choice(tool_function) is tool_function

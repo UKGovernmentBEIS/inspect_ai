@@ -42,11 +42,6 @@ from inspect_ai.model._providers.anthropic import (
     AnthropicAPI,
     _content_list,
 )
-from inspect_ai.model._providers.util import (
-    is_claude_fable_5_1_model,
-    is_claude_opus_5_5_model,
-    is_claude_sonnet_5_5_model,
-)
 from inspect_ai.solver import generate, use_tools
 from inspect_ai.tool import ToolCall, ToolFunction, ToolInfo, code_execution, memory
 from inspect_ai.tool._tool_params import ToolParam, ToolParams
@@ -2848,6 +2843,17 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _reads_as(api: AnthropicAPI, lines: set[str], minor: int) -> bool:
+    """Whether the model is read as a Claude 5 release of `lines` at `minor` or later."""
+    model = parse_claude_model(api.model_family())
+    return (
+        model is not None
+        and model.major == 5
+        and model.line in lines
+        and (model.minor or 0) >= minor
+    )
+
+
 @pytest.mark.parametrize(
     "model_name,expected",
     [
@@ -2875,9 +2881,12 @@ def test_anthropic_5_5_computer_use_on_bedrock(model_name: str) -> None:
         ("claude-fable-5-20260609", False),
     ],
 )
-def test_is_claude_fable_5_1_model(model_name: str, expected: bool) -> None:
+def test_anthropic_fable_or_mythos_5_1_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_fable_5_1_model(api.model_family()) is expected
+    assert _reads_as(api, {"fable", "mythos"}, 1) is expected
+    assert (api.resolved_tool_choice("any") == "auto") is expected
 
 
 @pytest.mark.parametrize(
@@ -2935,14 +2944,13 @@ def test_anthropic_fable_5_2_or_later_takes_the_toolset_on_foundry(
         ("claude-opus-5-20260922", False),
     ],
 )
-def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
+def test_anthropic_opus_5_5_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_opus_5_5_model(api.model_family()) is expected
+    assert _reads_as(api, {"opus"}, 5) is expected
     if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        model = parse_claude_model(api.model_family())
-        assert model is not None and model.major == 5
-        assert is_claude_fable_5_1_model(api.model_family()) is False
+        assert api.resolved_tool_choice("any") == "auto"
 
 
 @pytest.mark.parametrize(
@@ -2969,14 +2977,13 @@ def test_is_claude_opus_5_5_model(model_name: str, expected: bool) -> None:
         ("claude-sonnet-5-20260629", False),
     ],
 )
-def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
+def test_anthropic_sonnet_5_5_or_later_rejects_forced_tool_choice(
+    model_name: str, expected: bool
+) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    assert is_claude_sonnet_5_5_model(api.model_family()) is expected
+    assert _reads_as(api, {"sonnet"}, 5) is expected
     if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        model = parse_claude_model(api.model_family())
-        assert model is not None and model.major == 5
-        assert is_claude_opus_5_5_model(api.model_family()) is False
+        assert api.resolved_tool_choice("any") == "auto"
 
 
 @pytest.mark.parametrize(
@@ -3003,15 +3010,10 @@ def test_is_claude_sonnet_5_5_model(model_name: str, expected: bool) -> None:
 )
 def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    model = parse_claude_model(api.model_family())
-    assert model is not None
-    is_haiku_5_5 = (model.line, model.major) == ("haiku", 5) and (model.minor or 0) >= 5
-    assert is_haiku_5_5 is expected
+    assert _reads_as(api, {"haiku"}, 5) is expected
     if expected:
-        # 5.5 is still a Claude 5 model for the shared gates
-        assert model.major == 5
-        assert is_claude_sonnet_5_5_model(api.model_family()) is False
-        assert is_claude_opus_5_5_model(api.model_family()) is False
+        # Haiku 5.5 takes a forced tool choice
+        assert api.resolved_tool_choice("any") == "any"
 
 
 @pytest.mark.parametrize(
@@ -5528,6 +5530,40 @@ def _text_editor_tool() -> ToolInfo:
 
 
 @pytest.mark.parametrize(
+    "model,thinking_first",
+    [
+        # Claude 3 has no interleaved thinking, so its thinking goes first
+        ("claude-3-7-sonnet-20250219", True),
+        ("us.anthropic.claude-3-7-sonnet-20250219-v1:0", True),
+        ("claude-3.7-sonnet", True),
+        ("claude-sonnet-4-5", False),
+        ("claude-opus-5", False),
+        ("gpt-5", False),
+        (None, False),
+    ],
+)
+async def test_anthropic_claude_3_message_replays_thinking_first(
+    model: str | None, thinking_first: bool
+) -> None:
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    message = ChatMessageAssistant(
+        content=[
+            ContentText(text="answer"),
+            ContentReasoning(reasoning="sig", summary="thought"),
+            ContentText(text="more"),
+        ],
+        model=model,
+    )
+    blocks = await assistant_message_block_params(message)
+    assert (blocks[0]["type"] == "thinking") is thinking_first
+
+
+@pytest.mark.parametrize(
     "model_name,expected",
     [
         ("claude-3-haiku-20240307", "text_editor_20250124"),
@@ -5542,9 +5578,8 @@ def _text_editor_tool() -> ToolInfo:
         # a release the provider doesn't list gets the newest version
         ("claude-saga-6", "text_editor_20250728"),
         ("some-other-model", "text_editor_20250728"),
-        # these two have no native text editor
-        ("claude-3-opus-20240229", None),
-        ("claude-3-5-haiku-20241022", None),
+        ("claude-3-opus-20240229", "text_editor_20250124"),
+        ("claude-3-5-haiku-20241022", "text_editor_20241022"),
     ],
 )
 def test_anthropic_text_editor_tool_version(
