@@ -921,8 +921,8 @@ can still be lost; every other summary in this document points here:
   stands (guarantee 4). The same holds for a limit a checkpoint restore
   found already exceeded and the checkpointer holds: a non-limit error
   from the agent or from any later step of entering the checkpointer
-  (`on_resume`, the resume event write, its construction) that ends the
-  attempt drops it, though
+  (`on_resume`, the resume event write, its construction, the session's
+  span opening) that ends the attempt drops it, though
   its `SampleLimitEvent` was recorded at the restore ("What the owner can
   miss").
 
@@ -991,7 +991,8 @@ replaces the error on its way out. Three cases do this:
   ("Checkpoints"). Its `SampleLimitEvent` is already in the transcript, but
   if the agent's block exits with an exception of its own, or any later
   step of entering the checkpointer raises (`on_resume`, the resume event
-  write, its construction), that exception propagates and the held
+  write, its construction, the session's span opening), that exception
+  propagates and the held
   limit is not raised. A non-limit error then decides the sample, as an
   error outranks a limit at the runner (guarantee 4); a limit error of the
   agent's is recorded in place of the held one.
@@ -1118,8 +1119,8 @@ extra budget at worst, per entry of the checkpointer (decision: Ransom,
 2026-11-18). The entered checkpointer is cached only once the
 `on_resume` callback, the resume event write and its construction have
 completed after the restore, including when the restore raised a limit
-the checkpointer holds (the checkpointer's `__aenter__()`), so a caller that retries a failed entry
-of the same setup restores again and can spend one more `on_resume` (or
+the checkpointer holds (the checkpointer's `__aenter__()`), so a caller that retries an entry
+of the same setup that failed before the session is cached restores again and can spend one more `on_resume` (or
 other work before the cache) per retry, which the counters do not keep.
 No caller does this today: ReAct and the inspect_swe CLI agents enter once
 and let a failed entry escape, and an ordinary sample retry builds a fresh
@@ -1214,10 +1215,9 @@ any resume:
   exception already propagating out of the agent's block wins, and the
   held limit is dropped; so is it when any later step of entering the
   checkpointer raises (`on_resume`, the resume event write, its
-  construction) and that error ends the attempt, since the entry then fails
-  ("What the owner can miss"). A failed entry does not clear the held
-  limit, so a caller that catches the failure and enters the same setup
-  again gets it raised when the agent leaves that entry.
+  construction, the session's span opening) and that error ends the
+  attempt; the limit's `SampleLimitEvent` stays in the transcript ("What
+  the owner can miss").
 - **The runner's attempt is still a resume.** Its `ResumeCheckpoint` says
   `"resume"`, so the sample's exit check is not skipped on that attempt
   ("The owner's exit check").
@@ -1232,8 +1232,8 @@ state, so the sample ends on that limit without the restored messages.
 The restore assigns the stored token usage, cost and turns to the roots
 and clears and refills the sample's model and role usage, as today
 (`restore_sample_runtime()` and `_restore_usage_dict()`). It is idempotent: a
-checkpointer entry that fails part-way and is entered again sets the same
-values. Work the attempt charged before the restore is overwritten; what
+checkpointer entry that fails before the session is cached and is entered
+again sets the same values. Work the attempt charged before the restore is overwritten; what
 that loses is under "Limits swallowed before a checkpoint restore".
 
 A token, cost or turn limit restored at exactly its budget refuses any
