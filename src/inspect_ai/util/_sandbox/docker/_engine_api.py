@@ -82,9 +82,17 @@ async def docker_endpoint() -> str | None:
         endpoint, reason = None, f"docker context inspect failed: {ex!r}"
     else:
         if result.success:
-            host = context_endpoint_host(result.stdout)
-            endpoint = unix_socket_path(host)
-            reason = f"endpoint {host!r} is not a Unix socket"
+            try:
+                host = context_endpoint_host(result.stdout)
+            except ValueError:
+                endpoint = None
+                reason = (
+                    "docker context inspect printed output that is not JSON: "
+                    f"{result.stdout[:200]!r}"
+                )
+            else:
+                endpoint = unix_socket_path(host)
+                reason = f"endpoint {host!r} is not a Unix socket"
         else:
             endpoint = None
             reason = f"docker context inspect failed: {result.stderr.strip()}"
@@ -105,6 +113,9 @@ def context_endpoint_host(inspect_output: str) -> str | None:
 
     Returns:
         The `Endpoints.docker.Host` value, or `None` when it is missing.
+
+    Raises:
+        ValueError: The output is not JSON.
     """
     contexts = json.loads(inspect_output)
     if not isinstance(contexts, list) or len(contexts) != 1:

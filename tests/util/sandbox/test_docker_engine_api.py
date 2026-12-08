@@ -69,6 +69,11 @@ def test_engine_api_context_endpoint_host(output: str, expected: str | None) -> 
     assert context_endpoint_host(output) == expected
 
 
+def test_engine_api_context_endpoint_host_rejects_non_json() -> None:
+    with pytest.raises(ValueError):
+        context_endpoint_host("not json")
+
+
 @pytest.mark.parametrize(
     "host,expected",
     [
@@ -135,13 +140,23 @@ async def test_engine_api_endpoint_inspected_once_per_environment(
             stdout="",
             stderr='context "nope": context not found',
         ),
+        ExecResult(
+            success=True,
+            returncode=0,
+            stdout="WARNING: something unexpected\n[]",
+            stderr="",
+        ),
     ],
-    ids=["ssh", "unknown-context"],
+    ids=["ssh", "unknown-context", "not-json"],
 )
 async def test_engine_api_endpoint_falls_back_and_logs_once(
     monkeypatch: pytest.MonkeyPatch, result: ExecResult[str]
 ) -> None:
+    calls = 0
+
     async def fake_subprocess(*args: object, **kwargs: object) -> ExecResult[str]:
+        nonlocal calls
+        calls += 1
         return result
 
     messages: list[str] = []
@@ -152,6 +167,7 @@ async def test_engine_api_endpoint_falls_back_and_logs_once(
     assert await docker_endpoint() is None
     assert await docker_endpoint() is None
     assert len(messages) == 1
+    assert calls == 1
 
 
 def _frame(stream: int, payload: bytes) -> bytes:
