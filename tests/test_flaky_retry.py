@@ -1,8 +1,12 @@
+import inspect
 import time
+from types import SimpleNamespace
 from typing import cast
 
 import anyio
+import anyio.abc
 import pytest
+import test_helpers.utils
 from test_helpers.utils import flaky_retry, with_timeout
 
 
@@ -184,13 +188,26 @@ class TestFlakyRetryDeadline:
         deadline, so the third attempt gets only the remaining time.
         """
         call_count = 0
+        cleaned_up: list[str] = []
+
+        async def owned_child(*, task_status: anyio.abc.TaskStatus[None]) -> None:
+            try:
+                task_status.started()
+                await anyio.sleep_forever()
+            finally:
+                cleaned_up.append(f"child {call_count}")
 
         @flaky_retry(max_retries=3, deadline=1.25)
         @with_timeout(0.5)
         async def always_hangs():
             nonlocal call_count
             call_count += 1
-            await anyio.sleep_forever()
+            async with anyio.create_task_group() as tg:
+                await tg.start(owned_child)
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    cleaned_up.append(f"body {call_count}")
 
         start = time.monotonic()
         with pytest.raises(TimeoutError, match="deadline of 1.25s spent"):
@@ -199,6 +216,46 @@ class TestFlakyRetryDeadline:
 
         assert call_count == 3
         assert elapsed < 1.75
+        # every attempt, including the one the deadline cut, cleaned up its
+        # body and its child task before the error escaped
+        assert sorted(cleaned_up) == sorted(
+            f"{part} {n}" for part in ("body", "child") for n in (1, 2, 3)
+        )
+
+    async def test_attempt_that_absorbs_deadline_cancellation_fails(self):
+        """An attempt that swallows the deadline's cancellation does not pass."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def absorbs_cancellation():
+            nonlocal call_count
+            call_count += 1
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                return "passed"
+
+        with pytest.raises(TimeoutError, match="deadline of 0.05s spent"):
+            await absorbs_cancellation()
+
+        assert call_count == 1
+
+    async def test_shielded_success_after_deadline_fails(self):
+        """An attempt that returns only after the deadline does not pass."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def shielded_success():
+            nonlocal call_count
+            call_count += 1
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.15)
+            return "passed"
+
+        with pytest.raises(TimeoutError, match="deadline of 0.05s spent"):
+            await shielded_success()
+
+        assert call_count == 1
 
     async def test_async_no_retry_after_deadline(self):
         """A failure after the deadline is spent is raised without retrying."""
@@ -232,3 +289,30 @@ class TestFlakyRetryDeadline:
             slow_failure()
 
         assert call_count == 1
+
+    def test_sync_deadline_spans_attempts(self, monkeypatch: pytest.MonkeyPatch):
+        """Retries stop once the attempts together have spent the deadline."""
+        clock = 0.0
+        call_count = 0
+        monkeypatch.setattr(
+            test_helpers.utils, "time", SimpleNamespace(monotonic=lambda: clock)
+        )
+
+        @flaky_retry(max_retries=5, deadline=1.0)
+        def short_failures():
+            nonlocal clock, call_count
+            call_count += 1
+            clock += 0.4
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 3"):
+            short_failures()
+
+        # 0.4 s and 0.8 s are under the deadline, so attempts 2 and 3 start;
+        # 1.2 s is past it, so attempt 4 does not
+        assert call_count == 3
+
+    def test_default_deadline_fits_scheduled_timeout(self):
+        """The default leaves headroom under the scheduled run's 900 s timeout."""
+        default = inspect.signature(flaky_retry).parameters["deadline"].default
+        assert default <= 800

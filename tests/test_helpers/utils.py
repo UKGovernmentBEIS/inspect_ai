@@ -106,10 +106,13 @@ def flaky_retry(
             a hard ``XPASS(strict)`` failure.
         deadline: Seconds allowed for all attempts together. No retry starts
             once it is spent, and the last error is raised. An async attempt
-            still running at the deadline is cancelled with ``TimeoutError``;
-            a sync attempt runs to completion. The default keeps a test's
-            retries under the scheduled live-test run's 900 s pytest-timeout,
-            which otherwise kills the xdist worker.
+            still running at the deadline is cancelled, and fails with
+            ``TimeoutError`` even if it absorbs the cancellation and returns.
+            The default keeps an async test's retries under the scheduled
+            live-test run's 900 s pytest-timeout, which otherwise kills the
+            xdist worker. That guarantee covers async tests only: a sync
+            attempt cannot be cancelled and runs to completion, so sync
+            retries can still outlast the worker timeout.
 
     Returns:
         Decorated test function that retries on failure
@@ -129,11 +132,15 @@ def flaky_retry(
                     deadline_scope = anyio.CancelScope(deadline=end)
                     try:
                         with deadline_scope:
-                            return await func(*args, **kwargs)
-                        raise TimeoutError(
-                            f"flaky_retry deadline of {deadline}s spent "
-                            f"during attempt {attempt + 1}"
-                        )
+                            result = await func(*args, **kwargs)
+                        # an attempt can absorb the cancellation (or shield
+                        # it) and still return; past the deadline it fails
+                        if deadline_scope.cancel_called or anyio.current_time() >= end:
+                            raise TimeoutError(
+                                f"flaky_retry deadline of {deadline}s spent "
+                                f"during attempt {attempt + 1}"
+                            )
+                        return result
                     except (Skipped, XFailed):
                         # pytest.skip()/xfail() are deliberate outcomes, not
                         # flakiness -- honor them without retrying
