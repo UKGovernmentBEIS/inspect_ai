@@ -10,16 +10,12 @@ spec:
   kprobes:
   - call: "kernel_clone"
     syscall: false
-    return: true
+    # No return probe: under a fork bomb the kretprobe ran out of instances and missed calls.
     args:
     - index: 0
       type: "uint64"
       resolve: "flags"
       label: "flags"
-    returnArg:
-      index: 0
-      type: "int"
-      label: "child_pid" # in the caller's PID namespace
     selectors:
     - matchArgs:
       - index: 0
