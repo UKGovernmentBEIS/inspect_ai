@@ -74,6 +74,24 @@ def _bedrock_no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AsyncTokenBucket, "_sleep_amount", lambda self, amount: 0)
 
 
+def _grok_no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip Inspect's own retry wait for Grok with `disable_retry`.
+
+    With the SDK's retries off, `GrokAPI.retry_wait` returns its own
+    exponential wait, which the suite-wide no-wait fixture does not reach.
+    gRPC's native retry backoff (about 0.1 seconds) runs for real: it is
+    inside the native library, and the adapter keeps the SDK's production
+    retry settings.
+    """
+    from tenacity.wait import wait_none
+
+    import inspect_ai.model._providers.grok as grok
+
+    monkeypatch.setattr(
+        grok, "wait_exponential_jitter", lambda *args, **kwargs: wait_none()
+    )
+
+
 @dataclass(frozen=True)
 class Adapter:
     name: str
@@ -200,6 +218,20 @@ ADAPTERS: dict[str, Adapter] = {
                 "AWS_RETRY_MODE",
                 "AWS_BEARER_TOKEN_BEDROCK",
             ),
+        ),
+        Adapter(
+            name="grok",
+            wire="xai-grpc",
+            model="grok/grok-4.3",
+            base_url_path="",
+            stream_arg="streaming",
+            # gRPC's own retry of UNAVAILABLE
+            no_sdk_retries={"disable_retry": True},
+            no_sdk_sleep=_grok_no_sleep,
+            env={"XAI_API_KEY": "test-key"},
+            unset_env=("GROK_API_KEY",),
+            # the player serves gRPC in plaintext
+            model_args={"use_insecure_channel": True},
         ),
     ]
 }

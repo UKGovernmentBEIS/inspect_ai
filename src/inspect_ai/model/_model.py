@@ -108,7 +108,7 @@ from inspect_ai._util.working import (
     sample_working_time,
 )
 from inspect_ai.model._generate_overrides import generate_config_override_for_attempt
-from inspect_ai.model._retry import model_retry_config
+from inspect_ai.model._retry import AUTH_FAILURE_MAX_WAIT, model_retry_config
 from inspect_ai.tool import Tool, ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool
 from inspect_ai.tool._tool import ToolSource
@@ -1620,9 +1620,11 @@ class Model:
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
+                    is_auth_failure=self.api.is_auth_failure,
                 ),
                 sample_waits=True,
                 wait=self.api.retry_wait(),
+                is_auth_failure=self.api.is_auth_failure,
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
@@ -1816,9 +1818,11 @@ class Model:
                     functools.partial(
                         log_model_retry,
                         qualified_model_name=self.api.qualified_model_name,
+                        is_auth_failure=self.api.is_auth_failure,
                     ),
                     sample_waits=True,
                     wait=self.api.retry_wait(),
+                    is_auth_failure=self.api.is_auth_failure,
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
@@ -2056,9 +2060,11 @@ class Model:
                 functools.partial(
                     log_model_retry,
                     qualified_model_name=self.api.qualified_model_name,
+                    is_auth_failure=self.api.is_auth_failure,
                 ),
                 sample_waits=True,
                 wait=self.api.retry_wait(),
+                is_auth_failure=self.api.is_auth_failure,
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
@@ -2785,11 +2791,14 @@ class Model:
         # merge passed config
         return base_config.merge(config or GenerateConfig())
 
-    def _refuse_redacted_credentials(self, config: GenerateConfig) -> None:
+    def _refuse_redacted_credentials(
+        self, config: GenerateConfig, hint: str = ""
+    ) -> None:
         """Refuse to send requests with redacted credentials.
 
         Args:
             config: The config a request would be sent with.
+            hint: How to supply the credentials, added to the error.
 
         Raises:
             PrerequisiteError: If the config's `extra_headers`, or the base URL
@@ -2807,7 +2816,7 @@ class Model:
             names = ", ".join(dict.fromkeys(redacted))
             raise PrerequisiteError(
                 f"Model '{self}' can't send requests: its credentials are redacted "
-                f"({names}). Eval logs don't record credentials."
+                f"({names}). Eval logs don't record credentials.{hint}"
             )
 
     def _record_model_interaction(
@@ -3848,6 +3857,7 @@ async def log_model_retry(
     model_name: str,
     retry_state: RetryCallState,
     qualified_model_name: str | None = None,
+    is_auth_failure: Callable[[Exception], bool] | None = None,
 ) -> None:
     from inspect_ai._util.retry import (
         retry_error_summary,
@@ -3869,7 +3879,15 @@ async def log_model_retry(
                 f" [{view.output_tokens_per_second:,.0f} out-tok/s, "
                 f"{view.retry_waits_active} in backoff]"
             )
-    level = logging.WARNING if retry_state.upcoming_sleep >= (60 * 20) else HTTP
+    # a key that stays refused: its waits stop at their cap, so warn from there
+    ex = retry_state.outcome.exception() if retry_state.outcome else None
+    auth_failure = (
+        is_auth_failure is not None
+        and isinstance(ex, Exception)
+        and is_auth_failure(ex)
+    )
+    warn_from = AUTH_FAILURE_MAX_WAIT if auth_failure else 60 * 20
+    level = logging.WARNING if retry_state.upcoming_sleep >= warn_from else HTTP
     logger.log(
         level,
         f"{prefix}-> {model_name} retry {retry_state.attempt_number} "

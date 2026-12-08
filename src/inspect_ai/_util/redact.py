@@ -1,7 +1,7 @@
 """Redaction of credentials in model args and header maps recorded in logs."""
 
 import re
-from typing import Any, Collection
+from typing import Any, Collection, Mapping
 
 from inspect_ai.tool._tool_info import REDACTED
 
@@ -103,6 +103,33 @@ def redacted_names(value: Any, _name: str = "") -> list[str]:
         return [_name]
     else:
         return []
+
+
+def fill_redacted(
+    logged: dict[str, Any], supplied: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Copy of `logged` with its redacted values taken from `supplied`.
+
+    Values are matched by name (ignoring case) at the same place in nested
+    dicts. Nothing else in `logged` changes, and a name that only `supplied`
+    has is not added. A redacted value inside a list is not filled: its items
+    have no names to match.
+    """
+    by_name = {
+        name.lower(): value
+        for name, value in (supplied or {}).items()
+        if isinstance(name, str)
+    }
+    filled: dict[str, Any] = {}
+    for name, value in logged.items():
+        other = by_name.get(name.lower()) if isinstance(name, str) else None
+        if isinstance(value, dict) and isinstance(other, Mapping):
+            filled[name] = fill_redacted(value, other)
+        elif other is not None and isinstance(value, str) and value == REDACTED:
+            filled[name] = other
+        else:
+            filled[name] = value
+    return filled
 
 
 # the userinfo of a URL is what precedes the last `@` of its authority, which

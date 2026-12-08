@@ -724,6 +724,17 @@ async def test_bedrock_budget_thinking_tool_round_trip():
 
 @pytest.mark.anyio
 @skip_if_no_bedrock
+async def test_bedrock_max_effort_default_max_tokens_live():
+    """Converse accepts the output limit Inspect asks for at max effort."""
+    model = get_model(
+        f"bedrock/{CLAUDE_46_LIVE}", config=GenerateConfig(reasoning_effort="max")
+    )
+    output = await model.generate("Say hello.")
+    assert output.completion
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
 async def test_bedrock_reasoning_effort_budget():
     """Claude 4.5: `reasoning_effort` turns thinking on, and a forced tool call still works."""
     from inspect_ai._util.content import ContentReasoning
@@ -1005,8 +1016,8 @@ def test_claude_47_promoted_reasoning_tokens_keep_configured_effort():
     }
 
 
-async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
-    """The `inferenceConfig` of the Converse request `generate()` sends."""
+async def _converse_request(model_name: str, config: GenerateConfig) -> dict:
+    """The Converse request `generate()` sends."""
     from typing import Any
     from unittest.mock import patch
 
@@ -1043,7 +1054,12 @@ async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
             tool_choice="auto",
             config=config,
         )
-    return captured["inferenceConfig"]
+    return captured
+
+
+async def _inference_config(model_name: str, config: GenerateConfig) -> dict:
+    """The `inferenceConfig` of the Converse request `generate()` sends."""
+    return (await _converse_request(model_name, config))["inferenceConfig"]
 
 
 @skip_if_trio
@@ -1068,6 +1084,107 @@ async def test_claude_sampling_params_dropped_when_rejected(
     inference = await _inference_config(model, config.merge(sampling))
     assert ("temperature" in inference) is sampling_sent
     assert ("topP" in inference) is sampling_sent
+
+
+_SAMPLING_AND_STOP = GenerateConfig(
+    temperature=0.5, top_p=0.9, top_k=40, stop_seqs=["END"], max_tokens=256
+)
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "model,config",
+    [
+        ("us.openai.gpt-5.4", GenerateConfig()),
+        ("us.openai.gpt-5.6-sol", GenerateConfig(reasoning_effort="none")),
+        ("global.openai.gpt-6.2-sol", GenerateConfig(reasoning_effort="high")),
+    ],
+)
+async def test_gpt_sampling_params_and_stop_seqs_dropped_with_warning(
+    model: str, config: GenerateConfig, monkeypatch: pytest.MonkeyPatch
+):
+    """Converse rejects them for GPT at any effort, unlike the OpenAI API."""
+    warnings = _warnings(monkeypatch)
+    request = await _converse_request(model, config.merge(_SAMPLING_AND_STOP))
+    assert request["inferenceConfig"] == {"maxTokens": 256}
+    assert "top_k" not in request["additionalModelRequestFields"]
+    assert len(warnings) == 4
+    for parameter in ("temperature", "top_p", "top_k", "stop_seqs"):
+        assert any(
+            f"'{parameter}' parameter over the Converse API" in warning
+            for warning in warnings
+        )
+
+
+@skip_if_trio
+async def test_gpt_oss_stop_seqs_dropped_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Converse rejects `stopSequences` for GPT-OSS, which takes the sampling params."""
+    warnings = _warnings(monkeypatch)
+    request = await _converse_request(GPT_OSS, _SAMPLING_AND_STOP)
+    assert request["inferenceConfig"] == {
+        "maxTokens": 256,
+        "temperature": 0.5,
+        "topP": 0.9,
+    }
+    assert request["additionalModelRequestFields"]["top_k"] == 40
+    assert len(warnings) == 1
+    assert "'stop_seqs' parameter over the Converse API" in warnings[0]
+
+
+@skip_if_trio
+@pytest.mark.parametrize("model", [CLAUDE_45, NOVA_2_LITE])
+async def test_stop_seqs_sent_to_other_families(
+    model: str, monkeypatch: pytest.MonkeyPatch
+):
+    warnings = _warnings(monkeypatch)
+    request = await _converse_request(model, _SAMPLING_AND_STOP)
+    assert request["inferenceConfig"]["stopSequences"] == ["END"]
+    assert warnings == []
+
+
+@pytest.mark.anyio
+@skip_if_trio
+@skip_if_no_bedrock
+@pytest.mark.parametrize("model_name", ["us.openai.gpt-5.4", "us.openai.gpt-6.2-sol"])
+async def test_bedrock_gpt_accepts_request_with_sampling_params_and_stop_seqs(
+    model_name: str,
+) -> None:
+    """Converse returns a 400 if `temperature`, `topP` or `stopSequences` is sent."""
+    model = get_model(
+        f"bedrock/{model_name}",
+        config=GenerateConfig(
+            temperature=0.5,
+            top_p=0.9,
+            top_k=40,
+            stop_seqs=["END"],
+            reasoning_effort="low",
+        ),
+    )
+    output = await model.generate("Reply with the single word: ok")
+    assert output.completion
+
+
+@pytest.mark.anyio
+@skip_if_trio
+@skip_if_no_bedrock
+async def test_bedrock_gpt_oss_accepts_request_with_stop_seqs() -> None:
+    """Converse returns a 400 if `stopSequences` is sent, and takes the sampling params."""
+    model = get_model(
+        f"bedrock/{GPT_OSS}",
+        config=GenerateConfig(
+            temperature=0.5,
+            top_p=0.9,
+            top_k=40,
+            stop_seqs=["END"],
+            reasoning_effort="low",
+        ),
+    )
+    output = await model.generate("Reply with the single word: ok")
+    # GPT-OSS can put its whole response in reasoning, leaving no completion text
+    assert output.usage is not None
+    assert output.usage.output_tokens > 0
 
 
 @pytest.mark.anyio

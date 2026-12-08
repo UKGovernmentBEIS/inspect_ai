@@ -4552,6 +4552,87 @@ def test_a_refusal_the_sidecar_couldnt_judge_fails_the_sample_with_why() -> None
     assert "(time_limit)" in error.message
 
 
+@pytest.mark.parametrize(
+    ("sentinel_proxy", "reason", "stands"),
+    [
+        ("auto", "busy", True),
+        ("required", "busy", True),
+        # the mode makes no difference to a call the sidecar couldn't judge
+        ("required", "error", False),
+    ],
+    ids=[
+        "refused as busy, auto",
+        "refused as busy, required",
+        "not judged for an error",
+    ],
+)
+def test_a_busy_sidecars_429_stands_once_inspect_stops_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+    sentinel_proxy: Literal["auto", "required"],
+    reason: str,
+    stands: bool,
+) -> None:
+    # A sidecar that is judging as many calls as it allows refuses the next
+    # with a 429, unjudged, as a provider does at its rate limit. Inspect
+    # retries it as it retries any 429, and once the retries are spent the 429
+    # is the call's error. A 429 the sidecar didn't judge for another reason
+    # still fails the sample as a call the sidecar couldn't judge.
+    stand_in = StandInSidecar(
+        turns=[Turn(status=429)] * 2,
+        methods={
+            "request_result": _answers(
+                *[{"records": "held", "state": "not_judged", "reason": reason}] * 2
+            ),
+            "sample_result": _kept({"Tally:lookups": 3}),
+        },
+    )
+    model = get_model(
+        _MODELS["anthropic"],
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=stand_in.http_client(),
+        # the SDK's own retries wait, so each of Inspect's attempts is one try
+        max_retries=0,
+    )
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(
+        task,
+        model=model,
+        sentinel_proxy=sentinel_proxy,
+        max_retries=1,
+        score_on_error=True,
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "RateLimitError" in sample.error.traceback
+    assert ("SidecarNotJudgedError" in sample.error.traceback) is not stands
+    if stands:
+        # the error Inspect records for a 429 it stopped retrying, and no other
+        # raised in its place
+        assert sample.error.message.startswith("RetryError")
+    else:
+        assert f"({reason})" in sample.error.message
+    # one retry, as the eval's `max_retries` allows, and none of the sidecar
+    # client's own
+    _, last = [call.headers["x-irid"] for call in stand_in.model_calls]
+    # only the attempt Inspect stopped at is looked up for its judgment, which
+    # waits; the attempt it retried is asked about for its usage alone
+    asked = _registered(stand_in, "request_result")
+    assert [params["id"] for params in asked if "wait" in params] == [last]
+    # scored on the monitor state the sidecar keeps, which wasn't taken for lost
+    assert sample.scores is not None
+    [score] = sample.scores.values()
+    assert score.value == 3
+
+
 def test_an_error_inspect_retries_is_not_looked_up() -> None:
     stand_in = StandInSidecar(turns=[Turn(status=529)])
 
