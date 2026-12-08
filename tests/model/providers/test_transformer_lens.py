@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from pytest_mock import MockerFixture
 from test_helpers.utils import skip_if_no_transformer_lens
 
 from inspect_ai._util.content import ContentText
@@ -144,13 +145,11 @@ async def test_transformer_lens_chat_template(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_transformer_lens("4.0.0")
-    tokenizer = Mock(chat_template=chat_template)
-    rendered_prompt = "<bos><system>Be brief.<user>Hello<assistant>"
-    tokenizer.apply_chat_template.return_value = rendered_prompt
-    input_tokens = Mock(shape=(1, 8))
-    tokenizer.return_value = {"input_ids": input_tokens}
+    tokenizer = Mock(chat_template=chat_template, bos_token_id=42)
+    input_tokens = MagicMock(shape=(1, 8))
+    input_tokens[0, 0].item.return_value = tokenizer.bos_token_id
+    tokenizer.apply_chat_template.return_value = input_tokens
     output_tokens = MagicMock()
-    to_tokens = Mock(return_value=input_tokens)
     tokenizer.decode.return_value = "Hi"
     generate = Mock(
         side_effect=lambda input, **kwargs: (
@@ -159,7 +158,6 @@ async def test_transformer_lens_chat_template(
     )
     bridge = FakeTransformerBridge()
     monkeypatch.setattr(bridge, "tokenizer", tokenizer, raising=False)
-    monkeypatch.setattr(bridge, "to_tokens", to_tokens, raising=False)
     monkeypatch.setattr(bridge, "generate", generate)
     monkeypatch.setattr(
         bridge,
@@ -192,21 +190,10 @@ async def test_transformer_lens_chat_template(
                 {"role": "user", "content": "Hello"},
             ],
             add_generation_prompt=True,
-            tokenize=False,
+            tokenize=True,
+            return_tensors="pt",
+            return_dict=False,
         )
-        if prepend_bos:
-            tokenizer.assert_not_called()
-            to_tokens.assert_called_once_with(
-                rendered_prompt,
-                prepend_bos=True,
-                padding_side=padding_side,
-                truncate=False,
-            )
-        else:
-            to_tokens.assert_not_called()
-            tokenizer.assert_called_once_with(
-                rendered_prompt, add_special_tokens=False, return_tensors="pt"
-            )
         generate.assert_called_once_with(
             input=input_tokens,
             prepend_bos=prepend_bos,
@@ -222,7 +209,6 @@ async def test_transformer_lens_chat_template(
     else:
         tokenizer.apply_chat_template.assert_not_called()
         tokenizer.assert_not_called()
-        to_tokens.assert_not_called()
         generate.assert_called_once_with(
             input="system: Be brief.\nuser: Hello\n", **generate_args
         )
@@ -279,6 +265,104 @@ async def test_transformer_lens_api() -> None:
     assert response.model == "test-model"  # Model name without provider prefix
     assert response.choices[0].message.content is not None
     assert len(response.choices[0].message.content) > 0
+
+
+@pytest.mark.anyio
+@skip_if_no_transformer_lens
+@pytest.mark.parametrize(
+    ("generate_args", "template_has_bos"),
+    [
+        pytest.param({}, True, id="template-bos"),
+        pytest.param({"prepend_bos": True}, True, id="explicit-bos"),
+        pytest.param({"prepend_bos": None}, True, id="bridge-default-bos"),
+        pytest.param({"prepend_bos": None}, False, id="bridge-default-adds-bos"),
+        pytest.param({"prepend_bos": True}, False, id="add-bos"),
+        pytest.param({"output_logits": True}, True, id="structured-output"),
+    ],
+)
+async def test_transformer_lens_real_chat_template(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    generate_args: dict[str, bool | None],
+    template_has_bos: bool,
+) -> None:
+    from transformer_lens import TransformerBridge
+
+    bridge = TransformerBridge.boot_transformers("gpt2", device="cpu")
+    tokenizer = bridge.tokenizer
+    monkeypatch.setattr(
+        tokenizer,
+        "chat_template",
+        ("{{ bos_token }}" if template_has_bos else "")
+        + "{% for message in messages %}"
+        "{{ message.role }}: {{ message.content }}\n{% endfor %}"
+        "{% if add_generation_prompt %}assistant:{% endif %}",
+    )
+    expected_prompt = tokenizer(
+        f"{tokenizer.bos_token}system: Be brief.\nuser: Hello\nassistant:",
+        add_special_tokens=False,
+        return_tensors="pt",
+    )["input_ids"]
+    generate = mocker.spy(bridge, "generate")
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=bridge,
+        tl_generate_args={"max_new_tokens": 5, "do_sample": False, **generate_args},
+    )
+
+    response = await model.generate(
+        input=[
+            ChatMessageSystem(content="Be brief."),
+            ChatMessageUser(content="Hello"),
+        ]
+    )
+
+    prompt = generate.call_args.kwargs["input"]
+    assert not isinstance(prompt, str)
+    assert prompt.tolist() == expected_prompt.tolist()
+    generated = generate.spy_return
+    if generate_args.get("output_logits"):
+        generated = generated.sequences
+    prompt_length = expected_prompt.shape[-1]
+    assert generated[0, :prompt_length].tolist() == expected_prompt[0].tolist()
+    completion = tokenizer.decode(
+        generated[0, prompt_length:], skip_special_tokens=True
+    )
+    assert completion
+    assert response.completion == completion
+
+
+@pytest.mark.anyio
+@skip_if_no_transformer_lens
+async def test_transformer_lens_chat_template_sanitizes_control_tokens(
+    monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+) -> None:
+    from transformer_lens import TransformerBridge
+
+    bridge = TransformerBridge.boot_transformers("gpt2", device="cpu")
+    tokenizer = bridge.tokenizer
+    if not hasattr(tokenizer, "sanitize_control_tokens"):
+        pytest.skip("Tokenizer does not support control-token sanitization")
+    monkeypatch.setattr(tokenizer, "sanitize_control_tokens", True)
+    monkeypatch.setattr(
+        tokenizer, "chat_template", "{{ bos_token }} {{ messages[0].content }}"
+    )
+    generate = mocker.spy(bridge, "generate")
+    model = get_model(
+        "transformer_lens/test-model",
+        memoize=False,
+        tl_model=bridge,
+        tl_generate_args={"max_new_tokens": 1, "do_sample": False},
+    )
+
+    await model.generate(
+        input=[ChatMessageUser(content=f"Literal text {tokenizer.bos_token}")]
+    )
+
+    prompt = generate.call_args.kwargs["input"][0].tolist()
+    assert prompt[0] == tokenizer.bos_token_id
+    assert prompt.count(tokenizer.bos_token_id) == 1
 
 
 @pytest.mark.anyio

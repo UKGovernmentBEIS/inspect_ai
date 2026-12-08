@@ -1535,6 +1535,8 @@ eval(
 
 The [TransformerLens](https://github.com/neelnanda-io/TransformerLens) provider allows you to use `TransformerBridge` models with Inspect.
 
+When the tokenizer defines a non-empty chat template, the provider uses it to render the conversation and add a generation prompt. Otherwise, it sends one `role: content` line per message. Template formatting can change scores compared with earlier runs. If a template rejects a message role or turn order, the provider raises a template error. To keep the plain-text format, pass a bridge whose tokenizer has no chat template.
+
 To use the TransformerLens provider, install the `transformer_lens` package (version 4.0 or later):
 
 ``` bash
