@@ -188,23 +188,25 @@ def completion_params_completions(
             params["max_completion_tokens"] = config.max_tokens
             del params["max_tokens"]
 
-    if config.temperature is not None:
-        if openai_api.is_o_series() or openai_api.is_gpt_5():
-            warn_once(
-                logger,
-                "gpt-5 and o-series models do not support the 'temperature' parameter (temperature is always 1).",
-            )
-            del params["temperature"]
-
     if openai_api.has_reasoning_options() and reasons_at_effort(
         openai_api, config.reasoning_effort
     ):
-        for param in ("top_p", "logprobs", "top_logprobs"):
+        for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
             if params.pop(param, None) is not None:
                 warn_once(
                     logger,
                     f"Models with reasoning enabled do not support the '{param}' parameter.",
                 )
+    elif openai_api.is_gpt_5_chat() or (
+        openai_api.is_azure() and openai_api.is_gpt_5()
+    ):
+        # Not checked live: OpenAI has retired the `-chat` models, and reports
+        # say they and some Azure deployments reject `temperature`.
+        if params.pop("temperature", None) is not None:
+            warn_once(
+                logger,
+                "The 'temperature' parameter is not sent to gpt-5 `-chat` models or to Azure gpt-5 deployments on the chat completions API.",
+            )
 
     # remove parallel_tool_calls if not supported
     if "parallel_tool_calls" in params.keys() and openai_api.is_o_series():

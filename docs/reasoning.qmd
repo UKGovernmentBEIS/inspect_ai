@@ -33,9 +33,11 @@ eval("math.py", model="openai/gpt-6-luna", reasoning_effort="high")
 | `minimal` / `low` / `medium` / `high` / `xhigh` | identical                                    |
 | `max`                                           | `max` on GPT-5.6+; `xhigh` on earlier models |
 
-The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. Inspect sends `xhigh` there, with a warning for GPT-5.6 and later. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged. On Chat Completions, Inspect also leaves out `temperature` for every GPT-5 and o-series model, whatever the effort.
+The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. Inspect sends `xhigh` there, with a warning for GPT-5.6 and later. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged.
 
 GPT-5.5 and later reason at the server default effort when `reasoning_effort` is not set, and in that state the API rejects `temperature`, `top_p`, and `logprobs`. Inspect drops those options with a warning; pass `reasoning_effort="none"` to disable reasoning and have them sent.
+
+The o-series and GPT-5 (5.0) models always reason, so Inspect drops those options for them at any effort. On the Chat Completions API, Inspect also leaves out `temperature` for `-chat` models and for Azure deployments of GPT-5 and later models, whatever the effort.
 
 GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `none` and `low` through `max` (the API rejects `minimal`) and follow the GPT-5.5+ rules above (they reason at `medium` unless `reasoning_effort` is set). GPT-6 Astra and GPT-6.1 Sol always reason: they accept `low` through `max` only, and the API rejects `none` and `minimal` with an error. They also reject `temperature`, `top_p`, and `logprobs` regardless of effort, so Inspect drops those options with a warning for these models. GPT-6.2 Astra and GPT-6.2 Sol also always reason: the API rejects `none`, and Inspect drops `temperature`, `top_p`, and `logprobs` with a warning regardless of effort.
 
