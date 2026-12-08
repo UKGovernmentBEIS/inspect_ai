@@ -601,7 +601,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         """For Claude, the native provider's default for the reasoning effort.
 
         Anthropic requires max_tokens, and LiteLLM sends 4096 when it lacks
-        one for the model. The model's registered output limit caps it. Only
+        one for the model. The model's registered output limit caps it, and
+        so does the limit the proxy reports for its deployments. Only
         `reasoning_effort` counts, because it is the only thinking setting
         this provider sends.
 
@@ -616,9 +617,14 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         )
         if caps.unknown_release:
             max_tokens = min(max_tokens, ANTHROPIC_HIGH_EFFORT_MAX_TOKENS)
-        info = _get_custom_model_info(self._model_info_key())
-        if info is not None and info.output_tokens:
-            max_tokens = min(max_tokens, info.output_tokens)
+        # the registered limit can be Inspect's entry for the model, which
+        # wins over a lower one the proxy reports for the deployment
+        for info in (
+            _get_custom_model_info(self._model_info_key()),
+            proxy_model_info(self._deployments or []),
+        ):
+            if info is not None and info.output_tokens:
+                max_tokens = min(max_tokens, info.output_tokens)
         return max_tokens
 
     @override

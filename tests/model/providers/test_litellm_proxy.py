@@ -3643,6 +3643,52 @@ def test_claude_max_tokens_capped_by_output_limit() -> None:
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "rows,max_tokens",
+    [
+        # the proxy's limit for the deployment, though the release allows more
+        ([("anthropic/claude-opus-4-8", 64000)], 64000),
+        ([("bedrock/converse/us.anthropic.claude-sonnet-4-6", 64000)], 64000),
+        # the lowest, since the router can send a request to any deployment
+        (
+            [
+                ("anthropic/claude-opus-4-8", 128000),
+                ("anthropic/claude-opus-4-8", 64000),
+            ],
+            64000,
+        ),
+        ([("anthropic/claude-opus-4-8", 128000)], 128000),
+        ([("anthropic/claude-opus-4-8", None)], 128000),
+    ],
+)
+def test_claude_max_tokens_capped_by_proxy_output_limit(
+    model_info_stub: ModelInfoStub, rows: list[tuple[str, int | None]], max_tokens: int
+) -> None:
+    model_info_stub.body = json.dumps(
+        {
+            "data": [
+                _row("claude", model, max_input_tokens=200000)
+                | (
+                    {
+                        "model_info": {
+                            "max_input_tokens": 200000,
+                            "max_output_tokens": limit,
+                        }
+                    }
+                    if limit
+                    else {}
+                )
+                for model, limit in rows
+            ]
+        }
+    ).encode()
+    api = _stub_provider(model_info_stub, memoize=False)
+    assert (
+        api.max_tokens_for_config(GenerateConfig(reasoning_effort="max")) == max_tokens
+    )
+
+
+@skip_if_no_openai_package
 def test_max_tokens_default_only_for_claude() -> None:
     assert _alias_provider("gpt-5").max_tokens_for_config(GenerateConfig()) is None
 
