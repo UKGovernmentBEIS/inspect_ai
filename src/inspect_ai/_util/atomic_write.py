@@ -50,12 +50,13 @@ deliberately; they could be unified later if the extra features are wanted
 on the text path too.
 """
 
+import errno
 import os
 import secrets
 import stat
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, cast
+from typing import BinaryIO, Iterator, NamedTuple, cast
 
 from inspect_ai._util.file import filesystem
 
@@ -97,30 +98,83 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
     raise OSError(f"Could not create unique temp file in {target_dir!r}")
 
 
-def _inherited_mode(target: str, default: int) -> int | None:
-    """Permission bits a rewrite of ``target`` keeps, or ``None`` for ``default``.
+class _Replaced(NamedTuple):
+    """What the entry a write replaces passes on to the new file."""
 
-    A regular file owned by the current user, with no other hard link,
-    passes its mode on. Another user's file, or one with another hard link,
-    can narrow the mode of the new file but not widen it past ``default``
-    (the mode the new file was created with), so whoever made the directory
-    entry cannot loosen the permissions of the new file. A link passes
-    nothing on.
+    create_mode: int
+    """Mode to create the temp file with; the kernel applies the umask to it."""
+
+    own: os.stat_result | None
+    """The entry, when it is the current user's file alone."""
+
+
+def _replaced(target: str) -> _Replaced:
+    """Permissions the entry at ``target`` passes on to the file replacing it.
+
+    The temp file is created no wider than the new file may be, so the data
+    is never readable more widely than that, and whoever made the entry can
+    narrow the umask default for the new file but not widen it:
+
+    - A regular file limits the mode to its own. When it is the current
+      user's alone (their file, with no other hard link) its whole mode and
+      its group are then restored (:func:`_keep_own_permissions`); the temp
+      file has no group bits until then, as its group may be another one.
+    - A symbolic link to a regular file limits the group and other bits to
+      that file's, since the data may have been read through the link. The
+      link is resolved by name here, so one re-pointed after the data was
+      read is not detected. A link that leads to no file passes nothing on;
+      one that cannot be resolved for another reason gives a file for its
+      owner only.
+    - Any other entry, and none, passes nothing on.
+
     Windows has no file owner to compare and only a read-only bit, so nothing
-    is inherited there.
+    is passed on there.
     """
+    nothing = _Replaced(create_mode=0o666, own=None)
     if not hasattr(os, "geteuid"):
-        return None
+        return nothing
     try:
-        existing = os.lstat(target)
+        entry = os.lstat(target)
     except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(existing.st_mode):
-        return None
-    mode = existing.st_mode & 0o777
-    if existing.st_uid != os.geteuid() or existing.st_nlink != 1:
-        mode &= default
-    return mode
+        return nothing
+    if stat.S_ISLNK(entry.st_mode):
+        try:
+            referent = os.stat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            return nothing
+        except OSError as ex:
+            if ex.errno == errno.ELOOP:
+                return nothing
+            return _Replaced(create_mode=0o600, own=None)
+        if not stat.S_ISREG(referent.st_mode):
+            return nothing
+        # the owner is now the writer, so only the bits for others are limited
+        return _Replaced(create_mode=0o600 | (referent.st_mode & 0o066), own=None)
+    if not stat.S_ISREG(entry.st_mode):
+        return nothing
+    if entry.st_uid == os.geteuid() and entry.st_nlink == 1:
+        return _Replaced(create_mode=entry.st_mode & 0o606, own=entry)
+    return _Replaced(create_mode=entry.st_mode & 0o666, own=None)
+
+
+def _keep_own_permissions(fd: int, own: os.stat_result) -> None:
+    """Give the open temp file the whole mode, and the group, of ``own``.
+
+    The temp file was created with the owner and other bits of that mode,
+    limited by the umask, and no group bits. The permissions are set on the
+    open file, not by name: the name could by now be a link. When this user
+    may not give the file the group of ``own``, it gets no group bits, since
+    they would apply to another group.
+    """
+    created = os.fstat(fd)
+    keep = own.st_mode & 0o777
+    if own.st_gid != created.st_gid:
+        try:
+            os.fchown(fd, -1, own.st_gid)
+        except OSError:
+            keep &= ~0o070
+    if keep != created.st_mode & 0o777:
+        os.fchmod(fd, keep)
 
 
 @contextmanager
@@ -205,25 +259,23 @@ def atomic_write(
     if make_parents:
         os.makedirs(target_dir, exist_ok=True)
 
-    # Create the temp file with mode=0o666 (or ``mode``) so the kernel
-    # applies the current process umask atomically at creation — no thread-unsafe
-    # `os.umask(0); os.umask(prev)` mutation.
-    fd, temp_path = _create_local_tempfile(target_dir, 0o666 if mode is None else mode)
+    # The temp file is created with the mode it is allowed (or ``mode``), so
+    # it is never wider than that, and the kernel applies the current process
+    # umask atomically at creation — no thread-unsafe
+    # `os.umask(0); os.umask(prev)` mutation. For new targets the result is
+    # what `open(..., "wb")` would have produced via the previous fsspec
+    # local path.
+    replaced = (
+        _replaced(target_path)
+        if mode is None
+        else _Replaced(create_mode=mode, own=None)
+    )
+    fd, temp_path = _create_local_tempfile(target_dir, replaced.create_mode)
 
     try:
         with os.fdopen(fd, "wb") as tmp_file:
-            # Give the temp file the existing target's mode before anything
-            # is written to it, so the data is never readable more widely
-            # than the file it replaces, and the final inode carries the
-            # right mode when os.replace() puts it in place. For new targets
-            # the OS-applied umask default is already correct (it matches
-            # what `open(..., "wb")` would have produced via the previous
-            # fsspec local path). The mode is set on the open file, not by
-            # name: the name could by now be a link.
-            if mode is None:
-                inherited = _inherited_mode(target_path, os.fstat(fd).st_mode & 0o777)
-                if inherited is not None:
-                    os.fchmod(fd, inherited)
+            if replaced.own is not None:
+                _keep_own_permissions(fd, replaced.own)
 
             yield cast(BinaryIO, tmp_file)
 
