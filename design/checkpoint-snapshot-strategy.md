@@ -141,7 +141,7 @@ The interface already exists in the code, inlined at two call sites:
 
 Known limits of the `"delete"` retention guarantee. Each one costs a restart of the affected sample:
 
-- A retry that is drained or cancelled before it re-admits a dynamic `SampleSource` follow-up that had checkpointed and failed deletes that follow-up's checkpoints.
+- A retry that is drained or gracefully cancelled (a task cancel that ends in success) before it re-admits a dynamic `SampleSource` follow-up that had checkpointed and failed deletes that follow-up's checkpoints.
 - A drained retry with `log_samples=False` that admitted nothing (0 of 0 samples) deletes the dir.
 - A successful retry with a narrower `limit` deletes the checkpoints it copied for samples outside the limit.
 
