@@ -782,8 +782,8 @@ def token_limit(
     the token, cost and turn limits are checked together. When a limit is
     exceeded, a `LimitExceededError` is raised; several limits can raise as one
     error (see `LimitExceededError.limits`). Once the limit is reached, later
-    model calls in its scope are refused. Calls already in flight can take
-    token usage past the limit.
+    requests to the provider in its scope are refused. Calls already in flight
+    can take token usage past the limit.
 
     Args:
       limit: The maximum number of tokens that can be used while the context manager is
@@ -883,9 +883,9 @@ def cost_limit(limit: float | None) -> _CostLimit:
     Each model call records its cost against every active cost limit, then the
     token, cost and turn limits are checked together. When a limit is exceeded,
     a `LimitExceededError` is raised; several limits can raise as one error
-    (see `LimitExceededError.limits`). Once the limit is reached, later model
-    calls in its scope are refused. Calls already in flight can take spend past
-    the limit.
+    (see `LimitExceededError.limits`). Once the limit is reached, later
+    requests to the provider in its scope are refused. Calls already in flight
+    can take spend past the limit.
 
     A cost limit requires cost data for each model a request is sent to (see
     `set_model_cost()` and `set_model_info()`), and reported usage in the
