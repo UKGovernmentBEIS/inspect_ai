@@ -13,9 +13,9 @@ Each scenario plays a provider's real wire response (status, headers, body
 or stream events, stored as a fixture file) from a local server on the
 loopback interface, through the provider's real SDK and Inspect's real
 client setup, and checks what `Model.generate` returns, raises or retries.
-Normal responses are captured from the live APIs by a script, or taken from
-a provider's published examples where no capture exists yet; error
-responses come from real failures and from provider documentation. Every
+Responses come from live captures (normal responses, and errors an API
+produces on request), from reconstructions of real failures, or from a
+provider's published examples where neither exists yet. Every
 (provider, scenario, streaming mode) cell is a passing test, a recorded gap
 linked to its tracking issue, a tracked missing fixture or a recorded "does not apply",
 and the suite fails when a cell is none of these. So when a bug found for
@@ -154,7 +154,10 @@ A cell is an (adapter, scenario, streaming mode). A cell runs one test per
 eligible fixture of the case its row names, once per delivery variant; rows
 4 and 5 serve the wire's `ok` and run once per variant. A fixture is
 eligible for a cell when it is on the adapter's wire and its mode covers the
-cell's mode. Every test is in one of two states:
+cell's mode. A row that serves an `ok` response (rows 1 to 5 and row 10)
+also needs the wire's `ok` fixture in the cell's mode; without
+it the cell has no runnable test and counts as missing, whatever other
+fixtures exist. Every test is in one of two states:
 
 - **covered**: the scenario passes;
 - **gap**: the provider fails the test today. The gap entry names one test
@@ -173,13 +176,15 @@ is fixed; and because row 10 first serves the `max_tokens` fixture alone, a
 gap on row 9 does not exempt row 10. Only rows 1 to 5 run the
 `retry_reported` check.
 
-A cell with no runnable test is in one of two states:
+A cell can also be recorded as **does not apply**: the provider cannot
+produce the case, with a one-line reason, for one mode or both. That entry
+is an explicit exclusion and takes precedence over the fixtures: the cell
+runs no test even when eligible fixtures exist, and needs no coverage.
 
-- **missing**: no fixture yet; the entry links the issue tracking it (one
-  issue can cover a whole row), and the cell is reported as skipped with
-  that link, never as passing;
-- **does not apply**: the provider cannot produce the case, with a one-line
-  reason, for one mode or both.
+An applicable cell with no runnable test is **missing**: the fixture it
+needs does not exist yet. Its entry links the issue tracking it (one issue
+can cover a whole row), and the cell is reported as skipped with that
+link, never as passing.
 
 `test_matrix_is_complete` fails when an applicable cell has no runnable test
 and no entry, when a cell with a runnable test has a missing entry, when an
@@ -224,7 +229,9 @@ README documents the format field by field; the design choices are these.
   its codec, names the content type, the retry and rate-limit headers the
   SDK and Inspect's HTTP hooks read, the protocol headers the SDK uses to
   decide what an error means, and identifying and diagnostic metadata the
-  provider sends (request ids, rate-limit state) that nothing may read.
+  provider sends (request ids, rate-limit state). Diagnostic headers are
+  kept whether or not a client reads them: the HTTP hooks read request ids
+  and rate-limit reset hints, while xAI's request metadata has no reader.
   Bedrock is why the protocol group exists: the same 400 and body parse as
   a throttling error, an expired-token error or a bare 400 depending only
   on `x-amzn-errortype`. Adding a header is a reviewed change.
@@ -319,7 +326,9 @@ The adapters, chosen by where the analysis found bugs and by wire coverage:
 
 A further adapter (Groq, Mistral, Azure AI, a hosting variant such as
 Claude on Bedrock, a long-tail OpenAI-compatible subclass) is one adapter
-entry plus fixtures for any new wire; its whole row then appears in the
+entry; a new wire also needs its entry in `fixtures.py` (generate
+endpoints, header allowlist and the readers for usage, text and stop
+reason) and its fixtures. Its whole row then appears in the
 matrix and must be completed before the suite passes.
 
 ### Capture, incidents and refresh
@@ -385,8 +394,11 @@ list.
 
 - **Production path.** Every response reaches Inspect through the
   provider's real SDK, Inspect's own client construction and the HTTP or
-  gRPC library used in production, with no test seam; apart from zeroing
-  retry waits, no provider or SDK is patched.
+  gRPC library used in production, with no test seam. No provider or SDK
+  is patched; the suite only zeroes retry waits and wraps
+  `report_http_retry` where `inspect_ai.model._model` and the provider HTTP
+  hooks call it, to record each retry's kind before calling the real
+  function.
 - **Offline.** No keys, no network beyond `127.0.0.1`, no Docker; the suite
   runs in plain `pytest` and so in the existing PR test job.
 - **Complete matrix.** Every cell is covered, a gap, missing or does not
