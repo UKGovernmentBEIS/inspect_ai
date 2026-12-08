@@ -810,6 +810,7 @@ def test_google_forward_then_clear():
         "topK": 2,
         # structural
         "stopSequences": ["foo"],
+        "seed": 42,
         # structured output (Gemini OpenAPI-style schema, uppercase type names)
         "responseMimeType": "application/json",
         "responseSchema": {
@@ -839,6 +840,7 @@ def test_google_forward_then_clear():
     clear_generation_params(config)
     _assert_cleared(config)
     assert config.stop_seqs == ["foo"]
+    assert config.seed == 42
     # structured output survives clearing (it's functional, not a tuning knob)
     assert config.response_schema is not None
 
@@ -1073,6 +1075,7 @@ def test_openai_responses_text_format_and_verbosity_coexist():
             {"model": "m", "messages": [], "reasoning_effort": "banana"},
             "reasoning_effort",
         ),
+        (generate_config_from_google, {"seed": "not-an-int"}, "seed"),
     ],
 )
 def test_invalid_client_value_is_rejected_not_recorded(
@@ -1565,6 +1568,49 @@ async def test_google_mistyped_tool_config_rejected_on_request_path():
 
     assert provider_error_payload(ex.value)["status"] == 400
     assert called == [], "request must be rejected before the model is called"
+
+
+@pytest.mark.anyio
+async def test_google_seed_reaches_model_on_request_path():
+    """`generationConfig.seed` must reach the model through the real impl.
+
+    `seed` is structural, so it is forwarded even when the bridge drops
+    generation params (the default this test runs with).
+    """
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+
+    seeds = []
+
+    def _record(input, tools, tool_choice, config):
+        seeds.append(config.seed)
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", custom_outputs=_record)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "gemini-3-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": {"seed": 42},
+        },
+        web_search_providers=None,
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+
+    assert seeds == [42]
 
 
 def test_google_generation_config_fields_the_provider_sends_are_all_read():
