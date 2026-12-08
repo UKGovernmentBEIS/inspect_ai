@@ -2284,7 +2284,7 @@ requires-dist = [
     { name = "docstring-parser", specifier = ">=0.16" },
     { name = "fastapi", specifier = ">=0.119.0" },
     { name = "fsspec", specifier = ">=2023.1.0,<=2026.6.0" },
-    { name = "google-genai", marker = "extra == 'dev'", specifier = ">=3.3.0" },
+    { name = "google-genai", marker = "extra == 'dev'", specifier = ">=3.6.0" },
     { name = "griffe", marker = "extra == 'dev'", specifier = ">=2" },
     { name = "griffe", marker = "extra == 'doc'", specifier = ">=2" },
     { name = "groq", marker = "extra == 'dev'", specifier = ">=0.28.0" },

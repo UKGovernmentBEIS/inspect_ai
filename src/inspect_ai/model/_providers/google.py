@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import ssl
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -41,6 +43,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Image,
     Language,
     Outcome,
@@ -78,7 +81,7 @@ from inspect_ai._util.http import (
     is_retryable_http_status,
     parse_retry_after_from_exception,
 )
-from inspect_ai._util.http_defaults import default_async_client
+from inspect_ai._util.http_defaults import default_async_client, default_timeout
 from inspect_ai._util.images import inline_media_data
 from inspect_ai._util.kvstore import inspect_kvstore
 from inspect_ai._util.logger import warn_once
@@ -138,6 +141,7 @@ from inspect_ai.model._providers._google_reasoning import (
     gemini_is_latest,
     gemini_shared_call_ids,
     gemini_supports_minimal_thinking,
+    gemini_supports_xhigh_thinking,
     gemini_thinking_budget,
     gemini_thinking_level,
     gemini_thinking_only,
@@ -202,6 +206,55 @@ GOOGLE_USE_ADC = "GOOGLE_USE_ADC"
 def _is_truthy(value: Any) -> bool:
     """Truthy check for boolean model args / env vars (repo convention)."""
     return str(value).lower() in ("true", "1", "yes")
+
+
+def _parse_optional_bool(value: Any, name: str) -> bool | None:
+    """Parse an optional boolean model arg (accepting bool or CLI string)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{name} must be a boolean, got {value!r}.")
+
+
+def _normalize_service_tier_arg(service_tier: Any) -> str | None:
+    """Normalize optional `service_tier` model arg without restricting future values."""
+    if service_tier is None:
+        return None
+    if not isinstance(service_tier, str) or not service_tier.strip():
+        raise ValueError(
+            f"service_tier must be a non-empty string, got {service_tier!r}."
+        )
+    return service_tier.strip().lower()
+
+
+def _might_be_interactions_exception(ex: BaseException) -> bool:
+    """Cheap pre-check avoiding eager import of `google_interactions` on GC errors."""
+    mod = type(ex).__module__
+    if mod.startswith("google.genai._interactions") or mod.endswith(
+        "google_interactions"
+    ):
+        return True
+    if type(ex).__name__ == "ContinuationInterruptedError":
+        return True
+    return mod.startswith(("httpx", "httpx2"))
+
+
+_INTERACTIONS_ONLY_HARM_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "jailbreak",
+        "image_hate",
+        "image_dangerous_content",
+        "image_harassment",
+        "image_sexually_explicit",
+    }
+)
 
 
 SAFETY_SETTINGS = "safety_settings"
@@ -616,6 +669,10 @@ class GoogleGenAIAPI(ModelAPI):
         api_key: str | None,
         config: GenerateConfig = GenerateConfig(),
         api_version: str | None = None,
+        interactions_api: bool | None = None,
+        interactions_store: bool | None = None,
+        background: bool | None = None,
+        service_tier: str | None = None,
         **model_args: Any,
     ) -> None:
         super().__init__(
@@ -628,6 +685,33 @@ class GoogleGenAIAPI(ModelAPI):
 
         # record api version
         self.api_version = api_version
+
+        # Interactions API protocol toggles (mirroring OpenAIAPI responses_api)
+        self.interactions_api: bool | None = _parse_optional_bool(
+            interactions_api, "interactions_api"
+        )
+        self.interactions_store: bool | None = _parse_optional_bool(
+            interactions_store, "interactions_store"
+        )
+        self.background: bool | None = _parse_optional_bool(background, "background")
+        self.service_tier: str | None = _normalize_service_tier_arg(service_tier)
+        if self.interactions_api is False:
+            for ignored_name, ignored_val in (
+                ("interactions_store", self.interactions_store),
+                ("background", self.background),
+                ("service_tier", self.service_tier),
+            ):
+                if ignored_val is not None:
+                    warn_once(
+                        logger,
+                        f"Google '{ignored_name}' only applies to the Interactions API "
+                        "and is ignored when interactions_api=False.",
+                    )
+        elif self.background is True and self.interactions_store is False:
+            raise ValueError(
+                "Interactions API background=True requires store=True "
+                "(cannot combine background=True with interactions_store=False)."
+            )
 
         # the endpoint a client of this model resolves (`_client_endpoint`)
         self._resolved_endpoint: str | None = None
@@ -642,8 +726,22 @@ class GoogleGenAIAPI(ModelAPI):
             model_args.pop("streaming", None), "streaming"
         )
 
-        # pick out user-provided safety settings and merge against default
-        self.safety_settings: list[SafetySettingDict] = DEFAULT_SAFETY_SETTINGS.copy()
+        # pick out user-provided safety settings and merge against defaults.
+        # Interactions keeps its own uniform default (4 core harms at `off`) and
+        # forwards every explicit caller override verbatim on both Gemini API and
+        # Vertex AI without rewriting thresholds or dropping categories.
+        self.safety_settings: list[SafetySettingDict] = [
+            cast(SafetySettingDict, dict(setting))
+            for setting in DEFAULT_SAFETY_SETTINGS
+        ]
+        self._interactions_safety_settings: list[dict[str, Any]] = [
+            {"type": "dangerous_content", "threshold": "off"},
+            {"type": "harassment", "threshold": "off"},
+            {"type": "hate_speech", "threshold": "off"},
+            {"type": "sexually_explicit", "threshold": "off"},
+        ]
+        self._has_interactions_safety = False
+        self._explicit_interactions_safety: list[dict[str, Any]] = []
         if SAFETY_SETTINGS in model_args:
 
             def update_safety_setting(
@@ -654,14 +752,51 @@ class GoogleGenAIAPI(ModelAPI):
                         setting["threshold"] = threshold
                         break
 
-            user_safety_settings = parse_safety_settings(
-                model_args.get(SAFETY_SETTINGS)
-            )
-            for safety_setting in user_safety_settings:
-                if safety_setting["category"] and safety_setting["threshold"]:
-                    update_safety_setting(
-                        safety_setting["category"], safety_setting["threshold"]
+            raw_safety = model_args.get(SAFETY_SETTINGS)
+            if isinstance(raw_safety, str):
+                raw_safety = json.loads(raw_safety)
+            if not isinstance(raw_safety, dict):
+                raise ValueError(f"{SAFETY_SETTINGS} must be dictionary.")
+
+            standard_safety: dict[str, Any] = {}
+            interactions_overrides: dict[str, str] = {}
+            for key, value in raw_safety.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Unexpected type for harm category: {key}")
+                if not isinstance(value, str):
+                    raise ValueError(
+                        f"Unexpected type for harm block threshold: {value}"
                     )
+                norm_key = key.strip().lower().removeprefix("harm_category_")
+                interactions_overrides[key] = value
+                if (
+                    self.interactions_api is not False
+                    and norm_key in _INTERACTIONS_ONLY_HARM_CATEGORIES
+                ):
+                    self._has_interactions_safety = True
+                elif self.interactions_api is not True:
+                    standard_safety[key] = value
+
+            if standard_safety:
+                user_safety_settings = parse_safety_settings(standard_safety)
+                for safety_setting in user_safety_settings:
+                    if safety_setting["category"] and safety_setting["threshold"]:
+                        update_safety_setting(
+                            safety_setting["category"], safety_setting["threshold"]
+                        )
+
+            if self.interactions_api is not False and interactions_overrides:
+                from ._google_interactions import interactions_safety_settings
+
+                self._explicit_interactions_safety = interactions_safety_settings(
+                    interactions_overrides
+                )
+                self._interactions_safety_settings = interactions_safety_settings(
+                    [
+                        *self._interactions_safety_settings,
+                        *self._explicit_interactions_safety,
+                    ]
+                )
 
             del model_args[SAFETY_SETTINGS]
 
@@ -797,6 +932,47 @@ class GoogleGenAIAPI(ModelAPI):
     def is_vertex(self) -> bool:
         return self.service == "vertex"
 
+    def _always_uses_interactions_api(self) -> bool:
+        """Whether this model instance routes every call to the Interactions API."""
+        if self.interactions_api is False:
+            return False
+        if self.interactions_api is True:
+            return True
+        return bool(
+            self.interactions_store is True
+            or self.background is True
+            or self.service_tier is not None
+            or self._has_interactions_safety
+        )
+
+    def uses_interactions_api(
+        self, tools: list[ToolInfo], config: GenerateConfig
+    ) -> bool:
+        """Whether `generate()` dispatches this request to the Interactions API.
+
+        Explicit `interactions_api=False` always stays on GenerateContent.
+        Explicit `interactions_api=True` always uses Interactions API.
+        When unset (`None`), auto-routes only when an Interactions-only feature
+        is configured (`interactions_store=True`, `background=True`,
+        `service_tier`, Interactions-only safety settings or `extra_body`, or
+        active remote MCP / Interactions-only tools).
+        """
+        if self.interactions_api is False:
+            return False
+        if self._always_uses_interactions_api():
+            return True
+        has_extra = isinstance(config.extra_body, Mapping) and bool(config.extra_body)
+        if not has_extra and not tools:
+            return False
+        from .google_interactions import (
+            has_interactions_only_extra_body,
+            has_interactions_only_tool,
+        )
+
+        return has_interactions_only_extra_body(config) or has_interactions_only_tool(
+            tools, config
+        )
+
     def _effective_api_version(self) -> str | None:
         """API version to pass to the SDK.
 
@@ -810,7 +986,12 @@ class GoogleGenAIAPI(ModelAPI):
             return None
         return "v1beta"
 
-    def _http_options(self, config: GenerateConfig | None = None) -> HttpOptions:
+    def _http_options(
+        self,
+        config: GenerateConfig | None = None,
+        *,
+        for_interactions: bool = False,
+    ) -> HttpOptions:
         http_options = HttpOptions(
             base_url=self.base_url,
             api_version=self._effective_api_version(),
@@ -820,6 +1001,11 @@ class GoogleGenAIAPI(ModelAPI):
             http_options.timeout = config.timeout * 1000
         elif http_options.timeout is None:
             http_options.timeout = DEFAULT_GOOGLE_HTTP_TIMEOUT * 1000
+
+        # Interactions API uses its own Speakeasy retry loop (default 5 attempts);
+        # disable SDK retries so Inspect owns backoff and retry budgets cleanly.
+        if for_interactions and http_options.retry_options is None:
+            http_options.retry_options = HttpRetryOptions(attempts=1)
 
         return http_options
 
@@ -832,6 +1018,40 @@ class GoogleGenAIAPI(ModelAPI):
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
         await self._ensure_oauth_token()
 
+        if self.uses_interactions_api(tools, config):
+            if normalized_batch_config(config.batch):
+                raise NotImplementedError(
+                    "Batch inference is not supported with the Gemini Interactions API."
+                )
+            from .google_interactions import generate_interactions
+
+            http_options = self._http_options(config, for_interactions=True)
+            async with self._managed_client(
+                http_options, for_interactions=True
+            ) as client:
+                async_httpx_client = client._api_client._async_httpx_client
+                interactions_hooks: HttpHooks = (
+                    HttpxHooks(async_httpx_client, api=self)
+                    if async_httpx_client is not None
+                    else HttpHooks(api=self)
+                )
+                return await generate_interactions(
+                    client=client,
+                    http_hooks=interactions_hooks,
+                    model_name=self.service_model_name(),
+                    input=input,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    config=config,
+                    model_info=self,
+                    safety_settings=self._interactions_safety_settings,
+                    explicit_safety_settings=self._explicit_interactions_safety,
+                    interactions_store=self.interactions_store,
+                    background=self.background,
+                    service_tier=self.service_tier,
+                    streaming=self.streaming,
+                )
+
         # http options
         http_options = self._http_options(config)
 
@@ -839,8 +1059,7 @@ class GoogleGenAIAPI(ModelAPI):
         self._resolve_batcher(config, http_options)
 
         # create client and manage its lifetime to this call
-        client = self.model_client(http_options)
-        async with client.aio:
+        async with self._managed_client(http_options) as client:
             # create hooks and allocate request
             async_httpx_client = client._api_client._async_httpx_client
             if async_httpx_client is not None:
@@ -1193,8 +1412,7 @@ class GoogleGenAIAPI(ModelAPI):
             return await super().count_tokens(input, config)
 
         await self._ensure_oauth_token()
-        client = self.model_client(self._http_options(config))
-        async with client.aio:
+        async with self._managed_client(self._http_options(config)) as client:
             # normalize to messages
             if isinstance(input, str):
                 input = [ChatMessageUser(content=input)]
@@ -1206,13 +1424,28 @@ class GoogleGenAIAPI(ModelAPI):
                 else m
                 for m in input
             ]
-            count_contents = [
-                await content(client, m, not self.is_gemini_thinking(), computer_action)
-                for m, computer_action in zip(
-                    count_messages, computer_result_actions(count_messages)
+            try:
+                count_contents = [
+                    await content(
+                        client, m, not self.is_gemini_thinking(), computer_action
+                    )
+                    for m, computer_action in zip(
+                        count_messages, computer_result_actions(count_messages)
+                    )
+                ]
+                acknowledge_safety_decisions(count_contents)
+            except ValueError as ex:
+                if not self._always_uses_interactions_api():
+                    raise
+                # Vertex AI rejects Files API calls in GenerateContent media
+                # conversion; Interactions sends media inline, so fall back to
+                # the local token estimate rather than crashing count_tokens.
+                warn_once(
+                    logger,
+                    f"Gemini countTokens input conversion failed for "
+                    f"{self.service_model_name()} ({ex}); using local token estimate.",
                 )
-            ]
-            acknowledge_safety_decisions(count_contents)
+                return await super().count_tokens(input, config)
             contents: list[ContentUnion] = list(count_contents)
             try:
                 response = await client.aio.models.count_tokens(
@@ -1303,6 +1536,9 @@ class GoogleGenAIAPI(ModelAPI):
     def supports_minimal_thinking(self) -> bool:
         return gemini_supports_minimal_thinking(self.model_family())
 
+    def supports_xhigh_thinking(self) -> bool:
+        return gemini_supports_xhigh_thinking(self.model_family())
+
     def is_gemini_3_plus(self) -> bool:
         return gemini_3_plus(self.model_family(), self.is_latest())
 
@@ -1321,6 +1557,12 @@ class GoogleGenAIAPI(ModelAPI):
         # hook can rotate the key (see Model.should_retry).
         if self._oauth and isinstance(ex, Exception) and self.is_auth_failure(ex):
             return RetryDecision.transient()
+        if _might_be_interactions_exception(ex):
+            from .google_interactions import should_retry_interactions_error
+
+            interactions_decision = should_retry_interactions_error(ex)
+            if interactions_decision is not None:
+                return interactions_decision
         # HTTP 429 is always a rate-limit signal regardless of SDK status text.
         # 503 needs a guard: Google sometimes returns 503 RESOURCE_EXHAUSTED
         # for sustained capacity pressure on Gemini (rate-limit), while plain
@@ -1381,11 +1623,28 @@ class GoogleGenAIAPI(ModelAPI):
         return f"{self.initial_api_key}:{self.model_name}"
 
     @override
+    def supports_remote_mcp(self) -> bool:
+        return self.interactions_api is not False
+
+    @override
+    def tools_required(self) -> bool:
+        return self._always_uses_interactions_api()
+
+    @override
     def tool_result_images(self) -> bool:
         return True
 
     @override
+    def tool_result_documents(self) -> bool:
+        return self._always_uses_interactions_api()
+
+    @override
     def is_auth_failure(self, ex: Exception) -> bool:
+        if _might_be_interactions_exception(ex):
+            from .google_interactions import is_interactions_auth_failure
+
+            if is_interactions_auth_failure(ex):
+                return True
         if isinstance(ex, APIError):
             return ex.code == 401
         return False
@@ -1434,7 +1693,12 @@ class GoogleGenAIAPI(ModelAPI):
         """
         return ssl.create_default_context(cafile=path)
 
-    def model_client(self, http_options: HttpOptions | None = None) -> Client:
+    def model_client(
+        self,
+        http_options: HttpOptions | None = None,
+        *,
+        for_interactions: bool = False,
+    ) -> Client:
         from inspect_ai._util._async import current_async_backend
 
         http_options = http_options or HttpOptions(
@@ -1467,13 +1731,22 @@ class GoogleGenAIAPI(ModelAPI):
         http_options.client_args = client_args
         http_options.async_client_args = async_client_args
         # aiohttp requires asyncio; use httpx under trio for compatibility.
-        # Only this path gets the shared HTTP defaults: the aiohttp path sets no
-        # connect deadline at all, so there is none there to be outlasted.
-        if (
-            current_async_backend() == "trio"
-            and http_options.httpx_async_client is None
-        ):
-            http_options.httpx_async_client = default_async_client()
+        # Interactions API always uses httpx inside google-genai's _gaos client,
+        # so supplying an httpx.AsyncClient ensures HttpxHooks attaches on both
+        # asyncio and trio and shares the cached SSL context.
+        if http_options.httpx_async_client is None:
+            if for_interactions:
+                timeout_s = (
+                    http_options.timeout / 1000.0
+                    if http_options.timeout is not None
+                    else float(DEFAULT_GOOGLE_HTTP_TIMEOUT)
+                )
+                http_options.httpx_async_client = default_async_client(
+                    verify=verify,
+                    timeout=default_timeout(timeout_s),
+                )
+            elif current_async_backend() == "trio":
+                http_options.httpx_async_client = default_async_client()
         api_key = self.api_key
         credentials = self._credentials
         oauth = self._oauth and credentials is not None
@@ -1498,7 +1771,50 @@ class GoogleGenAIAPI(ModelAPI):
         if oauth:
             assert client._api_client._http_options.headers is not None
             del client._api_client._http_options.headers["x-goog-api-key"]
+            if for_interactions:
+                # `client.aio.interactions` builds its own Security header from
+                # `api_client.api_key`; clear the placeholder so OAuth requests
+                # send only the Bearer token and quota-project headers.
+                client._api_client.api_key = None
+        if (
+            self.is_vertex()
+            and current_async_backend() == "trio"
+            and hasattr(client._api_client, "_access_token")
+        ):
+            # google-genai's BaseApiClient._async_access_token() calls
+            # asyncio.get_running_loop() / asyncio.to_thread() directly; route
+            # token retrieval through anyio so Vertex calls work under trio.
+            api_client = client._api_client
+
+            async def _trio_async_access_token() -> str:
+                return await anyio.to_thread.run_sync(api_client._access_token)
+
+            setattr(api_client, "_async_access_token", _trio_async_access_token)
         return client
+
+    @asynccontextmanager
+    async def _managed_client(
+        self,
+        http_options: HttpOptions | None = None,
+        *,
+        for_interactions: bool = False,
+    ) -> AsyncIterator[Client]:
+        """Manage a per-call `Client` and close any `httpx.AsyncClient` Inspect created."""
+        effective_options = http_options or HttpOptions(
+            base_url=self.base_url,
+            api_version=self._effective_api_version(),
+        )
+        had_httpx = effective_options.httpx_async_client is not None
+        try:
+            client = self.model_client(
+                effective_options, for_interactions=for_interactions
+            )
+            async with client.aio:
+                yield client
+        finally:
+            owned_httpx = None if had_httpx else effective_options.httpx_async_client
+            if owned_httpx is not None:
+                await owned_httpx.aclose()
 
     def handle_client_error(self, ex: ClientError) -> ModelOutput | Exception:
         # exceeding a quota with a limit of 0 means no access to model or capability,
@@ -2909,6 +3225,47 @@ def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
         and isinstance(gemini_parts, list)
     ):
         return [Part.model_validate(part) for part in gemini_parts]
+
+    # Cross-replay support for `code_execution` captured via the Interactions API.
+    if (
+        isinstance(tool.internal, dict)
+        and (interactions_steps := tool.internal.get("interactions_steps")) is not None
+        and isinstance(interactions_steps, list)
+    ):
+        parts_out: list[Part] = []
+        for raw_step in interactions_steps:
+            if not isinstance(raw_step, dict):
+                continue
+            step_type = raw_step.get("type")
+            if step_type == "code_execution_call":
+                args = raw_step.get("arguments")
+                code = (
+                    args.get("code", "") if isinstance(args, dict) else tool.arguments
+                )
+                raw_lang = (
+                    str(args.get("language", "PYTHON")).upper()
+                    if isinstance(args, dict)
+                    else "PYTHON"
+                )
+                try:
+                    lang = Language(raw_lang)
+                except ValueError:
+                    lang = Language.PYTHON
+                parts_out.append(
+                    Part.from_executable_code(code=str(code), language=lang)
+                )
+            elif step_type == "code_execution_result":
+                outcome = (
+                    Outcome.OUTCOME_FAILED
+                    if raw_step.get("is_error")
+                    else Outcome.OUTCOME_OK
+                )
+                res_val = raw_step.get("result")
+                output_str = res_val if isinstance(res_val, str) else tool.result
+                parts_out.append(
+                    Part.from_code_execution_result(outcome=outcome, output=output_str)
+                )
+        return parts_out
 
     # Legacy fallback for eval logs captured before signatures were preserved
     # on executable_code: reconstruct from the typed fields. No signature is
