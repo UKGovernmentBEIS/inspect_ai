@@ -272,7 +272,7 @@ def _read_samples_df_serial(
         if isinstance(column, EvalColumn):
             columns_eval.append(column)
         elif isinstance(column, SampleColumn):
-            if full and not column._full and sample_path_reads_metadata(column._path):
+            if full and not column._full and sample_path_reads_metadata(column.path):
                 column = deepcopy(column)
                 column._full = True
             columns_sample.append(column)

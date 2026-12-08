@@ -53,15 +53,21 @@ def test_sample_full_inferred_from_path() -> None:
 
 
 @pytest.mark.parametrize(
-    "column",
+    "column,value_column",
     [
-        SampleColumn("long_text", path="metadata.long_text"),
-        SampleColumn("long_text", path=parse("metadata.long_text")),
-        SampleColumn("all_metadata", path="metadata"),
+        (SampleColumn("long_text", path="metadata.long_text"), "long_text"),
+        (SampleColumn("long_text", path=parse("metadata.long_text")), "long_text"),
+        (SampleColumn("long_text", path="['metadata']['long_text']"), "long_text"),
+        (
+            SampleColumn("long_text", path=parse("['metadata']['long_text']")),
+            "long_text",
+        ),
+        (SampleColumn("all_metadata", path="metadata"), "all_metadata"),
+        (SampleColumn("metadata_*", path="['metadata']"), "metadata_long_text"),
     ],
 )
 def test_sample_param_full_reads_custom_metadata_columns(
-    tmp_path: Path, column: SampleColumn
+    tmp_path: Path, column: SampleColumn, value_column: str
 ) -> None:
     long_text = "x" * 2000
     log = eval(
@@ -71,12 +77,13 @@ def test_sample_param_full_reads_custom_metadata_columns(
         display="none",
     )[0]
 
-    df = samples_df(log.location, columns=SampleSummary + [column], full=True)
-
-    value = df[column.name].iloc[0]
-    if column.name == "all_metadata":
-        value = json.loads(value)["long_text"]
-    assert value == long_text
+    # reading parses and caches the column's path, so check a second read too
+    for _ in range(2):
+        df = samples_df(log.location, columns=[column], full=True)
+        value = df[value_column].iloc[0]
+        if value_column == "all_metadata":
+            value = json.loads(value)["long_text"]
+        assert value == long_text
 
 
 def test_sample_path_reads_metadata() -> None:
