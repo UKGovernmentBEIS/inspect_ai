@@ -99,7 +99,7 @@ a change to anything user-facing.
   or found it by reading or scanning the code, and with which tool. The two
   are weighed differently, and saying so up front saves us asking.
 - **Show a realistic trigger.** A reproduction using `mockllm` is fine for
-  demonstrating a bug, but tell us how an ordinary evaluation reaches the
+  demonstrating a bug, but tell us how ordinary use of Inspect reaches the
   same path. If you can't, expect a deferral.
 - **One issue per problem.** Separate reports for separate bugs; don't
   bundle several findings into one issue.

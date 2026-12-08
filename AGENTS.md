@@ -115,8 +115,8 @@ still do.
    scorer, metric or reducer, used as documented, silently produces a wrong
    value on input a real dataset or model could plausibly produce. If none holds, do not file. Tell the
    person what you found instead.
-3. **Realistic trigger.** State how an ordinary evaluation reaches the faulty
-   path. A `mockllm` or hand-built reproduction is fine as a demonstration,
+3. **Realistic trigger.** State how ordinary use of Inspect (running an
+   evaluation, the viewer, the log commands) reaches the faulty path. A `mockllm` or hand-built reproduction is fine as a demonstration,
    but it is not the trigger. If you cannot name one, do not file.
 4. **Provenance.** Say plainly that an AI agent wrote the report, which tool
    and model, and whether the problem was hit in use or found by reading
@@ -125,9 +125,10 @@ still do.
    Then analysis and any proposed approach, kept brief.
 6. **Duplicate check.** Search open and closed issues first. If one exists,
    add new evidence there; do not open another.
-7. **No draft PR alongside.** Do not open a pull request, draft or otherwise,
-   until the issue is `accepted`. Put a failing test or reproduction in the
-   issue body.
+7. **No draft PR alongside.** On the issue-first path, do not open a pull
+   request, draft or otherwise, until the issue is `accepted`. Put a failing
+   test or reproduction in the issue body. This does not apply to qualified
+   contributors, who may open PRs directly (check 1 of the PR policy above).
 
 A `deferred` label is a maintainer decision. Comment on a deferred issue only
 with new evidence of real impact or demand.

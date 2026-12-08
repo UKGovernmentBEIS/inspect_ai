@@ -17,7 +17,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Minimal steps or code. If it uses mockllm, say how an ordinary evaluation reaches the same path.
+      description: Minimal steps or code. If it uses mockllm, say how ordinary use of Inspect reaches the same path.
     validations:
       required: true
   - type: dropdown
