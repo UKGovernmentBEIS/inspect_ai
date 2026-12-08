@@ -261,7 +261,12 @@ class EngineExecResult(NamedTuple):
 
 
 async def find_container(socket_path: str, project: str, service: str) -> str | None:
-    """ID of the running container of a Compose service.
+    """ID of the container of a Compose service that `docker compose exec` uses.
+
+    Like `docker compose exec`, this lists the service's containers without
+    `all`, so the daemon returns running containers, including paused and
+    restarting ones, and leaves out stopped ones. An exec in a paused container
+    then fails with the daemon's error, as on the CLI path.
 
     Args:
         socket_path: Path of the daemon's Unix socket.
@@ -269,8 +274,9 @@ async def find_container(socket_path: str, project: str, service: str) -> str | 
         service: Compose service name.
 
     Returns:
-        The ID of the service's running container with the lowest container
-        number, or `None` if none is running.
+        The ID of the listed container with the lowest container number (as
+        `docker compose exec` without `--index` chooses), or `None` if none is
+        listed.
 
     Raises:
         DaemonUnreachableError: The daemon's socket could not be reached.
@@ -283,7 +289,6 @@ async def find_container(socket_path: str, project: str, service: str) -> str | 
             f"com.docker.compose.service={service}",
             "com.docker.compose.oneoff=False",
         ],
-        "status": ["running"],
     }
     containers = await _request_json(
         socket_path, "GET", f"/containers/json?filters={quote(json.dumps(filters))}"

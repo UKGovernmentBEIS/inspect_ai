@@ -5,7 +5,7 @@ import shutil
 import struct
 import tempfile
 from collections.abc import AsyncIterator, Iterator
-from urllib.parse import unquote
+from urllib.parse import parse_qs, urlsplit
 
 import anyio
 import pytest
@@ -258,7 +258,9 @@ class _FakeDaemon:
         path: str,
         headers: dict[str, str],
     ) -> None:
-        if path.startswith("/v1.44/containers/json"):
+        if path.startswith("/v1.44/containers/json") and "project%3Dempty" in path:
+            await stream.send(_response(200, []))
+        elif path.startswith("/v1.44/containers/json"):
             containers = [
                 {
                     "Id": "second",
@@ -631,15 +633,24 @@ async def test_engine_api_find_container_picks_lowest_number(
     async with _serving(fake_daemon_socket) as daemon:
         assert await find_container(fake_daemon_socket, "proj", "default") == "first"
     method, path, _ = daemon.requests[0]
-    filters = json.loads(unquote(path.split("filters=", 1)[1]))
-    assert filters == {
+    # Without `all` or a status filter, the daemon lists running, paused and
+    # restarting containers, as for `docker compose exec`.
+    query = parse_qs(urlsplit(path).query)
+    assert query.keys() == {"filters"}
+    assert json.loads(query["filters"][0]) == {
         "label": [
             "com.docker.compose.project=proj",
             "com.docker.compose.service=default",
             "com.docker.compose.oneoff=False",
-        ],
-        "status": ["running"],
+        ]
     }
+
+
+async def test_engine_api_find_container_without_containers(
+    fake_daemon_socket: str,
+) -> None:
+    async with _serving(fake_daemon_socket):
+        assert await find_container(fake_daemon_socket, "empty", "default") is None
 
 
 async def test_engine_api_unreachable_daemon(fake_daemon_socket: str) -> None:
@@ -769,12 +780,20 @@ async def test_engine_api_exec_passes_the_cli_arguments(
             "no matching entries in passwd file\n",
         ),
         (
+            EngineAPIError(
+                "Container 0123abcd is paused, unpause the container before exec",
+                409,
+            ),
+            "Error response from daemon: Container 0123abcd is paused, "
+            "unpause the container before exec\n",
+        ),
+        (
             DaemonUnreachableError("/fake/docker.sock"),
             "Cannot connect to the Docker daemon at unix:///fake/docker.sock. "
             "Is the docker daemon running?\n",
         ),
     ],
-    ids=["daemon-error", "unreachable"],
+    ids=["daemon-error", "paused", "unreachable"],
 )
 async def test_engine_api_exec_reports_errors_as_the_cli_does(
     monkeypatch: pytest.MonkeyPatch, error: Exception, stderr: str
