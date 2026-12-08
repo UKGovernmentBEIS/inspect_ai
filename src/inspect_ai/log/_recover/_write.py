@@ -119,12 +119,10 @@ async def write_recovered_eval_log(
 ) -> EvalLog:
     """Write a recovered .eval file with true streaming.
 
-    A flushed sample's member is copied from the crashed .eval file as
-    compressed bytes, with only the fields the results need parsed; its
-    summary comes from the crashed log's journal. A flushed sample the copy
-    cannot take is read whole and rewritten. Buffer DB samples are consumed
-    from the provided iterator one at a time, condensed and flushed to disk
-    incrementally.
+    Flushed samples are copied from the crashed .eval file as compressed
+    bytes; one the copy cannot take is read whole and rewritten. Buffer DB
+    samples are consumed from the provided iterator one at a time, condensed
+    and flushed to disk incrementally.
 
     When ``streaming_buffer`` is provided (filestore recovery), segments
     are processed one at a time via ``_write_sample_streaming`` and the
@@ -459,7 +457,7 @@ async def _copy_flushed_sample(
     Returns None, with the copy removed from the directory, for a member the
     parse of its kept fields cannot vouch for (a deprecated field, kept fields
     that do not validate, or an id or epoch other than its name's); the
-    caller then reads the sample whole. A member that cannot be copied raises.
+    caller then reads the sample whole.
     """
     zf = zip_log._zip
     assert zf is not None
