@@ -12,8 +12,9 @@ import pytest
 from anyio.abc import SocketStream
 from anyio.streams.buffered import BufferedByteReceiveStream
 
-from inspect_ai.util import ExecResult
+from inspect_ai.util import ExecResult, SandboxTimeoutError
 from inspect_ai.util._sandbox.docker import _engine_api
+from inspect_ai.util._sandbox.docker import docker as docker_module
 from inspect_ai.util._sandbox.docker._engine_api import (
     DaemonUnreachableError,
     Demultiplexed,
@@ -27,6 +28,14 @@ from inspect_ai.util._sandbox.docker._engine_api import (
     find_container,
     unix_socket_path,
 )
+from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
+from inspect_ai.util._sandbox.docker.util import ComposeProject
+from inspect_ai.util._sandbox.environment import (
+    SandboxUnavailableError,
+    SandboxUserUnsupportedError,
+)
+from inspect_ai.util._sandbox.events import SandboxEnvironmentProxy
+from inspect_ai.util._sandbox.limits import SandboxEnvironmentLimits
 
 
 def _inspect_output(host: object) -> str:
@@ -464,3 +473,220 @@ async def test_engine_api_exec_cancel_closes_the_connection(
         assert scope.cancelled_caught
         with anyio.fail_after(5):
             await daemon.hung_exec_closed.wait()
+
+
+# --- DockerSandboxEnvironment.exec on the API path, without a daemon ---------
+
+
+def _sandbox() -> DockerSandboxEnvironment:
+    return DockerSandboxEnvironment(
+        service="default",
+        project=ComposeProject(
+            name="proj", config=None, sample_id=1, epoch=1, env=None
+        ),
+        working_dir="/work",
+    )
+
+
+class _FakeEngine:
+    """Stands in for the Engine API client functions the docker module calls."""
+
+    def __init__(
+        self,
+        result: EngineExecResult | Exception,
+        container: str | None = "c1",
+    ) -> None:
+        self.result = result
+        self.container = container
+        self.lookups = 0
+        self.execs: list[dict[str, object]] = []
+
+    async def find_container(
+        self, socket_path: str, project: str, service: str
+    ) -> str | None:
+        self.lookups += 1
+        return self.container
+
+    async def exec_in_container(
+        self, socket_path: str, container_id: str, cmd: list[str], **kwargs: object
+    ) -> EngineExecResult:
+        self.execs.append({"container_id": container_id, "cmd": cmd, **kwargs})
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+@pytest.fixture
+def api_exec(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def endpoint() -> str:
+        return "/fake/docker.sock"
+
+    async def no_cli(*args: object, **kwargs: object) -> ExecResult[str]:
+        raise AssertionError("the CLI path must not be used")
+
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "api")
+    monkeypatch.setattr(docker_module, "docker_endpoint", endpoint)
+    monkeypatch.setattr(docker_module, "compose_exec", no_cli)
+
+
+def _install(monkeypatch: pytest.MonkeyPatch, engine: _FakeEngine) -> None:
+    monkeypatch.setattr(docker_module, "find_container", engine.find_container)
+    monkeypatch.setattr(docker_module, "exec_in_container", engine.exec_in_container)
+
+
+OK_RESULT = EngineExecResult(
+    returncode=0, stdout=b"out\n", stderr=b"", pid=1234, exec_id="e1"
+)
+
+
+@pytest.mark.usefixtures("api_exec")
+async def test_engine_api_exec_passes_the_cli_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _FakeEngine(OK_RESULT)
+    _install(monkeypatch, engine)
+    sandbox = _sandbox()
+    result = await sandbox.exec(
+        ["echo", "hi"], input="in", cwd="sub", env={"A": "1"}, user="u", timeout=7
+    )
+    assert result == ExecResult(success=True, returncode=0, stdout="out\n", stderr="")
+    await sandbox.exec(["true"])
+    assert engine.lookups == 1
+    assert engine.execs[0] == {
+        "container_id": "c1",
+        "cmd": ["/usr/bin/timeout", "-k", "5s", "7s", "echo", "hi"],
+        "input": b"in",
+        "env": {"A": "1"},
+        "user": "u",
+        "workdir": "/work/sub",
+        "output_limit": SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+    }
+    assert engine.execs[1]["cmd"] == ["true"]
+
+
+@pytest.mark.usefixtures("api_exec")
+@pytest.mark.parametrize(
+    "error,stderr",
+    [
+        (
+            EngineAPIError(
+                "unable to find user nobody-here: no matching entries in passwd file",
+                400,
+            ),
+            "Error response from daemon: unable to find user nobody-here: "
+            "no matching entries in passwd file\n",
+        ),
+        (
+            DaemonUnreachableError("/fake/docker.sock"),
+            "Cannot connect to the Docker daemon at unix:///fake/docker.sock. "
+            "Is the docker daemon running?\n",
+        ),
+    ],
+    ids=["daemon-error", "unreachable"],
+)
+async def test_engine_api_exec_reports_errors_as_the_cli_does(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, stderr: str
+) -> None:
+    _install(monkeypatch, _FakeEngine(error))
+    assert await _sandbox().exec(["whoami"], user="nobody-here") == ExecResult(
+        success=False, returncode=1, stdout="", stderr=stderr
+    )
+
+
+@pytest.mark.usefixtures("api_exec")
+async def test_engine_api_unknown_user_reaches_write_file_as_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = EngineAPIError(
+        "unable to find user nobody-here: no matching entries in passwd file", 400
+    )
+    _install(monkeypatch, _FakeEngine(error))
+    with pytest.raises(SandboxUserUnsupportedError):
+        await _sandbox().write_file("/tmp/x", "data", user="nobody-here")
+
+
+@pytest.mark.usefixtures("api_exec")
+@pytest.mark.parametrize(
+    "result,container",
+    [
+        (OK_RESULT, None),
+        (EngineAPIError("No such container: c1", 404), "c1"),
+        (EngineAPIError("container c1 is not running", 409), "c1"),
+    ],
+    ids=["no-container", "removed", "stopped"],
+)
+async def test_engine_api_exec_without_a_running_container_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    result: EngineExecResult | Exception,
+    container: str | None,
+) -> None:
+    engine = _FakeEngine(result, container=container)
+    _install(monkeypatch, engine)
+    diagnostics: list[str] = []
+
+    async def fake_diagnostics(*args: object, **kwargs: object) -> str:
+        diagnostics.append("logged")
+        return "diagnostics"
+
+    monkeypatch.setattr(
+        docker_module, "sandbox_unavailable_diagnostics", fake_diagnostics
+    )
+    sandbox = _sandbox()
+    for _ in range(2):
+        with pytest.raises(
+            SandboxUnavailableError, match='service "default" is not running'
+        ):
+            await sandbox.exec(["true"])
+    # the container is looked up again after a failure
+    assert engine.lookups == 2
+    assert diagnostics == ["logged"]
+
+
+@pytest.mark.usefixtures("api_exec")
+@pytest.mark.parametrize("retry", [False, True])
+async def test_engine_api_host_timeout_is_no_response(
+    monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    timeouts: list[float | None] = []
+
+    class HangingEngine(_FakeEngine):
+        async def exec_in_container(
+            self, socket_path: str, container_id: str, cmd: list[str], **kwargs: object
+        ) -> EngineExecResult:
+            timeouts.append(anyio.current_effective_deadline() - anyio.current_time())
+            raise TimeoutError()
+
+    _install(monkeypatch, HangingEngine(OK_RESULT))
+    with pytest.raises(SandboxTimeoutError) as raised:
+        await SandboxEnvironmentProxy(_sandbox()).exec(
+            ["sleep", "300"], timeout=30, timeout_retry=retry
+        )
+    assert raised.value.reason == "no_response"
+    assert "Docker exec" in str(raised.value)
+    assert [round(t) for t in timeouts if t is not None] == (
+        [40, 40, 20] if retry else [40]
+    )
+
+
+async def test_engine_api_falls_back_to_the_cli_without_a_unix_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_endpoint() -> None:
+        return None
+
+    async def fake_compose_exec(*args: object, **kwargs: object) -> ExecResult[str]:
+        return ExecResult(success=True, returncode=0, stdout="cli", stderr="")
+
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "api")
+    monkeypatch.setattr(docker_module, "docker_endpoint", no_endpoint)
+    monkeypatch.setattr(docker_module, "compose_exec", fake_compose_exec)
+    assert (await _sandbox().exec(["true"])).stdout == "cli"
+
+
+@pytest.mark.parametrize("value", ["API", "engine", ""])
+async def test_engine_api_rejects_unknown_exec_mode(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", value)
+    with pytest.raises(ValueError, match="INSPECT_DOCKER_EXEC"):
+        await _sandbox().exec(["true"])

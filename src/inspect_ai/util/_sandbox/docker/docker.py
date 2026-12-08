@@ -7,15 +7,18 @@ import posixpath
 import shlex
 import tarfile
 import time
+from collections.abc import Awaitable, Callable
 from logging import getLogger
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, Union, overload
 
+import anyio
 from anyio.abc import ByteReceiveStream
 from typing_extensions import override
 
 from inspect_ai._util.cpu import effective_cpu_count
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.trace import trace_action
 from inspect_ai.util._subprocess import ExecResult, subprocess
 
 from .._privileged import pinned_command, pinned_shell_command
@@ -34,6 +37,15 @@ from ..environment import (
 from ..limits import OutputLimitExceededError, SandboxEnvironmentLimits
 from ..registry import sandboxenv
 from ..setup import current_task_init_env
+from ._engine_api import (
+    DaemonUnreachableError,
+    EngineAPIError,
+    EngineExecResult,
+    docker_endpoint,
+    docker_exec_mode,
+    exec_in_container,
+    find_container,
+)
 from .cleanup import (
     cli_cleanup,
     project_cleanup,
@@ -312,6 +324,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         self._project = project
         self._working_dir = working_dir
         self._unavailable_diagnostics_logged = False
+        self._container_id: str | None = None
 
     @override
     async def exec(
@@ -368,17 +381,30 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         # timeout fires we get exit 124 returned cleanly and no retry.
         host_timeout = timeout + 10 if timeout is not None else None
 
+        socket_path = await _engine_api_socket()
         start_time = time.monotonic()
         try:
-            exec_result = await compose_exec(
-                args + [self._service] + in_container_cmd,
-                project=self._project,
-                timeout=host_timeout,
-                timeout_retry=timeout_retry,
-                input=input,
-                output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
-                concurrency=concurrency,
-            )
+            if socket_path is None:
+                exec_result = await compose_exec(
+                    args + [self._service] + in_container_cmd,
+                    project=self._project,
+                    timeout=host_timeout,
+                    timeout_retry=timeout_retry,
+                    input=input,
+                    output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+                    concurrency=concurrency,
+                )
+            else:
+                exec_result = await self._engine_api_exec(
+                    socket_path,
+                    in_container_cmd,
+                    input=input,
+                    cwd=str(final_cwd),
+                    env=env,
+                    user=user,
+                    timeout=host_timeout,
+                    timeout_retry=timeout_retry,
+                )
         except TimeoutError as ex:
             # the host-side timeout expired: the in-container timeout had its
             # chance to end the command and return cleanly, and did not, so
@@ -445,6 +471,91 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             raise failure
 
         return exec_result
+
+    async def _engine_api_exec(
+        self,
+        socket_path: str,
+        cmd: list[str],
+        *,
+        input: str | bytes | None,
+        cwd: str,
+        env: dict[str, str] | None,
+        user: str | None,
+        timeout: int | None,
+        timeout_retry: bool,
+    ) -> ExecResult[str]:
+        """Run `cmd` through the Docker Engine API instead of `docker compose exec`.
+
+        Returns what `docker compose exec` returns, so `exec`'s classification
+        of the result applies to both paths. A daemon error becomes exit code 1
+        with the CLI's message on stderr. A service with no running container
+        raises the `SandboxUnavailableError` that the classifier raises for the
+        CLI's message. The host timeout is retried as `compose_command`
+        retries it.
+
+        Raises:
+            SandboxUnavailableError: The service has no running container.
+            TimeoutError: The host timeout expired on every attempt.
+        """
+        input_bytes = input.encode() if isinstance(input, str) else input
+
+        async def attempt() -> EngineExecResult | None:
+            if self._container_id is None:
+                self._container_id = await find_container(
+                    socket_path, self._project.name, self._service
+                )
+                if self._container_id is None:
+                    return None
+            return await exec_in_container(
+                socket_path,
+                self._container_id,
+                cmd,
+                input=input_bytes,
+                env=env,
+                user=user,
+                workdir=cwd,
+                output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+            )
+
+        with trace_action(
+            logger,
+            "Docker exec",
+            f"{self._project.name} {self._service}: {shlex.join(cmd)}",
+        ):
+            try:
+                result = await _with_host_timeout(
+                    attempt, cmd, timeout=timeout, timeout_retry=timeout_retry
+                )
+            except DaemonUnreachableError as ex:
+                return ExecResult(
+                    success=False,
+                    returncode=1,
+                    stdout="",
+                    stderr=f"{ex}. Is the docker daemon running?\n",
+                )
+            except EngineAPIError as ex:
+                if not _container_not_running(ex):
+                    return ExecResult(
+                        success=False,
+                        returncode=1,
+                        stdout="",
+                        stderr=f"Error response from daemon: {ex.message}\n",
+                    )
+                result = None
+
+        if result is None:
+            self._container_id = None
+            await self._log_unavailable_diagnostics()
+            raise SandboxUnavailableError(
+                "The sandbox is not running and cannot execute: "
+                f'service "{self._service}" is not running'
+            )
+        return ExecResult(
+            success=result.returncode == 0,
+            returncode=result.returncode,
+            stdout=result.stdout.decode(errors="replace"),
+            stderr=result.stderr.decode(errors="replace"),
+        )
 
     async def _log_unavailable_diagnostics(self) -> None:
         """Log post-mortem evidence for this environment's dead container.
@@ -648,6 +759,49 @@ class DockerSandboxEnvironment(SandboxEnvironment):
         if not path.is_absolute():
             path = Path(self._working_dir) / path
         return path.as_posix()
+
+
+async def _engine_api_socket() -> str | None:
+    """Daemon socket to run exec through, or `None` to use `docker compose exec`."""
+    if docker_exec_mode() == "cli":
+        return None
+    return await docker_endpoint()
+
+
+async def _with_host_timeout(
+    attempt: Callable[[], Awaitable[EngineExecResult | None]],
+    cmd: list[str],
+    *,
+    timeout: int | None,
+    timeout_retry: bool,
+) -> EngineExecResult | None:
+    """Run `attempt` with the retries `compose_command` makes after a timeout."""
+    if timeout is None:
+        return await attempt()
+    MAX_RETRIES = 2
+    retries = 0
+    while True:
+        attempt_timeout = max(
+            timeout if retries == 0 else (min(timeout, 60) // retries), 1
+        )
+        try:
+            with anyio.fail_after(attempt_timeout):
+                return await attempt()
+        except TimeoutError as ex:
+            retries += 1
+            if timeout_retry and retries <= MAX_RETRIES:
+                logger.info(f"Retrying Docker exec after timeout: {shlex.join(cmd)}")
+                continue
+            raise TimeoutError(
+                f"Docker exec of '{shlex.join(cmd)}' timed out after {timeout} seconds"
+            ) from ex
+
+
+def _container_not_running(error: EngineAPIError) -> bool:
+    """Whether the daemon refused an exec because the container is gone or stopped."""
+    return (error.status == 404 and "No such container" in error.message) or (
+        error.status == 409 and "is not running" in error.message
+    )
 
 
 def _is_directory_alias(file: str) -> bool:

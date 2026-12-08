@@ -46,6 +46,20 @@ _STREAM_STDIN, _STREAM_STDOUT, _STREAM_STDERR, _STREAM_SYSTEMERR = 0, 1, 2, 3
 _endpoints: dict[tuple[str | None, str | None], str | None] = {}
 
 
+def docker_exec_mode() -> Literal["cli", "api"]:
+    """Exec path selected by `INSPECT_DOCKER_EXEC`: `cli` (the default) or `api`.
+
+    Raises:
+        ValueError: The variable has another value.
+    """
+    value = os.environ.get("INSPECT_DOCKER_EXEC", "cli")
+    if value == "cli":
+        return "cli"
+    if value == "api":
+        return "api"
+    raise ValueError(f"INSPECT_DOCKER_EXEC must be 'cli' or 'api', got {value!r}.")
+
+
 async def docker_endpoint() -> str | None:
     """Socket path of the Docker daemon that the docker CLI would use.
 
