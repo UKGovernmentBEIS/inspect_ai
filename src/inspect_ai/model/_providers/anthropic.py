@@ -234,9 +234,6 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
-    NOT_CLAUDE,
-    UNPLACED_CLAUDE_4,
-    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
@@ -246,18 +243,17 @@ from ._claude import (
     Thinking,
     Unset,
     accepted_effort,
-    claude_capabilities,
     default_max_tokens,
     is_thinking,
-    parse_claude_model,
+    named_claude_capabilities,
     resolve_thinking,
+    standard_claude_name,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
     check_azure_deployment_mismatch,
     environment_prerequisite_error,
     forced_tool_choice_degraded_metadata,
-    is_claude_4_0_model,
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
@@ -504,7 +500,6 @@ class _ResolvedCacheTtl(NamedTuple):
 
 _CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_CLAUDE_NAME = re.compile(r"claude-[a-zA-Z]")
 _CACHE_MISS_WARNING = (
     "anthropic cache diagnostics: cache miss detected (reason: {reason})."
 )
@@ -1164,7 +1159,7 @@ class AnthropicAPI(ModelAPI):
                     _add_edit_compaction(
                         request=request,
                         betas=betas,
-                        has_1mm_context=self.is_claude_frontier(),
+                        has_1mm_context=self.claude_capabilities().context_1m,
                     )
 
                 # add compaction beta header if required
@@ -1747,20 +1742,8 @@ class AnthropicAPI(ModelAPI):
         return params, extra_body, headers, betas
 
     def claude_capabilities(self) -> ClaudeCapabilities:
-        """What the configured model supports.
-
-        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
-        models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`, and a name with no
-        `claude-<letter>` in it gets `NOT_CLAUDE`.
-        """
-        family = self.model_family()
-        caps = claude_capabilities(parse_claude_model(family))
-        if caps is not None:
-            return caps
-        if self.is_claude_4():
-            return UNPLACED_CLAUDE_4
-        return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(family) else NOT_CLAUDE
+        """What the configured model supports."""
+        return named_claude_capabilities(self.model_family())
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1850,39 +1833,6 @@ class AnthropicAPI(ModelAPI):
             and config.max_tokens >= AUTO_STREAMING_MAX_TOKENS
         )
 
-    def is_claude_3(self) -> bool:
-        return re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
-
-    def is_claude_3_5(self) -> bool:
-        return "claude-3-5-" in self.model_family()
-
-    def is_claude_3_7(self) -> bool:
-        return "claude-3-7-" in self.model_family()
-
-    def is_claude_4(self) -> bool:
-        return re.search(r"claude-[a-zA-Z]+-4", self.model_family()) is not None
-
-    def is_claude_4_0(self) -> bool:
-        return is_claude_4_0_model(self.model_family())
-
-    def is_claude_4_1(self) -> bool:
-        return self._is_claude_4_x(1)
-
-    def is_claude_4_5(self) -> bool:
-        return self._is_claude_4_x(5)
-
-    def is_claude_4_6(self) -> bool:
-        return self._is_claude_4_x(6)
-
-    def is_claude_4_7(self) -> bool:
-        return self._is_claude_4_x(7)
-
-    def is_claude_4_8(self) -> bool:
-        return self._is_claude_4_x(8)
-
-    def is_claude_5(self) -> bool:
-        return _is_claude_5(self.model_family())
-
     def computer_use_toolset(self) -> bool:
         """Whether the computer tool is declared as Anthropic's computer toolset.
 
@@ -1927,62 +1877,18 @@ class AnthropicAPI(ModelAPI):
             and self.computer_toolset_available()
         )
 
-    def _is_claude_4_x(self, x: int) -> bool:
-        return (
-            re.search(r"claude-[a-zA-Z]+-4-" + str(x), self.model_family()) is not None
-        )
-
-    # attempt to not require an inspect package update for new models
-    # (assume that all capabilities of claude 4.6 are available in
-    # future model versions)
-    def is_claude_latest(self) -> bool:
-        # future minor version
-        if self.is_claude_4() and not (
-            self.is_claude_4_0()
-            or self.is_claude_4_1()
-            or self.is_claude_4_5()
-            or self.is_claude_4_6()
-            or self.is_claude_4_7()
-            or self.is_claude_4_8()
-        ):
-            return True
-        # future major version (newer than Claude 5, which is a known version)
-        elif (
-            not self.is_claude_3()
-            and not self.is_claude_3_5()
-            and not self.is_claude_3_7()
-            and not self.is_claude_4()
-            and not self.is_claude_5()
-        ):
-            return True
-        else:
-            return False
-
-    # many feature are 4.6+ which we call "frontier"
-    def is_claude_frontier(self) -> bool:
-        return (
-            self.is_claude_4_6()
-            or self.is_claude_4_7()
-            or self.is_claude_4_8()
-            or self.is_claude_5()
-            or self.is_claude_latest()
-        )
-
-    def is_claude_4_8_or_later(self) -> bool:
-        return self.is_claude_4_8() or self.is_claude_5() or self.is_claude_latest()
-
     # https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
     # Claude API and Claude Platform on AWS only; not Bedrock, Vertex, or Foundry.
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
             return False
-        # claude-mythos-preview falls through is_claude_latest() → True, but
+        # claude-mythos-preview is no listed release, so its row says yes, but
         # the endpoint rejects role:"system" in messages with
         # "role 'system' is not supported on this model" (verified 2026-06-10
         # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.service_model_name():
+        if "mythos-preview" in self.model_family():
             return False
-        return self.is_claude_4_8_or_later()
+        return self.claude_capabilities().mid_conversation_system
 
     # https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics
     # Claude API only; not Bedrock or Vertex. Enabled when the caller opts
@@ -2036,17 +1942,28 @@ class AnthropicAPI(ModelAPI):
             name = strip_bedrock_cross_region(name)
         return f"anthropic/{name}"
 
+    @override
+    def model_family(self) -> str:
+        """The family name with its version dashed and after the line.
+
+        The capability checks in this provider read this, so a dotted or
+        version-first name (see `standard_claude_name`) is one release to
+        the parser and to the checks that match name prefixes.
+        """
+        return standard_claude_name(super().model_family())
+
     def input_tokens_name(self) -> str:
         """Model name used for looking up model input tokens."""
         from inspect_ai.model._model_info import _get_model_info_direct
 
         if "context-1m-2025-08-07" in self.betas:
             return "anthropic/claude-opus-4-6"  # 1MM
-        elif self.is_claude_latest():
+        elif self.claude_capabilities().unknown_release:
             # Unknown future version: assume the current 1M frontier.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         elif (
-            self.is_claude_5() and _get_model_info_direct(self.canonical_name()) is None
+            _is_claude_5(self.model_family())
+            and _get_model_info_direct(self.canonical_name()) is None
         ):
             # A Claude 5 variant not yet registered in the model-info database
             # (e.g. a tier-named claude-*-5 or a new codename): assume the 1M
@@ -2056,7 +1973,8 @@ class AnthropicAPI(ModelAPI):
             # database below.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         else:
-            return super().input_tokens_name()
+            # the model database lists names as the Claude API writes them
+            return standard_claude_name(super().input_tokens_name())
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
@@ -2625,7 +2543,6 @@ class AnthropicAPI(ModelAPI):
         | None
     ):
         # See: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/text-editor-tool#before-using-the-text-editor-tool
-        # TODO: It would be great to enhance our `is_claude_xxx` functions to help here.
         if self.model_family().startswith(("claude-3-5-haiku", "claude-3-opus")):
             return None
 
@@ -2644,19 +2561,19 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            return (
-                BetaToolTextEditor20250728Param(
-                    type="text_editor_20250728", name="str_replace_based_edit_tool"
-                )
-                if self.is_claude_4() or self.is_claude_5() or self.is_claude_latest()
-                else BetaToolTextEditor20241022Param(
-                    type="text_editor_20241022", name="str_replace_editor"
-                )
-                if self.is_claude_3_5()
-                else ToolTextEditor20250124Param(
-                    type="text_editor_20250124", name="str_replace_editor"
-                )
-            )
+            match self.claude_capabilities().text_editor:
+                case "text_editor_20250728":
+                    return BetaToolTextEditor20250728Param(
+                        type="text_editor_20250728", name="str_replace_based_edit_tool"
+                    )
+                case "text_editor_20241022":
+                    return BetaToolTextEditor20241022Param(
+                        type="text_editor_20241022", name="str_replace_editor"
+                    )
+                case "text_editor_20250124":
+                    return ToolTextEditor20250124Param(
+                        type="text_editor_20250124", name="str_replace_editor"
+                    )
         # not a text_editor tool
         else:
             return None
@@ -2676,7 +2593,10 @@ class AnthropicAPI(ModelAPI):
             tool.name == "web_search"
             and tool.options
             and "anthropic" in tool.options
-            and (_supports_web_search(self.model_family()) or self.is_claude_frontier())
+            and (
+                _supports_web_search(self.model_family())
+                or self.claude_capabilities().web_search_filtering
+            )
         ):
             # Bedrock rejects the web search and web fetch tools with a 400
             if self.is_bedrock():
@@ -2695,7 +2615,9 @@ class AnthropicAPI(ModelAPI):
             # do we support dynamic filtering? (claude 4.6 and later; not
             # available on vertex)
             # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering
-            web_search_filtering = self.is_claude_frontier() and not self.is_vertex()
+            web_search_filtering = (
+                self.claude_capabilities().web_search_filtering and not self.is_vertex()
+            )
             return _web_search_tool_params(
                 tool.options["anthropic"], web_search_filtering
             )

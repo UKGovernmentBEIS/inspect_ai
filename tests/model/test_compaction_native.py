@@ -91,6 +91,70 @@ def test_add_edit_compaction_sets_high_trigger_1m_context_direct() -> None:
     assert edits[0]["trigger"]["value"] == 990_000
 
 
+@pytest.mark.parametrize(
+    "model_name,expected_trigger",
+    [
+        # 4.6 and later have the 1M context window
+        ("claude-sonnet-4-5", 190_000),
+        ("claude-haiku-4-5-20251001", 190_000),
+        ("claude-sonnet-4-6", 990_000),
+        ("claude-opus-4-6", 990_000),
+        ("claude-opus-4-7", 990_000),
+        ("claude-opus-4-8", 990_000),
+        ("claude-sonnet-5", 990_000),
+        ("claude-opus-5", 990_000),
+        # a release the provider doesn't list is assumed to have it
+        ("claude-sonnet-4-9", 990_000),
+        ("claude-opus-4-9", 990_000),
+        ("claude-saga-6", 990_000),
+        ("some-other-model", 990_000),
+    ],
+)
+async def test_replayed_compaction_trigger_follows_context_window(
+    model_name: str, expected_trigger: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history with a compaction block is sent with a trigger just under the model's window."""
+    from typing import Any
+
+    from inspect_ai.model._providers.anthropic import AnthropicAPI
+
+    class Captured(Exception):
+        def __init__(self, request: dict[str, Any]) -> None:
+            self.request = request
+
+    async def capture(request: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        raise Captured(request)
+
+    api = AnthropicAPI(model_name=model_name, api_key="test-key")
+    monkeypatch.setattr(api, "_perform_request_and_continuations", capture)
+    compacted = ChatMessageAssistant(
+        content=[
+            ContentData(
+                data={
+                    "compaction_metadata": {
+                        "type": "anthropic_compact",
+                        "content": "summary",
+                    }
+                }
+            )
+        ]
+    )
+    with pytest.raises(Captured) as captured:
+        await api.generate(
+            input=[
+                ChatMessageUser(content="Hello"),
+                compacted,
+                ChatMessageUser(content="And then?"),
+            ],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+    request = captured.value.request
+    edits = request[EXTRA_BODY][CONTEXT_MANAGEMENT][EDITS]
+    assert edits[0]["trigger"]["value"] == expected_trigger
+
+
 async def test_native_raises_not_implemented() -> None:
     """CompactionNative raises NotImplementedError on unsupported providers."""
     strategy = CompactionNative()

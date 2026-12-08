@@ -8,8 +8,6 @@ this.
 
 from __future__ import annotations
 
-from botocore.exceptions import ConnectionClosedError
-
 from .fixtures import Mode
 from .scenarios import DoesNotApply, Gap, Missing
 
@@ -22,20 +20,6 @@ def _missing(adapter: str, scenario: str, *modes: Mode) -> list[Missing]:
 
 
 GAPS: list[Gap] = [
-    # google-genai retries a failed connection once, after a wait, without
-    # reporting the retry
-    *[
-        Gap(
-            "google",
-            "connection_dropped",
-            mode,
-            f"ok.recorded.{mode}",
-            "sdk",
-            TRACKING,
-            check="retry_reported",
-        )
-        for mode in ("streamed", "non_streamed")
-    ],
     # gRPC retries UNAVAILABLE natively in the xAI SDK, without reporting the
     # retry: a served UNAVAILABLE status, and a connection dropped before the
     # response, which the client sees as UNAVAILABLE
@@ -47,17 +31,6 @@ GAPS: list[Gap] = [
             ("connection_dropped", f"ok.recorded.{mode}"),
         ]
     ],
-    # with botocore's retries off, Inspect does not retry a response cut short
-    Gap(
-        "bedrock",
-        "connection_dropped",
-        "non_streamed",
-        "ok.documented.non_streamed",
-        "inspect",
-        TRACKING,
-        raises=ConnectionClosedError,
-        origin="aiobotocore",
-    ),
 ]
 
 # These cells wait on an incident or a documented error shape.

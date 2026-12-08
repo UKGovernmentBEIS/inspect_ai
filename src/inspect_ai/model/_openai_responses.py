@@ -187,7 +187,7 @@ from inspect_ai.model._model_output import (
     TopLogprob,
     collect_stop_details,
 )
-from inspect_ai.model._openai import is_gpt_5_model
+from inspect_ai.model._openai_models import TopEffort, is_gpt_5_model
 from inspect_ai.model._tool_search_policy import apply_tool_search_tools_policy
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool, mcp_server_config
 from inspect_ai.tool._tool_call import ToolCall
@@ -240,7 +240,7 @@ class ResponsesModelInfo(Protocol):
     def is_gpt_5_plus(self) -> bool: ...
     def always_reasons(self) -> bool: ...
     def is_gpt_5_pro(self) -> bool: ...
-    def supports_max_reasoning_effort(self) -> bool: ...
+    def top_reasoning_effort(self) -> TopEffort: ...
     def reasons_by_default(self) -> bool: ...
     def is_gpt_5_chat(self) -> bool: ...
     def is_o_series(self) -> bool: ...
@@ -266,6 +266,21 @@ class ResponsesModelInfo(Protocol):
         assistant message with empty text content.
         """
         ...
+
+
+def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> bool:
+    """Whether a model with reasoning options reasons at this `reasoning_effort`.
+
+    While it does, the API rejects sampling params (`temperature`, `top_p`,
+    logprobs) on both the Responses and Chat Completions APIs.
+    """
+    return model_info.always_reasons() or (
+        model_info.is_gpt_5_plus()
+        and (
+            effort not in [None, "none"]
+            or (effort is None and model_info.reasons_by_default())
+        )
+    )
 
 
 def _extract_compaction_from_content_data(

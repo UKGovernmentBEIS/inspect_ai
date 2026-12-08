@@ -65,6 +65,7 @@ from .._openai import (
     resolve_explicit_prompt_cache,
     settle_converted_error,
 )
+from .._openai_models import cap_reasoning_effort
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     ResponsesModelInfo,
@@ -74,6 +75,7 @@ from .._openai_responses import (
     openai_responses_inputs,
     openai_responses_tool_choice,
     openai_responses_tools,
+    reasons_at_effort,
     responses_extra_body_fields,
     should_swap_todo_write,
     substitute_update_plan_tools,
@@ -663,13 +665,8 @@ def completion_params_responses(
         unsupported_warning("seed")
 
     # models with reasoning enabled don't do sampling params
-    reasoning_enabled = model_info.always_reasons() or (
-        model_info.is_gpt_5_plus()
-        and (
-            config.reasoning_effort not in [None, "none"]
-            or (config.reasoning_effort is None and model_info.reasons_by_default())
-            or config.reasoning_mode == "pro"
-        )
+    reasoning_enabled = reasons_at_effort(model_info, config.reasoning_effort) or (
+        model_info.is_gpt_5_plus() and config.reasoning_mode == "pro"
     )
 
     if config.temperature is not None:
@@ -715,16 +712,8 @@ def completion_params_responses(
 
     reasoning: dict[str, Any] = {}
     if config.reasoning_effort is not None:
-        # models that predate `max` effort top out at `xhigh`; map `max` to it
-        # so the request isn't rejected. Mirrors the mapping in
-        # `OpenAIAPI._get_reasoning_params_for_config`.
-        reasoning["effort"] = (
-            "xhigh"
-            if (
-                config.reasoning_effort == "max"
-                and not model_info.supports_max_reasoning_effort()
-            )
-            else config.reasoning_effort
+        reasoning["effort"] = cap_reasoning_effort(
+            config.reasoning_effort, model_info.top_reasoning_effort()
         )
     if config.reasoning_mode is not None:
         # passed through for all models: the API accepts "pro" wherever it can

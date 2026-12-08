@@ -32,6 +32,10 @@ from inspect_ai._util.images import inline_media_data
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.version import verify_required_version
 from inspect_ai.log._samples import set_active_model_event_call
+from inspect_ai.model._openai_models import (
+    always_reasons_model,
+    supports_native_max_reasoning_effort,
+)
 from inspect_ai.model._reasoning import (
     clamp_reasoning_effort_to_low_medium_high,
     reasoning_to_think_tag,
@@ -78,6 +82,7 @@ from ._bedrock_family import (
     BedrockFamily,
     ClaudeThinking,
     EffortField,
+    GPTReasoning,
     NoEffort,
     NovaReasoningConfig,
     bedrock_family,
@@ -553,6 +558,8 @@ class BedrockAPI(ModelAPI):
     def should_retry(self, ex: Exception) -> bool | RetryDecision:
         from botocore.exceptions import ClientError
 
+        from .util.botocore_retry import BOTOCORE_TRANSPORT_ERRORS
+
         if isinstance(ex, ClientError):
             error_code = bedrock_error_code(ex)
             if error_code in self._BEDROCK_THROTTLE_CODES:
@@ -560,6 +567,8 @@ class BedrockAPI(ModelAPI):
                 return RetryDecision.rate_limit()
             if error_code in self._BEDROCK_TRANSIENT_CODES:
                 return RetryDecision.transient()
+        elif isinstance(ex, BOTOCORE_TRANSPORT_ERRORS):
+            return RetryDecision.transient()
         return RetryDecision.no()
 
     @override
@@ -777,14 +786,18 @@ class BedrockAPI(ModelAPI):
                         tools_supported=family.cache_tools,
                     )
 
-                # Claude 4.7+ runs adaptive-thinking-only and rejects sampling
-                # parameters; other thinking-enabled Claude models also reject
-                # sampling params while thinking is on. See issues #3765, #3766.
+                # Some families take no sampling parameters. Claude 4.7+ runs
+                # adaptive-thinking-only and rejects them; other thinking-enabled
+                # Claude models reject them while thinking is on. See issues
+                # #3765, #3766.
                 caps = self.claude_capabilities()
-                forbid_sampling_params = caps is not None and (
-                    isinstance(caps.thinking, AdaptiveOnly)
-                    or is_thinking(
-                        self.claude_thinking(caps, config, forced_tool_choice)
+                forbid_sampling_params = not family.sampling_params or (
+                    caps is not None
+                    and (
+                        isinstance(caps.thinking, AdaptiveOnly)
+                        or is_thinking(
+                            self.claude_thinking(caps, config, forced_tool_choice)
+                        )
                     )
                 )
 
@@ -808,7 +821,6 @@ class BedrockAPI(ModelAPI):
                     == "high"
                 )
 
-                # Gate temperature / top_p for adaptive-thinking-only models.
                 if forbid_sampling_params and config.temperature is not None:
                     warn_once(logger, self._sampling_param_warning("temperature"))
                     inference_temperature: float | None = None
@@ -821,6 +833,11 @@ class BedrockAPI(ModelAPI):
                 else:
                     inference_top_p = config.top_p
 
+                stop_seqs = config.stop_seqs
+                if stop_seqs is not None and not family.stop_seqs:
+                    warn_once(logger, self._converse_param_warning("stop_seqs"))
+                    stop_seqs = None
+
                 # Make the request
                 request = ConverseClientConverseRequest(
                     modelId=self.model_name,
@@ -832,7 +849,7 @@ class BedrockAPI(ModelAPI):
                         else config.max_tokens,
                         temperature=inference_temperature,
                         topP=inference_top_p,
-                        stopSequences=config.stop_seqs,
+                        stopSequences=stop_seqs,
                     ),
                     additionalModelRequestFields=additionalModelRequestFields,
                     toolConfig=tool_config,
@@ -952,10 +969,18 @@ class BedrockAPI(ModelAPI):
         return output, model_call
 
     def _sampling_param_warning(self, parameter: str) -> str:
+        if not self.family().sampling_params:
+            return self._converse_param_warning(parameter)
         return (
             f"bedrock model '{self.model_name}' does not support the "
             f"'{parameter}' parameter (thinking is on, or the model thinks "
             "adaptively only); ignoring it."
+        )
+
+    def _converse_param_warning(self, parameter: str) -> str:
+        return (
+            f"bedrock model '{self.model_name}' does not support the "
+            f"'{parameter}' parameter over the Converse API; ignoring it."
         )
 
     def _additional_model_request_fields(
@@ -1051,6 +1076,8 @@ class BedrockAPI(ModelAPI):
                     config.reasoning_effort
                 )
                 return {} if level is None else {"reasoning_effort": level}
+            case GPTReasoning():
+                return self._gpt_reasoning_config(config)
             case NovaReasoningConfig():
                 level = clamp_reasoning_effort_to_low_medium_high(
                     config.reasoning_effort
@@ -1069,6 +1096,29 @@ class BedrockAPI(ModelAPI):
                 return {}
             case _:
                 assert_never(effort)
+
+    def _gpt_reasoning_config(self, config: GenerateConfig) -> dict[str, Any]:
+        """The `reasoning.effort` field for an OpenAI GPT model.
+
+        Converse takes the levels the OpenAI API does for each model, apart
+        from `minimal`, which it rejects for every GPT model it serves.
+        """
+        level = config.reasoning_effort
+        family = self.model_family()
+        if level is None:
+            return {}
+        if level == "none" and always_reasons_model(family):
+            warn_once(
+                logger,
+                f"bedrock model '{self.model_name}' always reasons, so "
+                "reasoning_effort='none' is ignored and the model's default applies.",
+            )
+            return {}
+        if level == "minimal":
+            level = "low"
+        elif level == "max" and not supports_native_max_reasoning_effort(family):
+            level = "xhigh"
+        return {"reasoning": {"effort": level}}
 
     def _claude_reasoning_config(
         self, caps: ClaudeCapabilities, config: GenerateConfig, forced_tool_choice: bool

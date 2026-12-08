@@ -188,7 +188,9 @@ If the required hooks aren't installed then an appropriate error will occur at s
 
 ## API Key Override {.unlisted}
 
-There is a hook event to optionally override the value of model API key environment variables. The `override_api_key()` hook is called during model initialization and automatically when authentication errors are detected.
+There is a hook event to optionally override the value of model API key environment variables. The `override_api_key()` hook is called during model initialization and, after an authentication error, just before the request is retried.
+
+By default that retry comes 3 to 6 seconds after the first authentication error in a row, and the wait roughly doubles with each further one, up to 10 minutes (a call with `max_retries` keeps its usual backoff, capped at 10 minutes). A hook that fetches a new key in the background can return `None` until the key is ready: it is asked again at the next retry, so the key must outlive that wait.
 
 This could be used to:
 

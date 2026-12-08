@@ -1501,12 +1501,6 @@
       "undescribed": 3
     }
   },
-  "tests/model/providers/test_anthropic_model_names.py": {
-    "type: ignore[attr-defined]": {
-      "count": 2,
-      "undescribed": 2
-    }
-  },
   "tests/model/providers/test_bedrock_adaptive_thinking.py": {
     "noqa:E402": {
       "count": 11,

@@ -80,6 +80,7 @@ from checkpoint.resume_kill_thinking_harness import (
     CRASH_FILE_ENV,
     committed_thinking_signatures,
 )
+from checkpoint.resume_tool_checkpoint_harness import ANSWER as TOOL_CHECKPOINT_ANSWER
 from inspect_ai import eval_retry
 from inspect_ai._util.file import local_path
 from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
@@ -974,3 +975,75 @@ def test_checkpoint_retry_preserves_queued_sample_checkpoints(
         "the queued sample did not resume from its checkpoints — its "
         "prior-attempt progress was silently discarded"
     )
+
+
+@pytest.mark.slow
+def test_checkpoint_resume_nests_checkpoints_fired_inside_a_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoints fired from inside a tool are restored inside their wrap.
+
+    A fire inside a tool ends ``checkpoint 1`` and begins ``checkpoint 2``
+    while the tool span is still open, so the restored span events
+    interleave. Both restored checkpoint spans must still have the
+    ``prior_run`` wrap as parent, not the killed attempt's agent span
+    (which is not in the resumed log).
+    """
+    cancel_file = tmp_path / "cancels.txt"
+    monkeypatch.setenv(CANCEL_FILE_ENV, str(cancel_file))
+    # stateful on disk; reset for flaky-retry re-runs (see the layout test)
+    cancel_file.unlink(missing_ok=True)
+
+    log_dir = str(tmp_path / "logs")
+    tests_dir = Path(__file__).parent.parent
+
+    # --- attempt #0: two in-tool checkpoints, then SIGKILL --------------
+    _run_interrupted_attempt(
+        log_dir, None, tests_dir, harness_name="resume_tool_checkpoint_harness.py"
+    )
+
+    # --- resume: in-process, to completion -------------------------------
+    resume = eval_retry(read_eval_log(_latest_log(log_dir)), log_dir=log_dir)[0]
+
+    assert resume.status == "success"
+    assert resume.samples is not None and len(resume.samples) == 1
+    sample = resume.samples[0]
+    assert sample.error is None
+    assert sample.scores is not None
+    assert sample.scores["includes"].value == CORRECT
+    assert TOOL_CHECKPOINT_ANSWER in sample.output.completion
+
+    completed = read_eval_log(resume.location)
+    assert completed.samples is not None
+    events = completed.samples[0].events
+
+    span_begins = [e for e in events if isinstance(e, SpanBeginEvent)]
+    (wrap,) = [s for s in span_begins if s.type == "prior_run"]
+    wrap_begin = events.index(wrap)
+    wrap_end = next(
+        i
+        for i, e in enumerate(events)
+        if isinstance(e, SpanEndEvent) and e.id == wrap.id
+    )
+    restored = events[wrap_begin + 1 : wrap_end]
+
+    restored_checkpoints = [
+        e for e in restored if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+    ]
+    assert [(s.name, s.parent_id) for s in restored_checkpoints] == [
+        ("checkpoint 1", wrap.id),
+        ("checkpoint 2", wrap.id),
+    ]
+    assert {e.checkpoint_id for e in restored if isinstance(e, CheckpointEvent)} == {
+        1,
+        2,
+    }
+
+    # no span in the resumed log points at a parent the log doesn't hold
+    span_ids = {s.id for s in span_begins}
+    dangling = [
+        (s.name, s.parent_id)
+        for s in span_begins
+        if s.parent_id is not None and s.parent_id not in span_ids
+    ]
+    assert not dangling, f"spans with a parent missing from the log: {dangling}"
