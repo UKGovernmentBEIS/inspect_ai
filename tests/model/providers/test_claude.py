@@ -1,5 +1,6 @@
 """Claude model facts and the thinking decision, as tables."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -135,7 +136,7 @@ _ALWAYS = AdaptiveOnly(off=None)
         ("claude-opus-4-1", OptInThinking(), "high", 32_000),
         ("claude-opus-4-5", OptInThinking(), "high", 64_000),
         ("claude-haiku-4-5", OptInThinking(), "high", 64_000),
-        ("claude-sonnet-4-6", OptInThinking(adaptive=True), "max", 64_000),
+        ("claude-sonnet-4-6", OptInThinking(adaptive=True), "max", 128_000),
         ("claude-opus-4-6", OptInThinking(adaptive=True), "max", 128_000),
         ("claude-opus-4-7", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-8", _OFF, "xhigh+max", 128_000),
@@ -145,12 +146,12 @@ _ALWAYS = AdaptiveOnly(off=None)
         ("claude-sonnet-4.5", OptInThinking(), "high", 64_000),
         ("claude-4-opus", OptInThinking(), "high", 32_000),
         ("claude-4.5-sonnet", OptInThinking(), "high", 64_000),
-        ("claude-sonnet-4.6", OptInThinking(adaptive=True), "max", 64_000),
+        ("claude-sonnet-4.6", OptInThinking(adaptive=True), "max", 128_000),
         # a 4.x minor or alias not listed keeps the newest 4.x capabilities
-        ("claude-sonnet-4-9", _OFF, "xhigh+max", 64_000),
+        ("claude-sonnet-4-9", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-10", _OFF, "xhigh+max", 128_000),
         ("claude-opus-4-latest", _OFF, "xhigh+max", 128_000),
-        ("claude-sonnet-4@latest", _OFF, "xhigh+max", 64_000),
+        ("claude-sonnet-4@latest", _OFF, "xhigh+max", 128_000),
         # ... but the newest Haiku 4.x is Haiku 4.5
         ("claude-haiku-4-latest", OptInThinking(), "high", 64_000),
         ("claude-sonnet-5", _OFF, "xhigh+max", 128_000),
@@ -286,16 +287,51 @@ def test_resolve_thinking(name: str, config: Config, expected: Thinking) -> None
         ("claude-opus-4-1", Config(reasoning_effort="high"), 32_000),
         ("claude-opus-4-8", Config(reasoning_effort="low"), 36_096),
         ("claude-opus-4-8", Config(reasoning_effort="none"), 32_000),
-        ("claude-opus-4-8", Config(effort="xhigh"), 64_000),
-        ("claude-opus-4-8", Config(reasoning_effort="max", effort="max"), 64_000),
         ("claude-opus-4-5", Config(reasoning_tokens=60_000), 64_000),
         ("claude-opus-5-5", Config(reasoning_tokens=120_000), 128_000),
+        # a request that runs at `xhigh` or `max` effort gets the output limit
+        ("claude-opus-4-8", Config(effort="xhigh"), 128_000),
+        ("claude-opus-4-8", Config(reasoning_effort="max", effort="max"), 128_000),
+        ("claude-sonnet-4-6", Config(reasoning_effort="max"), 128_000),
+        ("claude-opus-4-6", Config(reasoning_effort="max"), 128_000),
+        ("claude-opus-4-7", Config(reasoning_effort="xhigh"), 128_000),
+        ("claude-sonnet-5", Config(reasoning_effort="max"), 128_000),
+        ("claude-haiku-5-5", Config(reasoning_effort="xhigh"), 128_000),
+        ("claude-fable-5-2", Config(effort="max"), 128_000),
+        ("claude-opus-4-6", Config(reasoning_tokens=10_000, effort="max"), 128_000),
+        # thinking turned off, where the model accepts any effort with it
+        ("claude-opus-4-8", Config(reasoning_effort="none", effort="max"), 128_000),
+        # below `xhigh` nothing changes
+        ("claude-opus-4-8", Config(reasoning_effort="high"), 48_000),
+        ("claude-fable-5-2", Config(reasoning_effort="high"), 48_000),
+        # 4.6 has no `xhigh`, so it thinks at `high`
+        ("claude-sonnet-4-6", Config(reasoning_effort="xhigh"), 48_000),
+        # an `effort` the model lowers to `high` keeps the 64k floor: 4.6 has no
+        # `xhigh`, and Opus 5 takes no more than `high` with thinking off
+        ("claude-opus-4-6", Config(effort="xhigh"), 64_000),
+        ("claude-opus-5", Config(reasoning_effort="none", effort="max"), 64_000),
+        ("claude-sonnet-5-5", Config(reasoning_effort="none", effort="xhigh"), 64_000),
+        # adaptive thinking runs at its own effort, whatever `effort` says
+        ("claude-opus-4-8", Config(reasoning_effort="low", effort="max"), 64_000),
+        # releases with no `xhigh` or `max` are unchanged
+        ("claude-sonnet-4-5", Config(reasoning_effort="max"), 64_000),
+        ("claude-opus-4-5", Config(effort="max"), 64_000),
+        ("claude-opus-4-1", Config(reasoning_effort="max"), 32_000),
+        ("claude-3-7-sonnet-20250219", Config(reasoning_effort="max"), 64_000),
+        ("claude-3-5-sonnet-20241022", Config(reasoning_effort="max"), 4096),
     ],
 )
 def test_default_max_tokens(name: str, config: Config, expected: int) -> None:
     caps = claude_capabilities(parse_claude_model(name))
     assert caps is not None
     assert default_max_tokens(caps, config) == expected
+
+
+def test_default_max_tokens_at_top_effort_is_the_release_limit() -> None:
+    caps = claude_capabilities(parse_claude_model("claude-opus-4-8"))
+    assert caps is not None
+    smaller = replace(caps, max_output_tokens=100_000)
+    assert default_max_tokens(smaller, Config(reasoning_effort="max")) == 100_000
 
 
 def _database_names() -> list[tuple[str, bool]]:

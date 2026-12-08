@@ -724,6 +724,17 @@ async def test_bedrock_budget_thinking_tool_round_trip():
 
 @pytest.mark.anyio
 @skip_if_no_bedrock
+async def test_bedrock_max_effort_default_max_tokens_live():
+    """Converse accepts the output limit Inspect asks for at max effort."""
+    model = get_model(
+        f"bedrock/{CLAUDE_46_LIVE}", config=GenerateConfig(reasoning_effort="max")
+    )
+    output = await model.generate("Say hello.")
+    assert output.completion
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
 async def test_bedrock_reasoning_effort_budget():
     """Claude 4.5: `reasoning_effort` turns thinking on, and a forced tool call still works."""
     from inspect_ai._util.content import ContentReasoning
