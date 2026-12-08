@@ -588,6 +588,16 @@ async def test_write_recovered_eval_log_copies_flushed_members_from_s3(
             summaries = await read_eval_log_sample_summaries_async(downloaded)
             assert sorted(summary.id for summary in summaries) == ids
             assert all(summary.completed for summary in summaries)
+            # every sample is journaled, so an interrupted recovery's output
+            # lists the samples it holds
+            with ZipFile(downloaded) as zf:
+                journaled = [
+                    row["id"]
+                    for name in zf.namelist()
+                    if name.startswith("_journal/summaries/")
+                    for row in json.loads(zf.read(name))
+                ]
+            assert sorted(journaled) == ids
             read_log = await read_eval_log_async(downloaded)
             assert read_log.samples is not None
             assert [sample.id for sample in read_log.samples] == ids

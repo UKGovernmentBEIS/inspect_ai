@@ -28,7 +28,13 @@ from inspect_ai.log._log import (
 )
 from inspect_ai.log._metric import LogMetrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
-from inspect_ai.log._recorders.eval import EvalRecorder, ZipLogFile, _sample_filename
+from inspect_ai.log._recorders.eval import (
+    EvalRecorder,
+    ZipLogFile,
+    _journal_summary_file,
+    _journal_summary_path,
+    _sample_filename,
+)
 from inspect_ai.log._sentinel_stats import SentinelEvalStats, add_sample_sentinel_stats
 from inspect_ai.log._shards._write import (
     SampleMember,
@@ -239,6 +245,16 @@ async def write_recovered_eval_log(
                     )
                 written_keys.add(entry_name)
                 stats_acc.add_summary(journal_summary)
+                # journaled, so an interrupted recovery's output lists the
+                # sample; not by `_journal_summary`, which scans every summary
+                # so far for a key that recovery writes once
+                zip_log._summary_counter += 1
+                zip_log._zip_writestr(
+                    _journal_summary_path(
+                        _journal_summary_file(zip_log._summary_counter)
+                    ),
+                    [journal_summary],
+                )
                 zip_log._summaries.append(journal_summary)
                 if copied.scores:
                     scores_acc.append(
