@@ -690,8 +690,7 @@ class BedrockAPI(ModelAPI):
                 and tokens >= config.max_tokens
             ):
                 # Converse rejects a budget that is not below `max_tokens`
-                # unless the request has the interleaved thinking beta. Left
-                # out either way, as before the beta was sent.
+                # unless the request has the interleaved thinking beta
                 warn_once(
                     logger,
                     f"bedrock model '{self.model_name}': reasoning_effort="
@@ -1460,11 +1459,16 @@ def add_cache_points(
        support; on Converse we can place it explicitly.
 
     Points go at message boundaries, never between content blocks, so a
-    parallel tool-call turn's `toolResult` group is never split.
+    parallel tool-call turn's `toolResult` group is never split. A message
+    that ends in a reasoning block gets none: Converse rejects a cache point
+    after one.
     """
 
-    def cache_point() -> ConverseMessageContent:
-        return ConverseMessageContent(cachePoint=ConverseCachePoint())
+    def mark(message: ConverseMessage) -> None:
+        if message.content[-1].reasoningContent is None:
+            message.content.append(
+                ConverseMessageContent(cachePoint=ConverseCachePoint())
+            )
 
     if system:
         system.append(ConverseSystemContent(cachePoint=ConverseCachePoint()))
@@ -1479,8 +1483,8 @@ def add_cache_points(
     # serve, and that message is the volatile part (a per-sample question or
     # document), so caching it would pay a write premium that is never read.
     if len(messages) >= 2:
-        messages[-2].content.append(cache_point())
-        messages[-1].content.append(cache_point())
+        mark(messages[-2])
+        mark(messages[-1])
 
 
 def _bedrock_canonical_name(name: str) -> str:
