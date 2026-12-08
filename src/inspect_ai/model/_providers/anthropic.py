@@ -203,7 +203,7 @@ from .._chat_message import (
     ChatMessageUser,
 )
 from .._generate_config import GenerateConfig, normalized_batch_config
-from .._model import ModelAPI, RetryDecision
+from .._model import CompactionNotApplied, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
     ChatCompletionChoice,
@@ -1396,11 +1396,14 @@ class AnthropicAPI(ModelAPI):
                     ChatMessageUser(content="Please continue working."),
                 ], output.usage
             elif compaction is not None:
-                raise NotImplementedError(
-                    "Anthropic compaction triggered but failed to compact."
+                raise CompactionNotApplied(
+                    "Anthropic compaction triggered but failed to compact.",
+                    output.usage,
                 )
             else:
-                raise NotImplementedError("Anthropic compaction did not trigger.")
+                raise CompactionNotApplied(
+                    "Anthropic compaction did not trigger.", output.usage
+                )
         elif isinstance(output, BadRequestError):
             # Check if model doesn't support compaction
             error_msg = str(output)
