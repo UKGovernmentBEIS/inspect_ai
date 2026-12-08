@@ -1,11 +1,13 @@
 import os
+import shutil
+import tempfile
 from typing import Literal
 
 import anyio
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import exists, filesystem
+from inspect_ai._util.file import exists, filesystem, local_path
 from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._file import (
@@ -90,15 +92,20 @@ def convert_eval_logs(
 
         # do a full read/write (normalized deprecated constructs and adds sample summaries)
         if stream:
-            run_coroutine(
-                _stream_convert_file(
-                    input_file,
-                    output_file,
-                    output_dir,
-                    resolve_attachments,
-                    stream,
+            if _is_same_log_file(input_file, output_file):
+                _stream_convert_file_in_place(
+                    input_file, output_file, resolve_attachments, stream
                 )
-            )
+            else:
+                run_coroutine(
+                    _stream_convert_file(
+                        input_file,
+                        output_file,
+                        output_dir,
+                        resolve_attachments,
+                        stream,
+                    )
+                )
         else:
             log = read_eval_log(input_file, resolve_attachments=resolve_attachments)
             write_eval_log(log, output_file)
@@ -118,6 +125,59 @@ def convert_eval_logs(
             for destination in destinations:
                 convert_file(destination.relative, destination.destination)
                 p.update()
+
+
+def _is_same_log_file(input_file: str, output_file: str) -> bool:
+    """Whether writing `output_file` would replace `input_file`."""
+    if filesystem(input_file).is_local() and filesystem(output_file).is_local():
+        output_path = local_path(output_file)
+        return os.path.exists(output_path) and os.path.samefile(
+            local_path(input_file), output_path
+        )
+    return input_file == output_file
+
+
+def _stream_convert_file_in_place(
+    input_file: str,
+    output_file: str,
+    resolve_attachments: bool | Literal["full", "core"],
+    stream: int | Literal[True],
+) -> None:
+    """Stream-convert a log onto its own location.
+
+    Streaming flushes the output every few samples, while later samples are
+    still read from the input. So the conversion is written to a temporary
+    file next to the output, and the output is replaced only once the
+    conversion has finished. A failed or cancelled conversion leaves the
+    input as it was.
+
+    Remote logs are refused, as the filesystem layer offers no atomic
+    replace for every remote store.
+    """
+    if not filesystem(output_file).is_local():
+        raise PrerequisiteError(
+            f"Error: cannot convert remote log '{input_file}' in place with "
+            "--stream. Write the converted log to a different --output-dir, "
+            "or convert without --stream."
+        )
+
+    output_path = local_path(output_file)
+    # replace a symlink's referent rather than the link, as atomic_write does
+    target = os.path.realpath(output_path)
+    # a temporary directory keeps the log file name (and so its format) and
+    # sits on the same filesystem as the target, so os.replace() is atomic
+    temp_dir = tempfile.mkdtemp(prefix=".inspect_convert_", dir=os.path.dirname(target))
+    try:
+        temp_file = os.path.join(temp_dir, os.path.basename(output_path))
+        run_coroutine(
+            _stream_convert_file(
+                input_file, temp_file, temp_dir, resolve_attachments, stream
+            )
+        )
+        shutil.copymode(target, temp_file)
+        os.replace(temp_file, target)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 async def _stream_convert_file(
@@ -160,7 +220,6 @@ async def _stream_convert_file(
     log_header = await read_eval_log_async(
         input_file, header_only=True, resolve_attachments=resolve_attachments
     )
-    # read before log_init: an in-place conversion flushes over the input
     reductions = await input_recorder.read_log_reductions(input_file)
     await output_recorder.log_init(log_header.eval, location=output_file)
     await output_recorder.log_start(log_header.eval, log_header.plan)

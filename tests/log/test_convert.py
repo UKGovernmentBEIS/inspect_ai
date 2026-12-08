@@ -13,6 +13,7 @@ from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentImage, ContentText
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem, to_uri
 from inspect_ai._util.hash import mm3_hash
 from inspect_ai.dataset import Sample
@@ -62,6 +63,7 @@ from inspect_ai.log._recorders.chunked.format import (
     skeleton_entry_name,
 )
 from inspect_ai.log._recorders.chunked.stats import event_stats
+from inspect_ai.log._recorders.create import recorder_type_for_location
 from inspect_ai.log._recorders.eval import _parse_sample_data
 from inspect_ai.log._resolve import resolve_sample_events_data
 from inspect_ai.model import (
@@ -474,6 +476,115 @@ def test_convert_in_place_preserves_reductions(
     converted = read_eval_log(str(source_file))
     assert converted.samples
     assert converted.reductions == log.reductions
+
+
+def _write_four_sample_log(location: str) -> None:
+    input_file = (
+        _TESTS_DIR
+        / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    log = read_eval_log(str(input_file))
+    assert log.samples
+    log.samples = [log.samples[0].model_copy(update={"id": id}) for id in range(1, 5)]
+    write_eval_log(log, location)
+
+
+@pytest.mark.parametrize("stream", [1, 2])
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_stream_convert_in_place_keeps_every_sample(
+    tmp_path: pathlib.Path, stream: int, format: Literal["eval", "json"]
+) -> None:
+    source_file = tmp_path / f"log.{format}"
+    _write_four_sample_log(str(source_file))
+
+    convert_eval_logs(
+        str(source_file), format, str(tmp_path), overwrite=True, stream=stream
+    )
+
+    converted = read_eval_log(str(source_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert converted.status == "success"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source_file.name]
+
+
+def test_stream_convert_in_place_through_symlink(tmp_path: pathlib.Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_file = real_dir / "log.eval"
+    _write_four_sample_log(str(real_file))
+    link_file = tmp_path / "log.eval"
+    try:
+        link_file.symlink_to(real_file)
+    except OSError:
+        pytest.skip("symlinks are not supported here")
+
+    convert_eval_logs(str(link_file), "eval", str(tmp_path), overwrite=True, stream=1)
+
+    assert link_file.is_symlink()
+    converted = read_eval_log(str(real_file))
+    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
+    assert converted.status == "success"
+    assert sorted(path.name for path in real_dir.iterdir()) == [real_file.name]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_stream_convert_in_place_failure_leaves_input_unchanged(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    format: Literal["eval", "json"],
+    error: type[BaseException],
+) -> None:
+    source_file = tmp_path / f"log.{format}"
+    _write_four_sample_log(str(source_file))
+    original = source_file.read_bytes()
+
+    # fail (or interrupt) the conversion after the first sample has been
+    # converted and flushed (stream=1 flushes after every sample)
+    recorder = recorder_type_for_location(str(source_file))
+    read_log_sample = recorder.read_log_sample
+
+    async def failing_read_log_sample(
+        cls: Any, location: str, id: str | int | None = None, *args: Any, **kwargs: Any
+    ) -> EvalSample:
+        if id != 1:
+            raise error("conversion interrupted")
+        return await read_log_sample(location, id, *args, **kwargs)
+
+    monkeypatch.setattr(
+        recorder, "read_log_sample", classmethod(failing_read_log_sample)
+    )
+
+    with pytest.raises(BaseException) as raised:
+        convert_eval_logs(
+            str(source_file), format, str(tmp_path), overwrite=True, stream=1
+        )
+    if isinstance(raised.value, BaseExceptionGroup):
+        assert raised.group_contains(error)
+    else:
+        assert isinstance(raised.value, error)
+
+    assert source_file.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source_file.name]
+
+
+def test_stream_convert_remote_in_place_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    memory_fs = filesystem("memory://").fs
+    monkeypatch.setattr(type(memory_fs), "store", {})
+    monkeypatch.setattr(type(memory_fs), "pseudo_dirs", [""])
+    source_file = "memory://logs/log.eval"
+    _write_four_sample_log(source_file)
+    original = memory_fs.cat_file("/logs/log.eval")
+
+    with pytest.raises(PrerequisiteError, match="in place"):
+        convert_eval_logs(
+            source_file, "eval", "memory://logs", overwrite=True, stream=1
+        )
+
+    assert memory_fs.cat_file("/logs/log.eval") == original
+    assert memory_fs.find("/logs") == ["/logs/log.eval"]
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])
