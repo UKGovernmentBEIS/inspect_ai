@@ -1005,11 +1005,14 @@ can escape the solvers while a background worker's cleanup pushes a sample
 limit over; the sample records the inner limit. In the races and the
 adapter copies the outcome is still a limit; a limit held from a restore
 can instead give way to a non-limit error, which decides the sample
-(guarantee 4). In every case nothing is spent beyond the calls already in
-flight, and a
+(guarantee 4). For token, cost and turn limits, in every case nothing is
+spent beyond the calls already in flight, and a
 limit left reached refuses every later call under it (rule 3): an enclosing
 limit pushed over in the race refuses the caller's next call, and its own
-owner's exit check finds it if no call follows.
+owner's exit check finds it if no call follows. A time or working limit
+held from a restore refuses nothing: its restored usage is not enforced,
+so `on_resume` can still make calls before the held limit is raised
+("Checkpoints").
 
 `run()` reads the scope's error after its block rather than returning from
 inside it, so that an error the exit check raises and the scope catches is
