@@ -549,6 +549,19 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
 
 _CLAUDE_NAME = re.compile(r"claude-[a-z]")
 _CLAUDE_4_NAME = re.compile(r"claude-[a-z]+-4")
+# Every service has retired these. Bedrock still serves a retired model to a
+# customer with a private arrangement.
+_PREDATES_PROMPT_CACHE = ("claude-3-sonnet", "claude-2", "claude-instant")
+
+
+def predates_prompt_cache(name: str) -> bool:
+    """Whether `name` is a Claude model from before prompt caching.
+
+    Claude 3 Sonnet, Claude 2 and Claude Instant. These rows don't tell them
+    apart: the Claude 3 rows have no line, and Claude 2 and Instant have no
+    row.
+    """
+    return any(model in name for model in _PREDATES_PROMPT_CACHE)
 
 
 def named_claude_capabilities(name: str) -> ClaudeCapabilities:
@@ -563,7 +576,7 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
     if caps is not None:
         return caps
     name = standard_claude_name(name)
-    if "mythos-preview" in name:
+    if "claude-mythos-preview" in name:
         return MYTHOS_PREVIEW
     if _CLAUDE_4_NAME.search(name):
         return UNPLACED_CLAUDE_4

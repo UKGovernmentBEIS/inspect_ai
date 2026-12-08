@@ -28,6 +28,7 @@ from inspect_ai.model._providers._claude import (
     default_max_tokens,
     named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
 )
 from inspect_ai.model._providers.anthropic import AnthropicAPI
@@ -297,6 +298,29 @@ def test_memory_on_bedrock(name: str, expected: bool) -> None:
 )
 def test_forced_tool_choice(name: str, expected: bool) -> None:
     assert named_claude_capabilities(name).forced_tool_choice is expected
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-3-sonnet-20240229", True),
+        ("anthropic.claude-3-sonnet-20240229-v1:0", True),
+        ("claude-2.1", True),
+        ("claude-instant-1.2", True),
+        ("claude-3-5-sonnet-20241022", False),
+        ("claude-3-7-sonnet-20250219", False),
+        ("claude-3-haiku-20240307", False),
+        ("claude-sonnet-4-5", False),
+        ("claude-opus-5", False),
+    ],
+)
+def test_predates_prompt_cache(name: str, expected: bool) -> None:
+    assert predates_prompt_cache(name) is expected
+
+
+@pytest.mark.parametrize("name", ["mythos-preview", "qwen-mythos-preview"])
+def test_only_a_claude_name_is_mythos_preview(name: str) -> None:
+    assert named_claude_capabilities(name) is NOT_CLAUDE
 
 
 def test_mythos_preview_differs_only_in_mid_conversation_system() -> None:

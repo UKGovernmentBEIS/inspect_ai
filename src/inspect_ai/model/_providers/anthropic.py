@@ -246,6 +246,7 @@ from ._claude import (
     is_thinking,
     named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
     standard_claude_name,
 )
@@ -2120,6 +2121,8 @@ class AnthropicAPI(ModelAPI):
             cache_prompt = (
                 config.cache_prompt if isinstance(config.cache_prompt, bool) else True
             )
+            if cache_prompt and predates_prompt_cache(self.model_family()):
+                cache_prompt = False
             if cache_prompt:
                 marked = _count_cache_breakpoints(input)
                 if marked > MAX_CACHE_BREAKPOINTS:
@@ -2211,6 +2214,8 @@ class AnthropicAPI(ModelAPI):
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
+        if cache_prompt and predates_prompt_cache(self.model_family()):
+            cache_prompt = False
 
         if cache_prompt:
             # system

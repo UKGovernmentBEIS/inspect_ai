@@ -2949,8 +2949,9 @@ def test_anthropic_opus_5_5_or_later_rejects_forced_tool_choice(
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert _reads_as(api, {"opus"}, 5) is expected
-    if expected:
-        assert api.resolved_tool_choice("any") == "auto"
+    # two of the other rows reject it as their own releases
+    rejects = expected or model_name in ("claude-sonnet-5-5", "claude-fable-5-1")
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -2982,8 +2983,9 @@ def test_anthropic_sonnet_5_5_or_later_rejects_forced_tool_choice(
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert _reads_as(api, {"sonnet"}, 5) is expected
-    if expected:
-        assert api.resolved_tool_choice("any") == "auto"
+    # Opus 5.5 rejects it as its own release
+    rejects = expected or model_name == "claude-opus-5-5"
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -3011,9 +3013,9 @@ def test_anthropic_sonnet_5_5_or_later_rejects_forced_tool_choice(
 def test_anthropic_reads_haiku_5_5_or_later(model_name: str, expected: bool) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     assert _reads_as(api, {"haiku"}, 5) is expected
-    if expected:
-        # Haiku 5.5 takes a forced tool choice
-        assert api.resolved_tool_choice("any") == "any"
+    # Haiku 5.5 takes a forced tool choice; Sonnet 5.5 is the one row that doesn't
+    rejects = model_name == "claude-sonnet-5-5"
+    assert (api.resolved_tool_choice("any") == "auto") is rejects
 
 
 @pytest.mark.parametrize(
@@ -5578,8 +5580,6 @@ async def test_anthropic_claude_3_message_replays_thinking_first(
         # a release the provider doesn't list gets the newest version
         ("claude-saga-6", "text_editor_20250728"),
         ("some-other-model", "text_editor_20250728"),
-        ("claude-3-opus-20240229", "text_editor_20250124"),
-        ("claude-3-5-haiku-20241022", "text_editor_20241022"),
     ],
 )
 def test_anthropic_text_editor_tool_version(

@@ -1392,6 +1392,31 @@ async def test_cache_prompt_false_matches_hints_removed_baseline(
 
 
 @pytest.mark.anyio
+async def test_legacy_model_matches_hints_removed_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a model that predates cache_control (e.g. claude-3-sonnet) must also
+    # get the hints-removed payload, not a stripped marked conversion.
+    api = AnthropicAPI(model_name="claude-3-sonnet-20240229", api_key="test-key")
+    input: list[ChatMessage] = [
+        ChatMessageSystem(
+            content=[
+                ContentText(text="stable", cache_breakpoint=True),
+                ContentText(text="varying"),
+            ]
+        ),
+        ChatMessageUser(content="q"),
+    ]
+    request = await _generate_request(api, input, GenerateConfig(), monkeypatch)
+    baseline = await _generate_request(
+        api, _strip_marks(input), GenerateConfig(), monkeypatch
+    )
+    _assert_matches_hints_removed_baseline(request, baseline)
+    assert request["system"] == [{"type": "text", "text": "stable\nvarying"}]
+    assert "cache_control" not in request
+
+
+@pytest.mark.anyio
 async def test_empty_marked_system_block_matches_hints_removed_baseline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
