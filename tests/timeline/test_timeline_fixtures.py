@@ -280,3 +280,51 @@ def test_an_agent_result_only_a_utility_call_holds_is_found_with_pooled_inputs()
     pool = [message for _, message in entries]
     timeline = _timeline_build(condensed, message_pool=pool)
     _assert_timeline_matches(timeline, fixture["expected"])
+
+
+def test_an_agent_span_named_like_a_utility_wrapper_is_not_one() -> None:
+    # a span of the log with the wrapper's name and id prefix, holding one
+    # call under another system prompt, is a utility agent but not the
+    # wrapper the timeline makes for a utility call of its parent
+    from inspect_ai.event._timeline import is_utility_wrapper
+
+    fixture = _load_fixture("origin_utility_server_tool_use_stays_turn")
+    events: list[dict[str, Any]] = fixture["events"]
+    helper = {
+        **next(e for e in events if e.get("uuid") == "m3"),
+        "uuid": "h1",
+        "span_id": "utility-helper",
+        "input": [
+            {"role": "system", "content": "You are a helper."},
+            {"role": "user", "content": "Help."},
+        ],
+    }
+    end = next(i for i, e in enumerate(events) if e.get("uuid") == "se-bridge")
+    events[end:end] = [
+        {
+            "event": "span_begin",
+            "id": "utility-helper",
+            "name": "utility",
+            "type": "agent",
+            "parent_id": "bridge",
+            "timestamp": "2026-01-01T00:00:10Z",
+            "uuid": "sb-helper",
+        },
+        helper,
+        {
+            "event": "span_end",
+            "id": "utility-helper",
+            "timestamp": "2026-01-01T00:00:10Z",
+            "uuid": "se-helper",
+        },
+    ]
+    root = timeline_build(_events_adapter.validate_python(events)).root
+
+    def spans(span: TimelineSpan) -> list[TimelineSpan]:
+        children = _child_spans(span)
+        return children + [s for child in children for s in spans(child)]
+
+    utility = {span.id: span for span in spans(root) if span.utility}
+    assert sorted(utility) == ["utility-helper", "utility-u2"]
+    assert is_utility_wrapper(utility["utility-u2"])
+    assert not is_utility_wrapper(utility["utility-helper"])

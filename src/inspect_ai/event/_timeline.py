@@ -1959,14 +1959,14 @@ def _has_tool_calls(event: ModelEvent) -> bool:
 
 
 def _acts(event: ModelEvent) -> bool:
-    """Whether a model call used a tool: a tool call, or a provider-side tool use (web search, code execution, remote MCP) recorded in its content."""
-    if _has_tool_calls(event):
+    """Whether a model call used a tool: a tool call, or a provider-side tool use (web search, code execution, remote MCP) recorded in its content, in any of its choices."""
+    if any(choice.message.tool_calls for choice in event.output.choices):
         return True
-    if not event.output.choices:
-        return False
-    content = event.output.choices[0].message.content
-    return not isinstance(content, str) and any(
-        isinstance(part, ContentToolUse) for part in content
+    return any(
+        isinstance(part, ContentToolUse)
+        for choice in event.output.choices
+        if not isinstance(choice.message.content, str)
+        for part in choice.message.content
     )
 
 
@@ -2094,14 +2094,22 @@ _UTILITY_WRAPPER_NAME = "utility"
 
 
 def is_utility_wrapper(span: TimelineSpan) -> bool:
-    """Whether `span` is the span `_wrap_utility_events` made to hold one utility call of the agent span it sits in, rather than an agent span of the log."""
-    return (
+    """Whether `span` is the span `_wrap_utility_events` made to hold one utility call of the agent span it sits in, rather than an agent span of the log.
+
+    The wrapper's id is made from its call's uuid, and its call was recorded in the agent's span, not in one with the wrapper's id. An agent span of the log that has the wrapper's name and id prefix meets neither.
+    """
+    if not (
         span.utility
         and span.name == _UTILITY_WRAPPER_NAME
         and span.id.startswith(_UTILITY_WRAPPER_PREFIX)
         and len(span.content) == 1
         and isinstance(span.content[0], TimelineEvent)
-    )
+    ):
+        return False
+    event = span.content[0].event
+    if event.span_id == span.id:
+        return False
+    return event.uuid is None or span.id == f"{_UTILITY_WRAPPER_PREFIX}{event.uuid}"
 
 
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:

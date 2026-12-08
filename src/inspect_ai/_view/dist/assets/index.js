@@ -85671,11 +85671,14 @@ function eventToNode(event) {
 }
 /**
 * Whether a model call used a tool: a tool call, or a provider-side tool
-* use (web search, code execution, remote MCP) recorded in its content.
+* use (web search, code execution, remote MCP) recorded in its content, in
+* any of its choices.
 */ function acts(event) {
-	if (hasToolCalls(event)) return true;
-	const content = event.output.choices[0]?.message.content;
-	return Array.isArray(content) && content.some((part) => part.type === "tool_use");
+	return event.output.choices.some(({ message }) => {
+		if ((message.tool_calls?.length ?? 0) > 0) return true;
+		const content = message.content;
+		return Array.isArray(content) && content.some((part) => part.type === "tool_use");
+	});
 }
 /**
 * Wrap foreign-prompt model calls as synthetic utility spans.
