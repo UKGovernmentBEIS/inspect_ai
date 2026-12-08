@@ -123,10 +123,12 @@ logger = getLogger(__name__)
 # Gemini's redacted thinking. See `redacted_content_bytes`.
 REDACTED_CONTENT_KEY = "bedrock_redacted_content"
 
-# Key under ContentReasoning.internal that carries the signature Claude puts
-# on a thinking block. Claude rejects a block whose signature is missing or is
-# not its own, so only a signature this provider recorded is sent back.
+# Keys under ContentReasoning.internal for reasoning from a family that signs
+# it (Claude): the signature on a thinking block, and a mark on a redacted one.
+# Claude rejects a block that is not its own, so only reasoning recorded with
+# one of these goes back to it as a reasoning block.
 REASONING_SIGNATURE_KEY = "bedrock_reasoning_signature"
+SIGNING_FAMILY_KEY = "bedrock_signing_family"
 
 # Lets Claude think again after a tool result when thinking has a budget.
 # Adaptive thinking does that without it.
@@ -688,7 +690,8 @@ class BedrockAPI(ModelAPI):
                 and tokens >= config.max_tokens
             ):
                 # Converse rejects a budget that is not below `max_tokens`
-                # (the native provider's interleaved thinking beta allows one)
+                # unless the request has the interleaved thinking beta. Left
+                # out either way, as before the beta was sent.
                 warn_once(
                     logger,
                     f"bedrock model '{self.model_name}': reasoning_effort="
@@ -973,7 +976,12 @@ class BedrockAPI(ModelAPI):
                         raise ex
 
         # create a model output from the response
-        output = model_output_from_response(self.model_name, converse_response, tools)
+        output = model_output_from_response(
+            self.model_name,
+            converse_response,
+            tools,
+            signs_reasoning=self.family().unsigned_reasoning_as_text,
+        )
 
         if tool_choice_degraded:
             output.metadata = (
@@ -1499,8 +1507,17 @@ def _bedrock_canonical_name(name: str) -> str:
 
 
 def model_output_from_response(
-    model: str, response: ConverseResponse, tools: list[ToolInfo]
+    model: str,
+    response: ConverseResponse,
+    tools: list[ToolInfo],
+    signs_reasoning: bool = False,
 ) -> ModelOutput:
+    """Convert a Converse response to a model output.
+
+    `signs_reasoning` says the model's family signs its reasoning (see
+    `BedrockFamily.unsigned_reasoning_as_text`), so each reasoning block is
+    recorded as one that can go back to that family.
+    """
     # extract content and tool calls
     content: list[Content] = []
     tool_calls: list[ToolCall] = []
@@ -1549,9 +1566,12 @@ def model_output_from_response(
                                 redacted_content
                             ).decode()
                         }
+                        | ({SIGNING_FAMILY_KEY: True} if signs_reasoning else {})
                         if redacted_content is not None
                         else {REASONING_SIGNATURE_KEY: reasoning_text.signature}
-                        if reasoning_text is not None and reasoning_text.signature
+                        if signs_reasoning
+                        and reasoning_text is not None
+                        and reasoning_text.signature
                         else None
                     ),
                 )
@@ -1728,13 +1748,6 @@ async def converse_chat_message(
             )
         ]
     elif isinstance(message, ChatMessageAssistant):
-        # Claude takes back redacted reasoning that a Claude model returned,
-        # and rejects another family's
-        own_redacted = (
-            emulate_reasoning
-            and message.model is not None
-            and bedrock_family(message.model).unsigned_reasoning_as_text
-        )
         if message.tool_calls:
             # The assistant is calling tools. Preserve any text/reasoning the
             # model emitted in the same turn (mirroring the native Anthropic
@@ -1745,9 +1758,7 @@ async def converse_chat_message(
             if message.content:
                 content = [
                     c
-                    for c in await converse_contents(
-                        message.content, emulate_reasoning, own_redacted
-                    )
+                    for c in await converse_contents(message.content, emulate_reasoning)
                     if c.text != NO_CONTENT
                 ]
             for tool_call in message.tool_calls:
@@ -1766,9 +1777,7 @@ async def converse_chat_message(
             return [
                 ConverseMessage(
                     role="assistant",
-                    content=await converse_contents(
-                        message.content, emulate_reasoning, own_redacted
-                    ),
+                    content=await converse_contents(message.content, emulate_reasoning),
                 )
             ]
     elif isinstance(message, ChatMessageTool):
@@ -1887,29 +1896,27 @@ def converse_reasoning_content(
 
 
 def signed_reasoning_content(
-    reasoning: ContentReasoning, own_redacted: bool
+    reasoning: ContentReasoning,
 ) -> ConverseReasoningContent | None:
     """The reasoningContent block to send back to a family that signs reasoning.
 
     Claude signs each thinking block and rejects one whose signature is
-    missing or is not its own. A block this provider recorded a signature for
-    goes back with it, whatever its text: Claude 4.7 and later leave the text
-    empty. Redacted reasoning goes back when `own_redacted` says a model of
-    the same family returned it.
+    missing or is not its own. A block recorded with a signature goes back
+    with it, whatever its text: Claude 4.7 and later leave the text empty.
+    Redacted reasoning goes back when it was recorded from a signing family.
 
     Returns None for any other reasoning: another provider's, another
     family's, or a log written before signatures were kept.
     """
+    internal = reasoning.internal if isinstance(reasoning.internal, dict) else {}
     if reasoning.redacted:
-        redacted_content = redacted_content_bytes(reasoning) if own_redacted else None
+        if internal.get(SIGNING_FAMILY_KEY) is not True:
+            return None
+        redacted_content = redacted_content_bytes(reasoning)
         if not redacted_content:
             return None
         return ConverseReasoningContent(redactedContent=redacted_content)
-    signature = (
-        reasoning.internal.get(REASONING_SIGNATURE_KEY)
-        if isinstance(reasoning.internal, dict)
-        else None
-    )
+    signature = internal.get(REASONING_SIGNATURE_KEY)
     if not isinstance(signature, str) or not signature:
         return None
     return ConverseReasoningContent(
@@ -1920,9 +1927,7 @@ def signed_reasoning_content(
 
 
 async def converse_contents(
-    content: list[Content] | str,
-    emulate_reasoning: bool = False,
-    own_redacted: bool = False,
+    content: list[Content] | str, emulate_reasoning: bool = False
 ) -> list[ConverseMessageContent]:
     """Convert message content to Converse content blocks.
 
@@ -1947,11 +1952,7 @@ async def converse_contents(
             elif c.type == "text":
                 result.append(ConverseMessageContent(text=c.text))
             elif c.type == "reasoning":
-                signed = (
-                    signed_reasoning_content(c, own_redacted)
-                    if emulate_reasoning
-                    else None
-                )
+                signed = signed_reasoning_content(c) if emulate_reasoning else None
                 if signed is not None:
                     result.append(ConverseMessageContent(reasoningContent=signed))
                 elif emulate_reasoning:

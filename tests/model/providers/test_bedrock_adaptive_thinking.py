@@ -949,6 +949,52 @@ async def test_other_families_do_not_get_a_signature() -> None:
     assert "anthropic_beta" not in requests[1]["additionalModelRequestFields"]
 
 
+@skip_if_trio
+async def test_claude_does_not_get_a_signature_another_family_returned() -> None:
+    """A signature is Claude's only when a Claude response carried it."""
+    from inspect_ai.model._providers.bedrock import (
+        ConverseResponse,
+        converse_contents,
+        model_output_from_response,
+    )
+
+    response = ConverseResponse.model_validate(
+        {
+            "output": {"message": {"role": "assistant", "content": [_SIGNED_THINKING]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 1},
+        }
+    )
+    output = model_output_from_response(NOVA_2_LITE, response, [])
+
+    blocks = await converse_contents(output.message.content, emulate_reasoning=True)
+
+    assert [b.model_dump(exclude_none=True) for b in blocks] == [
+        {"text": "<think>\nplan\n</think>"}
+    ]
+
+
+@skip_if_trio
+async def test_another_family_does_not_get_claude_signature() -> None:
+    """A Claude turn replayed to a family that takes reasoning text alone."""
+    from inspect_ai._util.content import ContentReasoning
+    from inspect_ai.model._providers.bedrock import (
+        REASONING_SIGNATURE_KEY,
+        converse_contents,
+    )
+
+    reasoning = ContentReasoning(
+        reasoning="plan", internal={REASONING_SIGNATURE_KEY: "sig-1"}
+    )
+
+    blocks = await converse_contents([reasoning])
+
+    assert [b.model_dump(exclude_none=True) for b in blocks] == [
+        {"reasoningContent": {"reasoningText": {"text": "plan"}}}
+    ]
+
+
 @pytest.mark.anyio
 @skip_if_no_bedrock
 @pytest.mark.parametrize(
