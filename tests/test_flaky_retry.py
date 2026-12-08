@@ -316,3 +316,53 @@ class TestFlakyRetryDeadline:
         """The default leaves headroom under the scheduled run's 900 s timeout."""
         default = inspect.signature(flaky_retry).parameters["deadline"].default
         assert default <= 800
+
+    async def test_async_no_attempt_starts_after_deadline_spent_in_bookkeeping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The deadline is checked again after the bookkeeping between attempts."""
+        call_count = 0
+        monkeypatch.setattr(
+            test_helpers.utils, "_rearm_pytest_timeout", lambda: time.sleep(0.1)
+        )
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def fast_failure():
+            nonlocal call_count
+            call_count += 1
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            await fast_failure()
+
+        assert call_count == 1
+
+    def test_sync_no_attempt_starts_after_deadline_spent_in_bookkeeping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The deadline is checked again after the bookkeeping between attempts."""
+        clock = 0.0
+        call_count = 0
+
+        def slow_rearm() -> None:
+            nonlocal clock
+            clock += 0.6
+
+        monkeypatch.setattr(
+            test_helpers.utils, "time", SimpleNamespace(monotonic=lambda: clock)
+        )
+        monkeypatch.setattr(test_helpers.utils, "_rearm_pytest_timeout", slow_rearm)
+
+        @flaky_retry(max_retries=3, deadline=1.0)
+        def short_failure():
+            nonlocal clock, call_count
+            call_count += 1
+            clock += 0.5
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            short_failure()
+
+        # attempt 1 fails at 0.5 s, under the deadline; the rearm takes the
+        # clock to 1.1 s, so attempt 2 does not start
+        assert call_count == 1

@@ -108,11 +108,14 @@ def flaky_retry(
             once it is spent, and the last error is raised. An async attempt
             still running at the deadline is cancelled, and fails with
             ``TimeoutError`` even if it absorbs the cancellation and returns.
-            The default keeps an async test's retries under the scheduled
-            live-test run's 900 s pytest-timeout, which otherwise kills the
-            xdist worker. That guarantee covers async tests only: a sync
-            attempt cannot be cancelled and runs to completion, so sync
-            retries can still outlast the worker timeout.
+            The default sets an 800 s budget for cooperative async test
+            bodies, under the scheduled live-test run's 900 s
+            pytest-timeout, which otherwise kills the xdist worker.
+            Cancellation takes effect at checkpoints; blocking code and
+            shielded cleanup can exceed this budget. Fixture setup and
+            teardown are outside it. A sync attempt cannot be cancelled and
+            runs to completion, so sync retries can still outlast the
+            worker timeout.
 
     Returns:
         Decorated test function that retries on failure
@@ -151,10 +154,11 @@ def flaky_retry(
                             attempt < max_retries
                             and not expected_to_fail()
                             and not deadline_scope.cancel_called
-                            and anyio.current_time() < end
                         ):
                             _rearm_pytest_timeout()
-                            continue
+                            # checked last, so no attempt starts past the deadline
+                            if anyio.current_time() < end:
+                                continue
                         raise last_exception
 
             async_wrapper._flaky_retry = True  # type: ignore[attr-defined]
@@ -173,13 +177,11 @@ def flaky_retry(
                     raise
                 except (Exception, OutcomeException) as e:
                     last_exception = e
-                    if (
-                        attempt < max_retries
-                        and not expected_to_fail()
-                        and time.monotonic() < end
-                    ):
+                    if attempt < max_retries and not expected_to_fail():
                         _rearm_pytest_timeout()
-                        continue
+                        # checked last, so no attempt starts past the deadline
+                        if time.monotonic() < end:
+                            continue
                     raise last_exception
 
         wrapper._flaky_retry = True  # type: ignore[attr-defined]
