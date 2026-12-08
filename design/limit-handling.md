@@ -921,7 +921,8 @@ can still be lost; every other summary in this document points here:
   stands (guarantee 4). The same holds for a limit a checkpoint restore
   found already exceeded and the checkpointer holds: a non-limit error
   from the agent or from any later step of entering the checkpointer
-  (`on_resume`, the resume event write, its construction) drops it, though
+  (`on_resume`, the resume event write, its construction) that ends the
+  attempt drops it, though
   its `SampleLimitEvent` was recorded at the restore ("What the owner can
   miss").
 
@@ -1213,7 +1214,10 @@ any resume:
   exception already propagating out of the agent's block wins, and the
   held limit is dropped; so is it when any later step of entering the
   checkpointer raises (`on_resume`, the resume event write, its
-  construction), since the entry then fails ("What the owner can miss").
+  construction) and that error ends the attempt, since the entry then fails
+  ("What the owner can miss"). A failed entry does not clear the held
+  limit, so a caller that catches the failure and enters the same setup
+  again gets it raised when the agent leaves that entry.
 - **The runner's attempt is still a resume.** Its `ResumeCheckpoint` says
   `"resume"`, so the sample's exit check is not skipped on that attempt
   ("The owner's exit check").
@@ -1883,8 +1887,7 @@ error reaches `apply_limits()` or the sample runner, compare it with the
 limits that count at that point and report those instead. It
 would close the cases under "What the owner can miss" in which a limit
 error reaches its owner, only the recorded limit differs, and the missed
-limit is still exceeded in node state (not a held working limit, whose
-restored usage the node no longer counts), but each review of it found another exit
+limit is still exceeded in node state, but each review of it found another exit
 path to cover (owned errors, descendants' errors, time limits, which have no
 entry number). An error that reaches its owner stands (decision: Ransom,
 2026-11-16).
