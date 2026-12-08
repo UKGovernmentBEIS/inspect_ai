@@ -15,7 +15,7 @@ AGENT_IMAGE="agent-telemetry/agent:dev"
 LOG_FILE="${TETRAGON_LOG:-/var/log/tetragon/tetragon.log}"
 OUT_DIR="${OUT_DIR:-/tmp/agent-telemetry}"
 SPIKE_LABEL="agent-telemetry.spike"
-EXEC_TIMEOUT_SECONDS=30
+EXEC_TIMEOUT_SECONDS="${EXEC_TIMEOUT_SECONDS:-30}"
 
 if [ ! -r "$LOG_FILE" ]; then
   echo "Cannot read $LOG_FILE. Run start_tetragon.sh first." >&2
