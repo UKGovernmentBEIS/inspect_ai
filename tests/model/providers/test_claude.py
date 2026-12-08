@@ -9,7 +9,6 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import GenerateConfig as Config
 from inspect_ai.model._model_data.model_data import load_organizations_from_yaml
 from inspect_ai.model._providers._claude import (
-    MYTHOS_PREVIEW,
     NOT_CLAUDE,
     UNPLACED_CLAUDE_4,
     UNRECOGNIZED_CLAUDE,
@@ -26,10 +25,12 @@ from inspect_ai.model._providers._claude import (
     Unset,
     claude_capabilities,
     default_max_tokens,
+    lacks_text_editor,
     named_claude_capabilities,
     parse_claude_model,
     predates_prompt_cache,
     resolve_thinking,
+    takes_mid_conversation_system,
 )
 from inspect_ai.model._providers.anthropic import AnthropicAPI
 from inspect_ai.model._providers.bedrock import BedrockAPI
@@ -318,14 +319,42 @@ def test_predates_prompt_cache(name: str, expected: bool) -> None:
     assert predates_prompt_cache(name) is expected
 
 
-@pytest.mark.parametrize("name", ["mythos-preview", "qwen-mythos-preview"])
-def test_only_a_claude_name_is_mythos_preview(name: str) -> None:
-    assert named_claude_capabilities(name) is NOT_CLAUDE
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-3-opus-20240229", True),
+        ("claude-3-opus@20240229", True),
+        ("claude-3-5-haiku-20241022", True),
+        # the check never matched a hosting prefix
+        ("us.anthropic.claude-3-opus-20240229-v1:0", False),
+        ("claude-3-haiku-20240307", False),
+        ("claude-3-5-sonnet-20241022", False),
+        ("claude-opus-4-8", False),
+    ],
+)
+def test_lacks_text_editor(name: str, expected: bool) -> None:
+    assert lacks_text_editor(name) is expected
 
 
-def test_mythos_preview_differs_only_in_mid_conversation_system() -> None:
-    assert MYTHOS_PREVIEW.mid_conversation_system is False
-    assert replace(MYTHOS_PREVIEW, mid_conversation_system=True) == UNRECOGNIZED_CLAUDE
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("claude-opus-4-8", True),
+        ("claude-sonnet-5", True),
+        ("claude-metis", True),
+        ("gpt-5", True),
+        ("claude-opus-4-7", False),
+        ("claude-sonnet-4-5", False),
+        # Mythos Preview rejects it, under any name that says so
+        ("claude-mythos-preview", False),
+        ("anthropic.claude-mythos-preview", False),
+        ("mythos-preview", False),
+        ("claude-opus-4-8-pool-claude-mythos-preview", False),
+        ("claude-mythos-5", True),
+    ],
+)
+def test_takes_mid_conversation_system(name: str, expected: bool) -> None:
+    assert takes_mid_conversation_system(name) is expected
 
 
 @pytest.mark.parametrize(
@@ -349,8 +378,7 @@ def test_unplaced_names_have_no_capabilities(name: str) -> None:
         ("claude-opus-4x", UNPLACED_CLAUDE_4),
         ("anthropic.claude-sonnet-4x-v1:0", UNPLACED_CLAUDE_4),
         ("claude-metis", UNRECOGNIZED_CLAUDE),
-        ("claude-mythos-preview", MYTHOS_PREVIEW),
-        ("anthropic.claude-mythos-preview", MYTHOS_PREVIEW),
+        ("claude-mythos-preview", UNRECOGNIZED_CLAUDE),
         ("claude-2.1", NOT_CLAUDE),
         ("gpt-4o", NOT_CLAUDE),
         # a provider that does not rewrite the name first, as the LiteLLM proxy

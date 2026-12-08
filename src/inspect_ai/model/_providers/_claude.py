@@ -475,13 +475,6 @@ model doesn't support. It is also assumed to bind thinking blocks. Of the
 server tools it is offered web search, and not code execution or memory.
 """
 
-MYTHOS_PREVIEW = replace(UNRECOGNIZED_CLAUDE, mid_conversation_system=False)
-"""Claude Mythos Preview, which has no version in its name.
-
-It is treated as a name that is no known release, except that it returns a
-400 for a `system` message after the first turn.
-"""
-
 NOT_CLAUDE = replace(UNRECOGNIZED_CLAUDE, binding=None)
 """What the native provider assumes of a name with no `claude-<letter>` in it.
 
@@ -549,19 +542,6 @@ def claude_capabilities(model: ClaudeModel | None) -> ClaudeCapabilities | None:
 
 _CLAUDE_NAME = re.compile(r"claude-[a-z]")
 _CLAUDE_4_NAME = re.compile(r"claude-[a-z]+-4")
-# Every service has retired these. Bedrock still serves a retired model to a
-# customer with a private arrangement.
-_PREDATES_PROMPT_CACHE = ("claude-3-sonnet", "claude-2", "claude-instant")
-
-
-def predates_prompt_cache(name: str) -> bool:
-    """Whether `name` is a Claude model from before prompt caching.
-
-    Claude 3 Sonnet, Claude 2 and Claude Instant. These rows don't tell them
-    apart: the Claude 3 rows have no line, and Claude 2 and Instant have no
-    row.
-    """
-    return any(model in name for model in _PREDATES_PROMPT_CACHE)
 
 
 def named_claude_capabilities(name: str) -> ClaudeCapabilities:
@@ -570,17 +550,50 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
     A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new models
     work without a package update. A Claude 4 name whose version can't be read
     gets `UNPLACED_CLAUDE_4`, and a name with no `claude-<letter>` in it gets
-    `NOT_CLAUDE`. Claude Mythos Preview gets `MYTHOS_PREVIEW`.
+    `NOT_CLAUDE`.
     """
     caps = claude_capabilities(parse_claude_model(name))
     if caps is not None:
         return caps
     name = standard_claude_name(name)
-    if "claude-mythos-preview" in name:
-        return MYTHOS_PREVIEW
     if _CLAUDE_4_NAME.search(name):
         return UNPLACED_CLAUDE_4
     return UNRECOGNIZED_CLAUDE if _CLAUDE_NAME.search(name) else NOT_CLAUDE
+
+
+# --- models the rows don't tell apart ---------------------------------------
+#
+# The Claude 3 rows have no line, and Claude 2, Claude Instant and Claude
+# Mythos Preview have no row. What is known of them by name is stated here.
+# Every service has retired the Claude 2 and 3 models, but Bedrock still
+# serves a retired model to a customer with a private arrangement. Each
+# function takes a name in the form `standard_claude_name` gives.
+
+_PREDATES_PROMPT_CACHE = ("claude-3-sonnet", "claude-2", "claude-instant")
+_NO_TEXT_EDITOR = ("claude-3-5-haiku", "claude-3-opus")
+
+
+def predates_prompt_cache(name: str) -> bool:
+    """Whether `name` is a Claude model from before prompt caching."""
+    return any(model in name for model in _PREDATES_PROMPT_CACHE)
+
+
+def lacks_text_editor(name: str) -> bool:
+    """Whether `name` is a Claude 3 model with no native text editor tool."""
+    return name.startswith(_NO_TEXT_EDITOR)
+
+
+def takes_mid_conversation_system(name: str) -> bool:
+    """Whether the model takes a `system` message after the first turn.
+
+    Claude Mythos Preview returns a 400 for one ("role 'system' is not
+    supported on this model"). It has no version in its name, so it is read
+    as a name that is no known release, whose row says yes.
+    """
+    return (
+        "mythos-preview" not in name
+        and named_claude_capabilities(name).mid_conversation_system
+    )
 
 
 # --- what a request does ----------------------------------------------------

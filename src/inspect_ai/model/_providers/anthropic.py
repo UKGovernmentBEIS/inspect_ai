@@ -244,11 +244,13 @@ from ._claude import (
     accepted_effort,
     default_max_tokens,
     is_thinking,
+    lacks_text_editor,
     named_claude_capabilities,
     parse_claude_model,
     predates_prompt_cache,
     resolve_thinking,
     standard_claude_name,
+    takes_mid_conversation_system,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
@@ -1886,7 +1888,7 @@ class AnthropicAPI(ModelAPI):
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
             return False
-        return self.claude_capabilities().mid_conversation_system
+        return takes_mid_conversation_system(self.model_family())
 
     # https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics
     # Claude API only; not Bedrock or Vertex. Enabled when the caller opts
@@ -2527,6 +2529,9 @@ class AnthropicAPI(ModelAPI):
         | BetaToolTextEditor20250728Param
         | None
     ):
+        if lacks_text_editor(self.model_family()):
+            return None
+
         # check for compatible 'text editor' tool
         if tool.name == "text_editor" and (
             sorted(tool.parameters.properties.keys())

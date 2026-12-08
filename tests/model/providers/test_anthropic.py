@@ -5580,6 +5580,9 @@ async def test_anthropic_claude_3_message_replays_thinking_first(
         # a release the provider doesn't list gets the newest version
         ("claude-saga-6", "text_editor_20250728"),
         ("some-other-model", "text_editor_20250728"),
+        # these two have no native text editor
+        ("claude-3-opus-20240229", None),
+        ("claude-3-5-haiku-20241022", None),
     ],
 )
 def test_anthropic_text_editor_tool_version(
