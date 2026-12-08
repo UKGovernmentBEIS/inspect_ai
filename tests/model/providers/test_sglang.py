@@ -16,9 +16,10 @@ from inspect_ai.model import get_model, get_model_info
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
-from inspect_ai.model._providers.sglang import SGLangAPI
-from inspect_ai.model._providers.util.context_window import (
+from inspect_ai.model._providers.sglang import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
+    SGLangAPI,
+    _server_context_length,
 )
 
 
@@ -138,11 +139,11 @@ def _stub_sglang_server(
 def isolated_model_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep set_model_info() writes out of the process-wide registry."""
     import inspect_ai.model._model_info as _model_info
-    import inspect_ai.model._providers.util.context_window as _context_window
+    import inspect_ai.model._providers.sglang as _sglang
 
     monkeypatch.setattr(_model_info, "_custom_models", dict(_model_info._custom_models))
     monkeypatch.setattr(_model_info, "_result_cache", {})
-    monkeypatch.setattr(_context_window, "_registered_context_windows", {})
+    monkeypatch.setattr(_sglang, "_registered_context_windows", {})
 
 
 @pytest.mark.parametrize("include_v1_suffix", [True, False])
@@ -271,7 +272,7 @@ async def test_sglang_queued_waiter_reads_refreshed_credentials(
             # Queue a second waiter behind _lock while the first request holds it.
             tg.start_soon(api._register_context_window)
             with anyio.fail_after(5):
-                while api._context_window._lock.statistics().tasks_waiting < 1:
+                while api._context_window_lock.statistics().tasks_waiting < 1:
                     await anyio.lowlevel.checkpoint()
             token = "rotated-key"
             await api.refresh_credentials()
@@ -494,10 +495,87 @@ async def test_sglang_cancelled_discovery_releases_lock_and_preserves_attempts(
         tg.cancel_scope.cancel()
 
     assert api._context_window_registered is False
-    assert api._context_window.attempts == 0
+    assert api._context_window_attempts == 0
 
     await api._register_context_window()
     assert api._context_window_registered is True
     assert client.calls == 2
     registered = _get_model_info_direct("my/model")
     assert registered is not None and registered.context_length == 4096
+
+
+def test_server_context_length_matches_model_id() -> None:
+    """Matches the model card matching ``model_id`` when multiple models exist."""
+    data = {
+        "data": [
+            {"id": "other/model", "max_model_len": 2048},
+            {"id": "my/model", "max_model_len": 8192},
+        ]
+    }
+    assert _server_context_length(data, "my/model") == 8192
+
+
+def test_server_context_length_falls_back_to_sole_entry() -> None:
+    """Falls back to the sole model card when the ID does not match."""
+    data = {"data": [{"id": "served/model", "max_model_len": 8192}]}
+    assert _server_context_length(data, "unmatched") == 8192
+
+
+def test_server_context_length_ambiguous_no_match_returns_none() -> None:
+    """Returns None when multiple models exist and none match ``model_id``."""
+    data = {
+        "data": [
+            {"id": "a/model", "max_model_len": 4096},
+            {"id": "b/model", "max_model_len": 8192},
+        ]
+    }
+    assert _server_context_length(data, "unmatched") is None
+
+
+def test_server_context_length_adapter_parent_fallback() -> None:
+    """An adapter card without ``max_model_len`` resolves via its ``parent`` entry."""
+    data = {
+        "data": [
+            {"id": "base/model", "max_model_len": 8192},
+            {"id": "my-adapter", "parent": "base/model"},
+        ]
+    }
+    assert _server_context_length(data, "my-adapter") == 8192
+
+
+def test_server_context_length_rejects_non_positive_and_bool() -> None:
+    """Rejects booleans, zero, negative numbers, strings, and missing values."""
+    for invalid in (0, -1024, True, False, "invalid", None):
+        data = {"data": [{"id": "my/model", "max_model_len": invalid}]}
+        assert _server_context_length(data, "my/model") is None
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [{"id": "my/model", "max_model_len": 8192}],
+        {"data": {"id": "my/model", "max_model_len": 8192}},
+        {"data": ["my/model", 8192, None]},
+    ],
+)
+def test_server_context_length_malformed_payload_returns_none(data: Any) -> None:
+    """A body that isn't a dict holding a list of model cards yields no window."""
+    assert _server_context_length(data, "my/model") is None
+
+
+@pytest.mark.anyio
+async def test_sglang_empty_base_url_returns_without_latching(
+    isolated_model_registry: None,
+) -> None:
+    """An empty base_url skips /v1/models without making HTTP calls or latching."""
+    client = _FakeClient(
+        _FakeResponse({"data": [{"id": "my/model", "max_model_len": 4096}]})
+    )
+    api = _sglang_api("my/model", client)
+    api.base_url = None
+
+    await api._register_context_window()
+
+    assert client.calls == 0
+    assert api._context_window_registered is False
+    assert api._context_window_attempts == 0
