@@ -132,7 +132,13 @@ Some things to keep in mind when branching:
 
 -   A sample can be branched from any checkpoint it committed while its agent was running, whatever the sample's outcome. The checkpoint taken when the agent completes is not one of them, as nothing is left to run.
 
--   The checkpoints are the ones the [trigger](#triggers) recorded. `TurnInterval(every=1)` records one for each turn, at the cost of a snapshot per turn.
+-   The checkpoints are the ones the [trigger](#triggers) recorded. `TurnInterval(every=1)` records one for each turn, at the cost of a snapshot per turn:
+
+    -   With the default restic strategy, each checkpoint takes about 3 seconds however little changed (most of it is restic opening its repository several times), and stores only what changed.
+    -   With `ArchiveSnapshots`, each checkpoint takes time and space in proportion to the captured files: under a second for a few small files, 15 to 20 seconds for 256 MB.
+    -   A branch copies the whole checkpoint folder of the sample it branches from, and starts a fresh sandbox.
+
+    These figures come from one machine with Docker and a local checkpoint folder; see the [design note](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/design/checkpoint-branching.md) for the measurements. A coarser trigger trades restore points for speed.
 
 -   Retain the checkpoints of an eval you intend to branch (`retention="retain"`).
 
