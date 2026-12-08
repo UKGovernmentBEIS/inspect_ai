@@ -86,7 +86,7 @@ store.
 `check_supported()` (`log/_tamper_evident/_supported.py`) holds the settings
 that the store depends on, each with the values it supports, and refuses any
 other value with one `PrerequisiteError` that names each setting and links
-the docs table. It runs at six points, each with the settings known there:
+the docs table. It runs at five points, each with the settings known there:
 
 - Eval start, in `_eval_async_inner`, before any sample runs or any store
   write: `log_format` (`.eval` only), `log_samples` and `log_realtime` (the

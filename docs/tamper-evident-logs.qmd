@@ -324,7 +324,7 @@ The rescore writes a start record, one record for each sample with its new score
 
 If a store write or a scorer fails, `inspect score` (or `score()`) stops with the error and does not change the input `.eval` file. `inspect log tamper-check` lists that rescore as `stopped`, which is not a finding (a rescore that could not write its start record is not listed). A stopped rescore does not make an `inconclusive` line. If `inspect score --stream` was writing to a new file, delete that file if it exists: the checker reports findings on it.
 
-The checker rebuilds the expected samples from the original run's records and then applies each rescore that the samples name, in order, in the same way that `inspect score` does. A sample can name only rescores of its own eval, or, for a sample that a retry reused, rescores of the earlier evals that the sample came through. The samples of a rescored file must all name the same latest rescore. If you write the rescored log to a new file, the checker checks both the original and the rescored file.
+The checker rebuilds the expected samples from the original run's records and then applies each rescore that the samples name, in order, in the same way that `inspect score` does. A sample can name only rescores of its own eval, or, for a sample that a retry reused, rescores of the earlier evals that the sample came through. The samples of a rescored file must all name the same latest rescore. If you write the rescored log to a new `.eval` file, the checker checks both the original and the rescored `.eval` file.
 
 If you rescore without the store location, the rescore is not stored, and the checker reports `event_mismatch` for each sample of the rescored file.
 
