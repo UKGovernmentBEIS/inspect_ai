@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Sequence, TypeAlias, cast
 from inspect_ai._util._async import run_coroutine, tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.error import pip_dependency_error
-from inspect_ai._util.file import FileInfo, filesystem
+from inspect_ai._util.file import filesystem
 from inspect_ai._util.version import verify_required_version
 from inspect_ai.log._file import (
     EvalLogInfo,
@@ -96,7 +96,7 @@ def resolve_logs(
     ]
 
     # expand directories
-    async def expand_log(log_str: str) -> list[FileInfo]:
+    async def expand_log(log_str: str) -> list[str]:
         async with AsyncFilesystem() as async_fs:
             info = await async_fs.info(log_str)
         if info.type == "directory":
@@ -104,18 +104,20 @@ def resolve_logs(
             files = without_excluded_dirs(
                 fs.ls(info.name, recursive=True), info.name, fs
             )
-            return [fi for fi in files if fi.type == "file"]
+            log_files = log_files_from_ls(
+                [fi for fi in files if fi.type == "file"], sort=False
+            )
+            return [log_file.name for log_file in log_files]
+        elif info.type == "file":
+            return [info.name]
         else:
-            return [info]
+            return []
 
-    log_paths = list(
+    return list(
         chain.from_iterable(
             run_coroutine(tg_collect([partial(expand_log, s) for s in logs_str]))
         )
     )
-
-    log_files = log_files_from_ls(log_paths, sort=False)
-    return [log_file.name for log_file in log_files]
 
 
 def normalize_records(

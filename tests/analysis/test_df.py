@@ -852,3 +852,21 @@ def test_message_render_cache_does_not_outlive_its_scope():
     message.content = "after"
     with message_render_cache():
         assert messages_as_str([message]) == "user:\nafter\n"
+
+
+def test_dataframe_functions_non_timestamped_json_log_by_path(tmp_path: Path):
+    """Explicitly named .json log files are read regardless of filename (#7077)."""
+    log = read_eval_log(str(SECURITY_GUIDE_LOG))
+    custom_json = tmp_path / "results.json"
+    write_eval_log(log, str(custom_json))
+
+    assert len(resolve_logs(custom_json)) == 1
+    assert len(resolve_logs(str(custom_json))) == 1
+    assert len(evals_df(str(custom_json))) == 1
+    assert len(samples_df(custom_json)) == len(log.samples or [])
+    assert len(messages_df(custom_json)) > 0
+    assert len(events_df(custom_json)) > 0
+
+    # Directory listings still filter out non-timestamped .json files
+    assert resolve_logs(tmp_path) == []
+    assert len(evals_df(tmp_path)) == 0
