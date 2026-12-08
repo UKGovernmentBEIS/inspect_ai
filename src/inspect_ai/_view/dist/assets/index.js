@@ -85780,16 +85780,31 @@ function isWarmupCall(event) {
 	return null;
 }
 /**
+* Whether `span` is the span wrapUtilityEvents made to hold one call of its
+* agent that is recorded as "utility", rather than an agent span of the log:
+* its id is made from the call's uuid, and the call was recorded outside a
+* span with that id.
+*/ function wrapsUtilityCall(span) {
+	const wrapped = span.content[0];
+	if (!span.utility || span.name !== "utility" || !span.id.startsWith("utility-") || span.content.length !== 1 || wrapped?.type !== "event" || wrapped.event.event !== "model" || wrapped.event.origin !== "utility") return false;
+	const { uuid, span_id } = wrapped.event;
+	return span_id !== span.id && (uuid == null || span.id === `utility-${uuid}`);
+}
+/**
 * Check if span has a single turn or single tool-calling turn.
 *
 * A single turn is 1 ModelEvent with no ToolEvents.
 * A single tool-calling turn is 2 ModelEvents with a ToolEvent between them.
+*
+* A call recorded as "utility" that wrapUtilityEvents wrapped counts as a
+* model event of the agent: it was made there, and wrapping it must not
+* turn the agent's other calls into a single turn.
 */ function isSingleTurn(span) {
 	const directEvents = [];
 	for (const item of span.content) if (item.type === "event") {
 		if (item.event.event === "model") directEvents.push("model");
 		else if (item.event.event === "tool") directEvents.push("tool");
-	}
+	} else if (wrapsUtilityCall(item)) directEvents.push("model");
 	const modelCount = directEvents.filter((e) => e === "model").length;
 	const toolCount = directEvents.filter((e) => e === "tool").length;
 	if (modelCount === 1) return true;

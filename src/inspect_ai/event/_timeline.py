@@ -2165,6 +2165,8 @@ def _is_single_turn(agent: TimelineSpan) -> bool:
     A single turn is 1 ModelEvent with no ToolEvents.
     A single tool-calling turn is 2 ModelEvents with a ToolEvent between them.
 
+    A call recorded as `"utility"` that `_wrap_utility_events` wrapped counts as a ModelEvent of the agent: it was made there, and wrapping it must not turn the agent's other calls into a single turn.
+
     Args:
         agent: The span node to check.
 
@@ -2179,6 +2181,14 @@ def _is_single_turn(agent: TimelineSpan) -> bool:
                 direct_events.append("model")
             elif isinstance(item.event, ToolEvent):
                 direct_events.append("tool")
+        elif is_utility_wrapper(item):
+            wrapped = item.content[0]
+            if (
+                isinstance(wrapped, TimelineEvent)
+                and isinstance(wrapped.event, ModelEvent)
+                and wrapped.event.origin == "utility"
+            ):
+                direct_events.append("model")
 
     model_count = direct_events.count("model")
     tool_count = direct_events.count("tool")
