@@ -27,9 +27,14 @@ pytest tests/model/provider_suite
 
 ## The rule
 
-A provider change to error, stop-reason, streaming, retry or client-lifecycle
-handling lands with a fixture in this suite, not only a bespoke unit test.
-Message-translation fixes are outside the rule.
+A change to error, stop-reason, streaming, retry or client-lifecycle handling
+in a provider that has an adapter here lands with a fixture in this suite,
+not only a bespoke unit test. Message-translation fixes are outside the rule.
+
+The providers with adapters are `openai` (Chat Completions and Responses),
+`openai-api`, `anthropic`, `google`, `bedrock` and `grok`. Other providers
+keep their unit tests. Adding an adapter for one is a separate change, and it
+brings the provider's whole matrix row.
 
 - If a scenario covers the case, add the failing response as a fixture on
   the provider's wire (an incident fixture when it came from a real

@@ -210,10 +210,11 @@ This table lists common cases. The skill has the full list and takes precedence.
 | Sandbox tools build inputs (`src/inspect_sandbox_tools/`, other paths in `injectable_paths.txt`) | Build the `-dev` binaries with `build_within_container.py --arch <arch>`, then again with `--musl`. Then run `pytest --runslow -m slow tests/tools/ -x` | Docker running |
 | Agent code | `pytest --runslow --runapi tests/agent/` | Some tests need Docker or an OpenAI or Anthropic key |
 
-A provider change to error, stop-reason, streaming, retry or client-lifecycle
-handling also lands with a fixture in the
-[offline provider suite](tests/model/provider_suite/README.md), not only a
-bespoke unit test. The README says what to add.
+A change to error, stop-reason, streaming, retry or client-lifecycle handling
+in a provider that has an adapter in the
+[offline provider suite](tests/model/provider_suite/README.md) also lands with
+a fixture there, not only a bespoke unit test. The README lists those
+providers and says what to add.
 
 `build_within_container.py` and `injectable_paths.txt` are in
 `src/inspect_ai/tool/_sandbox_tools_utils/`. Use the architecture of your
