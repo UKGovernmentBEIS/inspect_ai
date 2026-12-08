@@ -1,7 +1,9 @@
+import time
 from typing import cast
 
+import anyio
 import pytest
-from test_helpers.utils import flaky_retry
+from test_helpers.utils import flaky_retry, with_timeout
 
 
 class _FakeItem:
@@ -171,3 +173,62 @@ class TestFlakyRetry:
 
         assert test_function.__name__ == "test_function"
         assert test_function.__doc__ == "Test docstring."
+
+
+class TestFlakyRetryDeadline:
+    async def test_retries_of_a_hanging_test_fit_the_deadline(self):
+        """Per-attempt timeouts inside the retry stop at the total deadline.
+
+        This is conftest's stack for live tests (with_timeout inside
+        flaky_retry): four 0.5 s attempts would take 2 s, past a 1.25 s
+        deadline, so the third attempt gets only the remaining time.
+        """
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=1.25)
+        @with_timeout(0.5)
+        async def always_hangs():
+            nonlocal call_count
+            call_count += 1
+            await anyio.sleep_forever()
+
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline of 1.25s spent"):
+            await always_hangs()
+        elapsed = time.monotonic() - start
+
+        assert call_count == 3
+        assert elapsed < 1.75
+
+    async def test_async_no_retry_after_deadline(self):
+        """A failure after the deadline is spent is raised without retrying."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.1)
+        async def slow_failure():
+            nonlocal call_count
+            call_count += 1
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.2)
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            await slow_failure()
+
+        assert call_count == 1
+
+    def test_sync_no_retry_after_deadline(self):
+        """A sync failure after the deadline is spent is raised without retrying."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.1)
+        def slow_failure():
+            nonlocal call_count
+            call_count += 1
+            time.sleep(0.2)
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            slow_failure()
+
+        assert call_count == 1
