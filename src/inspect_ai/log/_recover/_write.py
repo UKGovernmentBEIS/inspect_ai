@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging import getLogger
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal, NamedTuple
+
+from pydantic import ValidationError
 
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
+from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai.log._condense import condense_sample
 from inspect_ai.log._edit import LogUpdate
 from inspect_ai.log._log import (
@@ -24,9 +28,15 @@ from inspect_ai.log._log import (
 )
 from inspect_ai.log._metric import LogMetrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
-from inspect_ai.log._recorders.eval import EvalRecorder, _sample_filename
+from inspect_ai.log._recorders.eval import EvalRecorder, ZipLogFile, _sample_filename
 from inspect_ai.log._sentinel_stats import SentinelEvalStats, add_sample_sentinel_stats
+from inspect_ai.log._shards._write import (
+    SampleMember,
+    _ScoringFields,
+    copy_sample_member,
+)
 from inspect_ai.model._model_output import ModelUsage
+from inspect_ai.scorer._metric import Score
 
 from ._read import CrashedEvalLog, read_flushed_sample
 from ._reconstruct import IncompleteAction
@@ -109,10 +119,12 @@ async def write_recovered_eval_log(
 ) -> EvalLog:
     """Write a recovered .eval file with true streaming.
 
-    Flushed samples are read from the crashed .eval file one at a time
-    via AsyncZipReader. Buffer DB samples are consumed from the provided
-    iterator one at a time. Each sample is condensed and flushed to disk
-    incrementally -- memory usage is bounded to a small batch of samples.
+    A flushed sample's member is copied from the crashed .eval file as
+    compressed bytes, with only the fields the results need parsed; its
+    summary comes from the crashed log's journal. A flushed sample the copy
+    cannot take is read whole and rewritten. Buffer DB samples are consumed
+    from the provided iterator one at a time, condensed and flushed to disk
+    incrementally.
 
     When ``streaming_buffer`` is provided (filestore recovery), segments
     are processed one at a time via ``_write_sample_streaming`` and the
@@ -159,6 +171,8 @@ async def write_recovered_eval_log(
     await recorder.log_init(crashed.eval, location=output, clean=True)
     await recorder.log_start(crashed.eval, crashed.plan)
 
+    zip_log = recorder.data[recorder._log_file_key(crashed.eval)]
+
     sample_count = 0
     failed_count = 0
     in_progress_count = 0
@@ -195,20 +209,52 @@ async def write_recovered_eval_log(
     # (only the authoritative ones: a seeded record the buffer supersedes is
     # left out, its key written from the buffer below)
     if crashed.sample_entries:
+        journaled = {_sample_filename(s.id, s.epoch): s for s in crashed.summaries}
         async with AsyncFilesystem() as fs:
             reader = AsyncZipReader(fs, crashed.location)
             for entry_name in crashed.sample_entries:
                 if flushed_keys is not None and entry_name not in flushed_keys:
                     continue
-                sample = await read_flushed_sample(reader, entry_name)
-                await _write_sample(sample)
+                journal_summary = journaled.get(entry_name)
+                copied = (
+                    await _copy_flushed_sample(
+                        zip_log,
+                        reader,
+                        await reader.get_member_entry(entry_name),
+                        crashed.location,
+                    )
+                    if journal_summary is not None
+                    else None
+                )
+                if journal_summary is None or copied is None:
+                    sample = await read_flushed_sample(reader, entry_name)
+                    await _write_sample(sample)
+                    continue
+                written_keys.add(entry_name)
+                stats_acc.add_summary(journal_summary)
+                zip_log._summaries.append(journal_summary)
+                if copied.scores:
+                    scores_acc.append(
+                        {
+                            name: SampleScore(
+                                score=score,
+                                sample_id=copied.id,
+                                sample_metadata=copied.metadata,
+                            )
+                            for name, score in copied.scores.items()
+                        }
+                    )
+                if copied.error:
+                    failed_count += 1
+                sample_count += 1
+                if sample_count % _FLUSH_INTERVAL == 0:
+                    await recorder.flush(crashed.eval)
 
     # Stream buffer samples
     if streaming_buffer is not None and streaming_summaries is not None:
         # Streaming path: process segments one at a time with bounded memory
         manifest = streaming_buffer.read_manifest()
         if manifest is not None:
-            zip_log = recorder.data[recorder._log_file_key(crashed.eval)]
             effective_flushed = flushed_keys or set()
             total_streaming = len(streaming_summaries)
             processed = 0
@@ -386,6 +432,52 @@ async def write_recovered_eval_log(
         invalidated=crashed.invalidated,
         log_updates=log_updates or None,
         config_updates=crashed.config_updates or None,
+    )
+
+
+class _CopiedSample(NamedTuple):
+    """What the writer needs from a flushed sample it copied."""
+
+    id: int | str
+    scores: dict[str, Score] | None
+    metadata: dict[str, Any]
+    error: bool
+
+
+async def _copy_flushed_sample(
+    zip_log: ZipLogFile, reader: AsyncZipReader, entry: ZipEntry, location: str
+) -> _CopiedSample | None:
+    """Copy a flushed sample member's compressed bytes into the recovered log.
+
+    Returns None, with the copy removed from the directory, for a member the
+    parse of its kept fields cannot vouch for (a deprecated field, kept fields
+    that do not validate, or an id or epoch other than its name's); the
+    caller then reads the sample whole. A member that cannot be copied raises.
+    """
+    zf = zip_log._zip
+    assert zf is not None
+    member_count = len(zf.filelist)
+    parsed = await copy_sample_member(
+        zf, entry.filename, SampleMember(reader, entry, location)
+    )
+    fields: _ScoringFields | None = None
+    if not parsed.deprecated:
+        try:
+            fields = _ScoringFields.model_validate(
+                parsed.fields, context=get_deserializing_context()
+            )
+        except ValidationError:
+            pass
+    if fields is None or _sample_filename(fields.id, fields.epoch) != entry.filename:
+        # as buffer_sample_streaming drops a failed member: its bytes stay, unlisted
+        del zf.filelist[member_count:]
+        zf.NameToInfo.pop(entry.filename, None)
+        return None
+    return _CopiedSample(
+        id=fields.id,
+        scores=fields.scores,
+        metadata=fields.metadata,
+        error=fields.error is not None,
     )
 
 

@@ -3,18 +3,25 @@
 import json
 import os
 import tempfile
+import tracemalloc
 import warnings
 from datetime import datetime, timezone
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+import pytest
+import shortuuid
 from pydantic_core import to_jsonable_python
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai._eval.task.results import ScorerInfo
+from inspect_ai._util.async_zip import ZipCrcError
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import ContentImage
 from inspect_ai._util.error import EvalError
+from inspect_ai._util.file import filesystem
 from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleInitEvent, ScoreEvent
 from inspect_ai.log import read_eval_log_async, read_eval_log_sample_summaries_async
@@ -570,3 +577,114 @@ async def test_write_recovered_eval_log_counts_a_failed_flushed_sample() -> None
             assert (stats.sample_count, stats.failed_count) == (2, 1)
             assert log.results is not None
             assert log.results.completed_samples == 1
+
+
+@pytest.mark.parametrize(
+    "compression", [ZIP_STORED, ZIP_DEFLATED, zipfile_compress_kwargs["compression"]]
+)
+async def test_write_recovered_eval_log_copies_flushed_members(
+    compression: int,
+) -> None:
+    """A flushed sample's member reaches the recovered log byte for byte."""
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(
+                temp_dir,
+                samples=[_make_sample(1), _make_sample(2)],
+                compression=compression,
+            )
+            await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            for name in crashed.sample_entries:
+                assert _member(output, name) == _member(crashed.location, name)
+            summaries = await read_eval_log_sample_summaries_async(output)
+            assert [summary.id for summary in summaries] == [1, 2]
+            read_log = await read_eval_log_async(output)
+            assert read_log.samples is not None
+            assert [sample.id for sample in read_log.samples] == [1, 2]
+
+
+async def test_write_recovered_eval_log_copies_flushed_members_from_s3(
+    mock_s3: None,
+) -> None:
+    """A crashed log on S3 has its flushed members copied too."""
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1)])
+            local = crashed.location
+            root = f"s3://test-bucket/recover-{shortuuid.uuid()}"
+            crashed.location = f"{root}/crashed.eval"
+            filesystem(crashed.location).put_file(local, crashed.location)
+            output = f"{root}/recovered.eval"
+            await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+
+            downloaded = os.path.join(temp_dir, "recovered.eval")
+            filesystem(output).get_file(output, downloaded)
+            name = crashed.sample_entries[0]
+            assert _member(downloaded, name) == _member(local, name)
+
+
+@skip_if_trio  # under trio the recorder reads the finished log back whole
+async def test_write_recovered_eval_log_streams_a_large_flushed_sample() -> None:
+    """Recovery does not hold a flushed sample in memory."""
+    size = 32 * 1024 * 1024
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            large = _make_sample(1).model_copy(
+                update=dict(
+                    attachments={
+                        str(i): f"{i:08d}" * 2048 for i in range(size // 16384)
+                    }
+                )
+            )
+            crashed = _make_crashed_log(temp_dir, samples=[large])
+            del large
+            assert os.path.getsize(crashed.location) > size
+
+            tracemalloc.start()
+            try:
+                await write_recovered_eval_log(crashed, iter([]), output, metrics=None)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            assert peak < size // 4
+
+
+async def test_write_recovered_eval_log_copies_a_flushed_sample_holding_nan() -> None:
+    """A member the streaming parser refuses (NaN) is copied and still scored."""
+    flushed = _make_sample(1).model_copy(update=dict(metadata={"x": float("nan")}))
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[flushed])
+            name = crashed.sample_entries[0]
+            assert b"NaN" in _member(crashed.location, name)[0]
+
+            log = await write_recovered_eval_log(
+                crashed,
+                iter([]),
+                output,
+                metrics=_scorer_metrics("accuracy", accuracy()),
+            )
+
+            assert _member(output, name) == _member(crashed.location, name)
+            assert log.results is not None
+            assert log.results.scores[0].metrics["accuracy"].value == 1.0
+
+
+async def test_write_recovered_eval_log_refuses_a_damaged_flushed_sample() -> None:
+    """A flushed member whose bytes do not match its CRC-32 fails the recovery."""
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "recovered.eval")
+            crashed = _make_crashed_log(temp_dir, samples=[_make_sample(1)])
+            with open(crashed.location, "rb") as f:
+                data = f.read()
+            # the sample member is stored, and comes before the journal
+            with open(crashed.location, "wb") as f:
+                f.write(data.replace(b"input 1", b"input 9", 1))
+
+            with pytest.raises(ZipCrcError, match="samples/1_epoch_1.json"):
+                await write_recovered_eval_log(crashed, iter([]), output, metrics=None)

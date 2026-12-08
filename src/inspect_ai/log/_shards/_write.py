@@ -464,15 +464,25 @@ async def _copy_sample(
     key: SampleRecordKey,
     read_member: Callable[[SampleRecordKey], Awaitable[SampleMember]],
 ) -> _SampleInputs:
-    """Copy one sample member into `zf` and return what the results need of it.
+    """Copy one sample member into `zf` and return what the results need of it."""
+    member = await read_member(key)
+    parsed = await copy_sample_member(
+        zf, _sample_filename(key.sample_id, key.epoch), member
+    )
+    return _sample_inputs(key, parsed)
+
+
+async def copy_sample_member(
+    zf: zipfile.ZipFile, name: str, member: SampleMember
+) -> _ParsedSample:
+    """Copy `member` into `zf` as `name` and return what was parsed of it.
 
     The member is streamed, so only one chunk of its compressed bytes and one
     bounded piece of its decompressed bytes are in memory at a time, unless it
     holds a number the streaming parser refuses; it is then read again and
     parsed whole.
     """
-    member = await read_member(key)
-    copy = _SampleCopy(zf, _sample_filename(key.sample_id, key.epoch), member)
+    copy = _SampleCopy(zf, name, member)
     chunks: AsyncGenerator[bytes, None] | None = None
     try:
         raw = await member.reader.open_member_raw(member.entry)
@@ -498,7 +508,7 @@ async def _copy_sample(
     if parsed is None:
         data = await member.reader.read_member_fully(member.entry)
         parsed = await run_owned(functools.partial(_parse_whole, data))
-    return _sample_inputs(key, parsed)
+    return parsed
 
 
 def _sample_inputs(key: SampleRecordKey, parsed: _ParsedSample) -> _SampleInputs:
