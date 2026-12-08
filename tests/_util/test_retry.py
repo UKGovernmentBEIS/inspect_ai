@@ -98,6 +98,14 @@ class _AuthFailure(Exception):
             [3, 6, 12, 24, 48, 96, 192, 384, 600, 600],
             id="live-max-retries-cleared",
         ),
+        # a live max_retries keeps the call's pace; once cleared, the count rules
+        pytest.param(
+            None,
+            50,
+            "oooaaa",
+            [3, 6, 12, 24, 48, 12],
+            id="live-max-retries-keeps-pace",
+        ),
     ],
 )
 def test_model_retry_wait_after_auth_failures(
