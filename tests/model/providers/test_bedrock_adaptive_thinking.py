@@ -1106,6 +1106,23 @@ async def test_gpt_sampling_params_and_stop_seqs_dropped_with_warning(
 
 
 @skip_if_trio
+async def test_gpt_oss_stop_seqs_dropped_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Converse rejects `stopSequences` for GPT-OSS, which takes the sampling params."""
+    warnings = _warnings(monkeypatch)
+    request = await _converse_request(GPT_OSS, _SAMPLING_AND_STOP)
+    assert request["inferenceConfig"] == {
+        "maxTokens": 256,
+        "temperature": 0.5,
+        "topP": 0.9,
+    }
+    assert request["additionalModelRequestFields"]["top_k"] == 40
+    assert len(warnings) == 1
+    assert "'stop_seqs' parameter over the Converse API" in warnings[0]
+
+
+@skip_if_trio
 @pytest.mark.parametrize("model", [CLAUDE_45, NOVA_2_LITE])
 async def test_stop_seqs_sent_to_other_families(
     model: str, monkeypatch: pytest.MonkeyPatch
@@ -1133,6 +1150,19 @@ async def test_bedrock_gpt_accepts_request_with_sampling_params_and_stop_seqs(
             stop_seqs=["END"],
             reasoning_effort="low",
         ),
+    )
+    output = await model.generate("Reply with the single word: ok")
+    assert output.completion
+
+
+@pytest.mark.anyio
+@skip_if_trio
+@skip_if_no_bedrock
+async def test_bedrock_gpt_oss_accepts_request_with_stop_seqs() -> None:
+    """Converse returns a 400 if `stopSequences` is sent."""
+    model = get_model(
+        f"bedrock/{GPT_OSS}",
+        config=GenerateConfig(stop_seqs=["END"], reasoning_effort="low"),
     )
     output = await model.generate("Reply with the single word: ok")
     assert output.completion
