@@ -57,7 +57,7 @@ async def task_generate(
 
             # if a tool_call was forced set tool_choice to 'auto'
             # (otherwise it will get forced over and over again)
-            if isinstance(tool_choice, ToolFunction):
+            if isinstance(tool_choice, ToolFunction) or tool_choice == "any":
                 tool_choice = "auto"
 
         # no tool calls or not resolving tool calls, we are done!

@@ -489,3 +489,40 @@ def test_tool_calls():
     # tool_calls == "none"
     log = eval(task("none"), model=mockllm_model())[0]
     check_messages(log, lambda m: get_tool_response(m, "add") is None)
+
+
+@pytest.mark.parametrize("initial_choice", ["any", ToolFunction("addition")])
+def test_forced_tool_choice_resets_to_auto(initial_choice: ToolChoice) -> None:
+    seen_choices: list[ToolChoice] = []
+
+    def respects_tool_choice(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        seen_choices.append(tool_choice)
+        if tool_choice == "any" or isinstance(tool_choice, ToolFunction):
+            return ModelOutput.for_tool_call(
+                model="mockllm/model",
+                tool_name="addition",
+                tool_arguments={"x": 1, "y": 1},
+            )
+        return ModelOutput.from_content(model="mockllm/model", content="2")
+
+    model = get_model("mockllm/model", custom_outputs=respects_tool_choice)
+    log = eval(
+        Task(
+            dataset=addition_dataset,
+            solver=[use_tools(addition(), tool_choice=initial_choice), generate()],
+            message_limit=10,
+        ),
+        model=model,
+        display="none",
+    )[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert seen_choices == [initial_choice, "auto"]
+    assert sample.limit is None
+    assert sample.output.completion == "2"
