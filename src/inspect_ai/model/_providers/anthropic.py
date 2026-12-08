@@ -2431,7 +2431,7 @@ class AnthropicAPI(ModelAPI):
             ToolParam(
                 name=tool.name,
                 description=tool.description,
-                input_schema=json_schema_dump(tool.parameters),
+                input_schema=tool_input_schema(tool),
             )
         ]
 
@@ -2937,6 +2937,28 @@ def is_code_execution_tool(
     param: ToolParamDef,
 ) -> TypeGuard[BetaCodeExecutionTool20250825Param]:
     return param.get("name") == "code_execution" and not is_tool_param(param)
+
+
+ANTHROPIC_INPUT_SCHEMA = "__anthropic_input_schema__"
+"""``ToolInfo.options`` key under which the agent bridge stashes the original
+``input_schema`` of a client's Anthropic tool, so that the Anthropic provider
+can send it as declared. Rebuilding the schema from ``ToolInfo.parameters`` is
+lossy: ``ToolParams`` validation drops JSON schema keywords that ``JSONSchema``
+doesn't model (e.g. ``oneOf``, ``const``, ``minItems``) and adds
+``additionalProperties: false``."""
+
+
+def tool_input_schema(tool: ToolInfo) -> dict[str, Any]:
+    """The `input_schema` to send for a tool.
+
+    A client's original schema stashed by the agent bridge (see
+    `ANTHROPIC_INPUT_SCHEMA`) is sent as declared. Otherwise the schema is
+    built from the tool's parameters.
+    """
+    verbatim = (tool.options or {}).get(ANTHROPIC_INPUT_SCHEMA)
+    if isinstance(verbatim, dict):
+        return verbatim
+    return json_schema_dump(tool.parameters)
 
 
 ADVISOR_TOOL_TYPE = "advisor_20260301"

@@ -553,3 +553,148 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+# --- client tool input_schema reaches the Anthropic provider as declared ------
+
+# keywords JSONSchema doesn't model: oneOf, const, minItems (issue #6962)
+CLIENT_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["sources"],
+    "properties": {
+        "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "required": ["kind", "url"],
+                        "properties": {
+                            "kind": {"type": "string", "const": "url"},
+                            "url": {"type": "string"},
+                        },
+                    }
+                ]
+            },
+        }
+    },
+}
+
+
+def _sse_text_reply(model: str) -> str:
+    import json
+
+    usage = {"input_tokens": 1, "output_tokens": 1}
+    events: list[dict[str, Any]] = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": None,
+                "usage": usage,
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "ok"},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": usage,
+        },
+        {"type": "message_stop"},
+    ]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+
+async def test_bridge_sends_client_tool_input_schema_as_declared() -> None:
+    """A bridged client tool's schema reaches the Anthropic API unchanged."""
+    import json
+
+    import httpx2
+
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.anthropic_api_impl import (
+        inspect_anthropic_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model import get_model
+
+    model_name = "claude-sonnet-4-5"
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=_sse_text_reply(model_name),
+        )
+
+    model = get_model(
+        f"anthropic/{model_name}",
+        api_key="test-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        memoize=False,
+    )
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]), model=str(model)
+    )
+    bridge.model_aliases = {model_name: model}
+    await inspect_anthropic_api_request_impl(
+        json_data={
+            "model": model_name,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "name": "fetch",
+                    "description": "d",
+                    "input_schema": CLIENT_TOOL_SCHEMA,
+                }
+            ],
+        },
+        headers=None,
+        web_search=None,
+        code_execution=None,
+        bridge=bridge,
+    )
+
+    assert len(requests) == 1
+    [tool] = requests[0]["tools"]
+    assert tool["name"] == "fetch"
+    assert tool["input_schema"] == CLIENT_TOOL_SCHEMA
+
+
+def test_tool_params_prefer_client_input_schema() -> None:
+    """A bridged tool sends the client's schema; other tools send ToolParams."""
+    from inspect_ai.model._generate_config import GenerateConfig
+    from inspect_ai.tool._tool_params import ToolParams
+    from inspect_ai.util._json import json_schema_dump
+
+    [bridged] = tools_from_anthropic_tools(
+        [{"name": "fetch", "description": "d", "input_schema": CLIENT_TOOL_SCHEMA}],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(bridged, ToolInfo)
+    plain = ToolInfo(
+        name="fetch",
+        description="d",
+        parameters=ToolParams.model_validate(CLIENT_TOOL_SCHEMA),
+    )
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [bridged_param] = api.tool_params_for_tool_info(bridged, GenerateConfig())
+    [plain_param] = api.tool_params_for_tool_info(plain, GenerateConfig())
+    assert cast(Any, bridged_param)["input_schema"] == CLIENT_TOOL_SCHEMA
+    assert cast(Any, plain_param)["input_schema"] == json_schema_dump(plain.parameters)

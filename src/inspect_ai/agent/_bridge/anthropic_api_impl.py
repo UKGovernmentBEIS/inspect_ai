@@ -53,6 +53,7 @@ from inspect_ai.model._model_output import ModelUsage, StopReason
 from inspect_ai.model._providers._anthropic_citations import to_inspect_citation
 from inspect_ai.model._providers.anthropic import (
     _WEB_SEARCH_TOOL_TYPES,
+    ANTHROPIC_INPUT_SCHEMA,
     AnthropicAPI,
     ToolParamDef,
     advisor_tool_info,
@@ -418,6 +419,9 @@ def tools_from_anthropic_tools(
                     parameters=ToolParams.model_validate(
                         anthropic_tool["input_schema"]
                     ),
+                    options={
+                        ANTHROPIC_INPUT_SCHEMA: dict(anthropic_tool["input_schema"])
+                    },
                 )
             )
         elif is_text_editor_tool(anthropic_tool):
