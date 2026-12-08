@@ -127,7 +127,7 @@ $ export INSPECT_CACHE_DIR=/tmp/inspect-cache
 
 ### Cache Entries
 
-Each cache entry is a JSON Lines file named `<key>.jsonl` in a directory for its model. The first line is a header with the format version, the cache key and the expiry time. The second line is the model output as JSON. Reading the cache only parses JSON, so it never runs code.
+Each cache entry is a JSON Lines file named `<key>.jsonl` in a directory for its model. On Windows, characters that a Windows file name cannot contain, such as the `:` in `ollama/llama3.1:8b`, are percent-encoded in that directory's name (`llama3.1%3A8b`), and so is `%`. The first line is a header with the format version, the cache key and the expiry time. The second line is the model output as JSON. Reading the cache only parses JSON, so it never runs code.
 
 An output that would not read back unchanged from JSON is not cached, and Inspect logs a warning. This includes tool call arguments holding values that JSON stores in another form (such as dates or objects), and outputs that cannot be serialized to JSON. Such outputs call the model every time.
 
