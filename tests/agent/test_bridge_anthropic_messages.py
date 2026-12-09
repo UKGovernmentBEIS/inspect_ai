@@ -553,3 +553,141 @@ async def test_user_and_tool_result_multiple_internal_blocks(tool_result: bool) 
         ContentText(text="first", internal={"a": 1}),
         ContentText(text="second", internal={"b": 2}),
     ]
+
+
+# --- reasoning and empty text survive the client's echo (#6448) -------------
+
+
+async def _bridge_response_blocks(
+    monkeypatch: pytest.MonkeyPatch, output_message: ChatMessageAssistant
+) -> list[dict[str, Any]]:
+    """Run the impl with `output_message` as the model output; return its blocks."""
+    import inspect_ai.agent._bridge.anthropic_api_impl as impl
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._model_output import ChatCompletionChoice, ModelOutput
+
+    async def generate(*args: Any, **kwargs: Any) -> Any:
+        output = ModelOutput(
+            model="mockllm/model",
+            choices=[ChatCompletionChoice(message=output_message, stop_reason="stop")],
+        )
+        return output, None
+
+    monkeypatch.setattr(impl, "bridge_generate", generate)
+    bridge = AgentBridge(state=AgentState(messages=[]), allow_client_model_names=True)
+    response = await impl.inspect_anthropic_api_request_impl(
+        {
+            "model": "mockllm/model",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+        headers=None,
+        web_search=None,
+        code_execution=None,
+        bridge=bridge,
+    )
+    return [
+        block.model_dump(mode="json", exclude_none=True) for block in response.content
+    ]
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        pytest.param(
+            {"reasoning": "Check the file first.", "internal": "reasoning_content"},
+            id="reasoning_content",
+        ),
+        pytest.param(
+            {"reasoning": "Plan it.", "signature": 'sig "quoted"'},
+            id="signature",
+        ),
+        pytest.param(
+            {"reasoning": "hidden", "redacted": True},
+            id="redacted-without-signature",
+        ),
+    ],
+)
+async def test_bridge_reasoning_round_trips_through_client_echo(
+    monkeypatch: pytest.MonkeyPatch, reasoning: dict[str, Any]
+) -> None:
+    """Non-Anthropic reasoning and empty text come back as they went out."""
+    from inspect_ai._util.content import ContentReasoning, ContentText
+
+    original = ChatMessageAssistant(
+        content=[ContentReasoning(**reasoning), ContentText(text="")]
+    )
+    blocks = await _bridge_response_blocks(monkeypatch, original)
+    assert all(block["type"] == "text" for block in blocks)
+
+    [echoed] = await messages_from_anthropic_input(
+        [{"role": "assistant", "content": cast(Any, blocks)}], tools=[]
+    )
+    assert echoed.content == original.content
+
+
+async def test_bridge_echo_splits_think_tag_from_surrounding_text() -> None:
+    """Text around a `<think>` tag in one block becomes separate text items."""
+    from inspect_ai._util.content import ContentReasoning, ContentText
+
+    [message] = await messages_from_anthropic_input(
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "before\n<think>\nr\n</think>\nafter"},
+                    {"type": "text", "text": "plain"},
+                ],
+            }
+        ],
+        tools=[],
+    )
+    assert message.content == [
+        ContentText(text="before"),
+        ContentReasoning(reasoning="r"),
+        ContentText(text="after"),
+        ContentText(text="plain"),
+    ]
+
+
+async def test_bridge_echo_restores_only_an_exact_no_content_block() -> None:
+    """A `NO_CONTENT` block before a tool call becomes empty text; other text stays."""
+    from inspect_ai._util.content import ContentText
+
+    [message] = await messages_from_anthropic_input(
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "(no content)"},
+                    {"type": "text", "text": "It said (no content)."},
+                    {
+                        "type": "tool_use",
+                        "id": "call_1",
+                        "name": "bash",
+                        "input": {"cmd": "ls"},
+                    },
+                ],
+            }
+        ],
+        tools=[],
+    )
+    assert isinstance(message, ChatMessageAssistant)
+    assert message.content == [
+        ContentText(text=""),
+        ContentText(text="It said (no content)."),
+    ]
+    assert [call.function for call in message.tool_calls or []] == ["bash"]
+
+
+async def test_reasoning_without_thinking_block_stays_plain_text_for_anthropic() -> (
+    None
+):
+    """Outside the bridge, foreign reasoning is still sent to Claude as plain text."""
+    from inspect_ai._util.content import ContentReasoning
+
+    reasoning = ContentReasoning(reasoning="thought", internal="reasoning_content")
+    assert await message_block_params(reasoning) == [
+        {"type": "text", "text": "<think>thought</think>"}
+    ]
