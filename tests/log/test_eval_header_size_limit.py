@@ -4,21 +4,28 @@ Headers are read whole into memory, so without a limit a small crafted
 `.eval` file could exhaust memory when it is opened or listed.
 """
 
+import struct
 import tracemalloc
 import zlib
 from pathlib import Path
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import pytest
 import zstandard
 
 from inspect_ai._util.compression import DecompressedSizeError, decompress_bytes
 from inspect_ai._util.zip_common import ZipCompressionMethod
-from inspect_ai.log import read_eval_log
-from inspect_ai.log._recorders.eval import MAX_HEADER_SIZE_ENV
+from inspect_ai._util.zipfile import read_zip_member_bounded, zipfile_compress_kwargs
+from inspect_ai.log import EvalConfig, EvalDataset, EvalPlan, EvalSpec, read_eval_log
+from inspect_ai.log._recorders.eval import MAX_HEADER_SIZE_ENV, LogStart
 
 MIB = 1024 * 1024
+
+_ZSTD_MEMBER: dict[str, Any] = {
+    "compress_type": zipfile_compress_kwargs["compression"],
+    "compresslevel": zipfile_compress_kwargs["compresslevel"],
+}
 
 
 def _write_log(path: Path, member: str, padding_mib: int) -> Path:
@@ -138,3 +145,112 @@ def test_stored_log_header_over_limit_is_refused(
 
     with pytest.raises(ValueError, match=MAX_HEADER_SIZE_ENV):
         read_eval_log(str(log_file), header_only=True)
+
+
+_START_JSON = LogStart(
+    version=2,
+    eval=EvalSpec(
+        created="2026-01-01T00:00:00+00:00",
+        task="task",
+        dataset=EvalDataset(),
+        model="mockllm/model",
+        config=EvalConfig(),
+    ),
+    plan=EvalPlan(),
+).model_dump_json(exclude_none=True)
+
+
+def _understate_size(path: Path, member: str, prefix: bytes) -> None:
+    """Rewrite `member`'s declared size and CRC to those of a prefix of it."""
+    raw = bytearray(path.read_bytes())
+    with ZipFile(path) as zip:
+        info = zip.getinfo(member)
+    name = member.encode()
+    declared = struct.pack("<LLL", zlib.crc32(prefix), info.compress_size, len(prefix))
+    # local file header: crc, compressed size, size are at offset 14
+    raw[info.header_offset + 14 : info.header_offset + 26] = declared
+    # central directory header: the same three fields are at offset 16
+    central = raw.rindex(b"PK\x01\x02", 0, raw.rindex(name))
+    raw[central + 16 : central + 28] = declared
+    path.write_bytes(bytes(raw))
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["header.json", "_journal/start.json", "_journal/config_updates/1.json"],
+)
+@pytest.mark.parametrize("source", ["path", "stream"])
+def test_zstd_header_that_understates_its_size_is_not_expanded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str, source: str
+) -> None:
+    # the archive declares the size and CRC of a short valid JSON prefix of a
+    # member that expands to 32 MiB
+    monkeypatch.setenv(MAX_HEADER_SIZE_ENV, str(MIB))
+    log_file = tmp_path / "bomb.eval"
+    prefix = b"{}"
+    with ZipFile(log_file, "w", **zipfile_compress_kwargs) as zip:
+        if member.startswith("_journal/config_updates"):
+            zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr(member, prefix + b" " * (32 * MIB))
+    _understate_size(log_file, member, prefix)
+    assert log_file.stat().st_size < 64 * 1024
+    with ZipFile(log_file) as zip:
+        assert zip.getinfo(member).file_size == len(prefix)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match=MAX_HEADER_SIZE_ENV):
+            if source == "path":
+                read_eval_log(str(log_file), header_only=True)
+            else:
+                with open(log_file, "rb") as f:
+                    read_eval_log(f, header_only=True)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 16 * MIB
+
+
+def test_bounded_member_read_returns_a_member_within_the_limit(
+    tmp_path: Path,
+) -> None:
+    data = b'{"padding":"' + b"A" * MIB + b'"}'
+    path = tmp_path / "members.zip"
+    with ZipFile(path, "w") as zip:
+        zip.writestr("stored.json", data, compress_type=ZIP_STORED)
+        zip.writestr("deflate.json", data, compress_type=ZIP_DEFLATED)
+        zip.writestr("zstd.json", data, **_ZSTD_MEMBER)
+
+    with ZipFile(path) as zip:
+        for name in zip.namelist():
+            assert read_zip_member_bounded(zip, name, len(data)) == data
+            with pytest.raises(DecompressedSizeError):
+                read_zip_member_bounded(zip, name, len(data) - 1)
+            # other reads of the archive are unaffected
+            assert zip.read(name) == data
+
+
+def test_bounded_member_read_refuses_data_that_does_not_match_its_crc(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "members.zip"
+    with ZipFile(path, "w", compression=ZIP_STORED) as zip:
+        zip.writestr("header.json", b'{"a": 1}')
+    raw = path.read_bytes().replace(b'{"a": 1}', b'{"a": 2}', 1)
+    path.write_bytes(raw)
+
+    with ZipFile(path) as zip:
+        with pytest.raises(BadZipFile):
+            read_zip_member_bounded(zip, "header.json", MIB)
+
+
+def test_multi_frame_zstd_is_read_whole_within_the_limit() -> None:
+    compressor = zstandard.ZstdCompressor()
+    frames = compressor.compress(b"A" * MIB) + compressor.compress(b"B" * MIB)
+
+    data = decompress_bytes(frames, ZipCompressionMethod.ZSTD, max_size=2 * MIB)
+
+    assert data == b"A" * MIB + b"B" * MIB
+    with pytest.raises(DecompressedSizeError):
+        decompress_bytes(frames, ZipCompressionMethod.ZSTD, max_size=2 * MIB - 1)

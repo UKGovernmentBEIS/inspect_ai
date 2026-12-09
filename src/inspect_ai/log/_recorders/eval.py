@@ -75,6 +75,7 @@ from inspect_ai._util.zip_common import ZipEntry
 from inspect_ai._util.zipfile import (
     compact_zip,
     copy_live_members,
+    read_zip_member_bounded,
     zip_dead_bytes,
     zip_needs_rewrite,
     zipfile_compress_kwargs,
@@ -2193,14 +2194,10 @@ async def _read_header_member_json(
 
 def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
     max_size = _max_header_size()
-    if zip.getinfo(member).file_size > max_size:
-        raise _header_too_large_error(member, max_size)
-    with zip.open(member, "r") as f:
-        # the declared size is not trusted: stop reading once past the limit
-        data = f.read(max_size + 1)
-    if len(data) > max_size:
-        raise _header_too_large_error(member, max_size)
-    return json.loads(data)
+    try:
+        return json.loads(read_zip_member_bounded(zip, member, max_size))
+    except DecompressedSizeError:
+        raise _header_too_large_error(member, max_size) from None
 
 
 async def _read_header_async(

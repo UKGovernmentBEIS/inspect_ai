@@ -14,15 +14,20 @@ frame well under that threshold.
 from __future__ import annotations
 
 import logging
+import struct
 import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 import anyio
 import anyio.from_thread
+
+from .compression import DecompressedSizeError, decompress_bytes
+from .zip_common import ZipCompressionMethod
 
 if TYPE_CHECKING:
     import zstandard
@@ -220,6 +225,53 @@ _install_multiframe_patches()
 
 
 __all__ = ["zipfile_compress_kwargs"]
+
+
+# size of a ZIP local file header, before its file name and extra field
+_LOCAL_HEADER_SIZE = 30
+
+
+def read_zip_member_bounded(zip: zipfile.ZipFile, member: str, max_size: int) -> bytes:
+    """Read a member whole, decompressing no more than `max_size` bytes.
+
+    `ZipFile.open(member).read(n)` does not bound decompression: the zstd
+    decompressor (`_MultiFrameZstdDecompressObj`) expands all the input it is
+    given, and the result is then cut to the size the archive declares. So this
+    reads the member's compressed bytes and decompresses them with a limit.
+
+    Raises:
+        DecompressedSizeError: The member is larger than `max_size`, whatever
+            size the archive declares for it.
+        zipfile.BadZipFile: The member's data doesn't match the size or CRC
+            the archive declares.
+    """
+    info = zip.getinfo(member)
+    if info.file_size > max_size:
+        raise DecompressedSizeError(max_size)
+    fp = zip.fp
+    if fp is None:
+        raise ValueError("Attempt to read from a ZIP archive that is closed.")
+    try:
+        method = ZipCompressionMethod(info.compress_type)
+    except ValueError:
+        raise NotImplementedError(
+            f"Unsupported compression method: {info.compress_type}"
+        ) from None
+
+    # the local header's name and extra field lengths (which can differ from
+    # the central directory's) give the offset of the member's data
+    fp.seek(info.header_offset)
+    local_header = fp.read(_LOCAL_HEADER_SIZE)
+    if len(local_header) != _LOCAL_HEADER_SIZE or local_header[:4] != b"PK\x03\x04":
+        raise zipfile.BadZipFile(f"Bad local file header for '{member}'")
+    name_length, extra_length = struct.unpack("<2H", local_header[26:30])
+    fp.seek(name_length + extra_length, 1)
+    compressed = fp.read(info.compress_size)
+
+    data = decompress_bytes(compressed, method, max_size)
+    if len(data) != info.file_size or zlib.crc32(data) != info.CRC:
+        raise zipfile.BadZipFile(f"Bad size or CRC-32 for '{member}'")
+    return data
 
 
 # ---------------------------------------------------------------------------

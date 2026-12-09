@@ -329,7 +329,10 @@ def decompress_bytes(
             raise zlib.error("Error -5 while decompressing data: incomplete stream")
         return output
     elif method == ZipCompressionMethod.ZSTD:
-        reader = zstandard.ZstdDecompressor().stream_reader(data)
+        # across frames: members over 200 MiB are written as several frames
+        reader = zstandard.ZstdDecompressor().stream_reader(
+            data, read_across_frames=True
+        )
         chunks: list[bytes] = []
         remaining = max_size + 1
         while remaining > 0:
