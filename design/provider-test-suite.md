@@ -20,7 +20,8 @@ provider's published examples where neither exists yet. Every
 gap, a tracked missing fixture or a recorded "does not apply", and the
 suite fails when a cell is none of these. So when a bug found for
 one provider is a new kind of case, its fix adds a scenario row, and every
-other provider must then cover it or record why not.
+other adapter must then cover it, in each streaming mode both declare, or
+record why not.
 
 The suite lives in `tests/model/provider_suite/`; its README is the
 contributor guide (fixture format, capture, incident and refresh
@@ -372,7 +373,8 @@ When the scheduled live run or a user hits a provider failure, the fix adds
 the failing response as a fixture on the provider's wire. If a scenario
 covers the case, that cell fails before the fix and passes after it. If none
 does, the fix adds a scenario row with its expected result, and
-`test_matrix_is_complete` fails for every other adapter until each has a
+`test_matrix_is_complete` fails for every other adapter's cells in the row
+(the modes the row and that adapter both declare) until each has a
 fixture (with a gap entry if it fails today), a missing entry under the
 row's tracking issue, or a "does not apply" reason. The fix need not capture
 fixtures for every provider.
