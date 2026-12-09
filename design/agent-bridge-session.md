@@ -73,6 +73,9 @@ Non-goals:
   included).
 - Limit scopes opened by the transport around handler calls; they are
   refused (see [Limits](#limits)).
+- Custom transports under a tamper-evident log store; a session refuses to
+  start while one is active (see
+  [Compatibility and migration](#compatibility-and-migration)).
 - Calling handlers from another thread or event loop.
 
 ## Current behaviour
@@ -101,7 +104,12 @@ Transport-independent (`ai/agent/_bridge/sandbox/bridge.py`,
 `sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py`):
 
 - Refuses bridged tools under a tamper-evident store
-  (`sample_record_writer().check_supported`).
+  (`sample_record_writer().check_supported`). The in-process
+  `agent_bridge()` is refused there outright (`in_process_bridge=True`),
+  because an in-process agent runs its own tools outside `execute_tools()`
+  and the boundary records the store relies on (see
+  [tamper-evident-logs-findings.md](tamper-evident-logs-findings.md#supported-setups) and
+  [Supported Setups](../docs/tamper-evident-logs.qmd#supported-setups)).
 - Resolves the withheld-by-default capabilities (`resolve_bridge_web_search`,
   `resolve_bridge_code_execution`, `client_mcp_servers`), and constructs the
   `SandboxAgentBridge`, whose `AgentBridge` base keeps
@@ -242,8 +250,13 @@ The parameters are `sandbox_agent_bridge()`'s minus `sandbox`, `port`,
 meaning. `AgentBridgeSession` instances are made only by
 `agent_bridge_session()`.
 
-`headers` are the client's request headers; the session forwards only what
-`forward_client_headers` allows, as the sandbox bridge does. The Google
+`headers` are the client's request headers, one string value per name,
+as any `Mapping[str, str]` (a `dict`, or a web framework's header mapping
+such as `httpx.Headers`); every such mapping gets the same allowlist
+filtering and forwarding as a `dict`, so the session forwards only what
+`forward_client_headers` allows, as the sandbox bridge does. (The reused
+`filter_sandbox_client_headers()` drops any input that is not a `dict`
+today, so the session normalizes the mapping first.) The Google
 handler takes the model name the client put in the URL path and forwards
 no headers, as today.
 
@@ -292,8 +305,8 @@ A handler raises only:
 
 - `RuntimeError` for misuse, before doing any work: a handler awaited after
   the session closed, from a task whose active sample is not the one the
-  session was entered in, or inside a limit scope entered within the
-  session block (see [Limits](#limits)).
+  session was entered in, or with active limits other than those active
+  when the session was entered (see [Limits](#limits)).
 - Cancellation, when the caller's scope is cancelled.
 
 So a transport needs no knowledge of Inspect's exception types: it relays
@@ -375,29 +388,39 @@ it as for a native agent. This is `_error_after_unwind`'s rule today, moved
 into the session.
 
 That rule only reaches owners whose scopes are still open when the block
-exits, so the session refuses the others: a handler awaited inside a limit
-scope (any kind) entered within the session block raises `RuntimeError`
-before doing any work, saying that limits for a bridged agent are set
-around the session. A transport that wants per-request limits applies them
-as its own checks before calling the handler. Mechanism: the session opens
-a limit scope marker (`limit_scope_marker()`) around its block, and a
-handler checks whether the innermost active limit of each kind carries it,
-as native tool calls already decide which limits a call owns
-(`entered_inside()`).
+exits, so a handler runs only under the limits the session was entered
+under. At entry the session records the innermost active limit of each
+kind (token, cost, message, turn, time, working), none included; a handler
+call whose innermost active limit of any kind is not the recorded one
+raises `RuntimeError` before doing any work, saying that limits for a
+bridged agent are set around the session. This holds whatever task or
+listener the call comes through: a limit scope the transport opened around
+the call is refused, and so is a call from a task started before the
+session (say, a listener's) that lacks the session's limits, which would
+not apply to it. A transport that wants per-request limits applies them as
+its own checks before calling the handler. A limit entered inside the
+session and closed before the call is not detected, and needs not be: it
+was never active around the call, so nothing can keep it. Mechanism: each
+limit kind's tree already holds its innermost node in the context
+(`_Tree.get()` in `ai/util/_limit.py`); the check compares those six nodes
+by identity.
 
 ### Ownership
 
 | Work | Owner |
 |---|---|
 | Model routing, header and media rules, withheld capabilities, translation, filters, approval, grants, limits, recording, tracked state, checkpointing | Session (the existing `AgentBridge`/`SandboxAgentBridge` code and the bridge's `util` and per-API modules) |
-| Error bodies per API, failure monitor (requested failures and terminations), kept limits at exit, the misuse checks on each call | Session (new module `ai/agent/_bridge/session.py`) |
+| Error bodies per API, failure monitor (requested failures and terminations), kept limits at exit, the misuse checks on each call, the refusal under a tamper-evident store | Session (new module `ai/agent/_bridge/session.py`) |
 | Receiving requests, request format checks, authentication, size, rate, concurrency and timeout limits, SSE, owning and joining its handler tasks, process supervision, cleanup | Transport |
 
 `sandbox_agent_bridge()` becomes `agent_bridge_session()` plus the
 sandbox transport in `ai/agent/_bridge/sandbox/`: tool injection,
 `sandbox_service()`, the proxy and its monitors, the identity-scope wait,
-the tamper-evident store check, bridged tools (`list_tools`, `call_tool`,
-`mcp_server_configs`), which the session holds privately for it. Its `SandboxAgentBridge` keeps every public
+the tamper-evident store check for bridged tools, bridged tools
+(`list_tools`, `call_tool`, `mcp_server_configs`), which the session holds
+privately for it. The sandbox transport enters the session through its
+private path, which skips the public session's store refusal, so
+`sandbox_agent_bridge()` keeps working under the store as today. Its `SandboxAgentBridge` keeps every public
 attribute (`state`, `port`, `mcp_server_configs`, `bridged_tools`), and the
 service keeps the RPC result format the shipped proxy reads
 (`PROVIDER_ERROR_KEY` payloads, RPC errors for tool failures): the sandbox
@@ -416,9 +439,10 @@ attributes and the proxy's wire format stay.
   uses the same monitor, which must let a termination replace an earlier
   requested failure (`request_fail` keeps the first error today).
 - Error bodies: three small functions mirrored from the proxy.
-- Misuse checks: compare `sample_active()` with the one at entry, a closed
-  flag, and the innermost limit of each kind against the session's limit
-  scope marker, all existing mechanisms.
+- Misuse checks: compare `sample_active()` and the innermost limit of
+  each kind with those recorded at entry, and a closed flag, all from
+  existing state.
+- Tamper-evident store: one `check_supported` call at session entry.
 
 ## Alternatives considered
 
@@ -446,6 +470,12 @@ transport's `apply_limits()` sees it. It adds a raise transports must
 handle, and a limit error mixing local and outer limits would need
 splitting between two owners. No transport needs per-request Inspect
 limits, so the session refuses the case instead.
+
+**Support custom transports under the tamper-evident store.** It would keep
+the store available to sandboxed custom clients, but the session would need
+a transport contract saying where the agent runs, enforcing the store's
+refusal of in-process agents. That is interface and obligations beyond a
+model-only session, for a combination no transport uses yet.
 
 **Copy the proxy's required-field checks into the session.** Tidier 400
 messages for transports that skip format checks, at the cost of three more
@@ -483,8 +513,15 @@ No migration required.
   `ModelEvent`, `ApprovalEvent` and `ToolEvent`s and tracks the same
   checkpoint keys (`bridge_messages`, `bridge_output`,
   `bridge_message_ids`). No viewer type changes.
-- Tamper-evident stores: `sandbox_agent_bridge()` refuses `bridged_tools`
-  as today; the session has no bridged tools to refuse.
+- Tamper-evident stores: `agent_bridge_session()` refuses to start while
+  the store is active, with the store's `PrerequisiteError`, as
+  `agent_bridge()` is refused (decision: Ransom, 2026-12-09). A session can
+  serve an agent that runs its own tools in-process, outside the records
+  the store relies on, and nothing in the session can tell where its
+  transport's agent runs; supporting the store would need a transport
+  contract for that. Adding support later is additive.
+  `sandbox_agent_bridge()` keeps its store support, refusing only
+  `bridged_tools`, as today.
 
 ## Security
 
@@ -539,9 +576,15 @@ CI does not run; they are run locally with `--runslow --runapi` as
 AGENTS.md's gated-test table says for agent code. `--runapi` is needed
 as well as the provider credentials: without it the live-provider cases
 (such as the live host-ID tests in `test_bridge_approval.py`) are skipped
-even with `--runslow`, and some cases need an OpenAI or Anthropic key. The CI `log` slow-test area runs on changes under
-`src/inspect_ai/agent/_bridge/sandbox/` and exercises a
-`sandbox_agent_bridge()` in Docker. No new job or secret.
+even with `--runslow`, and some cases need an OpenAI or Anthropic key.
+
+The CI `log` slow-test area exercises a `sandbox_agent_bridge()` in
+Docker and runs on changes under `src/inspect_ai/agent/_bridge/sandbox/`.
+The shared processing moves out of that directory, so the area's path
+filter in `.github/workflows/build.yml` gains the new session and error
+modules (`src/inspect_ai/agent/_bridge/session.py`,
+`src/inspect_ai/agent/_bridge/_errors.py`), and a change to them runs the
+same Docker coverage. No new job or secret.
 
 ## Implementation plan
 
@@ -552,12 +595,14 @@ even with `--runslow`, and some cases need an OpenAI or Anthropic key. The CI `l
    the transport-independent generate methods and `_forward_provider_errors`
    out of `sandbox/service.py`. Rebuild `sandbox_agent_bridge()` on it,
    keeping bridged tools and the tamper-evident check on the sandbox side.
-   Files: `ai/agent/_bridge/session.py`, `sandbox/bridge.py`,
+   Add `session.py` and `_errors.py` to the `log` slow-test area's path
+   filter. Files: `ai/agent/_bridge/session.py`, `sandbox/bridge.py`,
    `sandbox/service.py`, `sandbox/types.py`, `sandbox/host_tool.py` as
-   needed.
+   needed, `.github/workflows/build.yml`.
 2. **Public handlers and responses.** Add `AgentBridgeSession`,
-   `AgentBridgeResponse`, the misuse checks, the termination route through
-   the failure monitor, and the per-API error bodies
+   `AgentBridgeResponse`, the misuse checks, the refusal under a
+   tamper-evident store, header mapping normalization, the termination
+   route through the failure monitor, and the per-API error bodies
    (`ai/agent/_bridge/_errors.py`), and export the three names from
    `inspect_ai/agent/__init__.py`.
 3. **Docs.** A "Custom transports" section in `docs/agent-bridge.qmd`
