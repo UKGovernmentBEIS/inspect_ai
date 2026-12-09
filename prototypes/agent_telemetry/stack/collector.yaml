@@ -1,0 +1,34 @@
+# Traces go to Jaeger, the debug log and a file; log records go to the debug log and the file,
+# since Jaeger stores only traces. Read the file with:
+#   docker compose -f prototypes/agent_telemetry/stack/compose.yaml cp collector:/data/otel.jsonl -
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  debug:
+    verbosity: basic
+  file:
+    path: /data/otel.jsonl
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_grpc/jaeger, debug, file]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug, file]

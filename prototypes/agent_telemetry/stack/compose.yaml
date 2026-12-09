@@ -1,0 +1,33 @@
+# Telemetry stack: an OTel Collector that receives Inspect's traces and log records over OTLP, and
+# Jaeger v2 for viewing traces. Tetragon is added in phase 6.
+#
+#   docker compose -f prototypes/agent_telemetry/stack/compose.yaml up -d
+#
+# Ports are published on the Docker host's loopback interface. Lima forwards them to localhost
+# on macOS: OTLP gRPC 4317, OTLP/HTTP 4318, Jaeger UI and API 16686.
+name: agent-telemetry
+
+services:
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ["--config=/etc/otelcol/collector.yaml"]
+    # The image's default user can't write to a new named volume.
+    user: "0:0"
+    volumes:
+      - ./collector.yaml:/etc/otelcol/collector.yaml:ro
+      - collector-data:/data
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      - jaeger
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686"
+    restart: unless-stopped
+
+volumes:
+  collector-data:
