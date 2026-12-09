@@ -900,14 +900,21 @@ The messages name what was rejected:
 - the parameter: `<provider> does not support parameters:
   ['reasoning_effort']` (chat), `<model> doesn't support \`reasoning.effort\``
   (Responses);
-- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure),
+- a value: `reasoning_effort=xhigh is not supported` (OpenAI, Azure; from
+  1.110 `reasoning.effort=none is not supported` on Responses),
   ``Invalid `reasoning_effort`: 'max'`` (Gemini), `effort='xhigh' is not
-  supported` (Anthropic), and from OpenAI `Unsupported value:
-  'reasoning_effort' does not support 'max'` (chat) or `Unsupported value:
-  'max' is not supported with the 'gpt-5' model` with `param:
-  reasoning.effort` (Responses).
+  supported` (Anthropic), `does not support reasoning_effort=none`
+  (Anthropic and Bedrock; from 1.114 for a Claude model that always thinks),
+  and from OpenAI
+  `Unsupported value: 'reasoning_effort' does not support 'max'` (chat) or
+  `Unsupported value: 'max' is not supported with the 'gpt-5' model` with
+  `param: reasoning.effort` (Responses).
 
-A value rejection counts only when it names the value sent.
+A value rejection counts only when it names the value sent. OpenAI's
+Responses message does not name the parameter. LiteLLM up to 1.110 passes
+OpenAI's error JSON through in the message, and from 1.112 it sends the
+message alone and puts the parameter in the proxy error's own `param`. The
+provider reads both.
 
 **Handling** (`LiteLLMProxyAPI.generate`). On a rejection the provider records
 it for the model (per provider instance), picks the next value, and retries:

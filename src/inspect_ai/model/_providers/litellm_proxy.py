@@ -944,11 +944,13 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                 input, tools, tool_choice, config.model_copy(update=update)
             )
             output = result[0] if isinstance(result, tuple) else result
-            message = (
-                _error_message(output) if isinstance(output, BadRequestError) else None
+            message, param = (
+                (_error_message(output), output.param)
+                if isinstance(output, BadRequestError)
+                else (None, None)
             )
             rejection = (
-                rejected_effort(message, effort)
+                rejected_effort(message, effort, param)
                 if effort is not None and message is not None
                 else None
             )
