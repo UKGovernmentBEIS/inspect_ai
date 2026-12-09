@@ -7,11 +7,13 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 EVENTS_OUT="$OUT_DIR/phase1-clone-parent.jsonl"
+REGISTRATIONS_FILE="${EVENTS_OUT%.jsonl}-registrations.jsonl"
 TIMEOUT=("/usr/bin/timeout" "-k" "5s" "30s")
 
 trap remove_spike_containers EXIT
 remove_spike_containers
 build_agent_image
+start_registrations "$REGISTRATIONS_FILE"
 
 default_id="$(start_container spike-clone-parent)"
 # Docker's default seccomp profile returns ENOSYS for clone3, so clone3 also runs unconfined.

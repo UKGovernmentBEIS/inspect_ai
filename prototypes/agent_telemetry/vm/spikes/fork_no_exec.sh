@@ -7,6 +7,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 EVENTS_OUT="$OUT_DIR/phase1-fork-no-exec.jsonl"
+REGISTRATIONS_FILE="${EVENTS_OUT%.jsonl}-registrations.jsonl"
 
 # Children exit with codes 0 and 3, a grandchild with 4, and one child kills itself with SIGKILL.
 FORK_SCRIPT='
@@ -30,6 +31,7 @@ for pid in [child(0), child(3, nested=True), child(None)]:
 trap remove_spike_containers EXIT
 remove_spike_containers
 build_agent_image
+start_registrations "$REGISTRATIONS_FILE"
 container_id="$(start_container spike-fork-no-exec)"
 
 marker="$(new_marker)"

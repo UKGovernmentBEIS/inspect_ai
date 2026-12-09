@@ -1,0 +1,2 @@
+{"type":"register","marker":"be32d7fefd8954f674f03921790eace8","time":"2026-12-09T06:33:16.573815Z","sample_uuid":null,"eval_id":null,"run_id":null,"epoch":null,"span_id":null,"agent_span_id":null,"sandbox":"docker","project":null,"service":null,"exec_path":"api"}
+{"type":"exec_finished","marker":"be32d7fefd8954f674f03921790eace8","time":"2026-12-09T06:33:17.312233Z","exit_code":0,"pid":1812669,"exec_id":"b4145b8de9f3b78e87d762e25f2226f4b802df7dbc03f06013a77aba33030547","container_id":"faed6cae7e56af809adb77558cc6302a0bee49ab2f2561ba409c40a4f9784ac2","error":null}

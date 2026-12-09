@@ -65,11 +65,30 @@ new_marker() {
   od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
 }
 
+# Usage: start_registrations FILE
+# From then on, run_exec appends register and exec_finished records to FILE in the format of
+# src/inspect_ai/_telemetry/_registrations.py. Times are the VM's clock; there is no sample.
+start_registrations() {
+  REGISTRATIONS_OUT="$1"
+  mkdir -p "$(dirname "$REGISTRATIONS_OUT")"
+  : >"$REGISTRATIONS_OUT"
+}
+
+utc_now() {
+  date -u +%Y-%m-%dT%H:%M:%S.%6NZ
+}
+
 # Usage: run_exec CONTAINER_ID MARKER CMD_JSON_ARRAY
 # Runs the exec detached, waits for it to finish, and prints {ExecId, Pid, ExitCode, Running}.
 run_exec() {
   local container="$1" marker="$2" cmd="$3"
   local body exec_id inspect deadline
+  if [ -n "${REGISTRATIONS_OUT:-}" ]; then
+    jq -n -c --arg marker "$marker" --arg time "$(utc_now)" '{type: "register", marker: $marker,
+      time: $time, sample_uuid: null, eval_id: null, run_id: null, epoch: null, span_id: null,
+      agent_span_id: null, sandbox: "docker", project: null, service: null, exec_path: "api"}' \
+      >>"$REGISTRATIONS_OUT"
+  fi
   body="$(jq -n --arg marker "$marker" --argjson cmd "$cmd" \
     '{Cmd: $cmd, Env: ["INSPECT_EXEC_ID=\($marker)"], AttachStdout: false, AttachStderr: false}')"
   exec_id="$(api POST "/containers/$container/exec" "$body" | jq -r .Id)"
@@ -82,6 +101,11 @@ run_exec() {
     fi
     sleep 0.2
   done
+  if [ -n "${REGISTRATIONS_OUT:-}" ]; then
+    jq -c --arg marker "$marker" --arg time "$(utc_now)" --arg container "$container" \
+      '{type: "exec_finished", marker: $marker, time: $time, exit_code: .ExitCode, pid: .Pid,
+        exec_id: .ID, container_id: $container, error: null}' <<<"$inspect" >>"$REGISTRATIONS_OUT"
+  fi
   jq -c '{ExecId: .ID, Pid, ExitCode, Running}' <<<"$inspect"
 }
 

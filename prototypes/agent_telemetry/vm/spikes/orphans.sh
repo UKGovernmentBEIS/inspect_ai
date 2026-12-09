@@ -7,11 +7,13 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 EVENTS_OUT="$OUT_DIR/phase1-orphans.jsonl"
+REGISTRATIONS_FILE="${EVENTS_OUT%.jsonl}-registrations.jsonl"
 TIMEOUT='"/usr/bin/timeout", "-k", "5s", "30s"'
 
 trap remove_spike_containers EXIT
 remove_spike_containers
 build_agent_image
+start_registrations "$REGISTRATIONS_FILE"
 container_id="$(start_container spike-orphans)"
 
 declare -a names markers pids

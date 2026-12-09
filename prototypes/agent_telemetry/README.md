@@ -87,6 +87,7 @@ done
 - Each script builds `agent-telemetry/agent:dev` from `sandbox/`, runs its execs through the Engine API, and removes its containers on exit.
 - The scripts other than `fork_bomb.sh` print one line per Tetragon event and, for each exec, the root that rules 6.6 and 6.7 accept and whether the other processes with the exec's marker link to that root through `parent_exec_id`.
 - Events go to `/tmp/agent-telemetry/phase1-<case>.jsonl` in the VM. Copy them out with `limactl copy` as in phase 0.
+- The scripts that run execs also write `phase1-<case>-registrations.jsonl`: a `register` and an `exec_finished` record per exec in the format of Inspect's registrations, with the exec's `Pid` and container ID and no sample. The times are the VM's clock.
 - `fork_bomb.sh` reads Tetragon's metrics from `127.0.0.1:2112` in the VM, which `start_tetragon.sh` enables. It writes counter deltas, not events.
 - `clone_parent_policy.sh` loads three versions of `clone-parent.yaml` in turn with `tetra tracingpolicy add`, and leaves the checked-in version loaded. A policy added this way is lost when Tetragon restarts.
 
