@@ -1243,3 +1243,57 @@ async def test_perplexity_rejects_unsupported_tool_results(
             )
     finally:
         await provider.aclose()
+
+
+@pytest.mark.anyio
+async def test_perplexity_attribution_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PERPLEXITY_BASE_URL", raising=False)
+
+    default_provider = PerplexityAPI(model_name="sonar", api_key="test-key")
+    try:
+        assert (
+            default_provider.client.default_headers.get("X-Pplx-Integration")
+            == "inspect-ai"
+        )
+    finally:
+        await default_provider.aclose()
+
+    override_provider = PerplexityAPI(
+        model_name="sonar",
+        api_key="test-key",
+        default_headers={"x-pplx-integration": "custom-app"},
+    )
+    try:
+        matching = [
+            (k, v)
+            for k, v in override_provider.client.default_headers.items()
+            if k.lower() == "x-pplx-integration"
+        ]
+        assert matching == [("x-pplx-integration", "custom-app")]
+    finally:
+        await override_provider.aclose()
+
+    proxy_provider = PerplexityAPI(
+        model_name="sonar",
+        api_key="test-key",
+        base_url="https://proxy.example.com/v1",
+    )
+    try:
+        assert not any(
+            k.lower() == "x-pplx-integration"
+            for k in proxy_provider.client.default_headers
+        )
+    finally:
+        await proxy_provider.aclose()
+
+    monkeypatch.setenv("PERPLEXITY_BASE_URL", "https://proxy.example.com/v1")
+    env_proxy_provider = PerplexityAPI(model_name="sonar", api_key="test-key")
+    try:
+        assert not any(
+            k.lower() == "x-pplx-integration"
+            for k in env_proxy_provider.client.default_headers
+        )
+    finally:
+        await env_proxy_provider.aclose()

@@ -1,5 +1,7 @@
 from typing import Any
+from urllib.parse import urlparse
 
+from openai import AsyncOpenAI
 from openai._types import NOT_GIVEN
 from openai.types.responses import (
     Response,
@@ -92,6 +94,20 @@ class PerplexityAPI(OpenAICompatibleAPI):
             service_base_url="https://api.perplexity.ai/v1",
             **model_args,
         )
+
+    @override
+    def _create_client(self) -> AsyncOpenAI:
+        if (urlparse(self.base_url).hostname or "").lower() == "api.perplexity.ai":
+            headers = dict(self.model_args.get("default_headers") or {})
+            if not any(k.lower() == "x-pplx-integration" for k in headers):
+                headers["X-Pplx-Integration"] = "inspect-ai"
+                original_args = self.model_args
+                self.model_args = {**original_args, "default_headers": headers}
+                try:
+                    return super()._create_client()
+                finally:
+                    self.model_args = original_args
+        return super()._create_client()
 
     @override
     def service_model_name(self) -> str:
