@@ -3,7 +3,7 @@
 ## [0.3.297](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.296...0.3.297) (2026-12-09)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * **dataset:** datasets that rely on the default `FieldSpec` to read `sandbox`, `files`, or `setup` must now map those fields explicitly, and datasets read with a `FieldSpec` or a Hugging Face `eval.yaml` can no longer reference input media files outside the dataset's directory.
 * An eval whose model base URL has a credential-named query parameter (such as `?api-key=...`) can no longer be retried from its log with `eval_retry()` when the retry creates that model from the log: the log records `<redacted>` in its place, and a retry cannot take the base URL again. Run the eval again, or use an eval set; the refusal now says so. Scoring such a log with a scorer that uses the model (`inspect score`, `score()`) needs the model passed again. When a scorer was given its own model with such a base URL, `inspect score` needs the scorer given again with `--scorer`. Persisted task identifiers must be recomputed, because `TASK_IDENTIFIER_VERSION` is now 5.
