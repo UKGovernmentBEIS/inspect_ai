@@ -53,11 +53,11 @@ Inspect includes some simple built in metrics for calculating accuracy, mean, et
 
 -   `bootstrap_stderr()`
 
-    Standard deviation of a bootstrapped estimate of the mean. 1000 samples are taken by default (modify this using the `num_samples` option).
+    Standard deviation of a bootstrapped estimate of the mean. 1000 samples are taken by default (modify this using the `num_samples` option). Pass `seed=` to make the result reproducible when metrics are recomputed on the same log (by default the resampling draws from NumPy's global random state).
 
 -   `ci()`
 
-    Confidence interval for the mean, reported as a mapping with `lower` and `upper` bounds. Defaults to a 95% Student-t interval (`mean ± t · stderr`, with `n - 1` degrees of freedom, or `clusters - 1` when `cluster=` is set); pass `level=` to change the confidence level or `method="bootstrap"` for a percentile (cluster) bootstrap interval. Useful for deciding, for example, whether two models' accuracy intervals overlap. For binary scores, prefer `ci_wilson()`.
+    Confidence interval for the mean, reported as a mapping with `lower` and `upper` bounds. Defaults to a 95% Student-t interval (`mean ± t · stderr`, with `n - 1` degrees of freedom, or `clusters - 1` when `cluster=` is set); pass `level=` to change the confidence level or `method="bootstrap"` for a percentile (cluster) bootstrap interval. With `method="bootstrap"`, pass `seed=` to make the bounds reproducible. Useful for deciding, for example, whether two models' accuracy intervals overlap. For binary scores, prefer `ci_wilson()`.
 
 -   `ci_wilson()`
 

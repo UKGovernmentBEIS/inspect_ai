@@ -84,8 +84,12 @@ class BedrockFamily:
     cache_tools: bool = False
     """Whether a `cachePoint` can follow the tool definitions."""
 
-    reasoning_as_text: bool = False
-    """Whether earlier reasoning is sent back as `<think>` text."""
+    unsigned_reasoning_as_text: bool = False
+    """Whether the family signs its reasoning and rejects a block it did not sign.
+
+    Earlier reasoning with no signature of the family's goes back as `<think>`
+    text.
+    """
 
     response_schema: Literal["output_config", "text_format"] | None = None
     """Where a response schema goes.
@@ -140,7 +144,7 @@ CLAUDE = BedrockFamily(
     long_read_timeout=3600,
     prompt_cache=True,
     cache_tools=True,
-    reasoning_as_text=True,
+    unsigned_reasoning_as_text=True,
     response_schema="output_config",
 )
 CLAUDE_WITHOUT_PROMPT_CACHE = replace(CLAUDE, prompt_cache=False)

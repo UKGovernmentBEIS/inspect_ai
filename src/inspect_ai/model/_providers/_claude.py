@@ -227,8 +227,10 @@ class ThinkingBinding:
     on_bedrock: bool = False
     """Whether Bedrock offers the beta for the model.
 
-    The Claude API offers it for every model. Vertex and Foundry offer it for
-    none that has been verified.
+    AWS documents it for Fable 5.1 and 5.2, Mythos 5.2 and the 5.5 releases
+    (verified live on the 5.5 releases), and says the setting has no effect on
+    Mythos 5.1. The Claude API offers it for every model. Vertex and Foundry
+    offer it for none that has been verified.
     """
 
 
@@ -413,7 +415,7 @@ _OPUS_5 = replace(
 _OPUS_5_5 = replace(
     _CLAUDE_5,
     computer=_TOOLSET_ONLY,
-    binding=ThinkingBinding(),
+    binding=ThinkingBinding(on_bedrock=True),
     forced_tool_choice=False,
 )
 # Sonnet 5.5 rejects `disabled` and names `between_tools` (no up-front
@@ -423,16 +425,20 @@ _SONNET_5_5 = replace(
     thinking=AdaptiveOnly(Off("between_tools", "high")),
     fallback=Fallback("claude-sonnet-5"),
     computer=_TOOLSET_ONLY,
-    # the one model Bedrock has been verified to offer the beta for
     binding=ThinkingBinding(on_bedrock=True),
     forced_tool_choice=False,
 )
 _HAIKU_5_5 = replace(
-    _OPUS_5, fallback=None, computer=_TOOLSET_ONLY, binding=ThinkingBinding()
+    _OPUS_5,
+    fallback=None,
+    computer=_TOOLSET_ONLY,
+    binding=ThinkingBinding(on_bedrock=True),
 )
 # Fable 5.1 and Mythos 5.2 bind thinking blocks. Mythos 5.1 doesn't, and is
 # opted in with them. From 5.1, both lines reject a forced tool choice.
-_FABLE_5_1 = replace(_CLAUDE_5, binding=ThinkingBinding(), forced_tool_choice=False)
+_FABLE_5_1 = replace(
+    _CLAUDE_5, binding=ThinkingBinding(on_bedrock=True), forced_tool_choice=False
+)
 # Fable 5.2 rejects `computer_20251124` everywhere but Bedrock, so Foundry
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
@@ -443,8 +449,11 @@ _FABLE_5_2 = replace(
 _CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
 _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
 # a Claude 5 line this table doesn't list is assumed to bind thinking blocks,
-# and to take a forced tool choice
-_CLAUDE_5_UNLISTED = replace(_MYTHOS_5_1, forced_tool_choice=True)
+# and to take a forced tool choice. Bedrock is not assumed to offer it the
+# binding beta.
+_CLAUDE_5_UNLISTED = replace(
+    _MYTHOS_5_1, binding=ThinkingBinding(), forced_tool_choice=True
+)
 
 UNPLACED_CLAUDE_4 = _CLAUDE_4_UNLISTED
 """What the native provider assumes of a Claude 4 name whose version it can't read.
