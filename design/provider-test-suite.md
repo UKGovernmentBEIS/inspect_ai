@@ -142,7 +142,7 @@ part-way, which reaches Inspect once the SDK's retries are off.
 
 Neither variant uses a hand-built exception or a test seam in the provider:
 each adapter turns its SDK's retries off through settings the provider
-already reads (see "Adapters").
+or its SDK already reads (see "Adapters").
 
 Rows 3 and 4 test the retry path, so their fault comes before any point a
 provider can resume from natively. Resuming a stream after a protocol
@@ -402,7 +402,8 @@ list.
   gRPC library used in production, with no test seam. Apart from zeroing
   retry waits and wrapping retry reporting, no provider or SDK code is
   patched; the `inspect` variant turns SDK retries off only through
-  settings the provider already reads (see "Which layer retries"). The
+  settings the provider or its SDK already reads (see "Which layer
+  retries"). The
   suite wraps `report_http_retry` where `inspect_ai.model._model` and the
   provider HTTP hooks call it, to record each retry's kind before calling
   the real function.
