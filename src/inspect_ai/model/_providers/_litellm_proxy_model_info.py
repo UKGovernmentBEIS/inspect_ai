@@ -123,7 +123,9 @@ def proxy_aliases(
     at the proxy root (`/key/info`, not `/v1/key/info`).
 
     A proxy without a database has no virtual keys, and the master key has no
-    key record, so both have no aliases. Other failures don't raise (the
+    key record, so both have no aliases. A proxy that started without
+    reaching its configured database answers like one without a database, so
+    it is read as having no aliases too. Other failures don't raise (the
     `/model/info` fetch is the one that fails construction); they are
     reported in `error`.
     """
