@@ -21,7 +21,12 @@ from .._util import (
     resolve_shuffle,
     shuffle_choices_if_requested,
 )
-from .util import default_dataset_name, resolve_sample_files
+from .util import (
+    check_sample_input_media,
+    dataset_dir,
+    default_dataset_name,
+    resolve_sample_files,
+)
 
 
 def _reader_extension_path(json_file: str) -> str:
@@ -117,6 +122,13 @@ def json_dataset(
 
         # resolve relative file paths
         resolve_sample_files(dataset)
+
+        # input read from data (not built by a record_to_sample function) may
+        # only reference media in the dataset's directory
+        if not callable(sample_fields):
+            check_sample_input_media(
+                dataset, dataset_dir(dataset.location) if dataset.location else None
+            )
 
         # shuffle if requested
         if resolved_shuffle.enabled:

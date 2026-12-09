@@ -663,7 +663,10 @@ def test_dataset_empty_string_files_not_resolved(tmp_path: Path) -> None:
         )
         + "\n"
     )
-    sample = json_dataset(dataset_file.as_posix())[0]
+    sample = json_dataset(
+        dataset_file.as_posix(),
+        FieldSpec(sandbox="sandbox", files="files", setup="setup"),
+    )[0]
     assert sample.files == {"submission/report.md": ""}
     assert sample.setup == ""
     assert sample.sandbox is not None and sample.sandbox.config == ""
@@ -704,7 +707,9 @@ def test_dataset_nan_target_treated_as_missing() -> None:
 def test_dataset_nan_fields_treated_as_missing() -> None:
     from inspect_ai.dataset._util import record_to_sample_fn
 
-    rec2sample = record_to_sample_fn(FieldSpec())
+    rec2sample = record_to_sample_fn(
+        FieldSpec(sandbox="sandbox", files="files", setup="setup")
+    )
 
     # NaN input should raise ValueError("No input in dataset")
     with pytest.raises(ValueError, match="No input in dataset"):
@@ -1383,7 +1388,9 @@ def test_csv_well_formed_blank_row_is_still_skipped(tmp_path: Path) -> None:
     assert [sample.input for sample in dataset] == ["2+2", "3+3"]
 
 
-sample_field_spec = FieldSpec(input="input", target="label", metadata=["extra"])
+sample_field_spec = FieldSpec(
+    input="input", target="label", metadata=["extra"], sandbox="sandbox"
+)
 
 
 def data_to_sample(data: dict) -> Sample:

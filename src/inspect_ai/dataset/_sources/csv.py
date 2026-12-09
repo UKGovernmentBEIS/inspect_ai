@@ -5,6 +5,8 @@ from typing import Any, NoReturn, cast
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import absolute_file_path, file
 from inspect_ai.dataset._sources.util import (
+    check_sample_input_media,
+    dataset_dir,
     default_dataset_name,
     resolve_sample_files,
 )
@@ -151,6 +153,13 @@ def csv_dataset(
 
         # resolve relative file paths
         resolve_sample_files(dataset)
+
+        # input read from data (not built by a record_to_sample function) may
+        # only reference media in the dataset's directory
+        if not callable(sample_fields):
+            check_sample_input_media(
+                dataset, dataset_dir(dataset.location) if dataset.location else None
+            )
 
         # shuffle if requested
         if resolved_shuffle.enabled:

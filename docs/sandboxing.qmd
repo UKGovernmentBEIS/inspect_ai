@@ -199,6 +199,10 @@ The value of the `dict` can be either the file contents, a file path, or a base6
 
 If there is a Sample `setup` bash script it will be executed within the default sandbox environment after any Sample `files` are copied into the environment. The `setup` field can be either the script contents, a file path containing the script, or a base64 encoded [Data URL](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/Data_URLs).
 
+### Samples Read from Datasets
+
+When samples are read from a data file (e.g. `json_dataset()`, `csv_dataset()`, or `hf_dataset()`), their `sandbox`, `files` and `setup` fields are ignored unless you name them in a `FieldSpec` (e.g. `FieldSpec(sandbox="sandbox", files="files", setup="setup")`). These fields can run code and read files on the host, so mapping them means you trust the dataset as you would your task code. See [Sandbox Fields](datasets.qmd#sandbox-fields) for details.
+
 ## Docker Configuration {#sec-docker-configuration}
 
 ### Installation

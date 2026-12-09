@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import numbers
 import sys
@@ -25,6 +26,8 @@ from ._dataset import (
     Sample,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def normalise_sample_id(id: str | int | None) -> str:
     if isinstance(id, str) and id.isdigit():
@@ -46,6 +49,38 @@ def record_to_sample_fn(
         sample_fields = FieldSpec()
 
     if isinstance(sample_fields, FieldSpec):
+        # fields that are only read when the field spec names them
+        opt_in_fields = {
+            name: getattr(sample_fields, name) for name in ("sandbox", "files", "setup")
+        }
+        warned = False
+
+        def warn_unmapped_sandbox_fields(record: DatasetRecord) -> None:
+            # warn (once per dataset) about fields that would have been read
+            # by default in earlier versions and are now ignored
+            nonlocal warned
+            if warned:
+                return
+            mapped = set(opt_in_fields.values())
+            unmapped = [
+                name
+                for name, field_name in opt_in_fields.items()
+                if field_name is None
+                and name not in mapped
+                and not is_none_or_nan(record.get(name))
+                and record.get(name) != ""
+            ]
+            if unmapped:
+                warned = True
+                names = ", ".join(f"'{name}'" for name in unmapped)
+                spec = ", ".join(f'{name}="{name}"' for name in unmapped)
+                logger.warning(
+                    f"Dataset records have {names} field(s) that are not being "
+                    "read. Sample sandbox, files, and setup are no longer read "
+                    "from datasets by default (they can run code and read files "
+                    "on the host). If you trust this dataset, read them with "
+                    f"sample_fields=FieldSpec({spec})."
+                )
 
         def record_to_sample(record: DatasetRecord) -> Sample:
             # collect metadata if specified
@@ -101,6 +136,11 @@ def record_to_sample_fn(
                     raise
                 raise ValueError(f"Sample {sample_id!r}: {ex}") from ex
 
+            # sandbox, files, and setup are only read when the field spec names
+            # them (they can run code and read host files, so a dataset can't
+            # provide them unless the task author opts in)
+            warn_unmapped_sandbox_fields(record)
+
             # return sample
             return Sample(
                 input=read_input(record.get(sample_fields.input)),
@@ -111,9 +151,15 @@ def record_to_sample_fn(
                 if sample_fields.description is not None
                 else None,
                 metadata=metadata,
-                sandbox=read_sandbox(record.get(sample_fields.sandbox)),
-                files=read_files(record.get(sample_fields.files)),
-                setup=read_setup(record.get(sample_fields.setup)),
+                sandbox=read_sandbox(record.get(sample_fields.sandbox))
+                if sample_fields.sandbox is not None
+                else None,
+                files=read_files(record.get(sample_fields.files))
+                if sample_fields.files is not None
+                else None,
+                setup=read_setup(record.get(sample_fields.setup))
+                if sample_fields.setup is not None
+                else None,
                 checkpoint=read_checkpoint(record.get(sample_fields.checkpoint))
                 if sample_fields.checkpoint is not None
                 else None,
