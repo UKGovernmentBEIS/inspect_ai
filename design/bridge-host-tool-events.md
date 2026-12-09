@@ -393,10 +393,10 @@ decisive leaf (`decisive_tool_exception()`) and classified with
   see Termination.)
 - **Limit.** A `LimitExceededError` that decides the outcome, bare or as a
   group's decisive leaf, is recorded as the mapped `limit` error and raised as
-  a `ToolError` with the primary limit's message (chained from the original);
-  several limits in a group decide as one combined error. It does not reach
-  the service dispatcher's limit branch, which would end the sample, so the
-  agent's model reads it as a tool error. A limit the call does not own is
+  a `ToolError` with the mapped message for the primary limit (chained from
+  the original); several limits in a group decide as one combined error. It
+  does not reach the service dispatcher's limit branch, which would end the
+  sample, so the agent's model reads it as a tool error. A limit the call does not own is
   also kept by the bridge. Which limits a call owns, and what a kept limit
   does until the agent unwinds, are in
   [limit-handling.md](limit-handling.md#the-sandbox-bridge). A limit with a
