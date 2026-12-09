@@ -15,6 +15,7 @@ from inspect_ai.scorer import (
     value_to_float,
 )
 from inspect_ai.scorer._metric import SampleScore
+from inspect_ai.scorer._metrics.krippendorff import KrippendorffLevel
 from inspect_ai.solver import TaskState
 
 
@@ -167,6 +168,23 @@ def test_krippendorff_ordinal_text_without_to_float_raises():
         alpha(_sample_scores([["low", "low"], ["high", "high"]]))
 
 
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [["C", "C"], ["I", "P"], ["P", "P"], ["N", "C"]],
+        [["1", "2"], ["4", "4"], ["5", "3.5"]],
+        [["yes", "no"], ["True", "true"], ["no", "false"]],
+    ],
+)
+def test_krippendorff_known_string_labels_use_value_to_float(
+    level: KrippendorffLevel, data: list[list[str]]
+):
+    expected = krippendorff_alpha(level=level, to_float=value_to_float())
+    actual = krippendorff_alpha(level=level)
+    assert actual(_sample_scores(data)) == expected(_sample_scores(data))
+
+
 # ---------------------------------------------------------------------------
 # footgun mitigations
 # ---------------------------------------------------------------------------
@@ -257,6 +275,40 @@ def test_krippendorff_panel_with_epochs_and_unscored_judge(epochs: int | Epochs)
     epoch_2 = [_PANEL_LABELS[1][:2], *list(_PANEL_LABELS.values())[1:]]
     units = [*_PANEL_LABELS.values(), *epoch_2]
     expected = krippendorff_alpha()(_sample_scores(units))
+    actual = log.results.scores[0].metrics["krippendorff_alpha"].value
+    assert actual == pytest.approx(expected)
+
+
+_GRADES = {
+    1: ["C", "C", "P"],
+    2: ["I", "I", "I"],
+    3: ["C", "P", "I"],
+    4: ["P", "C", "C"],
+}
+
+
+@scorer(metrics=[])
+def _grade_judge(index: int) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=_GRADES[int(state.sample_id)][index])
+
+    return score
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+def test_krippendorff_panel_orders_grades_without_to_float(level: KrippendorffLevel):
+    # model_graded_qa() judges return C/P/I; read unreduced, they still need an order
+    task = Task(
+        dataset=[Sample(input="q", target="t", id=id) for id in _GRADES],
+        scorer=multi_scorer([_grade_judge(i) for i in range(3)], "collect"),
+        metrics=[krippendorff_alpha(level=level)],
+    )
+    log = eval(task, model="mockllm/model", display="none")[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    expected = krippendorff_alpha(level=level, to_float=value_to_float())(
+        _sample_scores(_GRADES.values())
+    )
     actual = log.results.scores[0].metrics["krippendorff_alpha"].value
     assert actual == pytest.approx(expected)
 

@@ -3,11 +3,18 @@ from collections.abc import Callable
 from logging import getLogger
 from typing import Literal
 
+from inspect_ai._util.text import is_finite_number
+
 from .._metric import (
+    CORRECT,
+    INCORRECT,
+    NOANSWER,
+    PARTIAL,
     Metric,
     SampleScore,
     ValueToFloat,
     metric,
+    value_to_float,
 )
 
 logger = getLogger(__name__)
@@ -58,9 +65,11 @@ def krippendorff_alpha(
        to_float: Optional `ValueToFloat` used to coerce non-numeric
           ratings to floats for `"ordinal"` and `"interval"` (e.g.,
           `value_to_float()` to map CORRECT/INCORRECT/PARTIAL/NOANSWER
-          to 1/0/0.5/0). Numeric ratings need no coercion. Raises if
-          `"ordinal"` or `"interval"` is selected with non-numeric
-          ratings and no `to_float`. Ignored for `"nominal"`.
+          to 1/0/0.5/0). Numeric ratings need no coercion. Without
+          `to_float`, numeric strings and the strings `value_to_float()`
+          recognizes ("C", "I", "P", "N", "yes", "no", "true", "false")
+          are coerced with `value_to_float()`, and any other non-numeric
+          rating raises. Ignored for `"nominal"`.
 
     Returns:
        Krippendorff's α as a float, or `nan` when there are no usable
@@ -128,11 +137,28 @@ def _coerce_numeric(
         return float(value)
     if to_float is not None:
         return to_float(value)  # type: ignore[arg-type]
+    if isinstance(value, str) and _is_known_label(value):
+        return _default_to_float(value)
     raise ValueError(
         f"krippendorff_alpha(level={level!r}): non-numeric rating {value!r} "
         "requires a `to_float` mapping to establish ordering. Pre-encode your "
-        "categories or pass `to_float=value_to_float()` for CORRECT/INCORRECT "
-        "string ratings."
+        "categories or pass a `to_float` that maps each category to a number."
+    )
+
+
+_default_to_float = value_to_float()
+
+
+def _is_known_label(value: str) -> bool:
+    """Whether `value_to_float()` maps the string without falling back to 0.
+
+    Before the metric read unreduced scores, epoch reduction applied
+    `value_to_float()` to every rating, so these strings already had an order.
+    """
+    return (
+        value in (CORRECT, INCORRECT, PARTIAL, NOANSWER)
+        or value.lower() in ("yes", "no", "true", "false")
+        or is_finite_number(value)
     )
 
 
