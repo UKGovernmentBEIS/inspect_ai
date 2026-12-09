@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -593,3 +594,37 @@ def test_telemetry_completeness_is_set_on_the_root_span() -> None:
         if s.attributes is not None
     }
     assert values == {"a": True, "b": False, "c": None}
+
+
+SWITCHES = [
+    AGENT_TELEMETRY_ENV,
+    CORRELATOR_ENV,
+    EXEC_REGISTRATIONS_ENV,
+    "INSPECT_OTEL_ENABLED",
+    "INSPECT_DOCKER_EXEC",
+]
+
+UNSET_EVAL = """
+import sys, threading
+from inspect_ai import Task, eval
+from inspect_ai.dataset import Sample
+(log,) = eval(Task(dataset=[Sample(input="hi")]), model="mockllm/model",
+              display="none", log_dir=sys.argv[1])
+assert log.status == "success", log.status
+print(sorted(m for m in sys.modules if m.startswith("inspect_ai._telemetry.correlator")))
+print(sorted(t.name for t in threading.enumerate() if t.name.startswith("correlator")))
+"""
+
+
+def test_without_the_switches_an_eval_starts_no_correlator(tmp_path: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in SWITCHES}
+    result = subprocess.run(
+        [sys.executable, "-c", UNSET_EVAL, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    modules, threads = result.stdout.strip().splitlines()[-2:]
+    assert (modules, threads) == ("[]", "[]")
