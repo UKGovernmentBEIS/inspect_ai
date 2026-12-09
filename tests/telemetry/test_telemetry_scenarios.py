@@ -1,13 +1,18 @@
 """Runs the prototype's scenario tasks in Docker and checks their exec registrations."""
 
+import io
 import json
+import os
 import re
+import signal
 import subprocess as sp
+import tarfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
+import anyio
 import httpx
 import pytest
 from test_helpers.utils import is_docker_installed, skip_if_no_docker
@@ -24,11 +29,21 @@ from inspect_ai._telemetry._settings import (
     CORRELATOR_ENV,
     EXEC_REGISTRATIONS_ENV,
 )
+from inspect_ai._telemetry.correlator._attribute import accept_roots
+from inspect_ai._telemetry.correlator._hooks import current_supervisor
+from inspect_ai._telemetry.correlator._registry import (
+    build_registry,
+    read_registrations,
+)
+from inspect_ai._telemetry.correlator._tetragon import parse_events
 from inspect_ai._telemetry.otel._mapping import SAMPLE_SPAN_NAME
+from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import SandboxEvent, SpanBeginEvent, ToolEvent
 from inspect_ai.log import EvalSample
+from inspect_ai.model import ModelOutput, get_model
 from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.tool import Tool, bash, tool
 from inspect_ai.util import subprocess
 
 SCENARIOS = (
@@ -203,6 +218,7 @@ def test_sample_containers_have_inspect_labels(
 # telemetry stack's collector and Jaeger. Needs the telemetry VM's Docker
 # context and the stack running (prototypes/agent_telemetry/stack).
 
+STACK = SCENARIOS.parents[1] / "stack" / "compose.yaml"
 JAEGER = "http://localhost:16686"
 OTLP = "http://localhost:4318"
 
@@ -317,7 +333,9 @@ def tool_spans(sample: EvalSample, function: str) -> list[str]:
     ]
 
 
-def check_roots(sample: EvalSample, spans: list[JaegerSpan]) -> None:
+def check_roots(
+    sample: EvalSample, spans: list[JaegerSpan], bash_spans: list[str] | None = None
+) -> None:
     """Each bash call's root process is a span under its tool span, with its marker and PID."""
     assert sample.uuid is not None
     by_tool_span = {
@@ -325,7 +343,7 @@ def check_roots(sample: EvalSample, spans: list[JaegerSpan]) -> None:
         for e in sample.events
         if isinstance(e, SandboxEvent) and e.action == "exec" and e.span_id is not None
     }
-    for tool_span in tool_spans(sample, "bash"):
+    for tool_span in bash_spans or tool_spans(sample, "bash"):
         event = by_tool_span[tool_span]
         assert event.metadata is not None
         (root,) = [
@@ -426,3 +444,122 @@ def test_traceparent_in_an_exec_is_the_exported_tool_span(
     (tool,) = [s for s in spans if s.name == "execute_tool bash"]
     trace_id = otel_trace_id(sample.uuid)
     assert match.group(1) == f"00-{trace_id}-{tool.span_id}-01"
+
+
+@tool
+def kill_correlator() -> Tool:
+    async def execute() -> str:
+        """Kill the correlator's child process and wait for its replacement."""
+        supervisor = current_supervisor()
+        assert supervisor is not None and supervisor.child_pid is not None
+        readies = supervisor.readies
+        os.kill(supervisor.child_pid, signal.SIGKILL)
+        with anyio.fail_after(60):
+            while supervisor.readies == readies:
+                await anyio.sleep(0.1)
+        return "killed"
+
+    return execute
+
+
+def raw_tetragon_events(container_id: str) -> list[str]:
+    """Lines of Tetragon's export for a container, from the collector's filelog copy."""
+    archive = sp.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(STACK),
+            "cp",
+            "collector:/data/tetragon.jsonl",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=120,
+    ).stdout
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        member = tar.extractfile("tetragon.jsonl")
+        assert member is not None
+        batches = member.read().decode().splitlines()
+    prefix = container_id[:31]
+    return [
+        record["body"]["stringValue"]
+        for batch in batches
+        for resource in json.loads(batch)["resourceLogs"]
+        for scope in resource["scopeLogs"]
+        for record in scope["logRecords"]
+        if prefix in record["body"].get("stringValue", "")
+    ]
+
+
+@pytest.mark.slow
+def test_killing_the_correlator_leaves_a_gap_and_later_execs_attributed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    require_stack()
+    live_pipeline(monkeypatch, correlator=True)
+    registrations = tmp_path / "registrations.jsonl"
+    monkeypatch.setenv("INSPECT_DOCKER_EXEC", "api")
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(registrations))
+    outputs = [
+        ModelOutput.for_tool_call("mockllm/model", "bash", {"command": "echo before"}),
+        ModelOutput.for_tool_call("mockllm/model", "kill_correlator", {}),
+        ModelOutput.for_tool_call("mockllm/model", "bash", {"command": "echo after"}),
+        ModelOutput.for_tool_call("mockllm/model", "bash", {"command": "ls / | wc -l"}),
+        ModelOutput.for_tool_call("mockllm/model", "submit", {"answer": "done"}),
+    ]
+    task = Task(
+        dataset=[Sample(input="Run the commands.")],
+        solver=react(tools=[bash(timeout=180), kill_correlator()]),
+        model=get_model("mockllm/model", custom_outputs=outputs, memoize=False),
+        sandbox=("docker", str(SCENARIOS.parent / "compose.yaml")),
+    )
+    (log,) = eval(task, log_dir=str(tmp_path / "logs"))
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    (sample,) = log.samples
+    assert sample.uuid is not None
+    (kill,) = [
+        e
+        for e in sample.events
+        if isinstance(e, ToolEvent) and e.function == "kill_correlator"
+    ]
+    assert kill.error is None
+    bash_spans = tool_spans(sample, "bash")
+    assert len(bash_spans) == 3
+
+    def ready(spans: list[JaegerSpan]) -> bool:
+        parents = {s.parent_id for s in process_spans(spans)}
+        return (
+            set(bash_spans[1:]) <= parents
+            and any(s.name == "telemetry_gap" for s in spans)
+            and any(s.name == SAMPLE_SPAN_NAME for s in spans)
+        )
+
+    spans = wait_for_spans(sample.uuid, ready)
+    # The execs after the restart are attributed.
+    check_roots(sample, spans, bash_spans[1:])
+    (gap,) = [s for s in spans if s.name == "telemetry_gap"]
+    assert gap.parent_id == otel_sample_span_id(sample.uuid)
+    assert gap.attributes["inspect.telemetry_gap.reason"] == "correlator_exited"
+    killed_at = kill.timestamp.timestamp() * 1e9
+    assert gap.start <= killed_at <= gap.end
+    assert gap.end - gap.start < 20e9
+    (root,) = [s for s in spans if s.name == SAMPLE_SPAN_NAME]
+    assert root.attributes["inspect.telemetry.complete"] is False
+
+    # The raw export and the registrations fill the gap offline.
+    records = read_registrations(registrations.read_text().splitlines())
+    registry = build_registry(records)
+    with_pid = {m for m, info in registry.execs.items() if info.pid is not None}
+    (container_id,) = registry.containers
+    deadline = time.monotonic() + 30
+    while True:
+        events = parse_events(raw_tetragon_events(container_id)).events
+        roots = accept_roots(events, registry)
+        if with_pid <= roots.accepted.keys() or time.monotonic() > deadline:
+            break
+        time.sleep(2)
+    assert with_pid <= roots.accepted.keys()

@@ -215,6 +215,8 @@ class CorrelatorSupervisor:
         self._incomplete: set[str] = set()
         """Samples that were running during a gap."""
         self.restarts = 0
+        self.readies = 0
+        """Children that reported they were reading events."""
         self.failed = False
         """Whether the restart limit was reached."""
         self._restart_at: float | None = None
@@ -413,6 +415,7 @@ class CorrelatorSupervisor:
             case Ready():
                 if self._gap_start is not None:
                     self._close_gap()
+                self.readies += 1
                 self._ready.set()
             case Heartbeat():
                 if message.seq == self._heartbeat_seq:
