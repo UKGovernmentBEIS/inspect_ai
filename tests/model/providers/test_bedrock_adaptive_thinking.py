@@ -13,12 +13,17 @@ ignored. These tests pin the corrected shape and the adaptive-thinking /
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Literal
 
 import pytest
 from test_helpers.utils import skip_if_trio
 
-from inspect_ai.model._providers._claude import AdaptiveOnly, thinks_adaptively
+from inspect_ai.model._providers._claude import (
+    AdaptiveOnly,
+    ThinkingBinding,
+    thinks_adaptively,
+)
 
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
@@ -434,8 +439,8 @@ CLAUDE_5_IDS = [
     "us.anthropic.claude-opus-5-v1:0",
     "anthropic.claude-sonnet-5-v1:0",
     "eu.anthropic.claude-sonnet-5-v1:0",
-    "anthropic.claude-fable-5-1-v1:0",
-    "global.anthropic.claude-fable-5-1-v1:0",
+    "anthropic.claude-fable-5-v1:0",
+    "global.anthropic.claude-fable-5-v1:0",
 ]
 
 
@@ -466,6 +471,102 @@ def test_claude_5_reasoning_effort_max_preserved(model: str):
 def test_claude_5_effort_max_preserved(model: str):
     fields = _make_api(model).reasoning_config(GenerateConfig(effort="max"))
     assert fields == {"output_config": {"effort": "max"}}
+
+
+# --- thinking blocks bound to the history before them -----------------------
+
+_DROP_MISMATCHED = {
+    "thinking": {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    },
+    "anthropic_beta": ["thinking-binding-controls-2026-08-01"],
+}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "us.anthropic.claude-opus-5-5",
+        "global.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-haiku-5-5",
+        "us.anthropic.claude-fable-5-1",
+        "global.anthropic.claude-fable-5-2",
+        "anthropic.claude-mythos-5-1-v1:0",
+        "anthropic.claude-mythos-5-2-v1:0",
+    ],
+)
+@pytest.mark.parametrize(
+    "config,effort",
+    [
+        # these releases think adaptively when no thinking field is sent
+        (GenerateConfig(), None),
+        (GenerateConfig(reasoning_effort="none"), None),
+        (GenerateConfig(reasoning_effort="high"), "high"),
+        (GenerateConfig(reasoning_tokens=2048), "high"),
+        (GenerateConfig(effort="low"), "low"),
+    ],
+)
+def test_claude_that_binds_thinking_drops_a_block_that_no_longer_matches(
+    model: str, config: GenerateConfig, effort: str | None
+) -> None:
+    """Without the setting, an edited history that replays a signed block is a 400."""
+    fields = _make_api(model).reasoning_config(config)
+
+    assert fields == _DROP_MISMATCHED | (
+        {} if effort is None else {"output_config": {"effort": effort}}
+    )
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        # releases that don't bind
+        "us.anthropic.claude-opus-5",
+        "us.anthropic.claude-sonnet-5",
+        "us.anthropic.claude-fable-5",
+        "us.anthropic.claude-opus-4-8",
+        CLAUDE_46,
+        CLAUDE_45,
+        # names the table doesn't list: Bedrock may not offer them the beta
+        "anthropic.claude-saga-5-v1:0",
+        "anthropic.claude-opus-4-9-v1:0",
+        "anthropic.claude-saga-9-v1:0",
+        NOVA_2_LITE,
+    ],
+)
+@pytest.mark.parametrize(
+    "config",
+    [
+        GenerateConfig(),
+        GenerateConfig(reasoning_effort="high"),
+        GenerateConfig(reasoning_tokens=2048),
+    ],
+)
+def test_other_models_get_no_thinking_binding_setting(
+    model: str, config: GenerateConfig
+) -> None:
+    fields = _make_api(model).reasoning_config(config)
+
+    assert "block_binding" not in fields.get("thinking", {})
+    assert "thinking-binding-controls-2026-08-01" not in fields.get(
+        "anthropic_beta", []
+    )
+
+
+def test_thinking_binding_setting_goes_only_with_adaptive_thinking() -> None:
+    """Bedrock takes `block_binding` on adaptive thinking alone, so a budget is sent as it was."""
+    api = _make_api(CLAUDE_45)
+    caps = api.claude_capabilities()
+    assert caps is not None
+    config = GenerateConfig(reasoning_tokens=2048)
+
+    fields = api._claude_reasoning_config(
+        replace(caps, binding=ThinkingBinding(on_bedrock=True)), config, False
+    )
+
+    assert fields == api.reasoning_config(config)
+    assert fields["thinking"] == {"type": "enabled", "budget_tokens": 2048}
 
 
 def test_claude_haiku_4_5_not_classified_as_4_6_or_later():
@@ -676,7 +777,12 @@ async def test_bedrock_forced_tool_choice_wiring(
     assert isinstance(output, ModelOutput)
     assert captured["toolConfig"]["toolChoice"] == expected_choice
     thinking = captured.get("additionalModelRequestFields", {}).get("thinking")
-    assert thinking == ({"type": "adaptive"} if model_name == CLAUDE_46 else None)
+    if model_name == CLAUDE_46:
+        assert thinking == {"type": "adaptive"}
+    elif model_name.endswith(("-5-1", "-5-5")):
+        assert thinking == _DROP_MISMATCHED["thinking"]
+    else:
+        assert thinking is None
     # without thinking the request keeps its sampling params
     assert captured["inferenceConfig"].get("temperature") == config.temperature
     if expect_degraded:
@@ -950,6 +1056,19 @@ async def test_claude_budget_thinking_opts_into_interleaved_thinking(
 
 
 @skip_if_trio
+async def test_claude_that_binds_thinking_sends_the_setting_with_the_signed_block() -> (
+    None
+):
+    requests = await _tool_loop_requests(
+        "us.anthropic.claude-opus-5-5", GenerateConfig(), [_SIGNED_THINKING, _TOOL_USE]
+    )
+
+    assert _SIGNED_THINKING in requests[1]["messages"][1]["content"]
+    for request in requests:
+        assert request["additionalModelRequestFields"] == _DROP_MISMATCHED
+
+
+@skip_if_trio
 async def test_other_families_do_not_get_a_signature() -> None:
     """Only Claude signs reasoning, and Nova takes the text alone."""
     requests = await _tool_loop_requests(
@@ -1051,6 +1170,68 @@ async def test_bedrock_claude_thinks_after_a_tool_result(
     )
 
     assert any(isinstance(c, ContentReasoning) for c in second.message.content)
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "us.anthropic.claude-opus-5-5",
+        "us.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-haiku-5-5",
+    ],
+)
+async def test_bedrock_claude_accepts_an_edited_history_before_a_thinking_block(
+    model_name: str,
+) -> None:
+    """A tool loop whose system prompt changed replays its signed block without a 400.
+
+    An account AWS enforces the binding for gets the 400 unless the request
+    names `drop_block`. Every account gets one if the setting goes without its
+    beta.
+    """
+    from inspect_ai._util.content import ContentReasoning
+    from inspect_ai.model import ChatMessageSystem
+
+    model = get_model(
+        f"bedrock/{model_name}",
+        config=GenerateConfig(reasoning_effort="high", max_tokens=6000),
+    )
+    tool = ToolInfo(
+        name="report",
+        description="Report a number.",
+        parameters=ToolParams(
+            properties={"n": ToolParam(type="integer", description="The number")},
+            required=["n"],
+        ),
+    )
+    user = ChatMessageUser(
+        content="Find all real solutions of 3*x^3 - 5*x = 1 to 3 decimal "
+        "places. Then call the report tool with the number of real solutions."
+    )
+    first = await model.generate(
+        input=[ChatMessageSystem(content="You are a terse assistant."), user],
+        tools=[tool],
+    )
+    assert first.message.tool_calls, "model did not call the tool"
+    assert any(isinstance(c, ContentReasoning) for c in first.message.content)
+    results = [
+        ChatMessageTool(content="recorded", tool_call_id=c.id, function=c.function)
+        for c in first.message.tool_calls
+    ]
+
+    second = await model.generate(
+        input=[
+            ChatMessageSystem(content="You are a terse assistant. (edited)"),
+            user,
+            first.message,
+            *results,
+        ],
+        tools=[tool],
+    )
+
+    assert second.stop_reason in ("stop", "tool_calls")
 
 
 # Ergo's reasoning comes back encrypted and replays as `redactedContent`, not

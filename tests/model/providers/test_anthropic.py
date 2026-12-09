@@ -3192,30 +3192,29 @@ def test_anthropic_claude_4_0_base_name_uses_extended_thinking(model_name: str) 
 @pytest.mark.parametrize(
     "model_name",
     [
-        "bedrock/anthropic.claude-fable-5-1",
         "vertex/claude-fable-5-1",
         "azure/claude-fable-5-1",
-        "bedrock/anthropic.claude-fable-5-2",
         "vertex/claude-fable-5-2",
         "azure/claude-fable-5-2",
-        "bedrock/anthropic.claude-opus-5-5",
         "vertex/claude-opus-5-5",
         "azure/claude-opus-5-5",
         "vertex/claude-sonnet-5-5",
         "azure/claude-sonnet-5-5",
-        "bedrock/anthropic.claude-haiku-5-5",
         "vertex/claude-haiku-5-5",
         "azure/claude-haiku-5-5",
+        # Bedrock is not assumed to offer the beta for a name the table
+        # doesn't list
         "bedrock/anthropic.claude-saga-5",
+        "bedrock/anthropic.claude-opus-4-9",
+        "bedrock/anthropic.claude-saga",
         "vertex/claude-saga-5",
         "azure/claude-saga-5",
-        "bedrock/anthropic.claude-mythos-5-2",
         "vertex/claude-mythos-5-2",
         "azure/claude-mythos-5-2",
     ],
 )
 def test_anthropic_no_binding_off_first_party(model_name: str) -> None:
-    """The thinking-binding beta is first-party only, except Sonnet 5.5 on Bedrock."""
+    """Vertex and Foundry get no thinking-binding beta, and Bedrock only for the releases AWS lists."""
     setenv_if_unset("AWS_REGION", "us-east-1")
     setenv_if_unset("AWS_ACCESS_KEY_ID", "fake")
     setenv_if_unset("AWS_SECRET_ACCESS_KEY", "fake")
@@ -3266,10 +3265,15 @@ def test_anthropic_disabled_thinking_has_no_binding_config(model_name: str) -> N
     [
         "bedrock/anthropic.claude-sonnet-5-5",
         "bedrock/global.anthropic.claude-sonnet-5-5",
+        "bedrock/anthropic.claude-opus-5-5",
+        "bedrock/anthropic.claude-haiku-5-5",
+        "bedrock/anthropic.claude-fable-5-1",
+        "bedrock/anthropic.claude-fable-5-2",
+        "bedrock/anthropic.claude-mythos-5-2",
     ],
 )
-def test_anthropic_sonnet_5_5_binding_on_bedrock(model_name: str) -> None:
-    """Bedrock offers the thinking-binding beta for Sonnet 5.5."""
+def test_anthropic_binding_on_bedrock(model_name: str) -> None:
+    """Bedrock offers the thinking-binding beta for the releases that bind."""
     setenv_if_unset("AWS_REGION", "us-east-1")
     setenv_if_unset("AWS_ACCESS_KEY_ID", "fake")
     setenv_if_unset("AWS_SECRET_ACCESS_KEY", "fake")
@@ -3643,12 +3647,21 @@ async def test_anthropic_bound_thinking_drop_reported_live(
 
 @pytest.mark.anyio
 @skip_if_no_bedrock
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "global.anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-opus-5-5",
+        "us.anthropic.claude-haiku-5-5",
+    ],
+)
 async def test_anthropic_bound_thinking_drop_reported_bedrock_live(
+    model_name: str,
     _warn_once_messages: list[str],
 ) -> None:
-    """Sonnet 5.5 on Bedrock drops a prefix-mismatched thinking block (not 400s)."""
+    """A 5.5 model on Bedrock drops a prefix-mismatched thinking block (not 400s)."""
     await _check_bound_thinking_drop(
-        "anthropic/bedrock/global.anthropic.claude-sonnet-5-5", _warn_once_messages
+        f"anthropic/bedrock/{model_name}", _warn_once_messages
     )
 
 

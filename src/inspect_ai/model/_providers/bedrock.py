@@ -131,6 +131,9 @@ SIGNING_FAMILY_KEY = "bedrock_signing_family"
 # Adaptive thinking does that without it.
 _INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 
+# Takes `thinking.block_binding` (see `ThinkingBinding`).
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
 # a Claude name the capability table doesn't place: a new model or a prompt
 # router. It may not take the interleaved thinking beta.
 _UNPLACED_CLAUDE = replace(
@@ -1167,6 +1170,17 @@ class BedrockAPI(ModelAPI):
                 pass
             case _:
                 assert_never(thinking)
+
+        if caps.binding is not None and caps.binding.on_bedrock:
+            # the provider sends signed thinking blocks back, and a solver may
+            # have edited the history before one. These releases think
+            # adaptively when the field is omitted, so stating it changes
+            # nothing else. Bedrock takes the setting with adaptive thinking
+            # only.
+            bound = fields.setdefault("thinking", {"type": "adaptive"})
+            if bound["type"] == "adaptive":
+                bound["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+                fields["anthropic_beta"] = [_THINKING_BINDING_BETA]
 
         if effort is not None:
             fields["output_config"] = {"effort": effort}
