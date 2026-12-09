@@ -159,6 +159,13 @@ limit_dataset_params = [
 ]
 
 
+def test_csv_dataset_name_is_not_last_column(tmp_path: Path) -> None:
+    path = tmp_path / "arithmetic.csv"
+    path.write_text("input,target,category\n1+1?,2,easy\n2+2?,4,easy\n")
+    assert csv_dataset(str(path), name="x").name == "x"
+    assert csv_dataset(str(path)).name == "arithmetic"
+
+
 @pytest.mark.parametrize(
     ("suffix", "reader", "file_argument"),
     [

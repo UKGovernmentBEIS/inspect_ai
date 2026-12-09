@@ -118,14 +118,14 @@ def csv_dataset(
         if reader.fieldnames:
             seen = set()
             duplicates = []
-            for name in reader.fieldnames:
-                if not name:
+            for column in reader.fieldnames:
+                if not column:
                     continue
-                if name in seen and name not in duplicates:
-                    duplicates.append(name)
-                seen.add(name)
+                if column in seen and column not in duplicates:
+                    duplicates.append(column)
+                seen.add(column)
             if duplicates:
-                display = [f"'{name}'" for name in duplicates]
+                display = [f"'{column}'" for column in duplicates]
                 raise ValueError(
                     f"Duplicate column names in {csv_file}: {', '.join(display)}"
                 )
