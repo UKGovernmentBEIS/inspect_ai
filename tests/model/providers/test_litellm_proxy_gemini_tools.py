@@ -331,19 +331,25 @@ async def test_context_size_is_the_first_reported_prompt() -> None:
 @pytest.mark.parametrize(
     "reply,model",
     [
-        # another failure of a Gemini upstream
-        (litellm_500("Gemini finished with MALFORMED_RESPONSE"), "gemini/fake"),
+        # other failures of a Gemini upstream
+        (
+            litellm_500(
+                "Gemini finished with MALFORMED_RESPONSE and returned no output"
+            ),
+            "gemini/fake",
+        ),
         (litellm_500("The model is overloaded."), "gemini/fake"),
         # the same words from an upstream that isn't Gemini
         (MALFORMED_500, "openai/fake"),
     ],
 )
 async def test_other_500s_are_still_raised(reply: Reply, model: str) -> None:
-    replies: list[dict[str, Any] | Reply] = [reply]
+    replies: list[dict[str, Any] | Reply] = [reply, reply]
     with pytest.raises(RetryError) as ex:
         await generate_against_fake_proxy(replies, model)
     assert isinstance(ex.value.last_attempt.exception(), InternalServerError)
-    assert replies == []
+    # one request: the second reply was not asked for
+    assert replies == [reply]
 
 
 # Docker tests against a fake Gemini upstream --------------------------------
