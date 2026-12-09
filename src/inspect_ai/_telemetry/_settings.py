@@ -6,6 +6,7 @@ from inspect_ai._util.error import PrerequisiteError
 
 AGENT_TELEMETRY_ENV = "INSPECT_AGENT_TELEMETRY"
 EXEC_REGISTRATIONS_ENV = "INSPECT_EXEC_REGISTRATIONS"
+CORRELATOR_ENV = "INSPECT_CORRELATOR"
 
 
 def agent_telemetry_enabled() -> bool:
@@ -26,15 +27,29 @@ def exec_registrations_path() -> str | None:
     return os.environ.get(EXEC_REGISTRATIONS_ENV) or None
 
 
+def correlator_enabled() -> bool:
+    """Whether `INSPECT_CORRELATOR` is `1`, `true` or `yes`.
+
+    It starts the live correlator as a child process for each eval run.
+    """
+    return _switch_on(CORRELATOR_ENV)
+
+
 def check_telemetry_settings() -> None:
     """Raise if a telemetry setting is set but can't take effect.
 
     Called at startup, so a run stops before any sample starts.
 
     Raises:
-        PrerequisiteError: `INSPECT_EXEC_REGISTRATIONS` is set without
-            `INSPECT_AGENT_TELEMETRY`.
+        PrerequisiteError: `INSPECT_EXEC_REGISTRATIONS` or `INSPECT_CORRELATOR`
+            is set without `INSPECT_AGENT_TELEMETRY`.
     """
+    if correlator_enabled() and not agent_telemetry_enabled():
+        raise PrerequisiteError(
+            f"{CORRELATOR_ENV} is set, but {AGENT_TELEMETRY_ENV} isn't. The "
+            "correlator needs the exec markers and registrations it turns on. Set "
+            f"{AGENT_TELEMETRY_ENV}=1, or unset {CORRELATOR_ENV}."
+        )
     if exec_registrations_path() is not None and not agent_telemetry_enabled():
         raise PrerequisiteError(
             f"{EXEC_REGISTRATIONS_ENV} is set, but {AGENT_TELEMETRY_ENV} isn't, so "

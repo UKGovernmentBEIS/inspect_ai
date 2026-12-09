@@ -110,7 +110,7 @@ class OTelSink:
                 part for part in (process.binary, arguments) if isinstance(part, str)
             )
         otel_span = self._providers.start_span(
-            PROCESS_SPAN_PREFIX + os.path.basename(process.binary or "unknown"),
+            PROCESS_SPAN_PREFIX + _short_name(process.binary),
             trace_id=_trace_id(span.sample_uuid),
             span_id=int(otel_process_span_id(span.sample_uuid, process.exec_id), 16),
             parent=self._parent(span.sample_uuid, attribution),
@@ -165,6 +165,13 @@ class OTelSink:
             else otel_sample_span_id(sample_uuid)
         )
         return span_context(_trace_id(sample_uuid), int(span_id, 16))
+
+
+def _short_name(binary: str | None) -> str:
+    if binary is None:
+        return "unknown"
+    # runc runs a copy of itself as /proc/self/fd/<n>.
+    return binary if binary.startswith("/proc/") else os.path.basename(binary)
 
 
 def _trace_id(sample_uuid: str) -> int:

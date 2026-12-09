@@ -2,14 +2,16 @@
 
 With `INSPECT_AGENT_TELEMETRY` set, a sandbox provider calls `register_exec()`
 before it runs a command, `exec_started()` once it knows the command's host PID,
-and `exec_finished()` after. Both do nothing unless
-`INSPECT_EXEC_REGISTRATIONS` is set, and neither raises: a failed write is
-logged once per path and the exec goes on.
+and `exec_finished()` after. The records are appended to
+`INSPECT_EXEC_REGISTRATIONS` when it is set, and passed to listeners, such as
+the live correlator's supervisor, when there are any. Otherwise the calls do
+nothing. None of them raises: a failed write is logged once per path and the
+exec goes on.
 """
 
 from datetime import datetime, timezone
 from logging import getLogger
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import BaseModel
 
@@ -95,11 +97,10 @@ def register_exec(
         service: Docker Compose service, for the Docker provider.
         exec_path: Docker exec path, for the Docker provider.
     """
-    path = exec_registrations_path()
-    if path is None:
+    if not _recording():
         return
-    try:
-        record = ExecRegistration(
+    _record(
+        ExecRegistration(
             marker=marker,
             time=datetime.now(timezone.utc),
             sample_uuid=context.sample_uuid,
@@ -113,9 +114,7 @@ def register_exec(
             service=service,
             exec_path=exec_path,
         )
-        _append(path, record)
-    except Exception as ex:
-        _log_failure_once(path, ex)
+    )
 
 
 def exec_started(marker: str, *, pid: int, exec_id: str, container_id: str) -> None:
@@ -129,20 +128,17 @@ def exec_started(marker: str, *, pid: int, exec_id: str, container_id: str) -> N
         exec_id: Docker exec ID.
         container_id: Container the exec runs in.
     """
-    path = exec_registrations_path()
-    if path is None:
+    if not _recording():
         return
-    try:
-        record = ExecStarted(
+    _record(
+        ExecStarted(
             marker=marker,
             time=datetime.now(timezone.utc),
             pid=pid,
             exec_id=exec_id,
             container_id=container_id,
         )
-        _append(path, record)
-    except Exception as ex:
-        _log_failure_once(path, ex)
+    )
 
 
 def exec_finished(
@@ -164,11 +160,10 @@ def exec_finished(
         container_id: Container the exec ran in, if known.
         error: Class name of the exception the exec raised, if any.
     """
-    path = exec_registrations_path()
-    if path is None:
+    if not _recording():
         return
-    try:
-        record = ExecFinished(
+    _record(
+        ExecFinished(
             marker=marker,
             time=datetime.now(timezone.utc),
             exit_code=exit_code,
@@ -177,9 +172,38 @@ def exec_finished(
             container_id=container_id,
             error=error,
         )
-        _append(path, record)
-    except Exception as ex:
-        _log_failure_once(path, ex)
+    )
+
+
+RegistrationListener = Callable[[ExecRegistration | ExecStarted | ExecFinished], None]
+
+_listeners: list[RegistrationListener] = []
+
+
+def add_registration_listener(listener: RegistrationListener) -> None:
+    """Pass each registration record to `listener` as well. It must not block."""
+    _listeners.append(listener)
+
+
+def remove_registration_listener(listener: RegistrationListener) -> None:
+    """Stop passing records to `listener`, if it was added."""
+    if listener in _listeners:
+        _listeners.remove(listener)
+
+
+def _recording() -> bool:
+    return exec_registrations_path() is not None or bool(_listeners)
+
+
+def _record(record: ExecRegistration | ExecStarted | ExecFinished) -> None:
+    path = exec_registrations_path()
+    if path is not None:
+        try:
+            _append(path, record)
+        except Exception as ex:
+            _log_failure_once(path, ex)
+    for listener in list(_listeners):
+        listener(record)
 
 
 def _append(path: str, record: BaseModel) -> None:

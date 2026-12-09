@@ -114,6 +114,7 @@ def run_child(
     stdout: IO[str],
     tick_interval: float = 0.2,
     stats_interval: float = 5.0,
+    ready_wait: float = 1.0,
     correlator: LiveCorrelator | None = None,
 ) -> int:
     """Correlate until Inspect sends `shutdown` or closes stdin.
@@ -125,6 +126,7 @@ def run_child(
         stdout: Messages to Inspect.
         tick_interval: Seconds between `LiveCorrelator.tick()` calls.
         stats_interval: Seconds between `stats` messages.
+        ready_wait: Seconds to wait for the first event before sending `ready`.
         correlator: The correlator to use; by default, one writing to `sink`.
 
     Returns:
@@ -144,16 +146,24 @@ def run_child(
     _start_reader(source.stdout, "event", "source_end", lines)
     _start_reader(stdin, "message", "stdin_end", lines)
     logger.info(f"Reading Tetragon events with: {' '.join(source_command)}")
-    _send(stdout, Ready())
+    # Ready once the stream delivers its first event, or after a wait, since
+    # Tetragon may have nothing to report.
+    ready_at: float | None = time.monotonic() + ready_wait
 
     exit_code = 0
-    next_tick = next_stats = time.monotonic()
+    next_tick = time.monotonic()
+    next_stats = next_tick + stats_interval
     try:
         while True:
             try:
                 kind, line = lines.get(timeout=tick_interval)
             except queue.Empty:
                 kind, line = None, ""
+            if ready_at is not None and (
+                kind == "event" or time.monotonic() >= ready_at
+            ):
+                _send(stdout, Ready())
+                ready_at = None
             if kind == "event":
                 parsed = parse_events([line])
                 for event in parsed.events:

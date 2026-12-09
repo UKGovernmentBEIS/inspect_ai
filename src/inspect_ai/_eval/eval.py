@@ -821,6 +821,7 @@ async def _eval_async_inner(
     task_retry_attempts: int | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
+    from inspect_ai._telemetry._settings import correlator_enabled
     from inspect_ai.hooks._hooks import emit_run_end, emit_run_start
 
     # only a single call to eval_async can be active at a time, this used
@@ -1114,6 +1115,11 @@ async def _eval_async_inner(
             results_by_sequence=parallel == 1,
         )
         queue_token = bind_run_queue(queue)
+
+        if correlator_enabled():
+            from inspect_ai._telemetry.correlator._hooks import start_correlator
+
+            await start_correlator()
 
         await emit_run_start(eval_set_id, run_id, resolved_tasks)
 
