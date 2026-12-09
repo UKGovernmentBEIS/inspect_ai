@@ -1,7 +1,7 @@
 """Redaction of credentials in the model args, header maps and URLs that logs record."""
 
 import re
-from typing import Any, Collection, Mapping
+from typing import Any, Collection, Mapping, NamedTuple
 from urllib.parse import unquote
 
 REDACTED = "<redacted>"
@@ -146,8 +146,9 @@ def fill_redacted(
 # follows `//` and ends at the first `/`, `?` or `#`
 _URL_USERINFO = re.compile(r"^([^/?#]*//)([^/?#]*)@")
 # a `name=value` parameter of a query or of a fragment (see `_url_parts()`). A
-# value ends at the next `&`, so a fragment's value can hold a `#`. A name
-# stops at a `?`, so that a run of them is not searched again from each one.
+# name starts after the nearest `?`, `#` or `&`, which also matches the
+# parameters of a route kept in a fragment (`#/callback?code=...`). A value
+# ends at the next `&`, so it can hold a `?` or a `#`.
 _URL_PARAMETER = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&]+)")
 # a signed link's signature (`X-Amz-Signature`, `sig`, `hmac`) is its
 # credential, and so is a `jwt` parameter. In a model arg or header these
@@ -177,9 +178,10 @@ def redact_url(url: str) -> str:
     gives the same result.
     """
     url = _URL_USERINFO.sub(lambda match: f"{match[1]}{REDACTED}@", url)
-    start, query, fragment = _url_parts(url)
-    return start + "".join(
-        _URL_PARAMETER.sub(_redacted_parameter, part) for part in (query, fragment)
+    parts = _url_parts(url)
+    return parts.start + "".join(
+        _URL_PARAMETER.sub(_redacted_parameter, part)
+        for part in (parts.query, parts.fragment)
     )
 
 
@@ -194,23 +196,32 @@ def is_redacted_url(url: str | None) -> bool:
     if not url:
         return False
     userinfo = _URL_USERINFO.match(url)
-    _, query, fragment = _url_parts(url)
+    parts = _url_parts(url)
     return (userinfo is not None and unquote(userinfo[2]) == REDACTED) or any(
         unquote(parameter[2]) == REDACTED
-        for part in (query, fragment)
+        for part in (parts.query, parts.fragment)
         for parameter in _URL_PARAMETER.finditer(part)
     )
 
 
-def _url_parts(url: str) -> tuple[str, str, str]:
-    """`url` as the text before its query, its query and its fragment.
+class _UrlParts(NamedTuple):
+    start: str
+    """The text before the query."""
+    query: str
+    """The query with its `?`, or empty when the URL has none."""
+    fragment: str
+    """The fragment with its `#`, or empty when the URL has none."""
+
+
+def _url_parts(url: str) -> _UrlParts:
+    """`url` split at its query and its fragment.
 
     The fragment starts at the first `#` and the query at the first `?` before
-    it. Each keeps that character, and is empty when the URL has none.
+    it.
     """
     rest, hash, fragment = url.partition("#")
     start, mark, query = rest.partition("?")
-    return start, mark + query, hash + fragment
+    return _UrlParts(start=start, query=mark + query, fragment=hash + fragment)
 
 
 def _redacted_parameter(parameter: re.Match[str]) -> str:

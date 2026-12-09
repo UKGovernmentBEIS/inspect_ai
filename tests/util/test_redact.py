@@ -214,10 +214,20 @@ def test_redacted_names_finds_what_redact_credentials_redacted() -> None:
             "https://h.example/x?token=SECRET#top#more",
             f"https://h.example/x?token={REDACTED}#top#more",
         ),
+        # a name starts after the nearest `?`, `#` or `&`, as in a route kept
+        # in a fragment
+        (
+            "https://app.example/#/callback?code=SECRET&state=1",
+            f"https://app.example/#/callback?code={REDACTED}&state=1",
+        ),
+        (
+            "https://h.example/cb#status#code=SECRET",
+            f"https://h.example/cb#status#code={REDACTED}",
+        ),
+        ("?a?key=SECRET", f"?a?key={REDACTED}"),
         # a URL with no scheme or host, such as a redirect's target
         ("/files/f.bin?sig=SECRET&v=2", f"/files/f.bin?sig={REDACTED}&v=2"),
         ("h.example/v1?key=SECRET", f"h.example/v1?key={REDACTED}"),
-        ("?a?key=SECRET", f"?a?key={REDACTED}"),
     ],
 )
 def test_redact_url(url: str, expected: str) -> None:
@@ -239,8 +249,10 @@ def test_redact_url(url: str, expected: str) -> None:
         "https://:8443/docs/manual",
         # only a parameter's own name counts, and an empty value is kept
         "https://h.example/x?next=//u:p@h/?key=1&q=key&key=&key",
-        # only `&` separates a fragment's parameters
+        # a value ends only at an `&`, so a `#` or `?` in it starts no name
         "https://h.example/cb#state=1#key=2",
+        # a name that is cut short by a `#` is not the credential name
+        "https://h.example/cb#code#=1234",
         # a credential that has no name, or is not in a URL's own userinfo or
         # parameters, is not recognised
         "https://files.example/data.zip?SECRET",
