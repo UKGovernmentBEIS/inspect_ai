@@ -83,7 +83,9 @@ class RecordSink(Protocol):
 
     def root_missing(self, output: RootMissingOutput) -> None: ...
 
-    def flush(self) -> None: ...
+    def close(self) -> None:
+        """Called once, when the correlator closes."""
+        ...
 
 
 @dataclass
@@ -252,7 +254,7 @@ class LiveCorrelator:
             self._discard(sample)
         self.counts["unknown_container_events"] += len(self._pending)
         self._pending = []
-        self._sink.flush()
+        self._sink.close()
 
     @property
     def held_events(self) -> int:

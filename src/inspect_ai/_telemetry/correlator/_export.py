@@ -10,6 +10,7 @@ record, correction and missing root is also a log record in its span's context.
 
 import json
 import os
+from logging import getLogger
 
 from opentelemetry._logs import SeverityNumber
 from opentelemetry.context import Context
@@ -35,11 +36,16 @@ from ._live import EventOutput, ProcessSpan, RootMissingOutput
 from ._records import ROOT_MISSING_TYPE
 from ._tetragon import Process
 
+logger = getLogger(__name__)
+
 ROOT_MISSING_SPAN = ROOT_MISSING_TYPE
 CORRECTION_EVENT = "inspect.process.correction"
 
 # Short, so process spans reach the collector within a second of being ended.
 SCHEDULE_DELAY_MILLIS = 500
+CLOSE_TIMEOUT = 3.0
+"""Seconds to export what is queued when closing, so run end doesn't wait long
+for an unreachable collector."""
 
 
 class OTelSink:
@@ -159,8 +165,11 @@ class OTelSink:
             attributes=attributes,
         )
 
-    def flush(self) -> None:
-        self._providers.force_flush()
+    def close(self) -> None:
+        if not self._providers.shutdown(CLOSE_TIMEOUT):
+            logger.warning(
+                f"Exporting process telemetry didn't finish within {CLOSE_TIMEOUT:g} s."
+            )
 
     def _parent(self, sample_uuid: str, attribution: ProcessAttribution) -> Context:
         exec = attribution.exec
@@ -252,4 +261,9 @@ class OTelGapExporter:
             body=f"No live process telemetry for {(end_ns - start_ns) / 1e9:.1f} s ({reason}).",
             attributes=attributes,
         )
-        self._providers.force_flush()
+
+    def close(self) -> None:
+        if not self._providers.shutdown(CLOSE_TIMEOUT):
+            logger.warning(
+                f"Exporting correlator gaps didn't finish within {CLOSE_TIMEOUT:g} s."
+            )

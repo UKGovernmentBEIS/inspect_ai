@@ -73,7 +73,7 @@ class JsonlSink:
     def root_missing(self, output: RootMissingOutput) -> None:
         self._write(output.record)
 
-    def flush(self) -> None:
+    def close(self) -> None:
         self._output.flush()
 
     def _write(self, record: dict[str, Any]) -> None:
@@ -99,9 +99,9 @@ class MultiSink:
         for sink in self._sinks:
             sink.root_missing(output)
 
-    def flush(self) -> None:
+    def close(self) -> None:
         for sink in self._sinks:
-            sink.flush()
+            sink.close()
 
 
 class _Item(NamedTuple):

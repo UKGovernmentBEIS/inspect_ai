@@ -37,7 +37,7 @@ from inspect_ai._telemetry._registrations import (
 )
 from inspect_ai._telemetry.correlator._attribute import correlate
 from inspect_ai._telemetry.correlator._child import run_child
-from inspect_ai._telemetry.correlator._export import OTelSink
+from inspect_ai._telemetry.correlator._export import CLOSE_TIMEOUT, OTelSink
 from inspect_ai._telemetry.correlator._live import (
     EventOutput,
     LiveCorrelator,
@@ -149,7 +149,7 @@ class ListSink:
     def root_missing(self, output: RootMissingOutput) -> None:
         self.missing.append(output)
 
-    def flush(self) -> None:
+    def close(self) -> None:
         pass
 
     def attributions(self) -> list[tuple[int | None, str]]:
@@ -719,3 +719,18 @@ def test_forged_markers_corrections_and_missing_roots_are_exported(
     assert missing.attributes["inspect.exec.marker"] == "n"
     assert missing.attributes["inspect.exec.pid"] == 200
     assert len(exported.records("inspect_root_missing")) == 1
+
+
+def test_closing_the_sink_waits_only_briefly_for_an_unreachable_collector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Port 9 (discard) is closed, so each export is refused and retried.
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    correlator = LiveCorrelator(OTelSink())
+    correlator.register(registration("m"))
+    correlator.exec_started(started("m", 100))
+    correlator.event(root())
+    correlator.tick()
+    closing = time.monotonic()
+    correlator.close()
+    assert time.monotonic() - closing < CLOSE_TIMEOUT + 1

@@ -59,7 +59,13 @@ class GapExporter(Protocol):
 
     def gap(
         self, sample_uuid: str, start_ns: int, end_ns: int, reason: GapReason
-    ) -> None: ...
+    ) -> None:
+        """Record a gap. Must not block, since it runs on the supervisor's thread."""
+        ...
+
+    def close(self) -> None:
+        """Export what is left and release resources, in bounded time."""
+        ...
 
 
 class _ChildLine(NamedTuple):
@@ -220,7 +226,8 @@ class CorrelatorSupervisor:
             restart_delays: Seconds before each restart; the last value applies
                 to any later restarts.
             max_restarts: Restarts allowed per run.
-            gap_exporter: Receives gaps; they are only logged without one.
+            gap_exporter: Receives gaps; they are only logged without one. The
+                supervisor closes it when it stops.
             heartbeat_interval: Seconds between heartbeat requests.
             heartbeat_misses: Unanswered requests in a row after which the child
                 is killed.
@@ -518,6 +525,18 @@ class CorrelatorSupervisor:
         )
 
     def _shut_down(self) -> None:
+        try:
+            self._stop_child()
+        finally:
+            if self._gap_exporter is not None:
+                try:
+                    self._gap_exporter.close()
+                except Exception as ex:
+                    logger.warning(
+                        f"Closing the correlator gap exporter failed: {ex!r}"
+                    )
+
+    def _stop_child(self) -> None:
         child, self._child = self._child, None
         if self._gap_start is not None:
             self._close_gap()

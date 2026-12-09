@@ -38,6 +38,7 @@ from inspect_ai._telemetry._settings import (
     EXEC_REGISTRATIONS_ENV,
 )
 from inspect_ai._telemetry.correlator import _hooks as correlator_hooks
+from inspect_ai._telemetry.correlator._export import CLOSE_TIMEOUT, OTelGapExporter
 from inspect_ai._telemetry.correlator._protocol import SampleEnded, SampleStarted
 from inspect_ai._telemetry.correlator._source import TETRAGON_SOURCE_ENV
 from inspect_ai._telemetry.correlator._supervisor import CorrelatorSupervisor
@@ -290,9 +291,13 @@ class Gap(NamedTuple):
 class GapRecorder:
     def __init__(self) -> None:
         self.gaps: list[Gap] = []
+        self.closed = False
 
     def gap(self, sample_uuid: str, start_ns: int, end_ns: int, reason: str) -> None:
         self.gaps.append(Gap(sample_uuid, start_ns, end_ns, reason))
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class Stub(NamedTuple):
@@ -404,6 +409,7 @@ def test_messages_reach_the_child_and_it_stops_cleanly(tmp_path: Path) -> None:
     assert s.supervisor.last_stats == {"run": 0}
     assert s.supervisor.restarts == 0
     assert s.gaps.gaps == []
+    assert s.gaps.closed
     assert s.supervisor.sample_complete("s1")
 
 
@@ -561,6 +567,28 @@ def test_the_gap_starts_at_the_last_event_the_child_processed(tmp_path: Path) ->
         wait_for(lambda: len(s.gaps.gaps) == 1)
     (gap,) = s.gaps.gaps
     assert sample_start < gap.start_ns < killed - 0.8e9
+
+
+# Port 9 (discard) is closed, so each export is refused and retried.
+UNREACHABLE_COLLECTOR = "http://127.0.0.1:9"
+
+
+def test_an_unreachable_collector_doesnt_hold_up_restarts_or_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", UNREACHABLE_COLLECTOR)
+    with stub(
+        tmp_path, ["crash_on_register", "ok"], gap_exporter=OTelGapExporter()
+    ) as s:
+        assert s.supervisor.wait_ready(10)
+        s.supervisor.send(SampleStarted(sample_uuid="s1"))
+        crashed = time.monotonic()
+        s.supervisor.send(registration("m"))
+        # The gap is exported when the new child is ready.
+        wait_for(lambda: s.supervisor.readies == 2)
+        assert time.monotonic() - crashed < 2
+        stopping = time.monotonic()
+    assert time.monotonic() - stopping < CLOSE_TIMEOUT + 2
 
 
 def test_a_partial_line_from_a_child_is_discarded(tmp_path: Path) -> None:

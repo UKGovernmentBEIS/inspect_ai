@@ -4,6 +4,7 @@ Requires the `telemetry` extra.
 """
 
 import os
+import threading
 from typing import NamedTuple
 
 from opentelemetry import trace as trace_api
@@ -137,6 +138,27 @@ class Providers:
         """Export all finished spans and log records now. Blocks until done."""
         self.tracer_provider.force_flush()
         self.logger_provider.force_flush()
+
+    def shutdown(self, timeout: float) -> bool:
+        """Export what is queued and stop the processors' threads, waiting at most `timeout` seconds.
+
+        The SDK's flush doesn't apply its timeout to an export that is retrying
+        (opentelemetry-python#4568), so the shutdown runs in a daemon thread,
+        which is left to finish or to end with the process.
+
+        Returns:
+            Whether the shutdown finished in time.
+        """
+        thread = threading.Thread(
+            target=self._shutdown, name="otel-shutdown", daemon=True
+        )
+        thread.start()
+        thread.join(timeout)
+        return not thread.is_alive()
+
+    def _shutdown(self) -> None:
+        self.tracer_provider.shutdown()
+        self.logger_provider.shutdown()
 
 
 def span_context(trace_id: int, span_id: int) -> Context:
