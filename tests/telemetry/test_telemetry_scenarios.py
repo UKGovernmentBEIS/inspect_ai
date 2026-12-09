@@ -1,6 +1,7 @@
 """Runs the prototype's scenario tasks in Docker and checks their exec registrations."""
 
 import json
+import re
 import subprocess as sp
 import time
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ from inspect_ai import Task, eval
 from inspect_ai._telemetry._ids import (
     otel_sample_span_id,
     otel_span_id,
+    otel_trace_id,
     traceparent,
 )
 from inspect_ai._telemetry._settings import (
@@ -403,3 +405,24 @@ def test_correlated_scenario_has_process_spans_under_its_tool_spans(
             for s in processes
             if s.parent_id == bash_spans[0]
         )
+
+
+@pytest.mark.slow
+def test_traceparent_in_an_exec_is_the_exported_tool_span(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    require_stack(tetragon=False)
+    live_pipeline(monkeypatch, correlator=False)
+    sample, _ = run_scenario("hello", "api", monkeypatch, tmp_path)
+    assert sample.uuid is not None
+    (bash_event,) = [
+        e for e in sample.events if isinstance(e, ToolEvent) and e.function == "bash"
+    ]
+    match = re.search(r"traceparent=(\S+)", str(bash_event.result))
+    assert match is not None
+    spans = wait_for_spans(
+        sample.uuid, lambda spans: any(s.name == "execute_tool bash" for s in spans)
+    )
+    (tool,) = [s for s in spans if s.name == "execute_tool bash"]
+    trace_id = otel_trace_id(sample.uuid)
+    assert match.group(1) == f"00-{trace_id}-{tool.span_id}-01"
