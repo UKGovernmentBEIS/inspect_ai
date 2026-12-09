@@ -1,7 +1,6 @@
 """Telemetry on Docker execs, with the CLI and the Engine API client replaced."""
 
 import json
-import logging
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -13,7 +12,6 @@ from inspect_ai._telemetry import _registrations
 from inspect_ai._telemetry._context import ExecContext
 from inspect_ai._telemetry._ids import traceparent
 from inspect_ai._telemetry._settings import AGENT_TELEMETRY_ENV, EXEC_REGISTRATIONS_ENV
-from inspect_ai._util import logger as logger_module
 from inspect_ai.event._sandbox import SandboxEvent
 from inspect_ai.log._transcript import Transcript, init_transcript
 from inspect_ai.util import ExecResult, SandboxTimeoutError
@@ -289,25 +287,11 @@ async def test_switch_off_leaves_the_exec_environment_unchanged(
 
 
 async def test_switch_off_writes_no_registrations(
-    docker: FakeDocker,
-    registrations: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    docker: FakeDocker, registrations: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     telemetry_off(monkeypatch)
-    monkeypatch.setattr(logger_module, "_warned", [])
-    with caplog.at_level(logging.WARNING):
-        await sandbox().exec(["true"])
-        await sandbox().exec(["true"])
+    await sandbox().exec(["true"])
     assert not registrations.exists()
-    warnings = [
-        r.getMessage()
-        for r in caplog.records
-        if EXEC_REGISTRATIONS_ENV in r.getMessage()
-    ]
-    assert warnings == [
-        f"{EXEC_REGISTRATIONS_ENV} is ignored unless {AGENT_TELEMETRY_ENV} is set."
-    ]
 
 
 async def test_switch_off_adds_no_event_metadata(

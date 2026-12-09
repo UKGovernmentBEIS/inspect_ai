@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from inspect_ai import Task, eval
 from inspect_ai._telemetry import _registrations
 from inspect_ai._telemetry._context import ExecContext, current_exec_context
 from inspect_ai._telemetry._registrations import (
@@ -12,7 +13,14 @@ from inspect_ai._telemetry._registrations import (
     exec_finished,
     register_exec,
 )
-from inspect_ai._telemetry._settings import EXEC_REGISTRATIONS_ENV
+from inspect_ai._telemetry._settings import (
+    AGENT_TELEMETRY_ENV,
+    EXEC_REGISTRATIONS_ENV,
+    check_telemetry_settings,
+)
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.dataset import Sample
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util._span import current_span_id, span
 
 CONTEXT = ExecContext(
@@ -135,3 +143,34 @@ async def test_context_has_the_innermost_and_agent_spans() -> None:
     assert context.span_id == tool_span
     assert context.agent_span_id == agent_span
     assert tool_span != agent_span
+
+
+def test_registrations_without_agent_telemetry_stop_the_eval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(tmp_path / "registrations.jsonl"))
+    monkeypatch.delenv(AGENT_TELEMETRY_ENV, raising=False)
+    started: list[str] = []
+
+    @solver
+    def record_start() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            started.append(state.uuid)
+            return state
+
+        return solve
+
+    task = Task(dataset=[Sample(input="x")], solver=record_start())
+    with pytest.raises(PrerequisiteError) as excinfo:
+        eval(task, model="mockllm/model", log_dir=str(tmp_path / "logs"))
+    message = str(excinfo.value.message)
+    assert EXEC_REGISTRATIONS_ENV in message and AGENT_TELEMETRY_ENV in message
+    assert started == []
+
+
+def test_registrations_with_agent_telemetry_pass_the_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(tmp_path / "registrations.jsonl"))
+    monkeypatch.setenv(AGENT_TELEMETRY_ENV, "1")
+    check_telemetry_settings()
