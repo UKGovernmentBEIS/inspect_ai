@@ -10,13 +10,14 @@ import pandas as pd
 import pytest
 from pydantic import JsonValue
 
-from inspect_ai import eval
+from inspect_ai import Epochs, eval
 from inspect_ai._eval.task.task import Task
 from inspect_ai.analysis import (
     EvalColumn,
     EvalInfo,
     EvalModel,
     EvalResults,
+    EvalScores,
     EventInfo,
     EventTiming,
     MessageColumns,
@@ -51,7 +52,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.model import ChatMessage, ChatMessageUser, ModelOutput, get_model
 from inspect_ai.model._model import requested_model
-from inspect_ai.scorer import Score, Scorer, Target, scorer
+from inspect_ai.scorer import Score, Scorer, Target, accuracy, mean, scorer
 from inspect_ai.solver import Generate, TaskState, generate, solver, use_tools
 from inspect_ai.tool import Tool, tool
 
@@ -71,6 +72,88 @@ def test_evals_df_total_samples_falls_back_to_header():
     log.total_samples = 20
     df = evals_df([log])
     assert df.iloc[0]["total_samples"] == 20
+
+
+def _dict_judge(
+    name: str, key: str = "quality", *, extra_metric: bool = False
+) -> Callable[[float], Scorer]:
+    @scorer(
+        name=name, metrics={key: [mean(), accuracy()] if extra_metric else [mean()]}
+    )
+    def judge(value: float) -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value={key: value * state.epoch})
+
+        return score
+
+    return judge
+
+
+def _eval_score_columns(
+    tmp_path: Path, scorers: list[Scorer], epochs: Epochs | None = None
+) -> dict[str, float]:
+    eval(
+        Task(dataset=[Sample(input="a")], scorer=scorers, epochs=epochs),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path),
+    )
+    df = evals_df(tmp_path, columns=EvalScores, quiet=True)
+    return {
+        column: df[column].iloc[0]
+        for column in df
+        if isinstance(column, str) and column.startswith("score_")
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_evals_df_scores_with_shared_dict_key(tmp_path: Path, reverse: bool) -> None:
+    scorers = [_dict_judge("strict_judge")(0.0), _dict_judge("lenient_judge")(1.0)]
+    if reverse:
+        scorers.reverse()
+
+    assert _eval_score_columns(tmp_path, scorers) == {
+        "score_strict_judge_quality_mean": 0.0,
+        "score_lenient_judge_quality_mean": 1.0,
+    }
+
+
+def test_evals_df_scores_with_repeated_dict_scorer(tmp_path: Path) -> None:
+    judge = _dict_judge("judge")
+
+    assert _eval_score_columns(tmp_path, [judge(0.0), judge(1.0)]) == {
+        "score_judge_quality_mean": 0.0,
+        "score_judge1_quality_mean": 1.0,
+    }
+
+
+@pytest.mark.parametrize("multiple_scorers", [False, True])
+def test_evals_df_scores_without_collisions_keep_names(
+    tmp_path: Path, multiple_scorers: bool
+) -> None:
+    scorers = [_dict_judge("judge")(0.0)]
+    expected = {"score_quality_mean": 0.0}
+    if multiple_scorers:
+        scorers.append(_dict_judge("other_judge", "helpfulness")(1.0))
+        expected["score_helpfulness_mean"] = 1.0
+
+    assert _eval_score_columns(tmp_path, scorers) == expected
+
+
+def test_evals_df_scores_with_shared_dict_key_and_reducers(tmp_path: Path) -> None:
+    scorers = [
+        _dict_judge("strict_judge", extra_metric=True)(0.0),
+        _dict_judge("lenient_judge")(1.0),
+    ]
+
+    assert _eval_score_columns(tmp_path, scorers, Epochs(2, ["mean", "max"])) == {
+        "score_strict_judge_quality_mean_mean": 0.0,
+        "score_strict_judge_quality_max_mean": 0.0,
+        "score_lenient_judge_quality_mean_mean": 1.5,
+        "score_lenient_judge_quality_max_mean": 2.0,
+        "score_quality_mean_accuracy": 0.0,
+        "score_quality_max_accuracy": 0.0,
+    }
 
 
 def test_evals_df_scores_with_reducers():
