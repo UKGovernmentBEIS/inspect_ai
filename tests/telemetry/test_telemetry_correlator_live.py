@@ -3,6 +3,8 @@
 import io
 import json
 import os
+import random
+import statistics
 import sys
 import threading
 import time
@@ -35,9 +37,10 @@ from inspect_ai._telemetry._registrations import (
     ExecRegistration,
     ExecStarted,
 )
-from inspect_ai._telemetry.correlator._attribute import correlate
+from inspect_ai._telemetry.correlator._attribute import ProcessAttribution, correlate
 from inspect_ai._telemetry.correlator._child import run_child
 from inspect_ai._telemetry.correlator._export import CLOSE_TIMEOUT, OTelSink
+from inspect_ai._telemetry.correlator._incremental import IncrementalAttribution
 from inspect_ai._telemetry.correlator._live import (
     EventOutput,
     LiveCorrelator,
@@ -57,7 +60,12 @@ from inspect_ai._telemetry.correlator._protocol import (
     decode_parent_message,
     encode,
 )
-from inspect_ai._telemetry.correlator._registry import build_registry
+from inspect_ai._telemetry.correlator._registry import (
+    Container,
+    Registry,
+    build_registry,
+    exec_info,
+)
 from inspect_ai._telemetry.correlator._tetragon import Event, parse_events, parse_time
 from inspect_ai._telemetry.otel._setup import (
     CORRELATOR_EMITTER,
@@ -457,6 +465,101 @@ def test_live_attribution_of_fixtures_matches_offline(
             assert expected.attribution == "unattributed"
     expected_missing = [m.exec.marker for m in offline.roots.missing]
     assert [m.missing.exec.marker for m in sink.missing] == expected_missing
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+@pytest.mark.parametrize("seed", range(8))
+def test_incremental_attribution_matches_correlate_after_each_update(
+    scenario: str, seed: int
+) -> None:
+    fixture = load(scenario)
+    rng = random.Random(seed)
+    events = list(fixture.events)
+    rng.shuffle(events)
+    records = list(fixture.records)
+    incremental = IncrementalAttribution()
+    registered: dict[str, ExecRegistration] = {}
+    starts: dict[str, ExecStarted] = {}
+    finishes: dict[str, ExecFinished] = {}
+    containers: dict[str, Container] = {}
+    while events or records:
+        if records and (not events or rng.random() < 0.1):
+            record = records.pop(0)
+            if isinstance(record, ExecRegistration):
+                registered[record.marker] = record
+            elif record.marker not in registered:
+                continue
+            elif isinstance(record, ExecStarted):
+                starts[record.marker] = record
+            else:
+                finishes[record.marker] = record
+            registration = registered[record.marker]
+            info = exec_info(
+                registration, starts.get(record.marker), finishes.get(record.marker)
+            )
+            incremental.set_exec(info)
+            if info.container_id is not None:
+                containers[info.container_id] = Container(
+                    info.container_id, registration.sample_uuid
+                )
+                incremental.add_container(info.container_id, registration.sample_uuid)
+        else:
+            incremental.add_event(events.pop())
+        if rng.random() < 0.3 or not (events or records):
+            incremental.update()
+            expected = correlate(
+                incremental.events, Registry(dict(incremental.execs), containers, 0)
+            )
+            assert [
+                incremental.attribution(i) for i in range(len(incremental.events))
+            ] == expected.attributions
+            assert incremental.accepted == expected.roots.accepted
+
+
+def test_a_late_link_or_exec_record_updates_unmarked_descendants() -> None:
+    incremental = IncrementalAttribution()
+    registration_m, started_m = registration("m"), started("m", 100)
+    incremental.set_exec(exec_info(registration_m, started_m, None))
+    incremental.add_container(CONTAINER, SAMPLE)
+    containers = {CONTAINER: Container(CONTAINER, SAMPLE)}
+
+    def check() -> list[ProcessAttribution]:
+        incremental.update()
+        actual = [incremental.attribution(i) for i in range(len(incremental.events))]
+        registry = Registry(dict(incremental.execs), containers, 0)
+        assert actual == correlate(incremental.events, registry).attributions
+        return actual
+
+    # A grandchild without the marker, before the link from its parent to the root.
+    incremental.add_event(child(pid=102, parent=101, marker=None))
+    incremental.add_event(root())
+    assert check()[0].attribution == "sample_only"
+    incremental.add_event(child(pid=101, parent=100, marker=None))
+    assert check()[0].attribution == "descendant"
+    incremental.set_exec(exec_info(registration_m, started_m, finished("m", 100)))
+    grandchild = check()[0]
+    assert grandchild.exec is not None and grandchild.exec.finished is not None
+
+
+def test_tick_time_doesnt_grow_with_the_sample_history() -> None:
+    sink, clock = ListSink(), FakeClock()
+    correlator = LiveCorrelator(sink, clock=clock, wall_clock_ns=lambda: WALL_NS)
+    registered(Live(correlator, sink, clock), pid=1000)
+    correlator.event(root(pid=1000))
+    ticks: list[float] = []
+    # 30,000 descendants, with a tick per 50 events (250 events/s at 0.2 s ticks).
+    for i in range(30_000):
+        correlator.event(child(pid=2000 + i, parent=1000))
+        if i % 50 == 49:
+            clock.now += 0.2
+            begun = time.perf_counter()
+            correlator.tick()
+            ticks.append(time.perf_counter() - begun)
+    assert len(sink.events) == 30_001
+    early, late = statistics.median(ticks[:20]), statistics.median(ticks[-20:])
+    # Rerunning attribution over the whole history made the late ticks about
+    # 70 times slower than the early ones.
+    assert late < 3 * early + 0.001, (early, late)
 
 
 # The child process's loop, with a script standing in for `tetra getevents`.

@@ -1,9 +1,9 @@
 """Live attribution of Tetragon events while samples run.
 
-`LiveCorrelator` keeps each sample's events and registrations and runs the
-offline attribution (`correlate()`) over them again whenever something
-changes, so both modes apply the same rules. What differs is when records are
-emitted:
+`LiveCorrelator` keeps each sample's events and registrations, and attributes
+them with `IncrementalAttribution`, which applies the offline rules
+(`correlate()`) and on each change reclassifies only the processes affected.
+What differs from offline is when records are emitted:
 
 - An event whose process is linked to a registered exec (`root`, `descendant`,
   `forged_marker`) is emitted as soon as it's attributed.
@@ -27,9 +27,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, NamedTuple, Protocol
 
 from .._registrations import ExecFinished, ExecRegistration, ExecStarted
-from ._attribute import ProcessAttribution, RootMissing, correlate
+from ._attribute import ProcessAttribution, RootMissing
+from ._incremental import IncrementalAttribution
 from ._records import event_record, root_missing_record
-from ._registry import Container, ExecInfo, Registry, exec_info
+from ._registry import ExecInfo, exec_info
 from ._tetragon import Event, Process
 
 DEFAULT_HOLD = 5.0
@@ -105,18 +106,39 @@ class _Sample:
     uuid: str
     created_at: float
     ended_at: float | None = None
-    markers: set[str] = field(default_factory=set)
+    markers: dict[str, int] = field(default_factory=dict)
+    """Registered markers, with their order of registration."""
     containers: set[str] = field(default_factory=set)
-    events: list[Event] = field(default_factory=list)
+    attribution: IncrementalAttribution = field(default_factory=IncrementalAttribution)
     arrivals: list[float] = field(default_factory=list)
+    """Arrival times by event index, by the correlator's clock."""
+    new: list[int] = field(default_factory=list)
+    """Indices of events added since the last `_process()`."""
+    held: dict[int, None] = field(default_factory=dict)
+    """Indices of events not yet emitted, in arrival order."""
     emitted: dict[int, ProcessAttribution] = field(default_factory=dict)
-    """Attributions emitted so far, by index in `events`."""
+    """Attributions emitted so far, by event index."""
+    exec_index: dict[str, int] = field(default_factory=dict)
+    """Index of each process's first exec event, by exec ID."""
+    exit_index: dict[str, int] = field(default_factory=dict)
+    """Index of each process's first exit event, by exec ID."""
+    replaced: dict[str, Event] = field(default_factory=dict)
+    """The exec event that replaced a process in the same PID, by the old exec ID."""
+    clone_parent: set[str] = field(default_factory=set)
+    span_check: set[str] = field(default_factory=set)
+    """Exec IDs whose process span may have become ready."""
     spans_done: set[str] = field(default_factory=set)
     """Exec IDs whose process span has been emitted."""
+    awaiting_root: set[str] = field(default_factory=set)
+    """Markers whose root may need to be declared missing."""
     missing_reported: set[str] = field(default_factory=set)
     dirty: bool = False
     wake_at: float | None = None
     """When held events or a missing root next need a look."""
+
+    @property
+    def events(self) -> list[Event]:
+        return self.attribution.events
 
 
 class LiveCorrelator:
@@ -170,10 +192,11 @@ class LiveCorrelator:
         if record.sample_uuid is None:
             self.counts["registrations_outside_samples"] += 1
             return
-        self._execs[record.marker] = _ExecRecords(record)
+        known = _ExecRecords(record)
+        self._execs[record.marker] = known
         sample = self._sample(record.sample_uuid)
-        sample.markers.add(record.marker)
-        sample.dirty = True
+        sample.markers.setdefault(record.marker, len(sample.markers))
+        self._update_exec(known)
 
     def exec_started(self, record: ExecStarted) -> None:
         known = self._execs.get(record.marker)
@@ -182,7 +205,7 @@ class LiveCorrelator:
             return
         known.started = record
         self._add_container(record.container_id, known.registration.sample_uuid)
-        self._mark_dirty(known)
+        self._update_exec(known)
 
     def exec_finished(self, record: ExecFinished) -> None:
         known = self._execs.get(record.marker)
@@ -193,7 +216,7 @@ class LiveCorrelator:
         known.finished_at = self._clock()
         if record.container_id is not None:
             self._add_container(record.container_id, known.registration.sample_uuid)
-        self._mark_dirty(known)
+        self._update_exec(known)
 
     def container(self, container_id: str, sample_uuid: str) -> None:
         self._add_container(container_id, sample_uuid)
@@ -271,10 +294,14 @@ class LiveCorrelator:
             self._samples[sample_uuid] = sample
         return sample
 
-    def _mark_dirty(self, known: _ExecRecords) -> None:
+    def _update_exec(self, known: _ExecRecords) -> None:
         sample_uuid = known.registration.sample_uuid
-        if sample_uuid is not None and sample_uuid in self._samples:
-            self._samples[sample_uuid].dirty = True
+        sample = self._samples.get(sample_uuid) if sample_uuid is not None else None
+        if sample is None:
+            return
+        sample.attribution.set_exec(known.info())
+        sample.awaiting_root.add(known.registration.marker)
+        sample.dirty = True
 
     def _add_container(self, container_id: str, sample_uuid: str | None) -> None:
         if sample_uuid is None or self._containers.get(container_id) == sample_uuid:
@@ -283,6 +310,8 @@ class LiveCorrelator:
         self._prefixes.clear()
         sample = self._sample(sample_uuid)
         sample.containers.add(container_id)
+        sample.attribution.add_container(container_id, sample_uuid)
+        sample.dirty = True
         adopted = [
             e
             for _, e in self._pending
@@ -306,55 +335,94 @@ class LiveCorrelator:
         return self._samples.get(self._containers[container_id])
 
     def _add_event(self, sample: _Sample, event: Event) -> None:
-        sample.events.append(event)
+        index = sample.attribution.add_event(event)
         sample.arrivals.append(self._clock())
+        sample.new.append(index)
         sample.dirty = True
-
-    def _registry(self, sample: _Sample) -> Registry:
-        return Registry(
-            execs={m: self._execs[m].info() for m in sample.markers},
-            containers={c: Container(c, sample.uuid) for c in sample.containers},
-            finished_without_registration=0,
-        )
+        exec_id = event.process.exec_id
+        if event.kind == "process_exec":
+            if exec_id not in sample.exec_index:
+                sample.exec_index[exec_id] = index
+                sample.span_check.add(exec_id)
+            parent_id = event.process.parent_exec_id
+            parent = (
+                sample.events[sample.exec_index[parent_id]]
+                if parent_id is not None and parent_id in sample.exec_index
+                else None
+            )
+            # `execve` without a fork keeps the PID, and links to the replaced exec.
+            if (
+                parent_id is not None
+                and parent is not None
+                and parent.process.pid == event.process.pid
+                and parent_id not in sample.replaced
+            ):
+                sample.replaced[parent_id] = event
+                sample.span_check.add(parent_id)
+        elif event.kind == "process_exit":
+            if exec_id not in sample.exit_index:
+                sample.exit_index[exec_id] = index
+                sample.span_check.add(exec_id)
+        elif event.clone_parent:
+            sample.clone_parent.add(exec_id)
 
     def _process(self, sample: _Sample, now: float, finish: bool) -> None:
         sample.dirty = False
         sample.wake_at = None
-        correlation = correlate(sample.events, self._registry(sample))
+        attribution = sample.attribution
+        changes = attribution.update()
 
         def wake(at: float) -> None:
             sample.wake_at = at if sample.wake_at is None else min(sample.wake_at, at)
 
-        for index, (event, attribution) in enumerate(
-            zip(sample.events, correlation.attributions, strict=True)
-        ):
+        # Only these events can have something to emit: new ones, those whose
+        # attribution changed, and held ones whose hold is over.
+        candidates = set(sample.new)
+        sample.new.clear()
+        for exec_id in changes.exec_ids:
+            candidates.update(attribution.indices[exec_id])
+        for index in sample.held:
+            if not finish and now < sample.arrivals[index] + self._hold:
+                break
+            candidates.add(index)
+        for index in sorted(candidates):
+            current = attribution.attribution(index)
             previous = sample.emitted.get(index)
             if previous is None:
                 held_until = sample.arrivals[index] + self._hold
-                if attribution.attribution in LINKED or finish or now >= held_until:
-                    self._emit_event(sample, index, event, attribution, None)
+                if current.attribution in LINKED or finish or now >= held_until:
+                    sample.held.pop(index, None)
+                    self._emit_event(sample, index, current, None)
                 else:
-                    wake(held_until)
-            elif _key(previous) != _key(attribution):
+                    sample.held[index] = None
+            elif _key(previous) != _key(current):
                 self.counts["corrections"] += 1
-                self._emit_event(sample, index, event, attribution, previous)
+                self._emit_event(sample, index, current, previous)
+        if sample.held:
+            wake(sample.arrivals[next(iter(sample.held))] + self._hold)
 
-        self._emit_spans(sample, correlation.attributions, finish)
+        self._emit_spans(sample, finish)
 
-        for missing in correlation.roots.missing:
-            marker = missing.exec.marker
+        markers = sample.markers if finish else sample.awaiting_root
+        for marker in sorted(markers, key=sample.markers.__getitem__):
+            info = attribution.execs[marker]
             known = self._execs[marker]
             # Only an exec whose process started (known PID) can lack a root event.
             if (
-                missing.reason != "no_root_event"
+                marker in attribution.accepted
                 or marker in sample.missing_reported
+                or info.pid is None
                 or (known.finished_at is None and not finish)
             ):
+                # Looked at again when the exec's records change.
+                sample.awaiting_root.discard(marker)
                 continue
             due = (known.finished_at or now) + self._root_grace
             if finish or now >= due:
+                sample.awaiting_root.discard(marker)
                 sample.missing_reported.add(marker)
                 self.counts["roots_missing"] += 1
+                missing = RootMissing(info, "no_root_event")
                 self._sink.root_missing(
                     RootMissingOutput(root_missing_record(missing), missing)
                 )
@@ -365,11 +433,12 @@ class LiveCorrelator:
         self,
         sample: _Sample,
         index: int,
-        event: Event,
         attribution: ProcessAttribution,
         corrects: ProcessAttribution | None,
     ) -> None:
+        event = sample.events[index]
         sample.emitted[index] = attribution
+        sample.span_check.add(event.process.exec_id)
         record = event_record(event, attribution)
         if corrects is not None:
             record["inspect.correction"] = True
@@ -380,48 +449,34 @@ class LiveCorrelator:
         self.counts[f"records_{attribution.attribution}"] += 1
         self._sink.event(EventOutput(record, event, attribution, corrects))
 
-    def _emit_spans(
-        self,
-        sample: _Sample,
-        attributions: list[ProcessAttribution],
-        finish: bool,
-    ) -> None:
-        execs: dict[str, int] = {}
-        exits: dict[str, int] = {}
-        replaced: dict[str, Event] = {}
-        clone_parent: set[str] = set()
-        for index, event in enumerate(sample.events):
-            exec_id = event.process.exec_id
-            if event.kind == "process_exec":
-                execs.setdefault(exec_id, index)
-                parent_id = event.process.parent_exec_id
-                parent = sample.events[execs[parent_id]] if parent_id in execs else None
-                # `execve` without a fork keeps the PID, and links to the replaced exec.
-                if (
-                    parent_id is not None
-                    and parent is not None
-                    and parent.process.pid == event.process.pid
-                ):
-                    replaced.setdefault(parent_id, event)
-            elif event.kind == "process_exit":
-                exits.setdefault(exec_id, index)
-            elif event.clone_parent:
-                clone_parent.add(exec_id)
+    def _emit_spans(self, sample: _Sample, finish: bool) -> None:
+        if finish:
+            check = {*sample.exec_index, *sample.exit_index} - sample.spans_done
+        else:
+            check = sample.span_check - sample.spans_done
+        sample.span_check = set()
 
-        for exec_id in {*execs, *exits} - sample.spans_done:
-            first = execs.get(exec_id, exits.get(exec_id))
+        def first_index(exec_id: str) -> int:
+            first = sample.exec_index.get(exec_id, sample.exit_index.get(exec_id))
             assert first is not None
+            return first
+
+        for exec_id in sorted(check, key=first_index):
+            first = first_index(exec_id)
             if first not in sample.emitted:
                 continue
-            attribution = attributions[first]
-            exec_event = sample.events[execs[exec_id]] if exec_id in execs else None
-            exit_event = sample.events[exits[exec_id]] if exec_id in exits else None
+            attribution = sample.attribution.attribution(first)
+            exec_index = sample.exec_index.get(exec_id)
+            exit_index = sample.exit_index.get(exec_id)
+            exec_event = sample.events[exec_index] if exec_index is not None else None
+            exit_event = sample.events[exit_index] if exit_index is not None else None
             process = (exec_event or exit_event or sample.events[first]).process
+            replaced = sample.replaced.get(exec_id)
             ended_by: Literal["exit", "execve", "sample_end"]
             if exit_event is not None and exit_event.time is not None:
                 end, ended_by = exit_event.time, "exit"
-            elif exec_id in replaced and replaced[exec_id].process.start_time:
-                end, ended_by = replaced[exec_id].process.start_time or 0, "execve"
+            elif replaced is not None and replaced.process.start_time:
+                end, ended_by = replaced.process.start_time or 0, "execve"
             elif finish:
                 end, ended_by = self._wall_clock_ns(), "sample_end"
             else:
@@ -443,7 +498,7 @@ class LiveCorrelator:
                     ended_by=ended_by,
                     exec_event=exec_event,
                     exit_event=exit_event,
-                    clone_parent=exec_id in clone_parent,
+                    clone_parent=exec_id in sample.clone_parent,
                 )
             )
 
