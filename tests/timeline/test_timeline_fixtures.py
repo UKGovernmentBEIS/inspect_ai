@@ -461,15 +461,29 @@ def _recorded_spans_holding_calls(span: TimelineSpan) -> dict[str, set[str | Non
     return held
 
 
-def _calls_read(span: TimelineSpan) -> dict[str, list[str | None]]:
-    """For each span of the tree a scan reads, the model calls Inspect Scout takes its conversation from."""
+def _calls_read(span: TimelineSpan) -> dict[str, Any]:
+    """For each span of the tree a scan reads, the conversation Inspect Scout reads from it and the model calls it takes it from."""
     messages = pytest.importorskip("inspect_scout._transcript.messages")
-    read: dict[str, list[str | None]] = {}
+    read: dict[str, Any] = {}
     for found in _all_spans(span).values():
         if not found.utility:
             conversation = messages.span_conversation(found)
-            read[found.id] = [event.uuid for event in conversation.model_events]
+            read[found.id] = (
+                [event.uuid for event in conversation.model_events],
+                [(message.role, message.text) for message in conversation.messages],
+            )
     return read
+
+
+def test_a_scan_reads_what_a_trim_dropped_when_a_utility_request_follows_it() -> None:
+    messages = pytest.importorskip("inspect_scout._transcript.messages")
+    fixture = _load_fixture("origin_utility_after_trim_stays_turn")
+    events = _events_adapter.validate_python(fixture["events"])
+    conversation = messages.span_conversation(timeline_build(events).root)
+    assert [event.uuid for event in conversation.model_events] == ["m1", "m2"]
+    assert "First, note the code word is heron." in [
+        message.text for message in conversation.messages
+    ]
 
 
 @pytest.mark.parametrize(

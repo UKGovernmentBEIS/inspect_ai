@@ -1,0 +1,243 @@
+{
+  "description": "A trim compaction drops the start of the conversation, and the first request after it is one the scaffold classifies as utility (recorded with origin \"utility\"). Scanners find what the trim dropped by comparing the last input before it with the first input after it, and a later request begins with a notice instead, so that call is not wrapped; the later utility request, which no scan reads the span through, is.",
+  "events": [
+    {
+      "event": "span_begin",
+      "id": "solvers",
+      "name": "solvers",
+      "type": "solvers",
+      "parent_id": null,
+      "timestamp": "2026-01-01T00:00:00Z",
+      "uuid": "sb-solvers"
+    },
+    {
+      "event": "span_begin",
+      "id": "agent",
+      "name": "agent",
+      "type": "agent",
+      "parent_id": "solvers",
+      "timestamp": "2026-01-01T00:00:00Z",
+      "uuid": "sb-agent"
+    },
+    {
+      "event": "model",
+      "uuid": "m1",
+      "span_id": "agent",
+      "timestamp": "2026-01-01T00:00:01Z",
+      "completed": "2026-01-01T00:00:02Z",
+      "model": "mockllm/model",
+      "input": [
+        {
+          "role": "user",
+          "content": "First, note the code word is heron."
+        },
+        {
+          "role": "assistant",
+          "content": "Noted."
+        },
+        {
+          "role": "user",
+          "content": "What is 1 + 1?"
+        }
+      ],
+      "tools": [],
+      "tool_choice": "auto",
+      "config": {},
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": "2"
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "usage": {
+          "input_tokens": 5,
+          "output_tokens": 1,
+          "total_tokens": 6
+        }
+      },
+      "origin": "agent"
+    },
+    {
+      "event": "compaction",
+      "uuid": "trim",
+      "span_id": "agent",
+      "timestamp": "2026-01-01T00:00:03Z",
+      "type": "trim",
+      "source": "inspect"
+    },
+    {
+      "event": "model",
+      "uuid": "u1",
+      "span_id": "agent",
+      "timestamp": "2026-01-01T00:00:04Z",
+      "completed": "2026-01-01T00:00:05Z",
+      "model": "mockllm/model",
+      "input": [
+        {
+          "role": "user",
+          "content": "What is 1 + 1?"
+        },
+        {
+          "role": "assistant",
+          "content": "2"
+        },
+        {
+          "role": "user",
+          "content": "Name this session."
+        }
+      ],
+      "tools": [],
+      "tool_choice": "auto",
+      "config": {},
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": "Sums"
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "usage": {
+          "input_tokens": 5,
+          "output_tokens": 1,
+          "total_tokens": 6
+        }
+      },
+      "origin": "utility"
+    },
+    {
+      "event": "model",
+      "uuid": "u2",
+      "span_id": "agent",
+      "timestamp": "2026-01-01T00:00:06Z",
+      "completed": "2026-01-01T00:00:07Z",
+      "model": "mockllm/model",
+      "input": [
+        {
+          "role": "user",
+          "content": "What is 1 + 1?"
+        },
+        {
+          "role": "assistant",
+          "content": "2"
+        },
+        {
+          "role": "user",
+          "content": "Suggest a follow-up."
+        }
+      ],
+      "tools": [],
+      "tool_choice": "auto",
+      "config": {},
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": "Try 2 + 2."
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "usage": {
+          "input_tokens": 5,
+          "output_tokens": 1,
+          "total_tokens": 6
+        }
+      },
+      "origin": "utility"
+    },
+    {
+      "event": "model",
+      "uuid": "m2",
+      "span_id": "agent",
+      "timestamp": "2026-01-01T00:00:08Z",
+      "completed": "2026-01-01T00:00:09Z",
+      "model": "mockllm/model",
+      "input": [
+        {
+          "role": "user",
+          "content": "[Earlier messages were removed.]"
+        },
+        {
+          "role": "user",
+          "content": "What is 1 + 1?"
+        },
+        {
+          "role": "assistant",
+          "content": "2"
+        },
+        {
+          "role": "user",
+          "content": "And 2 + 2?"
+        }
+      ],
+      "tools": [],
+      "tool_choice": "auto",
+      "config": {},
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": "4"
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "usage": {
+          "input_tokens": 5,
+          "output_tokens": 1,
+          "total_tokens": 6
+        }
+      },
+      "origin": "agent"
+    },
+    {
+      "event": "span_end",
+      "id": "agent",
+      "timestamp": "2026-01-01T01:00:00Z",
+      "uuid": "se-agent"
+    },
+    {
+      "event": "span_end",
+      "id": "solvers",
+      "timestamp": "2026-01-01T01:00:00Z",
+      "uuid": "se-solvers"
+    }
+  ],
+  "expected": {
+    "init": null,
+    "agent": {
+      "id": "agent",
+      "name": "main",
+      "event_uuids": [
+        "m1",
+        "trim",
+        "u1",
+        "m2"
+      ],
+      "children": [
+        {
+          "id": "utility-origin-u2",
+          "name": "utility",
+          "utility": true,
+          "event_uuids": [
+            "u2"
+          ]
+        }
+      ]
+    },
+    "scoring": null
+  }
+}

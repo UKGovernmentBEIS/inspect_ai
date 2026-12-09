@@ -2144,7 +2144,7 @@ def _wrap_origin_utility_events(span: TimelineSpan) -> None:
 
     A bridged agent classifies a request as utility (a summary, a title). The classification comes from the request, which the sandbox can shape, so a call that acts (`_acts`) is not hidden by it. Runs after every other pass (`_classify_spans`), on the calls still in their span's content: one that `_wrap_utility_events` wrapped keeps that wrapper.
 
-    A call is not wrapped where it is the last model call here of the span it was recorded in, or the last before a compaction or the end of this span's content (`_last_calls`). Scanners read a span through those calls: depth-limited scans count the spans that hold model calls (Inspect Scout's `llm_scanner(depth=)`, Inspect Sentinel's `as_scanner(depth=)`), and Scout's `llm_scanner` reads a span's conversation from the last call of each compaction region. So they count the same levels and read the same calls as with those calls recorded as `"agent"`.
+    A call is not wrapped where scans read this span through it (`_calls_scans_read`). Depth-limited scans count the spans that hold model calls (Inspect Scout's `llm_scanner(depth=)`, Inspect Sentinel's `as_scanner(depth=)`), and Scout's `llm_scanner` reads a span's conversation from the last call of each compaction region and the first after a trim. So they count the same levels and read the same messages as with those calls recorded as `"agent"`.
 
     Operates recursively on the entire span tree.
     """
@@ -2161,10 +2161,10 @@ def _wrap_origin_utility_events(span: TimelineSpan) -> None:
             and not _acts(event)
         )
 
-    last = _last_calls(span)
+    read = _calls_scans_read(span)
     new_content: list[TimelineEvent | TimelineSpan] = []
     for index, item in enumerate(span.content):
-        if isinstance(item, TimelineEvent) and wraps(item.event) and index not in last:
+        if isinstance(item, TimelineEvent) and wraps(item.event) and index not in read:
             wrapper = TimelineSpan(
                 id=f"{_ORIGIN_UTILITY_WRAPPER_PREFIX}{item.event.uuid or f'{span.id}-{index}'}",
                 name=_UTILITY_WRAPPER_NAME,
@@ -2182,23 +2182,31 @@ def _wrap_origin_utility_events(span: TimelineSpan) -> None:
         _wrap_origin_utility_events(branch)
 
 
-def _last_calls(span: TimelineSpan) -> set[int]:
-    """Indexes in a span's content of its last model calls: of each recorded span, and before each compaction and the end."""
+def _calls_scans_read(span: TimelineSpan) -> set[int]:
+    """Indexes in a span's content of the model calls scans read it through.
+
+    The last call of each recorded span, the last before each compaction and the end, and the first after each compaction, whose input shows what a trim dropped.
+    """
     of_recorded: dict[str | None, int] = {}
-    last: set[int] = set()
-    open_call: int | None = None
+    read: set[int] = set()
+    last: int | None = None
+    compacted = False
     for index, item in enumerate(span.content):
         if not isinstance(item, TimelineEvent):
             continue
         if isinstance(item.event, ModelEvent):
             of_recorded[item.event.span_id] = index
-            open_call = index
-        elif isinstance(item.event, CompactionEvent) and open_call is not None:
-            last.add(open_call)
-            open_call = None
-    if open_call is not None:
-        last.add(open_call)
-    return last | set(of_recorded.values())
+            last = index
+            if compacted:
+                read.add(index)
+                compacted = False
+        elif isinstance(item.event, CompactionEvent):
+            compacted = True
+            if last is not None:
+                read.add(last)
+    if last is not None:
+        read.add(last)
+    return read | set(of_recorded.values())
 
 
 def _is_warmup_call(event: ModelEvent, inputs: _Inputs) -> bool:
