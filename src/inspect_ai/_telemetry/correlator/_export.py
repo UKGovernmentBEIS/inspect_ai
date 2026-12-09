@@ -23,14 +23,18 @@ from .._ids import (
     otel_trace_id,
 )
 from ..otel._mapping import capture_content
-from ..otel._setup import Providers, otlp_processors, service_name, span_context
+from ..otel._setup import (
+    CORRELATOR_EMITTER,
+    HARNESS_EMITTER,
+    Providers,
+    otlp_processors,
+    span_context,
+)
 from ._attribute import ProcessAttribution
 from ._live import EventOutput, ProcessSpan, RootMissingOutput
 from ._records import ROOT_MISSING_TYPE
 from ._tetragon import Process
 
-SERVICE_SUFFIX = ".correlator"
-PROCESS_SPAN_PREFIX = "process "
 ROOT_MISSING_SPAN = ROOT_MISSING_TYPE
 CORRECTION_EVENT = "inspect.process.correction"
 
@@ -46,10 +50,10 @@ class OTelSink:
 
         Args:
             providers: Where to send spans and log records. By default, OTLP/HTTP
-                with service name `<OTEL_SERVICE_NAME or inspect_ai>.correlator`.
+                with `inspect.emitter=correlator`.
         """
         self._providers = providers or Providers(
-            otlp_processors(SCHEDULE_DELAY_MILLIS), service_name(SERVICE_SUFFIX)
+            otlp_processors(SCHEDULE_DELAY_MILLIS), CORRELATOR_EMITTER
         )
 
     def event(self, output: EventOutput) -> None:
@@ -109,8 +113,9 @@ class OTelSink:
             attributes["process.command_line"] = " ".join(
                 part for part in (process.binary, arguments) if isinstance(part, str)
             )
+        # OTel's CLI span convention: the span name is the executable's name.
         otel_span = self._providers.start_span(
-            PROCESS_SPAN_PREFIX + _short_name(process.binary),
+            _short_name(process.binary),
             trace_id=_trace_id(span.sample_uuid),
             span_id=int(otel_process_span_id(span.sample_uuid, process.exec_id), 16),
             parent=self._parent(span.sample_uuid, attribution),
@@ -192,6 +197,9 @@ def _process_attributes(
         "inspect.process.exec_id": process.exec_id,
         "inspect.process.parent_exec_id": process.parent_exec_id,
         "process.pid": process.pid,
+        "process.executable.name": _short_name(process.binary)
+        if process.binary
+        else None,
         "process.executable.path": process.binary,
         "container.id": process.container,
     }
@@ -212,10 +220,10 @@ class OTelGapExporter:
 
         Args:
             providers: Where to send spans and log records. By default, OTLP/HTTP
-                with the correlator's service name.
+                with `inspect.emitter=harness`.
         """
         self._providers = providers or Providers(
-            otlp_processors(SCHEDULE_DELAY_MILLIS), service_name(SERVICE_SUFFIX)
+            otlp_processors(SCHEDULE_DELAY_MILLIS), HARNESS_EMITTER
         )
 
     def gap(self, sample_uuid: str, start_ns: int, end_ns: int, reason: str) -> None:

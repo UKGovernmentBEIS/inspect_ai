@@ -252,6 +252,7 @@ class JaegerSpan(NamedTuple):
     span_id: str
     parent_id: str | None
     service: str
+    emitter: str | None
     attributes: dict[str, Any]
     start: int
     end: int
@@ -275,11 +276,10 @@ def jaeger_spans(sample_uuid: str) -> list[JaegerSpan]:
     response.raise_for_status()
     spans: list[JaegerSpan] = []
     for resource in response.json()["result"]["resourceSpans"]:
-        service = next(
-            a["value"]["stringValue"]
+        resource_attributes = {
+            a["key"]: a["value"].get("stringValue")
             for a in resource["resource"]["attributes"]
-            if a["key"] == "service.name"
-        )
+        }
         for scope in resource["scopeSpans"]:
             for span in scope["spans"]:
                 spans.append(
@@ -287,7 +287,8 @@ def jaeger_spans(sample_uuid: str) -> list[JaegerSpan]:
                         name=span["name"],
                         span_id=span["spanId"],
                         parent_id=span.get("parentSpanId") or None,
-                        service=service,
+                        service=resource_attributes["service.name"],
+                        emitter=resource_attributes.get("inspect.emitter"),
                         attributes={
                             a["key"]: next(iter(a["value"].values()))
                             for a in span.get("attributes", [])
@@ -320,7 +321,7 @@ def live_pipeline(monkeypatch: pytest.MonkeyPatch, *, correlator: bool) -> None:
 
 
 def process_spans(spans: list[JaegerSpan]) -> list[JaegerSpan]:
-    return [s for s in spans if s.name.startswith("process ")]
+    return [s for s in spans if "inspect.process.exec_id" in s.attributes]
 
 
 def tool_spans(sample: EvalSample, function: str) -> list[str]:
@@ -352,11 +353,11 @@ def check_roots(
             if s.parent_id == tool_span
             and s.attributes["inspect.attribution"] == "root"
         ]
-        assert root.name == "process timeout"
+        assert root.name == "timeout"
         assert root.attributes["inspect.exec.marker"] == event.metadata["exec_marker"]
         assert int(root.attributes["process.pid"]) == event.metadata["host_pid"]
         children = [s for s in process_spans(spans) if s.parent_id == tool_span]
-        assert "process bash" in {s.name for s in children}
+        assert "bash" in {s.name for s in children}
 
 
 @pytest.mark.slow
@@ -380,7 +381,10 @@ def test_correlated_scenario_has_process_spans_under_its_tool_spans(
     spans = wait_for_spans(sample.uuid, ready)
     check_roots(sample, spans)
     processes = process_spans(spans)
-    assert all(s.service == "inspect_ai.correlator" for s in processes)
+    assert {(s.service, s.emitter) for s in processes} == {("inspect_ai", "correlator")}
+    assert {
+        s.emitter for s in spans if "inspect.process.exec_id" not in s.attributes
+    } == {"harness"}
     assert not [s for s in spans if s.name == "inspect_root_missing"]
     (root,) = [s for s in spans if s.name == SAMPLE_SPAN_NAME]
     assert root.attributes["inspect.telemetry.complete"] is True
@@ -406,7 +410,7 @@ def test_correlated_scenario_has_process_spans_under_its_tool_spans(
         assert len(under_pip) >= 4
     if name == "background":
         # The nohup orphan was reparented to the container's init.
-        (touch,) = [s for s in processes if s.name == "process touch"]
+        (touch,) = [s for s in processes if s.name == "touch"]
         assert touch.parent_id == sample_span
         assert touch.attributes["inspect.attribution"] == "sample_only"
     if name == "forge":
@@ -417,7 +421,7 @@ def test_correlated_scenario_has_process_spans_under_its_tool_spans(
             if s.attributes["inspect.attribution"] == "forged_marker"
             and s.parent_id == bash_spans[1]
         ]
-        assert forged.name == "process true" and forged.error
+        assert forged.name == "true" and forged.error
         assert any(
             s.attributes["inspect.clone_parent"] is True
             for s in processes

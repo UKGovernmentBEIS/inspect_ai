@@ -57,7 +57,13 @@ from ._mapping import (
     span_start_attributes,
     tool_call_attributes,
 )
-from ._setup import Processors, Providers, otlp_processors, service_name, span_context
+from ._setup import (
+    HARNESS_EMITTER,
+    Processors,
+    Providers,
+    otlp_processors,
+    span_context,
+)
 
 logger = getLogger(__name__)
 
@@ -110,7 +116,7 @@ class SampleTraceExporter:
             log_processor: Receives the log records.
         """
         self._providers = Providers(
-            Processors(span_processor, log_processor), service_name()
+            Processors(span_processor, log_processor), HARNESS_EMITTER
         )
         self._logger = self._providers.logger
         self._samples: dict[str, _SampleTrace] = {}

@@ -29,10 +29,16 @@ SERVICE_NAME_ENV = "OTEL_SERVICE_NAME"
 DEFAULT_SERVICE_NAME = "inspect_ai"
 INSTRUMENTATION_NAME = "inspect_ai"
 
+# No semantic convention fits: `service.namespace` groups services, and
+# `telemetry.distro.*` describes the instrumentation package.
+EMITTER_ATTRIBUTE = "inspect.emitter"
+HARNESS_EMITTER = "harness"
+CORRELATOR_EMITTER = "correlator"
 
-def service_name(suffix: str = "") -> str:
-    """Return `OTEL_SERVICE_NAME` or `inspect_ai`, followed by `suffix`."""
-    return (os.environ.get(SERVICE_NAME_ENV) or DEFAULT_SERVICE_NAME) + suffix
+
+def service_name() -> str:
+    """Return `OTEL_SERVICE_NAME` or `inspect_ai`."""
+    return os.environ.get(SERVICE_NAME_ENV) or DEFAULT_SERVICE_NAME
 
 
 class Processors(NamedTuple):
@@ -88,14 +94,19 @@ class PresetIds(IdGenerator):
 class Providers:
     """A tracer and a logger with private providers, so a global OTel setup is unaffected."""
 
-    def __init__(self, processors: Processors, service: str) -> None:
+    def __init__(self, processors: Processors, emitter: str) -> None:
         """Create the providers.
+
+        The resource's `service.name` is `service_name()`.
 
         Args:
             processors: Receive the spans and log records.
-            service: The `service.name` resource attribute.
+            emitter: The `inspect.emitter` resource attribute: the process
+                that sends the telemetry, `harness` or `correlator`.
         """
-        resource = Resource.create({SERVICE_NAME: service})
+        resource = Resource.create(
+            {SERVICE_NAME: service_name(), EMITTER_ATTRIBUTE: emitter}
+        )
         self._ids = PresetIds()
         self.tracer_provider = TracerProvider(resource=resource, id_generator=self._ids)
         self.tracer_provider.add_span_processor(processors.spans)

@@ -59,7 +59,11 @@ from inspect_ai._telemetry.correlator._protocol import (
 )
 from inspect_ai._telemetry.correlator._registry import build_registry
 from inspect_ai._telemetry.correlator._tetragon import Event, parse_events, parse_time
-from inspect_ai._telemetry.otel._setup import Processors, Providers
+from inspect_ai._telemetry.otel._setup import (
+    CORRELATOR_EMITTER,
+    Processors,
+    Providers,
+)
 
 TIME = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -545,7 +549,7 @@ def exported() -> Exported:
     spans, logs = InMemorySpanExporter(), InMemoryLogRecordExporter()
     providers = Providers(
         Processors(SimpleSpanProcessor(spans), SimpleLogRecordProcessor(logs)),
-        "test",
+        CORRELATOR_EMITTER,
     )
     clock = FakeClock()
     correlator = LiveCorrelator(OTelSink(providers), clock=clock)
@@ -571,7 +575,9 @@ def test_processes_are_spans_under_their_tool_span_or_the_sample(
     exported.clock.now += 5
     correlator.tick()
 
-    timeout = exported.span("process timeout")
+    timeout = exported.span("timeout")
+    assert timeout.resource.attributes["service.name"] == "inspect_ai"
+    assert timeout.resource.attributes["inspect.emitter"] == "correlator"
     assert timeout.context is not None and timeout.parent is not None
     assert timeout.context.trace_id == ids(otel_trace_id(SAMPLE))
     assert timeout.context.span_id == ids(otel_process_span_id(SAMPLE, "e100"))
@@ -581,11 +587,12 @@ def test_processes_are_spans_under_their_tool_span_or_the_sample(
     assert timeout.attributes["inspect.exec.marker"] == "m"
     assert timeout.attributes["inspect.agent.span_id"] == "agent"
     assert timeout.attributes["process.pid"] == 100
+    assert timeout.attributes["process.executable.name"] == "timeout"
     assert timeout.attributes["inspect.process.ended_by"] == "exit"
     assert timeout.end_time == parse_time("2026-12-09T12:00:05Z")
-    bash = exported.span("process bash")
+    bash = exported.span("bash")
     assert bash.parent is not None and bash.parent.span_id == timeout.parent.span_id
-    touch = exported.span("process touch")
+    touch = exported.span("touch")
     assert touch.parent is not None
     assert touch.parent.span_id == ids(otel_sample_span_id(SAMPLE))
 
@@ -622,7 +629,7 @@ def test_forged_markers_corrections_and_missing_roots_are_exported(
     correlator.event(tetragon("process_exit", 130, parent=50, time=3))
     correlator.tick()
 
-    forged_span = exported.span("process timeout")
+    forged_span = exported.span("timeout")
     assert forged_span.attributes is not None
     assert forged_span.attributes["inspect.attribution"] == "forged_marker"
     assert forged_span.status.status_code == StatusCode.ERROR

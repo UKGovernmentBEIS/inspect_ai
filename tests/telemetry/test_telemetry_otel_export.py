@@ -180,6 +180,17 @@ def test_span_tree_uses_derived_ids(exported: Exported) -> None:
     assert root.start_time == T0_NS and root.end_time == T0_NS + 7 * 10**9
 
 
+def test_resource_has_the_service_name_and_the_harness_emitter(
+    exported: Exported,
+) -> None:
+    exported.exporter.sample_ended(UUID, None, T0_NS + 10**9)
+    root = exported.span("inspect.sample")
+    assert root.resource.attributes["service.name"] == "inspect_ai"
+    assert root.resource.attributes["inspect.emitter"] == "harness"
+    (record,) = exported.records("inspect.sample.start")
+    assert record.resource.attributes["inspect.emitter"] == "harness"
+
+
 def test_agent_span_attributes(exported: Exported) -> None:
     send(
         exported,
