@@ -360,6 +360,7 @@ class ReviewingSidecar(StandInSidecar):
                 if unread is not None:
                     self.refused.append(unread)
                     return _refusal(unread)
+                self._took(context)
                 assert irid is not None
                 return self._held(request, self._paused_call(request, irid))
         if path == ENDPOINT:
@@ -3482,6 +3483,7 @@ def _restarts_and_another_sample_registers(
             ),
             "another_sample",
             1,
+            attempt_id="another_attempt",
         )
         await another.ensure_registered(received.sidecar)
 
