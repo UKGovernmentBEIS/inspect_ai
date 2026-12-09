@@ -135,9 +135,10 @@ def run_child(
     correlator = correlator or LiveCorrelator(sink)
     # Carries lines from the reader threads to this thread, which owns all state.
     lines: queue.Queue[_Line] = queue.Queue()
+    # The source's stdin stays open while this process runs; see `events_command()`.
     source = subprocess.Popen(
         source_command,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
         bufsize=1,
@@ -192,13 +193,27 @@ def run_child(
                 next_stats = now + stats_interval
     finally:
         correlator.close()
-        source.terminate()
-        try:
-            source.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            source.kill()
+        _stop_source(source)
     _send(stdout, Stats(counts=dict(correlator.counts)))
     return exit_code
+
+
+def _stop_source(source: "subprocess.Popen[str]") -> None:
+    assert source.stdin is not None
+    try:
+        source.stdin.close()
+    except OSError:
+        pass
+    try:
+        source.wait(timeout=2)
+        return
+    except subprocess.TimeoutExpired:
+        source.terminate()
+    try:
+        source.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        source.kill()
+        source.wait()
 
 
 def _handle(correlator: LiveCorrelator, line: str, stdout: IO[str]) -> bool:

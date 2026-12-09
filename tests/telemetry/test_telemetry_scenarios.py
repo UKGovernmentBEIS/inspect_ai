@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import subprocess as sp
+import sys
 import tarfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -567,3 +568,49 @@ def test_killing_the_correlator_leaves_a_gap_and_later_execs_attributed(
             break
         time.sleep(2)
     assert with_pid <= roots.accepted.keys()
+
+
+def getevents_processes() -> int:
+    """`tetra getevents` processes in Tetragon's container."""
+    result = sp.run(
+        ["docker", "top", "tetragon", "-o", "pid,args"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return sum(
+        line.split()[1:3] == ["tetra", "getevents"]
+        for line in result.stdout.splitlines()[1:]
+    )
+
+
+def wait_until(condition: Callable[[], bool], timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+@pytest.mark.slow
+def test_a_killed_correlator_leaves_no_tetra_getevents_running() -> None:
+    require_stack()
+    before = getevents_processes()
+    child = sp.Popen(
+        [sys.executable, "-m", "inspect_ai._telemetry.correlator", "live"],
+        stdin=sp.PIPE,
+        stdout=sp.PIPE,
+        stderr=sp.DEVNULL,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert json.loads(child.stdout.readline()) == {"type": "ready"}
+        assert wait_until(lambda: getevents_processes() == before + 1, 10)
+        child.kill()
+        child.wait()
+        assert wait_until(lambda: getevents_processes() == before, 5)
+    finally:
+        child.kill()

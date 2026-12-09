@@ -474,8 +474,8 @@ def test_the_child_loop_correlates_answers_heartbeats_and_shuts_down() -> None:
     source = [
         sys.executable,
         "-c",
-        "import sys, time; sys.stdout.write(open(sys.argv[1]).read()); "
-        "sys.stdout.flush(); time.sleep(60)",
+        "import sys; sys.stdout.write(open(sys.argv[1]).read()); "
+        "sys.stdout.flush(); sys.stdin.read()",
         str(fixture / "tetragon.jsonl"),
     ]
     read_fd, write_fd = os.pipe()
