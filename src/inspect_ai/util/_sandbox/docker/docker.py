@@ -29,6 +29,7 @@ from inspect_ai._telemetry._registrations import (
     exec_finished,
     exec_started,
     register_exec,
+    registrations_active,
 )
 from inspect_ai._telemetry._settings import agent_telemetry_enabled
 from inspect_ai._util.cpu import effective_cpu_count
@@ -460,7 +461,9 @@ class DockerSandboxEnvironment(SandboxEnvironment):
                     user=user,
                     timeout=host_timeout,
                     timeout_retry=timeout_retry,
-                    on_started=report_started if marker is not None else None,
+                    on_started=report_started
+                    if marker is not None and registrations_active()
+                    else None,
                 )
         except TimeoutError as ex:
             if marker is not None:

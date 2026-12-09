@@ -34,6 +34,8 @@ class FakeDocker:
         self.report_start = True
         """Whether the API exec reports its PID while it runs."""
         self.envs: list[dict[str, str]] = []
+        self.polls_pid: list[bool] = []
+        """Whether each API exec was asked to report its PID while it runs."""
         self.error: BaseException | None = None
 
     async def compose_exec(self, command: list[str], **kwargs: Any) -> ExecResult[str]:
@@ -64,6 +66,7 @@ class FakeDocker:
             raise self.error
         self.envs.append(dict(kwargs["env"] or {}))
         on_started = kwargs.get("on_started")
+        self.polls_pid.append(on_started is not None)
         if self.report_start and on_started is not None:
             on_started(4242, "exec-1")
         return EngineExecResult(
@@ -335,3 +338,23 @@ async def test_switch_off_adds_no_event_metadata(
     await SandboxEnvironmentProxy(sandbox()).exec(["true"])
     (event,) = sandbox_events(transcript)
     assert event.metadata is None
+
+
+@pytest.mark.parametrize("docker", ["api"], indirect=True)
+async def test_the_pid_is_polled_only_when_registrations_are_recorded(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv(EXEC_REGISTRATIONS_ENV, raising=False)
+    await sandbox().exec(["true"])
+    monkeypatch.setenv(EXEC_REGISTRATIONS_ENV, str(tmp_path / "registrations.jsonl"))
+    await sandbox().exec(["true"])
+    monkeypatch.delenv(EXEC_REGISTRATIONS_ENV)
+    records: list[object] = []
+    _registrations.add_registration_listener(records.append)
+    try:
+        await sandbox().exec(["true"])
+    finally:
+        _registrations.remove_registration_listener(records.append)
+    telemetry_off(monkeypatch)
+    await sandbox().exec(["true"])
+    assert docker.polls_pid == [False, True, True, False]

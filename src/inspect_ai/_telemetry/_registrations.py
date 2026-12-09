@@ -97,7 +97,7 @@ def register_exec(
         service: Docker Compose service, for the Docker provider.
         exec_path: Docker exec path, for the Docker provider.
     """
-    if not _recording():
+    if not registrations_active():
         return
     _record(
         ExecRegistration(
@@ -128,7 +128,7 @@ def exec_started(marker: str, *, pid: int, exec_id: str, container_id: str) -> N
         exec_id: Docker exec ID.
         container_id: Container the exec runs in.
     """
-    if not _recording():
+    if not registrations_active():
         return
     _record(
         ExecStarted(
@@ -160,7 +160,7 @@ def exec_finished(
         container_id: Container the exec ran in, if known.
         error: Class name of the exception the exec raised, if any.
     """
-    if not _recording():
+    if not registrations_active():
         return
     _record(
         ExecFinished(
@@ -191,7 +191,8 @@ def remove_registration_listener(listener: RegistrationListener) -> None:
         _listeners.remove(listener)
 
 
-def _recording() -> bool:
+def registrations_active() -> bool:
+    """Whether records are written to a file or passed to a listener."""
     return exec_registrations_path() is not None or bool(_listeners)
 
 
