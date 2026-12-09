@@ -69,7 +69,8 @@ Non-goals:
 - Public handlers for bridged host tools (`list_tools`, `call_tool`) and a
   `bridged_tools` parameter on the session; see Not this design.
 - Request-format checks beyond what the host's translation already does
-  (the issue gives format checks to the transport).
+  (the issue gives format checks to the transport, model values
+  included).
 - Limit scopes opened by the transport around handler calls; they are
   refused (see [Limits](#limits)).
 - Calling handlers from another thread or event loop.
@@ -265,13 +266,20 @@ error is the error body the proxy builds today for that API from the same
 status, message and provider body, with the provider's status or 400 when
 none was recovered: a provider error, a policy refusal
 (`BridgePolicyError`), a kept limit, a requested failure and a termination
-(see [Sample-ending errors](#sample-ending-errors)), and a malformed body.
+(see [Sample-ending errors](#sample-ending-errors)), and a request
+conversion error.
 
-A malformed body, a missing `model` or `messages` included, fails in the
-host's translation as it does today: it is answered with a 400 whose
-message is the translation's error, and the host logs a warning with its
-traceback, as for any non-provider error. A transport that wants the
-proxy's tidier 400s checks the format itself.
+Request conversion errors are returned as API errors: a body the host's
+translation cannot convert (a missing `messages`, a `messages` that is not
+a list) is answered with a 400 whose message is the translation's error,
+and the host logs a warning with its traceback, as for any non-provider
+error. Conversion does not validate the whole request, so transports must
+validate their accepted format, including model values. For example, the
+host converts a Chat Completions, Responses or Anthropic body whose
+`model` is `null`, empty or whitespace (it coerces the value with `str()`)
+and generates with whatever model the routing rules resolve that name to,
+where the proxy refuses such a body with a 400. The session does not copy
+the proxy's checks.
 
 The error bodies live host-side in `ai/agent/_bridge/_errors.py` beside
 `provider_error_payload`, mirrored from the proxy's (`_openai_error_body`,
@@ -491,8 +499,13 @@ resolved by the routing rules with client-chosen names closed; only
 allowed headers forwarded; no host fetch of non-inline media), every
 generation goes through `bridge_generate()`, and approval runs before a
 response is returned. A session runs no host tools, so a custom transport
-adds no host tool execution. Malformed bodies are answered as errors and
-never end the sample or the session.
+adds no host tool execution. Request conversion errors are answered as
+API errors and never end the sample or the session. Conversion does not
+validate the whole request: a body it accepts that the proxy would refuse,
+such as one with a `null` or empty `model`, is still served only by a
+model the routing rules allow, so it widens nothing the host does, but a
+transport that promises its clients a format must check that format
+itself.
 
 What the session does not do, and a transport must:
 
